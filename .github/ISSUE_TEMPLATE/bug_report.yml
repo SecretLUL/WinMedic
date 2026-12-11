@@ -30,7 +30,7 @@ body:
       placeholder: |
         1. Start winmedic.exe as Administrator
         2. Press [S] to scan
-        3. Go to Issue Triage, select only the cleaner finding
+        3. Switch to Advanced mode ([F7]) on Scan & Repair, select only the cleaner finding
         4. Press [F]
     validations:
       required: true

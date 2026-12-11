@@ -103,10 +103,10 @@ jobs:
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -115,7 +115,7 @@ jobs:
       # gigabyte-sized per-PR entries pushed main's out of the 10 GB quota -
       # after which main itself rebuilt clippy from scratch.
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -146,13 +146,13 @@ jobs:
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -188,7 +188,9 @@ jobs:
           if ($failed.Count -gt 0) {
             throw "Modules failed on a real Windows:`n$(($failed | ForEach-Object Value) -join "`n")"
           }
-          if ($code -gt 2) { throw "winmedic --scan exited with $code" }
+          # PowerShell $LASTEXITCODE is a signed Int32, so Windows crash NTSTATUS
+          # codes (e.g. 0xC0000005 = -1073741819) are negative.
+          if ($code -lt 0 -or $code -gt 2) { throw "winmedic --scan exited with $code" }
           if ($out -notmatch '(?m)^\[OK\] Module ') { throw 'No module reported finishing' }
           # Exit codes 1 and 2 are findings on the runner, not failures, but
           # Actions ends a pwsh step with the last native exit code.
@@ -200,7 +202,7 @@ jobs:
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Read the MSRV out of the manifest instead of hardcoding it here, so
       # bumping `rust-version` in Cargo.toml automatically moves this gate too.
@@ -218,12 +220,12 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Setup pinned MSRV toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: msrv-${{ steps.msrv.outputs.version }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -242,9 +244,9 @@ jobs:
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: taiki-e/install-action@cargo-audit
+      - uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit
 
       # Plain `cargo audit` fails on a vulnerability and passes on an
       # informational warning, which is the policy we want: a gate that goes red
@@ -267,13 +269,13 @@ jobs:
     runs-on: windows-latest
     if: github.event_name == 'push'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build Release
         run: cargo build --locked --release
