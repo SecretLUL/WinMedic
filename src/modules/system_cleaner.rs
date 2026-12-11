@@ -16,7 +16,7 @@ use tokio::sync::mpsc::Sender;
 ///
 /// Re-exported from [`crate::utils::fs_stats`], which owns the one directory
 /// walker every module shares.
-pub use crate::utils::fs_stats::DirStats;
+pub use crate::utils::fs_stats::{DirStats, format_bytes};
 
 /// Statistics on cleaned directory contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,22 +94,6 @@ pub struct WinSxSAnalysis {
     pub reported_size: Option<String>,
     pub backups_size: Option<String>,
     pub cache_size: Option<String>,
-}
-
-/// Format bytes into human-readable strings (B, KB, MB, GB).
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} B", bytes)
-    }
 }
 
 /// Recursively calculate file count and total bytes in a directory.
@@ -676,6 +660,9 @@ pub fn clean_temp_dir(path: &Path, min_age: Duration) -> CleanStats {
 }
 
 pub fn discover_delivery_optimization_dirs(sys_root: &Path) -> Vec<PathBuf> {
+    if sys_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
     vec![
         sys_root
             .join("SoftwareDistribution")
@@ -733,10 +720,11 @@ fn push_chromium_profile_caches(user_data: &Path, dirs: &mut Vec<PathBuf>) {
 /// under LocalAppData, older ones under Roaming, and a machine that has been
 /// upgraded still has the old directory sitting there.
 fn push_opera_caches(local_app_data: &Path, app_data: &Path, dirs: &mut Vec<PathBuf>) {
-    for root in [
-        local_app_data.join("Opera Software"),
-        app_data.join("Opera Software"),
-    ] {
+    for base in [local_app_data, app_data] {
+        if base.as_os_str().is_empty() {
+            continue;
+        }
+        let root = base.join("Opera Software");
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
@@ -756,36 +744,35 @@ pub fn discover_browser_cache_dirs(local_app_data: &Path, app_data: &Path) -> Ve
     let mut dirs = Vec::new();
 
     // Chrome, Edge and Brave, all three on the same `User Data` layout.
-    for user_data in [
-        local_app_data
-            .join("Google")
-            .join("Chrome")
-            .join("User Data"),
-        local_app_data
-            .join("Microsoft")
-            .join("Edge")
-            .join("User Data"),
-        local_app_data
-            .join("BraveSoftware")
-            .join("Brave-Browser")
-            .join("User Data"),
-    ] {
-        push_chromium_profile_caches(&user_data, &mut dirs);
+    if !local_app_data.as_os_str().is_empty() {
+        for user_data in [
+            local_app_data
+                .join("Google")
+                .join("Chrome")
+                .join("User Data"),
+            local_app_data
+                .join("Microsoft")
+                .join("Edge")
+                .join("User Data"),
+            local_app_data
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data"),
+        ] {
+            push_chromium_profile_caches(&user_data, &mut dirs);
+        }
     }
 
     push_opera_caches(local_app_data, app_data, &mut dirs);
 
     // Firefox keeps one `cache2` per profile, and the profile root moved
     // between releases, so both locations are enumerated.
-    let ff_roots = [
-        local_app_data
-            .join("Mozilla")
-            .join("Firefox")
-            .join("Profiles"),
-        app_data.join("Mozilla").join("Firefox").join("Profiles"),
-    ];
-    for ff_root in &ff_roots {
-        let Ok(entries) = std::fs::read_dir(ff_root) else {
+    for base in [local_app_data, app_data] {
+        if base.as_os_str().is_empty() {
+            continue;
+        }
+        let ff_root = base.join("Mozilla").join("Firefox").join("Profiles");
+        let Ok(entries) = std::fs::read_dir(&ff_root) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -800,6 +787,9 @@ pub fn discover_browser_cache_dirs(local_app_data: &Path, app_data: &Path) -> Ve
 }
 
 pub fn discover_setup_log_dirs(sys_root: &Path) -> Vec<PathBuf> {
+    if sys_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
     vec![
         sys_root.join("Panther"),
         sys_root.join("Logs").join("CBS"),
@@ -811,49 +801,64 @@ pub fn discover_setup_log_dirs(sys_root: &Path) -> Vec<PathBuf> {
 pub fn discover_wer_and_dump_dirs(local_app_data: &Path, prog_data: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
-    // LocalAppData WER
-    let local_wer = local_app_data.join("Microsoft").join("Windows").join("WER");
-    dirs.push(local_wer.join("ReportArchive"));
-    dirs.push(local_wer.join("ReportQueue"));
-    dirs.push(local_wer.join("Temp"));
-    dirs.push(local_wer.join("ERC"));
+    // LocalAppData WER & CrashDumps
+    if !local_app_data.as_os_str().is_empty() {
+        let local_wer = local_app_data.join("Microsoft").join("Windows").join("WER");
+        dirs.push(local_wer.join("ReportArchive"));
+        dirs.push(local_wer.join("ReportQueue"));
+        dirs.push(local_wer.join("Temp"));
+        dirs.push(local_wer.join("ERC"));
+        dirs.push(local_app_data.join("CrashDumps"));
+    }
 
     // ProgramData WER
-    let pd_wer = prog_data.join("Microsoft").join("Windows").join("WER");
-    dirs.push(pd_wer.join("ReportArchive"));
-    dirs.push(pd_wer.join("ReportQueue"));
-    dirs.push(pd_wer.join("Temp"));
-    dirs.push(pd_wer.join("ERC"));
-
-    // CrashDumps
-    dirs.push(local_app_data.join("CrashDumps"));
+    if !prog_data.as_os_str().is_empty() {
+        let pd_wer = prog_data.join("Microsoft").join("Windows").join("WER");
+        dirs.push(pd_wer.join("ReportArchive"));
+        dirs.push(pd_wer.join("ReportQueue"));
+        dirs.push(pd_wer.join("Temp"));
+        dirs.push(pd_wer.join("ERC"));
+    }
 
     dirs
 }
 
 pub fn discover_shader_and_cert_dirs(local_app_data: &Path, user_profile: &Path) -> Vec<PathBuf> {
-    vec![
-        local_app_data.join("D3DSCache"),
-        local_app_data
-            .join("Microsoft")
-            .join("DirectX")
-            .join("ShaderCache"),
-        user_profile
-            .join("AppData")
-            .join("LocalLow")
-            .join("Microsoft")
-            .join("CryptnetUrlCache")
-            .join("Content"),
-        user_profile
-            .join("AppData")
-            .join("LocalLow")
-            .join("Microsoft")
-            .join("CryptnetUrlCache")
-            .join("MetaData"),
-    ]
+    let mut dirs = Vec::new();
+    if !local_app_data.as_os_str().is_empty() {
+        dirs.push(local_app_data.join("D3DSCache"));
+        dirs.push(
+            local_app_data
+                .join("Microsoft")
+                .join("DirectX")
+                .join("ShaderCache"),
+        );
+    }
+    if !user_profile.as_os_str().is_empty() {
+        dirs.push(
+            user_profile
+                .join("AppData")
+                .join("LocalLow")
+                .join("Microsoft")
+                .join("CryptnetUrlCache")
+                .join("Content"),
+        );
+        dirs.push(
+            user_profile
+                .join("AppData")
+                .join("LocalLow")
+                .join("Microsoft")
+                .join("CryptnetUrlCache")
+                .join("MetaData"),
+        );
+    }
+    dirs
 }
 
 pub fn discover_system_temp_dirs(sys_root: &Path) -> Vec<PathBuf> {
+    if sys_root.as_os_str().is_empty() {
+        return Vec::new();
+    }
     vec![
         sys_root
             .join("System32")
@@ -1003,6 +1008,22 @@ impl CleanerPaths {
         }
     }
 
+    /// Empty/no-op roots that never scan, read, or delete anything on the host
+    /// machine. Default for test seams such as `get_all_modules_with_runner`
+    /// and `SystemCleanerModule::with_runner`.
+    pub fn inert() -> Self {
+        Self {
+            sys_root: PathBuf::new(),
+            prog_data: PathBuf::new(),
+            local_app_data: PathBuf::new(),
+            app_data: PathBuf::new(),
+            user_profile: PathBuf::new(),
+            recycle_bins: Vec::new(),
+            data_dir: None,
+            temp_min_age: TEMP_FILE_MIN_AGE,
+        }
+    }
+
     /// Every root relocated under `base`, mirroring the real layout.
     ///
     /// Intended for tests and for anything else that must not touch the live
@@ -1105,11 +1126,17 @@ const SCAN_COUNT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 impl SystemCleanerModule {
     pub fn new(config: ModuleConfig) -> Self {
-        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+        Self::with_runner_and_paths(
+            config,
+            Arc::new(SystemCommandRunner::new()),
+            CleanerPaths::from_env(),
+        )
     }
 
+    /// Build a module with a custom command runner and [`CleanerPaths::inert`]
+    /// so tests never scan or touch host directories by accident.
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
-        Self::with_runner_and_paths(config, runner, CleanerPaths::from_env())
+        Self::with_runner_and_paths(config, runner, CleanerPaths::inert())
     }
 
     /// Build a module rooted at explicit paths instead of the live system.
@@ -3818,6 +3845,21 @@ The operation completed successfully.";
     fn the_real_paths_remember_nothing_unless_asked() {
         assert_eq!(CleanerPaths::from_env().data_dir, None);
         assert_eq!(CleanerPaths::default().data_dir, None);
+    }
+
+    #[test]
+    fn inert_paths_discover_nothing_on_the_host() {
+        let paths = CleanerPaths::inert();
+        assert!(discover_delivery_optimization_dirs(&paths.sys_root).is_empty());
+        assert!(discover_browser_cache_dirs(&paths.local_app_data, &paths.app_data).is_empty());
+        assert!(discover_setup_log_dirs(&paths.sys_root).is_empty());
+        assert!(discover_wer_and_dump_dirs(&paths.local_app_data, &paths.prog_data).is_empty());
+        assert!(
+            discover_shader_and_cert_dirs(&paths.local_app_data, &paths.user_profile).is_empty()
+        );
+        assert!(discover_system_temp_dirs(&paths.sys_root).is_empty());
+        assert!(paths.recycle_bins.is_empty());
+        assert_eq!(paths.data_dir, None);
     }
 
     #[tokio::test]
