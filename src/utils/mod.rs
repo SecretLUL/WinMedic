@@ -18,6 +18,7 @@ pub mod registry;
 pub mod self_remove;
 pub mod self_update;
 pub mod service;
+pub mod system_info;
 #[cfg(test)]
 pub mod test_guard;
 pub mod test_tmp;

@@ -15,7 +15,9 @@ use crate::modules::tweaks::{WU_POLICY_KEY, drivers_excluded_from_updates};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
 use crate::safety::reg_backup::default_backup_dir;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::pnp::PnpDevice;
+pub(crate) use crate::utils::pnp::slug;
+use crate::utils::pnp::{NO_DRIVER, PnpDevice};
+pub use crate::utils::pnp::{Remedy, meaning, remedy};
 use crate::utils::registry;
 use crate::utils::service::{
     self, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, StartAgain,
@@ -31,9 +33,6 @@ const CURRENT_VERSION_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVe
 const PNPUTIL_REPAIR_BUILD: u32 = 19041;
 /// What to do where pnputil cannot.
 const OLD_PNPUTIL: &str = "This Windows cannot restart devices from the command line (that needs Windows 10 2004 or later). In Device Manager, right-click the device and choose Disable device, then Enable device, or Scan for hardware changes.";
-
-/// `CM_PROB_FAILED_INSTALL`: Windows found the device but has no driver for it.
-const NO_DRIVER: u32 = 28;
 
 pub type Device = PnpDevice;
 
@@ -86,21 +85,6 @@ impl Device {
     }
 }
 
-/// A device instance ID as part of a finding's id: lower case, with every
-/// character but a letter or a digit turned into `_`.
-pub(crate) fn slug(instance_id: &str) -> String {
-    instance_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 const NO_DRIVER_ID: &str = "dev_no_driver_";
 const FAILED_ID: &str = "dev_failed_";
 const CANNOT_START_ID: &str = "dev_cannot_start_";
@@ -111,31 +95,6 @@ const DRIVERS_EXCLUDED_TITLE: &str = "Windows Update is not allowed to deliver d
 /// Where the policy is switched off, after the ADMX and ADML in
 /// `C:\Windows\PolicyDefinitions`.
 const POLICY_OFF: &str = "If nobody set it on purpose: gpedit.msc -> Computer Configuration -> Administrative Templates -> Windows Components -> Windows Update -> Manage updates offered from Windows Update -> Do not include drivers with Windows Updates -> Not configured. Then look under Settings -> Windows Update -> Advanced options -> Optional updates.";
-
-/// What WinMedic can do about a problem code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Remedy {
-    /// Not a fault: switched off on purpose, unplugged, or on its way out.
-    None,
-    /// Look for hardware changes, which installs a driver Windows has by now.
-    FindDriver,
-    /// Restart the device.
-    Restart,
-    /// Restarting the device cannot help; see [`advice`].
-    Advice,
-}
-
-pub fn remedy(problem: u32) -> Remedy {
-    match problem {
-        // 0 no problem, 21 being removed, 22 disabled, 29 disabled by the
-        // firmware, 45 not connected, 46 Windows shutting down, 47 prepared
-        // for safe removal, 53 reserved for the kernel debugger.
-        0 | 21 | 22 | 29 | 45 | 46 | 47 | 53 => Remedy::None,
-        NO_DRIVER => Remedy::FindDriver,
-        14 | 32 | 38 | 48 | 52 => Remedy::Advice,
-        _ => Remedy::Restart,
-    }
-}
 
 /// What to do about a problem a device restart cannot clear: the
 /// recommendation and its steps.
@@ -155,29 +114,6 @@ fn advice(problem: u32) -> (&'static str, &'static str) {
 
 const RESTART_WINDOWS: &str = "Restart Windows: Start -> Power -> Restart.";
 const REINSTALL_DRIVER: &str = "Update or reinstall its driver: Device Manager -> right-click the device -> Update driver, or Uninstall device and restart Windows.";
-
-/// What a problem code means, after the Device Manager error code list.
-pub fn meaning(problem: u32) -> &'static str {
-    match problem {
-        3 => "its driver may be damaged, or Windows is low on memory",
-        10 => "it cannot start",
-        14 => "it needs Windows to restart",
-        18 => "its driver needs to be reinstalled",
-        19 => "its settings in the registry are damaged",
-        24 => "it is not working properly or lacks a driver",
-        NO_DRIVER => "no driver is installed for it",
-        31 => "Windows cannot load its driver",
-        32 => "its driver's service is switched off",
-        37 => "its driver failed to start",
-        38 => "an old copy of its driver is still in memory",
-        39 => "its driver is damaged or missing",
-        43 => "it reported a problem and was stopped",
-        44 => "a program or service shut it down",
-        48 => "its driver is blocked because it is known to cause problems",
-        52 => "its driver is not signed",
-        _ => "it is not working",
-    }
-}
 
 /// The print spooler's service name.
 const SPOOLER: &str = "spooler";

@@ -236,6 +236,15 @@ pub(crate) fn expand_hive(key: &str) -> String {
     key.to_string()
 }
 
+/// Group Policy key controlling Windows Update behaviour.
+pub const WU_POLICY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+
+/// Whether the policy "Do not include drivers with Windows Updates" is enabled
+/// under [`WU_POLICY_KEY`] (`ExcludeWUDriversInQualityUpdate == 1`).
+pub fn drivers_excluded_from_updates(wu: &[RegKeyValues]) -> bool {
+    find(wu, WU_POLICY_KEY, "ExcludeWUDriversInQualityUpdate").and_then(|v| v.number()) == Some(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +307,8 @@ mod tests {
             )
             .is_none()
         );
+        assert!(drivers_excluded_from_updates(&keys));
+        assert!(!drivers_excluded_from_updates(&[]));
     }
 
     /// `reg query ... /v` of one value on a German Windows 11.

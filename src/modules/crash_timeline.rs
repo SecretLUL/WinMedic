@@ -22,14 +22,10 @@ pub const WEEK_DAYS: i64 = 7;
 /// Listed at most: the ones closest to the crash.
 const MAX_CHANGES: usize = 10;
 
-pub const WU_PROVIDER: &str = "Microsoft-Windows-WindowsUpdateClient";
-pub const SCM_PROVIDER: &str = "Service Control Manager";
-pub const MSI_PROVIDER: &str = "MsiInstaller";
-
-/// The Microsoft Store's update service: app updates, several a day.
-pub const STORE_SERVICE: &str = "{855e8a7c-ecb4-4ca3-b045-1dfa50104289}";
-/// Microsoft Defender's signature update, several a day.
-pub const DEFENDER_SIGNATURES: &str = "KB2267602";
+pub use crate::utils::event_xml::{
+    DEFENDER_SIGNATURES, MSI_PROVIDER, SCM_PROVIDER, STORE_SERVICE, WU_PROVIDER, logged_at,
+    xpath_time,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChangeKind {
@@ -78,18 +74,6 @@ impl Change {
             self.what
         )
     }
-}
-
-/// When an event was logged.
-pub fn logged_at(event: &EventRecord) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(event.time_created.as_deref()?)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
-}
-
-/// `2026-07-19T20:02:01.025Z`, the form an event log time filter compares.
-pub fn xpath_time(t: DateTime<Utc>) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 /// Crash events closer together than this are one crash: a bugcheck logs its

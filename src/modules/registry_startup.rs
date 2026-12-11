@@ -3,7 +3,7 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegValue};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -40,49 +40,8 @@ fn issue_id(prefix: &str, name: &str) -> String {
     format!("{prefix}{slug}")
 }
 
-/// What `GetDriveTypeW` reports for the root of a drive letter. A function,
-/// so that a test can pick the drives.
-pub type DriveTypeSource = Arc<dyn Fn(char) -> u32 + Send + Sync>;
-
-/// `GetDriveTypeW`: a disk of this PC. A network drive is 4, a removable
-/// one 2, and a letter nothing is mounted at 1.
-pub const DRIVE_FIXED: u32 = 3;
-
-/// `GetDriveTypeW` of `X:\`. It reads the drive table without touching the
-/// drive, so a share that does not answer cannot stall the scan.
-pub(crate) fn real_drive_type() -> DriveTypeSource {
-    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-    Arc::new(|letter| {
-        let root: Vec<u16> = format!("{letter}:\\")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        unsafe { GetDriveTypeW(root.as_ptr()) }
-    })
-}
-
-/// Whether `path` names a file by the letter of a fixed drive of this PC
-/// (`C:\...`, `\\?\C:\...`). A share, `\\?\UNC\...` and `\\.\...` are
-/// not drive letters, and a mapped, removable or absent drive is no fixed
-/// one: only on a fixed drive does a missing file prove a program is gone.
-pub(crate) fn on_fixed_drive(path: &Path, drive_type: &dyn Fn(char) -> u32) -> bool {
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
-        return false;
-    };
-    drive_type(char::from(letter).to_ascii_uppercase()) == DRIVE_FIXED
-}
-
-/// Whether Windows says the file at `path` is not there. Any other answer
-/// leaves it open: a BitLocker volume that is still locked or a disk with a
-/// damaged file system is a fixed drive too, and `Path::exists` is false for
-/// every error. A program that could not be looked at counted as deleted,
-/// and its autostart entry was deleted or its task switched off (#268).
-pub(crate) fn is_gone(path: &Path) -> bool {
-    matches!(path.try_exists(), Ok(false))
-}
+pub use crate::utils::system_info::{DRIVE_FIXED, DriveTypeSource};
+pub(crate) use crate::utils::system_info::{is_gone, on_fixed_drive, real_drive_type};
 
 /// The file a Run value starts, if it names one by an absolute path on a
 /// fixed drive of this PC and that file is not there.
