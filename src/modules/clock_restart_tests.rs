@@ -5,8 +5,7 @@ use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
 use crate::utils::test_tmp::TempDir;
 
 // Captured on a German Windows 11; see tests/fixtures/README.md.
-const STRIPCHART: &[u8] =
-    include_bytes!("../../tests/fixtures/console/w32tm_stripchart_de.bin");
+const STRIPCHART: &[u8] = include_bytes!("../../tests/fixtures/console/w32tm_stripchart_de.bin");
 const STRIPCHART_UNREACHABLE: &[u8] =
     include_bytes!("../../tests/fixtures/console/w32tm_stripchart_unreachable_de.bin");
 const SESSION_POWER: &[u8] =
@@ -357,10 +356,7 @@ async fn fix_restart_uses_runner_for_registry_backup_and_fails_closed() {
     // 2. Fail-closed path: reg.exe export failure aborts before reg.exe add.
     let dir_fail = TempDir::new("clock_backup_fail");
     let mock_fail = machine(true);
-    mock_fail.add_response(
-        "reg.exe export",
-        CmdOutput::failed(1, "Access is denied."),
-    );
+    mock_fail.add_response("reg.exe export", CmdOutput::failed(1, "Access is denied."));
     let m_fail = ClockRestartModule::with_runner(
         ModuleConfig {
             auto_backup_registry: true,
@@ -420,11 +416,7 @@ fn clock_mock(time_service: u32, after_resync: &str) -> MockCommandRunner {
 }
 
 /// As [`clock_mock`], with what `w32tm /resync` answers.
-fn clock_mock_with(
-    time_service: u32,
-    resync: CmdOutput,
-    after_resync: &str,
-) -> MockCommandRunner {
+fn clock_mock_with(time_service: u32, resync: CmdOutput, after_resync: &str) -> MockCommandRunner {
     let mock = MockCommandRunner::new();
     mock.add_response(
         "sc.exe qc",

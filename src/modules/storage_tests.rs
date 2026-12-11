@@ -336,7 +336,9 @@ async fn the_dirty_bit_is_that_of_the_drive_windows_is_on() {
         progress_steps.push(p.current_step);
     }
     assert!(
-        progress_steps.iter().any(|s| s == "File system D: is clean"),
+        progress_steps
+            .iter()
+            .any(|s| s == "File system D: is clean"),
         "{progress_steps:?}"
     );
 

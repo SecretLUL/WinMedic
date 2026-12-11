@@ -878,8 +878,7 @@ async fn the_captured_settings_have_no_proxy() {
 
 #[tokio::test]
 async fn a_company_proxy_that_answers_is_left_alone() {
-    let issues =
-        scan_user_proxy(internet_settings_with_proxy("proxy.school:3128"), Ok(())).await;
+    let issues = scan_user_proxy(internet_settings_with_proxy("proxy.school:3128"), Ok(())).await;
     assert!(!issues.iter().any(|i| i.id == "net_proxy_active"));
 }
 
@@ -995,7 +994,10 @@ async fn user_proxy_repair_skips_backup_when_disabled() {
         .unwrap();
     assert!(msg.contains("switched off"), "{msg}");
     assert!(
-        !mock.executed().iter().any(|c| c.starts_with("reg.exe export")),
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.starts_with("reg.exe export")),
         "{:?}",
         mock.executed()
     );
@@ -1087,11 +1089,10 @@ fn adapter_off_mock(physical: String) -> MockCommandRunner {
 
 #[tokio::test]
 async fn a_switched_off_adapter_explains_being_offline() {
-    let issues =
-        NetworkModule::with_runner(Arc::new(adapter_off_mock(switched_off_adapters())))
-            .scan(None)
-            .await
-            .unwrap();
+    let issues = NetworkModule::with_runner(Arc::new(adapter_off_mock(switched_off_adapters())))
+        .scan(None)
+        .await
+        .unwrap();
     let issue = issues
         .iter()
         .find(|i| i.id == ethernet_disabled_id())
@@ -1132,10 +1133,7 @@ async fn a_second_switched_off_adapter_is_only_information() {
         .scan(None)
         .await
         .unwrap();
-    let issue = issues
-        .iter()
-        .find(|i| i.id == wlan_disabled_id())
-        .unwrap();
+    let issue = issues.iter().find(|i| i.id == wlan_disabled_id()).unwrap();
     assert_eq!(issue.severity, Severity::Info);
     assert!(!issue.is_selected, "the PC is online through 'Ethernet'");
 }
@@ -1693,8 +1691,7 @@ async fn a_proxy_is_not_judged_while_nothing_is_reachable() {
     assert!(issues.iter().any(|i| i.id == "net_offline_warning"));
     assert!(steps.iter().any(|s| s == "Proxy not judged"), "{steps:?}");
 
-    let (issues, steps) =
-        scan_with_steps(offline(winhttp_with_proxy("proxy.corp:8080", ""))).await;
+    let (issues, steps) = scan_with_steps(offline(winhttp_with_proxy("proxy.corp:8080", ""))).await;
     assert!(!issues.iter().any(|i| i.id == "net_winhttp_proxy_dead"));
     assert!(steps.iter().any(|s| s == "WinHTTP proxy not judged"));
 
@@ -1727,10 +1724,7 @@ async fn an_adapter_is_not_the_only_one_while_names_resolve() {
     mock.add_response(PHYSICAL, CmdOutput::ok(physical.clone()));
     mock.add_response(PROBE, resolved());
     let (issues, _) = scan_with_steps(mock).await;
-    let wlan = issues
-        .iter()
-        .find(|i| i.id == wlan_disabled_id())
-        .unwrap();
+    let wlan = issues.iter().find(|i| i.id == wlan_disabled_id()).unwrap();
     assert_eq!(wlan.severity, Severity::Info);
     assert!(!wlan.is_selected);
     assert!(wlan.description.contains("connected without it"));
@@ -1742,10 +1736,7 @@ async fn an_adapter_is_not_the_only_one_while_names_resolve() {
     mock.add_response(PROBE, not_resolved());
     mock.add_response("ping.exe", ping_answers());
     let (issues, _) = scan_with_steps(mock).await;
-    let wlan = issues
-        .iter()
-        .find(|i| i.id == wlan_disabled_id())
-        .unwrap();
+    let wlan = issues.iter().find(|i| i.id == wlan_disabled_id()).unwrap();
     assert!(!wlan.is_selected);
 
     // Nothing answers: the switched-off adapter is the only one that
@@ -1756,10 +1747,7 @@ async fn an_adapter_is_not_the_only_one_while_names_resolve() {
     mock.add_response(PROBE, not_resolved());
     mock.add_response("ping.exe", CmdOutput::failed(1, ""));
     let (issues, _) = scan_with_steps(mock).await;
-    let wlan = issues
-        .iter()
-        .find(|i| i.id == wlan_disabled_id())
-        .unwrap();
+    let wlan = issues.iter().find(|i| i.id == wlan_disabled_id()).unwrap();
     assert_eq!(wlan.severity, Severity::Warning);
     assert!(wlan.is_selected);
 

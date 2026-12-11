@@ -306,8 +306,8 @@ impl StorageModule {
             .into_iter()
             .flatten(),
         );
-        let explorer_dir = known_folders::local_app_data()
-            .map(|local| local.join(r"Microsoft\Windows\Explorer"));
+        let explorer_dir =
+            known_folders::local_app_data().map(|local| local.join(r"Microsoft\Windows\Explorer"));
         Self::with_paths(config, runner, temp_dirs, explorer_dir)
             .with_temp_min_age(TEMP_FILE_MIN_AGE)
             .with_system_drive(&system_drive())
