@@ -240,7 +240,7 @@ impl DiagnosticModule for WheaLoggerModule {
         // 1. CPU / Cache Hierarchy / MCA Errors (Events 18, 19 & 20)
         let cpu_events: Vec<&WheaEventRecord> = parsed_events
             .iter()
-            .filter(|e| matches!(e.event_id, 18 | 19 | 20))
+            .filter(|e| matches!(e.event_id, 18..=20))
             .collect();
 
         if !cpu_events.is_empty() {
