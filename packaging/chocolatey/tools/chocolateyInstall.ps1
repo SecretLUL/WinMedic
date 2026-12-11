@@ -14,6 +14,8 @@ $packageArgs = @{
 }
 Get-ChocolateyWebFile @packageArgs
 
-# WinMedic is a window, so the `winmedic` shim starts it and returns instead of
-# waiting until it is closed.
-Set-Content -Path "$exe.gui" -Value '' -Encoding Ascii
+# Do not create a `$exe.gui` marker: WinMedic keeps the console subsystem so
+# headless flags (`--scan`, `--auto-fix`, `--dry-run`, `--json`, `--version`,
+# `--uninstall`) wait for completion, keep stdout/stderr redirection, and
+# return exit codes 0..8 through Chocolatey's standard console shim.
+# When started with no arguments, WinMedic detaches from the console itself.

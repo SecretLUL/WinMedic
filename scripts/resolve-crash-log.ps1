@@ -40,7 +40,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-Add-Type -TypeDefinition @'
+if (-not ('CrashLogSymbols' -as [type])) {
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -76,6 +77,7 @@ public static class CrashLogSymbols
     public static extern bool SymCleanup(IntPtr process);
 }
 '@
+}
 
 # Not a real process: dbghelp only needs a value to file the symbols under.
 $session = [IntPtr]::new(0x57696E4D)
@@ -83,7 +85,12 @@ $base = [uint64]0x140000000
 # SYMOPT_UNDNAME, SYMOPT_LOAD_LINES, SYMOPT_FAIL_CRITICAL_ERRORS. Not
 # SYMOPT_DEFERRED_LOADS: with it, no address of winmedic.exe resolved.
 [void][CrashLogSymbols]::SymSetOptions(0x2 -bor 0x10 -bor 0x200)
-$pdbFolder = Split-Path (Resolve-Path $Pdb) -Parent
+$resolvedPdb = (Resolve-Path -LiteralPath $Pdb).Path
+$pdbLeaf = Split-Path -LiteralPath $resolvedPdb -Leaf
+if ($pdbLeaf -ine 'winmedic.pdb') {
+    Write-Warning "dbghelp searches the PDB directory for 'winmedic.pdb' (as embedded in winmedic.exe); '$pdbLeaf' will not be matched unless named 'winmedic.pdb'."
+}
+$pdbFolder = Split-Path -LiteralPath $resolvedPdb -Parent
 if (-not [CrashLogSymbols]::SymInitializeW($session, $pdbFolder, $false)) {
     throw "dbghelp did not start: error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
 }
@@ -92,18 +99,20 @@ if (-not [CrashLogSymbols]::SymInitializeW($session, $pdbFolder, $false)) {
 $maxName = 1024
 $symbol = [Runtime.InteropServices.Marshal]::AllocHGlobal(88 + 2 * $maxName)
 try {
-    if ([CrashLogSymbols]::SymLoadModuleExW($session, [IntPtr]::Zero, (Resolve-Path $Exe).Path, 'winmedic', $base, 0, [IntPtr]::Zero, 0) -eq 0) {
+    $resolvedExe = (Resolve-Path -LiteralPath $Exe).Path
+    if ([CrashLogSymbols]::SymLoadModuleExW($session, [IntPtr]::Zero, $resolvedExe, 'winmedic', $base, 0, [IntPtr]::Zero, 0) -eq 0) {
         throw "dbghelp could not load $Exe`: error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }
 
     foreach ($text in Get-Content -LiteralPath $CrashLog) {
-        # winmedic.exe, or winmedic-v0.12.0.exe as the download is named.
-        if ($text -notmatch '^(\s+)winmedic[^\s+]*\.exe\+0x([0-9a-fA-F]+)\s*$') {
+        # winmedic.exe, winmedic-v0.12.0.exe, or browser-deduplicated names like "winmedic-v0.19.0 (1).exe".
+        if ($text -notmatch '^(\s+)winmedic[^+]*\.exe\+0x([0-9a-fA-F]+)\s*$') {
             $text
             continue
         }
+        $offset = [Convert]::ToUInt64($Matches[2], 16)
         # A return address: the call it returns from is the byte before it.
-        $address = $base + [Convert]::ToUInt64($Matches[2], 16) - 1
+        $address = if ($offset -gt 0) { $base + $offset - 1 } else { $base }
         [Runtime.InteropServices.Marshal]::WriteInt32($symbol, 0, 88)
         [Runtime.InteropServices.Marshal]::WriteInt32($symbol, 80, $maxName)
         $displacement = [uint64]0

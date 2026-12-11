@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     Build the three WinGet manifests for a published WinMedic release.
@@ -14,8 +14,8 @@
     automation cannot cover:
 
       * the very first submission, which has to be a hand-opened pull request
-        because WinGet Releaser refuses to run until one version of the package
-        already exists in winget-pkgs, and
+        because komac (`komac update`) requires one version of the package to
+        already exist in winget-pkgs, and
       * checking, offline and before anyone else sees it, what a manifest for a
         given release actually says.
 
@@ -98,11 +98,11 @@ try {
     Write-Host "Downloading $installerUrl.sha256"
     Invoke-WebRequest -Uri "$installerUrl.sha256" -OutFile $sumPath
 
-    $actual = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToUpperInvariant()
+    $actual = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToUpperInvariant()
 
     # sha256sum layout: "<hash>  <filename>". Only the hash is of interest; the
     # name is whatever the release workflow wrote next to it.
-    $published = ((Get-Content -Path $sumPath -Raw).Trim() -split '\s+')[0].ToUpperInvariant()
+    $published = ((Get-Content -LiteralPath $sumPath -Raw).Trim() -split '\s+')[0].ToUpperInvariant()
 
     if ($actual -ne $published) {
         throw @"
@@ -229,8 +229,8 @@ $localeManifest = @(
     '- troubleshooting'
     '- windows-update'
     'InstallationNotes: |-'
-    '  Run "winmedic" to start it. Repairs need administrator rights; WinMedic'
-    '  offers to restart itself with them.'
+    '  Run "winmedic" to start it. WinMedic requests administrator rights via'
+    '  Windows UAC at launch.'
     'Documentations:'
     '- DocumentLabel: README'
     "  DocumentUrl: https://github.com/$Repo/blob/main/README.md"

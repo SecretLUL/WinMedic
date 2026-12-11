@@ -120,6 +120,7 @@ $commits = @($log -split [regex]::Escape($separator) |
         Where-Object { $_ -and $_ -notmatch '^chore\(release\)' })
 
 $merges = @(git -C $root log --merges '--format=%s' "$start..$Head")
+if ($LASTEXITCODE) { throw 'Could not read the merge commits.' }
 $numbers = @($merges | ForEach-Object { if ($_ -match '^Merge pull request #(\d+)') { [int]$Matches[1] } } | Sort-Object -Unique)
 
 $pulls = @()
