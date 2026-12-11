@@ -100,9 +100,7 @@ pub(super) fn find_adapter_for_issue<F>(
 where
     F: Fn(&PhysicalAdapter) -> bool,
 {
-    let Some(token) = issue_id.strip_prefix(prefix) else {
-        return None;
-    };
+    let token = issue_id.strip_prefix(prefix)?;
     if let Some(pos) = adapters.iter().position(|a| guid_slug(&a.guid) == token) {
         return Some(adapters.into_iter().nth(pos).unwrap());
     }
