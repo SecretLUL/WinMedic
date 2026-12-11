@@ -24,6 +24,10 @@ pub struct AuditEntry {
     pub title: String,
     pub status: String, // "SUCCESS", "FAILED", "WARNING", "INFO"
     pub details: String,
+    /// How long the action took in milliseconds, when measured. Omitted from
+    /// JSON when absent so existing log consumers see the same schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Where the record of every scan, repair, simulation and rollback goes.
@@ -166,6 +170,33 @@ impl AuditLogger {
         status: &str,
         details: &str,
     ) {
+        self.write_entry(action_type, module_id, title, status, details, None);
+    }
+
+    /// Like [`Self::log`], recording how long the action took in both
+    /// `audit.log` and `history.jsonl` without altering `details`.
+    pub fn log_timed(
+        &self,
+        action_type: &str,
+        module_id: &str,
+        title: &str,
+        status: &str,
+        details: &str,
+        duration: std::time::Duration,
+    ) {
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.write_entry(action_type, module_id, title, status, details, Some(ms));
+    }
+
+    fn write_entry(
+        &self,
+        action_type: &str,
+        module_id: &str,
+        title: &str,
+        status: &str,
+        details: &str,
+        duration_ms: Option<u64>,
+    ) {
         let Some(dir) = self.log_dir.as_deref() else {
             return;
         };
@@ -184,18 +215,23 @@ impl AuditLogger {
             title: title.to_string(),
             status: status.to_string(),
             details: details.to_string(),
+            duration_ms,
         };
 
         // 1. Text log (audit.log)
         self.rotate_if_needed(dir, "audit", "log");
         let log_file = dir.join("audit.log");
+        let took = duration_ms
+            .map(|ms| format!(" ({})", format_audit_duration(ms)))
+            .unwrap_or_default();
         let line = format!(
-            "[{}] [{}] [{}] {} -> {} | {}\n",
+            "[{}] [{}] [{}] {} -> {}{} | {}\n",
             entry.timestamp,
             entry.action_type,
             entry.module_id,
             entry.title,
             entry.status,
+            took,
             entry.details
         );
 
@@ -481,6 +517,20 @@ fn append_entry(file: &mut File, entry: &AuditEntry) {
     }
 }
 
+/// Human-readable duration for `audit.log` lines (`450ms`, `12s`, `4m 12s`).
+fn format_audit_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        let secs = ms / 1000;
+        if secs < 60 {
+            format!("{secs}s")
+        } else {
+            format!("{}m {:02}s", secs / 60, secs % 60)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,6 +641,7 @@ mod tests {
                     title: format!("Entry {n}"),
                     status: "SUCCESS".to_string(),
                     details: "ä".repeat(450),
+                    duration_ms: None,
                 },
             );
         }
@@ -881,6 +932,7 @@ mod tests {
             title: "Legacy Title".to_string(),
             status: "SUCCESS".to_string(),
             details: "Legacy Details".to_string(),
+            duration_ms: None,
         }];
         std::fs::write(&legacy_file, serde_json::to_string(&sample).unwrap()).unwrap();
 
@@ -912,6 +964,7 @@ mod tests {
                 title: "t".to_string(),
                 status: "SUCCESS".to_string(),
                 details: details.to_string(),
+                duration_ms: None,
             })
             .unwrap();
             line.push('\n');
@@ -963,6 +1016,7 @@ mod tests {
             title: title.to_string(),
             status: "SUCCESS".to_string(),
             details: String::new(),
+            duration_ms: None,
         };
         {
             let mut old = File::create(temp_dir.join("history.1.jsonl")).unwrap();
@@ -1035,5 +1089,35 @@ mod tests {
             "2026-10-25 02:30:00 +02:00",
             "2026-10-25 02:15:00 +01:00"
         ));
+    }
+
+    #[test]
+    fn log_timed_records_duration_without_changing_details() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("winmedic_audit_timed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let logger = AuditLogger::with_dir_and_size(temp_dir.clone(), MAX_LOG_FILE_BYTES);
+        logger.log_timed(
+            "FIX",
+            "system_cleaner",
+            "WinSxS cleanup",
+            "SUCCESS",
+            "StartComponentCleanup finished",
+            std::time::Duration::from_secs(125),
+        );
+
+        let history = logger.get_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].details, "StartComponentCleanup finished");
+        assert_eq!(history[0].duration_ms, Some(125_000));
+
+        let text = std::fs::read_to_string(temp_dir.join("audit.log")).unwrap();
+        assert!(
+            text.contains("SUCCESS (2m 05s) | StartComponentCleanup finished"),
+            "{text}"
+        );
+
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }

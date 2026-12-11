@@ -996,6 +996,7 @@ fn entry(action: &str, module: &str, status: &str, details: &str) -> AuditEntry 
         title: "x".to_string(),
         status: status.to_string(),
         details: details.to_string(),
+        duration_ms: None,
     }
 }
 

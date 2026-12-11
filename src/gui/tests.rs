@@ -62,6 +62,7 @@ fn fresh_app() -> App {
         title: "Disabled a startup entry".to_string(),
         status: "SUCCESS".to_string(),
         details: String::new(),
+        duration_ms: None,
     }];
     app
 }

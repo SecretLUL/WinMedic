@@ -62,6 +62,12 @@ pub enum RepairEvent {
         issue_id: String,
         title: String,
     },
+    /// A multi-phase repair moved to a new sub-step (for example WinSxS
+    /// verifying the component store after `StartComponentCleanup` finished).
+    FixStep {
+        issue_id: String,
+        step: String,
+    },
     FixOutput {
         issue_id: String,
         line: String,
@@ -69,6 +75,12 @@ pub enum RepairEvent {
     FixFinished {
         issue_id: String,
         result: Result<Repaired, String>,
+    },
+    /// The running repair was stopped because the user cancelled the run.
+    /// Emitted instead of [`Self::FixFinished`] so cancellation is never
+    /// counted as a repair failure.
+    FixCancelled {
+        issue_id: String,
     },
     RepairsCancelled {
         fixed_count: usize,
@@ -417,9 +429,10 @@ impl DiagnosticEngine {
                         })
                         .await;
                 }
+                let module_started = Instant::now();
                 let result = module.scan(Some(p_tx)).await;
                 let result = result.map(|issues| (issues, module.not_checked()));
-                (mod_id, mod_name, result)
+                (mod_id, mod_name, result, module_started.elapsed())
             }));
             module_of_task.insert(task.id(), named);
         }
@@ -452,7 +465,7 @@ impl DiagnosticEngine {
                     let Some(join_result) = res else { break };
                     completed_modules += 1;
                     match join_result {
-                        Ok((mod_id, mod_name, scan_result)) => {
+                        Ok((mod_id, mod_name, scan_result, elapsed)) => {
                             match scan_result {
                                 Ok((issues, not_checked)) => {
                                     if self.verbose_logging {
@@ -490,6 +503,7 @@ impl DiagnosticEngine {
                                             .await;
                                     }
 
+                                    let not_checked_count = not_checked.len();
                                     let _ = event_tx
                                         .send(ScanEvent::ModuleFinished {
                                             module_id: mod_id.clone(),
@@ -498,12 +512,25 @@ impl DiagnosticEngine {
                                         })
                                         .await;
 
-                                    self.audit_logger.log(
+                                    let summary = if not_checked_count > 0 {
+                                        format!(
+                                            "Scan completed with {} issues detected ({} part(s) not checked).",
+                                            issues.len(),
+                                            not_checked_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "Scan completed with {} issues detected.",
+                                            issues.len()
+                                        )
+                                    };
+                                    self.audit_logger.log_timed(
                                         "SCAN",
                                         &mod_id,
                                         &mod_name,
                                         "SUCCESS",
-                                        &format!("Scan completed with {} issues detected.", issues.len()),
+                                        &summary,
+                                        elapsed,
                                     );
 
                                     all_issues.extend(issues);
@@ -543,12 +570,13 @@ impl DiagnosticEngine {
                                         })
                                         .await;
 
-                                    self.audit_logger.log(
+                                    self.audit_logger.log_timed(
                                         "SCAN",
                                         &mod_id,
                                         &mod_name,
                                         "FAILED",
                                         &format!("Scan error: {}", err),
+                                        elapsed,
                                     );
                                 }
                             }
@@ -869,6 +897,15 @@ impl DiagnosticEngine {
 
             let forward_handle = tokio::spawn(async move {
                 while let Some(prog) = prog_rx.recv().await {
+                    if !prog.step_description.is_empty() {
+                        steps.set_step(&prog.step_description);
+                        let _ = evt_tx_clone
+                            .send(RepairEvent::FixStep {
+                                issue_id: issue_id_clone.clone(),
+                                step: prog.step_description,
+                            })
+                            .await;
+                    }
                     if let Some(line) = prog.console_line {
                         steps.set_step(&line);
                         let _ = evt_tx_clone
@@ -884,47 +921,46 @@ impl DiagnosticEngine {
             let fix_started = Instant::now();
             // In a task of its own, so that a repair that panics is reported
             // as failed, as a check that panics is, and the run goes on to the
-            // next one (#224).
-            let mut repair = {
+            // next one (#224). The module receives the cancellation token via
+            // `repair_cancellable` so a repair that already completed its main
+            // work (such as WinSxS during post-cleanup verification) can stop
+            // its verification tool and still report success.
+            let repair = {
                 let module = Arc::clone(module);
                 let issue_id = issue.id.clone();
-                tokio::spawn(
-                    running.scope(async move { module.repair(&issue_id, Some(prog_tx)).await }),
-                )
+                let cancel_for_task = cancel.clone();
+                tokio::spawn(running.scope(async move {
+                    module
+                        .repair_cancellable(&issue_id, Some(prog_tx), cancel_for_task)
+                        .await
+                }))
             };
-            let outcome = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                joined = &mut repair => Some(joined.unwrap_or_else(|panicked| {
-                    Err(format!("The repair stopped unexpectedly: {panicked}"))
-                })),
+            let outcome = match repair.await {
+                Ok(outcome) => outcome,
+                Err(panicked) => Some(Err(format!("The repair stopped unexpectedly: {panicked}"))),
             };
-            if outcome.is_none() {
-                // Dropped, the repair ends the commands it started.
-                repair.abort();
-                let _ = repair.await;
-            }
 
             let _ = forward_handle.await;
 
+            let fix_elapsed = fix_started.elapsed();
             trace
-                .time(format!("fix returned after {:.2?}", fix_started.elapsed()))
+                .time(format!("fix returned after {:.2?}", fix_elapsed))
                 .await;
 
             let Some(result) = outcome else {
                 issue.fix_error = Some("Repair cancelled by the user.".to_string());
                 let _ = event_tx
-                    .send(RepairEvent::FixFinished {
+                    .send(RepairEvent::FixCancelled {
                         issue_id: issue.id.clone(),
-                        result: Err("Cancelled by the user.".to_string()),
                     })
                     .await;
-                self.audit_logger.log(
+                self.audit_logger.log_timed(
                     "FIX",
                     &issue.module_id,
                     &issue.title,
                     "WARNING",
                     "Repair cancelled by the user.",
+                    fix_elapsed,
                 );
                 let _ = event_tx
                     .send(RepairEvent::RepairsCancelled {
@@ -958,8 +994,14 @@ impl DiagnosticEngine {
                 })
                 .await;
 
-            self.audit_logger
-                .log("FIX", &issue.module_id, &issue.title, status, &details);
+            self.audit_logger.log_timed(
+                "FIX",
+                &issue.module_id,
+                &issue.title,
+                status,
+                &details,
+                fix_elapsed,
+            );
         }
 
         let _ = event_tx
