@@ -6,7 +6,12 @@
 //! subtrees abort the walk, and where the byte-to-megabyte rounding happens.
 //! One implementation, one set of answers.
 
+use std::collections::hash_map::RandomState;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// File count and total size of a directory tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -32,7 +37,115 @@ pub struct DirStats {
 pub fn reached_without_link(path: &Path) -> bool {
     path.ancestors()
         .filter(|part| !part.as_os_str().is_empty())
-        .all(|part| !part.symlink_metadata().is_ok_and(|meta| meta.is_symlink()))
+        .all(|part| match part.symlink_metadata() {
+            Ok(meta) => !meta.file_type().is_symlink(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            // Fail closed on PermissionDenied or other metadata errors so an
+            // unreadable reparse point is never treated as link-free.
+            Err(_) => false,
+        })
+}
+
+/// Open `path` using `opts` without following a symlink or directory junction
+/// anywhere along `path` or on its final component.
+pub fn open_no_follow(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
+    if !reached_without_link(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is or lies behind a link or junction", path.display()),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        opts.open(path)
+    }
+}
+
+/// Atomically write `bytes` to `path` using a unique sibling temporary file
+/// created with `create_new(true)` and `FILE_FLAG_OPEN_REPARSE_POINT`,
+/// refusing to traverse or overwrite any symlink or directory junction.
+pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if !reached_without_link(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is or lies behind a link or junction", path.display()),
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if !reached_without_link(parent) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is or lies behind a link or junction", parent.display()),
+            ));
+        }
+        std::fs::create_dir_all(parent)?;
+        if !reached_without_link(parent) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is or lies behind a link or junction", parent.display()),
+            ));
+        }
+    }
+
+    let tmp_path = unique_temp_sibling(path);
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = open_no_follow(&tmp_path, &mut opts)?;
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+
+    if !reached_without_link(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is or lies behind a link or junction", path.display()),
+        ));
+    }
+    std::fs::rename(&tmp_path, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })
+}
+
+fn unique_temp_sibling(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(seq);
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(dur.as_nanos());
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(
+        ".tmp-{}-{:016x}",
+        std::process::id(),
+        hasher.finish()
+    ));
+    PathBuf::from(name)
 }
 
 /// Recursively total the file count and byte size under `path`.
@@ -63,12 +176,12 @@ fn tree_stats(path: &Path) -> DirStats {
             let p = entry.path();
             if let Ok(meta) = p.symlink_metadata() {
                 if meta.is_file() || meta.is_symlink() {
-                    stats.bytes += meta.len();
-                    stats.files += 1;
+                    stats.bytes = stats.bytes.saturating_add(meta.len());
+                    stats.files = stats.files.saturating_add(1);
                 } else if meta.is_dir() {
                     let sub = tree_stats(&p);
-                    stats.bytes += sub.bytes;
-                    stats.files += sub.files;
+                    stats.bytes = stats.bytes.saturating_add(sub.bytes);
+                    stats.files = stats.files.saturating_add(sub.files);
                 }
             }
         }
@@ -93,8 +206,8 @@ where
         let mut total = DirStats::default();
         for dir in &dirs {
             let stats = measure(dir);
-            total.bytes += stats.bytes;
-            total.files += stats.files;
+            total.bytes = total.bytes.saturating_add(stats.bytes);
+            total.files = total.files.saturating_add(stats.files);
         }
         total
     })
@@ -218,6 +331,31 @@ mod tests {
         assert_eq!(both.bytes, walked.bytes + 30);
         assert_eq!(both.files, walked.files + 2);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_atomic_no_follow_rejects_paths_through_junctions() {
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_fs_stats_write_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        create_dir_all(root.join("victim")).unwrap();
+        junction(&root.join("link"), &root.join("victim"));
+
+        let err = write_atomic_no_follow(&root.join("link/out.txt"), b"data").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!root.join("victim/out.txt").exists());
+
+        write_atomic_no_follow(&root.join("victim/ok.txt"), b"hello").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("victim/ok.txt")).unwrap(),
+            "hello"
+        );
+
+        std::fs::remove_dir(root.join("link")).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

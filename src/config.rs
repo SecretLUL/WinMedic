@@ -245,8 +245,13 @@ impl AppConfig {
         // PowerShell 5.1's `Set-Content -Encoding UTF8` and Notepad's "UTF-8 with
         // BOM" start the file with a byte order mark, which serde_json rejects:
         // such a file was moved aside as corrupt.
-        serde_json::from_str(data.strip_prefix('\u{feff}').unwrap_or(&data))
-            .map(Some)
+        serde_json::from_str::<Self>(data.strip_prefix('\u{feff}').unwrap_or(&data))
+            .map(|mut cfg| {
+                cfg.temp_clean_threshold_mb = cfg.temp_clean_threshold_mb.clamp(100, 100_000);
+                cfg.max_event_log_hours = cfg.max_event_log_hours.clamp(1, 720);
+                cfg.helper_frequency_hours = cfg.helper_frequency_hours.clamp(1, 720);
+                Some(cfg)
+            })
             .map_err(|e| format!("{} is malformed: {}", CONFIG_FILE_NAME, e))
     }
 
@@ -254,32 +259,15 @@ impl AppConfig {
         self.save_to(&Self::config_path())
     }
 
-    /// Persist the config to an explicit path, atomically.
+    /// Persist the config to an explicit path, atomically and without
+    /// following symlinks or directory junctions.
     ///
-    /// The write goes to a temp file that is then renamed over the target, so
-    /// an interrupted save leaves the previous config intact rather than a
-    /// half-written file that fails to parse on the next start.
+    /// The write goes to a unique temp file created with `create_new` that is
+    /// then renamed over the target, so an interrupted save leaves the
+    /// previous config intact and concurrent writers cannot collide.
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-
-        // Written through to the disk before the rename: renamed first, a
-        // power cut could leave the new name on a file whose content never
-        // arrived, which is the damaged file the next start cannot read.
-        let tmp_path = path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
-        }
-
-        // `std::fs::rename` replaces the destination on both Unix and Windows.
-        std::fs::rename(&tmp_path, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-        })
+        crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
     }
 
     /// Number of editable settings exposed in the settings tab.
@@ -374,7 +362,7 @@ impl AppConfig {
         match index {
             4 => {
                 let new = if increase {
-                    (self.temp_clean_threshold_mb + 100).min(100_000)
+                    self.temp_clean_threshold_mb.saturating_add(100).min(100_000)
                 } else {
                     self.temp_clean_threshold_mb.saturating_sub(100).max(100)
                 };
@@ -384,7 +372,7 @@ impl AppConfig {
             }
             5 => {
                 let new = if increase {
-                    (self.max_event_log_hours + 6).min(720)
+                    self.max_event_log_hours.saturating_add(6).min(720)
                 } else {
                     self.max_event_log_hours.saturating_sub(6).max(1)
                 };
@@ -836,5 +824,34 @@ mod tests {
             cfg.adjust_setting(8, false);
         }
         assert_eq!(cfg.helper_frequency_hours, 1);
+    }
+
+    #[test]
+    fn test_adjust_setting_does_not_overflow_max_values() {
+        let mut cfg = AppConfig {
+            temp_clean_threshold_mb: u64::MAX,
+            max_event_log_hours: u32::MAX,
+            ..Default::default()
+        };
+        assert!(cfg.adjust_setting(4, true));
+        assert_eq!(cfg.temp_clean_threshold_mb, 100_000);
+        assert!(cfg.adjust_setting(5, true));
+        assert_eq!(cfg.max_event_log_hours, 720);
+
+        let dir = TempDir::new("clamp_load");
+        std::fs::write(
+            dir.config(),
+            format!(
+                r#"{{"temp_clean_threshold_mb": {}, "max_event_log_hours": {}, "helper_frequency_hours": 0}}"#,
+                u64::MAX,
+                u32::MAX
+            ),
+        )
+        .unwrap();
+        let (loaded, status) = AppConfig::load_from(&dir.config());
+        assert_eq!(status, ConfigStatus::Loaded);
+        assert_eq!(loaded.temp_clean_threshold_mb, 100_000);
+        assert_eq!(loaded.max_event_log_hours, 720);
+        assert_eq!(loaded.helper_frequency_hours, 1);
     }
 }

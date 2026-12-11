@@ -181,9 +181,18 @@ pub fn install(dir: PathBuf, mode: &'static str) {
 /// Write `report` into `dir` and keep the newest [`KEEP`] crash logs there.
 /// `id` tells apart the logs of one second.
 pub fn write(dir: &Path, report: &Report, id: &str) -> std::io::Result<PathBuf> {
+    if !crate::utils::fs_stats::reached_without_link(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is or lies behind a link or junction", dir.display()),
+        ));
+    }
     std::fs::create_dir_all(dir)?;
     let path = dir.join(report.file_name(id));
-    std::fs::write(&path, report.render())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let mut file = crate::utils::fs_stats::open_no_follow(&path, &mut opts)?;
+    std::io::Write::write_all(&mut file, report.render().as_bytes())?;
     let logs = crash_logs(dir);
     for old in &logs[..logs.len().saturating_sub(KEEP)] {
         let _ = std::fs::remove_file(old);
