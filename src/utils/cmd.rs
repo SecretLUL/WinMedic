@@ -830,18 +830,19 @@ pub async fn run_cmd_streaming(
         job,
     } = start(program, args)?;
 
+    let page = CodePage::of(program);
     let stdout_lines = Arc::new(Mutex::new(Vec::new()));
     let stderr_lines = Arc::new(Mutex::new(Vec::new()));
     let stdout_handle = {
         let (tx, sink) = (log_tx.clone(), stdout_lines.clone());
         tokio::task::spawn_blocking(move || {
-            forward_lines(stdout, |line| send(&tx, line), "", &sink)
+            forward_lines(stdout, page, |line| send(&tx, line), "", &sink)
         })
     };
     let stderr_handle = {
         let (tx, sink) = (log_tx, stderr_lines.clone());
         tokio::task::spawn_blocking(move || {
-            forward_lines(stderr, |line| send(&tx, line), "[STDERR] ", &sink)
+            forward_lines(stderr, page, |line| send(&tx, line), "[STDERR] ", &sink)
         })
     };
 
@@ -881,11 +882,12 @@ pub async fn run_cmd_streaming(
 /// time it changes; only finished lines become the command's output.
 fn forward_lines(
     mut pipe: impl Read,
+    page: CodePage,
     mut send: impl FnMut(String),
     prefix: &str,
     lines: &Mutex<Vec<String>>,
 ) {
-    let mut decoder = LineDecoder::new();
+    let mut decoder = LineDecoder::with_code_page(page);
     let mut buf = [0u8; 4096];
     let mut sent_progress = None;
     loop {
@@ -1116,7 +1118,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/console/sfc_verifyonly_progress_de.bin");
         let mut forwarded = Vec::new();
         let lines = Mutex::new(Vec::new());
-        forward_lines(captured, |line| forwarded.push(line), "", &lines);
+        forward_lines(captured, CodePage::Oem, |line| forwarded.push(line), "", &lines);
         let lines = lines.into_inner().unwrap();
 
         let done = forwarded

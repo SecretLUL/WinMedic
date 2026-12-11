@@ -78,6 +78,44 @@ pub fn parse_reg_query(output: &str) -> Vec<RegKeyValues> {
     keys
 }
 
+/// Whether `reg.exe` exit code 1 stderr indicates an access, syntax, or
+/// corruption failure rather than a missing key/value.
+///
+/// `reg.exe` uses exit code 1 for every error (missing key, access denied,
+/// invalid syntax, corrupt hive). Access denied and syntax/IO errors must
+/// propagate as errors ("not checked", never silently "healthy").
+fn is_reg_fatal_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "access is denied",
+        "access denied",
+        "zugriff verweigert",
+        "zugriff wurde verweigert",
+        "accès refusé",
+        "acceso denegado",
+        "accesso negato",
+        "acesso negado",
+        "odmowa dostępu",
+        "toegang geweigerd",
+        "отказано в доступе",
+        "アクセスが拒否されました",
+        "拒绝访问",
+        "액세스가 거부",
+        "invalid syntax",
+        "ungültige syntax",
+        "invalid key name",
+        "ungültiger schlüsselname",
+        "invalid parameter",
+        "ungültiger parameter",
+        "the parameter is incorrect",
+        "corrupt",
+        "beschädigt",
+        "out of memory",
+        "not enough storage",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 /// The values of `key` (and of every subkey, with `recursive`), or `None`
 /// when the key does not exist.
 pub async fn query(
@@ -94,8 +132,7 @@ pub async fn query(
         .await?;
     match out.exit_code {
         Some(0) => Ok(Some(parse_reg_query(&out.stdout))),
-        // "The system was unable to find the specified registry key or value."
-        Some(1) => Ok(None),
+        Some(1) if !is_reg_fatal_error(&out.stderr) => Ok(None),
         code => Err(format!(
             "reg query {key} failed (exit code {code:?}): {}",
             out.stderr.trim()
@@ -119,8 +156,7 @@ pub async fn query_value(
         .await?;
     match out.exit_code {
         Some(0) => Ok(find(&parse_reg_query(&out.stdout), key, name).cloned()),
-        // "The system was unable to find the specified registry key or value."
-        Some(1) => Ok(None),
+        Some(1) if !is_reg_fatal_error(&out.stderr) => Ok(None),
         code => Err(format!(
             "reg query {key} /v {name} failed (exit code {code:?}): {}",
             out.stderr.trim()
@@ -379,5 +415,26 @@ mod tests {
             },
         );
         assert_eq!(query(&mock, r"HKLM\SOFTWARE\Nope", false).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn access_denied_and_syntax_errors_on_exit_1_return_err() {
+        for err_text in [
+            "ERROR: Access is denied.",
+            "FEHLER: Zugriff verweigert",
+            "ERROR: Invalid syntax.",
+            "ERROR: Invalid key name.",
+        ] {
+            let mock = MockCommandRunner::new();
+            mock.add_response("reg.exe", CmdOutput::with_output(1, "", err_text));
+            let res = query(&mock, r"HKLM\SECURITY\SAM", false).await;
+            assert!(res.is_err(), "{err_text} must not be treated as missing key");
+
+            let val_res = query_value(&mock, r"HKLM\SECURITY\SAM", "Secret").await;
+            assert!(
+                val_res.is_err(),
+                "{err_text} must not be treated as missing value"
+            );
+        }
     }
 }

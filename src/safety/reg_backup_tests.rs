@@ -1,0 +1,980 @@
+use super::test_support::*;
+use super::*;
+use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use std::sync::Mutex;
+
+/// Minimal scoped temp directory; the crate has no dev-dependency on `tempfile`.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let unique = format!(
+            "winmedic_regbackup_{}_{}_{:?}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).expect("failed to create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The Fast Startup key as `reg export` wrote it on Windows 11.
+const POWER_EXPORT: &[u8] =
+    include_bytes!("../../tests/fixtures/files/reg_export_session_manager_power.bin");
+const POWER_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power";
+
+/// The export of the Fast Startup key with `extra` after its last value.
+fn power_export_and(extra: &str) -> Vec<u8> {
+    utf16(&format!("{}{extra}", text_of(POWER_EXPORT)))
+}
+
+#[test]
+fn an_export_of_the_key_and_the_keys_below_it_is_importable() {
+    for key in [
+        POWER_KEY,
+        r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\Session Manager\Power\",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager",
+    ] {
+        assert_eq!(check_contents(POWER_EXPORT, key), Ok(()), "{key}");
+    }
+    let below = power_export_and(
+        "[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\\PowerSettings]\r\n\"x\"=dword:00000001\r\n\r\n",
+    );
+    assert_eq!(check_contents(&below, POWER_KEY), Ok(()));
+}
+
+#[test]
+fn an_export_that_writes_to_another_key_is_not_importable() {
+    let run_key = power_export_and(
+        "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n\"x\"=\"C:\\\\x.exe\"\r\n\r\n",
+    );
+    let refused = check_contents(&run_key, POWER_KEY).unwrap_err();
+    assert!(
+        refused.contains(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        "{refused}"
+    );
+
+    let other = [
+        // A key whose name only starts like the backed-up one.
+        power_export_and(
+            "[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\PowerX]\r\n",
+        ),
+        // The key itself, deleted.
+        power_export_and(
+            "[-HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power]\r\n",
+        ),
+        // A key line after a lone CR, or indented.
+        utf16(&format!(
+            "{}\r[HKEY_LOCAL_MACHINE\\SOFTWARE\\X]\r\n",
+            text_of(POWER_EXPORT).trim_end()
+        )),
+        power_export_and("  [HKEY_LOCAL_MACHINE\\SOFTWARE\\X]\r\n"),
+        // The same key under another of its names.
+        utf16(&text_of(POWER_EXPORT).replace("CurrentControlSet", "ControlSet001")),
+    ];
+    for export in other {
+        assert!(
+            check_contents(&export, POWER_KEY).is_err(),
+            "{}",
+            text_of(&export)
+                .lines()
+                .filter(|line| line.contains('['))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+}
+
+#[test]
+fn only_what_reg_export_writes_is_importable() {
+    let text = text_of(POWER_EXPORT);
+    let not_exports = [
+        // UTF-8 without a byte order mark, and UTF-16 cut in a character.
+        text.as_bytes().to_vec(),
+        POWER_EXPORT[..POWER_EXPORT.len() - 1].to_vec(),
+        // Another first line.
+        utf16(&text.replacen(REG_EXPORT_SIGNATURE, "", 1)),
+        utf16(&text.replacen(REG_EXPORT_SIGNATURE, "REGEDIT4", 1)),
+        // A value before the first key, and a NUL character.
+        utf16(&text.replacen("\r\n\r\n[", "\r\n\r\n\"x\"=dword:00000001\r\n[", 1)),
+        utf16(&text.replacen("\"AcPolicy\"", "\"Ac\0Policy\"", 1)),
+    ];
+    for export in not_exports {
+        assert!(check_contents(&export, POWER_KEY).is_err());
+    }
+    // A record that names a whole root key allows nothing.
+    assert!(check_contents(POWER_EXPORT, "HKLM").is_err());
+}
+
+/// `reg export` writing `export` to the file it names, and `reg import`.
+fn reg(export: &[u8]) -> MockCommandRunner {
+    let runner = MockCommandRunner::new();
+    runner.add_written_file("reg.exe export", 2, export);
+    runner.add_response("reg.exe export", CmdOutput::ok(""));
+    runner.add_response("reg.exe import", CmdOutput::ok(""));
+    runner
+}
+
+fn imported(runner: &MockCommandRunner) -> bool {
+    runner
+        .executed()
+        .iter()
+        .any(|c| c.starts_with("reg.exe import"))
+}
+
+/// Where Windows has `path`, which is what `reg import` is given.
+fn resolved(path: &str) -> String {
+    acl::plain(&std::fs::canonicalize(path).unwrap())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[tokio::test]
+async fn a_backup_is_anchored_listed_and_imported() {
+    let dir = TempDir::new("anchored");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = reg(POWER_EXPORT);
+
+    let record = mgr
+        .export_key_with(&runner, POWER_KEY, "Before turning Fast Startup off")
+        .await
+        .unwrap();
+    assert_eq!(record.key_path, POWER_KEY);
+    assert_eq!(std::fs::read(&record.file_path).unwrap(), POWER_EXPORT);
+    // Read from the anchors, as the next start of the window reads them.
+    assert_eq!(
+        RegBackupManager::with_dir(dir.path.clone()).list_backups(),
+        std::slice::from_ref(&record)
+    );
+
+    mgr.restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.executed().last(),
+        Some(&format!("reg.exe import {}", resolved(&record.file_path)))
+    );
+}
+
+/// #252: two dead entries in the same Run key are repaired within the
+/// same second, each after an export of the key. Both backups are kept,
+/// under their own names, and both can be rolled back.
+#[tokio::test]
+async fn a_second_backup_of_the_same_key_does_not_replace_the_first() {
+    let dir = TempDir::new("same_second");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = reg(POWER_EXPORT);
+    let first = mgr
+        .export_key_with(&runner, POWER_KEY, "before the first repair")
+        .await
+        .unwrap();
+    let second = mgr
+        .export_key_with(&runner, POWER_KEY, "before the second repair")
+        .await
+        .unwrap();
+
+    assert_ne!(first.id, second.id);
+    assert!(Path::new(&first.file_path).is_file());
+    assert!(Path::new(&second.file_path).is_file());
+    let listed: Vec<String> = mgr.list_backups().into_iter().map(|r| r.id).collect();
+    assert!(
+        listed.contains(&first.id) && listed.contains(&second.id),
+        "{listed:?}"
+    );
+}
+
+/// The name a backup gets when its second is taken already, whatever the
+/// clock did between the two exports of the test above.
+#[test]
+fn a_name_that_is_taken_gets_a_number() {
+    let dir = TempDir::new("free_name");
+    assert_eq!(free_name(&dir.path, "reg_1_key", "reg"), "reg_1_key.reg");
+    std::fs::write(dir.path.join("reg_1_key.reg"), b"first").unwrap();
+    assert_eq!(free_name(&dir.path, "reg_1_key", "reg"), "reg_1_key_2.reg");
+    std::fs::write(dir.path.join("reg_1_key_2.reg"), b"second").unwrap();
+    assert_eq!(free_name(&dir.path, "reg_1_key", "reg"), "reg_1_key_3.reg");
+
+    // A copy does not replace the one before it either.
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let one = mgr.save_copy("hosts_1.bak", b"one").unwrap();
+    let two = mgr.save_copy("hosts_1.bak", b"two").unwrap();
+    assert_ne!(one, two);
+    assert_eq!(std::fs::read(&one).unwrap(), b"one");
+    assert_eq!(std::fs::read(&two).unwrap(), b"two");
+    assert!(write_new(&one, b"three").is_err());
+    assert_eq!(std::fs::read(&one).unwrap(), b"one");
+}
+
+#[tokio::test]
+async fn a_backup_reg_export_did_not_write_is_not_kept() {
+    let dir = TempDir::new("not_written");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let refused = mgr
+        .export_key_with(
+            &MockCommandRunner::with_default_success(),
+            POWER_KEY,
+            "test",
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.starts_with("The backup was not kept"), "{refused}");
+    assert!(mgr.list_backups().is_empty());
+}
+
+#[tokio::test]
+async fn a_backup_whose_content_changed_is_not_imported() {
+    let dir = TempDir::new("changed");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = reg(POWER_EXPORT);
+    let record = mgr
+        .export_key_with(&runner, POWER_KEY, "Before turning Fast Startup off")
+        .await
+        .unwrap();
+
+    // Fast Startup on again: still that key alone, which the content
+    // check lets through.
+    let changed = utf16(&text_of(POWER_EXPORT).replace(
+        "\"HiberbootEnabled\"=dword:00000000",
+        "\"HiberbootEnabled\"=dword:00000001",
+    ));
+    assert_eq!(check_contents(&changed, POWER_KEY), Ok(()));
+    std::fs::write(&record.file_path, changed).unwrap();
+
+    let refused = mgr
+        .restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("content has changed"), "{refused}");
+    assert!(!imported(&runner));
+}
+
+#[tokio::test]
+async fn a_backup_without_an_anchor_is_not_imported() {
+    let dir = TempDir::new("unanchored");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = reg(POWER_EXPORT);
+
+    // A good export WinMedic did not write.
+    let stray = dir.path.join("reg_20261009_120000_stray.reg");
+    std::fs::write(&stray, POWER_EXPORT).unwrap();
+    let refused = mgr
+        .restore_key_with(&runner, &stray.to_string_lossy())
+        .await
+        .unwrap_err();
+    assert!(refused.contains("has no anchor"), "{refused}");
+
+    // One it wrote, whose anchor is gone.
+    let record = mgr
+        .export_key_with(&runner, POWER_KEY, "test")
+        .await
+        .unwrap();
+    mgr.create_anchors()
+        .unwrap()
+        .delete_subkey(&record.id)
+        .unwrap();
+    let refused = mgr
+        .restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("has no anchor"), "{refused}");
+    assert!(mgr.list_backups().is_empty());
+    assert!(!imported(&runner));
+}
+
+/// The content check reads the key from the anchor, not from the file.
+#[tokio::test]
+async fn a_backup_may_only_write_the_key_its_anchor_names() {
+    let dir = TempDir::new("other_key");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = reg(POWER_EXPORT);
+    let record = mgr
+        .export_key_with(
+            &runner,
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+            "test",
+        )
+        .await
+        .unwrap();
+
+    let refused = mgr
+        .restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("Session Manager\\Power, which is neither"),
+        "{refused}"
+    );
+    assert!(!imported(&runner));
+}
+
+/// What `reg export` writes for a value whose data holds a line break and
+/// a key line: anchored as written, and still not imported.
+#[tokio::test]
+async fn the_content_check_still_guards_an_anchored_backup() {
+    let dir = TempDir::new("injected");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = reg(&power_export_and(
+        "[HKEY_LOCAL_MACHINE\\SOFTWARE\\X]\r\n\"x\"=dword:00000001\r\n",
+    ));
+    let record = mgr
+        .export_key_with(&runner, POWER_KEY, "test")
+        .await
+        .unwrap();
+
+    let refused = mgr
+        .restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains(r"HKEY_LOCAL_MACHINE\SOFTWARE\X"),
+        "{refused}"
+    );
+    assert!(!imported(&runner));
+}
+
+#[tokio::test]
+async fn only_a_file_in_the_backup_folder_is_imported() {
+    let dir = TempDir::new("elsewhere");
+    let mgr = RegBackupManager::with_dir(dir.path.join("backups"));
+    let runner = reg(POWER_EXPORT);
+    let record = mgr
+        .export_key_with(&runner, POWER_KEY, "test")
+        .await
+        .unwrap();
+
+    // The same file under the same name, beside the folder.
+    let beside = dir.path.join(&record.id);
+    std::fs::copy(&record.file_path, &beside).unwrap();
+    let sneaky = dir.path.join("backups").join("..").join(&record.id);
+    for path in [&beside, &sneaky] {
+        let refused = mgr
+            .restore_key_with(&runner, &path.to_string_lossy())
+            .await
+            .unwrap_err();
+        assert!(refused.contains("it is not in"), "{refused}");
+    }
+    assert!(!imported(&runner));
+}
+
+/// `reg.exe` that writes `export` like `reg export`, and that, while it
+/// runs, tries what someone else could do to the file and its folder.
+/// What worked is kept in `worked`.
+struct Meddling {
+    export: Vec<u8>,
+    worked: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl CommandRunner for Meddling {
+    async fn run(&self, _: &str, args: &[&str], _: Duration) -> Result<CmdOutput, String> {
+        let (file, attempts): (&Path, &[&str]) = match args {
+            ["export", _, file, ..] => {
+                std::fs::write(file, &self.export).unwrap();
+                // Nothing holds the new file yet; the folder is held.
+                (Path::new(file), &["rename the folder"])
+            }
+            ["import", file] => (
+                Path::new(file),
+                &["write", "delete", "rename", "rename the folder"],
+            ),
+            _ => return Err(format!("not reg export or import: {args:?}")),
+        };
+        let folder = file.parent().unwrap();
+        for attempt in attempts {
+            let result = match *attempt {
+                "write" => std::fs::OpenOptions::new().write(true).open(file).map(drop),
+                "delete" => std::fs::remove_file(file),
+                "rename" => std::fs::rename(file, file.with_extension("moved")),
+                _ => std::fs::rename(folder, folder.with_extension("moved")),
+            };
+            if result.is_ok() {
+                self.worked
+                    .lock()
+                    .unwrap()
+                    .push(format!("{attempt} during {}", args[0]));
+            }
+        }
+        Ok(CmdOutput::ok(""))
+    }
+
+    async fn run_streaming(
+        &self,
+        program: &str,
+        args: &[&str],
+        _: Option<tokio::sync::mpsc::Sender<String>>,
+        timeout: Duration,
+    ) -> Result<CmdOutput, String> {
+        self.run(program, args, timeout).await
+    }
+}
+
+#[tokio::test]
+async fn the_backup_and_its_folder_stay_put_while_reg_runs() {
+    let dir = TempDir::new("held");
+    let mgr = RegBackupManager::with_dir(dir.path.join("backups"));
+    let meddling = Meddling {
+        export: POWER_EXPORT.to_vec(),
+        worked: Mutex::new(Vec::new()),
+    };
+
+    let record = mgr
+        .export_key_with(&meddling, POWER_KEY, "test")
+        .await
+        .unwrap();
+    mgr.restore_key_with(&meddling, &record.file_path)
+        .await
+        .unwrap();
+
+    assert_eq!(meddling.worked.lock().unwrap().as_slice(), &[] as &[String]);
+    assert_eq!(std::fs::read(&record.file_path).unwrap(), POWER_EXPORT);
+}
+
+/// `C:\` and the temp folder let the account running the tests do
+/// anything, so the checks the real folder gets turn this one down:
+/// nothing is written into it.
+#[tokio::test]
+async fn a_folder_others_can_change_is_not_written_into() {
+    let dir = TempDir::new("checked");
+    let mgr = RegBackupManager::checked_at(dir.path.clone());
+    let runner = reg(POWER_EXPORT);
+
+    let refused = mgr
+        .export_key_with(&runner, POWER_KEY, "test")
+        .await
+        .unwrap_err();
+    assert!(refused.contains("cannot be used"), "{refused}");
+    assert!(refused.contains("delete that folder"), "{refused}");
+    assert!(mgr.save_copy("hosts_20261009_120000.bak", b"x").is_err());
+    assert!(runner.executed().is_empty());
+    assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_backup_folder_that_is_a_link_is_not_used() {
+    use std::os::windows::process::CommandExt;
+
+    let dir = TempDir::new("junction");
+    let target = dir.path.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = dir.path.join("backups");
+    let made =
+        std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let mgr = RegBackupManager::with_dir(link.clone());
+    let runner = reg(POWER_EXPORT);
+    let refused = mgr
+        .export_key_with(&runner, POWER_KEY, "test")
+        .await
+        .unwrap_err();
+    assert!(refused.contains("is a link"), "{refused}");
+    assert!(runner.executed().is_empty());
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    // The junction itself, not what it points at.
+    std::fs::remove_dir(&link).unwrap();
+}
+
+/// Every key in a hive file lets Everyone change it, so the checks the
+/// real anchors get turn this one down.
+#[tokio::test]
+async fn an_anchor_others_can_change_is_not_trusted() {
+    let dir = TempDir::new("anchor_rights");
+    let runner = reg(POWER_EXPORT);
+    let record = RegBackupManager::with_dir(dir.path.clone())
+        .export_key_with(&runner, POWER_KEY, "test")
+        .await
+        .unwrap();
+    let mgr = RegBackupManager::checked_at(dir.path.clone());
+
+    let refused = mgr
+        .restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("can change its anchor"), "{refused}");
+    assert!(!imported(&runner));
+}
+
+#[test]
+fn backups_are_listed_oldest_first() {
+    let dir = TempDir::new("order");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let record = |id: &str, timestamp: &str| BackupRecord {
+        id: id.to_string(),
+        timestamp: timestamp.to_string(),
+        description: format!("backup {id}"),
+        key_path: POWER_KEY.to_string(),
+        file_path: dir.path.join(id).to_string_lossy().into_owned(),
+    };
+    let records = [
+        record("reg_b.reg", "2026-10-09 08:00:00"),
+        record("reg_c.reg", "2026-10-08 12:00:00"),
+        record("reg_a.reg", "2026-10-09 08:00:00"),
+    ];
+    for record in &records {
+        mgr.anchor(record, &sha256(POWER_EXPORT)).unwrap();
+    }
+
+    let ids: Vec<String> = mgr.list_backups().into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["reg_c.reg", "reg_a.reg", "reg_b.reg"]);
+}
+
+#[test]
+fn only_the_real_folder_is_checked_and_anchored_in_hklm() {
+    let real = default_backup_dir();
+    assert!(real.is_absolute(), "{}", real.display());
+    assert!(real.ends_with(r"WinMedic\backups"), "{}", real.display());
+    let mgr = RegBackupManager::new();
+    assert!(mgr.checked);
+    assert_eq!(mgr.hive, None);
+
+    let test = RegBackupManager::with_dir(std::env::temp_dir());
+    assert!(!test.checked);
+    assert_eq!(test.hive, Some(std::env::temp_dir().join(HIVE_FILE)));
+}
+
+#[test]
+fn a_test_cannot_reach_the_real_anchors() {
+    let mgr = RegBackupManager::new();
+    assert!(mgr.create_anchors().is_err());
+    assert!(mgr.open_anchors().unwrap().is_none());
+}
+
+#[test]
+fn building_a_manager_creates_no_folder() {
+    let dir = std::env::temp_dir().join(format!(
+        "winmedic_regbackup_not_created_{}",
+        std::process::id()
+    ));
+    let mgr = RegBackupManager::with_dir(dir.join("backups"));
+    assert!(mgr.list_backups().is_empty());
+    assert!(!dir.exists());
+}
+
+/// `reg query` of the Fast Startup key on Windows 11, the key the export
+/// above was taken of.
+const POWER_QUERY: &[u8] =
+    include_bytes!("../../tests/fixtures/console/reg_query_session_manager_power.bin");
+
+#[test]
+fn a_number_is_written_as_reg_export_writes_it() {
+    let export = text_of(POWER_EXPORT);
+    let keys = registry::parse_reg_query(&crate::utils::decode::decode_output(POWER_QUERY));
+    // Values both captures agree on; the boot times changed in between.
+    for name in [
+        "HBFlagsSwitch",
+        "HiberbootEnabled",
+        "SleepStudyDeviceAccountingLevel",
+        "WatchdogResumeTimeout",
+        "WatchdogSleepTimeout",
+        "TotalResumeTime",
+    ] {
+        let value = registry::find(&keys, POWER_KEY, name).unwrap();
+        let written = text_of(&dword_export(POWER_KEY, value).unwrap());
+        let mut lines = written.lines().filter(|line| !line.is_empty());
+        assert_eq!(lines.next(), Some(REG_EXPORT_SIGNATURE));
+        for line in lines {
+            assert!(export.lines().any(|real| real == line), "{name}: {line}");
+        }
+    }
+}
+
+/// Every kind of value in the two captured exports cuts out as the lines
+/// `reg export` wrote for it, under the key's own line: numbers, a QWORD
+/// and binary values over several lines from the Fast Startup key; from a
+/// graphics card's key strings, an empty one, an expandable one, a name
+/// with a space, and multi-strings of one path and of four.
+#[test]
+fn a_value_is_cut_from_the_export_line_for_line() {
+    let display = [
+        "DriverDesc",
+        "LDA_ChainDescriptor",
+        "AMDKMPFD",
+        "Adaptive De-interlacing",
+        "OpenGLDriverName",
+        "OpenGLDriverNameWow",
+        "UserModeDriverName",
+    ];
+    let power = [
+        "AcPolicy",
+        "HiberbootEnabled",
+        "KernelPagesWritten",
+        "SystemPowerPolicy",
+    ];
+    for (export, key, names) in [
+        (POWER_EXPORT, POWER_KEY, &power[..]),
+        (DISPLAY_EXPORT, DISPLAY_KEY, &display[..]),
+    ] {
+        let text = text_of(export);
+        let header = text
+            .split("\r\n")
+            .find(|line| line.starts_with('['))
+            .unwrap();
+        for name in names {
+            let cut = cut_value(export, key, name).unwrap();
+            assert_eq!(
+                text_of(&cut),
+                format!(
+                    "{REG_EXPORT_SIGNATURE}\r\n\r\n{header}\r\n{}\r\n\r\n",
+                    value_lines(&text, name)
+                ),
+                "{name}"
+            );
+            assert_eq!(check_contents(&cut, key), Ok(()), "{name}");
+        }
+    }
+    // As in the registry, a value's name is the same in any case.
+    assert!(cut_value(POWER_EXPORT, POWER_KEY, "hiberbootenabled").is_ok());
+}
+
+#[test]
+fn only_a_value_of_the_key_itself_is_cut() {
+    let below = power_export_and(
+        "[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\\PowerSettings]\r\n\"Extra\"=dword:00000001\r\n\r\n",
+    );
+    assert!(cut_value(&below, POWER_KEY, "Extra").is_err());
+    assert!(cut_value(&below, &format!("{POWER_KEY}\\PowerSettings"), "Extra").is_ok());
+    assert!(cut_value(POWER_EXPORT, POWER_KEY, "NoSuchValue").is_err());
+    // The graphics card's first subkey, as captured.
+    assert!(cut_value(DISPLAY_EXPORT, DISPLAY_KEY, "KMD_ACR_State").is_err());
+    assert!(
+        cut_value(
+            DISPLAY_EXPORT,
+            &format!("{DISPLAY_KEY}\\ACR"),
+            "KMD_ACR_State"
+        )
+        .is_ok()
+    );
+}
+
+/// What the tests of other modules build a changed graphics card's export
+/// with writes a multi-string as `reg export` wrote the captured ones.
+#[test]
+fn a_path_is_written_as_reg_export_writes_it() {
+    let text = text_of(DISPLAY_EXPORT);
+    for (name, path) in [("OpenGLDriverName", ICD), ("OpenGLDriverNameWow", ICD_WOW)] {
+        assert_eq!(
+            hex7_lines(&format!("\"{name}\"=hex(7):"), path),
+            value_lines(&text, name)
+        );
+        assert_eq!(with_path(DISPLAY_EXPORT, name, path), DISPLAY_EXPORT);
+    }
+    let elsewhere = with_path(DISPLAY_EXPORT, "OpenGLDriverName", r"C:\x\atig6pxx.dll");
+    assert_eq!(
+        text_of(&cut_value(&elsewhere, DISPLAY_KEY, "OpenGLDriverName").unwrap()),
+        format!(
+            "{REG_EXPORT_SIGNATURE}\r\n\r\n[{}]\r\n\"OpenGLDriverName\"=hex(7):43,00,3a,00,5c,00,78,00,5c,00,61,00,74,00,69,00,67,\\\r\n  00,36,00,70,00,78,00,78,00,2e,00,64,00,6c,00,6c,00,00,00,00,00\r\n\r\n",
+            registry::expand_hive(DISPLAY_KEY)
+        )
+    );
+}
+
+#[test]
+fn a_value_the_export_did_not_write_whole_is_not_cut() {
+    for broken in [
+        // A string broken by a line break inside it.
+        "\"Text\"=\"C:\\\\a\r\nb\"\r\n",
+        // A string whose last quote is escaped, so it is not closed.
+        "\"Text\"=\"C:\\\\a\\\"\r\n",
+        // Binary data that says it goes on, and does not.
+        "\"Text\"=hex(7):43,00,\\\r\n\r\n",
+    ] {
+        let export = power_export_and(broken);
+        assert!(cut_value(&export, POWER_KEY, "Text").is_err(), "{broken}");
+    }
+    let closed = power_export_and("\"Text\"=\"C:\\\\a\\\\\"\r\n");
+    assert!(cut_value(&closed, POWER_KEY, "Text").is_ok());
+    assert!(cut_value(b"no UTF-16", POWER_KEY, "AcPolicy").is_err());
+}
+
+/// The OpenGL drivers in the captured graphics card's key.
+const ICD: &str = r"C:\WINDOWS\System32\DriverStore\FileRepository\u0203304.inf_amd64_a6e5a337568ce3f0\B026373\atig6pxx.dll";
+const ICD_WOW: &str = r"C:\WINDOWS\System32\DriverStore\FileRepository\u0203304.inf_amd64_a6e5a337568ce3f0\B026373\atiglpxx.dll";
+
+/// `reg query <DISPLAY_KEY> /v OpenGLDriverName` on Windows 11.
+const ICD_QUERY: &[u8] =
+    include_bytes!("../../tests/fixtures/console/reg_query_display_opengl_driver_name.bin");
+
+/// `reg query ... /v SvcHostSplitThresholdInKB` on Windows 11, with the
+/// value a tuning tool had left on 2026-10-08: 32 GB.
+fn split_threshold_query() -> String {
+    crate::utils::decode::decode_output(include_bytes!(
+        "../../tests/fixtures/console/reg_query_svchost_split_threshold.bin"
+    ))
+    .replace("0x380000", "0x2000000")
+}
+
+const CONTROL_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control";
+
+#[tokio::test]
+async fn a_value_backup_holds_that_value_alone_and_is_imported() {
+    let dir = TempDir::new("value");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = MockCommandRunner::new();
+    runner.add_response(
+        "query HKLM\\SYSTEM\\CurrentControlSet\\Control /v SvcHostSplitThresholdInKB",
+        CmdOutput::ok(split_threshold_query()),
+    );
+    runner.add_response("reg.exe import", CmdOutput::ok(""));
+
+    let record = mgr
+        .export_value_with(
+            &runner,
+            CONTROL_KEY,
+            "SvcHostSplitThresholdInKB",
+            "Before resetting SvcHostSplitThresholdInKB",
+        )
+        .await
+        .unwrap();
+    let bytes = std::fs::read(&record.file_path).unwrap();
+    assert_eq!(
+        text_of(&bytes),
+        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control]\r\n\"SvcHostSplitThresholdInKB\"=dword:02000000\r\n\r\n"
+    );
+    assert_eq!(record.key_path, CONTROL_KEY);
+    assert_eq!(mgr.list_backups(), std::slice::from_ref(&record));
+
+    mgr.restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap();
+    assert!(
+        runner
+            .executed()
+            .contains(&format!("reg.exe import {}", resolved(&record.file_path)))
+    );
+}
+
+/// `reg query <DISPLAY_KEY> /v OpenGLDriverName` as captured, printing
+/// `path` as the value.
+fn icd_query(path: &str) -> CmdOutput {
+    let query = crate::utils::decode::decode_output(ICD_QUERY);
+    assert!(query.contains(ICD));
+    CmdOutput::ok(query.replace(ICD, path))
+}
+
+/// The backup holds the value as `reg export` wrote it, not as `reg
+/// query` printed it: here the console's code page has made a `?` of a
+/// character, which the backup does not put back.
+#[tokio::test]
+async fn a_text_backup_is_the_values_lines_from_reg_export() {
+    let dir = TempDir::new("text_value");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = reg(DISPLAY_EXPORT);
+    runner.add_response(
+        "/v OpenGLDriverName",
+        icd_query(&ICD.replace("B026373", "B0?6373")),
+    );
+
+    let record = mgr
+        .export_value_with(
+            &runner,
+            DISPLAY_KEY,
+            "OpenGLDriverName",
+            "Before pointing the OpenGL driver at the installed one",
+        )
+        .await
+        .unwrap();
+    let bytes = std::fs::read(&record.file_path).unwrap();
+    assert_eq!(
+        text_of(&bytes),
+        format!(
+            "{REG_EXPORT_SIGNATURE}\r\n\r\n[{}]\r\n{}\r\n\r\n",
+            registry::expand_hive(DISPLAY_KEY),
+            value_lines(&text_of(DISPLAY_EXPORT), "OpenGLDriverName")
+        )
+    );
+    assert_eq!(record.key_path, DISPLAY_KEY);
+    assert_eq!(mgr.list_backups(), std::slice::from_ref(&record));
+    let left: Vec<String> = std::fs::read_dir(&dir.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !left.iter().any(|name| name.starts_with("export_")),
+        "the export is deleted: {left:?}"
+    );
+
+    mgr.restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap();
+    assert!(
+        runner
+            .executed()
+            .contains(&format!("reg.exe import {}", resolved(&record.file_path)))
+    );
+}
+
+#[tokio::test]
+async fn no_text_backup_is_kept_when_reg_export_does_not_give_the_value() {
+    let text = text_of(DISPLAY_EXPORT);
+    let without_icd = utf16(&text.replacen(
+        &format!("{}\r\n", value_lines(&text, "OpenGLDriverName")),
+        "",
+        1,
+    ));
+    let refused = CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert");
+    for (case, export, answer) in [
+        ("refused", DISPLAY_EXPORT.to_vec(), refused),
+        ("not in it", without_icd, CmdOutput::ok("")),
+        ("not an export", b"no UTF-16".to_vec(), CmdOutput::ok("")),
+    ] {
+        let dir = TempDir::new("text_refused");
+        let mgr = RegBackupManager::with_dir(dir.path.clone());
+        let runner = MockCommandRunner::new();
+        runner.add_response("/v OpenGLDriverName", icd_query(ICD));
+        runner.add_written_file("reg.exe export", 2, export);
+        runner.add_response("reg.exe export", answer);
+
+        let error = mgr
+            .export_value_with(&runner, DISPLAY_KEY, "OpenGLDriverName", "test")
+            .await
+            .unwrap_err();
+        assert!(error.contains("OpenGLDriverName"), "{case}: {error}");
+        assert!(mgr.list_backups().is_empty(), "{case}");
+        assert_eq!(
+            std::fs::read_dir(&dir.path).unwrap().count(),
+            0,
+            "{case}: no backup kept, and the export deleted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn no_value_backup_is_kept_when_there_is_nothing_to_keep() {
+    let dir = TempDir::new("value_refused");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+    let runner = MockCommandRunner::new();
+    runner.add_response(
+        "/v Missing",
+        CmdOutput::with_output(1, "\r\n\r\n", "FEHLER"),
+    );
+    runner.add_response(
+        "/v Binary",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    Binary    REG_BINARY    0100\r\n\r\n",
+        ),
+    );
+    runner.add_response(
+        "/v Wide",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    Wide    REG_QWORD    0x1\r\n\r\n",
+        ),
+    );
+
+    for name in ["Missing", "Binary", "Wide", "Unanswered"] {
+        let refused = mgr
+            .export_value_with(&runner, CONTROL_KEY, name, "test")
+            .await
+            .unwrap_err();
+        assert!(refused.contains(name), "{refused}");
+    }
+    assert!(mgr.list_backups().is_empty());
+    assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_value_backup_into_a_folder_others_can_change_is_not_kept() {
+    let dir = TempDir::new("value_checked");
+    let mgr = RegBackupManager::checked_at(dir.path.clone());
+    let runner = MockCommandRunner::new();
+    runner.add_response(
+        "/v SvcHostSplitThresholdInKB",
+        CmdOutput::ok(split_threshold_query()),
+    );
+    let refused = mgr
+        .export_value_with(&runner, CONTROL_KEY, "SvcHostSplitThresholdInKB", "test")
+        .await
+        .unwrap_err();
+    assert!(refused.contains("cannot be used"), "{refused}");
+    assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(), 0);
+}
+
+#[test]
+fn sanitize_filename_part_strips_ntfs_illegal_chars_and_caps_length() {
+    let hostile = r#"HKLM\SOFTWARE\Bad:ADS*Name?With"Quotes<And>|Pipe\x07"#;
+    let safe = sanitize_filename_part(hostile, 120);
+    assert!(
+        !safe.contains([':', '*', '?', '"', '<', '>', '|', '\\', '/']),
+        "{safe}"
+    );
+    assert!(safe.chars().all(|c| !c.is_control()), "{safe}");
+
+    let long_a = format!(r"HKLM\SOFTWARE\{}\A", "SubKey_".repeat(45));
+    let long_b = format!(r"HKLM\SOFTWARE\{}\B", "SubKey_".repeat(45));
+    assert!(long_a.len() > 255);
+    let safe_a = sanitize_filename_part(&long_a, 120);
+    let safe_b = sanitize_filename_part(&long_b, 120);
+    assert!(safe_a.len() <= 120, "{}", safe_a.len());
+    assert!(safe_b.len() <= 120, "{}", safe_b.len());
+    assert_ne!(safe_a, safe_b, "distinct long keys must not collide");
+}
+
+#[test]
+fn save_copy_numbers_duplicate_extensionless_names() {
+    let dir = TempDir::new("extensionless_copy");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+
+    let first = mgr.save_copy("hosts", b"first").unwrap();
+    let second = mgr.save_copy("hosts", b"second").unwrap();
+    assert_eq!(first.file_name().unwrap(), "hosts");
+    assert_eq!(second.file_name().unwrap(), "hosts_2");
+    assert_eq!(std::fs::read(&first).unwrap(), b"first");
+    assert_eq!(std::fs::read(&second).unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn export_and_import_propagate_non_zero_exit_failures() {
+    let dir = TempDir::new("reg_nonzero");
+    let mgr = RegBackupManager::with_dir(dir.path.clone());
+
+    // 1. `reg export` fails with non-zero exit code.
+    let fail_export = MockCommandRunner::new();
+    fail_export.add_response("reg.exe", CmdOutput::failed(1, "ERROR: Access is denied."));
+    let err = mgr
+        .export_key_with(&fail_export, r"HKLM\SOFTWARE\WinMedicTest", "desc")
+        .await
+        .unwrap_err();
+    assert!(err.contains("Registry export failed"), "{err}");
+    assert!(mgr.list_backups().is_empty());
+
+    // 2. Successful export followed by `reg import` failing with non-zero exit code.
+    let export_runner = MockCommandRunner::new();
+    let export_bytes = reg_export_bytes(
+        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\WinMedicTest]\r\n\"A\"=dword:00000001\r\n",
+    );
+    export_runner.add_written_file("reg.exe export", 2, export_bytes);
+    export_runner.add_response("reg.exe export", CmdOutput::ok(""));
+    let rec = mgr
+        .export_key_with(&export_runner, r"HKLM\SOFTWARE\WinMedicTest", "desc")
+        .await
+        .unwrap();
+
+    let fail_import = MockCommandRunner::new();
+    fail_import.add_response("reg.exe import", CmdOutput::failed(1, "ERROR: Error accessing the registry."));
+    let import_err = mgr
+        .restore_key_with(&fail_import, &rec.file_path)
+        .await
+        .unwrap_err();
+    assert!(
+        import_err.contains("Registry import failed"),
+        "{import_err}"
+    );
+}

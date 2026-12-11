@@ -672,12 +672,49 @@ impl DiagnosticEngine {
                 .hint("nothing is selected, so no restore point is created")
                 .await;
         } else if options.create_vss {
+            if cancel.is_cancelled() {
+                let _ = event_tx
+                    .send(RepairEvent::RepairsCancelled {
+                        fixed_count: 0,
+                        failed_count: 0,
+                        remaining: pending,
+                    })
+                    .await;
+                self.audit_logger.log(
+                    "FIX",
+                    "engine",
+                    "Repair run",
+                    "WARNING",
+                    &format!("Cancelled before creating restore point ({pending} still open)."),
+                );
+                return (0, 0);
+            }
             let _ = event_tx.send(RepairEvent::VssStarted).await;
             let vss_started = Instant::now();
-            let vss_res = self
-                .restore_point
-                .create("WinMedic Auto-Restore Point (before repairs)")
-                .await;
+            let vss_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                res = self
+                    .restore_point
+                    .create("WinMedic Auto-Restore Point (before repairs)") => Some(res),
+            };
+            let Some(vss_res) = vss_outcome else {
+                let _ = event_tx
+                    .send(RepairEvent::RepairsCancelled {
+                        fixed_count: 0,
+                        failed_count: 0,
+                        remaining: pending,
+                    })
+                    .await;
+                self.audit_logger.log(
+                    "FIX",
+                    "engine",
+                    "Repair run",
+                    "WARNING",
+                    &format!("Cancelled while creating restore point ({pending} still open)."),
+                );
+                return (0, 0);
+            };
             let vss_took = vss_started.elapsed();
             run_trace
                 .time(format!("restore point took {:.2?}", vss_took))
@@ -802,11 +839,16 @@ impl DiagnosticEngine {
 
             let mod_opt = self.modules.iter().find(|m| m.id() == issue.module_id);
             let Some(module) = mod_opt else {
+                let err_msg = "Module not found".to_string();
+                let err_result = Err(err_msg.clone());
+                issue.record_repair(&err_result);
                 failed_count += 1;
+                self.audit_logger
+                    .log("FIX", &issue.module_id, &issue.title, "FAILED", &err_msg);
                 let _ = event_tx
                     .send(RepairEvent::FixFinished {
                         issue_id: issue.id.clone(),
-                        result: Err("Module not found".to_string()),
+                        result: err_result,
                     })
                     .await;
                 continue;
@@ -1747,6 +1789,106 @@ mod tests {
             }
         }
         assert_eq!(cancelled_remaining, Some(2));
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_repairs_with_create_vss_stop_before_and_during_vss() {
+        // 1. Pre-cancelled before VSS starts: never enters VSS.
+        let engine = DiagnosticEngine::new(&AppConfig::default())
+            .with_restore_points(RestorePointService::pending());
+        let mut issues = sample_issues();
+        let (tx, mut rx) = channel::<RepairEvent>(100);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let options = RepairOptions {
+            create_vss: true,
+            dry_run: false,
+            verbose_logging: false,
+        };
+        let (fixed, failed) = engine.run_repairs(&mut issues, options, tx, cancel).await;
+        assert_eq!((fixed, failed), (0, 0));
+        let mut saw_vss = false;
+        let mut cancelled_remaining = None;
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                RepairEvent::VssStarted => saw_vss = true,
+                RepairEvent::RepairsCancelled { remaining, .. } => {
+                    cancelled_remaining = Some(remaining)
+                }
+                _ => {}
+            }
+        }
+        assert!(!saw_vss, "pre-cancelled run must not start VSS");
+        assert_eq!(cancelled_remaining, Some(2));
+
+        // 2. Cancelled mid-VSS: aborts waiting on slow VSS and emits RepairsCancelled.
+        let (tx2, mut rx2) = channel::<RepairEvent>(100);
+        let cancel2 = CancellationToken::new();
+        let trigger = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+        let (fixed2, failed2) = engine
+            .run_repairs(&mut issues, options, tx2, cancel2)
+            .await;
+        assert_eq!((fixed2, failed2), (0, 0));
+        let mut saw_vss2 = false;
+        let mut cancelled_remaining2 = None;
+        while let Ok(evt) = rx2.try_recv() {
+            match evt {
+                RepairEvent::VssStarted => saw_vss2 = true,
+                RepairEvent::RepairsCancelled { remaining, .. } => {
+                    cancelled_remaining2 = Some(remaining)
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_vss2);
+        assert_eq!(cancelled_remaining2, Some(2));
+    }
+
+    #[tokio::test]
+    async fn test_unknown_module_records_fix_error_and_audit_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "winmedic_runner_unknown_mod_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLogger::with_dir_and_size(dir.clone(), 1024 * 1024);
+        let engine = DiagnosticEngine::new(&AppConfig::default()).with_audit_log(audit.clone());
+
+        let mut issues = vec![Issue::new(
+            "ghost_issue",
+            "no_such_module",
+            "Ghost issue",
+            "Ghost",
+            Severity::Warning,
+            RiskScore::Low,
+            "Desc",
+            "Tech",
+            "Fix",
+            vec![],
+        )];
+        let (tx, _rx) = channel::<RepairEvent>(32);
+        let options = RepairOptions {
+            create_vss: false,
+            dry_run: false,
+            verbose_logging: false,
+        };
+        let (fixed, failed) = engine
+            .run_repairs(&mut issues, options, tx, CancellationToken::new())
+            .await;
+
+        assert_eq!((fixed, failed), (0, 1));
+        assert_eq!(issues[0].fix_error.as_deref(), Some("Module not found"));
+        let history = audit.get_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "FAILED");
+        assert_eq!(history[0].module_id, "no_such_module");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
