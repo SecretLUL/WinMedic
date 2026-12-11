@@ -5,7 +5,7 @@
 //! by hand afterwards:
 //!
 //! 1. The click only notes the wish ([`request`]) and closes the window, so
-//!    the window ends the way it always does: eframe saves its position, and
+//!    the window ends the way it always does: it persists its geometry, and
 //!    services a cancelled repair left stopped are started again.
 //! 2. `main` then calls [`remove_this_installation`]. It deletes the
 //!    background scan task, the two folders WinMedic keeps and its registry
@@ -107,6 +107,9 @@ impl Removal {
             .map_err(|e| format!("could not work out where winmedic.exe is: {e}"))?;
         let folders = [
             AppConfig::config_path().parent().map(Path::to_path_buf),
+            crate::gui::window::geometry_path()
+                .parent()
+                .map(Path::to_path_buf),
             dirs::data_dir().map(|dir| dir.join(OWN_FOLDER)),
             reg_backup::default_backup_dir()
                 .parent()
@@ -749,6 +752,42 @@ mod tests {
         assert!(!roaming.exists());
         assert!(dir.path.join(r"Roaming\keep.txt").exists());
         assert!(exe.exists(), "the folders' step deleted the program");
+    }
+
+    #[test]
+    fn removes_both_legacy_app_ron_and_window_geometry_json() {
+        let dir = TempDir::new("geometry_cleanup");
+        let exe = dir.file("winmedic.exe");
+        let legacy_data_ron = dir.file(r"Roaming\WinMedic\data\app.ron");
+        let legacy_root_ron = dir.file(r"Roaming\WinMedic\app.ron");
+        let geometry_json = dir.file(&format!(
+            r"Roaming\WinMedic\{}",
+            crate::gui::window::GEOMETRY_FILE_NAME
+        ));
+        let config_json = dir.file(r"Roaming\WinMedic\config.json");
+        let bystander = dir.file(r"Roaming\keep.txt");
+        let roaming = dir.path.join(r"Roaming\WinMedic");
+
+        assert!(legacy_data_ron.exists());
+        assert!(legacy_root_ron.exists());
+        assert!(geometry_json.exists());
+
+        let removal = Removal::of(&exe, vec![roaming.clone()], 1, None).unwrap();
+        removal.delete_folders().unwrap();
+
+        assert!(
+            !legacy_data_ron.exists(),
+            "legacy data/app.ron was left behind"
+        );
+        assert!(!legacy_root_ron.exists(), "legacy app.ron was left behind");
+        assert!(
+            !geometry_json.exists(),
+            "new window_geometry.json was left behind"
+        );
+        assert!(!config_json.exists());
+        assert!(!roaming.exists());
+        assert!(bystander.exists());
+        assert!(exe.exists());
     }
 
     /// `%APPDATA%\WinMedic` can be written by any program of the user. A
