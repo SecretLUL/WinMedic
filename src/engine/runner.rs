@@ -1655,7 +1655,9 @@ mod tests {
         let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok(
             "Takes effect after a restart.",
         )))]);
-        let mut issues = vec![answered_issue().with_requires_reboot(true)];
+        let mut issue = answered_issue().with_requires_reboot(true);
+        issue.is_selected = true;
+        let mut issues = vec![issue];
         let (tx, _rx) = channel::<RepairEvent>(100);
 
         let (fixed, failed) = engine
@@ -1727,6 +1729,7 @@ mod tests {
             .with_audit_log(logger.clone());
         let mut issues = vec![Issue {
             module_id: "finds_nothing".to_string(),
+            is_selected: true,
             ..answered_issue().with_requires_reboot(true)
         }];
         let (tx, mut rx) = channel::<RepairEvent>(100);

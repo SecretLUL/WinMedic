@@ -459,9 +459,10 @@ mod tests {
 
     #[test]
     fn a_ticked_repair_that_needs_a_restart_says_so() {
-        let app = app_with(vec![
-            issue("pagefile_disabled", Severity::Critical).with_requires_reboot(true),
-        ]);
+        let mut rebooting =
+            issue("pagefile_disabled", Severity::Critical).with_requires_reboot(true);
+        rebooting.is_selected = true;
+        let app = app_with(vec![rebooting]);
         let preview = app.repair_preview();
         assert!(preview.needs_restart);
         assert_eq!(preview.benefits, vec![Benefit::Memory]);

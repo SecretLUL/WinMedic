@@ -1795,20 +1795,28 @@ mod tests {
     #[tokio::test]
     async fn a_new_scan_keeps_what_was_unticked_and_why_a_repair_failed() {
         let mut unticked = dirty_bit();
+        unticked.requires_reboot = false;
         unticked.is_selected = false;
         let mut failed = dirty_bit();
         failed.id = "storage_temp".to_string();
+        failed.requires_reboot = false;
+        failed.is_selected = true;
         failed.fix_error = Some("access denied".to_string());
         let mut app = App::new();
         app.issues = vec![unticked, failed];
         let (mut app, tx) = scanning_again(app);
+        let mut fresh_unticked = dirty_bit();
+        fresh_unticked.requires_reboot = false;
+        fresh_unticked.is_selected = true;
         let mut fresh_failed = dirty_bit();
         fresh_failed.id = "storage_temp".to_string();
+        fresh_failed.requires_reboot = false;
+        fresh_failed.is_selected = true;
 
         finish(
             &mut app,
             &tx,
-            vec![("storage", vec![dirty_bit(), fresh_failed])],
+            vec![("storage", vec![fresh_unticked, fresh_failed])],
         )
         .await;
 
