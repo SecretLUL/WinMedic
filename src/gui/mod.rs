@@ -2008,7 +2008,7 @@ mod tests {
             "2 problems found",
             "Health 60 / 100",
             "What Repair does",
-            "Frees about 7.0 GB of disk space",
+            "Frees about 7.00 GB of disk space",
             "The internet connection is repaired",
             "Health goes up to about 100 / 100",
             "Repair 2 problems",
@@ -2246,7 +2246,7 @@ mod tests {
         assert!(harness.query_by_label("Repair 1 problem").is_some());
         assert!(
             harness
-                .query_by_label("Frees about 7.0 GB of disk space")
+                .query_by_label("Frees about 7.00 GB of disk space")
                 .is_none(),
             "an unticked cleanup frees nothing"
         );
@@ -3047,7 +3047,7 @@ mod tests {
     fn esc_closes_a_dialog_whose_field_has_the_caret() {
         let mut app = scanned_app();
         app.active_tab = TAB_SETTINGS;
-        app.selected_setting_index = 4;
+        app.select_setting(crate::config::SettingId::TempCleanThresholdMb);
         app.open_setting_input();
         let mut harness = window_with_keys(app);
         assert!(harness.state().setting_input.is_some());
@@ -3063,7 +3063,7 @@ mod tests {
     fn enter_opens_the_number_dialog_and_a_second_enter_saves_it() {
         let mut app = scanned_app();
         app.active_tab = TAB_SETTINGS;
-        app.selected_setting_index = 4;
+        app.select_setting(crate::config::SettingId::TempCleanThresholdMb);
         let mut harness = window_with_keys(app);
 
         harness.key_press(egui::Key::Enter);
@@ -3170,7 +3170,7 @@ mod tests {
     fn the_settings_turn_to_the_row_the_keyboard_moved_to() {
         let mut app = scanned_app();
         app.active_tab = TAB_SETTINGS;
-        app.selected_setting_index = 0;
+        app.select_setting(crate::config::SettingId::CreateVssBeforeRepair);
         let mut harness = window_with_keys_at(app, window::MIN_SIZE);
         let in_window = |rect: egui::Rect| rect.top() >= 0.0 && rect.bottom() <= window::MIN_SIZE.y;
 

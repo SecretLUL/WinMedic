@@ -11,45 +11,23 @@
 
 use super::state::App;
 use crate::engine::issue::{Issue, Severity};
-use crate::engine::runner::DiagnosticEngine;
-
-/// One kind of improvement, in the order Easy mode lists them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Benefit {
-    Updates,
-    SystemFiles,
-    Internet,
-    Devices,
-    OpenGl,
-    WindowsParts,
-    Recovery,
-    Disk,
-    Clock,
-    Leftovers,
-    Memory,
-    FreshStart,
-}
+pub use crate::engine::issue::{RepairBenefit as Benefit, RepairPace as Pace};
+use crate::utils::fs_stats::format_bytes;
 
 impl Benefit {
-    pub fn text(self) -> &'static str {
-        match self {
-            Benefit::Updates => "Windows Update works again",
-            Benefit::SystemFiles => "Damaged Windows files are repaired",
-            Benefit::Internet => "The internet connection is repaired",
-            Benefit::Devices => "Stopped devices are started again",
-            Benefit::OpenGl => "Games and programs that use OpenGL work again",
-            Benefit::WindowsParts => "Switched-off Windows services work again",
-            Benefit::Recovery => "Restore points and recovery work again",
-            Benefit::Disk => "The disk is checked for errors",
-            Benefit::Clock => "The clock is right again",
-            Benefit::Leftovers => "Leftovers of removed programs are gone",
-            Benefit::Memory => "Windows manages its memory itself again",
-            Benefit::FreshStart => "Shutting down starts Windows fresh",
+    /// What repairing `issue` brings that a user would notice, if anything.
+    ///
+    /// Reads the typed [`Issue::benefit`] metadata first, falling back to ID
+    /// matching only for legacy deserialized JSON snapshots saved before
+    /// `benefit` was recorded on findings.
+    pub fn of(issue: &Issue) -> Option<Self> {
+        if let Some(benefit) = issue.benefit {
+            return Some(benefit);
         }
+        Self::legacy_of(issue)
     }
 
-    /// What repairing `issue` brings that a user would notice, if anything.
-    pub fn of(issue: &Issue) -> Option<Self> {
+    fn legacy_of(issue: &Issue) -> Option<Self> {
         let id = issue.id.as_str();
         let service = id.strip_prefix("tweak_svc_");
         Some(match id {
@@ -64,7 +42,8 @@ impl Benefit {
             "tweak_policy_wu_blocked"
             | "tweak_policy_no_auto_update"
             | "tweak_policy_wsus"
-            | "net_winhttp_proxy_dead" => Benefit::Updates,
+            | "net_winhttp_proxy_dead"
+            | "wu_reset_components" => Benefit::Updates,
             _ if id.starts_with("wu_svc_disabled_") => Benefit::Updates,
             _ if matches!(service, Some("usosvc" | "trustedinstaller")) => Benefit::Updates,
             _ if matches!(service, Some("dhcp" | "dnscache" | "nsi" | "wcmsvc")) => {
@@ -72,16 +51,33 @@ impl Benefit {
             }
             _ if service.is_some() => Benefit::WindowsParts,
             "net_dns_failure" | "net_winsock_corrupt" | "net_proxy_active" => Benefit::Internet,
-            _ if id.starts_with("net_no_dhcp_") => Benefit::Internet,
+            _ if id.starts_with("net_no_dhcp_")
+                || id.starts_with("net_adapter_off_")
+                || id.starts_with("net_dns_unreachable_") =>
+            {
+                Benefit::Internet
+            }
             // A missing driver is only looked for again, which promises nothing.
-            _ if id.starts_with("dev_failed_") => Benefit::Devices,
+            _ if id.starts_with("dev_failed_")
+                || id == crate::modules::devices::PRINT_QUEUE_STUCK
+                || id.starts_with("tweak_dev_")
+                || id.starts_with("tweak_drv_") =>
+            {
+                Benefit::Devices
+            }
             _ if id.starts_with(crate::modules::opengl_driver::ID_PREFIX) => Benefit::OpenGl,
             "storage_dirty_bit" => Benefit::Disk,
             "clock_offset" => Benefit::Clock,
-            _ if id.starts_with("reg_orphaned_") || id.starts_with("sched_orphaned_") => {
+            _ if id.starts_with("reg_orphaned_")
+                || id.starts_with("sched_orphaned_")
+                || id.starts_with("sched_winmedic_") =>
+            {
                 Benefit::Leftovers
             }
-            _ if id == "pagefile_disabled" || id.starts_with("pagefile_fixed_size_") => {
+            _ if id == "pagefile_disabled"
+                || id.starts_with("pagefile_fixed_size_")
+                || id == "tweak_svchost_split" =>
+            {
                 Benefit::Memory
             }
             // The same finding is advice only when Fast Startup is already off;
@@ -92,37 +88,15 @@ impl Benefit {
     }
 }
 
-/// About how long a repair run takes, slowest last.
-///
-/// Three steps and no number of minutes, because the tools that take long
-/// take as long as the disk, the damage and the download allow: on one PC
-/// DISM's repair ran for 13 minutes and the component store cleanup between
-/// one and four, while every other repair was done within seconds. SFC and
-/// chkdsk were not measured; they are counted as slow because WinMedic gives
-/// them the same hour ([`crate::modules::SERVICING_TIMEOUT`]). A number that a
-/// run then passes is worse than none, so the slow step names where it starts
-/// and no end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Pace {
-    /// A restore point and repairs of a few seconds each.
-    Quick,
-    /// The component store cleanup.
-    Minutes,
-    /// DISM's repair, SFC or chkdsk.
-    Long,
-}
-
 impl Pace {
-    pub fn text(self) -> &'static str {
-        match self {
-            Pace::Quick => "The repair takes about a minute.",
-            Pace::Minutes => "The repair takes a few minutes.",
-            Pace::Long => "The repair can take 15 minutes or longer.",
-        }
-    }
-
     /// How long repairing `issue` takes.
+    ///
+    /// Reads [`Issue::pace`] first, falling back to ID matching only for legacy
+    /// deserialized JSON snapshots without explicit pace metadata.
     pub fn of(issue: &Issue) -> Self {
+        if let Some(pace) = issue.pace {
+            return pace;
+        }
         match issue.id.as_str() {
             "sys_dism_corrupt" | "sys_sfc_corrupt" | "storage_dirty_bit" => Pace::Long,
             "sys_clean_winsxs" => Pace::Minutes,
@@ -149,27 +123,35 @@ pub struct RepairPreview {
 }
 
 impl RepairPreview {
-    /// "Frees about 9.0 GB of disk space", or nothing when nothing is freed.
+    /// "Frees about 9.00 GB of disk space", or nothing when nothing is freed.
     pub fn space_line(&self) -> Option<String> {
         match (self.freed_bytes, self.frees_unmeasured) {
             (0, false) => None,
             (0, true) => Some("Frees disk space".to_string()),
-            (bytes, false) => Some(format!("Frees about {} of disk space", size(bytes))),
-            (bytes, true) => Some(format!("Frees at least {} of disk space", size(bytes))),
+            (bytes, false) => Some(format!("Frees about {} of disk space", format_bytes(bytes))),
+            (bytes, true) => Some(format!(
+                "Frees at least {} of disk space",
+                format_bytes(bytes)
+            )),
         }
     }
 }
 
-/// Rounded the way a person says it: "9.0 GB", "280 MB".
-fn size(bytes: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let bytes = bytes as f64;
-    if bytes >= GB {
-        format!("{:.1} GB", bytes / GB)
-    } else {
-        format!("{:.0} MB", (bytes / MB).max(1.0))
+/// Health score once every issue scheduled for repair has been fixed,
+/// matching [`crate::engine::runner::DiagnosticEngine::calculate_health_score`]
+/// without cloning `issues`.
+fn health_score_after_repairs(issues: &[Issue]) -> u8 {
+    let mut score: i32 = 100;
+    for issue in issues {
+        if !issue.is_fixed && !issue.will_repair() {
+            match issue.severity {
+                Severity::Critical => score -= 25,
+                Severity::Warning => score -= 10,
+                Severity::Info => score -= 2,
+            }
+        }
     }
+    score.clamp(0, 100) as u8
 }
 
 impl App {
@@ -180,25 +162,15 @@ impl App {
         benefits.sort();
         benefits.dedup();
 
-        let after: Vec<Issue> = self
-            .issues
-            .iter()
-            .map(|issue| {
-                let mut issue = issue.clone();
-                if issue.will_repair() {
-                    issue.is_fixed = true;
-                }
-                issue
-            })
-            .collect();
-
         RepairPreview {
             freed_bytes: planned.iter().filter_map(|i| i.reclaimable_bytes).sum(),
-            // The component store cleanup is the one cleanup DISM cannot size
-            // before it runs.
-            frees_unmeasured: planned.iter().any(|i| i.id == "sys_clean_winsxs"),
+            // Prefer typed `frees_unmeasured`, falling back to legacy ID check
+            // for snapshots saved before the field existed.
+            frees_unmeasured: planned
+                .iter()
+                .any(|i| i.frees_unmeasured || i.id == "sys_clean_winsxs"),
             benefits,
-            health_after: DiagnosticEngine::calculate_health_score(&after),
+            health_after: health_score_after_repairs(&self.issues),
             needs_restart: planned.iter().any(|i| i.requires_reboot),
             pace: planned
                 .iter()
@@ -256,7 +228,7 @@ mod tests {
         assert_eq!(preview.freed_bytes, 9 * GB, "only what Repair would clean");
         assert_eq!(
             preview.space_line().as_deref(),
-            Some("Frees about 9.0 GB of disk space")
+            Some("Frees about 9.00 GB of disk space")
         );
     }
 
@@ -268,7 +240,7 @@ mod tests {
         ]);
         assert_eq!(
             app.repair_preview().space_line().as_deref(),
-            Some("Frees at least 158 MB of disk space")
+            Some("Frees at least 158.0 MB of disk space")
         );
 
         let app = app_with(vec![issue("sys_clean_winsxs", Severity::Warning)]);

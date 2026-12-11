@@ -642,13 +642,13 @@ impl App {
                     }
                 }
                 BackgroundEvent::HelperTaskSynced {
-                    setting_index,
+                    setting_id,
                     requested_enabled,
                     base_message,
                     result,
                 } => {
                     self.finish_helper_task_sync(
-                        setting_index,
+                        setting_id,
                         requested_enabled,
                         base_message,
                         result,
@@ -1251,10 +1251,10 @@ mod tests {
     /// with: the registry backup, the service restarts, the thresholds.
     #[tokio::test]
     async fn a_setting_changed_during_a_run_reaches_the_engine_when_it_ends() {
-        const VERBOSE_LOGGING: usize = 6;
+        use crate::config::SettingId;
 
         let (mut app, tx) = scanning_app();
-        app.selected_setting_index = VERBOSE_LOGGING;
+        app.select_setting(SettingId::VerboseLogging);
         app.toggle_current_setting();
         assert!(app.config.verbose_logging);
         assert!(
@@ -1271,7 +1271,7 @@ mod tests {
         assert!(app.engine.verbose_logging, "after the scan");
 
         let (mut app, tx) = repairing_app(0);
-        app.selected_setting_index = VERBOSE_LOGGING;
+        app.select_setting(SettingId::VerboseLogging);
         app.toggle_current_setting();
         assert!(
             !app.engine.verbose_logging,

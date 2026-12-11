@@ -1,6 +1,6 @@
 use super::BackgroundEvent;
 use super::state::{App, SafetyFocus, SettingInput};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, SettingId};
 use crate::utils::background_task::helper_schedule;
 use std::time::Duration;
 
@@ -55,46 +55,72 @@ impl SettingsPage {
         }
     }
 
-    /// The settings the page shows, top to bottom, by their index in
-    /// [`crate::config::AppConfig::setting_row`].
+    /// The settings the page shows, top to bottom.
     ///
     /// Every page but [`Self::Undo`] has at least one, which is what lets the
     /// page on screen follow from where the keyboard is
     /// ([`App::settings_page`]).
-    pub fn settings(self) -> &'static [usize] {
+    pub fn settings(self) -> &'static [SettingId] {
         match self {
-            Self::Repairs => &[0, 1, 2],
+            Self::Repairs => &[
+                SettingId::CreateVssBeforeRepair,
+                SettingId::AutoBackupRegistry,
+                SettingId::AutoRestartServices,
+            ],
             Self::Undo => &[],
-            Self::Scans => &[4, 5, 7, 8],
-            Self::Logs => &[6],
-            Self::General => &[3, AppConfig::USAGE_DATA_SETTING],
+            Self::Scans => &[
+                SettingId::TempCleanThresholdMb,
+                SettingId::MaxEventLogHours,
+                SettingId::HelperEnabled,
+                SettingId::HelperFrequencyHours,
+            ],
+            Self::Logs => &[SettingId::VerboseLogging],
+            Self::General => &[SettingId::CheckForUpdates, SettingId::ShareUsageData],
         }
     }
 
-    /// The page that shows setting `index`.
-    pub fn of_setting(index: usize) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|page| page.settings().contains(&index))
-            .unwrap_or(Self::Repairs)
+    /// The page that shows setting `id`.
+    pub fn of_setting(id: SettingId) -> Self {
+        match id {
+            SettingId::CreateVssBeforeRepair
+            | SettingId::AutoBackupRegistry
+            | SettingId::AutoRestartServices => Self::Repairs,
+            SettingId::TempCleanThresholdMb
+            | SettingId::MaxEventLogHours
+            | SettingId::HelperEnabled
+            | SettingId::HelperFrequencyHours => Self::Scans,
+            SettingId::VerboseLogging => Self::Logs,
+            SettingId::CheckForUpdates | SettingId::ShareUsageData => Self::General,
+        }
     }
 }
 
 impl App {
+    /// Currently selected setting as a typed [`SettingId`].
+    pub fn selected_setting(&self) -> SettingId {
+        SettingId::from_index(self.selected_setting_index)
+            .unwrap_or(SettingId::CreateVssBeforeRepair)
+    }
+
+    /// Select setting `id` by typed [`SettingId`].
+    pub fn select_setting(&mut self, id: SettingId) {
+        self.selected_setting_index = id.index();
+    }
+
     /// The settings `page` shows in this build: all of
     /// [`SettingsPage::settings`], but the switch for usage data only when
     /// there is somewhere to send it.
-    pub fn settings_on(&self, page: SettingsPage) -> Vec<usize> {
+    pub fn settings_on(&self, page: SettingsPage) -> Vec<SettingId> {
         page.settings()
             .iter()
             .copied()
-            .filter(|index| *index != AppConfig::USAGE_DATA_SETTING || self.offers_usage_data())
+            .filter(|id| *id != SettingId::ShareUsageData || self.offers_usage_data())
             .collect()
     }
 
     /// Every setting in the order the arrow keys walk them: page by page,
     /// top to bottom, which is the order they are drawn in.
-    fn settings_in_order(&self) -> Vec<usize> {
+    fn settings_in_order(&self) -> Vec<SettingId> {
         SettingsPage::ALL
             .into_iter()
             .flat_map(|page| self.settings_on(page))
@@ -110,7 +136,7 @@ impl App {
         if self.backups_focused() {
             SettingsPage::Undo
         } else {
-            SettingsPage::of_setting(self.selected_setting_index)
+            SettingsPage::of_setting(self.selected_setting())
         }
     }
 
@@ -124,7 +150,7 @@ impl App {
         match page.settings().first() {
             Some(&first) => {
                 self.safety_focus = SafetyFocus::Settings;
-                self.selected_setting_index = first;
+                self.select_setting(first);
             }
             None => self.safety_focus = SafetyFocus::Backups,
         }
@@ -161,19 +187,17 @@ impl App {
     /// of a page to the first of the next one, which turns the page.
     fn step_setting(&mut self, by: usize) {
         let order = self.settings_in_order();
-        let at = order
-            .iter()
-            .position(|index| *index == self.selected_setting_index)
-            .unwrap_or(0);
-        self.selected_setting_index = order[(at + by) % order.len()];
+        let current = self.selected_setting();
+        let at = order.iter().position(|id| *id == current).unwrap_or(0);
+        self.select_setting(order[(at + by) % order.len()]);
     }
 
     /// Usage data is switched on by the question's Yes and by nothing
     /// else, so that whoever agrees has read where it goes. Switching it on
     /// here opens that page; switching it off needs no page.
     fn asks_before_sharing(&mut self) -> bool {
-        let asks = self.selected_setting_index == AppConfig::USAGE_DATA_SETTING
-            && !self.config.share_usage_data;
+        let asks =
+            self.selected_setting() == SettingId::ShareUsageData && !self.config.share_usage_data;
         if asks && self.offers_usage_data() {
             self.usage_question = true;
         }
@@ -193,14 +217,14 @@ impl App {
         if self.asks_before_sharing() {
             return;
         }
-        let changed = match self.selected_setting_index {
-            4 | 5 | 8 => self
-                .config
-                .adjust_setting(self.selected_setting_index, true),
-            _ => self.config.toggle_setting(self.selected_setting_index),
+        let id = self.selected_setting();
+        let changed = if id.is_numeric() {
+            self.config.adjust_id(id, true)
+        } else {
+            self.config.toggle_id(id)
         };
         if changed {
-            self.apply_config_change(self.selected_setting_index);
+            self.apply_config_change(id);
         }
     }
 
@@ -208,20 +232,18 @@ impl App {
         if self.asks_before_sharing() {
             return;
         }
-        if self
-            .config
-            .adjust_setting(self.selected_setting_index, increase)
-        {
-            self.apply_config_change(self.selected_setting_index);
+        let id = self.selected_setting();
+        if self.config.adjust_id(id, increase) {
+            self.apply_config_change(id);
         }
     }
 
     /// Open a numeric input modal for threshold settings, or toggle boolean settings.
     pub fn open_setting_input(&mut self) {
-        match self.selected_setting_index {
-            4 => {
+        match self.selected_setting() {
+            SettingId::TempCleanThresholdMb => {
                 self.setting_input = Some(SettingInput {
-                    setting_index: 4,
+                    setting_id: SettingId::TempCleanThresholdMb,
                     setting_name: "Temp file threshold".to_string(),
                     unit: "MB".to_string(),
                     min_value: 0,
@@ -230,9 +252,9 @@ impl App {
                     error_msg: None,
                 });
             }
-            5 => {
+            SettingId::MaxEventLogHours => {
                 self.setting_input = Some(SettingInput {
-                    setting_index: 5,
+                    setting_id: SettingId::MaxEventLogHours,
                     setting_name: "Event log analysis window".to_string(),
                     unit: "Hours (h)".to_string(),
                     min_value: 1,
@@ -241,9 +263,9 @@ impl App {
                     error_msg: None,
                 });
             }
-            8 => {
+            SettingId::HelperFrequencyHours => {
                 self.setting_input = Some(SettingInput {
-                    setting_index: 8,
+                    setting_id: SettingId::HelperFrequencyHours,
                     setting_name: "WinMedicHelper scan frequency".to_string(),
                     unit: "Hours (h)".to_string(),
                     min_value: 1,
@@ -283,7 +305,9 @@ impl App {
             return false;
         }
 
-        if input.setting_index == 8 && helper_schedule(val as u32).is_none() {
+        if input.setting_id == SettingId::HelperFrequencyHours
+            && helper_schedule(val as u32).is_none()
+        {
             input.error_msg = Some(
                 "Task Scheduler repeats every 1-23 hours or every whole number of days (24, 48, 72 ...)."
                     .to_string(),
@@ -291,22 +315,22 @@ impl App {
             return false;
         }
 
-        let idx = input.setting_index;
-        match idx {
-            4 => {
+        let id = input.setting_id;
+        match id {
+            SettingId::TempCleanThresholdMb => {
                 self.config.temp_clean_threshold_mb = val;
             }
-            5 => {
+            SettingId::MaxEventLogHours => {
                 self.config.max_event_log_hours = val as u32;
             }
-            8 => {
+            SettingId::HelperFrequencyHours => {
                 self.config.helper_frequency_hours = val as u32;
             }
             _ => {}
         }
 
         self.setting_input = None;
-        self.apply_config_change(idx);
+        self.apply_config_change(id);
         true
     }
 
@@ -339,10 +363,9 @@ impl App {
         });
     }
 
-    /// Persist the config, bring Windows in line with the setting at `index`,
-    /// and rebuild the engine so modules pick up new thresholds on the next
-    /// scan.
-    fn apply_config_change(&mut self, index: usize) {
+    /// Persist the config, bring Windows in line with `id`, and rebuild the
+    /// engine so modules pick up new thresholds on the next scan.
+    fn apply_config_change(&mut self, id: SettingId) {
         let message = if !self.system_actions.persist_config {
             "Setting changed.".to_string()
         } else {
@@ -355,12 +378,14 @@ impl App {
         // Only the setting that changed is synced. Re-registering the task on
         // every change blocked the window on schtasks and, with no /ST, restarted
         // the helper's schedule each time.
-        let needs_sync = match index {
-            7 => Some((
+        let needs_sync = match id {
+            SettingId::HelperEnabled => Some((
                 self.config.helper_enabled,
                 self.config.helper_frequency_hours,
             )),
-            8 if self.config.helper_enabled => Some((true, self.config.helper_frequency_hours)),
+            SettingId::HelperFrequencyHours if self.config.helper_enabled => {
+                Some((true, self.config.helper_frequency_hours))
+            }
             _ => None,
         };
         if let Some((enabled, frequency_hours)) = needs_sync {
@@ -380,7 +405,7 @@ impl App {
                         Err(_) => Err("background scan task sync timed out".to_string()),
                     };
                     let _ = tx.send(BackgroundEvent::HelperTaskSynced {
-                        setting_index: index,
+                        setting_id: id,
                         requested_enabled: enabled,
                         base_message: message,
                         result,
@@ -388,7 +413,7 @@ impl App {
                 });
             } else {
                 let result = sync(enabled, frequency_hours);
-                self.finish_helper_task_sync(index, enabled, message, result);
+                self.finish_helper_task_sync(id, enabled, message, result);
             }
         } else {
             self.status_message = Some(message);
@@ -412,7 +437,7 @@ impl App {
 
     pub(super) fn finish_helper_task_sync(
         &mut self,
-        index: usize,
+        id: SettingId,
         requested_enabled: bool,
         mut message: String,
         synced: Result<(), String>,
@@ -420,7 +445,11 @@ impl App {
         match synced {
             // A background scan that could not be set up is off, and the
             // setting says so: left on, every start of the window tried again.
-            Err(e) if index == 7 && requested_enabled && self.config.helper_enabled => {
+            Err(e)
+                if id == SettingId::HelperEnabled
+                    && requested_enabled
+                    && self.config.helper_enabled =>
+            {
                 self.config.helper_enabled = false;
                 message = format!("The background scan stays off: {e}");
                 if self.system_actions.persist_config
@@ -468,24 +497,21 @@ mod tests {
     fn setting_navigation_wraps_in_both_directions() {
         let mut app = App::new();
         let order = app.settings_in_order();
-        app.selected_setting_index = order[0];
+        app.select_setting(order[0]);
 
         app.prev_setting();
-        assert_eq!(app.selected_setting_index, *order.last().unwrap());
+        assert_eq!(app.selected_setting(), *order.last().unwrap());
 
         app.next_setting();
-        assert_eq!(app.selected_setting_index, order[0]);
+        assert_eq!(app.selected_setting(), order[0]);
     }
 
     #[test]
     fn every_reachable_index_has_a_label() {
         let mut app = App::new();
         for _ in 0..AppConfig::SETTING_COUNT * 2 {
-            assert!(
-                app.config.setting_row(app.selected_setting_index).is_some(),
-                "index {} has no label",
-                app.selected_setting_index
-            );
+            let (label, _, _) = app.config.describe_id(app.selected_setting());
+            assert!(!label.is_empty());
             app.next_setting();
         }
     }
@@ -496,9 +522,13 @@ mod tests {
     fn every_setting_is_on_exactly_one_page() {
         let mut app = App::new();
         app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
-        let mut order = app.settings_in_order();
+        let mut order: Vec<usize> = app
+            .settings_in_order()
+            .into_iter()
+            .map(SettingId::index)
+            .collect();
         order.sort_unstable();
-        let all: Vec<usize> = (0..AppConfig::SETTING_COUNT).collect();
+        let all: Vec<usize> = SettingId::ALL.into_iter().map(SettingId::index).collect();
         assert_eq!(order, all);
         assert_eq!(App::new().settings_page(), SettingsPage::ALL[0]);
 
@@ -507,7 +537,7 @@ mod tests {
         app.usage_receiver = None;
         let order = app.settings_in_order();
         assert_eq!(order.len(), AppConfig::SETTING_COUNT - 1);
-        assert!(!order.contains(&AppConfig::USAGE_DATA_SETTING));
+        assert!(!order.contains(&SettingId::ShareUsageData));
     }
 
     /// The arrow keys walk the settings as they are drawn, and the page on
@@ -516,14 +546,14 @@ mod tests {
     fn the_page_follows_the_keyboard() {
         let mut app = App::new();
         app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
-        app.selected_setting_index = 0;
+        app.select_setting(SettingId::CreateVssBeforeRepair);
         let mut seen = vec![app.settings_page()];
         for _ in 1..AppConfig::SETTING_COUNT {
             app.next_setting();
             assert!(
                 app.settings_page()
                     .settings()
-                    .contains(&app.selected_setting_index)
+                    .contains(&app.selected_setting())
             );
             if seen.last() != Some(&app.settings_page()) {
                 seen.push(app.settings_page());
@@ -544,7 +574,7 @@ mod tests {
     fn switching_usage_data_on_in_settings_asks_the_question() {
         let mut app = App::new();
         app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
-        app.selected_setting_index = AppConfig::USAGE_DATA_SETTING;
+        app.select_setting(SettingId::ShareUsageData);
 
         app.toggle_current_setting();
         assert!(app.usage_question);
@@ -570,18 +600,15 @@ mod tests {
     #[test]
     fn opening_a_page_takes_the_keyboard_along() {
         let mut app = App::new();
-        app.selected_setting_index = 1;
+        app.select_setting(SettingId::AutoBackupRegistry);
 
         // The page it is on already: the selection stays.
         app.open_settings_page(SettingsPage::Repairs);
-        assert_eq!(app.selected_setting_index, 1);
+        assert_eq!(app.selected_setting(), SettingId::AutoBackupRegistry);
 
         app.open_settings_page(SettingsPage::Scans);
         assert_eq!(app.settings_page(), SettingsPage::Scans);
-        assert_eq!(
-            app.selected_setting_index,
-            SettingsPage::Scans.settings()[0]
-        );
+        assert_eq!(app.selected_setting(), SettingsPage::Scans.settings()[0]);
 
         app.open_settings_page(SettingsPage::Undo);
         assert_eq!(app.settings_page(), SettingsPage::Undo);
@@ -595,7 +622,7 @@ mod tests {
     #[test]
     fn the_pages_are_turned_in_the_order_of_the_list_and_around() {
         let mut app = App::new();
-        app.selected_setting_index = 0;
+        app.select_setting(SettingId::CreateVssBeforeRepair);
         for page in SettingsPage::ALL.into_iter().cycle().skip(1).take(5) {
             app.next_settings_page();
             assert_eq!(app.settings_page(), page);
@@ -610,19 +637,19 @@ mod tests {
         app.config.temp_clean_threshold_mb = 500;
         app.config.max_event_log_hours = 24;
 
-        app.selected_setting_index = 4;
+        app.select_setting(SettingId::TempCleanThresholdMb);
         app.open_setting_input();
 
         assert!(app.setting_input.is_some());
         let input = app.setting_input.as_ref().unwrap();
-        assert_eq!(input.setting_index, 4);
+        assert_eq!(input.setting_id, SettingId::TempCleanThresholdMb);
         assert_eq!(input.setting_name, "Temp file threshold");
         assert_eq!(input.buffer, "500");
 
-        app.selected_setting_index = 5;
+        app.select_setting(SettingId::MaxEventLogHours);
         app.open_setting_input();
         let input5 = app.setting_input.as_ref().unwrap();
-        assert_eq!(input5.setting_index, 5);
+        assert_eq!(input5.setting_id, SettingId::MaxEventLogHours);
         assert_eq!(input5.setting_name, "Event log analysis window");
         assert_eq!(input5.buffer, "24");
     }
@@ -640,7 +667,7 @@ mod tests {
                 Ok(())
             }
         };
-        app.selected_setting_index = 7;
+        app.select_setting(SettingId::HelperEnabled);
 
         app.toggle_current_setting();
 
@@ -658,7 +685,7 @@ mod tests {
         let mut app = App::new();
         app.config.temp_clean_threshold_mb = 500;
         app.config.helper_frequency_hours = 24;
-        app.selected_setting_index = 4;
+        app.select_setting(SettingId::TempCleanThresholdMb);
         app.open_setting_input();
 
         // Valid edit
@@ -670,7 +697,7 @@ mod tests {
         assert_eq!(app.config.temp_clean_threshold_mb, 750);
 
         // Invalid edit: empty
-        app.selected_setting_index = 4;
+        app.select_setting(SettingId::TempCleanThresholdMb);
         app.open_setting_input();
         if let Some(input) = app.setting_input.as_mut() {
             input.buffer = "".to_string();
@@ -683,12 +710,12 @@ mod tests {
         app.cancel_setting_input();
         assert!(app.setting_input.is_none());
 
-        // Test helper frequency setting (index 8)
-        app.selected_setting_index = 8;
+        // Test helper frequency setting
+        app.select_setting(SettingId::HelperFrequencyHours);
         app.open_setting_input();
         assert!(app.setting_input.is_some());
         let input8 = app.setting_input.as_ref().unwrap();
-        assert_eq!(input8.setting_index, 8);
+        assert_eq!(input8.setting_id, SettingId::HelperFrequencyHours);
         assert_eq!(input8.setting_name, "WinMedicHelper scan frequency");
         assert_eq!(input8.buffer, "24");
 
