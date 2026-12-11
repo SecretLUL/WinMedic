@@ -10,6 +10,9 @@ use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use std::time::Duration;
 
+/// Maximum number of log lines projected into the Slint collapsible log drawer.
+const MAX_VISIBLE_LOG_LINES: usize = 500;
+
 pub(super) fn selected_for_repair(app: &App) -> usize {
     app.issues.iter().filter(|i| i.will_repair()).count()
 }
@@ -69,17 +72,48 @@ fn with_gap(findings: String, partly: bool) -> String {
     }
 }
 
+/// Classify a scan or repair log line into a semantic tone for monospace display:
+/// `0 = default`, `1 = green`, `2 = red`, `3 = amber`.
+fn classify_log_tone(line: &str) -> i32 {
+    if line.contains("[X]")
+        || line.contains("[FAIL]")
+        || line.contains("[ERROR]")
+        || line.contains("Failed")
+        || line.contains("Error:")
+        || line.contains("CRITICAL")
+    {
+        2
+    } else if line.contains("[!]")
+        || line.contains("[WARN]")
+        || line.contains("Warning")
+        || line.contains("Skipped")
+        || line.contains("Cancelled")
+        || line.contains("Simulated")
+    {
+        3
+    } else if line.contains("[OK]")
+        || line.contains("Passed")
+        || line.contains("Fixed")
+        || line.contains("repaired")
+        || line.contains("Complete")
+    {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
     let open = app.issues.iter().filter(|i| !i.is_fixed).count();
     let selected = selected_for_repair(app);
+    let scanned = has_scanned(app);
 
     let mut state = HomeState {
         stage: 0,
         headline: "This PC has not been checked yet".into(),
         headline_tone: 0,
-        body_text: "A scan looks for problems with system files, updates, network, storage, \
-                    startup entries and more. It only reads - nothing is changed until you \
-                    choose to repair something."
+        body_text: "A scan checks system files, updates, network, storage, startup entries and \
+                    more. It only reads — nothing is changed until you choose to repair."
             .into(),
         progress_fraction: 0.0,
         progress_indeterminate: false,
@@ -100,11 +134,19 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         is_busy: app.is_busy(),
         failed_notices: ModelRc::default(),
         show_checks: app.scan.is_scanning || app.issues.is_empty(),
-        checks_heading: format!(
-            "What the scan checks ({})",
-            app.scan.module_progress_list.len()
-        )
-        .into(),
+        checks_heading: if app.scan.is_scanning {
+            format!(
+                "Diagnostic progress ({} modules)",
+                app.scan.module_progress_list.len()
+            )
+            .into()
+        } else {
+            format!(
+                "Diagnostic modules ({})",
+                app.scan.module_progress_list.len()
+            )
+            .into()
+        },
         checks: ModelRc::default(),
         log_open,
         log_kind: match log_kind {
@@ -117,10 +159,23 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
     if app.scan.is_scanning {
         state.stage = 1;
         state.headline = "Scanning this PC...".into();
+        state.headline_tone = 4;
         state.body_text = SharedString::new();
         state.progress_fraction = f32::from(app.scan.overall_progress) / 100.0;
         state.progress_indeterminate = app.scan.overall_progress == 0;
+        let done_modules = app
+            .scan
+            .module_progress_list
+            .iter()
+            .filter(|m| m.is_done)
+            .count();
+        let total_modules = app.scan.module_progress_list.len();
         let mut parts = vec![format!("{}% complete", app.scan.overall_progress)];
+        if total_modules > 0 {
+            parts.push(format!(
+                "{done_modules} of {total_modules} modules finished"
+            ));
+        }
         if let Some(elapsed) = app.scan_elapsed() {
             parts.push(format!("running for {}", format_duration(elapsed)));
         }
@@ -133,6 +188,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         } else {
             "Repairing...".into()
         };
+        state.headline_tone = if app.repair.failed_count > 0 { 2 } else { 4 };
         state.body_text = SharedString::new();
         let done = app.repair.fixed_count + app.repair.failed_count;
         state.progress_fraction = app.repair_fraction();
@@ -150,7 +206,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         }
         state.progress_line = line.into();
         state.cancel_label = "Cancel repair".into();
-    } else if has_scanned(app) {
+    } else if scanned {
         state.stage = 3;
         if open == 0 {
             state.headline = "No open findings".into();
@@ -172,30 +228,22 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
                 Severity::Info => 4,
             };
             state.body_text = if app.dry_run {
-                "Tick what you want simulated, then click Simulate. A simulation changes \
-                 nothing and creates no restore point."
+                "Simulation mode is active — no system changes or restore points will be made."
                     .into()
-            } else {
-                let mut text = String::from("Tick what you want fixed, then click Repair.");
-                if app.config.create_vss_before_repair {
-                    text.push_str(
-                        " A restore point is created first. It can undo changes to system \
-                         files, the registry and programs.",
-                    );
-                    if deletes_ticked_files(app) {
-                        text.push_str(" Deleted files do not come back.");
-                    }
+            } else if app.config.create_vss_before_repair {
+                if deletes_ticked_files(app) {
+                    "A System Restore point is created before repairs run. Deleted files cannot be recovered."
+                        .into()
                 } else {
-                    text.push_str(" Restore points are switched off in Settings.");
+                    "A System Restore point is created automatically before repairs run.".into()
                 }
-                text.into()
+            } else {
+                "System Restore points are switched off in Settings.".into()
             };
         }
 
         state.last_scan_text = match (&app.scan.last_timestamp, app.scan.duration) {
-            (Some(ts), Some(dur)) => {
-                format!("Last scan: {ts} (took {})", format_duration(dur)).into()
-            }
+            (Some(ts), Some(dur)) => format!("Last scan: {ts} ({})", format_duration(dur)).into(),
             (Some(ts), None) => format!("Last scan: {ts}").into(),
             (None, Some(dur)) => format!("Last scan took {}", format_duration(dur)).into(),
             (None, None) => SharedString::new(),
@@ -226,7 +274,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         state.failed_notices = ModelRc::from(Rc::new(VecModel::from(notices)));
     }
 
-    // Build check rows
+    // Build per-module progress / status rows.
     let checks: Vec<ModuleCheckItem> = app
         .scan
         .module_progress_list
@@ -242,33 +290,77 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
                 .not_checked
                 .iter()
                 .any(|n| n.module_id == module.id);
-            let (status_text, status_tone) = match status {
-                Some(ModuleStatus::Passed) if partly => ("Partly not checked".to_string(), 2),
-                Some(ModuleStatus::Passed) => ("Passed".to_string(), 1),
-                Some(ModuleStatus::Warning(n)) => (with_gap(plural(*n, "warning"), partly), 2),
-                Some(ModuleStatus::Critical(n)) => {
-                    (with_gap(plural(*n, "critical finding"), partly), 3)
+            let (status_text, status_tone) = if app.scan.is_scanning {
+                if let Some(ref err) = module.failure {
+                    (format!("Error: {err}"), 3)
+                } else if module.is_done {
+                    match status {
+                        Some(ModuleStatus::Passed) if partly => ("Partly checked".to_string(), 2),
+                        Some(ModuleStatus::Passed) => ("Done".to_string(), 1),
+                        Some(ModuleStatus::Warning(n)) => {
+                            (with_gap(plural(*n, "warning"), partly), 2)
+                        }
+                        Some(ModuleStatus::Critical(n)) => {
+                            (with_gap(plural(*n, "critical"), partly), 3)
+                        }
+                        Some(ModuleStatus::Failed(err)) => (format!("Error: {err}"), 3),
+                        _ => ("Done".to_string(), 1),
+                    }
+                } else if !module.step.is_empty() || module.percent > 0 {
+                    (format!("Running ({}%)", module.percent), 4)
+                } else {
+                    ("Pending".to_string(), 0)
                 }
-                Some(ModuleStatus::Failed(err)) => (format!("Failed: {err}"), 3),
-                _ => ("Not checked yet".to_string(), 0),
+            } else {
+                match status {
+                    Some(ModuleStatus::Passed) if partly => ("Partly checked".to_string(), 2),
+                    Some(ModuleStatus::Passed) => ("Passed".to_string(), 1),
+                    Some(ModuleStatus::Warning(n)) => (with_gap(plural(*n, "warning"), partly), 2),
+                    Some(ModuleStatus::Critical(n)) => {
+                        (with_gap(plural(*n, "critical finding"), partly), 3)
+                    }
+                    Some(ModuleStatus::Failed(err)) => (format!("Failed: {err}"), 3),
+                    Some(ModuleStatus::Scanning) => ("Running".to_string(), 4),
+                    Some(ModuleStatus::Idle) | None => {
+                        if scanned {
+                            ("Skipped".to_string(), 0)
+                        } else {
+                            ("Pending".to_string(), 0)
+                        }
+                    }
+                }
             };
+
             let elapsed_text = module
                 .step_elapsed()
                 .filter(|e| *e >= Duration::from_secs(3))
                 .map(|e| format!("({})", format_duration(e)))
                 .unwrap_or_default();
 
+            let step_text = if let Some(ref err) = module.failure {
+                err.clone()
+            } else if !module.step.is_empty() {
+                module.step.clone()
+            } else if app.scan.is_scanning && module.is_done {
+                "Finished".to_string()
+            } else if app.scan.is_scanning {
+                "Waiting in queue".to_string()
+            } else {
+                String::new()
+            };
+
             ModuleCheckItem {
                 id: module.id.clone().into(),
                 name: module.name.clone().into(),
-                percent: f32::from(module.percent) / 100.0,
-                is_done: module.is_done,
-                has_failure: module.failure.is_some(),
-                step_text: if module.step.is_empty() {
-                    "Waiting".into()
+                percent: if module.is_done && module.failure.is_none() {
+                    1.0
                 } else {
-                    module.step.clone().into()
+                    f32::from(module.percent) / 100.0
                 },
+                is_done: module.is_done,
+                has_failure: module.failure.is_some()
+                    || matches!(status, Some(ModuleStatus::Failed(_))),
+                step_text: step_text.into(),
                 elapsed_text: elapsed_text.into(),
                 status_text: status_text.into(),
                 status_tone,
@@ -277,38 +369,330 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         .collect();
     state.checks = ModelRc::from(Rc::new(VecModel::from(checks)));
 
-    if log_open {
-        let lines: Vec<LogLine> = match log_kind {
-            LogKind::Scan => app
-                .scan
-                .log_messages
-                .iter()
-                .map(|line| LogLine {
-                    text: line.clone().into(),
-                    tone: 0,
-                })
-                .collect(),
-            LogKind::Repair => app
-                .repair
-                .console_lines
-                .iter()
-                .map(|line| {
-                    let tone = if line.contains("[X]") || line.contains("Failed") {
-                        2
-                    } else if line.contains("[OK]") {
-                        1
-                    } else {
-                        0
-                    };
-                    LogLine {
-                        text: line.clone().into(),
-                        tone,
-                    }
-                })
-                .collect(),
-        };
-        state.log_lines = ModelRc::from(Rc::new(VecModel::from(lines)));
-    }
+    // Always project active log lines so the header card's `Logs (N)` counter
+    // stays live even when the collapsible log drawer is closed.
+    let source = match log_kind {
+        LogKind::Scan => &app.scan.log_messages,
+        LogKind::Repair => &app.repair.console_lines,
+    };
+    let skip = source.len().saturating_sub(MAX_VISIBLE_LOG_LINES);
+    let lines: Vec<LogLine> = source
+        .iter()
+        .skip(skip)
+        .map(|line| LogLine {
+            text: line.clone().into(),
+            tone: classify_log_tone(line),
+        })
+        .collect();
+    state.log_lines = ModelRc::from(Rc::new(VecModel::from(lines)));
 
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::issue::{RiskScore, Severity};
+    use slint::Model;
+
+    fn sample_issue(id: &str, severity: Severity, selected: bool) -> Issue {
+        let mut issue = Issue::new(
+            id,
+            "system_integrity",
+            format!("Sample {id}"),
+            "System Files",
+            severity,
+            RiskScore::Low,
+            "Plain description",
+            "DISM /CheckHealth -> Corrupt",
+            "Run DISM restore health",
+            vec!["Run DISM /Online /Cleanup-Image /RestoreHealth".into()],
+        );
+        issue.is_selected = selected;
+        issue
+    }
+
+    #[test]
+    fn unscanned_state_shows_checks_and_zero_logs() {
+        let app = App::new();
+        let state = build_state(&app, false, LogKind::Scan);
+        assert_eq!(state.stage, 0);
+        assert!(state.show_checks);
+        assert!(state.checks.row_count() > 0);
+        assert_eq!(state.open_count, 0);
+        assert_eq!(state.selected_count, 0);
+    }
+
+    #[test]
+    fn log_lines_are_populated_even_when_drawer_is_collapsed() {
+        let mut app = App::new();
+        app.scan.log_messages.clear();
+        app.scan
+            .log_messages
+            .push_back("[OK] System Integrity passed".into());
+        app.scan
+            .log_messages
+            .push_back("[WARN] Windows Update cache needs cleanup".into());
+        app.scan
+            .log_messages
+            .push_back("[X] Failed to query service".into());
+
+        let state = build_state(&app, false, LogKind::Scan);
+        assert!(!state.log_open);
+        assert_eq!(state.log_lines.row_count(), 3);
+        assert_eq!(state.log_lines.row_data(0).unwrap().tone, 1);
+        assert_eq!(state.log_lines.row_data(1).unwrap().tone, 3);
+        assert_eq!(state.log_lines.row_data(2).unwrap().tone, 2);
+    }
+
+    #[test]
+    fn result_stage_sets_headline_tone_and_repair_label() {
+        let mut app = App::new();
+        app.scan.health_score = 62;
+        app.scan.last_timestamp = Some("2026-12-12 00:00".into());
+        app.scan.duration = Some(Duration::from_secs(74));
+        app.issues = vec![
+            sample_issue("a", Severity::Critical, true),
+            sample_issue("b", Severity::Warning, true),
+            sample_issue("c", Severity::Info, false),
+        ];
+
+        let state = build_state(&app, false, LogKind::Scan);
+        assert_eq!(state.stage, 3);
+        assert!(!state.show_checks);
+        assert_eq!(state.headline.as_str(), "3 open findings");
+        assert_eq!(state.headline_tone, 3); // Critical -> red
+        assert_eq!(state.health_text.as_str(), "Health 62 / 100");
+        assert_eq!(state.repair_label.as_str(), "Repair 2 findings");
+        assert!(state.last_scan_text.contains("1m 14s"));
+    }
+
+    #[test]
+    fn scanning_stage_projects_per_module_progress() {
+        let mut app = App::new();
+        app.scan.is_scanning = true;
+        app.scan.overall_progress = 42;
+        if let Some(first) = app.scan.module_progress_list.get_mut(0) {
+            first.is_done = true;
+            first.percent = 100;
+        }
+        if let Some(second) = app.scan.module_progress_list.get_mut(1) {
+            second.percent = 55;
+            second.step = "Scanning component store".into();
+        }
+        if let Some(third) = app.scan.module_progress_list.get_mut(2) {
+            third.is_done = true;
+            third.failure = Some("Access denied".into());
+        }
+
+        let state = build_state(&app, false, LogKind::Scan);
+        assert_eq!(state.stage, 1);
+        assert!(state.show_checks);
+        assert_eq!(state.checks.row_data(0).unwrap().status_tone, 1);
+        assert_eq!(state.checks.row_data(1).unwrap().status_tone, 4);
+        assert!(state.checks.row_data(2).unwrap().has_failure);
+        assert_eq!(state.checks.row_data(2).unwrap().status_tone, 3);
+    }
+
+    #[test]
+    #[ignore = "opt-in off-screen visual PNG dump; run with -- --ignored --test-threads=1"]
+    fn render_advanced_mode_screenshots() {
+        use crate::config::ThemePreference;
+        use crate::gui::{MainWindow, bridge};
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, PlatformError, WindowAdapter};
+        use slint::{PhysicalSize, Rgb8Pixel};
+        use std::cell::RefCell;
+        use std::time::Instant;
+
+        thread_local! {
+            static LAST_WIN: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        }
+        struct ShotPlatform(Instant);
+        impl Platform for ShotPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                let win = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+                win.set_size(PhysicalSize::new(960, 640));
+                LAST_WIN.with(|s| *s.borrow_mut() = Some(Rc::clone(&win)));
+                Ok(win)
+            }
+            fn duration_since_start(&self) -> Duration {
+                self.0.elapsed()
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(ShotPlatform(Instant::now())));
+
+        let out_dir = std::env::temp_dir().join("winmedic-advanced-shots");
+        std::fs::create_dir_all(&out_dir).expect("create shot dir");
+
+        let save_shot = |name: &str, mut app: App, log_open: bool, w: u32, h: u32| {
+            LAST_WIN.with(|s| *s.borrow_mut() = None);
+            let win = MainWindow::new().expect("MainWindow");
+            let sw = LAST_WIN
+                .with(|s| s.borrow().clone())
+                .expect("capture window");
+            sw.set_size(PhysicalSize::new(w, h));
+            let mut ui = bridge::UiState {
+                log_open,
+                ..Default::default()
+            };
+            bridge::sync_to_window(&win, &mut app, &mut ui);
+            slint::platform::update_timers_and_animations();
+            sw.request_redraw();
+            let mut buf = vec![Rgb8Pixel::new(0, 0, 0); (w * h) as usize];
+            sw.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, w as usize);
+            });
+            let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+            let path = out_dir.join(format!("{name}.png"));
+            let file = std::fs::File::create(&path).expect("create png");
+            let mut enc = png::Encoder::new(file, w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .expect("png header")
+                .write_image_data(&bytes)
+                .expect("png data");
+        };
+
+        let make_rich_app = |theme: ThemePreference| -> App {
+            let mut app = App::new();
+            app.config.advanced_mode = true;
+            app.config.theme = theme;
+            app.scan.health_score = 68;
+            app.scan.last_timestamp = Some("2026-12-12 00:15".into());
+            app.scan.duration = Some(Duration::from_secs(42));
+            app.scan
+                .log_messages
+                .push_back("[OK] Storage health verified (NVMe SMART OK)".into());
+            app.scan
+                .log_messages
+                .push_back("[WARN] Component store contains 1.4 GB superseded packages".into());
+            app.scan
+                .log_messages
+                .push_back("[X] Windows Update service stopped unexpectedly".into());
+
+            let mut crit = Issue::new(
+                "wu_service_stopped",
+                "windows_updates",
+                "Windows Update service is disabled",
+                "Windows Update",
+                Severity::Critical,
+                RiskScore::Medium,
+                "The Windows Update service (wuauserv) is disabled, preventing security patches and driver updates.",
+                "Service: wuauserv\nStartType: Disabled (4)\nStatus: Stopped\nLastError: 0x80070422",
+                "Re-enable wuauserv to Manual startup and start the service.",
+                vec![
+                    "Set wuauserv start type to Manual".into(),
+                    "Start wuauserv and verify BITS dependency".into(),
+                ],
+            );
+            crit.is_selected = true;
+            crit.requires_reboot = true;
+
+            let mut warn = Issue::new(
+                "sys_clean_winsxs",
+                "system_cleaner",
+                "Component store has 1.4 GB reclaimable updates",
+                "Storage & Cleanup",
+                Severity::Warning,
+                RiskScore::Low,
+                "Superseded Windows update packages can be safely removed to reclaim disk space.",
+                "DISM /AnalyzeComponentStore -> Reclaimable: 1.42 GB",
+                "Run DISM /StartComponentCleanup.",
+                vec!["Run DISM /Online /Cleanup-Image /StartComponentCleanup".into()],
+            );
+            warn.is_selected = true;
+            warn.reclaimable_bytes = Some(1_420_000_000);
+
+            let mut advice = Issue::new(
+                "hw_bios_outdated",
+                "whea_logger",
+                "Firmware update recommended by hardware log",
+                "Hardware",
+                Severity::Info,
+                RiskScore::High,
+                "WHEA logged corrected PCIe errors that are often fixed by a motherboard BIOS update.",
+                "Event 17: Corrected hardware error (PCI Express Root Port)",
+                "Check your motherboard vendor website for a BIOS update.",
+                vec!["By hand: Download the latest BIOS from your manufacturer".into()],
+            );
+            advice.advice_only = true;
+            advice.is_selected = false;
+
+            let mut fixed = Issue::new(
+                "net_dns_flush",
+                "network",
+                "Stale DNS resolver cache entries",
+                "Network",
+                Severity::Info,
+                RiskScore::Low,
+                "DNS cache contained expired records.",
+                "ipconfig /flushdns -> Successfully flushed",
+                "Flush DNS cache.",
+                vec!["Run ipconfig /flushdns".into()],
+            );
+            fixed.is_fixed = true;
+            fixed.is_selected = false;
+
+            app.issues = vec![crit, warn, advice, fixed];
+            app
+        };
+
+        save_shot(
+            "dark_960x640",
+            make_rich_app(ThemePreference::Dark),
+            false,
+            960,
+            640,
+        );
+        save_shot(
+            "light_960x640",
+            make_rich_app(ThemePreference::Light),
+            false,
+            960,
+            640,
+        );
+        save_shot(
+            "dark_960x640_logs",
+            make_rich_app(ThemePreference::Dark),
+            true,
+            960,
+            640,
+        );
+        save_shot(
+            "dark_1280x820",
+            make_rich_app(ThemePreference::Dark),
+            true,
+            1280,
+            820,
+        );
+        save_shot(
+            "light_1280x820",
+            make_rich_app(ThemePreference::Light),
+            false,
+            1280,
+            820,
+        );
+
+        // Active scanning state
+        let mut scan_app = App::new();
+        scan_app.config.advanced_mode = true;
+        scan_app.config.theme = ThemePreference::Dark;
+        scan_app.scan.is_scanning = true;
+        scan_app.scan.overall_progress = 58;
+        for (i, m) in scan_app.scan.module_progress_list.iter_mut().enumerate() {
+            if i < 4 {
+                m.is_done = true;
+                m.percent = 100;
+            } else if i < 6 {
+                m.percent = 65;
+                m.step = "Inspecting Windows system components...".into();
+            } else if i == 6 {
+                m.is_done = true;
+                m.failure = Some("Service unavailable".into());
+            }
+        }
+        save_shot("dark_960x640_scanning", scan_app, false, 960, 640);
+    }
 }

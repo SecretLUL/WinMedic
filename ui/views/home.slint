@@ -7,10 +7,62 @@ import {
     FluentDivider,
     FluentProgressBar,
     FluentSectionHeader,
+    FluentSegmentedControl,
+    StatusPill,
 } from "../components/mod.slint";
 import { FindingsView } from "findings.slint";
 
-// Advanced mode Home view — Phase 1 contract stub for Phase 2.
+// Lightweight vertical scrollbar for the module list and collapsible log panel.
+component HomeScrollbar inherits Rectangle {
+    in property <length> content-height;
+    in property <length> visible-height;
+    in-out property <length> content-y;
+
+    private property <length> max-scroll: Math.max(0px, root.content-height - root.visible-height);
+    private property <bool> scrollable: root.max-scroll > 1px;
+    private property <length> thumb-height: root.scrollable
+        ? Math.max(24px, root.height * (root.visible-height / Math.max(1px, root.content-height)))
+        : 0px;
+    private property <length> track-travel: Math.max(1px, root.height - root.thumb-height);
+    private property <float> ratio: root.scrollable
+        ? Math.clamp(-root.content-y / Math.max(1px, root.max-scroll), 0.0, 1.0)
+        : 0.0;
+    private property <length> drag-start-y: 0px;
+
+    width: root.scrollable ? 10px : 0px;
+    background: Colors.transparent;
+    visible: root.scrollable;
+
+    Rectangle {
+        x: 2px;
+        y: root.ratio * root.track-travel;
+        width: 6px;
+        height: root.thumb-height;
+        border-radius: 3px;
+        background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.border);
+
+        animate background { duration: Theme.anim-fast; }
+    }
+
+    bar-touch := TouchArea {
+        enabled: root.scrollable;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.drag-start-y = root.content-y;
+            }
+        }
+        moved => {
+            if (self.pressed && root.scrollable) {
+                let delta = self.mouse-y - self.pressed-y;
+                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
+                root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
+            }
+        }
+    }
+}
+
+// Advanced mode Home view — Windows 11 Fluent Petrol/Teal Master-Detail workspace.
 export component HomeView inherits Rectangle {
     in property <HomeState> state;
     in property <FindingsState> findings;
@@ -43,31 +95,88 @@ export component HomeView inherits Rectangle {
         else if (root.state.headline-tone == 4) { Theme.blue }
         else { Theme.text }
     };
+    private property <int> health-badge-tone: root.state.open-count == 0
+        ? 1
+        : root.state.headline-tone;
 
     VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
+        padding: 12px;
+        spacing: 10px;
 
-        // Header card
+        // ----------------------------------------------------------------- Compact Header Card
         FluentCard {
-            card-padding: 16px;
+            vertical-stretch: 0;
+            card-padding: 12px;
 
-            Text {
-                text: root.state.headline;
-                font-family: Theme.font-family;
-                font-size: Theme.font-title;
-                font-weight: 600;
-                color: root.headline-color;
+            // Row 1: Issue count summary + color-coded Health badge + last scan timestamp
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    Text {
+                        text: root.state.headline;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-title;
+                        font-weight: 600;
+                        color: root.headline-color;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: text;
+                        accessible-label: root.state.headline;
+                    }
+
+                    if root.state.stage == 3 && root.state.health-text != "" : StatusPill {
+                        y: (parent.height - self.height) / 2;
+                        text: root.state.health-text;
+                        tone: root.health-badge-tone;
+                    }
+
+                    if root.state.stage == 3 && root.state.has-last-repair && root.state.last-repaired-text != "" : StatusPill {
+                        y: (parent.height - self.height) / 2;
+                        text: root.state.last-repaired-text;
+                        tone: 1;
+                    }
+
+                    if root.state.stage == 3 && root.state.has-last-repair && root.state.last-failed-text != "" : StatusPill {
+                        y: (parent.height - self.height) / 2;
+                        text: root.state.last-failed-text;
+                        tone: 3;
+                    }
+
+                    if root.state.stage == 3 && root.state.last-simulation-text != "" : StatusPill {
+                        y: (parent.height - self.height) / 2;
+                        text: root.state.last-simulation-text;
+                        tone: 4;
+                    }
+                }
+
+                if root.state.stage == 3 && root.state.last-scan-text != "" : Text {
+                    text: root.state.last-scan-text;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: text;
+                    accessible-label: root.state.last-scan-text;
+                }
             }
 
+            // Subtle guidance / safety note
             if root.state.body-text != "" : Text {
                 text: root.state.body-text;
                 font-family: Theme.font-family;
-                font-size: Theme.font-body;
+                font-size: Theme.font-caption;
                 color: Theme.muted;
                 wrap: word-wrap;
             }
 
+            // Active scan or repair progress bar
             if root.state.stage == 1 || root.state.stage == 2 : VerticalLayout {
                 spacing: 6px;
 
@@ -87,81 +196,269 @@ export component HomeView inherits Rectangle {
                 }
             }
 
+            // Failed module notices (when any check errored)
+            if root.state.failed-notices.length > 0 : Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.danger-bg;
+                border-width: 1px;
+                border-color: Theme.danger-border;
+
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 2px;
+
+                    for notice in root.state.failed-notices : Text {
+                        text: notice;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-caption;
+                        color: Theme.red;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Row 2: Primary/secondary actions with keycap badges + Logs toggle
             HorizontalLayout {
                 spacing: 8px;
-                alignment: start;
+                alignment: space-between;
 
-                if root.state.stage == 0 : FluentButton {
-                    text: "Scan now";
-                    shortcut: "S";
-                    variant: "primary";
-                    clicked => { root.start-scan(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    if root.state.stage == 0 : FluentButton {
+                        text: "Scan now";
+                        shortcut: "S";
+                        variant: "primary";
+                        clicked => { root.start-scan(); }
+                    }
+
+                    if root.state.stage == 1 || root.state.stage == 2 : FluentButton {
+                        text: root.state.cancel-label;
+                        shortcut: root.state.cancel-show-esc ? "Esc" : "";
+                        variant: "secondary";
+                        clicked => { root.cancel-operation(); }
+                    }
+
+                    if root.state.stage == 3 && root.state.open-count > 0 : FluentButton {
+                        text: root.state.repair-label;
+                        shortcut: "F";
+                        variant: "primary";
+                        enabled: root.state.selected-count > 0 && !root.state.is-busy;
+                        clicked => { root.start-repairs(); }
+                    }
+
+                    if root.state.stage == 3 : FluentButton {
+                        text: "Scan again";
+                        shortcut: "S";
+                        variant: root.state.open-count == 0 ? "primary" : "secondary";
+                        enabled: !root.state.is-busy;
+                        clicked => { root.start-scan(); }
+                    }
+
+                    if root.state.stage == 3 : FluentCheckbox {
+                        checked: root.state.dry-run;
+                        enabled: !root.state.is-busy;
+                        label: "Simulate only";
+                        accessible-name: "Simulate only, change nothing";
+                        toggled(_) => { root.toggle-dry-run(); }
+                    }
                 }
 
-                if root.state.stage == 1 || root.state.stage == 2 : FluentButton {
-                    text: root.state.cancel-label;
-                    shortcut: root.state.cancel-show-esc ? "Esc" : "";
-                    variant: "secondary";
-                    clicked => { root.cancel-operation(); }
-                }
-
-                if root.state.stage == 3 && root.state.open-count > 0 : FluentButton {
-                    text: root.state.repair-label;
-                    shortcut: "F";
-                    variant: "primary";
-                    enabled: root.state.selected-count > 0 && !root.state.is-busy;
-                    clicked => { root.start-repairs(); }
-                }
-
-                if root.state.stage == 3 : FluentButton {
-                    text: "Scan again";
-                    shortcut: "S";
-                    variant: root.state.open-count == 0 ? "primary" : "secondary";
-                    enabled: !root.state.is-busy;
-                    clicked => { root.start-scan(); }
-                }
-
-                if root.state.stage == 3 : FluentCheckbox {
-                    checked: root.state.dry-run;
-                    label: "Simulate only (change nothing)";
-                    toggled(_) => { root.toggle-dry-run(); }
+                FluentButton {
+                    text: "Logs (" + root.state.log-lines.length + ")";
+                    shortcut: "L";
+                    variant: root.state.log-open ? "primary" : "secondary";
+                    accessible-label-override: (root.state.log-open ? "Hide" : "Show")
+                        + " live logs, " + root.state.log-lines.length + " entries";
+                    clicked => { root.toggle-log-open(); }
                 }
             }
         }
 
-        // Body: checks grid or findings master-detail
-        if root.state.show-checks : FluentCard {
+        // ----------------------------------------------------------------- Module Progress List (Unscanned / Scanning / Healthy)
+        if root.state.show-checks : Rectangle {
             vertical-stretch: 1;
-            card-padding: 14px;
+            min-height: 160px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            clip: true;
 
-            FluentSectionHeader {
-                text: root.state.checks-heading;
-            }
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                spacing: 0px;
 
-            for item in root.state.checks : HorizontalLayout {
-                spacing: 12px;
-                height: 28px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    alignment: space-between;
 
-                Text {
-                    text: item.name;
-                    width: 200px;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-body;
-                    color: Theme.text;
-                    vertical-alignment: center;
+                    FluentSectionHeader {
+                        text: root.state.checks-heading;
+                    }
+
+                    Text {
+                        text: root.state.stage == 1
+                            ? "Running diagnostics in parallel..."
+                            : (root.state.stage == 3
+                                ? "All checks passed with no open findings"
+                                : "Ready to inspect your PC");
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-caption;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
                 }
 
-                Text {
-                    text: item.status-text;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-body;
-                    color: item.status-tone == 1 ? Theme.green : (item.status-tone == 2 ? Theme.amber : (item.status-tone == 3 ? Theme.red : Theme.muted));
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
+                FluentDivider {}
+
+                if root.state.checks.length == 0 : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: 24px;
+                    alignment: center;
+
+                    Text {
+                        text: "No diagnostic modules configured.";
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                if root.state.checks.length > 0 : Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    accessible-role: list;
+                    accessible-label: "Diagnostic modules";
+                    accessible-item-count: root.state.checks.length;
+
+                    checks-flick := Flickable {
+                        x: 8px;
+                        y: 6px;
+                        width: parent.width - 20px;
+                        height: parent.height - 12px;
+                        content-height: checks-list.preferred-height;
+                        interactive: false;
+
+                        checks-list := VerticalLayout {
+                            spacing: 4px;
+
+                            for item in root.state.checks : Rectangle {
+                                min-height: 44px;
+                                border-radius: Theme.radius-md;
+                                background: chk-touch.has-hover ? Theme.hover : Colors.transparent;
+
+                                animate background { duration: Theme.anim-fast; }
+
+                                accessible-role: list-item;
+                                accessible-label: item.name + ", " + item.status-text
+                                    + (item.step-text != "" ? (", " + item.step-text) : "");
+
+                                chk-touch := TouchArea {}
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 6px;
+                                    padding-bottom: 6px;
+                                    spacing: 12px;
+
+                                    // Status accent dot
+                                    Rectangle {
+                                        horizontal-stretch: 0;
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: item.status-tone == 1
+                                            ? Theme.green
+                                            : (item.status-tone == 2
+                                                ? Theme.amber
+                                                : (item.status-tone == 3
+                                                    ? Theme.red
+                                                    : (item.status-tone == 4 ? Theme.accent : Theme.border)));
+                                    }
+
+                                    // Module name + live step / elapsed text
+                                    VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        width: 240px;
+                                        spacing: 2px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: item.name;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-body;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                        }
+
+                                        if item.step-text != "" : Text {
+                                            text: item.elapsed-text != ""
+                                                ? (item.step-text + " " + item.elapsed-text)
+                                                : item.step-text;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            color: item.has-failure ? Theme.red : Theme.muted;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // Per-module Fluent progress bar during scans
+                                    if root.state.stage == 1 : VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+
+                                        FluentProgressBar {
+                                            progress: item.percent;
+                                            indeterminate: !item.is-done && !item.has-failure && item.percent <= 0.0 && item.status-tone == 4;
+                                            tone: item.has-failure ? 3 : (item.is-done ? 1 : 0);
+                                            bar-height: 6px;
+                                        }
+                                    }
+
+                                    if root.state.stage != 1 : Rectangle {
+                                        horizontal-stretch: 1;
+                                        background: Colors.transparent;
+                                    }
+
+                                    // Semantic status pill
+                                    StatusPill {
+                                        horizontal-stretch: 0;
+                                        y: (parent.height - self.height) / 2;
+                                        text: item.status-text;
+                                        tone: item.status-tone;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HomeScrollbar {
+                        x: parent.width - 11px;
+                        y: 6px;
+                        height: parent.height - 12px;
+                        content-height: checks-flick.content-height;
+                        visible-height: checks-flick.height;
+                        content-y <=> checks-flick.content-y;
+                    }
                 }
             }
         }
 
+        // ----------------------------------------------------------------- Findings Master-Detail
         if !root.state.show-checks : FindingsView {
             vertical-stretch: 1;
             state: root.findings;
@@ -177,29 +474,140 @@ export component HomeView inherits Rectangle {
             archive-issue(i) => { root.archive-issue(i); }
         }
 
-        FluentDivider {}
+        // ----------------------------------------------------------------- Collapsible Monospace Log Panel
+        if root.state.log-open : Rectangle {
+            height: Math.clamp(root.height * 0.27, 132px, 210px);
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            clip: true;
 
-        // Collapsible log drawer bar
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
+            VerticalLayout {
+                width: 100%;
+                height: 100%;
+                spacing: 0px;
 
-            FluentButton {
-                text: root.state.log-open ? "Hide log" : "Show log";
-                variant: "subtle";
-                clicked => { root.toggle-log-open(); }
-            }
+                // Log panel header bar
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 10px;
+                    alignment: space-between;
 
-            if root.state.log-open : FluentButton {
-                text: "Scan log";
-                variant: root.state.log-kind == 0 ? "primary" : "subtle";
-                clicked => { root.select-log-kind(0); }
-            }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
 
-            if root.state.log-open : FluentButton {
-                text: "Repair output";
-                variant: root.state.log-kind == 1 ? "primary" : "subtle";
-                clicked => { root.select-log-kind(1); }
+                        Text {
+                            text: "Live output";
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+
+                        FluentSegmentedControl {
+                            width: 196px;
+                            options: ["Scan log", "Repair output"];
+                            selected-index: root.state.log-kind;
+                            selected(kind) => { root.select-log-kind(kind); }
+                        }
+
+                        Text {
+                            text: root.state.log-lines.length == 1
+                                ? "1 entry"
+                                : (root.state.log-lines.length + " entries");
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    FluentButton {
+                        text: "Hide";
+                        shortcut: "L";
+                        variant: "subtle";
+                        accessible-label-override: "Hide live log panel";
+                        clicked => { root.toggle-log-open(); }
+                    }
+                }
+
+                FluentDivider {}
+
+                // Monospace log surface (`Theme.log-bg`)
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.log-bg;
+                    clip: true;
+
+                    accessible-role: list;
+                    accessible-label: root.state.log-kind == 1 ? "Repair output log" : "Scan log";
+                    accessible-item-count: root.state.log-lines.length;
+
+                    if root.state.log-lines.length == 0 : VerticalLayout {
+                        width: 100%;
+                        height: 100%;
+                        padding: 16px;
+                        alignment: center;
+
+                        Text {
+                            text: root.state.log-kind == 1
+                                ? "No repair output yet. Run a repair or simulation to view live command output."
+                                : "No scan log entries yet. Start a scan to view live diagnostic output.";
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.state.log-lines.length > 0 : Rectangle {
+                        width: 100%;
+                        height: 100%;
+
+                        log-flick := Flickable {
+                            x: 10px;
+                            y: 6px;
+                            width: parent.width - 22px;
+                            height: parent.height - 12px;
+                            content-height: log-list.preferred-height;
+                            interactive: false;
+
+                            log-list := VerticalLayout {
+                                spacing: 2px;
+
+                                for line in root.state.log-lines : Text {
+                                    text: line.text;
+                                    font-family: Theme.mono-family;
+                                    font-size: Theme.font-caption;
+                                    color: line.tone == 2
+                                        ? Theme.red
+                                        : (line.tone == 1
+                                            ? Theme.green
+                                            : (line.tone == 3 ? Theme.amber : Theme.text));
+                                    wrap: word-wrap;
+                                    accessible-role: list-item;
+                                    accessible-label: line.text;
+                                }
+                            }
+                        }
+
+                        HomeScrollbar {
+                            x: parent.width - 11px;
+                            y: 6px;
+                            height: parent.height - 12px;
+                            content-height: log-flick.content-height;
+                            visible-height: log-flick.height;
+                            content-y <=> log-flick.content-y;
+                        }
+                    }
+                }
             }
         }
     }

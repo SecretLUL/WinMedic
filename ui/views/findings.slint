@@ -2,16 +2,328 @@ import { Theme } from "../theme.slint";
 import { FindingsState } from "../types.slint";
 import {
     FluentButton,
-    FluentCard,
     FluentCheckbox,
     FluentDivider,
-    FluentTextInput,
+    KeyCap,
     SeverityBadge,
+    StatusPill,
 } from "../components/mod.slint";
 
-// Advanced mode Findings master-detail view — Phase 1 contract stub for Phase 2.
+// Toggleable Fluent severity filter pill with semantic colors, optional live
+// counter, and keyboard shortcut hint.
+component SeverityPill inherits Rectangle {
+    in property <int> severity: 0; // 0 = Info, 1 = Warning, 2 = Critical
+    in property <string> label;
+    in property <int> count: -1;
+    in property <string> shortcut: "";
+    in property <bool> active: false;
+
+    callback clicked();
+
+    private property <color> dot-color: {
+        if (root.severity == 2) { Theme.red }
+        else if (root.severity == 1) { Theme.amber }
+        else { Theme.blue }
+    };
+    private property <color> active-bg: {
+        if (root.severity == 2) { Theme.danger-bg }
+        else if (root.severity == 1) { Theme.caution-bg }
+        else { Theme.info-bg }
+    };
+    private property <color> active-border: {
+        if (root.severity == 2) { Theme.red }
+        else if (root.severity == 1) { Theme.amber }
+        else { Theme.blue }
+    };
+    private property <string> display-text: root.count >= 0
+        ? (root.label + " (" + root.count + ")")
+        : root.label;
+
+    height: 32px;
+    border-radius: Theme.radius-md;
+    border-width: root.active ? 1.5px : 1px;
+    border-color: root.active ? root.active-border : (touch.has-hover ? Theme.accent : Theme.border);
+    background: root.active ? root.active-bg : (touch.has-hover ? Theme.hover : Theme.card);
+
+    animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
+
+    accessible-role: button;
+    accessible-label: "Filter by " + root.display-text;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 8px;
+        spacing: 6px;
+        alignment: center;
+
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            y: (parent.height - self.height) / 2;
+            background: root.dot-color;
+        }
+
+        Text {
+            text: root.display-text;
+            font-family: Theme.font-family;
+            font-size: Theme.font-caption;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? root.dot-color : Theme.text;
+            vertical-alignment: center;
+        }
+
+        if root.shortcut != "" : Rectangle {
+            height: 18px;
+            min-width: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-sm;
+            background: root.active ? #00000018 : Theme.subtle;
+            border-width: root.active ? 0px : 1px;
+            border-color: Theme.border;
+
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                alignment: center;
+
+                Text {
+                    text: root.shortcut;
+                    font-family: Theme.font-family;
+                    font-size: 10px;
+                    font-weight: 600;
+                    color: root.active ? root.dot-color : Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// Custom Fluent module filter dropdown bound strictly to `Theme` tokens.
+// Uses a static vector chevron Path (never `rotate()` or `scale()`).
+component ModuleDropdown inherits Rectangle {
+    in property <[string]> options;
+    in property <int> selected-index: 0;
+
+    callback selected(int);
+
+    private property <string> current-label: {
+        if (root.options.length == 0) {
+            "All modules"
+        } else if (root.selected-index >= 0 && root.selected-index < root.options.length) {
+            root.options[root.selected-index]
+        } else {
+            root.options[0]
+        }
+    };
+    private property <bool> is-filtered: root.selected-index > 0;
+
+    height: 32px;
+    min-width: 156px;
+    max-width: 220px;
+    border-radius: Theme.radius-md;
+    border-width: root.is-filtered ? 1.5px : 1px;
+    border-color: root.is-filtered ? Theme.accent : (trigger-touch.has-hover ? Theme.accent : Theme.border);
+    background: root.is-filtered ? Theme.selected : (trigger-touch.has-hover ? Theme.hover : Theme.card);
+
+    animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
+
+    accessible-role: combobox;
+    accessible-label: "Filter by module, current: " + root.current-label;
+    accessible-value: root.current-label;
+    accessible-action-default => {
+        if (root.options.length > 0) {
+            menu-popup.show();
+        }
+    }
+
+    trigger-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.options.length > 0) {
+                menu-popup.show();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+
+        Text {
+            text: root.current-label;
+            font-family: Theme.font-family;
+            font-size: Theme.font-caption;
+            font-weight: root.is-filtered ? 600 : 400;
+            color: root.is-filtered ? Theme.accent : Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        // Crisp downward chevron (no rotate transform).
+        Path {
+            width: 10px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 10;
+            viewbox-height: 6;
+            stroke: root.is-filtered ? Theme.accent : Theme.muted;
+            stroke-width: 1.5px;
+            MoveTo { x: 1.5; y: 1.2; }
+            LineTo { x: 5.0; y: 4.8; }
+            LineTo { x: 8.5; y: 1.2; }
+        }
+    }
+
+    menu-popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: Math.max(root.width, 230px);
+        height: Math.min(260px, root.options.length * 32px + 12px);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            clip: true;
+
+            Flickable {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                content-height: menu-list.preferred-height;
+                interactive: false;
+
+                menu-list := VerticalLayout {
+                    spacing: 2px;
+
+                    for label[idx] in root.options : Rectangle {
+                        private property <bool> is-active: idx == root.selected-index;
+                        height: 30px;
+                        border-radius: Theme.radius-sm;
+                        background: self.is-active ? Theme.selected : (opt-touch.has-hover ? Theme.hover : Colors.transparent);
+
+                        accessible-role: list-item;
+                        accessible-label: label;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: self.is-active;
+                        accessible-action-default => {
+                            root.selected(idx);
+                            menu-popup.close();
+                        }
+
+                        opt-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected(idx);
+                                menu-popup.close();
+                            }
+                        }
+
+                        if self.is-active : Rectangle {
+                            x: 3px;
+                            y: 7px;
+                            width: 3px;
+                            height: 16px;
+                            border-radius: 1.5px;
+                            background: Theme.accent;
+                        }
+
+                        Text {
+                            x: 12px;
+                            width: parent.width - 18px;
+                            height: parent.height;
+                            text: label;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            font-weight: parent.is-active ? 600 : 400;
+                            color: parent.is-active ? Theme.accent : Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Lightweight Fluent vertical scrollbar bound strictly to `Theme`.
+component FluentScrollbar inherits Rectangle {
+    in property <length> content-height;
+    in property <length> visible-height;
+    in-out property <length> content-y;
+
+    private property <length> max-scroll: Math.max(0px, root.content-height - root.visible-height);
+    private property <bool> scrollable: root.max-scroll > 1px;
+    private property <length> thumb-height: root.scrollable
+        ? Math.max(28px, root.height * (root.visible-height / Math.max(1px, root.content-height)))
+        : 0px;
+    private property <length> track-travel: Math.max(1px, root.height - root.thumb-height);
+    private property <float> ratio: root.scrollable
+        ? Math.clamp(-root.content-y / Math.max(1px, root.max-scroll), 0.0, 1.0)
+        : 0.0;
+    private property <length> drag-start-y: 0px;
+
+    width: root.scrollable ? 10px : 0px;
+    background: Colors.transparent;
+    visible: root.scrollable;
+
+    Rectangle {
+        x: 2px;
+        y: root.ratio * root.track-travel;
+        width: 6px;
+        height: root.thumb-height;
+        border-radius: 3px;
+        background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.border);
+
+        animate background { duration: Theme.anim-fast; }
+    }
+
+    bar-touch := TouchArea {
+        enabled: root.scrollable;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                root.drag-start-y = root.content-y;
+            }
+        }
+        moved => {
+            if (self.pressed && root.scrollable) {
+                let delta = self.mouse-y - self.pressed-y;
+                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
+                root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
+            }
+        }
+    }
+}
+
+// Advanced mode Findings Master-Detail view (Windows 11 Fluent Petrol/Teal).
 export component FindingsView inherits Rectangle {
     in property <FindingsState> state;
+
+    // Optional per-severity live counts for pill badges (`-1` hides counter
+    // until wired on `FindingsState`).
+    in property <int> critical-count: -1;
+    in property <int> warning-count: -1;
+    in property <int> info-count: -1;
 
     callback search-changed(string);
     callback search-focus-changed(bool);
@@ -26,47 +338,167 @@ export component FindingsView inherits Rectangle {
 
     background: Theme.canvas;
 
+    // Watch `/` focus-request tick from Rust bridge.
+    private property <int> focus-tick: root.state.focus-search-tick;
+    changed focus-tick => {
+        if (self.focus-tick > 0) {
+            search-input.focus();
+        }
+    }
+
+    // Resizable split ratio (clamped so neither pane clips at 960x640 or 1280x820).
+    private property <float> split-ratio: 0.48;
+    private property <length> drag-start-master-width: 0px;
+
     VerticalLayout {
         spacing: 8px;
 
-        // Filter row
+        // ----------------------------------------------------------------- Filter bar
         HorizontalLayout {
-            spacing: 8px;
+            spacing: 6px;
             alignment: start;
 
-            search-box := FluentTextInput {
-                width: 220px;
-                text: root.state.search-query;
-                placeholder: "Search findings (/)";
-                accessible-name: "Search findings";
-                edited(value) => { root.search-changed(value); }
-                focus-changed(focused) => { root.search-focus-changed(focused); }
+            // Search input with `/` shortcut hint & clear button
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 168px;
+                max-width: 340px;
+                height: 32px;
+                border-radius: Theme.radius-md;
+                background: Theme.card;
+                border-width: search-input.has-focus ? 1.5px : 1px;
+                border-color: search-input.has-focus ? Theme.accent : Theme.border;
+
+                animate border-color { duration: Theme.anim-fast; }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 6px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+
+                        if root.state.search-query == "" : Text {
+                            text: "Search findings...";
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            x: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                        }
+
+                        search-input := TextInput {
+                            text: root.state.search-query;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-body;
+                            color: Theme.text;
+                            selection-background-color: Theme.accent;
+                            selection-foreground-color: Theme.on-accent;
+                            vertical-alignment: center;
+                            single-line: true;
+                            width: parent.width;
+                            height: parent.height;
+
+                            accessible-role: text-input;
+                            accessible-label: "Search findings, press slash to focus";
+
+                            edited => {
+                                root.search-changed(self.text);
+                            }
+                            changed has-focus => {
+                                root.search-focus-changed(self.has-focus);
+                            }
+                        }
+                    }
+
+                    if root.state.search-query == "" && !search-input.has-focus : KeyCap {
+                        key-text: "/";
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    if root.state.search-query != "" : Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: Theme.radius-sm;
+                        background: clear-search-touch.has-hover ? Theme.hover : Colors.transparent;
+
+                        accessible-role: button;
+                        accessible-label: "Clear search query";
+                        accessible-action-default => { root.search-changed(""); }
+
+                        clear-search-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.search-changed(""); }
+                        }
+
+                        Path {
+                            width: 10px;
+                            height: 10px;
+                            x: 6px;
+                            y: 6px;
+                            viewbox-width: 10;
+                            viewbox-height: 10;
+                            stroke: Theme.muted;
+                            stroke-width: 1.6px;
+                            MoveTo { x: 2; y: 2; }
+                            LineTo { x: 8; y: 8; }
+                            MoveTo { x: 8; y: 2; }
+                            LineTo { x: 2; y: 8; }
+                        }
+                    }
+                }
             }
 
-            FluentButton {
-                text: "Critical";
-                variant: root.state.severity-filter == 2 ? "primary" : "secondary";
+            // Severity filter pills
+            SeverityPill {
+                severity: 2;
+                label: "Critical";
+                count: root.critical-count;
+                shortcut: "C";
+                active: root.state.severity-filter == 2;
                 clicked => { root.toggle-severity-filter(2); }
             }
-            FluentButton {
-                text: "Warning";
-                variant: root.state.severity-filter == 1 ? "primary" : "secondary";
+
+            SeverityPill {
+                severity: 1;
+                label: "Warning";
+                count: root.warning-count;
+                shortcut: "W";
+                active: root.state.severity-filter == 1;
                 clicked => { root.toggle-severity-filter(1); }
             }
-            FluentButton {
-                text: "Info";
-                variant: root.state.severity-filter == 0 ? "primary" : "secondary";
+
+            SeverityPill {
+                severity: 0;
+                label: "Info";
+                count: root.info-count;
+                shortcut: "I";
+                active: root.state.severity-filter == 0;
                 clicked => { root.toggle-severity-filter(0); }
             }
 
+            // Module selector dropdown
+            ModuleDropdown {
+                options: root.state.module-filter-labels;
+                selected-index: root.state.module-filter-index;
+                selected(idx) => { root.select-module-filter(idx); }
+            }
+
             if root.state.has-active-filters : FluentButton {
-                text: "Clear filters";
+                text: "Clear";
+                shortcut: "X";
                 variant: "subtle";
+                accessible-label-override: "Clear all active filters";
                 clicked => { root.clear-filters(); }
             }
         }
 
-        // Selection bar
+        // ----------------------------------------------------------------- Selection & summary bar
         HorizontalLayout {
             spacing: 8px;
             alignment: space-between;
@@ -77,106 +509,636 @@ export component FindingsView inherits Rectangle {
                 font-size: Theme.font-caption;
                 color: Theme.muted;
                 vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: text;
+                accessible-label: root.state.summary-text;
             }
 
             HorizontalLayout {
-                spacing: 8px;
+                spacing: 6px;
 
                 FluentButton {
                     text: "Select all";
                     shortcut: "A";
-                    enabled: !root.state.selection-locked;
+                    variant: "subtle";
+                    enabled: !root.state.selection-locked && root.state.items.length > 0;
                     clicked => { root.select-all(); }
                 }
 
                 FluentButton {
                     text: "Select none";
                     shortcut: "N";
-                    enabled: !root.state.selection-locked;
+                    variant: "subtle";
+                    enabled: !root.state.selection-locked && root.state.items.length > 0;
                     clicked => { root.select-none(); }
                 }
             }
         }
 
-        FluentDivider {}
-
-        // Master-detail split
-        HorizontalLayout {
-            spacing: 12px;
+        // ----------------------------------------------------------------- Resizable Master-Detail Split
+        split-area := Rectangle {
             vertical-stretch: 1;
+            min-height: 180px;
+            background: Colors.transparent;
 
-            FluentCard {
-                horizontal-stretch: 1;
-                card-padding: 8px;
+            private property <length> handle-width: 10px;
+            private property <length> min-master-width: 300px;
+            private property <length> min-detail-width: 320px;
+            private property <length> max-master-width: Math.max(
+                self.min-master-width,
+                self.width - self.min-detail-width - self.handle-width
+            );
+            private property <length> master-width: Math.clamp(
+                self.width * root.split-ratio,
+                self.min-master-width,
+                self.max-master-width
+            );
 
-                for item[pos] in root.state.items : Rectangle {
-                    height: 36px;
-                    border-radius: Theme.radius-sm;
-                    background: item.highlighted ? Theme.selected : Colors.transparent;
+            // Left Master List Pane
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: split-area.master-width;
+                height: split-area.height;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.border;
+                border-radius: Theme.radius-lg;
+                clip: true;
 
-                    TouchArea {
-                        clicked => { root.select-row(pos); }
+                accessible-role: list;
+                accessible-label: "Findings list";
+                accessible-item-count: root.state.items.length;
+
+                if root.state.items.length == 0 : VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding: 24px;
+                    spacing: 10px;
+                    alignment: center;
+
+                    Text {
+                        text: root.state.has-active-filters
+                            ? "No findings match the current filters"
+                            : "No findings to show";
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body-lg;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
 
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 8px;
+                    Text {
+                        text: root.state.has-active-filters
+                            ? "Try clearing your search term, severity pill, or module filter."
+                            : "Everything checked by the last scan looks clean.";
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-caption;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
 
-                        if item.row-mode == 0 : FluentCheckbox {
-                            checked: item.is-selected;
-                            enabled: !root.state.selection-locked;
-                            accessible-name: "Select " + item.title;
-                            toggled(_) => { root.toggle-issue(pos, item.issue-index); }
-                        }
+                    if root.state.has-active-filters : HorizontalLayout {
+                        alignment: center;
 
-                        SeverityBadge {
-                            severity: item.severity;
-                            label: item.severity-label;
-                            y: (parent.height - self.height) / 2;
+                        FluentButton {
+                            text: "Clear filters";
+                            shortcut: "X";
+                            variant: "secondary";
+                            clicked => { root.clear-filters(); }
                         }
+                    }
+                }
 
-                        Text {
-                            text: item.title;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-body;
-                            color: item.is-fixed ? Theme.muted : Theme.text;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
+                if root.state.items.length > 0 : Rectangle {
+                    width: 100%;
+                    height: 100%;
+
+                    master-flick := Flickable {
+                        x: 6px;
+                        y: 6px;
+                        width: parent.width - 18px;
+                        height: parent.height - 12px;
+                        content-height: master-rows.preferred-height;
+                        interactive: false;
+
+                        master-rows := VerticalLayout {
+                            spacing: 3px;
+
+                            for item[pos] in root.state.items : row := Rectangle {
+                                private property <color> sev-color: item.severity == 2
+                                    ? Theme.red
+                                    : (item.severity == 1 ? Theme.amber : Theme.blue);
+                                private property <int> pill-tone: item.status-badge-tone == 1
+                                    ? 3
+                                    : (item.status-badge-tone == 3
+                                        ? 2
+                                        : (item.status-badge-tone == 4 ? 1 : 0));
+
+                                min-height: 52px;
+                                border-radius: Theme.radius-md;
+                                background: item.highlighted
+                                    ? Theme.selected
+                                    : (row-touch.has-hover ? Theme.hover : Colors.transparent);
+                                border-width: item.highlighted ? 1px : 0px;
+                                border-color: Theme.accent;
+
+                                animate background { duration: Theme.anim-fast; }
+
+                                accessible-role: list-item;
+                                accessible-label: item.severity-label + " finding: " + item.title
+                                    + (item.category != "" ? (", " + item.category) : "")
+                                    + (item.status-badge != "" ? (", " + item.status-badge) : "");
+                                accessible-item-selectable: true;
+                                accessible-item-selected: item.highlighted;
+                                accessible-action-default => { root.select-row(pos); }
+
+                                row-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-row(pos); }
+                                }
+
+                                // Left colored severity accent bar
+                                Rectangle {
+                                    x: 3px;
+                                    y: 7px;
+                                    width: 3px;
+                                    height: parent.height - 14px;
+                                    border-radius: 1.5px;
+                                    background: parent.sev-color;
+                                    opacity: item.is-fixed ? 0.35 : 1.0;
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 10px;
+                                    padding-top: 6px;
+                                    padding-bottom: 6px;
+                                    spacing: 10px;
+
+                                    // Selection checkbox (disabled/informative for non-fixable findings)
+                                    FluentCheckbox {
+                                        width: 20px;
+                                        horizontal-stretch: 0;
+                                        checked: item.row-mode == 0 ? item.is-selected : item.is-fixed;
+                                        enabled: item.row-mode == 0 && !root.state.selection-locked;
+                                        accessible-name: item.row-mode == 0
+                                            ? ("Select " + item.title + " for repair")
+                                            : (item.title + " cannot be toggled, " + item.status-badge);
+                                        toggled(_) => {
+                                            if (item.row-mode == 0) {
+                                                root.toggle-issue(pos, item.issue-index);
+                                            }
+                                        }
+                                    }
+
+                                    // Title + subtle module/category metadata
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        alignment: center;
+
+                                        Text {
+                                            text: item.title;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-body;
+                                            font-weight: item.highlighted ? 600 : 500;
+                                            color: item.is-fixed ? Theme.muted : Theme.text;
+                                            overflow: elide;
+                                        }
+
+                                        if item.category != "" : Text {
+                                            text: item.category;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.muted;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // Risk / Advice / Status tag
+                                    if item.status-badge != "" : StatusPill {
+                                        horizontal-stretch: 0;
+                                        y: (parent.height - self.height) / 2;
+                                        text: item.status-badge;
+                                        tone: row.pill-tone;
+                                    }
+                                }
+                            }
                         }
+                    }
+
+                    FluentScrollbar {
+                        x: parent.width - 11px;
+                        y: 6px;
+                        height: parent.height - 12px;
+                        content-height: master-flick.content-height;
+                        visible-height: master-flick.height;
+                        content-y <=> master-flick.content-y;
                     }
                 }
             }
 
-            FluentCard {
-                width: 360px;
-                card-padding: 14px;
+            // Interactive Draggable Splitter Handle
+            Rectangle {
+                x: split-area.master-width;
+                y: 0px;
+                width: split-area.handle-width;
+                height: split-area.height;
+                background: Colors.transparent;
 
-                if root.state.detail.has-selection : VerticalLayout {
+                accessible-role: slider;
+                accessible-label: "Resize findings list and detail panes";
+                accessible-value-minimum: 25;
+                accessible-value-maximum: 75;
+                accessible-value: Math.round(root.split-ratio * 100) + "%";
+
+                splitter-touch := TouchArea {
+                    mouse-cursor: col-resize;
+                    pointer-event(ev) => {
+                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                            root.drag-start-master-width = split-area.master-width;
+                        }
+                    }
+                    moved => {
+                        if (self.pressed && split-area.width > 1px) {
+                            let target = root.drag-start-master-width + (self.mouse-x - self.pressed-x);
+                            let clamped = Math.clamp(target, split-area.min-master-width, split-area.max-master-width);
+                            root.split-ratio = Math.clamp(clamped / split-area.width, 0.25, 0.75);
+                        }
+                    }
+                    double-clicked => {
+                        root.split-ratio = 0.48;
+                    }
+                }
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: splitter-touch.pressed || splitter-touch.has-hover ? 4px : 2px;
+                    height: splitter-touch.pressed || splitter-touch.has-hover ? 48px : 32px;
+                    border-radius: 2px;
+                    background: splitter-touch.pressed || splitter-touch.has-hover ? Theme.accent : Theme.border;
+
+                    animate background { duration: Theme.anim-fast; }
+                    animate height { duration: Theme.anim-fast; }
+                }
+            }
+
+            // Right Detail Card (elevated Theme.card with 1px Theme.border and 8px radius)
+            Rectangle {
+                x: split-area.master-width + split-area.handle-width;
+                y: 0px;
+                width: Math.max(0px, split-area.width - split-area.master-width - split-area.handle-width);
+                height: split-area.height;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.border;
+                border-radius: Theme.radius-lg;
+                clip: true;
+
+                if !root.state.detail.has-selection : VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding: 24px;
                     spacing: 8px;
+                    alignment: center;
 
                     Text {
-                        text: root.state.detail.title;
+                        text: root.state.items.length == 0
+                            ? "Nothing to inspect"
+                            : "No finding selected";
                         font-family: Theme.font-family;
-                        font-size: Theme.font-subtitle;
+                        font-size: Theme.font-body-lg;
                         font-weight: 600;
                         color: Theme.text;
-                        wrap: word-wrap;
+                        horizontal-alignment: center;
                     }
 
                     Text {
-                        text: root.state.detail.description;
+                        text: root.state.items.length == 0
+                            ? (root.state.has-active-filters
+                                ? "Clear or adjust your filters to inspect matching findings."
+                                : "Run a scan to inspect system findings and repair steps.")
+                            : "Select a finding on the left to inspect technical details and what Repair does.";
                         font-family: Theme.font-family;
-                        font-size: Theme.font-body;
+                        font-size: Theme.font-caption;
                         color: Theme.muted;
+                        horizontal-alignment: center;
                         wrap: word-wrap;
                     }
+                }
 
-                    if root.state.detail.can-archive : FluentButton {
-                        text: "Archive";
-                        variant: "secondary";
-                        clicked => { root.archive-issue(root.state.detail.issue-index); }
+                if root.state.detail.has-selection : VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 0px;
+
+                    // Scrollable Detail Body
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        detail-flick := Flickable {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            content-height: detail-body.preferred-height;
+                            interactive: false;
+
+                            detail-body := VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                alignment: start;
+
+                                // Badges row: Severity + Risk + Module
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    SeverityBadge {
+                                        severity: root.state.detail.severity;
+                                        label: root.state.detail.severity-label;
+                                    }
+
+                                    if root.state.detail.risk-label != "" : StatusPill {
+                                        text: root.state.detail.risk-label;
+                                        tone: root.state.detail.risk-is-high
+                                            ? 3
+                                            : (root.state.detail.risk-label == "Safe to repair"
+                                                ? 1
+                                                : (root.state.detail.risk-label == "Manual / Advice only" ? 0 : 2));
+                                    }
+                                }
+
+                                if root.state.detail.category-line != "" : Text {
+                                    text: root.state.detail.category-line;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-caption;
+                                    font-weight: 600;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+
+                                // Full Finding Title
+                                Text {
+                                    text: root.state.detail.title;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-subtitle;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+
+                                // Fix error callout (if a previous repair failed)
+                                if root.state.detail.fix-error != "" : Rectangle {
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.danger-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.danger-border;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "Last repair failed";
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            font-weight: 600;
+                                            color: Theme.red;
+                                        }
+
+                                        Text {
+                                            text: root.state.detail.fix-error;
+                                            font-family: Theme.mono-family;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Nothing-to-remove callout
+                                if root.state.detail.nothing-to-remove != "" : Rectangle {
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.info-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.info-border;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "Nothing to remove";
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            font-weight: 600;
+                                            color: Theme.blue;
+                                        }
+
+                                        Text {
+                                            text: root.state.detail.nothing-to-remove;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Plain-English summary
+                                if root.state.detail.description != "" : Text {
+                                    text: root.state.detail.description;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-body;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+
+                                // Monospace Technical Details box
+                                if root.state.detail.technical-details != "" : VerticalLayout {
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: "Technical details";
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-caption;
+                                        font-weight: 600;
+                                        color: Theme.muted;
+                                    }
+
+                                    Rectangle {
+                                        background: Theme.log-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        border-radius: Theme.radius-md;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+
+                                            Text {
+                                                text: root.state.detail.technical-details;
+                                                font-family: Theme.mono-family;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                                accessible-role: text;
+                                                accessible-label: "Technical details: " + root.state.detail.technical-details;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // What Repair does section
+                                if root.state.detail.recommended-fix != "" || root.state.detail.fix-steps.length > 0 : VerticalLayout {
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: root.state.detail.fix-heading != ""
+                                            ? root.state.detail.fix-heading
+                                            : "What Repair does";
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-body;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                    }
+
+                                    if root.state.detail.recommended-fix != "" : Text {
+                                        text: root.state.detail.recommended-fix;
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-body;
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if root.state.detail.fix-steps.length > 0 : VerticalLayout {
+                                        spacing: 4px;
+
+                                        for step in root.state.detail.fix-steps : Text {
+                                            text: step;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        FluentScrollbar {
+                            x: parent.width - 11px;
+                            y: 6px;
+                            height: parent.height - 12px;
+                            content-height: detail-flick.content-height;
+                            visible-height: detail-flick.height;
+                            content-y <=> detail-flick.content-y;
+                        }
+                    }
+
+                    FluentDivider {}
+
+                    // Sticky Detail Action Footer: Selection status toggle + Archive
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 12px;
+
+                        // Live selection toggle synced to the highlighted item
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 160px;
+                            height: 32px;
+
+                            for item[pos] in root.state.items : Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                visible: item.highlighted;
+
+                                if item.highlighted && item.row-mode == 0 : HorizontalLayout {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    FluentCheckbox {
+                                        width: 20px;
+                                        horizontal-stretch: 0;
+                                        checked: item.is-selected;
+                                        enabled: !root.state.selection-locked;
+                                        accessible-name: "Toggle repair selection for " + item.title;
+                                        toggled(_) => { root.toggle-issue(pos, item.issue-index); }
+                                    }
+
+                                    Text {
+                                        text: item.is-selected ? "Selected for repair" : "Not selected for repair";
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-body;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+
+                                if item.highlighted && item.row-mode != 0 : HorizontalLayout {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    if item.status-badge != "" : StatusPill {
+                                        horizontal-stretch: 0;
+                                        y: (parent.height - self.height) / 2;
+                                        text: item.status-badge;
+                                        tone: item.status-badge-tone == 1
+                                            ? 3
+                                            : (item.status-badge-tone == 3
+                                                ? 2
+                                                : (item.status-badge-tone == 4 ? 1 : 0));
+                                    }
+
+                                    Text {
+                                        text: item.row-mode == 1
+                                            ? "Already repaired"
+                                            : (item.row-mode == 2
+                                                ? "Waiting for restart"
+                                                : (item.row-mode == 3
+                                                    ? "Manual action only"
+                                                    : "No changes needed"));
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.muted;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        FluentButton {
+                            horizontal-stretch: 0;
+                            text: "Archive";
+                            variant: "secondary";
+                            enabled: root.state.detail.can-archive;
+                            accessible-label-override: "Archive finding " + root.state.detail.title;
+                            clicked => { root.archive-issue(root.state.detail.issue-index); }
+                        }
                     }
                 }
             }
