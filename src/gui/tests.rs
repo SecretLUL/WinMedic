@@ -2830,3 +2830,111 @@ fn send_report_shows_the_report_before_anything_is_sent() {
     assert!(harness.state().overlays.crash_offer.is_some());
     assert!(harness.query_by_label(CRASH_BANNER).is_some());
 }
+
+#[test]
+fn minimized_window_closes_when_should_quit_is_set_in_logic() {
+    let mut app = App::new();
+    app.should_quit = true;
+    let mut win = WinMedicApp::from_app(app);
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        win.tick_logic(ui.ctx());
+    });
+    output.textures_delta.clear();
+    let commands = &output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .expect("root viewport output")
+        .commands;
+    assert!(
+        commands.contains(&egui::ViewportCommand::Close),
+        "tick_logic must send ViewportCommand::Close when should_quit is true: {commands:?}"
+    );
+}
+
+#[test]
+fn tab_focusing_a_button_does_not_disable_shortcuts() {
+    let mut harness = window_with_keys(scanned_app());
+    // Move keyboard focus onto a button via bare Tab.
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    assert!(
+        harness.ctx.memory(|m| m.focused().is_some()),
+        "Tab should focus a widget"
+    );
+
+    // Character shortcut `2` must still switch to Settings even while a button holds focus.
+    harness.event(egui::Event::Text("2".to_string()));
+    harness.run();
+    assert_eq!(harness.state().active_tab, TAB_SETTINGS);
+}
+
+#[test]
+fn held_character_key_repeat_is_suppressed() {
+    let mut harness = window_with_keys(scanned_app());
+    assert!(!harness.state().dry_run);
+
+    // First press of `d` toggles simulation on.
+    harness.event(egui::Event::Key {
+        key: egui::Key::D,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.event(egui::Event::Text("d".to_string()));
+    harness.run();
+    assert!(harness.state().dry_run);
+
+    // Subsequent auto-repeat while `d` is still held must NOT toggle it back off.
+    harness.event(egui::Event::Key {
+        key: egui::Key::D,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.event(egui::Event::Text("d".to_string()));
+    harness.run();
+    assert!(
+        harness.state().dry_run,
+        "held character repeat must be suppressed"
+    );
+}
+
+#[test]
+fn easy_mode_allows_turning_off_simulation_mode() {
+    let mut app = easy_forecast_app();
+    app.dry_run = true;
+    let mut harness = window(app);
+    harness.get_by_label("Turn off simulation").click();
+    harness.run();
+    assert!(!harness.state().dry_run);
+}
+
+#[test]
+fn export_report_and_restore_snapshot_disable_while_busy() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut app = fresh_app();
+    app.scan.is_scanning = true;
+    let harness = window(app);
+    assert!(
+        harness
+            .get_by_label("Export report")
+            .accesskit_node()
+            .is_disabled(),
+        "Export report must be disabled during scan"
+    );
+
+    let mut app = fresh_app();
+    app.repair.is_fixing = true;
+    let harness = settings_window(app, SettingsPage::Undo);
+    assert!(
+        harness
+            .get_by_label("Restore the selected snapshot")
+            .accesskit_node()
+            .is_disabled(),
+        "Restore snapshot must be disabled while repairs run"
+    );
+}

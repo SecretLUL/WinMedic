@@ -601,6 +601,16 @@ fn status_bar(ui: &mut egui::Ui, app: &mut App) {
 }
 
 impl WinMedicApp {
+    #[cfg(test)]
+    pub(crate) fn from_app(app: App) -> Self {
+        Self {
+            app,
+            last_poll: Instant::now(),
+            window: window::WindowLock::default(),
+            taskbar: taskbar::Taskbar::inert(),
+        }
+    }
+
     /// Non-drawing per-frame logic extracted so tests can drive `logic()`
     /// without constructing an opaque `eframe::Frame` (e.g. minimized quit).
     pub(crate) fn tick_logic(&mut self, ctx: &egui::Context) {

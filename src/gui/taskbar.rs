@@ -54,6 +54,14 @@ pub struct Taskbar {
 }
 
 impl Taskbar {
+    #[cfg(test)]
+    pub(crate) fn inert() -> Self {
+        Self {
+            button: None,
+            shown: Progress::Idle,
+        }
+    }
+
     /// The button of `window`. Without one to talk to — a window handle that
     /// is not Win32, or a shell with no taskbar — it does nothing.
     pub fn of(window: &impl HasWindowHandle) -> Self {

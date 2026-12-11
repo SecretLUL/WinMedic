@@ -277,3 +277,56 @@ fn submit_setting_input_validates_and_updates_config() {
     assert!(app.submit_setting_input());
     assert_eq!(app.config.helper_frequency_hours, 48);
 }
+
+#[test]
+fn changing_a_setting_after_a_clean_scan_preserves_passed_and_failed_badges() {
+    use crate::modules::ModuleStatus;
+
+    let mut app = App::new();
+    app.issues.clear();
+    app.scan.last_timestamp = Some("2026-10-10 12:00:00".to_string());
+    app.module_statuses[0].3 = ModuleStatus::Passed;
+    app.module_statuses[1].3 = ModuleStatus::Failed("access denied".to_string());
+
+    app.select_setting(SettingId::VerboseLogging);
+    app.toggle_current_setting();
+
+    assert_eq!(app.module_statuses[0].3, ModuleStatus::Passed);
+    assert_eq!(
+        app.module_statuses[1].3,
+        ModuleStatus::Failed("access denied".to_string())
+    );
+}
+
+#[tokio::test]
+async fn toggling_helper_setting_under_runtime_syncs_in_background() {
+    let mut app = App::new();
+    app.config.helper_enabled = false;
+    app.system_actions.sync_helper_task = |enabled, _| {
+        if enabled {
+            Err("schtasks access denied".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    app.select_setting(SettingId::HelperEnabled);
+    app.toggle_current_setting();
+
+    // Wait for background sync completion event to roll back helper_enabled.
+    for _ in 0..50 {
+        app.process_background_events();
+        if !app.config.helper_enabled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(!app.config.helper_enabled);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("The background scan stays off")),
+        "{:?}",
+        app.status_message
+    );
+}

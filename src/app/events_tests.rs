@@ -1347,3 +1347,151 @@ async fn a_cleanup_with_nothing_to_remove_is_no_failed_repair() {
         app.repair.console_lines
     );
 }
+
+#[test]
+fn scan_channel_disconnect_resets_scanning_and_restores_before_scan() {
+    let (mut app, tx) = scanning_app();
+    let previous_issue = Issue::new(
+        "prev_issue",
+        "network",
+        "Previous finding",
+        "Network",
+        crate::engine::issue::Severity::Warning,
+        crate::engine::issue::RiskScore::Low,
+        "desc",
+        "details",
+        "fix",
+        vec![],
+    );
+    app.issues = vec![previous_issue.clone()];
+    app.scan.health_score = 90;
+    app.set_findings_aside();
+    app.scan.is_scanning = true;
+    app.scan.last_timestamp = Some("2026-01-01 12:00:00".to_string());
+
+    drop(tx);
+    app.process_background_events();
+
+    assert!(!app.scan.is_scanning, "disconnected scan must not wedge");
+    assert!(app.scan.event_rx.is_none());
+    assert_eq!(app.issues.len(), 1);
+    assert_eq!(app.issues[0].id, previous_issue.id);
+    assert_eq!(app.scan.health_score, 90);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("stopped unexpectedly")),
+        "{:?}",
+        app.status_message
+    );
+}
+
+#[test]
+fn repair_channel_disconnect_resets_fixing_and_honors_deferred_quit() {
+    let (mut app, tx) = repairing_app(2);
+    app.request_quit();
+    assert!(app.quit_when_repairs_end);
+    assert!(!app.should_quit, "deferred while repairs run");
+
+    drop(tx);
+    app.process_background_events();
+
+    assert!(!app.repair.is_fixing, "disconnected repair must not wedge");
+    assert!(app.repair.event_rx.is_none());
+    assert!(
+        app.should_quit,
+        "deferred quit must complete when repair channel disconnects"
+    );
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("stopped unexpectedly")),
+        "{:?}",
+        app.status_message
+    );
+}
+
+#[tokio::test]
+async fn rollback_panic_resets_is_restoring_and_honors_deferred_quit() {
+    let mut app = App::new();
+    app.system_actions.restore_registry = |_| panic!("simulated reg import crash");
+    app.pending_confirm = Some(ConfirmRequest::Rollback {
+        description: "Test backup".to_string(),
+        key_path: "HKCU\\Test".to_string(),
+        file_path: "C:\\nonexistent.reg".to_string(),
+    });
+
+    app.confirm_pending_action();
+    assert!(app.safety.is_restoring);
+    app.request_quit();
+    assert!(
+        !app.should_quit,
+        "quit waits for active rollback to finish or unwind"
+    );
+
+    // Wait briefly for the blocking task panic drop guard to deliver its event.
+    for _ in 0..50 {
+        app.process_background_events();
+        if !app.safety.is_restoring {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        !app.safety.is_restoring,
+        "DropGuard must clear is_restoring after panic"
+    );
+    assert!(app.should_quit, "deferred quit fires once rollback unwinds");
+}
+
+#[tokio::test]
+async fn restore_point_missing_does_not_overwrite_open_confirm_or_clobber_restart_into() {
+    let (mut app, tx) = repairing_app(1);
+    let update_confirm = ConfirmRequest::UpdateAvailable {
+        current_version: "0.1.0".to_string(),
+        latest_version: "0.2.0".to_string(),
+        release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0".to_string(),
+        download: None,
+    };
+    app.pending_confirm = Some(update_confirm);
+    app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic-v0.2.0.exe"));
+
+    tx.send(RepairEvent::RestorePointMissing {
+        message: "System Protection is off".to_string(),
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+
+    assert!(
+        matches!(
+            app.pending_confirm,
+            Some(ConfirmRequest::UpdateAvailable { .. })
+        ),
+        "RestorePointMissing must not overwrite an already-open confirm dialog"
+    );
+    assert!(
+        !app.should_quit && app.update.restart_into.is_some(),
+        "pending restart_into must wait while confirmation modals are pending"
+    );
+
+    // Dismissing UpdateAvailable promotes the deferred RepairWithoutRestorePoint modal.
+    app.dismiss_confirm();
+    assert!(
+        matches!(
+            app.pending_confirm,
+            Some(ConfirmRequest::RepairWithoutRestorePoint { .. })
+        ),
+        "deferred RestorePointMissing should be promoted after dismissing active modal"
+    );
+
+    // Still must not restart while RepairWithoutRestorePoint is open.
+    app.process_background_events();
+    assert!(!app.should_quit && app.update.restart_into.is_some());
+
+    // Once dismissed, idle update restart proceeds cleanly.
+    app.dismiss_confirm();
+    app.process_background_events();
+    assert!(app.should_quit);
+}
