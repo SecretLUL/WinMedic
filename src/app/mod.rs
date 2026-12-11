@@ -101,7 +101,7 @@ pub enum BackgroundEvent {
     },
     /// Background completion of syncing the WinMedicHelper scheduled task.
     HelperTaskSynced {
-        setting_index: usize,
+        setting_id: crate::config::SettingId,
         requested_enabled: bool,
         base_message: String,
         result: Result<(), String>,

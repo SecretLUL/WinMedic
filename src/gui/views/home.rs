@@ -61,7 +61,8 @@ pub(super) fn repair_label(dry_run: bool, selected: usize, noun: &str) -> String
 /// what it frees, except DISM's component store cleanup, the icon cache and
 /// the print queue.
 pub(crate) fn deletes_files(issue: &Issue) -> bool {
-    issue.reclaimable_bytes.is_some()
+    issue.deletes_files
+        || issue.reclaimable_bytes.is_some()
         || matches!(
             issue.id.as_str(),
             "sys_clean_winsxs" | "storage_icon_cache_bloated" | PRINT_QUEUE_STUCK

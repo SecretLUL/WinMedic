@@ -5,7 +5,7 @@
 use super::{
     BackgroundEvent, DropGuard, ScanState, TAB_COUNT, TAB_HOME, TAB_SETTINGS, push_bounded_log,
 };
-use crate::config::{AppConfig, ConfigStatus};
+use crate::config::{AppConfig, ConfigStatus, SettingId};
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::reporter::DiagnosticReporter;
 use crate::engine::runner::{DiagnosticEngine, RepairEvent, ScanEvent};
@@ -111,7 +111,7 @@ pub enum SafetyFocus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingInput {
-    pub setting_index: usize,
+    pub setting_id: SettingId,
     pub setting_name: String,
     pub unit: String,
     pub min_value: u64,

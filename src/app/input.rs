@@ -321,6 +321,7 @@ pub fn handle_key(app: &mut App, code: Key) {
 mod tests {
     use super::*;
     use crate::app::{ConfirmRequest, TAB_COUNT};
+    use crate::config::SettingId;
     use crate::engine::issue::{Issue, RiskScore};
     use crate::safety::reg_backup::BackupRecord;
 
@@ -528,7 +529,7 @@ mod tests {
     fn plus_and_minus_adjust_settings_on_settings_tab() {
         let mut app = app();
         app.active_tab = TAB_SETTINGS;
-        app.selected_setting_index = 4; // temp_clean_threshold_mb (default 500)
+        app.select_setting(SettingId::TempCleanThresholdMb);
         let initial = app.config.temp_clean_threshold_mb;
 
         handle_key(&mut app, Key::Char('+'));
@@ -602,24 +603,25 @@ mod tests {
         let mut app = app();
         app.active_tab = TAB_SETTINGS;
         app.backup_records = vec![backup("a"), backup("b"), backup("c")];
-        app.selected_setting_index = 0;
+        app.select_setting(SettingId::CreateVssBeforeRepair);
 
         // Focus starts on the settings list.
         handle_key(&mut app, Key::Down);
-        assert_eq!(app.selected_setting_index, 1);
+        assert_eq!(app.selected_setting(), SettingId::AutoBackupRegistry);
         assert_eq!(app.selected_backup_index, 0, "the backup list stayed put");
 
         handle_key(&mut app, Key::Char('b'));
         handle_key(&mut app, Key::Down);
         assert_eq!(app.selected_backup_index, 1);
         assert_eq!(
-            app.selected_setting_index, 1,
+            app.selected_setting(),
+            SettingId::AutoBackupRegistry,
             "the settings list stayed put"
         );
 
         // While backups hold focus, the setting editors are inert.
         let before = app.config.temp_clean_threshold_mb;
-        app.selected_setting_index = 4; // temp_clean_threshold_mb
+        app.select_setting(SettingId::TempCleanThresholdMb);
         handle_key(&mut app, Key::Char('+'));
         assert_eq!(app.config.temp_clean_threshold_mb, before);
         handle_key(&mut app, Key::Enter);
@@ -856,10 +858,10 @@ mod tests {
         let mut app = app();
         app.config.advanced_mode = false;
         app.active_tab = TAB_SETTINGS;
-        app.selected_setting_index = 0;
+        app.select_setting(SettingId::CreateVssBeforeRepair);
 
         handle_key(&mut app, Key::Down);
-        assert_eq!(app.selected_setting_index, 1);
+        assert_eq!(app.selected_setting(), SettingId::AutoBackupRegistry);
         handle_key(&mut app, Key::Char('b'));
         assert!(app.backups_focused());
     }
@@ -883,7 +885,7 @@ mod tests {
         let mut app = app();
         app.config.temp_clean_threshold_mb = 500;
         app.active_tab = TAB_SETTINGS;
-        app.selected_setting_index = 4; // Temp clean threshold
+        app.select_setting(SettingId::TempCleanThresholdMb);
         assert_eq!(app.config.temp_clean_threshold_mb, 500);
 
         // Enter opens input modal

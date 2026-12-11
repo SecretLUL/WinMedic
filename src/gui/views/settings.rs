@@ -10,6 +10,7 @@
 //! of small print in Easy mode's window, which cannot be made larger.
 
 use crate::app::{App, SafetyFocus, SettingsPage};
+use crate::config::SettingId;
 use crate::gui::{motion, theme};
 use eframe::egui::{self, RichText};
 
@@ -65,8 +66,8 @@ fn page_body(ui: &mut egui::Ui, app: &mut App, page: SettingsPage) {
             ui.label(theme::heading(ui, page.title(), 20.0));
             ui.label(theme::muted(app.settings_summary(page)));
             ui.add_space(10.0);
-            for index in app.settings_on(page) {
-                setting(ui, app, index);
+            for id in app.settings_on(page) {
+                setting(ui, app, id);
             }
             match page {
                 SettingsPage::Repairs => {}
@@ -179,11 +180,6 @@ fn current_page_mark(ui: &egui::Ui, entry: egui::Rect, top: f32) {
     );
 }
 
-/// The settings that take a number, and open the input dialog to get one.
-fn is_numeric(index: usize) -> bool {
-    matches!(index, 4 | 5 | 8)
-}
-
 /// The two lists of the Settings view the arrow keys move through, as
 /// [`theme::keep_in_view`] tells them apart: going from one to the other is a
 /// move too.
@@ -193,14 +189,12 @@ const BACKUP_ROWS: usize = 1;
 /// One setting: its name with the tick box or the value, and under it one
 /// line on what it does. The row the arrow keys point at is tinted, so the
 /// keyboard moves something visible.
-fn setting(ui: &mut egui::Ui, app: &mut App, index: usize) {
-    let Some((label, value, explanation)) = app.config.setting_row(index) else {
-        return;
-    };
+fn setting(ui: &mut egui::Ui, app: &mut App, id: SettingId) {
+    let (label, value, explanation) = app.config.describe_id(id);
     // The keyboard hints live in the help sheet; the description keeps only
     // what the setting does.
     let description = explanation.split(" [").next().unwrap_or(explanation);
-    let keyboard = !app.backups_focused() && index == app.selected_setting_index;
+    let keyboard = !app.backups_focused() && id == app.selected_setting();
 
     let fill = if keyboard {
         ui.visuals().selection.bg_fill.gamma_multiply(0.2)
@@ -213,7 +207,7 @@ fn setting(ui: &mut egui::Ui, app: &mut App, index: usize) {
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let clicked = if is_numeric(index) {
+            let clicked = if id.is_numeric() {
                 ui.horizontal(|ui| {
                     ui.add_space(NAME_INDENT);
                     ui.label(label);
@@ -237,22 +231,25 @@ fn setting(ui: &mut egui::Ui, app: &mut App, index: usize) {
                 .show(ui, |ui| {
                     ui.label(theme::muted(description).size(12.5));
                     // Not behind the switch: looking takes no yes.
-                    if index == crate::config::AppConfig::USAGE_DATA_SETTING
-                        && ui.link("Show what is sent").clicked()
-                    {
+                    if id == SettingId::ShareUsageData && ui.link("Show what is sent").clicked() {
                         app.open_usage_preview();
                     }
                 });
             clicked
         });
     if keyboard {
-        theme::keep_in_view(ui, "settings", (SETTING_ROWS, index), row.response.rect);
+        theme::keep_in_view(
+            ui,
+            "settings",
+            (SETTING_ROWS, id.index()),
+            row.response.rect,
+        );
     }
 
     if row.inner {
         app.safety_focus = SafetyFocus::Settings;
-        app.selected_setting_index = index;
-        if is_numeric(index) {
+        app.select_setting(id);
+        if id.is_numeric() {
             app.open_setting_input();
         } else {
             app.toggle_current_setting();
