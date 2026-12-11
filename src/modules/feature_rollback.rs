@@ -8,7 +8,7 @@
 //! but 0x800f0922 to show for it. Which installer failed, and with what, is
 //! in the CBS logs only, in English on every system.
 
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// How much of the end of each CBS log is read first. The advanced
@@ -96,15 +96,6 @@ fn component(text: &str) -> Option<String> {
 
 /// The rollbacks in `log` - CBS log text, oldest first - that no later
 /// servicing run made good, the newest of each installer.
-///
-/// A rollback is an installer's `Failed execution of queue item Installer:
-/// <name> ({guid}) with HRESULT <hr>` and, after it, the queue's `Failed to
-/// process advanced operation queue ... CBS_E_INSTALLERS_FAILED`. A later
-/// run makes it good when the same installer completes in it (its
-/// `CSIPERF:AIDONE` line, then `Completion status: S_OK`) and the run ends
-/// `Processing complete. [HRESULT = 0x00000000 - S_OK]`. The run that rolls
-/// back runs the installer too, uninstalling, and ends with
-/// CBS_E_INSTALLERS_FAILED, so it does not count.
 pub fn unresolved_rollbacks(log: &str) -> Vec<Rollback> {
     let mut reader = RollbackReader::default();
     for line in log.lines() {
@@ -118,9 +109,6 @@ pub fn unresolved_rollbacks(log: &str) -> Vec<Rollback> {
 #[derive(Debug, Default)]
 pub struct RollbackReader {
     rolled_back: Vec<Rollback>,
-    // The run being read: failures waiting for the queue's verdict, the
-    // installers that completed, the components each worked on, and the
-    // installer whose completion status comes next.
     failed: Vec<Rollback>,
     completed: Vec<String>,
     worked_on: Vec<(String, String)>,
@@ -131,8 +119,6 @@ impl RollbackReader {
     pub fn line(&mut self, line: &str) {
         let line = line.trim_end_matches('\r');
         if let Some(rest) = line.trim_start().strip_prefix("CSIPERF:AIDONE;") {
-            // `{guid};<component, version ..., arch ...>;<n>us`, the
-            // component `(null)` for an installer's run as a whole.
             let Some((guid, rest)) = rest.split_once(';') else {
                 return;
             };
@@ -186,32 +172,81 @@ impl RollbackReader {
     }
 }
 
+/// Stream the last `max_bytes` of `path` (from the first whole line when
+/// seeking past byte 0) directly into `reader` without buffering the whole
+/// tail in memory.
+fn feed_tail(reader: &mut RollbackReader, path: &Path, max_bytes: u64, raw: &mut Vec<u8>) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    let start = len.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = BufReader::new(file);
+    raw.clear();
+    if start > 0 {
+        if buf.read_until(b'\n', raw).is_err() {
+            return;
+        }
+        raw.clear();
+    }
+    while let Ok(n) = buf.read_until(b'\n', raw) {
+        if n == 0 {
+            break;
+        }
+        if raw.ends_with(b"\n") {
+            raw.pop();
+        }
+        reader.line(&String::from_utf8_lossy(raw));
+        raw.clear();
+    }
+}
+
+/// Stream every line of `path` directly into `reader`.
+fn feed_whole(reader: &mut RollbackReader, path: &Path, raw: &mut Vec<u8>) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut buf = BufReader::new(file);
+    raw.clear();
+    while let Ok(n) = buf.read_until(b'\n', raw) {
+        if n == 0 {
+            break;
+        }
+        if raw.ends_with(b"\n") {
+            raw.pop();
+        }
+        reader.line(&String::from_utf8_lossy(raw));
+        raw.clear();
+    }
+}
+
 /// The rollbacks in `logs`, oldest first, that no later installation made
 /// good.
 ///
-/// The last `tail_bytes` of each log are read first: that is where a start's
-/// installers are logged. A rollback found there is then checked against
-/// the logs as a whole, read a line at a time, since the installation that
-/// made it good can lie further back in a newer log than the part read. A
-/// rollback only further back than the ends is older than what they hold,
-/// and is left alone.
+/// The last `tail_bytes` of each log are streamed first: that is where a
+/// start's installers are logged. A rollback found there is then checked
+/// against the logs as a whole, streamed a line at a time, since the
+/// installation that made it good can lie further back in a newer log than
+/// the part read. A rollback only further back than the ends is older than
+/// what they hold, and is left alone.
 pub fn rollbacks_in(logs: &[PathBuf], tail_bytes: u64) -> Vec<Rollback> {
-    let ends: Vec<String> = logs
-        .iter()
-        .filter_map(|log| tail(log, tail_bytes))
-        .collect();
-    let found = unresolved_rollbacks(&ends.join("\n"));
+    let mut raw = Vec::new();
+    let mut tail_reader = RollbackReader::default();
+    for log in logs {
+        feed_tail(&mut tail_reader, log, tail_bytes, &mut raw);
+    }
+    let found = tail_reader.rollbacks();
     if found.is_empty() {
         return found;
     }
     let mut whole = RollbackReader::default();
     for log in logs {
-        let Ok(file) = std::fs::File::open(log) else {
-            continue;
-        };
-        for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-            whole.line(&String::from_utf8_lossy(&line));
-        }
+        feed_whole(&mut whole, log, &mut raw);
     }
     let whole = whole.rollbacks();
     found
@@ -222,23 +257,6 @@ pub fn rollbacks_in(logs: &[PathBuf], tail_bytes: u64) -> Vec<Rollback> {
                 .any(|still| still.guid == rollback.guid && still.at == rollback.at)
         })
         .collect()
-}
-
-/// The end of `path`, from the first whole line in it.
-fn tail(path: &Path, max_bytes: u64) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))
-        .ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    Some(if len > max_bytes {
-        text.split_once('\n')
-            .map_or_else(String::new, |(_, rest)| rest.to_string())
-    } else {
-        text
-    })
 }
 
 /// The logs to read for `cbs_log`: the `CbsPersist_<time>.log` files beside
@@ -271,13 +289,26 @@ pub fn cbs_logs(cbs_log: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_tmp::TempDir;
+    use std::io::Read;
 
-    // Cut from the development PC's CBS logs: the Container Installer
-    // failing at the start at 20:50 and the start that rolled it back
-    // (CbsPersist_20261008190827.log), the same at 21:14
-    // (CbsPersist_20261008192300.log), and the start at 23:01 that installed
-    // Windows Sandbox (CbsPersist_20261008212907.log). See
-    // tests/fixtures/README.md.
+    /// The end of `path`, from the first whole line in it (helper for tests).
+    fn tail(path: &Path, max_bytes: u64) -> Option<String> {
+        let mut file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(max_bytes)))
+            .ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Some(if len > max_bytes {
+            text.split_once('\n')
+                .map_or_else(String::new, |(_, rest)| rest.to_string())
+        } else {
+            text
+        })
+    }
+
     const ROLLED_BACK: &[u8] =
         include_bytes!("../../tests/fixtures/files/cbs_container_installer_rolled_back.bin");
     const ROLLED_BACK_AGAIN: &[u8] =
@@ -315,7 +346,6 @@ mod tests {
         );
     }
 
-    /// Two rollbacks of the same installer are one, the newer.
     #[test]
     fn the_newest_rollback_of_an_installer_stands() {
         let rollbacks = unresolved_rollbacks(&text(&[ROLLED_BACK, ROLLED_BACK_AGAIN]));
@@ -323,19 +353,14 @@ mod tests {
         assert_eq!(rollbacks[0].at, "2026-10-08 21:19:36");
     }
 
-    /// The development PC today: the installation at 23:01 went through.
     #[test]
     fn a_later_installation_makes_it_good() {
         let logs = text(&[ROLLED_BACK, ROLLED_BACK_AGAIN, INSTALLED]);
         assert!(unresolved_rollbacks(&logs).is_empty());
-        // Read the other way round, the installation is older than the
-        // rollbacks and makes nothing good.
         let reversed = text(&[INSTALLED, ROLLED_BACK]);
         assert_eq!(unresolved_rollbacks(&reversed).len(), 1);
     }
 
-    /// The start that rolls back runs the installer too, uninstalling, with
-    /// S_OK - and ends with CBS_E_INSTALLERS_FAILED.
     #[test]
     fn the_rollback_itself_is_no_installation() {
         let log = text(&[ROLLED_BACK]);
@@ -347,8 +372,6 @@ mod tests {
         assert_eq!(unresolved_rollbacks(&log).len(), 1);
     }
 
-    /// Without the queue's CBS_E_INSTALLERS_FAILED a failed installer
-    /// rolled nothing back.
     #[test]
     fn an_installer_failure_without_a_rollback_is_none() {
         let log = text(&[ROLLED_BACK])
@@ -363,7 +386,6 @@ mod tests {
         assert!(unresolved_rollbacks("").is_empty());
     }
 
-    /// Another installer in the same place: found, but not in the table.
     #[test]
     fn an_installer_the_table_does_not_know_is_still_found() {
         let log = text(&[ROLLED_BACK])
@@ -378,33 +400,14 @@ mod tests {
         assert!(installer(&rollbacks[0].guid).is_none());
     }
 
-    /// A folder of logs, removed when the test ends.
-    struct Logs(PathBuf);
-
-    impl Logs {
-        fn new(tag: &str, logs: &[(&str, Vec<u8>)]) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("winmedic_rollback_{tag}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            for (name, bytes) in logs {
-                std::fs::write(dir.join(name), bytes).unwrap();
-            }
-            Self(dir)
+    fn make_logs(tag: &str, logs: &[(&str, Vec<u8>)]) -> TempDir {
+        let dir = TempDir::new(&format!("rollback_{tag}"));
+        for (name, bytes) in logs {
+            dir.write_file(name, bytes);
         }
-
-        fn paths(&self, names: &[&str]) -> Vec<PathBuf> {
-            names.iter().map(|name| self.0.join(name)).collect()
-        }
+        dir
     }
 
-    impl Drop for Logs {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Lines of other servicing, `count` of them.
     fn filler(count: usize) -> Vec<u8> {
         "2026-10-08 23:30:00, Info                  CBS    Exec: other servicing\r\n"
             .repeat(count)
@@ -415,19 +418,18 @@ mod tests {
     fn only_the_end_of_a_log_is_read_and_from_a_whole_line() {
         let mut log = ROLLED_BACK.to_vec();
         log.extend(filler(100));
-        let logs = Logs::new("tail", &[("CbsPersist_1.log", log)]);
-        let path = &logs.paths(&["CbsPersist_1.log"])[0];
-        let whole = tail(path, 1 << 20).unwrap();
+        let logs = make_logs("tail", &[("CbsPersist_1.log", log)]);
+        let path = logs.join("CbsPersist_1.log");
+        let whole = tail(&path, 1 << 20).unwrap();
         assert_eq!(unresolved_rollbacks(&whole).len(), 1);
-        let end = tail(path, filler(100).len() as u64 + 10).unwrap();
+        let end = tail(&path, filler(100).len() as u64 + 10).unwrap();
         assert!(end.starts_with("2026-10-08 23:30:00"), "{end:.80}");
         assert!(unresolved_rollbacks(&end).is_empty());
     }
 
-    /// The rollbacks found in the ends of the logs, confirmed in the whole.
     #[test]
     fn a_rollback_at_the_end_is_reported() {
-        let logs = Logs::new(
+        let logs = make_logs(
             "found",
             &[
                 ("CbsPersist_1.log", ROLLED_BACK.to_vec()),
@@ -435,27 +437,25 @@ mod tests {
             ],
         );
         let found = rollbacks_in(
-            &logs.paths(&["CbsPersist_1.log", "CbsPersist_2.log"]),
+            &[logs.join("CbsPersist_1.log"), logs.join("CbsPersist_2.log")],
             1 << 20,
         );
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].at, "2026-10-08 21:19:36");
     }
 
-    /// The installation that made it good lies further back in the newer
-    /// log than the part read first: it still counts.
     #[test]
     fn a_later_installation_beyond_the_end_read_still_counts() {
         let mut installed = INSTALLED.to_vec();
         installed.extend(filler(200));
-        let logs = Logs::new(
+        let logs = make_logs(
             "beyond",
             &[
                 ("CbsPersist_1.log", ROLLED_BACK.to_vec()),
                 ("CbsPersist_2.log", installed),
             ],
         );
-        let paths = logs.paths(&["CbsPersist_1.log", "CbsPersist_2.log"]);
+        let paths = [logs.join("CbsPersist_1.log"), logs.join("CbsPersist_2.log")];
         let ends: Vec<String> = paths.iter().filter_map(|p| tail(p, 8192)).collect();
         assert_eq!(
             unresolved_rollbacks(&ends.join("\n")).len(),
@@ -465,22 +465,18 @@ mod tests {
         assert!(rollbacks_in(&paths, 8192).is_empty());
     }
 
-    /// A rollback further back than the ends of the logs is older than what
-    /// they hold, and is left alone.
     #[test]
     fn a_rollback_further_back_is_left_alone() {
         let mut log = ROLLED_BACK.to_vec();
         log.extend(filler(200));
-        let logs = Logs::new("older", &[("CbsPersist_1.log", log)]);
-        assert!(rollbacks_in(&logs.paths(&["CbsPersist_1.log"]), 8192).is_empty());
-        assert!(rollbacks_in(&logs.paths(&["missing.log"]), 8192).is_empty());
+        let logs = make_logs("older", &[("CbsPersist_1.log", log)]);
+        assert!(rollbacks_in(&[logs.join("CbsPersist_1.log")], 8192).is_empty());
+        assert!(rollbacks_in(&[logs.join("missing.log")], 8192).is_empty());
     }
 
     #[test]
     fn the_logs_are_read_oldest_first_and_cbs_log_last() {
-        let dir = std::env::temp_dir().join(format!("winmedic_cbs_logs_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("cbs_logs");
         for name in [
             "CbsPersist_20261008212907.log",
             "CbsPersist_20261005120129.log",
@@ -488,13 +484,12 @@ mod tests {
             "CBS.log",
             "FilterList.log",
         ] {
-            std::fs::write(dir.join(name), b"").unwrap();
+            dir.write_file(name, b"");
         }
         let names: Vec<String> = cbs_logs(&dir.join("CBS.log"))
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             names,
             [
