@@ -1,137 +1,27 @@
-#![allow(dead_code, unused_imports)]
-
 use crate::common;
 
-use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    DISM_ANALYZE_CLEAN, DISM_ANALYZE_ENGLISH_RECLAIMABLE, DISM_ANALYZE_GERMAN_RECLAIMABLE,
-    GITHUB_RELEASE_CURRENT_JSON, GITHUB_RELEASE_DRAFT_JSON, GITHUB_RELEASE_NEWER_JSON,
-    MockWindowsPaths, ProgrammableMockRunner, TempWorkspace, sandboxed_cleaner,
+    DISM_ANALYZE_ENGLISH_RECLAIMABLE, DISM_ANALYZE_GERMAN_RECLAIMABLE, GITHUB_RELEASE_CURRENT_JSON,
+    GITHUB_RELEASE_DRAFT_JSON, GITHUB_RELEASE_NEWER_JSON, ProgrammableMockRunner, TempWorkspace,
+    dism_analyze_clean, sandboxed_cleaner,
 };
-use winmedic::app::{App, BackgroundEvent, ConfirmRequest, TAB_HOME, TAB_SETTINGS};
+use winmedic::app::{App, ConfirmRequest, TAB_HOME};
 use winmedic::config::AppConfig;
 use winmedic::engine::issue::{RiskScore, Severity};
 use winmedic::engine::runner::DiagnosticEngine;
 use winmedic::modules::system_cleaner::{
-    SystemCleanerModule, clean_log_dir_files, clean_path_contents, format_bytes,
-    parse_winsxs_analysis, scan_log_dir_files, scan_path_recursive,
+    clean_log_dir_files, clean_path_contents, format_bytes, parse_winsxs_analysis,
+    scan_log_dir_files, scan_path_recursive,
 };
-use winmedic::modules::{
-    DiagnosticModule, ModuleConfig, get_all_modules, get_all_modules_with_runner,
-};
-use winmedic::utils::cmd::{CmdOutput, CommandRunner, MockCommandRunner};
+use winmedic::modules::{DiagnosticModule, ModuleConfig, get_all_modules_with_runner};
+use winmedic::utils::cmd::CmdOutput;
 use winmedic::utils::updater::{
-    GITHUB_LATEST_RELEASE_URL, GITHUB_USER_AGENT, GitHubRelease, SemVer, UpdateInfo,
-    check_for_update, is_safe_release_url, is_update_available, validate_release_url,
+    GITHUB_LATEST_RELEASE_URL, SemVer, UpdateInfo, check_for_update, is_safe_release_url,
+    is_update_available, validate_release_url,
 };
-
-// ============================================================================
-// FEATURE 1: Git Branch Fast-Forward (M1, R1)
-// ============================================================================
-
-#[test]
-fn test_tier1_f01_git_branch_naming_convention() {
-    let feature_branch = "feature/enhancements";
-    assert!(feature_branch.starts_with("feature/"));
-    assert_eq!(feature_branch, "feature/enhancements");
-}
-
-#[test]
-fn test_tier1_f01_git_mock_fast_forward_merge_simulation() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::ok(
-            "Updating a1b2c3d..e4f5g6h\nFast-forward\n 5 files changed, 250 insertions(+)",
-        ),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run(
-                "git.exe",
-                &["merge", "--ff-only", "main"],
-                Duration::from_secs(5),
-            )
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(out.success);
-    assert!(out.stdout.contains("Fast-forward"));
-}
-
-#[test]
-fn test_tier1_f01_git_mock_branch_verification() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response("git.exe", CmdOutput::ok("* feature/enhancements\n  main\n"));
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run("git.exe", &["branch", "--list"], Duration::from_secs(5))
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(out.stdout.contains("feature/enhancements"));
-}
-
-#[test]
-fn test_tier1_f01_git_mock_status_clean() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::ok("nothing to commit, working tree clean"),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run(
-                "git.exe",
-                &["status", "--porcelain"],
-                Duration::from_secs(5),
-            )
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(out.success);
-}
-
-#[test]
-fn test_tier1_f01_git_mock_log_continuity() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::ok("commit e4f5g6h (HEAD -> feature/enhancements, main)\nAuthor: WinMedic\n"),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run(
-                "git.exe",
-                &["log", "-n", "1", "--oneline"],
-                Duration::from_secs(5),
-            )
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(out.stdout.contains("feature/enhancements"));
-}
 
 // ============================================================================
 // FEATURE 2: WinSxS Component Store Deep Clean (M2, R2.1)
@@ -141,10 +31,10 @@ fn test_tier1_f01_git_mock_log_continuity() {
 fn test_tier1_f02_winsxs_analyze_english_parser() {
     let analysis = parse_winsxs_analysis(DISM_ANALYZE_ENGLISH_RECLAIMABLE);
     assert!(analysis.cleanup_recommended);
-    assert_eq!(analysis.reclaimable_packages, 3);
-    assert_eq!(analysis.reported_size, Some("8.12 GB".to_string()));
-    assert_eq!(analysis.backups_size, Some("2.50 GB".to_string()));
-    assert_eq!(analysis.cache_size, Some("0.85 GB".to_string()));
+    assert_eq!(analysis.reclaimable_packages, 4);
+    assert_eq!(analysis.reported_size, Some("17.64 GB".to_string()));
+    assert_eq!(analysis.backups_size, Some("7.98 GB".to_string()));
+    assert_eq!(analysis.cache_size, Some("285.62 MB".to_string()));
 }
 
 #[test]
@@ -173,8 +63,8 @@ async fn test_tier1_f02_winsxs_scan_creates_issue_when_recommended() {
     let issue = winsxs_issue.unwrap();
     assert_eq!(issue.severity, Severity::Warning);
     assert_eq!(issue.risk_score, RiskScore::Medium);
-    assert!(issue.title.contains("3 reclaimable packages"));
-    assert!(issue.technical_details.contains("8.12 GB"));
+    assert!(issue.title.contains("4 reclaimable packages"));
+    assert!(issue.technical_details.contains("17.64 GB"));
 }
 
 #[tokio::test]
@@ -182,7 +72,7 @@ async fn test_tier1_f02_winsxs_scan_clean_when_not_recommended() {
     let runner = Arc::new(ProgrammableMockRunner::new());
     runner.set_response_for_cmd_and_args(
         "dism.exe /Online /NoRestart /Cleanup-Image /AnalyzeComponentStore /English",
-        CmdOutput::ok(DISM_ANALYZE_CLEAN),
+        CmdOutput::ok(dism_analyze_clean()),
     );
 
     let (_sandbox, module) = sandboxed_cleaner("tier1_features_155", runner);
@@ -454,15 +344,17 @@ fn test_tier1_f06_setup_logs_clean_preserves_non_logs() {
 #[test]
 fn test_tier1_f06_setup_logs_cbs_dism_mosetup_discovery() {
     let ws = TempWorkspace::new("setup_dirs");
-    let p = ws.populate_mock_windows_tree();
+    let cbs = ws.create_dir("Windows/Logs/CBS");
+    let dism_logs = ws.create_dir("Windows/Logs/DISM");
+    let mosetup = ws.create_dir("Windows/Logs/MoSetup");
     // CBS.log is kept for System Integrity; its compressed archives are not.
     ws.create_file("Windows/Logs/CBS/CbsPersist_20261005062713.cab", &[0; 500]);
     ws.create_file("Windows/Logs/DISM/dism.log", &[0; 600]);
     ws.create_file("Windows/Logs/MoSetup/UpdateAgent.log", &[0; 700]);
 
-    let cbs_stats = scan_log_dir_files(&p.cbs);
-    let dism_stats = scan_log_dir_files(&p.dism_logs);
-    let mosetup_stats = scan_log_dir_files(&p.mosetup);
+    let cbs_stats = scan_log_dir_files(&cbs);
+    let dism_stats = scan_log_dir_files(&dism_logs);
+    let mosetup_stats = scan_log_dir_files(&mosetup);
 
     assert_eq!(cbs_stats.files, 1);
     assert_eq!(dism_stats.files, 1);
@@ -703,22 +595,30 @@ fn test_tier1_f09_recycle_bin_empty_directory() {
     assert_eq!(stats.bytes, 0);
 }
 
-#[test]
-fn test_tier1_f09_recycle_bin_issue_metadata() {
-    let issue = winmedic::engine::issue::Issue::new(
-        "sys_clean_recycle_bin",
-        "system_cleaner",
-        "Windows Recycle Bin (1.20 GB, 55 files)",
-        "System & Cache Cleaner",
-        Severity::Info,
-        RiskScore::Low,
-        "Recycle Bin",
-        "Recycle Bin contents: 1.20 GB across 55 files",
-        "Empty the Recycle Bin on every drive",
-        vec!["PowerShell Clear-RecycleBin -Force".to_string()],
-    );
-    assert_eq!(issue.id, "sys_clean_recycle_bin");
+#[tokio::test]
+async fn test_tier1_f09_recycle_bin_issue_metadata() {
+    let runner = Arc::new(ProgrammableMockRunner::new());
+    let (ws, module) = sandboxed_cleaner("recycle_bin_metadata", runner);
+    let deleted = ws.create_file("$Recycle.Bin/S-1-5-21/$RTEST.bin", b"");
+    std::fs::File::options()
+        .write(true)
+        .open(&deleted)
+        .unwrap()
+        .set_len(11 * 1024 * 1024)
+        .unwrap();
+
+    let issues = module.scan(None).await.expect("scan failed");
+    let issue = issues
+        .iter()
+        .find(|i| i.id == "sys_clean_recycle_bin")
+        .expect("Recycle Bin finding must be raised above the reporting floor");
+
     assert_eq!(issue.severity, Severity::Info);
+    assert_eq!(issue.risk_score, RiskScore::High);
+    assert!(
+        !issue.is_selected,
+        "Emptying the Recycle Bin is irreversible and must not be auto-selected"
+    );
 }
 
 // ============================================================================
@@ -975,7 +875,8 @@ fn test_tier1_f12_system_cleaner_metadata() {
 #[test]
 fn test_tier1_f12_diagnostic_engine_contains_all_fourteen_modules() {
     let config = AppConfig::default();
-    let engine = DiagnosticEngine::new(&config);
+    let runner = Arc::new(ProgrammableMockRunner::new());
+    let engine = DiagnosticEngine::with_runner(&config, runner);
     assert_eq!(engine.modules().len(), 14);
 }
 
@@ -998,7 +899,8 @@ async fn test_tier1_f12_app_initializes_with_fourteen_module_statuses() {
 #[test]
 fn test_tier1_f12_all_module_ids_unique() {
     let cfg = ModuleConfig::default();
-    let modules = get_all_modules(&cfg);
+    let runner = Arc::new(ProgrammableMockRunner::new());
+    let modules = get_all_modules_with_runner(&cfg, runner);
     let mut ids = std::collections::HashSet::new();
     for m in &modules {
         assert!(ids.insert(m.id()), "Duplicate module id found: {}", m.id());
@@ -1007,8 +909,6 @@ fn test_tier1_f12_all_module_ids_unique() {
 
 #[tokio::test]
 async fn test_tier1_f12_whea_logger_scan_and_repair_integration() {
-    use winmedic::engine::runner::{DiagnosticEngine, RepairOptions};
-
     let runner = Arc::new(ProgrammableMockRunner::new());
     // wevtutil /f:xml output, the only form WinMedic reads events in.
     runner.set_response(
@@ -1244,7 +1144,7 @@ fn test_tier1_f14_is_update_available_helper() {
 }
 
 // ============================================================================
-// FEATURE 15: TUI Confirmation Modal (M3, R3.3)
+// FEATURE 15: GUI Confirmation Modal (M3, R3.3)
 // ============================================================================
 
 #[tokio::test]
@@ -1265,37 +1165,33 @@ async fn test_tier1_f15_modal_confirm_request_update_available_fields() {
 }
 
 #[tokio::test]
-async fn test_tier1_f15_app_update_checked_event_sets_pending_confirm() {
+async fn test_tier1_f15_app_show_update_notice_opens_pending_confirm_on_demand() {
     let mut app = App::new();
     app.config.check_for_updates = true;
-
-    let update = UpdateInfo {
+    app.available_update = Some(UpdateInfo {
         current_version: "0.1.0".to_string(),
         latest_version: "v0.2.0".to_string(),
         release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0".to_string(),
         release_name: Some("v0.2.0".to_string()),
         release_body: Some("Notes".to_string()),
         download: None,
-    };
+    });
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    tx.send(BackgroundEvent::UpdateChecked(Some(update)))
-        .unwrap();
+    // Background update checks park the notice without auto-opening a modal.
+    app.process_background_events();
+    assert!(app.pending_confirm.is_none());
+    assert!(app.available_update.is_some());
 
-    // Emulate background event handling
-    if let Ok(BackgroundEvent::UpdateChecked(Some(info))) = rx.try_recv()
-        && app.config.check_for_updates
-    {
-        app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
-            current_version: info.current_version.clone(),
-            latest_version: info.latest_version.clone(),
-            release_url: info.release_url.clone(),
-            download: None,
-        });
-        app.available_update = Some(info);
-    }
-
-    assert!(app.pending_confirm.is_some());
+    // The user opens the update dialog deliberately via show_update_notice().
+    app.show_update_notice();
+    assert!(matches!(
+        app.pending_confirm,
+        Some(ConfirmRequest::UpdateAvailable {
+            ref current_version,
+            ref latest_version,
+            ..
+        }) if current_version == "0.1.0" && latest_version == "v0.2.0"
+    ));
     assert!(app.available_update.is_some());
 }
 
@@ -1328,28 +1224,15 @@ async fn test_tier1_f15_app_confirm_pending_clears_and_executes() {
 }
 
 #[tokio::test]
-async fn test_tier1_f15_modal_skipped_when_check_for_updates_disabled() {
+async fn test_tier1_f15_update_check_skipped_when_disabled() {
     let mut app = App::new();
     app.config.check_for_updates = false;
 
-    let update = UpdateInfo {
-        current_version: "0.1.0".to_string(),
-        latest_version: "v0.2.0".to_string(),
-        release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0".to_string(),
-        release_name: Some("v0.2.0".to_string()),
-        release_body: None,
-        download: None,
-    };
+    // Returns immediately without spawning a network request when disabled.
+    app.start_update_check();
+    app.process_background_events();
 
-    if app.config.check_for_updates {
-        app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
-            current_version: update.current_version,
-            latest_version: update.latest_version,
-            release_url: update.release_url,
-            download: None,
-        });
-    }
-
+    assert!(app.available_update.is_none());
     assert!(app.pending_confirm.is_none());
 }
 
@@ -1368,27 +1251,14 @@ fn test_tier1_f16_browser_launch_empty_url_rejected() {
 fn test_tier1_f16_browser_launch_valid_url_accepted() {
     let valid_url = "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0";
     assert!(is_safe_release_url(valid_url));
+    assert!(validate_release_url(valid_url).is_ok());
 }
 
 #[test]
-fn test_tier1_f16_browser_launch_mock_command_execution() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response("cmd.exe", CmdOutput::ok(""));
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run_cmd(
-                "start \"\" https://github.com/SecretLUL/WinMedic",
-                Duration::from_secs(5),
-            )
-            .await
-    });
-
-    assert!(res.is_ok());
-    let calls = runner.calls_for("cmd.exe");
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0][1].contains("start \"\" https://github.com/SecretLUL/WinMedic"));
+fn test_tier1_f16_browser_launch_non_github_host_rejected() {
+    let foreign_url = "https://example.com/SecretLUL/WinMedic/releases/tag/v0.2.0";
+    assert!(!is_safe_release_url(foreign_url));
+    assert!(validate_release_url(foreign_url).is_err());
 }
 
 #[test]
