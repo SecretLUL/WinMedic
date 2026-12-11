@@ -1,18 +1,16 @@
 name: CI
 
 on:
-  # Not for a push that changes documentation only, the files below: merging
-  # release notes ran every job, a release build included, on code CI had
-  # already passed. labels.yml (what a `documentation` pull request may
-  # change) and release.yml (which then accepts the commit CI passed before)
-  # list the same files; a change here goes there too.
+  # Pull requests already run every check on the exact tree that lands on
+  # main (strict up-to-date status checks), and release.yml accepts that green
+  # PR run directly. Running CI again on every code merge only duplicated work
+  # and slowed down releases. Keep push runs only when dependencies or MSRV
+  # change so main's Rust build cache stays fresh for future pull requests.
   push:
     branches: [ "main" ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - '.github/ISSUE_TEMPLATE/**'
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   # Deliberately unfiltered: a `branches:` filter here matches the PR's *target*
   # branch, so restricting it to main means pull requests into any other branch
   # (long-lived feature branches, release branches) merge without ever being
@@ -22,6 +20,7 @@ on:
   # the label skipped. Adding a label changes nothing here; labels.yml checks it.
   pull_request:
     types: [opened, synchronize, reopened, unlabeled]
+  workflow_dispatch:
 
 # Force-pushing to a branch under review should not leave the superseded run
 # burning a Windows runner to completion.
@@ -53,6 +52,7 @@ jobs:
   # A question that fails leaves the output empty, and the jobs below run.
   labels:
     name: Documentation Label
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -61,7 +61,6 @@ jobs:
     steps:
       - name: Ask GitHub for the labels
         id: ask
-        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -175,7 +174,7 @@ jobs:
         shell: pwsh
         run: |
           $lines = [System.Collections.Generic.List[string]]::new()
-          cargo run --locked --quiet -- --scan 2>&1 | ForEach-Object {
+          .\target\debug\winmedic.exe --scan 2>&1 | ForEach-Object {
             $line = "$_"
             Write-Host $line
             $lines.Add($line)
@@ -259,32 +258,3 @@ jobs:
       # egui. The tree audits clean as of that change.
       - name: Audit Dependencies
         run: cargo audit
-
-  # `lto = true` plus `codegen-units = 1` makes this the most expensive job in
-  # the workflow by a wide margin, and on a pull request it proves only that
-  # the release profile still links. Run it once per merge instead of once per
-  # push to every open branch; the release workflow builds the real artifact.
-  build:
-    name: Build Release Binary
-    runs-on: windows-latest
-    if: github.event_name == 'push'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Build Release
-        run: cargo build --locked --release
-
-      - name: Verify Binary
-        shell: pwsh
-        run: |
-          if (-not (Test-Path .\target\release\winmedic.exe)) {
-            Write-Error "Release binary was not generated!"
-            exit 1
-          }
-          .\target\release\winmedic.exe --version
