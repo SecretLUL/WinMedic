@@ -852,6 +852,26 @@ async fn the_icon_cache_script_parses_and_launches_explorer_non_elevated() {
         script.contains("/trustlevel:0x20000"),
         "fallback explorer launch must drop to medium IL: {script}"
     );
+    assert!(
+        !script.contains("$env:SystemRoot"),
+        "must not expand spoofable $env:SystemRoot inside PowerShell: {script}"
+    );
+    let win_root = crate::utils::cmd::windows_root();
+    let expected_runas = ps_single_quoted(
+        &win_root
+            .join("System32")
+            .join("runas.exe")
+            .to_string_lossy(),
+    );
+    let expected_explorer = ps_single_quoted(&win_root.join("explorer.exe").to_string_lossy());
+    assert!(
+        script.contains(&expected_runas),
+        "expected {expected_runas} in: {script}"
+    );
+    assert!(
+        script.contains(&expected_explorer),
+        "expected {expected_explorer} in: {script}"
+    );
 }
 
 #[tokio::test]

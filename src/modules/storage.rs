@@ -381,9 +381,14 @@ impl StorageModule {
     /// — never directly from an elevated PowerShell token, which would break
     /// UAC desktop isolation). Prints `freed|left`.
     fn icon_cache_script(dir: &Path) -> String {
+        let win_root = crate::utils::cmd::windows_root();
+        let runas = win_root.join("System32").join("runas.exe");
+        let explorer = win_root.join("explorer.exe");
         format!(
-            "$dir = {}; $freed = 0; Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 20; $i++) {{ $files = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue); if ($files.Count -eq 0) {{ break }}; foreach ($f in $files) {{ $len = $f.Length; try {{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $freed += $len }} catch {{ }} }}; Start-Sleep -Milliseconds 250 }}; $left = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue).Count; for ($w = 0; $w -lt 16; $w++) {{ if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {{ break }}; Start-Sleep -Milliseconds 250 }}; if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {{ $runas = Join-Path $env:SystemRoot 'System32\\runas.exe'; $explorer = Join-Path $env:SystemRoot 'explorer.exe'; Start-Process -FilePath $runas -ArgumentList '/trustlevel:0x20000', $explorer -WindowStyle Hidden -ErrorAction SilentlyContinue }}; '{{0}}|{{1}}' -f $freed, $left",
-            ps_single_quoted(&dir.to_string_lossy())
+            "$dir = {}; $freed = 0; Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 20; $i++) {{ $files = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue); if ($files.Count -eq 0) {{ break }}; foreach ($f in $files) {{ $len = $f.Length; try {{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $freed += $len }} catch {{ }} }}; Start-Sleep -Milliseconds 250 }}; $left = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue).Count; for ($w = 0; $w -lt 16; $w++) {{ if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {{ break }}; Start-Sleep -Milliseconds 250 }}; if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {{ $runas = {}; $explorer = {}; Start-Process -FilePath $runas -ArgumentList '/trustlevel:0x20000', $explorer -WindowStyle Hidden -ErrorAction SilentlyContinue }}; '{{0}}|{{1}}' -f $freed, $left",
+            ps_single_quoted(&dir.to_string_lossy()),
+            ps_single_quoted(&runas.to_string_lossy()),
+            ps_single_quoted(&explorer.to_string_lossy()),
         )
     }
 }
