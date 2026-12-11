@@ -28,7 +28,7 @@ pub mod views;
 pub mod window;
 
 use crate::app::{App, TAB_SETTINGS, handle_key};
-use crate::modules::system_cleaner::format_bytes;
+use crate::utils::fs_stats::format_bytes;
 use crate::utils::updater::UpdateInfo;
 use eframe::egui::{self, RichText};
 use std::hash::{BuildHasher, RandomState};
@@ -225,7 +225,7 @@ fn navigation(ui: &mut egui::Ui, app: &mut App) {
                 app.show_help = true;
             }
             if ui
-                .add(theme::keyed(ui, "Export report", "E"))
+                .add_enabled(!app.is_busy(), theme::keyed(ui, "Export report", "E"))
                 .on_hover_text("Save the findings as an HTML report")
                 .clicked()
             {
@@ -329,14 +329,9 @@ fn shuffled(seed: &RandomState) -> [usize; UPDATE_QUOTES.len()] {
 /// someone types takes the keystrokes meant for something else.
 fn update_banner(ui: &mut egui::Ui, app: &mut App, update: &UpdateInfo) {
     let text = ui.visuals().selection.stroke.color;
+    let line = update_line(app, update);
+    let quote = update_quote();
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(update_quote())
-                .strong()
-                .size(15.0)
-                .color(text),
-        );
-        ui.label(RichText::new(update_line(app, update)).color(text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if app.is_updating {
                 // A bar for the download, which can be measured; the steps
@@ -360,6 +355,15 @@ fn update_banner(ui: &mut egui::Ui, app: &mut App, update: &UpdateInfo) {
             } else if update_now(ui, app).clicked() {
                 app.show_update_notice();
             }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(quote).strong().size(15.0).color(text))
+                        .truncate(),
+                )
+                .on_hover_text(quote);
+                ui.add(egui::Label::new(RichText::new(&line).color(text)).truncate())
+                    .on_hover_text(&line);
+            });
         });
     });
 }
@@ -422,7 +426,10 @@ fn restart_banner(ui: &mut egui::Ui, app: &mut App) {
         ui.label(RichText::new(detail).strong().size(15.0).color(text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let restart = egui::Button::new(RichText::new("Restart now").strong());
-            if ui.add_enabled(!app.is_busy(), restart).clicked() {
+            if ui
+                .add_enabled(!app.is_busy() && !app.is_updating, restart)
+                .clicked()
+            {
                 app.show_reboot_notice();
             }
         });
@@ -547,7 +554,7 @@ fn version(tag: &str) -> String {
 /// second, during every scan and repair: `BUSY_REPAINT` never got to slow it
 /// down. This one turns as far as the clock says whenever the window is
 /// drawn, which while busy is every `BUSY_REPAINT`.
-fn busy_spinner(ui: &mut egui::Ui) {
+pub(crate) fn busy_spinner(ui: &mut egui::Ui) {
     let size = ui.spacing().interact_size.y;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
@@ -592,15 +599,10 @@ fn status_bar(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-impl eframe::App for WinMedicApp {
-    /// Everything that is not drawing.
-    ///
-    /// eframe calls this before every `ui` pass, and — unlike `ui` — it keeps
-    /// calling it while the window is hidden. That is exactly what this work
-    /// needs: a scan started before the window was minimised must still drain
-    /// its channels, or it would appear to have frozen the moment it was out of
-    /// sight and finish all at once on the way back.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl WinMedicApp {
+    /// Non-drawing per-frame logic extracted so tests can drive `logic()`
+    /// without constructing an opaque `eframe::Frame` (e.g. minimized quit).
+    pub(crate) fn tick_logic(&mut self, ctx: &egui::Context) {
         self.app.process_background_events();
 
         if self.last_poll.elapsed() >= Duration::from_secs(1) {
@@ -612,15 +614,38 @@ impl eframe::App for WinMedicApp {
         // whose taskbar button is being watched.
         self.taskbar.show(taskbar::Progress::of(&self.app));
 
+        // Handle `should_quit` here as well as in `ui()`, so a minimized
+        // window whose `ui()` is paused still closes when a deferred quit or
+        // self-update restart finishes.
+        if self.app.should_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
         // egui only repaints in response to input, and almost nothing this
         // window shows is driven by input: progress bars and log lines come
         // from work happening elsewhere.
-        // An update's download counts: its bar moves five times a second.
-        ctx.request_repaint_after(if self.app.is_busy() || self.app.is_updating {
-            BUSY_REPAINT
-        } else {
-            IDLE_REPAINT
-        });
+        // An update's download and restore-point lookup count too.
+        ctx.request_repaint_after(
+            if self.app.is_busy() || self.app.is_updating || self.app.restore_points_loading {
+                BUSY_REPAINT
+            } else {
+                IDLE_REPAINT
+            },
+        );
+    }
+}
+
+impl eframe::App for WinMedicApp {
+    /// Everything that is not drawing.
+    ///
+    /// eframe calls this before every `ui` pass, and — unlike `ui` — it keeps
+    /// calling it while the window is hidden. That is exactly what this work
+    /// needs: a scan started before the window was minimised must still drain
+    /// its channels, or it would appear to have frozen the moment it was out of
+    /// sight and finish all at once on the way back.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick_logic(ctx);
     }
 
     /// eframe saves the window's own size, which in Easy mode is the locked
@@ -643,9 +668,10 @@ impl eframe::App for WinMedicApp {
         show(ui, &mut self.app);
         keys::remember_keyboard_owner(ui.ctx(), self.app.dialog_open());
 
-        // The close button, Alt+F4 or the taskbar: while repairs run, the
-        // window stays until the run it cancels has ended.
-        if self.app.is_fixing && ui.ctx().input(|i| i.viewport().close_requested()) {
+        // The close button, Alt+F4 or the taskbar: while a mutating operation
+        // (repairs, registry restore, or self-update install) runs, the window
+        // stays until it has stopped or finished.
+        if self.app.is_mutating() && ui.ctx().input(|i| i.viewport().close_requested()) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.app.request_quit();
@@ -696,21 +722,10 @@ mod tests {
     /// safety views, in Advanced mode.
     fn fresh_app() -> App {
         let mut app = App::new();
-        // `App::new` reads the mode from the developer's own config. Most of what
+        // `App::new` starts in Easy mode with no saved scan. Most of what
         // these tests look for is only drawn in Advanced mode; the Easy mode
         // tests below switch it off.
         app.config.advanced_mode = true;
-        // It also restores the last scan from `%APPDATA%`, which on a machine
-        // that has actually run WinMedic is a real one — and these tests
-        // describe the state they want to draw. Start from nothing scanned.
-        app.issues.clear();
-        app.health_score = 100;
-        app.scan_duration = None;
-        app.last_scan_timestamp = None;
-        for status in &mut app.module_statuses {
-            status.3 = ModuleStatus::Idle;
-        }
-        app.selected_filtered_index = 0;
         // A build that has somewhere to send usage data, so that what it
         // adds to the window is drawn and tested. Nothing is sent: the
         // sender of a test is inert.

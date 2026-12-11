@@ -359,15 +359,6 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-/// Lay out `add` top to bottom, left aligned and *not* justified.
-///
-/// `ui.columns` hands each column a justified layout, and justified text is
-/// spread word by word to the column edge — which reads as broken prose.
-pub fn plain<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    ui.with_layout(egui::Layout::top_down(egui::Align::Min), add)
-        .inner
-}
-
 /// A polygon with its corners traded for curves.
 ///
 /// A triangle drawn from three points has three needle-sharp corners: at list
@@ -779,22 +770,6 @@ pub fn check_mark(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
     let stroke = Stroke::new((size * 0.14).max(1.5), palette(ui).green);
     tick(ui.painter(), rect, stroke, 1.0);
-}
-
-/// A usage bar that turns amber, then red, as it fills.
-pub fn usage_bar(ui: &mut egui::Ui, fraction: f32, width: f32) -> egui::Response {
-    let fraction = fraction.clamp(0.0, 1.0);
-    let palette = palette(ui);
-    let mut bar = egui::ProgressBar::new(fraction)
-        .desired_width(width)
-        .desired_height(10.0)
-        .corner_radius(2);
-    if fraction >= 0.9 {
-        bar = bar.fill(palette.red);
-    } else if fraction >= 0.75 {
-        bar = bar.fill(palette.amber);
-    }
-    ui.add(bar)
 }
 
 #[cfg(test)]

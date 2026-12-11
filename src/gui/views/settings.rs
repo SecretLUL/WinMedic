@@ -122,6 +122,14 @@ fn pages(ui: &mut egui::Ui, app: &mut App, current: SettingsPage) {
         if let Some(fill) = fill {
             ui.painter().rect_filled(rect, 4, fill);
         }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                4,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
         if selected {
             current_entry = Some(rect);
         }
@@ -311,9 +319,8 @@ fn remove(ui: &mut egui::Ui, app: &mut App) {
 
 fn backups(ui: &mut egui::Ui, app: &mut App) {
     theme::section(ui, "Registry backups");
-    let records: Vec<_> = app.backups_newest_first().into_iter().cloned().collect();
 
-    if records.is_empty() {
+    if app.backup_records.is_empty() {
         ui.label(theme::muted(
             "No registry snapshot has been taken yet. WinMedic writes one before it changes a key.",
         ));
@@ -321,8 +328,10 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
     }
 
     let focused = app.backups_focused();
-    for (position, record) in records.iter().enumerate() {
-        let selected = position == app.selected_backup_index;
+    let selected_index = app.selected_backup_index;
+    let mut clicked_position = None;
+    for (position, record) in app.backup_records.iter().rev().enumerate() {
+        let selected = position == selected_index;
         let response = ui
             .selectable_label(
                 selected,
@@ -330,8 +339,7 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
             )
             .on_hover_text(&record.key_path);
         if response.clicked() {
-            app.safety_focus = SafetyFocus::Backups;
-            app.selected_backup_index = position;
+            clicked_position = Some(position);
         }
         if selected && focused {
             theme::keep_in_view(ui, "settings", (BACKUP_ROWS, position), response.rect);
@@ -344,11 +352,15 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
             });
         }
     }
+    if let Some(position) = clicked_position {
+        app.safety_focus = SafetyFocus::Backups;
+        app.selected_backup_index = position;
+    }
 
     ui.add_space(4.0);
     if ui
         .add_enabled(
-            !app.is_restoring,
+            !app.is_busy(),
             theme::keyed(ui, "Restore the selected snapshot", "U"),
         )
         .on_hover_text("Asks for confirmation first")
@@ -362,7 +374,7 @@ fn restore_points(ui: &mut egui::Ui, app: &mut App) {
     theme::section(ui, "System restore points");
     if app.restore_points_loading {
         ui.horizontal(|ui| {
-            ui.spinner();
+            crate::gui::busy_spinner(ui);
             ui.label(theme::muted("Asking Windows for its restore points..."));
         });
         return;
@@ -408,8 +420,10 @@ fn activity(ui: &mut egui::Ui, app: &mut App) {
                 egui::Label::new(match color {
                     Some(color) => text.color(color),
                     None => text.weak(),
-                }),
-            );
+                })
+                .truncate(),
+            )
+            .on_hover_text(&entry.status);
             let title = ui.add(egui::Label::new(&entry.title).truncate());
             if !entry.details.is_empty() {
                 title.on_hover_text(&entry.details);

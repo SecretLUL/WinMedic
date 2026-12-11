@@ -13,6 +13,7 @@ use super::home::{
     selected_for_repair,
 };
 use crate::app::App;
+use crate::app::preview::RepairPreview;
 use crate::app::state::waits_for_restart;
 use crate::engine::issue::Severity;
 use crate::gui::theme;
@@ -270,7 +271,8 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
         );
         ui.add_space(20.0);
         ui.horizontal(|ui| {
-            if theme::big_button(ui, "Restart now", None, true, true).clicked() {
+            let can_restart = !app.is_busy() && !app.is_updating;
+            if theme::big_button(ui, "Restart now", None, true, can_restart).clicked() {
                 app.show_reboot_notice();
             }
             scan_again(ui, app, false);
@@ -313,12 +315,13 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
     line(ui, format!("Health {} / 100", app.health_score));
     ui.add_space(16.0);
 
-    if to_repair > 0 {
-        forecast(ui, app);
+    let preview = (to_repair > 0).then(|| app.repair_preview());
+    if let Some(ref preview) = preview {
+        forecast(ui, app, preview);
         // A simulation runs no repair, so it is over in a moment.
         if !app.dry_run {
             ui.add_space(10.0);
-            line(ui, app.repair_preview().pace.text());
+            line(ui, preview.pace.text());
         }
         ui.add_space(16.0);
     } else {
@@ -329,7 +332,7 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
     ui.horizontal(|ui| {
         if to_repair > 0 {
             let label = repair_label(app.dry_run, to_repair, "problem");
-            if theme::big_button(ui, &label, Some("F"), true, true).clicked() {
+            if theme::big_button(ui, &label, Some("F"), true, !app.is_busy()).clicked() {
                 app.start_repairs();
             }
         }
@@ -337,7 +340,7 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
     });
 
     ui.add_space(10.0);
-    if to_repair > 0 {
+    if let Some(ref preview) = preview {
         let mut text = Vec::new();
         if app.dry_run {
             // Nothing is changed, so nothing needs a restore point or a
@@ -355,11 +358,16 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
             } else {
                 text.push("Restore points are switched off in Settings.");
             }
-            if app.repair_preview().needs_restart {
+            if preview.needs_restart {
                 text.push("Windows needs a restart afterwards.");
             }
         }
         note(ui, text.join(" "));
+        if app.dry_run && ui.link("Turn off simulation").clicked() {
+            app.toggle_dry_run();
+        }
+    } else if app.dry_run && ui.link("Turn off simulation").clicked() {
+        app.toggle_dry_run();
     }
 
     let failed = app
@@ -386,8 +394,7 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
 }
 
 /// What the Repair button will do, in a few short lines.
-fn forecast(ui: &mut egui::Ui, app: &App) {
-    let preview = app.repair_preview();
+fn forecast(ui: &mut egui::Ui, app: &App, preview: &RepairPreview) {
     let mut lines: Vec<String> = Vec::new();
     lines.extend(preview.space_line());
     lines.extend(preview.benefits.iter().map(|b| b.text().to_string()));
@@ -420,7 +427,7 @@ fn forecast(ui: &mut egui::Ui, app: &App) {
 }
 
 fn scan_again(ui: &mut egui::Ui, app: &mut App, primary: bool) {
-    if theme::big_button(ui, "Scan again", Some("S"), primary, true).clicked() {
+    if theme::big_button(ui, "Scan again", Some("S"), primary, !app.is_busy()).clicked() {
         app.start_scan();
     }
 }

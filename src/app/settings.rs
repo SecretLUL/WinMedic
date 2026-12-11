@@ -343,7 +343,7 @@ impl App {
     /// and rebuild the engine so modules pick up new thresholds on the next
     /// scan.
     fn apply_config_change(&mut self, index: usize) {
-        let mut message = if !self.system_actions.persist_config {
+        let message = if !self.system_actions.persist_config {
             "Setting changed.".to_string()
         } else {
             match self.config.save() {

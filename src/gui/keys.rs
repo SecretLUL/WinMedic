@@ -19,18 +19,101 @@ use eframe::egui;
 /// An Esc that egui uses itself is not passed on either, see
 /// [`remember_keyboard_owner`].
 pub fn shortcuts(ctx: &egui::Context) -> Vec<Key> {
-    let typing = ctx.memory(|memory| memory.focused().is_some());
+    let focused = ctx.memory(|memory| memory.focused());
+    // Only a `TextEdit` captures character shortcuts as text entry. A button,
+    // checkbox, or tab focused via `Tab` sets `memory.focused()`, which must
+    // NOT disable WinMedic's shortcuts (`S`, `F`, `1`, `2`, `Ctrl+Tab`, `y`/`n`,
+    // etc.); only Enter/Space are left to the focused non-text widget so egui
+    // can activate it without double-firing list selection.
+    let typing = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+    let non_text_focused = focused.is_some() && !typing;
     let esc_is_eguis = ctx.data(|data| data.get_temp::<bool>(esc_owner()).unwrap_or(false));
 
     ctx.input(|input| {
+        let repeated_printable = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: true,
+                    modifiers,
+                    ..
+                } if named_key(*key, *modifiers).is_none()
+            )
+        });
+        let fresh_printable = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if named_key(*key, *modifiers).is_none()
+            )
+        });
+
         input
             .events
             .iter()
-            .filter_map(translate)
+            .filter_map(|event| {
+                if let egui::Event::Text(text) = event {
+                    let ch = text.chars().next()?;
+                    if is_repeated_char(&input.events, ch, repeated_printable, fresh_printable) {
+                        return None;
+                    }
+                    return Some(Key::Char(ch));
+                }
+                translate(event)
+            })
             .filter(|key| !typing || *key == Key::F7)
+            .filter(|key| !non_text_focused || !matches!(key, Key::Enter | Key::Char(' ')))
             .filter(|key| !(esc_is_eguis && *key == Key::Esc))
             .collect()
     })
+}
+
+/// True when `ch` arrived as auto-repeat for a held printable key in this frame.
+fn is_repeated_char(
+    events: &[egui::Event],
+    ch: char,
+    repeated_printable: bool,
+    fresh_printable: bool,
+) -> bool {
+    if !repeated_printable {
+        return false;
+    }
+    let matching_key = if ch == ' ' {
+        Some(egui::Key::Space)
+    } else {
+        egui::Key::from_name(&ch.to_ascii_uppercase().to_string())
+    };
+    if let Some(target) = matching_key {
+        let mut saw_repeat = false;
+        let mut saw_fresh = false;
+        for event in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+                && *key == target
+            {
+                if *repeat {
+                    saw_repeat = true;
+                } else {
+                    saw_fresh = true;
+                }
+            }
+        }
+        if saw_repeat || saw_fresh {
+            return saw_repeat && !saw_fresh;
+        }
+    }
+    !fresh_printable
 }
 
 fn esc_owner() -> egui::Id {
