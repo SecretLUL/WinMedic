@@ -259,6 +259,9 @@ pub fn compute_headless_exit_code(
     }
 }
 
+/// Callback saving the latest [`app::ScanState`] snapshot during a headless run.
+pub type SaveScanStateFn = Box<dyn Fn(&app::ScanState) -> Result<(), String> + Send + Sync>;
+
 /// External dependencies for [`run_headless_with`], keeping production wired to
 /// the real machine while allowing unit tests to supply mock engines and
 /// sandboxed paths.
@@ -271,7 +274,7 @@ pub struct HeadlessEnv {
     pub check_helper_location: Box<dyn Fn() -> Option<String> + Send + Sync>,
     pub remove_helper_task: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
     pub load_scan_state: Box<dyn Fn() -> Option<app::ScanState> + Send + Sync>,
-    pub save_scan_state: Box<dyn Fn(&app::ScanState) -> Result<(), String> + Send + Sync>,
+    pub save_scan_state: SaveScanStateFn,
     pub restart_stopped_services: bool,
 }
 
@@ -739,8 +742,10 @@ mod tests {
         let config_path = appdata.join("config.json");
         let backup_dir = dir.create_dir(r"ProgramData\WinMedic\backups");
 
-        let mut cfg = AppConfig::default();
-        cfg.helper_enabled = true;
+        let cfg = AppConfig {
+            helper_enabled: true,
+            ..AppConfig::default()
+        };
         cfg.save_to(&config_path).unwrap();
 
         let env = UninstallEnv {

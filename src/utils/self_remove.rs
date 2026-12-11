@@ -524,8 +524,10 @@ fn parse_app_exec_link_target(buf: &[u8]) -> Option<PathBuf> {
     }
     let strings_bytes = &buf[12..payload_end];
     let units: Vec<u16> = strings_bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     // Fields: [0] PackageId, [1] AppUserModelId, [2] TargetPath.
     let target_units = units.split(|&u| u == 0).nth(2)?;
