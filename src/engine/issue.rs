@@ -62,6 +62,64 @@ impl RiskScore {
     }
 }
 
+/// One kind of user-visible improvement a repair brings, in the order Easy
+/// mode lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RepairBenefit {
+    Updates,
+    SystemFiles,
+    Internet,
+    Devices,
+    OpenGl,
+    WindowsParts,
+    Recovery,
+    Disk,
+    Clock,
+    Leftovers,
+    Memory,
+    FreshStart,
+}
+
+impl RepairBenefit {
+    pub fn text(self) -> &'static str {
+        match self {
+            RepairBenefit::Updates => "Windows Update works again",
+            RepairBenefit::SystemFiles => "Damaged Windows files are repaired",
+            RepairBenefit::Internet => "The internet connection is repaired",
+            RepairBenefit::Devices => "Stopped devices are started again",
+            RepairBenefit::OpenGl => "Games and programs that use OpenGL work again",
+            RepairBenefit::WindowsParts => "Switched-off Windows services work again",
+            RepairBenefit::Recovery => "Restore points and recovery work again",
+            RepairBenefit::Disk => "The disk is checked for errors",
+            RepairBenefit::Clock => "The clock is right again",
+            RepairBenefit::Leftovers => "Leftovers of removed programs are gone",
+            RepairBenefit::Memory => "Windows manages its memory itself again",
+            RepairBenefit::FreshStart => "Shutting down starts Windows fresh",
+        }
+    }
+}
+
+/// About how long a repair takes, slowest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RepairPace {
+    /// A restore point and repairs of a few seconds each.
+    Quick,
+    /// The component store cleanup.
+    Minutes,
+    /// DISM's repair, SFC or chkdsk.
+    Long,
+}
+
+impl RepairPace {
+    pub fn text(self) -> &'static str {
+        match self {
+            RepairPace::Quick => "The repair takes about a minute.",
+            RepairPace::Minutes => "The repair takes a few minutes.",
+            RepairPace::Long => "The repair can take 15 minutes or longer.",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
     pub id: String,
@@ -99,6 +157,18 @@ pub struct Issue {
     /// what happened instead of "Fixed".
     #[serde(default)]
     pub nothing_to_remove: Option<String>,
+    /// What user-visible improvement repairing this finding brings, if any.
+    #[serde(default)]
+    pub benefit: Option<RepairBenefit>,
+    /// Estimated runtime category for this repair, when slower than [`RepairPace::Quick`].
+    #[serde(default)]
+    pub pace: Option<RepairPace>,
+    /// Whether this repair frees disk space whose size cannot be measured beforehand.
+    #[serde(default)]
+    pub frees_unmeasured: bool,
+    /// Whether this repair deletes files (which a System Restore point cannot recover).
+    #[serde(default)]
+    pub deletes_files: bool,
 }
 
 impl Issue {
@@ -130,7 +200,7 @@ impl Issue {
             technical_details: technical_details.into(),
             recommended_fix: recommended_fix.into(),
             fix_steps,
-            is_selected: true,
+            is_selected: risk_score != RiskScore::High,
             is_fixed: false,
             requires_reboot: false,
             is_reboot_pending: false,
@@ -139,6 +209,10 @@ impl Issue {
             reclaimable_bytes: None,
             advice_only: false,
             nothing_to_remove: None,
+            benefit: None,
+            pace: None,
+            frees_unmeasured: false,
+            deletes_files: false,
         }
     }
 
@@ -186,13 +260,115 @@ impl Issue {
         self.is_selected && self.is_repairable()
     }
 
+    /// Mark whether this repair requires a restart. Rebooting repairs start
+    /// unselected so unattended runs never force unexpected restarts.
     pub fn with_requires_reboot(mut self, requires_reboot: bool) -> Self {
         self.requires_reboot = requires_reboot;
+        if requires_reboot {
+            self.is_selected = false;
+        }
         self
     }
 
     pub fn with_reclaimable_bytes(mut self, bytes: u64) -> Self {
         self.reclaimable_bytes = Some(bytes);
         self
+    }
+
+    pub fn with_benefit(mut self, benefit: RepairBenefit) -> Self {
+        self.benefit = Some(benefit);
+        self
+    }
+
+    pub fn with_pace(mut self, pace: RepairPace) -> Self {
+        self.pace = Some(pace);
+        self
+    }
+
+    pub fn with_frees_unmeasured(mut self, frees_unmeasured: bool) -> Self {
+        self.frees_unmeasured = frees_unmeasured;
+        self
+    }
+
+    pub fn with_deletes_files(mut self, deletes_files: bool) -> Self {
+        self.deletes_files = deletes_files;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(risk: RiskScore) -> Issue {
+        Issue::new(
+            "test_id",
+            "test_mod",
+            "Test title",
+            "Test category",
+            Severity::Warning,
+            risk,
+            "Desc",
+            "Details",
+            "Fix",
+            vec!["Step 1".to_string()],
+        )
+    }
+
+    #[test]
+    fn high_risk_and_rebooting_issues_default_unselected() {
+        assert!(sample(RiskScore::Low).is_selected);
+        assert!(sample(RiskScore::Medium).is_selected);
+        assert!(!sample(RiskScore::High).is_selected);
+
+        let reboot_low = sample(RiskScore::Low).with_requires_reboot(true);
+        assert!(reboot_low.requires_reboot);
+        assert!(!reboot_low.is_selected);
+
+        let no_reboot = sample(RiskScore::Low).with_requires_reboot(false);
+        assert!(!no_reboot.requires_reboot);
+        assert!(no_reboot.is_selected);
+    }
+
+    #[test]
+    fn metadata_builders_and_serde_defaults_round_trip() {
+        let issue = sample(RiskScore::Low)
+            .with_benefit(RepairBenefit::SystemFiles)
+            .with_pace(RepairPace::Long)
+            .with_frees_unmeasured(true)
+            .with_deletes_files(true);
+
+        assert_eq!(issue.benefit, Some(RepairBenefit::SystemFiles));
+        assert_eq!(issue.pace, Some(RepairPace::Long));
+        assert!(issue.frees_unmeasured);
+        assert!(issue.deletes_files);
+
+        let json = serde_json::to_string(&issue).unwrap();
+        let restored: Issue = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, issue);
+
+        // Older serialized JSON lacking the new metadata fields deserializes cleanly.
+        let mut value = serde_json::to_value(&issue).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("benefit");
+        obj.remove("pace");
+        obj.remove("frees_unmeasured");
+        obj.remove("deletes_files");
+        let legacy: Issue = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.benefit, None);
+        assert_eq!(legacy.pace, None);
+        assert!(!legacy.frees_unmeasured);
+        assert!(!legacy.deletes_files);
+    }
+
+    #[test]
+    fn benefit_and_pace_ordering_and_labels_are_stable() {
+        assert!(RepairBenefit::Updates < RepairBenefit::FreshStart);
+        assert!(RepairPace::Quick < RepairPace::Minutes && RepairPace::Minutes < RepairPace::Long);
+        assert_eq!(
+            RepairPace::Long.text(),
+            "The repair can take 15 minutes or longer."
+        );
+        assert_eq!(RepairBenefit::Updates.text(), "Windows Update works again");
     }
 }
