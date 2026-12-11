@@ -115,6 +115,7 @@ export component MainWindow inherits Window {
     callback refresh-restore-points();
     callback show-archived-again(string);
     callback request-remove();
+    callback open-log-folder();
 
     // Modal callbacks
     callback confirm-accept();
@@ -122,7 +123,9 @@ export component MainWindow inherits Window {
     callback crash-send();
     callback crash-save();
     callback crash-close();
+    callback crash-copy();
     callback usage-preview-close();
+    callback usage-preview-copy();
     callback usage-consent-toggled(bool);
     callback usage-consent-continue();
     callback setting-input-changed(string);
@@ -217,6 +220,7 @@ export component MainWindow inherits Window {
                     refresh-restore-points => { root.refresh-restore-points(); }
                     show-archived-again(id) => { root.show-archived-again(id); }
                     request-remove => { root.request-remove(); }
+                    open-log-folder => { root.open-log-folder(); }
                 }
             }
 
@@ -224,6 +228,7 @@ export component MainWindow inherits Window {
                 message: root.status-message;
                 version-text: root.version-text;
                 is-busy: root.is-busy;
+                mode-text: root.advanced-mode ? "Advanced mode" : "Easy mode";
             }
         }
     }
@@ -238,8 +243,10 @@ export component MainWindow inherits Window {
         crash-send => { root.crash-send(); }
         crash-save => { root.crash-save(); }
         crash-close => { root.crash-close(); }
+        crash-copy => { root.crash-copy(); }
         usage-preview-open => { root.open-usage-preview(); }
         usage-preview-close => { root.usage-preview-close(); }
+        usage-preview-copy => { root.usage-preview-copy(); }
         usage-consent-toggled(c) => { root.usage-consent-toggled(c); }
         usage-consent-continue => { root.usage-consent-continue(); }
         setting-input-changed(v) => { root.setting-input-changed(v); }

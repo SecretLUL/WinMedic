@@ -183,6 +183,9 @@ export struct FindingsState {
     focus-search-tick: int,
     // -1 = All, 0 = Info, 1 = Warning, 2 = Critical
     severity-filter: int,
+    critical-count: int,
+    warning-count: int,
+    info-count: int,
     module-filter-index: int,
     module-filter-labels: [string],
     has-active-filters: bool,

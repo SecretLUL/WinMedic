@@ -1,7 +1,7 @@
 //! State synchronization and callback wiring between [`crate::app::App`] and
 //! Slint's [`crate::gui::MainWindow`].
 
-use crate::app::{App, SafetyFocus, TAB_SETTINGS, handle_key};
+use crate::app::{App, Key, SafetyFocus, TAB_HOME, TAB_SETTINGS, handle_key};
 use crate::config::{SettingId, ThemePreference};
 use crate::engine::issue::Severity;
 use crate::gui::{
@@ -87,6 +87,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
                     $body
                     let WinMedicRuntime { app, ui, .. } = &mut *$rt;
                     sync_to_window(&$win, app, ui);
+                    $rt.sync_platform_state(&$win);
                 }
             });
         }};
@@ -99,6 +100,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
                     $body
                     let WinMedicRuntime { app, ui, .. } = &mut *$rt;
                     sync_to_window(&$win, app, ui);
+                    $rt.sync_platform_state(&$win);
                 }
             });
         }};
@@ -115,9 +117,11 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             let mut rt = rt.borrow_mut();
             let typing = win.get_text_input_focused();
             let dialog_open = rt.app.dialog_open();
-            let Some(key) = keys::translate(
+            let Some(key) = keys::translate_with_modifiers(
                 event.text.as_str(),
                 event.modifiers.control,
+                event.modifiers.alt,
+                event.modifiers.meta,
                 event.modifiers.shift,
                 event.repeat,
                 typing,
@@ -125,12 +129,21 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             ) else {
                 return slint::private_unstable_api::re_exports::EventResult::Reject;
             };
-            handle_key(&mut rt.app, key);
+            // `[L]` toggles the collapsible Advanced log panel without colliding
+            // with lowercase `l` (`next_tab` in `crate::app::input`).
+            if key == Key::Char('L')
+                && !typing
+                && !dialog_open
+                && rt.app.config.advanced_mode
+                && rt.app.active_tab == TAB_HOME
+            {
+                rt.ui.log_open = !rt.ui.log_open;
+            } else {
+                handle_key(&mut rt.app, key);
+            }
             let WinMedicRuntime { app, ui, .. } = &mut *rt;
             sync_to_window(&win, app, ui);
-            if app.should_quit {
-                let _ = win.hide();
-            }
+            rt.sync_platform_state(&win);
             slint::private_unstable_api::re_exports::EventResult::Accept
         });
     }
@@ -300,6 +313,14 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     on!(on_request_remove, |rt, _win| {
         rt.app.request_remove();
     });
+    on!(on_open_log_folder, |rt, _win| {
+        let opener: &dyn views::settings::FolderOpener = if rt.app.system_actions.persist_config {
+            &views::settings::SystemFolderOpener
+        } else {
+            &views::settings::InertFolderOpener
+        };
+        views::settings::open_log_folder_with(&mut rt.app, opener);
+    });
 
     // Modals
     on!(on_confirm_accept, |rt, _win| {
@@ -319,8 +340,38 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     on!(on_crash_close, |rt, _win| {
         rt.app.close_crash_report();
     });
+    on!(on_crash_copy, |rt, _win| {
+        if let Some(preview) = rt.app.overlays.crash_report.as_ref().map(|r| r.preview()) {
+            let writer: &dyn modals::ClipboardWriter = if modals::real_clipboard_enabled() {
+                &modals::SystemClipboard
+            } else {
+                &modals::InertClipboard
+            };
+            modals::copy_to_clipboard_for_app(
+                &mut rt.app,
+                writer,
+                &preview,
+                "Crash report copied to clipboard.",
+            );
+        }
+    });
     on!(on_usage_preview_close, |rt, _win| {
         rt.app.close_usage_preview();
+    });
+    on!(on_usage_preview_copy, |rt, _win| {
+        if let Some(text) = rt.app.usage.preview.clone() {
+            let writer: &dyn modals::ClipboardWriter = if modals::real_clipboard_enabled() {
+                &modals::SystemClipboard
+            } else {
+                &modals::InertClipboard
+            };
+            modals::copy_to_clipboard_for_app(
+                &mut rt.app,
+                writer,
+                &text,
+                "Usage report JSON copied to clipboard.",
+            );
+        }
     });
     on!(on_usage_consent_toggled, |rt, _win, checked| {
         rt.app.set_usage_consent_checked(checked);

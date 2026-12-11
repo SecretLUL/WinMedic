@@ -462,6 +462,9 @@ export component HomeView inherits Rectangle {
         if !root.state.show-checks : FindingsView {
             vertical-stretch: 1;
             state: root.findings;
+            critical-count: root.findings.critical-count;
+            warning-count: root.findings.warning-count;
+            info-count: root.findings.info-count;
             search-changed(v) => { root.search-changed(v); }
             search-focus-changed(f) => { root.search-focus-changed(f); }
             toggle-severity-filter(s) => { root.toggle-severity-filter(s); }
