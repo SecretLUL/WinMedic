@@ -484,10 +484,7 @@ fn ensure_admin_staging_dir() -> Result<PathBuf, UpdateFailure> {
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    let program_data = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let program_data = crate::safety::reg_backup::program_data();
     let dir = program_data.join("WinMedic").join("staging");
     acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
 

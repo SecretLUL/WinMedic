@@ -469,30 +469,48 @@ fn is_trusted_winget_exe(winget_exe: &Path) -> bool {
 }
 
 /// Whether `target` (the resolved target path stored inside an AppExecLink
-/// reparse point) lives directly under `<ProgramFiles>\WindowsApps\` with no
-/// traversal components.
+/// reparse point) lives directly under `<drive>:\Program Files\WindowsApps\`
+/// (or `Program Files (x86)`) with no traversal components.
 fn is_admin_windows_apps_target(target: &Path) -> bool {
-    if !target.is_absolute() {
+    use std::path::{Component, Prefix};
+
+    let components: Vec<Component<'_>> = target.components().collect();
+    if components.len() < 6 {
         return false;
     }
-    let parts: Vec<String> = target
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if parts.iter().any(|p| p == "..") {
+    if components
+        .iter()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
         return false;
     }
-    // Expect `<drive>\Program Files\WindowsApps\<PackageFullName>\<exe>`
-    // (or `Program Files (x86)`).
-    let Some(idx) = parts.windows(2).position(|pair| {
-        (pair[0].eq_ignore_ascii_case("Program Files")
-            || pair[0].eq_ignore_ascii_case("Program Files (x86)"))
-            && pair[1].eq_ignore_ascii_case("WindowsApps")
-    }) else {
+    let has_drive_prefix = matches!(
+        components[0],
+        Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !has_drive_prefix || !matches!(components[1], Component::RootDir) {
+        return false;
+    }
+    let (Component::Normal(program_files), Component::Normal(windows_apps)) =
+        (components[2], components[3])
+    else {
         return false;
     };
+    let Some(program_files) = program_files.to_str() else {
+        return false;
+    };
+    let Some(windows_apps) = windows_apps.to_str() else {
+        return false;
+    };
+    let is_program_files = program_files.eq_ignore_ascii_case("Program Files")
+        || program_files.eq_ignore_ascii_case("Program Files (x86)");
+    if !is_program_files || !windows_apps.eq_ignore_ascii_case("WindowsApps") {
+        return false;
+    }
     // Must be inside a package folder beneath WindowsApps and end with `.exe`.
-    parts.len() >= idx + 4
+    components[4..]
+        .iter()
+        .all(|c| matches!(c, Component::Normal(_)))
         && target
             .extension()
             .and_then(|e| e.to_str())
@@ -1246,10 +1264,22 @@ mod tests {
             r"C:\Users\Bob\AppData\Local\Microsoft\WindowsApps\winget.exe"
         )));
         assert!(!is_admin_windows_apps_target(Path::new(
+            r"C:\Users\Evil\Program Files\WindowsApps\winget.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"C:\Users\Evil\Program Files\WindowsApps\Pkg\winget.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"\\evil\share\Program Files\WindowsApps\Pkg\winget.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
             r"C:\Program Files\WindowsApps\..\Temp\evil.exe"
         )));
         assert!(!is_admin_windows_apps_target(Path::new(
             r"C:\Program Files\WindowsApps\winget.exe"
+        )));
+        assert!(is_admin_windows_apps_target(Path::new(
+            r"C:\Program Files (x86)\WindowsApps\Pkg\winget.exe"
         )));
     }
 
