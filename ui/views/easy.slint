@@ -511,8 +511,8 @@ export component EasyView inherits Rectangle {
             y: self.preferred-height < flick.height
                 ? Math.round((flick.height - self.preferred-height) / 2px) * 1px
                 : 0px;
-            padding-top: 24px;
-            padding-bottom: 24px;
+            padding-top: root.state.stage == 3 ? 14px : 24px;
+            padding-bottom: root.state.stage == 3 ? 14px : 24px;
             padding-left: 24px;
             padding-right: 24px;
             alignment: start;
@@ -522,11 +522,11 @@ export component EasyView inherits Rectangle {
 
                 VerticalLayout {
                     width: Math.min(parent.width, 620px);
-                    spacing: 12px;
+                    spacing: root.state.stage == 3 ? 8px : 12px;
 
                     // Primary Windows 11 Fluent Hero Card
                     FluentCard {
-                        card-padding: 24px;
+                        card-padding: root.state.stage == 3 ? 16px : 24px;
 
                         // Header: Pure-vector Status Icon + Headline + Subtitle
                         HorizontalLayout {
@@ -598,9 +598,9 @@ export component EasyView inherits Rectangle {
                             VerticalLayout {
                                 padding-left: 14px;
                                 padding-right: 14px;
-                                padding-top: 10px;
-                                padding-bottom: 12px;
-                                spacing: 8px;
+                                padding-top: 8px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
 
                                 HorizontalLayout {
                                     alignment: space-between;
@@ -705,9 +705,9 @@ export component EasyView inherits Rectangle {
                             VerticalLayout {
                                 padding-left: 17px;
                                 padding-right: 14px;
-                                padding-top: 12px;
-                                padding-bottom: 12px;
-                                spacing: 8px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
 
                                 Text {
                                     text: "What Repair does";
@@ -720,7 +720,7 @@ export component EasyView inherits Rectangle {
                                 }
 
                                 VerticalLayout {
-                                    spacing: 6px;
+                                    spacing: 4px;
 
                                     for line in root.state.forecast-lines : HorizontalLayout {
                                         spacing: 8px;

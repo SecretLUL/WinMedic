@@ -212,6 +212,7 @@ export component BannerStack inherits VerticalLayout {
     callback open-crash-report();
     callback dismiss-crash-offer();
 
+    vertical-stretch: 0;
     spacing: 0px;
 
     // 1. Restart pending banner
@@ -371,6 +372,7 @@ export component StatusBar inherits Rectangle {
     in property <string> mode-text: "";
 
     height: 30px;
+    vertical-stretch: 0;
     background: Theme.chrome;
 
     VerticalLayout {
