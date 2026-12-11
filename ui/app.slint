@@ -54,6 +54,7 @@ export component MainWindow inherits Window {
     preferred-height: 640px;
     background: Theme.canvas;
     default-font-family: Theme.font-family;
+    forward-focus: root-focus;
 
     // Top-level navigation & shell state
     in property <int> active-tab: 0;
@@ -134,9 +135,13 @@ export component MainWindow inherits Window {
     callback help-close();
 
     // Root keyboard scope
-    FocusScope {
+    root-focus := FocusScope {
         width: 100%;
         height: 100%;
+
+        init => {
+            self.focus();
+        }
 
         key-pressed(event) => {
             root.key-pressed(event)
@@ -148,6 +153,7 @@ export component MainWindow inherits Window {
             spacing: 0px;
 
             TopNavigation {
+                vertical-stretch: 0;
                 active-tab: root.active-tab;
                 advanced-mode: root.advanced-mode;
                 is-busy: root.is-busy;
@@ -158,6 +164,7 @@ export component MainWindow inherits Window {
             }
 
             BannerStack {
+                vertical-stretch: 0;
                 state: root.banners;
                 restart-now => { root.restart-now(); }
                 toggle-not-checked-details => { root.toggle-not-checked-details(); }

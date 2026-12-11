@@ -15,6 +15,7 @@ export component FluentBanner inherits Rectangle {
     callback primary-clicked();
     callback secondary-clicked();
 
+    vertical-stretch: 0;
     background: {
         if (root.tone == "caution") { Theme.caution-bg }
         else if (root.tone == "danger") { Theme.danger-bg }
@@ -25,6 +26,7 @@ export component FluentBanner inherits Rectangle {
 
     VerticalLayout {
         HorizontalLayout {
+            vertical-stretch: 0;
             padding-left: 16px;
             padding-right: 16px;
             padding-top: 8px;
@@ -56,21 +58,27 @@ export component FluentBanner inherits Rectangle {
                 }
             }
 
-            HorizontalLayout {
-                spacing: 8px;
+            VerticalLayout {
+                alignment: center;
 
-                if root.primary-label != "" : FluentButton {
-                    text: root.primary-label;
-                    shortcut: root.primary-shortcut;
-                    variant: "secondary";
-                    enabled: root.primary-enabled;
-                    clicked => { root.primary-clicked(); }
-                }
+                HorizontalLayout {
+                    spacing: 8px;
 
-                if root.secondary-label != "" : FluentButton {
-                    text: root.secondary-label;
-                    variant: "subtle";
-                    clicked => { root.secondary-clicked(); }
+                    if root.primary-label != "" : FluentButton {
+                        height: 32px;
+                        text: root.primary-label;
+                        shortcut: root.primary-shortcut;
+                        variant: "secondary";
+                        enabled: root.primary-enabled;
+                        clicked => { root.primary-clicked(); }
+                    }
+
+                    if root.secondary-label != "" : FluentButton {
+                        height: 32px;
+                        text: root.secondary-label;
+                        variant: "subtle";
+                        clicked => { root.secondary-clicked(); }
+                    }
                 }
             }
         }

@@ -37,6 +37,7 @@ pub const SHORTCUTS: &[(&str, &str, bool)] = &[
         true,
     ),
     ("M / X", "Cycle the module filter, clear all filters", true),
+    ("L", "Show or hide live scan and repair logs", true),
     ("1 / 2", "Scan & Repair, Settings", false),
     ("E", "Export an HTML report", false),
     ("U", "Roll back a registry backup (Settings)", false),
