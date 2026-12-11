@@ -1,0 +1,471 @@
+//! Off-screen `SoftwareRenderer` PNG screenshot harness for visual inspection.
+//!
+//! Renders every core WinMedic view and modal in Dark and Light mode at
+//! `960x640` and `1280x820` strictly off-screen via [`MinimalSoftwareWindow`] —
+//! never opens a real OS window or touches desktop state.
+//!
+//! Run on demand with:
+//! ```powershell
+//! $env:WINMEDIC_SCREENSHOT_DIR = "path\to\screenshots"
+//! cargo test --locked --lib gui::tests::screenshot_tests::capture_all_visual_screenshots -- --ignored --test-threads=1
+//! ```
+
+use super::*;
+use crate::config::ArchivedFinding;
+use std::path::PathBuf;
+
+fn rich_easy_result_app(theme: ThemePreference) -> App {
+    let mut app = easy_fresh_app();
+    app.config.theme = theme;
+    app.scan.duration = Some(Duration::from_secs(38));
+    app.scan.health_score = 62;
+
+    let mut dism = Issue::new(
+        "sys_dism_corrupt",
+        "system_integrity",
+        "Windows component store has repairable corruption",
+        "System Files",
+        Severity::Critical,
+        RiskScore::Medium,
+        "DISM detected component store corruption that can cause Windows Update failures.",
+        "DISM /ScanHealth -> The component store is repairable.",
+        "Run DISM /RestoreHealth to repair component files.",
+        vec!["Run DISM /Online /Cleanup-Image /RestoreHealth".into()],
+    )
+    .with_benefit(RepairBenefit::SystemFiles)
+    .with_pace(RepairPace::Long)
+    .with_reclaimable_bytes(3 * GB)
+    .with_requires_reboot(true);
+    dism.is_selected = true;
+
+    let mut net = Issue::new(
+        "net_dns_failure",
+        "network",
+        "Stale DNS cache and Winsock entries",
+        "Network",
+        Severity::Warning,
+        RiskScore::Low,
+        "Flushing the DNS resolver cache restores reliable name lookups.",
+        "ipconfig /displaydns -> 482 stale entries",
+        "Flush DNS resolver cache.",
+        vec!["Run ipconfig /flushdns".into()],
+    )
+    .with_benefit(RepairBenefit::Internet)
+    .with_pace(RepairPace::Quick);
+    net.is_selected = true;
+
+    let mut manual = Issue::new(
+        "hw_bios_outdated",
+        "whea_logger",
+        "Motherboard firmware update recommended",
+        "Hardware",
+        Severity::Info,
+        RiskScore::High,
+        "Hardware logs suggest checking your motherboard vendor for a BIOS update.",
+        "WHEA Event 17: Corrected PCIe error",
+        "Update BIOS from vendor website.",
+        vec!["By hand: Check motherboard manufacturer support page".into()],
+    )
+    .with_advice_only();
+    manual.is_selected = false;
+
+    app.issues = vec![dism, net, manual];
+    app
+}
+
+fn rich_easy_scanning_app(theme: ThemePreference) -> App {
+    let mut app = easy_fresh_app();
+    app.config.theme = theme;
+    app.scan.is_scanning = true;
+    app.scan.overall_progress = 72;
+    app.scan.started_at = Instant::now().checked_sub(Duration::from_secs(48));
+    for m in &mut app.scan.module_progress_list {
+        m.is_done = true;
+    }
+    let target_idx = app
+        .scan
+        .module_progress_list
+        .iter()
+        .position(|m| m.id == "system_cleaner")
+        .unwrap_or(0);
+    if let Some(m) = app.scan.module_progress_list.get_mut(target_idx) {
+        m.is_done = false;
+        m.step = "Checking Windows component store (DISM)".to_string();
+    }
+    app
+}
+
+fn rich_easy_restart_app(theme: ThemePreference) -> App {
+    let mut app = easy_fresh_app();
+    app.config.theme = theme;
+    app.scan.duration = Some(Duration::from_secs(24));
+    let mut reboot_issue = issue(
+        "sys_dism_corrupt",
+        "Windows component store repaired",
+        Severity::Critical,
+    )
+    .with_requires_reboot(true);
+    reboot_issue.is_fixed = true;
+    reboot_issue.is_reboot_pending = true;
+    app.issues = vec![reboot_issue];
+    app
+}
+
+fn rich_advanced_findings_app(theme: ThemePreference) -> App {
+    let mut app = fresh_app();
+    app.config.theme = theme;
+    app.scan.health_score = 68;
+    app.scan.last_timestamp = Some("2026-12-12 00:15".into());
+    app.scan.duration = Some(Duration::from_secs(42));
+    app.scan
+        .log_messages
+        .push_back("[OK] Storage health verified (NVMe SMART OK)".into());
+    app.scan
+        .log_messages
+        .push_back("[WARN] Component store contains 1.4 GB superseded packages".into());
+    app.scan
+        .log_messages
+        .push_back("[X] Windows Update service stopped unexpectedly".into());
+    app.repair
+        .console_lines
+        .push_back("[OK] Registry backup saved to C:\\ProgramData\\WinMedic\\backups".into());
+    app.repair
+        .console_lines
+        .push_back("[OK] Flushed Windows DNS resolver cache".into());
+
+    let mut crit = Issue::new(
+        "wu_service_stopped",
+        "windows_updates",
+        "Windows Update service is disabled",
+        "Windows Update",
+        Severity::Critical,
+        RiskScore::Medium,
+        "The Windows Update service (wuauserv) is disabled, preventing security patches and driver updates.",
+        "Service: wuauserv\nStartType: Disabled (4)\nStatus: Stopped\nLastError: 0x80070422",
+        "Re-enable wuauserv to Manual startup and start the service.",
+        vec![
+            "Set wuauserv start type to Manual".into(),
+            "Start wuauserv and verify BITS dependency".into(),
+        ],
+    );
+    crit.is_selected = true;
+    crit.requires_reboot = true;
+
+    let mut warn = Issue::new(
+        "sys_clean_winsxs",
+        "system_cleaner",
+        "Component store has 1.4 GB reclaimable updates",
+        "Storage & Cleanup",
+        Severity::Warning,
+        RiskScore::Low,
+        "Superseded Windows update packages can be safely removed to reclaim disk space.",
+        "DISM /AnalyzeComponentStore -> Reclaimable: 1.42 GB",
+        "Run DISM /StartComponentCleanup.",
+        vec!["Run DISM /Online /Cleanup-Image /StartComponentCleanup".into()],
+    );
+    warn.is_selected = true;
+    warn.reclaimable_bytes = Some(1_420_000_000);
+
+    let mut advice = Issue::new(
+        "hw_bios_outdated",
+        "whea_logger",
+        "Firmware update recommended by hardware log",
+        "Hardware",
+        Severity::Info,
+        RiskScore::High,
+        "WHEA logged corrected PCIe errors that are often fixed by a motherboard BIOS update.",
+        "Event 17: Corrected hardware error (PCI Express Root Port)",
+        "Check your motherboard vendor website for a BIOS update.",
+        vec!["By hand: Download the latest BIOS from your manufacturer".into()],
+    );
+    advice.advice_only = true;
+    advice.is_selected = false;
+
+    let mut fixed = Issue::new(
+        "net_dns_flush",
+        "network",
+        "Stale DNS resolver cache entries",
+        "Network",
+        Severity::Info,
+        RiskScore::Low,
+        "DNS cache contained expired records.",
+        "ipconfig /flushdns -> Successfully flushed",
+        "Flush DNS cache.",
+        vec!["Run ipconfig /flushdns".into()],
+    );
+    fixed.is_fixed = true;
+    fixed.is_selected = false;
+
+    app.issues = vec![crit, warn, advice, fixed];
+    app
+}
+
+fn rich_settings_undo_app(theme: ThemePreference) -> App {
+    let mut app = fresh_app();
+    app.config.theme = theme;
+    app.active_tab = TAB_SETTINGS;
+    app.open_settings_page(SettingsPage::Undo);
+    app.safety.backup_records.push(BackupRecord {
+        id: "b2".into(),
+        timestamp: "2026-12-11 18:45:10".into(),
+        description: "Re-enabled Windows Update service (wuauserv)".into(),
+        key_path: r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv".into(),
+        file_path: r"C:\backups\b2.reg".into(),
+    });
+    app.config.archived_findings.push(ArchivedFinding {
+        id: "hw_bios_outdated".into(),
+        title: "Firmware update recommended by hardware log".into(),
+        archived_at: "2026-12-10".into(),
+    });
+    app
+}
+
+fn rich_banners_all_app(theme: ThemePreference) -> App {
+    let mut app = crashed(with_update(rich_advanced_findings_app(theme)));
+    app.issues[0].is_reboot_pending = true;
+    app.scan.not_checked = crate::modules::NotChecked::of(
+        "network",
+        &[
+            "The proxy configuration was not checked.".to_string(),
+            "The Winsock catalog was not checked.".to_string(),
+        ],
+    );
+    app.scan.not_checked.extend(crate::modules::NotChecked::of(
+        "system_cleaner",
+        &["DISM component store analysis timed out after 15 minutes.".to_string()],
+    ));
+    app
+}
+
+fn rich_unicode_cjk_app(theme: ThemePreference) -> App {
+    let mut app = fresh_app();
+    app.config.theme = theme;
+    app.scan.health_score = 76;
+    app.scan.duration = Some(Duration::from_secs(21));
+    app.search_query = "ÄÖÜ".into();
+    app.status_message = Some("Prüfung abgeschlossen · 日本語テスト / 中文测试 / 한국어".into());
+    app.issues = vec![
+        Issue::new(
+            "unicode_umlaut_cjk",
+            "system_integrity",
+            "Systemprüfung ÄÖÜäöüß — 日本語テスト / 中文测试 / 한국어",
+            "Systemdateien / システム診断",
+            Severity::Warning,
+            RiskScore::Low,
+            "Überprüfung der Datenträger- und Registrierungsschlüssel für Benutzer Müller (ÄÖÜäöüß). Multi-script: 日本語テスト, 中文测试, 한국어 진단.",
+            "Pfad: C:\\Benutzer\\Müller\\ÄÖÜäöüß\\Bericht.log\n日本語: コンポーネントストアの確認完了\n中文: 系统文件检查正常\n한국어: 시스템 파일 무결성 확인 완료",
+            "Reparatur für ÄÖÜäöüß und CJK-Einträge sicher ausführen.",
+            vec![
+                "Schritt 1: Temporäre Dateien bereinigen (ÄÖÜäöüß)".into(),
+                "手順 2: 日本語テスト / 中文测试 / 한국어 を検証".into(),
+            ],
+        ),
+        Issue::new(
+            "unicode_second",
+            "network",
+            "Netzwerkgröße prüfen (Größe: 1,4 GB) — ネットワーク診断",
+            "Netzwerk / 网络",
+            Severity::Info,
+            RiskScore::Low,
+            "DNS-Zwischenspeicher enthält veraltete Einträge.",
+            "ipconfig /displaydns -> OK",
+            "DNS-Cache leeren.",
+            vec!["ipconfig /flushdns ausführen".into()],
+        ),
+    ];
+    app
+}
+
+#[test]
+fn screenshot_harness_writes_valid_png_to_temp_file() {
+    let path = std::env::temp_dir().join(format!("winmedic_png_smoke_{}.png", std::process::id()));
+    let h = GuiHarness::sized(easy_fresh_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.save_png(&path);
+
+    let bytes = std::fs::read(&path).expect("read generated png");
+    let _ = std::fs::remove_file(&path);
+    assert!(bytes.len() > 256, "PNG too small: {} bytes", bytes.len());
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "invalid PNG signature");
+}
+
+#[test]
+#[ignore = "off-screen screenshot harness; run with WINMEDIC_SCREENSHOT_DIR=<dir> cargo test --locked --lib gui::tests::screenshot_tests::capture_all_visual_screenshots -- --ignored --test-threads=1"]
+fn capture_all_visual_screenshots() {
+    let out_dir = std::env::var_os("WINMEDIC_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("winmedic_screenshots"));
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+    let themes = [
+        ("dark", ThemePreference::Dark),
+        ("light", ThemePreference::Light),
+    ];
+    let both_sizes = [(960u32, 640u32, "960x640"), (1280u32, 820u32, "1280x820")];
+
+    let mut saved = 0usize;
+    let mut capture = |name: &str, app: App, w: u32, h_px: u32, setup: fn(&GuiHarness)| {
+        let harness = GuiHarness::sized(app, w, h_px);
+        setup(&harness);
+        let path = out_dir.join(format!("{name}.png"));
+        let buf = harness.save_png(&path);
+        assert!(
+            distinct_pixel_colors(&buf) >= 5,
+            "screenshot {name} rendered blank"
+        );
+        saved += 1;
+    };
+    let noop: fn(&GuiHarness) = |_| {};
+
+    for (tag, theme) in themes {
+        // 1. easy_unscanned_{dark,light}_{960x640,1280x820}.png
+        for (w, h_px, sz) in both_sizes {
+            let mut app = easy_fresh_app();
+            app.config.theme = theme;
+            capture(&format!("easy_unscanned_{tag}_{sz}"), app, w, h_px, noop);
+        }
+
+        // 2. easy_scanning_{dark,light}_960x640.png
+        capture(
+            &format!("easy_scanning_{tag}_960x640"),
+            rich_easy_scanning_app(theme),
+            960,
+            640,
+            noop,
+        );
+
+        // 3. easy_result_{dark,light}_{960x640,1280x820}.png
+        for (w, h_px, sz) in both_sizes {
+            capture(
+                &format!("easy_result_{tag}_{sz}"),
+                rich_easy_result_app(theme),
+                w,
+                h_px,
+                noop,
+            );
+        }
+
+        // 4. easy_restart_{dark,light}_960x640.png
+        capture(
+            &format!("easy_restart_{tag}_960x640"),
+            rich_easy_restart_app(theme),
+            960,
+            640,
+            noop,
+        );
+
+        // 5. modal_usage_consent_{dark,light}_960x640.png
+        let mut consent = easy_fresh_app();
+        consent.config.theme = theme;
+        consent.open_usage_question();
+        capture(
+            &format!("modal_usage_consent_{tag}_960x640"),
+            consent,
+            960,
+            640,
+            noop,
+        );
+
+        // 6. modal_usage_preview_{dark,light}_960x640.png
+        let mut preview = easy_fresh_app();
+        preview.config.theme = theme;
+        preview.open_usage_question();
+        preview.open_usage_preview();
+        capture(
+            &format!("modal_usage_preview_{tag}_960x640"),
+            preview,
+            960,
+            640,
+            noop,
+        );
+
+        // 7. modal_confirm_{dark,light}_960x640.png
+        let mut confirm = fresh_app();
+        confirm.config.theme = theme;
+        confirm.active_tab = TAB_SETTINGS;
+        confirm.open_settings_page(SettingsPage::General);
+        confirm.pending_confirm = Some(ConfirmRequest::Remove);
+        capture(
+            &format!("modal_confirm_{tag}_960x640"),
+            confirm,
+            960,
+            640,
+            noop,
+        );
+
+        // 8. modal_help_{dark,light}_960x640.png
+        let mut help = rich_advanced_findings_app(theme);
+        help.overlays.show_help = true;
+        capture(&format!("modal_help_{tag}_960x640"), help, 960, 640, noop);
+
+        // 9. advanced_findings_{dark,light}_{960x640,1280x820}.png
+        for (w, h_px, sz) in both_sizes {
+            capture(
+                &format!("advanced_findings_{tag}_{sz}"),
+                rich_advanced_findings_app(theme),
+                w,
+                h_px,
+                noop,
+            );
+        }
+
+        // 10. advanced_logs_{dark,light}_1280x820.png
+        capture(
+            &format!("advanced_logs_{tag}_1280x820"),
+            rich_advanced_findings_app(theme),
+            1280,
+            820,
+            |h| {
+                h.ui_mut().log_open = true;
+                h.ui_mut().log_kind = Some(bridge::LogKind::Scan);
+                h.sync();
+            },
+        );
+
+        // 11. settings_general_{dark,light}_{960x640,1280x820}.png
+        for (w, h_px, sz) in both_sizes {
+            let mut general_app = fresh_app();
+            general_app.config.theme = theme;
+            general_app.active_tab = TAB_SETTINGS;
+            general_app.open_settings_page(SettingsPage::General);
+            capture(
+                &format!("settings_general_{tag}_{sz}"),
+                general_app,
+                w,
+                h_px,
+                noop,
+            );
+        }
+
+        // 12. settings_undo_{dark,light}_960x640.png
+        capture(
+            &format!("settings_undo_{tag}_960x640"),
+            rich_settings_undo_app(theme),
+            960,
+            640,
+            noop,
+        );
+
+        // 13. banners_all_{dark,light}_1280x820.png
+        capture(
+            &format!("banners_all_{tag}_1280x820"),
+            rich_banners_all_app(theme),
+            1280,
+            820,
+            |h| {
+                h.ui_mut().not_checked_expanded = true;
+                h.sync();
+            },
+        );
+
+        // 14. unicode_cjk_{dark,light}_960x640.png
+        capture(
+            &format!("unicode_cjk_{tag}_960x640"),
+            rich_unicode_cjk_app(theme),
+            960,
+            640,
+            noop,
+        );
+    }
+
+    assert_eq!(saved, 36, "expected 36 visual screenshots");
+}
