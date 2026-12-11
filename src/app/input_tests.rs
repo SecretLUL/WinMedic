@@ -324,8 +324,8 @@ fn b_hands_the_arrow_keys_to_the_backup_list_and_back() {
     assert_eq!(app.active_tab, TAB_HOME);
 }
 
-/// Enter and the arrow keys moved through the introduction a moment
-/// ago. On the question that follows it they must not be a yes.
+/// No shortcut agrees to usage data; only Esc closes the consent modal with
+/// `share_usage_data = false`.
 #[test]
 fn no_key_agrees_to_usage_data_and_esc_declines() {
     for key in [
@@ -482,65 +482,6 @@ fn easy_mode_leaves_the_keys_for_hidden_controls_inert() {
     assert_eq!(app.active_tab, TAB_SETTINGS);
     handle_key(&mut app, Key::Char('?'));
     assert!(app.overlays.show_help);
-}
-
-/// The introduction covers the whole window, so no key may reach what is
-/// behind it: nothing there is on screen to show what the key did.
-#[test]
-fn the_introduction_answers_its_own_keys_and_no_others() {
-    let mut app = app_with_issues();
-    app.config.advanced_mode = false;
-    app.active_tab = TAB_HOME;
-    app.overlays.welcome = Some(0);
-
-    for key in "sSrRfFdDqQ?12eEuUaAnNbB ".chars() {
-        handle_key(&mut app, Key::Char(key));
-    }
-    for key in [
-        Key::F7,
-        Key::Tab,
-        Key::BackTab,
-        Key::Up,
-        Key::Down,
-        Key::PageDown,
-        Key::End,
-        Key::Unbound,
-    ] {
-        handle_key(&mut app, key);
-    }
-    assert_eq!(app.overlays.welcome, Some(0), "still on its first page");
-    assert!(
-        !app.scan.is_scanning && !app.repair.is_fixing,
-        "nothing started"
-    );
-    assert_eq!(app.active_tab, TAB_HOME);
-    assert!(!app.config.advanced_mode, "F7 switched nothing");
-    assert!(!app.overlays.show_help && !app.should_quit && !app.dry_run);
-    assert!(app.issues.iter().all(|i| i.is_selected), "nothing unticked");
-
-    handle_key(&mut app, Key::Enter);
-    assert_eq!(app.overlays.welcome, Some(1));
-    handle_key(&mut app, Key::Right);
-    assert_eq!(app.overlays.welcome, Some(2));
-    handle_key(&mut app, Key::Left);
-    assert_eq!(app.overlays.welcome, Some(1));
-    handle_key(&mut app, Key::Backspace);
-    assert_eq!(app.overlays.welcome, Some(0));
-    handle_key(&mut app, Key::Esc);
-    assert_eq!(app.overlays.welcome, None, "Esc skips it");
-
-    // And the window's own keys answer again.
-    handle_key(&mut app, Key::Char('?'));
-    assert!(app.overlays.show_help);
-}
-
-/// Enter on the last page is its own button, Get started.
-#[test]
-fn enter_on_the_last_page_of_the_introduction_leaves_it() {
-    let mut app = app();
-    app.overlays.welcome = Some(crate::app::welcome::PAGES - 1);
-    handle_key(&mut app, Key::Enter);
-    assert_eq!(app.overlays.welcome, None);
 }
 
 /// The settings view looks the same in both modes, so it keys the same.

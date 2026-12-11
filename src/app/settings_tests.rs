@@ -129,6 +129,29 @@ fn switching_usage_data_on_in_settings_asks_the_question() {
 }
 
 #[test]
+fn set_theme_preference_updates_config_and_status() {
+    let mut app = App::new();
+    assert_eq!(app.config.theme, ThemePreference::System);
+
+    app.set_theme_preference(ThemePreference::Dark);
+    assert_eq!(app.config.theme, ThemePreference::Dark);
+    assert_eq!(app.status_message.as_deref(), Some("Theme set to Dark."));
+
+    app.set_theme_preference(ThemePreference::Light);
+    assert_eq!(app.config.theme, ThemePreference::Light);
+    assert_eq!(app.status_message.as_deref(), Some("Theme set to Light."));
+
+    // Setting the same preference again is a no-op.
+    app.status_message = Some("Unchanged".to_string());
+    app.set_theme_preference(ThemePreference::Light);
+    assert_eq!(app.status_message.as_deref(), Some("Unchanged"));
+
+    app.set_theme_preference(ThemePreference::System);
+    assert_eq!(app.config.theme, ThemePreference::System);
+    assert_eq!(app.status_message.as_deref(), Some("Theme set to System."));
+}
+
+#[test]
 fn opening_a_page_takes_the_keyboard_along() {
     let mut app = App::new();
     app.select_setting(SettingId::AutoBackupRegistry);
