@@ -3,7 +3,7 @@
 //! config compatibility.
 
 use std::time::Duration;
-use winmedic::app::{App, BackgroundEvent, ConfirmRequest};
+use winmedic::app::{App, ConfirmRequest};
 use winmedic::config::AppConfig;
 use winmedic::utils::cmd::{CmdOutput, MockCommandRunner};
 use winmedic::utils::updater::{
@@ -378,9 +378,13 @@ fn test_app_config_setting_row_and_toggle() {
 // ============================================================================
 
 #[tokio::test]
-async fn test_app_event_channel_update_checked_when_no_modal_active() {
+async fn test_app_show_update_notice_opens_modal_on_request_and_respects_guards() {
     let mut app = App::new();
     app.available_update = None;
+
+    // Without a parked update, show_update_notice() is a no-op.
+    app.show_update_notice();
+    assert!(app.pending_confirm.is_none());
 
     let update_info = UpdateInfo {
         current_version: "0.1.0".to_string(),
@@ -391,31 +395,21 @@ async fn test_app_event_channel_update_checked_when_no_modal_active() {
         download: None,
     };
 
-    // Inject UpdateChecked event directly
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    // Replace internal bg channel for controlled testing
-    let _ = tx.send(BackgroundEvent::UpdateChecked(Some(update_info.clone())));
+    // UpdateChecked parks the notice without auto-opening a modal (see events.rs).
+    app.available_update = Some(update_info);
+    app.process_background_events();
+    assert!(app.pending_confirm.is_none());
 
-    // We can simulate app processing bg events directly
-    if let Ok(BackgroundEvent::UpdateChecked(Some(info))) = rx.try_recv() {
-        app.status_message = Some(format!(
-            "Update available: v{} (current: v{})",
-            info.latest_version.trim_start_matches(['v', 'V']),
-            info.current_version.trim_start_matches(['v', 'V'])
-        ));
-        if app.pending_confirm.is_none() {
-            app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
-                current_version: info.current_version,
-                latest_version: info.latest_version,
-                release_url: info.release_url,
-                download: None,
-            });
-        } else {
-            app.available_update = Some(info);
-        }
-    }
+    // While an update install is already running, show_update_notice() must not reopen it.
+    app.is_updating = true;
+    app.show_update_notice();
+    assert!(app.pending_confirm.is_none());
 
-    // Verify pending_confirm is set to UpdateAvailable
+    // Once idle, [U] opens ConfirmRequest::UpdateAvailable on demand while keeping
+    // available_update parked so dismissing with "Remind me later" can reopen it.
+    app.is_updating = false;
+    app.show_update_notice();
+
     match &app.pending_confirm {
         Some(ConfirmRequest::UpdateAvailable {
             current_version,
@@ -432,8 +426,7 @@ async fn test_app_event_channel_update_checked_when_no_modal_active() {
         }
         other => panic!("Expected ConfirmRequest::UpdateAvailable, got {:?}", other),
     }
-    assert!(app.available_update.is_none());
-    assert!(app.status_message.as_ref().unwrap().contains("v0.2.0"));
+    assert!(app.available_update.is_some());
 }
 
 #[tokio::test]

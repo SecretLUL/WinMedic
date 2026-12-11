@@ -1,33 +1,25 @@
-#![allow(dead_code, unused_imports)]
-
 use crate::common;
 
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{Sender, channel};
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    DISM_ANALYZE_CLEAN, DISM_ANALYZE_ENGLISH_RECLAIMABLE, GITHUB_RELEASE_NEWER_JSON,
-    MockWindowsPaths, ProgrammableMockRunner, TempWorkspace,
+    DISM_ANALYZE_ENGLISH_RECLAIMABLE, GITHUB_RELEASE_NEWER_JSON, ProgrammableMockRunner,
+    TempWorkspace, dism_analyze_clean, sandboxed_cleaner, sandboxed_cleaner_with_workspace,
+    sandboxed_engine_14,
 };
-use winmedic::app::{App, BackgroundEvent, ConfirmRequest, TAB_HOME, TAB_SETTINGS};
-use winmedic::config::AppConfig;
+use winmedic::app::{App, ConfirmRequest, TAB_HOME, TAB_SETTINGS};
 use winmedic::engine::exit_code;
 use winmedic::engine::issue::{Issue, RiskScore, Severity};
 use winmedic::engine::reporter::DiagnosticReporter;
 use winmedic::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions, ScanEvent};
-use winmedic::modules::system_cleaner::{
-    CleanerPaths, SystemCleanerModule, clean_path_contents, scan_path_recursive,
-};
-use winmedic::modules::{
-    DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, get_all_modules_with_runner,
-};
-use winmedic::safety::audit::{AuditEntry, AuditLogger, MAX_LOG_FILE_BYTES};
-use winmedic::utils::cmd::{CmdOutput, CommandRunner};
+use winmedic::modules::system_cleaner::{CleanerPaths, SystemCleanerModule};
+use winmedic::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress};
+use winmedic::safety::audit::{AuditLogger, MAX_LOG_FILE_BYTES};
+use winmedic::utils::cmd::CmdOutput;
 use winmedic::utils::updater::{UpdateInfo, check_for_update};
 
 // ============================================================================
@@ -36,6 +28,7 @@ use winmedic::utils::updater::{UpdateInfo, check_for_update};
 
 #[tokio::test]
 async fn test_tier3_scan_cleaner_and_updater_startup_flow() {
+    let ws = TempWorkspace::new("tier3_scan_updater");
     let runner = Arc::new(ProgrammableMockRunner::new());
     runner.set_response_for_cmd_and_args(
         "dism.exe /Online /NoRestart /Cleanup-Image /AnalyzeComponentStore /English",
@@ -43,8 +36,7 @@ async fn test_tier3_scan_cleaner_and_updater_startup_flow() {
     );
     runner.set_response("curl.exe", CmdOutput::ok(GITHUB_RELEASE_NEWER_JSON));
 
-    let config = AppConfig::default();
-    let engine = Arc::new(DiagnosticEngine::with_runner(&config, runner.clone()));
+    let engine = Arc::new(sandboxed_engine_14(&ws, runner.clone()));
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
 
@@ -78,8 +70,10 @@ async fn test_tier3_scan_cleaner_and_updater_startup_flow() {
 #[tokio::test]
 async fn test_tier3_triage_selection_winsxs_browser_with_dry_run() {
     let ws = TempWorkspace::new("tier3_dry_run");
-    let _dir = ws.create_dir("BrowserCache");
-    let f1 = ws.create_file("BrowserCache/data1", &[0xAA; 1000]);
+    let f1 = ws.create_file(
+        "AppData/Local/Google/Chrome/User Data/Default/Cache/data1",
+        &[0xAA; 1000],
+    );
 
     let mut issues = vec![
         Issue::new(
@@ -111,9 +105,9 @@ async fn test_tier3_triage_selection_winsxs_browser_with_dry_run() {
     issues[0].is_selected = true;
     issues[1].is_selected = true;
 
-    let config = AppConfig::default();
     let runner = Arc::new(ProgrammableMockRunner::new());
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let cleaner = sandboxed_cleaner_with_workspace(&ws, runner);
+    let engine = DiagnosticEngine::with_modules(vec![Arc::new(cleaner)]);
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
     let options = RepairOptions {
@@ -203,14 +197,14 @@ async fn test_tier3_triage_selection_logs_temp_with_real_fix() {
 
 #[tokio::test]
 async fn test_tier3_multi_module_scan_parallelism() {
+    let ws = TempWorkspace::new("tier3_parallel_scan");
     let runner = Arc::new(ProgrammableMockRunner::new());
     runner.set_response_for_cmd_and_args(
         "dism.exe /Online /NoRestart /Cleanup-Image /AnalyzeComponentStore /English",
-        CmdOutput::ok(DISM_ANALYZE_CLEAN),
+        CmdOutput::ok(dism_analyze_clean()),
     );
 
-    let config = AppConfig::default();
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let engine = sandboxed_engine_14(&ws, runner);
     let (tx, mut rx) = channel(100);
     let cancel = CancellationToken::new();
 
@@ -243,7 +237,7 @@ async fn test_tier3_system_cleaner_vss_enabled_repair() {
         "Recycle Bin",
         "System & Cache Cleaner",
         Severity::Info,
-        RiskScore::Low,
+        RiskScore::High,
         "Desc",
         "Details",
         "Fix",
@@ -251,8 +245,8 @@ async fn test_tier3_system_cleaner_vss_enabled_repair() {
     )];
     issues[0].is_selected = true;
 
-    let config = AppConfig::default();
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let (_ws, cleaner) = sandboxed_cleaner("tier3_vss_enabled", runner);
+    let engine = DiagnosticEngine::with_modules(vec![Arc::new(cleaner)]);
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
     let options = RepairOptions {
@@ -291,7 +285,7 @@ async fn test_tier3_system_cleaner_vss_disabled_repair() {
         "Recycle Bin",
         "System & Cache Cleaner",
         Severity::Info,
-        RiskScore::Low,
+        RiskScore::High,
         "Desc",
         "Details",
         "Fix",
@@ -299,8 +293,8 @@ async fn test_tier3_system_cleaner_vss_disabled_repair() {
     )];
     issues[0].is_selected = true;
 
-    let config = AppConfig::default();
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let (_ws, cleaner) = sandboxed_cleaner("tier3_vss_disabled", runner);
+    let engine = DiagnosticEngine::with_modules(vec![Arc::new(cleaner)]);
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
     let options = RepairOptions {
@@ -614,9 +608,9 @@ async fn test_tier3_app_config_toggle_updater_affects_startup() {
 
 #[tokio::test]
 async fn test_tier3_scan_cancellation_during_system_cleaner() {
-    let config = AppConfig::default();
+    let ws = TempWorkspace::new("tier3_scan_cancel");
     let runner = Arc::new(ProgrammableMockRunner::new());
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let engine = sandboxed_engine_14(&ws, runner);
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
 
@@ -668,9 +662,9 @@ async fn test_tier3_repair_cancellation_between_cleaner_fixes() {
     issues[0].is_selected = true;
     issues[1].is_selected = true;
 
-    let config = AppConfig::default();
     let runner = Arc::new(ProgrammableMockRunner::new());
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let (_ws, cleaner) = sandboxed_cleaner("tier3_repair_cancel", runner);
+    let engine = DiagnosticEngine::with_modules(vec![Arc::new(cleaner)]);
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
     cancel.cancel(); // cancel before start
@@ -814,9 +808,9 @@ async fn test_tier3_mixed_cleaner_and_integrity_repairs() {
     issues[0].is_selected = true;
     issues[1].is_selected = true;
 
-    let config = AppConfig::default();
+    let ws = TempWorkspace::new("tier3_mixed_repairs");
     let runner = Arc::new(ProgrammableMockRunner::new());
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let engine = sandboxed_engine_14(&ws, runner);
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
     let options = RepairOptions {
