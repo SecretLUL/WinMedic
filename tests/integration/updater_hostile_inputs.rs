@@ -511,7 +511,7 @@ async fn test_github_api_valid_newer_release_full_payload() {
         "tag_name": "v0.3.5",
         "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v0.3.5",
         "name": "WinMedic v0.3.5 – System Cleaner & Auto-Updater",
-        "body": "### Änderungen\n- WinSxS Component Store Deep Clean\n- WUDO Bereinigung",
+        "body": "### Changes\n- WinSxS Component Store Deep Clean\n- WUDO Cleanup",
         "draft": false,
         "prerelease": false
     })
