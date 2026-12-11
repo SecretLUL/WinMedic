@@ -104,8 +104,10 @@ debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+# Thin LTO links in parallel across cores (roughly halving release build time
+# compared to fat LTO + codegen-units = 1) while keeping cross-crate inlining
+# and dead-code stripping.
+lto = "thin"
 # A check or repair that panics is reported as failed and the window stays: the
 # engine runs each in a task of its own and catches its panic, which an
 # aborting build cannot (#224). It costs 4.2 MB (12.4 to 16.5 MB for 0.11.0).
