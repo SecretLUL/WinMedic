@@ -235,19 +235,24 @@ pub struct DiagnosticEngine {
 
 impl DiagnosticEngine {
     pub fn new(config: &AppConfig) -> Self {
-        Self {
-            modules: get_all_modules(&ModuleConfig::from(config)),
-            audit_logger: AuditLogger::inert(),
-            verbose_logging: config.verbose_logging,
-            restore_point: RestorePointService::inert(),
-        }
+        Self::from_modules(
+            get_all_modules(&ModuleConfig::from(config)),
+            config.verbose_logging,
+        )
     }
 
     pub fn with_runner(config: &AppConfig, runner: Arc<dyn CommandRunner>) -> Self {
+        Self::from_modules(
+            get_all_modules_with_runner(&ModuleConfig::from(config), runner),
+            config.verbose_logging,
+        )
+    }
+
+    fn from_modules(modules: Vec<Arc<dyn DiagnosticModule>>, verbose_logging: bool) -> Self {
         Self {
-            modules: get_all_modules_with_runner(&ModuleConfig::from(config), runner),
+            modules,
             audit_logger: AuditLogger::inert(),
-            verbose_logging: config.verbose_logging,
+            verbose_logging,
             restore_point: RestorePointService::inert(),
         }
     }
@@ -1096,7 +1101,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dry_run_does_not_mark_issues_fixed() {
-        let engine = DiagnosticEngine::new(&AppConfig::default());
+        let engine = DiagnosticEngine::with_modules(Vec::new());
         let mut issues = sample_issues();
         let (tx, mut rx) = channel::<RepairEvent>(100);
 
@@ -1143,7 +1148,7 @@ mod tests {
     fn a_default_engine_records_nothing() {
         let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
 
-        assert!(!DiagnosticEngine::new(&AppConfig::default()).records_audit_log());
+        assert!(!DiagnosticEngine::from_modules(Vec::new(), false).records_audit_log());
         assert!(!DiagnosticEngine::with_runner(&AppConfig::default(), mock).records_audit_log());
         assert!(!DiagnosticEngine::with_modules(Vec::new()).records_audit_log());
     }
@@ -1768,7 +1773,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cancelled_repairs_stop_before_first_fix() {
-        let engine = DiagnosticEngine::new(&AppConfig::default());
+        let engine = DiagnosticEngine::with_modules(Vec::new());
         let mut issues = sample_issues();
         let (tx, mut rx) = channel::<RepairEvent>(100);
 
@@ -1797,7 +1802,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancelled_repairs_with_create_vss_stop_before_and_during_vss() {
         // 1. Pre-cancelled before VSS starts: never enters VSS.
-        let engine = DiagnosticEngine::new(&AppConfig::default())
+        let engine = DiagnosticEngine::with_modules(Vec::new())
             .with_restore_points(RestorePointService::pending());
         let mut issues = sample_issues();
         let (tx, mut rx) = channel::<RepairEvent>(100);
@@ -1858,7 +1863,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let audit = AuditLogger::with_dir_and_size(dir.clone(), 1024 * 1024);
-        let engine = DiagnosticEngine::new(&AppConfig::default()).with_audit_log(audit.clone());
+        let engine = DiagnosticEngine::with_modules(Vec::new()).with_audit_log(audit.clone());
 
         let mut issues = vec![Issue::new(
             "ghost_issue",
