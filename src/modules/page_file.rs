@@ -31,28 +31,7 @@ use tokio::time::sleep;
 const MEMORY_MANAGEMENT_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
 
-/// Physical memory in bytes, 0 when it is not known. A function, so that a
-/// test can pick the machine.
-pub type RamSource = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-/// `GlobalMemoryStatusEx`, the same number `Win32_ComputerSystem` reports as
-/// `TotalPhysicalMemory`.
-///
-/// `sysinfo` 0.40 returns a `Result` from `System::new()`. On Windows it is
-/// always `Ok`; an error reads as 0, which is what `sysinfo` already reports
-/// when `GlobalMemoryStatusEx` itself fails. At 0 a finding can be missed
-/// but none is invented: no page file is "critical at this RAM size", the
-/// size checks fall back to their fixed floors, and no service split
-/// threshold is above it.
-pub fn real_ram() -> RamSource {
-    Arc::new(|| {
-        let Ok(mut system) = sysinfo::System::new() else {
-            return 0;
-        };
-        system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
-        system.total_memory()
-    })
-}
+pub use crate::utils::system_info::{RamSource, real_ram};
 
 /// The page files the running system actually has. Empty output means none.
 const PAGE_FILE_USAGE_SCRIPT: &str = concat!(

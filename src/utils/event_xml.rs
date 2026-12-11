@@ -11,6 +11,29 @@
 //! elements WinMedic reads is enough; there is no general XML parser here.
 
 use crate::utils::cmd::CmdOutput;
+use chrono::{DateTime, Utc};
+
+pub const WU_PROVIDER: &str = "Microsoft-Windows-WindowsUpdateClient";
+pub const SCM_PROVIDER: &str = "Service Control Manager";
+pub const MSI_PROVIDER: &str = "MsiInstaller";
+
+/// The Microsoft Store's update service: app updates, several a day.
+pub const STORE_SERVICE: &str = "{855e8a7c-ecb4-4ca3-b045-1dfa50104289}";
+/// Microsoft Defender's signature update, several a day.
+pub const DEFENDER_SIGNATURES: &str = "KB2267602";
+
+/// When an event was logged, parsed from its `TimeCreated/@SystemTime` UTC
+/// RFC 3339 timestamp.
+pub fn logged_at(event: &EventRecord) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(event.time_created.as_deref()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// `2026-07-19T20:02:01.025Z`, the form an event log XPath time filter compares.
+pub fn xpath_time(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
 
 /// The `wevtutil` arguments for the newest `max_events` System-log events that
 /// match `filter` and were logged within the last `lookback_ms`, as XML.
@@ -455,5 +478,13 @@ mod tests {
     fn output_without_events_parses_to_nothing() {
         assert!(parse_events("").is_empty());
         assert!(parse_events("Es wurden zu viele Argumente angegeben.").is_empty());
+    }
+
+    #[test]
+    fn logged_at_and_xpath_time_parse_and_format_utc_timestamps() {
+        let event = &parse_events(KERNEL_POWER_41)[0];
+        let ts = logged_at(event).expect("RFC 3339 timestamp");
+        assert_eq!(xpath_time(ts), "2026-08-19T18:51:42.951Z");
+        assert_eq!(logged_at(&EventRecord::default()), None);
     }
 }

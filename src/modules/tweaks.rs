@@ -494,7 +494,7 @@ pub fn keeps_services_grouped(threshold_kb: u64, ram_bytes: u64) -> bool {
     threshold_kb > ram_kb && ram_kb >= DEFAULT_SPLIT_THRESHOLD_KB
 }
 
-pub const WU_POLICY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+pub use crate::utils::registry::{WU_POLICY_KEY, drivers_excluded_from_updates};
 const WU_AU_POLICY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
 const STORE_POLICY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\WindowsStore";
 const DO_NOT_CONNECT: &str = "DoNotConnectToWindowsUpdateInternetLocations";
@@ -538,16 +538,6 @@ fn is_on(keys: &[RegKeyValues], key: &str, name: &str) -> bool {
 
 fn has_text(keys: &[RegKeyValues], key: &str, name: &str) -> bool {
     registry::find(keys, key, name).is_some_and(|v| !v.data.trim().is_empty())
-}
-
-/// Whether the policy "Do not include drivers with Windows Updates" is on,
-/// among `wu` (the WindowsUpdate key).
-///
-/// Not a finding here: a company may keep drivers out of Windows Update on
-/// purpose, and nothing is missing while every device has one. The devices
-/// module names it when a device has no driver.
-pub fn drivers_excluded_from_updates(wu: &[RegKeyValues]) -> bool {
-    is_on(wu, WU_POLICY_KEY, "ExcludeWUDriversInQualityUpdate")
 }
 
 /// The harmful policies among `wu` (the WindowsUpdate key, read with `/s`)
