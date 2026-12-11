@@ -1830,9 +1830,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             trigger.cancel();
         });
-        let (fixed2, failed2) = engine
-            .run_repairs(&mut issues, options, tx2, cancel2)
-            .await;
+        let (fixed2, failed2) = engine.run_repairs(&mut issues, options, tx2, cancel2).await;
         assert_eq!((fixed2, failed2), (0, 0));
         let mut saw_vss2 = false;
         let mut cancelled_remaining2 = None;

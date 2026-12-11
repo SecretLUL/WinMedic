@@ -107,7 +107,9 @@ impl AuditLogger {
         let aside = dir.join(format!("{}.0.{}", filename, ext));
         let needs_rotate = std::fs::symlink_metadata(&base_path)
             .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.len() >= self.max_file_size)
-            || aside.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink());
+            || aside
+                .symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink());
         if !needs_rotate {
             return;
         }
@@ -949,10 +951,8 @@ mod tests {
 
     #[test]
     fn history_since_spans_mid_run_rotation() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "winmedic_audit_since_rot_{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("winmedic_audit_since_rot_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -1011,10 +1011,8 @@ mod tests {
 
     #[test]
     fn unwritable_log_dir_fails_silently_without_panic() {
-        let blocker = std::env::temp_dir().join(format!(
-            "winmedic_audit_blocker_{}",
-            std::process::id()
-        ));
+        let blocker =
+            std::env::temp_dir().join(format!("winmedic_audit_blocker_{}", std::process::id()));
         let _ = std::fs::remove_file(&blocker);
         std::fs::write(&blocker, "not a directory").unwrap();
 

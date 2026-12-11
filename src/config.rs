@@ -362,7 +362,9 @@ impl AppConfig {
         match index {
             4 => {
                 let new = if increase {
-                    self.temp_clean_threshold_mb.saturating_add(100).min(100_000)
+                    self.temp_clean_threshold_mb
+                        .saturating_add(100)
+                        .min(100_000)
                 } else {
                     self.temp_clean_threshold_mb.saturating_sub(100).max(100)
                 };

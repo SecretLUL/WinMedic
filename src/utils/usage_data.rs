@@ -247,10 +247,7 @@ pub fn record(dir: &Path, at: DateTime<Utc>, body: &str, outcome: &Result<(), St
     let full = std::fs::symlink_metadata(&path)
         .is_ok_and(|file| !file.file_type().is_symlink() && file.len() > SENT_LOG_MAX_BYTES);
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true)
-        .append(!full)
-        .write(true)
-        .truncate(full);
+    opts.create(true).append(!full).write(true).truncate(full);
     let Ok(mut file) = crate::utils::fs_stats::open_no_follow(&path, &mut opts) else {
         return;
     };

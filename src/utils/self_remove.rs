@@ -1221,13 +1221,21 @@ mod tests {
             ],
         );
         let parsed = parse_app_exec_link_target(&valid).expect("valid AppExecLink");
-        assert!(is_admin_windows_apps_target(&parsed), "{}", parsed.display());
+        assert!(
+            is_admin_windows_apps_target(&parsed),
+            "{}",
+            parsed.display()
+        );
 
         // Wrong reparse tag (e.g. symlink) must be rejected.
         let symlink_tag = build_app_exec_link_buffer(
             0xA000_000C,
             3,
-            &["pkg", "aumid", r"C:\Program Files\WindowsApps\pkg\winget.exe"],
+            &[
+                "pkg",
+                "aumid",
+                r"C:\Program Files\WindowsApps\pkg\winget.exe",
+            ],
         );
         assert_eq!(parse_app_exec_link_target(&symlink_tag), None);
 

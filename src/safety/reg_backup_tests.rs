@@ -470,14 +470,13 @@ async fn a_backup_folder_that_is_a_link_is_not_used() {
     let target = dir.path.join("target");
     std::fs::create_dir(&target).unwrap();
     let link = dir.path.join("backups");
-    let made =
-        std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&target)
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()
-            .unwrap();
+    let made = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .unwrap();
     assert!(made.status.success(), "{made:?}");
 
     let mgr = RegBackupManager::with_dir(link.clone());
@@ -968,7 +967,10 @@ async fn export_and_import_propagate_non_zero_exit_failures() {
         .unwrap();
 
     let fail_import = MockCommandRunner::new();
-    fail_import.add_response("reg.exe import", CmdOutput::failed(1, "ERROR: Error accessing the registry."));
+    fail_import.add_response(
+        "reg.exe import",
+        CmdOutput::failed(1, "ERROR: Error accessing the registry."),
+    );
     let import_err = mgr
         .restore_key_with(&fail_import, &rec.file_path)
         .await

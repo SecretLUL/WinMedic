@@ -428,7 +428,10 @@ mod tests {
             let mock = MockCommandRunner::new();
             mock.add_response("reg.exe", CmdOutput::with_output(1, "", err_text));
             let res = query(&mock, r"HKLM\SECURITY\SAM", false).await;
-            assert!(res.is_err(), "{err_text} must not be treated as missing key");
+            assert!(
+                res.is_err(),
+                "{err_text} must not be treated as missing key"
+            );
 
             let val_res = query_value(&mock, r"HKLM\SECURITY\SAM", "Secret").await;
             assert!(
