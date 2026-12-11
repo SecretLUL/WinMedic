@@ -305,22 +305,42 @@ pub struct CleanerPaths {
 }
 
 impl CleanerPaths {
-    /// The real Windows locations, resolved via Windows Known Folder APIs.
-    ///
-    /// Remembers nothing: modules built around a test's command runner use
-    /// these paths too, and DISM's canned answers must never reach the
-    /// machine's own data folder. See [`Self::from_env_remembering`].
-    pub fn from_env() -> Self {
+    /// Build a [`CleanerPaths`] from explicit roots with production defaults
+    /// (`data_dir: None`, `temp_min_age: TEMP_FILE_MIN_AGE`).
+    pub(crate) fn from_roots(
+        sys_root: PathBuf,
+        prog_data: PathBuf,
+        local_app_data: PathBuf,
+        app_data: PathBuf,
+        user_profile: PathBuf,
+        recycle_bins: Vec<PathBuf>,
+    ) -> Self {
         Self {
-            sys_root: get_system_root(),
-            prog_data: get_program_data(),
-            local_app_data: get_local_app_data(),
-            app_data: get_app_data(),
-            user_profile: get_user_profile(),
-            recycle_bins: discover_recycle_bin_dirs(),
+            sys_root,
+            prog_data,
+            local_app_data,
+            app_data,
+            user_profile,
+            recycle_bins,
             data_dir: None,
             temp_min_age: TEMP_FILE_MIN_AGE,
         }
+    }
+
+    /// The real Windows locations, resolved via Windows Known Folder APIs.
+    ///
+    /// Remembers nothing: modules built around a test's command runner use
+    /// inert paths by default, and DISM's canned answers must never reach the
+    /// machine's own data folder. See [`Self::from_env_remembering`].
+    pub fn from_env() -> Self {
+        Self::from_roots(
+            get_system_root(),
+            get_program_data(),
+            get_local_app_data(),
+            get_app_data(),
+            get_user_profile(),
+            discover_recycle_bin_dirs(),
+        )
     }
 
     /// [`Self::from_env`], remembering in `%APPDATA%\WinMedic`, where the
@@ -418,6 +438,6 @@ impl CleanerPaths {
 
 impl Default for CleanerPaths {
     fn default() -> Self {
-        Self::from_env()
+        Self::inert()
     }
 }

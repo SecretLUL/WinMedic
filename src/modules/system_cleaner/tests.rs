@@ -1493,7 +1493,16 @@ fn a_temp_file_written_in_the_last_day_is_neither_counted_nor_deleted() {
 
 #[test]
 fn the_real_temp_folders_keep_what_was_written_in_the_last_day() {
-    assert_eq!(CleanerPaths::from_env().temp_min_age, TEMP_FILE_MIN_AGE);
+    let paths = CleanerPaths::from_roots(
+        PathBuf::from(r"C:\sandbox\Windows"),
+        PathBuf::from(r"C:\sandbox\ProgramData"),
+        PathBuf::from(r"C:\sandbox\Local"),
+        PathBuf::from(r"C:\sandbox\Roaming"),
+        PathBuf::from(r"C:\sandbox\User"),
+        Vec::new(),
+    );
+    assert_eq!(paths.temp_min_age, TEMP_FILE_MIN_AGE);
+    assert_eq!(CleanerPaths::default().temp_min_age, TEMP_FILE_MIN_AGE);
     assert_eq!(TEMP_FILE_MIN_AGE, Duration::from_secs(86400));
 }
 
@@ -1586,7 +1595,15 @@ fn test_cleaner_paths_rooted_at_stays_inside_base() {
 
 #[test]
 fn the_real_paths_remember_nothing_unless_asked() {
-    assert_eq!(CleanerPaths::from_env().data_dir, None);
+    let paths = CleanerPaths::from_roots(
+        PathBuf::from(r"C:\sandbox\Windows"),
+        PathBuf::from(r"C:\sandbox\ProgramData"),
+        PathBuf::from(r"C:\sandbox\Local"),
+        PathBuf::from(r"C:\sandbox\Roaming"),
+        PathBuf::from(r"C:\sandbox\User"),
+        Vec::new(),
+    );
+    assert_eq!(paths.data_dir, None);
     assert_eq!(CleanerPaths::default().data_dir, None);
 }
 
