@@ -1,10 +1,12 @@
 //! Modal view-model projection in strict precedence order:
-//! `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`.
+//! `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`,
+//! plus an inert-by-default OS clipboard seam.
 
 use crate::app::{App, ConfirmRequest, TAB_SETTINGS};
 use crate::gui::{ModalState, ShortcutRow};
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Active modal identifiers mirrored in `ui/modals.slint`.
 pub const MODAL_NONE: i32 = 0;
@@ -159,11 +161,89 @@ pub fn build_state(app: &mut App) -> ModalState {
     state
 }
 
-/// Copy UTF-8 text to the Windows clipboard (used when opening a crash report
-/// on GitHub). Inert outside Windows or in tests.
+// ------------------------------------------------------------ Clipboard Seam
+
+/// Process-wide opt-in for real OS clipboard writes.
+///
+/// Always `false` by default so unit tests, integration tests, and off-screen
+/// rendering harnesses NEVER overwrite the maintainer's desktop clipboard.
+/// Only the live desktop front end (`gui::run_native`) enables this alongside
+/// `App::enable_real_system_actions()`.
+static REAL_CLIPBOARD_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Seam for writing UTF-8 text to the OS clipboard.
+pub trait ClipboardWriter {
+    fn write_text(&self, text: &str) -> Result<(), String>;
+}
+
+/// Inert default clipboard writer that accepts all writes without touching OS state.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InertClipboard;
+
+impl ClipboardWriter for InertClipboard {
+    fn write_text(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Real Win32 clipboard writer (`CF_UNICODETEXT`), intended strictly for live
+/// desktop runs where real system actions have been enabled.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClipboard;
+
+impl ClipboardWriter for SystemClipboard {
+    fn write_text(&self, text: &str) -> Result<(), String> {
+        write_win32_clipboard(text)
+    }
+}
+
+/// Opt into real Win32 clipboard writes for the current process.
+///
+/// Must only be called from the live desktop entrypoint (`gui::run_native`)
+/// alongside `App::enable_real_system_actions()`.
+pub fn enable_real_clipboard() {
+    REAL_CLIPBOARD_ENABLED.store(true, Ordering::Release);
+}
+
+/// Whether real OS clipboard writes have been explicitly enabled.
+pub fn real_clipboard_enabled() -> bool {
+    REAL_CLIPBOARD_ENABLED.load(Ordering::Acquire)
+}
+
+/// Write text through an explicit [`ClipboardWriter`] implementation.
+pub fn copy_to_clipboard_with(writer: &dyn ClipboardWriter, text: &str) -> Result<(), String> {
+    writer.write_text(text)
+}
+
+/// Write UTF-8 text to the clipboard using the active seam: inert by default,
+/// and only invoking [`SystemClipboard`] when [`enable_real_clipboard`] was
+/// explicitly called by the live desktop front end.
 pub fn copy_to_clipboard(text: &str) {
-    #[cfg(all(windows, not(test)))]
+    if real_clipboard_enabled() {
+        let _ = copy_to_clipboard_with(&SystemClipboard, text);
+    } else {
+        let _ = copy_to_clipboard_with(&InertClipboard, text);
+    }
+}
+
+/// Copy text using an explicit writer and update `app.status_message` with
+/// `success_message` (or the error message on failure).
+pub fn copy_to_clipboard_for_app(
+    app: &mut App,
+    writer: &dyn ClipboardWriter,
+    text: &str,
+    success_message: &str,
+) {
+    app.status_message = Some(match copy_to_clipboard_with(writer, text) {
+        Ok(()) => success_message.to_string(),
+        Err(err) => format!("Could not copy to clipboard: {err}"),
+    });
+}
+
+fn write_win32_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
     {
+        use windows_sys::Win32::Foundation::GlobalFree;
         use windows_sys::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
         };
@@ -178,23 +258,179 @@ pub fn copy_to_clipboard(text: &str) {
 
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return;
+                return Err("Windows clipboard is currently busy.".to_string());
             }
             let _ = EmptyClipboard();
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if !hmem.is_null() {
-                let dst = GlobalLock(hmem) as *mut u16;
-                if !dst.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                    let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(CF_UNICODETEXT, hmem);
-                }
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return Err("Could not allocate clipboard memory.".to_string());
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err("Could not lock clipboard memory.".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(hmem);
+            let placed = SetClipboardData(CF_UNICODETEXT, hmem);
+            if placed.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err("Could not place text on the clipboard.".to_string());
             }
             let _ = CloseClipboard();
         }
+        Ok(())
     }
-    #[cfg(any(not(windows), test))]
+    #[cfg(not(windows))]
     {
         let _ = text;
+        Err("Clipboard is only supported on Windows.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::state::SettingInput;
+    use crate::config::SettingId;
+    use crate::utils::crash_report::{Crash, Identity, Report};
+    use slint::Model;
+    use std::cell::RefCell;
+
+    struct RecordingClipboard {
+        writes: RefCell<Vec<String>>,
+    }
+
+    impl RecordingClipboard {
+        fn new() -> Self {
+            Self {
+                writes: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ClipboardWriter for RecordingClipboard {
+        fn write_text(&self, text: &str) -> Result<(), String> {
+            self.writes.borrow_mut().push(text.to_string());
+            Ok(())
+        }
+    }
+
+    fn dummy_crash_report() -> Report {
+        let crash = Crash {
+            when: chrono::Utc::now(),
+            summary: "panic in test".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            windows: Some("Windows 11".to_string()),
+            mode: Some("gui".to_string()),
+            log: "stack trace".to_string(),
+        };
+        Report::of(&crash, &Identity::of_this_pc(), "Windows 11")
+    }
+
+    #[test]
+    fn modal_precedence_stack_is_strictly_ordered() {
+        let mut app = App::new();
+        app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+
+        // Activate ALL 6 modals simultaneously.
+        app.overlays.show_help = true;
+        app.overlays.setting_input = Some(SettingInput {
+            setting_id: SettingId::TempCleanThresholdMb,
+            setting_name: "Temp file threshold".to_string(),
+            unit: "MB".to_string(),
+            min_value: 0,
+            max_value: 1000,
+            buffer: "500".to_string(),
+            error_msg: None,
+        });
+        app.open_usage_question();
+        app.open_usage_preview();
+        app.overlays.crash_report = Some(dummy_crash_report());
+        app.pending_confirm = Some(ConfirmRequest::Remove);
+
+        // 1. Confirm wins over everything and sets danger flag for Remove.
+        let s1 = build_state(&mut app);
+        assert_eq!(s1.active_modal, MODAL_CONFIRM);
+        assert!(s1.confirm_is_danger);
+
+        // 2. CrashReport wins once Confirm is cleared.
+        app.pending_confirm = None;
+        let s2 = build_state(&mut app);
+        assert_eq!(s2.active_modal, MODAL_CRASH_REPORT);
+        assert!(s2.crash_preview.contains("panic in test"));
+
+        // 3. UsagePreview wins once CrashReport is cleared.
+        app.overlays.crash_report = None;
+        let s3 = build_state(&mut app);
+        assert_eq!(s3.active_modal, MODAL_USAGE_PREVIEW);
+        assert!(!s3.usage_preview_text.is_empty());
+
+        // 4. UsageConsent wins once UsagePreview is cleared.
+        app.usage.preview = None;
+        let s4 = build_state(&mut app);
+        assert_eq!(s4.active_modal, MODAL_USAGE_CONSENT);
+        assert!(s4.usage_consent_checked);
+        assert!(!app.config.share_usage_data);
+
+        // 5. SettingInput wins once UsageConsent is cleared.
+        app.usage.question = false;
+        let s5 = build_state(&mut app);
+        assert_eq!(s5.active_modal, MODAL_SETTING_INPUT);
+        assert_eq!(s5.input_buffer.as_str(), "500");
+
+        // 6. Help wins once SettingInput is cleared.
+        app.overlays.setting_input = None;
+        let s6 = build_state(&mut app);
+        assert_eq!(s6.active_modal, MODAL_HELP);
+
+        // 0. None once Help is cleared.
+        app.overlays.show_help = false;
+        let s0 = build_state(&mut app);
+        assert_eq!(s0.active_modal, MODAL_NONE);
+    }
+
+    #[test]
+    fn help_shortcuts_hide_advanced_keys_in_easy_mode_and_have_no_welcome_entry() {
+        let mut app = App::new();
+        app.overlays.show_help = true;
+        app.config.advanced_mode = false;
+        let easy = build_state(&mut app);
+        let easy_count = easy.help_shortcuts.row_count();
+
+        app.config.advanced_mode = true;
+        let advanced = build_state(&mut app);
+        let adv_count = advanced.help_shortcuts.row_count();
+
+        assert!(adv_count > easy_count);
+        for i in 0..adv_count {
+            let row = advanced.help_shortcuts.row_data(i).unwrap();
+            let lower = row.description.to_lowercase();
+            assert!(!lower.contains("welcome") && !lower.contains("introduction"));
+        }
+    }
+
+    #[test]
+    fn clipboard_seam_is_inert_by_default_and_never_touches_os_clipboard() {
+        assert!(
+            !real_clipboard_enabled(),
+            "real clipboard MUST stay disabled by default in tests"
+        );
+        // Safe to invoke directly: routes to InertClipboard.
+        copy_to_clipboard("never-written-to-os-clipboard");
+        assert!(InertClipboard.write_text("noop").is_ok());
+
+        // Explicit writer seam captures text cleanly and updates App status.
+        let mut app = App::new();
+        let recorder = RecordingClipboard::new();
+        copy_to_clipboard_for_app(&mut app, &recorder, r#"{"event":"scan"}"#, "Copied JSON.");
+        assert_eq!(
+            recorder.writes.borrow().as_slice(),
+            &[r#"{"event":"scan"}"#.to_string()]
+        );
+        assert_eq!(app.status_message.as_deref(), Some("Copied JSON."));
     }
 }
