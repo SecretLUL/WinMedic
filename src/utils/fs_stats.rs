@@ -13,6 +13,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Format a byte count into a concise human-readable string (`B`, `KB`, `MB`,
+/// or `GB`) using binary (1024-based) units.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    if bytes >= GB {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// File count and total size of a directory tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DirStats {
@@ -337,10 +354,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn write_atomic_no_follow_rejects_paths_through_junctions() {
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_fs_stats_write_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("winmedic_fs_stats_write_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         create_dir_all(root.join("victim")).unwrap();
         junction(&root.join("link"), &root.join("victim"));
@@ -357,5 +372,15 @@ mod tests {
 
         std::fs::remove_dir(root.join("link")).unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_bytes_scales_units_cleanly() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GB");
     }
 }
