@@ -39,6 +39,17 @@ pub(super) const DISM_ANALYZE_ARGS: &[&str] = &[
 /// How long the analysis above may take before it is given up.
 pub(super) const DISM_ANALYZE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// How long a WinSxS package count during a repair may take before it is
+/// skipped.
+///
+/// The cleanup itself (`StartComponentCleanup`) has already finished when the
+/// post-cleanup recount runs, and the scan's count is reused when it is fresh.
+/// On a PC where `AnalyzeComponentStore` takes 10+ minutes, blocking the
+/// repair for another 15 minutes just to count leftover packages makes the
+/// finished repair look hung; three minutes is enough for normal PCs and lets
+/// slow ones finish cleanly without discarding the completed cleanup.
+pub(super) const DISM_VERIFY_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
 /// Shown when DISM exited 0/3010 but its output could not be parsed.
 pub(super) const WINSXS_UNPARSEABLE_NOT_CHECKED: &str =
     "The component store was not checked: DISM's analysis output could not be read.";

@@ -711,6 +711,7 @@ mod tests {
             title: "Scan".to_string(),
             status: "SUCCESS".to_string(),
             details: String::new(),
+            duration_ms: None,
         };
         let history = [
             entry("2026-09-24 10:00:00"),
@@ -746,6 +747,7 @@ mod tests {
             title: title.to_string(),
             status: "FAILED".to_string(),
             details: details.to_string(),
+            duration_ms: None,
         }
     }
 
@@ -911,6 +913,7 @@ mod tests {
             title: ts.to_string(),
             status: "SUCCESS".to_string(),
             details: String::new(),
+            duration_ms: None,
         };
         let history = [
             entry("2026-10-25 02:50:00"),

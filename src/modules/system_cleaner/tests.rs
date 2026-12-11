@@ -714,7 +714,7 @@ async fn the_cleanup_shows_its_progress() {
 
     let td = TempDir::new("winsxs_progress");
     let module = sandboxed(&td, Arc::new(mock));
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<FixProgress>(16);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<FixProgress>(32);
     module.fix("sys_clean_winsxs", Some(tx)).await.unwrap();
 
     let mut lines = Vec::new();
@@ -722,6 +722,188 @@ async fn the_cleanup_shows_its_progress() {
         lines.extend(progress.console_line);
     }
     assert!(lines.iter().any(|l| l.contains("100.0%")), "{lines:?}");
+}
+
+#[tokio::test]
+async fn the_cleanup_announces_and_streams_post_cleanup_verification() {
+    let captured =
+        include_bytes!("../../../tests/fixtures/console/dism_analyze_reboot_pending.bin");
+    let analyze_stdout = String::from_utf8_lossy(captured).into_owned();
+
+    let mock = MockCommandRunner::new();
+    mock.add_response("AnalyzeComponentStore", store_with_reclaimable(4));
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok(
+            "[==========================100.0%==========================]\r\nThe operation completed successfully.",
+        ),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::with_output(3010, analyze_stdout, ""),
+    );
+
+    let td = TempDir::new("winsxs_verify_stream");
+    let module = sandboxed(&td, Arc::new(mock));
+    // Fresh scan count avoids a pre-cleanup recount so we isolate cleanup -> verification.
+    module.scan(None).await.unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<FixProgress>(256);
+    module.repair("sys_clean_winsxs", Some(tx)).await.unwrap();
+
+    let mut events = Vec::new();
+    while let Some(progress) = rx.recv().await {
+        events.push(progress);
+    }
+    let verify_idx = events
+        .iter()
+        .position(|p| {
+            p.step_description
+                .contains("Verifying WinSxS component store after cleanup")
+        })
+        .expect("verification sub-step must be announced");
+    assert!(
+        events[verify_idx + 1..]
+            .iter()
+            .filter_map(|p| p.console_line.as_deref())
+            .any(|line| line.contains("4.7%")),
+        "post-cleanup AnalyzeComponentStore must stream its DISM progress bar"
+    );
+    // Plain streamed lines must leave step_description empty so they do not reset step state.
+    assert!(
+        events[verify_idx + 1..]
+            .iter()
+            .all(|p| p.step_description.is_empty()),
+        "streamed DISM output lines must not emit step changes"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_during_post_cleanup_verification_keeps_completed_cleanup() {
+    use tokio::sync::Notify;
+
+    struct BlockingVerifyRunner {
+        verify_started: Arc<Notify>,
+        cleanup_started: Arc<Notify>,
+        block_cleanup: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for BlockingVerifyRunner {
+        async fn run(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            Ok(store_with_reclaimable(3))
+        }
+
+        async fn run_streaming(
+            &self,
+            _program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            _timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            if args.contains(&"/StartComponentCleanup") {
+                self.cleanup_started.notify_one();
+                if self.block_cleanup {
+                    std::future::pending::<()>().await;
+                }
+                Ok(CmdOutput::ok("The operation completed successfully."))
+            } else {
+                self.verify_started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+    }
+
+    // 1. Cancel during post-cleanup verification -> completed cleanup is kept!
+    let verify_started = Arc::new(Notify::new());
+    let runner = Arc::new(BlockingVerifyRunner {
+        verify_started: verify_started.clone(),
+        cleanup_started: Arc::new(Notify::new()),
+        block_cleanup: false,
+    });
+    let td = TempDir::new("winsxs_cancel_verify");
+    let module = Arc::new(sandboxed(&td, runner));
+    module.scan(None).await.unwrap();
+
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+    let module_for_task = module.clone();
+    let task = tokio::spawn(async move {
+        module_for_task
+            .repair_cancellable("sys_clean_winsxs", None, cancel_for_task)
+            .await
+    });
+    verify_started.notified().await;
+    cancel.cancel();
+
+    let outcome = task.await.unwrap();
+    match outcome {
+        Some(Ok(Repaired::Changed(msg))) => {
+            assert!(msg.contains("StartComponentCleanup finished"), "{msg}");
+            assert!(msg.contains("skipped after cancellation"), "{msg}");
+        }
+        other => panic!("expected completed cleanup after verification cancel, got {other:?}"),
+    }
+
+    // 2. Cancel during StartComponentCleanup itself -> genuinely cancelled (None).
+    let cleanup_started = Arc::new(Notify::new());
+    let runner2 = Arc::new(BlockingVerifyRunner {
+        verify_started: Arc::new(Notify::new()),
+        cleanup_started: cleanup_started.clone(),
+        block_cleanup: true,
+    });
+    let td2 = TempDir::new("winsxs_cancel_cleanup");
+    let module2 = Arc::new(sandboxed(&td2, runner2));
+    module2.scan(None).await.unwrap();
+
+    let cancel2 = CancellationToken::new();
+    let cancel2_for_task = cancel2.clone();
+    let module2_for_task = module2.clone();
+    let task2 = tokio::spawn(async move {
+        module2_for_task
+            .repair_cancellable("sys_clean_winsxs", None, cancel2_for_task)
+            .await
+    });
+    cleanup_started.notified().await;
+    cancel2.cancel();
+
+    assert_eq!(task2.await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_timed_out_post_cleanup_verification_still_succeeds() {
+    let mock = MockCommandRunner::new();
+    mock.add_sequence(
+        "AnalyzeComponentStore",
+        [
+            Ok(store_with_reclaimable(2)),
+            Err("Command 'dism.exe' timed out after 180s".to_string()),
+        ],
+    );
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+
+    let td = TempDir::new("winsxs_verify_timeout");
+    let module = sandboxed(&td, Arc::new(mock)).with_verify_timeout(Duration::from_secs(180));
+    module.scan(None).await.unwrap();
+
+    let result = module.repair("sys_clean_winsxs", None).await;
+    match result {
+        Ok(Repaired::Changed(msg)) => {
+            assert!(msg.contains("StartComponentCleanup finished"), "{msg}");
+            assert!(!msg.contains("0 reclaimable packages"), "{msg}");
+        }
+        other => panic!("timed out verification must still keep cleanup success, got {other:?}"),
+    }
 }
 
 #[tokio::test]

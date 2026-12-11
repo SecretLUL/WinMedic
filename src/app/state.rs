@@ -55,6 +55,10 @@ pub struct ModuleScanProgress {
     /// nothing else to show for itself, so how long it has been running is the
     /// difference between "working" and "hung".
     pub step_since: Option<Instant>,
+    /// When this module started during the current scan.
+    pub(super) started_at: Option<Instant>,
+    /// How long this module took in the last scan, once finished.
+    pub(super) duration: Option<Duration>,
 }
 
 impl ModuleScanProgress {
@@ -69,6 +73,8 @@ impl ModuleScanProgress {
             failure: None,
             step: String::new(),
             step_since: None,
+            started_at: None,
+            duration: None,
         }
     }
 
@@ -88,6 +94,8 @@ impl ModuleScanProgress {
         self.failure = None;
         self.step = String::new();
         self.step_since = None;
+        self.started_at = None;
+        self.duration = None;
     }
 
     /// How long the current step has been running, while it still is.
@@ -190,9 +198,27 @@ pub struct RepairSession {
     /// How many repairs the last simulation planned.
     pub last_simulation: Option<usize>,
     pub console_lines: VecDeque<String>,
-    /// What the repair run under way repaired and failed at, per check:
-    /// `(repaired, failed)`.
-    pub(super) tally: std::collections::BTreeMap<String, (u64, u64)>,
+    /// What the repair run under way repaired, failed at, or cancelled, per check.
+    pub(super) tally:
+        std::collections::BTreeMap<String, crate::utils::usage_data::CheckRepairCounts>,
+    /// When the current repair run started, for its total duration.
+    pub(super) started_at: Option<Instant>,
+    /// When the current issue's repair started (not reset on sub-steps).
+    pub(super) fix_started_at: Option<Instant>,
+    /// When the pre-repair restore point step started.
+    pub(super) vss_started_at: Option<Instant>,
+    /// How many seconds the pre-repair restore point took, when it ran.
+    pub(super) vss_seconds: Option<u64>,
+    /// True when the repair run stopped because Windows created no restore point.
+    pub(super) vss_failed: bool,
+    /// How many selected repairs were never attempted because the run was cancelled.
+    pub(super) remaining_on_cancel: u64,
+    /// Slowest repair step of the current run: `(module_id, fix_kind, seconds)`.
+    pub(super) slowest: Option<(String, &'static str, u64)>,
+    /// Last failed repair of the current run: `(fix_kind, failure_reason_kind)`.
+    pub(super) last_failed: Option<(&'static str, &'static str)>,
+    /// Built-in fix kind of a repair cancelled mid-flight, if any.
+    pub(super) cancelled_fix: Option<&'static str>,
     pub event_rx: Option<Receiver<RepairEvent>>,
 }
 
@@ -501,6 +527,15 @@ impl App {
                 last_simulation: None,
                 console_lines: VecDeque::from([String::from("Repair centre ready.")]),
                 tally: std::collections::BTreeMap::new(),
+                started_at: None,
+                fix_started_at: None,
+                vss_started_at: None,
+                vss_seconds: None,
+                vss_failed: false,
+                remaining_on_cancel: 0,
+                slowest: None,
+                last_failed: None,
+                cancelled_fix: None,
                 event_rx: None,
             },
             safety: SafetyState {

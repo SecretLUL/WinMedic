@@ -85,6 +85,8 @@ impl App {
             match event {
                 ScanEvent::ModuleStarted(mod_id) => {
                     if let Some(module) = self.module_progress_mut(&mod_id) {
+                        module.started_at = Some(Instant::now());
+                        module.duration = None;
                         module.set_step("Starting up...");
                     }
                 }
@@ -123,6 +125,7 @@ impl App {
                     if let Some(module) = self.module_progress_mut(&module_id) {
                         module.percent = 100;
                         module.is_done = true;
+                        module.duration = module.started_at.map(|started| started.elapsed());
                         module.set_step(&format!(
                             "Finished - {}",
                             match issues.len() {
@@ -154,6 +157,7 @@ impl App {
                     if let Some(module) = self.module_progress_mut(&module_id) {
                         module.percent = 100;
                         module.is_done = true;
+                        module.duration = module.started_at.map(|started| started.elapsed());
                         module.failure = Some(error.clone());
                         module.set_step(&format!("Failed - {}", error));
                     }
@@ -331,6 +335,7 @@ impl App {
                         );
                     }
                     RepairEvent::VssStarted => {
+                        self.repair.vss_started_at = Some(Instant::now());
                         self.start_repair_step("Creating a restore point");
                         push_bounded_log(
                             &mut self.repair.console_lines,
@@ -341,6 +346,11 @@ impl App {
                         success: _,
                         message,
                     } => {
+                        self.repair.vss_seconds = self
+                            .repair
+                            .vss_started_at
+                            .take()
+                            .map(|started| started.elapsed().as_secs());
                         push_bounded_log(
                             &mut self.repair.console_lines,
                             format!("VSS: {}", message),
@@ -348,6 +358,7 @@ impl App {
                     }
                     RepairEvent::RestorePointMissing { message } => {
                         self.repair.is_fixing = false;
+                        self.repair.vss_failed = true;
                         repair_ended = true;
                         push_bounded_log(
                             &mut self.repair.console_lines,
@@ -366,6 +377,7 @@ impl App {
                         }
                     }
                     RepairEvent::FixStarted { issue_id: _, title } => {
+                        self.repair.fix_started_at = Some(Instant::now());
                         self.start_repair_step(&title);
                         push_bounded_log(
                             &mut self.repair.console_lines,
@@ -376,11 +388,21 @@ impl App {
                             },
                         );
                     }
+                    RepairEvent::FixStep { issue_id: _, step } => {
+                        if self.repair.current_fix_title != step {
+                            self.start_repair_step(&step);
+                        }
+                    }
                     RepairEvent::FixOutput { issue_id: _, line } => {
                         self.push_fix_output(line);
                     }
                     RepairEvent::FixFinished { issue_id, result } => {
                         self.end_repair_step();
+                        let fix_secs = self
+                            .repair
+                            .fix_started_at
+                            .take()
+                            .map(|started| started.elapsed().as_secs());
                         // A simulation must never flip an issue to "fixed".
                         if !self.dry_run
                             && let Some(issue) = self.issues.iter_mut().find(|i| i.id == issue_id)
@@ -391,8 +413,8 @@ impl App {
                             // before the last one is through.
                             repair_recorded = true;
                         }
-                        // For the usage report: the check's word and a
-                        // count, nothing of the finding itself.
+                        // For the usage report: the check's word, the built-in
+                        // fix kind, and a count — nothing of the PC itself.
                         if !self.dry_run
                             && let Some(check) = self
                                 .issues
@@ -400,10 +422,26 @@ impl App {
                                 .find(|i| i.id == issue_id)
                                 .map(|i| i.module_id.clone())
                         {
+                            let fix = crate::utils::usage_data::fix_kind(&issue_id);
+                            if let Some(secs) = fix_secs
+                                && self
+                                    .repair
+                                    .slowest
+                                    .as_ref()
+                                    .is_none_or(|(_, _, prev)| secs >= *prev)
+                            {
+                                self.repair.slowest = Some((check.clone(), fix, secs));
+                            }
                             let counts = self.repair.tally.entry(check).or_default();
                             match &result {
-                                Ok(_) => counts.0 += 1,
-                                Err(_) => counts.1 += 1,
+                                Ok(_) => counts.repaired += 1,
+                                Err(err) => {
+                                    counts.failed += 1;
+                                    self.repair.last_failed = Some((
+                                        fix,
+                                        crate::utils::usage_data::failure_reason_kind(err),
+                                    ));
+                                }
                             }
                         }
                         match result {
@@ -423,12 +461,53 @@ impl App {
                             }
                         }
                     }
+                    RepairEvent::FixCancelled { issue_id } => {
+                        self.end_repair_step();
+                        let fix_secs = self
+                            .repair
+                            .fix_started_at
+                            .take()
+                            .map(|started| started.elapsed().as_secs());
+                        if !self.dry_run
+                            && let Some(issue) = self.issues.iter_mut().find(|i| i.id == issue_id)
+                        {
+                            issue.is_fixed = false;
+                            issue.is_reboot_pending = false;
+                            issue.fix_error = Some("Cancelled by the user.".to_string());
+                            repair_recorded = true;
+                        }
+                        if !self.dry_run
+                            && let Some(check) = self
+                                .issues
+                                .iter()
+                                .find(|i| i.id == issue_id)
+                                .map(|i| i.module_id.clone())
+                        {
+                            let fix = crate::utils::usage_data::fix_kind(&issue_id);
+                            if let Some(secs) = fix_secs
+                                && self
+                                    .repair
+                                    .slowest
+                                    .as_ref()
+                                    .is_none_or(|(_, _, prev)| secs >= *prev)
+                            {
+                                self.repair.slowest = Some((check.clone(), fix, secs));
+                            }
+                            self.repair.tally.entry(check).or_default().cancelled += 1;
+                            self.repair.cancelled_fix = Some(fix);
+                        }
+                        push_bounded_log(
+                            &mut self.repair.console_lines,
+                            "[STOP] Repair cancelled by the user.".to_string(),
+                        );
+                    }
                     RepairEvent::RepairsCancelled {
                         fixed_count,
                         failed_count,
                         remaining,
                     } => {
                         self.repair.is_fixing = false;
+                        self.repair.remaining_on_cancel = remaining as u64;
                         repair_ended = true;
                         self.repair.fixed_count = fixed_count;
                         self.repair.failed_count = failed_count;
@@ -498,6 +577,9 @@ impl App {
             if let Some(report) = self.repair_usage_report() {
                 self.report_usage(report);
             }
+            self.repair.started_at = None;
+            self.repair.fix_started_at = None;
+            self.repair.vss_started_at = None;
             self.catch_up_on_settings();
             if self.quit_when_repairs_end && !self.is_mutating() {
                 self.should_quit = true;
