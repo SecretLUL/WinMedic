@@ -310,11 +310,12 @@ mod tests {
     }
 
     const ROLLED_BACK: &[u8] =
-        include_bytes!("../../tests/fixtures/files/cbs_container_installer_rolled_back.bin");
-    const ROLLED_BACK_AGAIN: &[u8] =
-        include_bytes!("../../tests/fixtures/files/cbs_container_installer_rolled_back_again.bin");
+        include_bytes!("../../../tests/fixtures/files/cbs_container_installer_rolled_back.bin");
+    const ROLLED_BACK_AGAIN: &[u8] = include_bytes!(
+        "../../../tests/fixtures/files/cbs_container_installer_rolled_back_again.bin"
+    );
     const INSTALLED: &[u8] =
-        include_bytes!("../../tests/fixtures/files/cbs_container_installer_installed.bin");
+        include_bytes!("../../../tests/fixtures/files/cbs_container_installer_installed.bin");
 
     fn text(logs: &[&[u8]]) -> String {
         logs.iter()

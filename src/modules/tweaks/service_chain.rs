@@ -463,26 +463,26 @@ pub(crate) mod test_support {
     // CmService depends on rpcss, vmcompute and hvhost, HvHost on the
     // driver hvservice, vmcompute on rpcss and three drivers.
     pub const QC_CMSERVICE: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_qc_cmservice.bin");
-    pub const QC_HVHOST: &[u8] = include_bytes!("../../tests/fixtures/console/sc_qc_hvhost.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_qc_cmservice.bin");
+    pub const QC_HVHOST: &[u8] = include_bytes!("../../../tests/fixtures/console/sc_qc_hvhost.bin");
     pub const QC_HVSERVICE: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_qc_hvservice.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_qc_hvservice.bin");
     pub const QC_VMCOMPUTE: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_qc_vmcompute.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_qc_vmcompute.bin");
     pub const QC_MISSING: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_qc_not_installed_de.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_qc_not_installed_de.bin");
 
     // Windows Sandbox (26100.9974, German) on 2026-11-13, for #141: W32Time
     // made to depend on the driver cdfs, which Windows ships switched off
     // there, and asked to start. `sc start` failed with 1068.
     const QC_DRIVER_OFF: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_qc_driver_disabled.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_qc_driver_disabled.bin");
     const QUERY_DRIVER_OFF: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_query_driver_disabled.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_query_driver_disabled.bin");
     const QC_WAITS_FOR_DRIVER: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_qc_depends_on_disabled_driver.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_qc_depends_on_disabled_driver.bin");
     pub const QUERY_WAITS_FOR_DRIVER: &[u8] =
-        include_bytes!("../../tests/fixtures/console/sc_query_depends_on_disabled_driver.bin");
+        include_bytes!("../../../tests/fixtures/console/sc_query_depends_on_disabled_driver.bin");
 
     /// `sc qc cdfs` there: a file system driver, `START_TYPE` 4.
     pub fn qc_driver_off() -> String {

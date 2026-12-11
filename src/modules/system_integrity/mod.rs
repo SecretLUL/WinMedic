@@ -1,4 +1,9 @@
 mod dism;
+/// Windows features whose installation was rolled back, for System
+/// Integrity.
+pub mod feature_rollback;
+/// Windows installation media as the repair source for DISM.
+pub mod install_media;
 mod sfc;
 mod winre;
 mod wmi_appx;
@@ -17,8 +22,6 @@ pub use wmi_appx::{
 };
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
-use crate::modules::feature_rollback::{self, Rollback};
-use crate::modules::install_media::{self, Media};
 use crate::modules::service_chain;
 use crate::modules::tweaks::device_name;
 use crate::modules::{
@@ -31,6 +34,8 @@ use dism::{
     DISM_CHECK_HEALTH_ARGS, DISM_RESTORE_HEALTH_ARGS, Dismount, MEDIA_TIMEOUT,
     STORE_REPORT_TAIL_BYTES, dism_code, dism_failure, holds_store_report, only_backups_missing,
 };
+use feature_rollback::Rollback;
+use install_media::Media;
 use sfc::{
     CBS_TAIL_BYTES, dism_summary_evidence, read_since, read_tail, scannow_finished, sfc_evidence,
     sfc_message, tail_slice,

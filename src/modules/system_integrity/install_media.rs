@@ -380,11 +380,11 @@ mod tests {
     // What `find_script` printed, elevated, for the German 25H2 ISO from
     // microsoft.com; see tests/fixtures/README.md.
     const MOUNTED_IT: &[u8] =
-        include_bytes!("../../tests/fixtures/console/powershell_install_media_mount.bin");
+        include_bytes!("../../../tests/fixtures/console/powershell_install_media_mount.bin");
     const MOUNTED_ALREADY: &[u8] =
-        include_bytes!("../../tests/fixtures/console/powershell_install_media_mounted.bin");
+        include_bytes!("../../../tests/fixtures/console/powershell_install_media_mounted.bin");
     const NOT_AN_ISO: &[u8] =
-        include_bytes!("../../tests/fixtures/console/powershell_install_media_not_an_iso.bin");
+        include_bytes!("../../../tests/fixtures/console/powershell_install_media_not_an_iso.bin");
     const ISO: &str = r"C:\Users\user\Downloads\Win11_25H2_German_x64_v2.iso";
 
     const THIS_PC: &str = "WINDOWS\tProfessional\t26200\t25H2\r\n";
