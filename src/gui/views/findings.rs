@@ -11,11 +11,11 @@ use crate::gui::{motion, theme};
 use eframe::egui::{self, RichText};
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    filters(ui, app);
+    filter_controls(ui, app);
+    let indices = app.filtered_issue_indices();
+    selection_bar(ui, app, &indices);
     ui.add_space(4.0);
     ui.separator();
-
-    let indices = app.filtered_issue_indices();
 
     if indices.is_empty() {
         empty(
@@ -44,7 +44,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-fn filters(ui: &mut egui::Ui, app: &mut App) {
+fn filter_controls(ui: &mut egui::Ui, app: &mut App) {
     ui.horizontal_wrapped(|ui| {
         let field = ui.add(
             egui::TextEdit::singleline(&mut app.search_query)
@@ -53,9 +53,9 @@ fn filters(ui: &mut egui::Ui, app: &mut App) {
         );
         // `[/]` asks for this field; honouring the request here is what keeps
         // the shortcut from having to know anything about widgets.
-        if app.focus_search {
+        if app.overlays.focus_search {
             field.request_focus();
-            app.focus_search = false;
+            app.overlays.focus_search = false;
         }
         if field.changed() {
             app.clamp_filtered_selection();
@@ -86,11 +86,13 @@ fn filters(ui: &mut egui::Ui, app: &mut App) {
             app.clear_filters();
         }
     });
+}
 
+fn selection_bar(ui: &mut egui::Ui, app: &mut App, indices: &[usize]) {
     ui.horizontal(|ui| {
-        let shown = app.filtered_issue_indices().len();
+        let shown = indices.len();
         let selected = app.issues.iter().filter(|i| i.will_repair()).count();
-        let archived = match app.archived_issues.len() {
+        let archived = match app.scan.archived_issues.len() {
             0 => String::new(),
             n => format!(" · {n} archived"),
         };

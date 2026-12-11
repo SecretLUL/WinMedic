@@ -67,12 +67,20 @@ const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// Splits a stream of output bytes into decoded lines as they arrive.
 ///
-/// The encoding is settled from the first bytes, because a UTF-16 stream has to
-/// be split on the two-byte newline rather than on every `0x0A`.
-#[derive(Debug, Default)]
+/// The encoding is settled once enough bytes arrive to distinguish UTF-16LE
+/// from a byte encoding, because a UTF-16 stream has to be split on the
+/// two-byte newline rather than on every `0x0A`.
+#[derive(Debug)]
 pub struct LineDecoder {
     utf16: Option<bool>,
+    page: CodePage,
     pending: Vec<u8>,
+}
+
+impl Default for LineDecoder {
+    fn default() -> Self {
+        Self::with_code_page(CodePage::Oem)
+    }
 }
 
 impl LineDecoder {
@@ -80,12 +88,21 @@ impl LineDecoder {
         Self::default()
     }
 
+    /// Build a line decoder using `page` for non-UTF-8, non-UTF-16 byte lines.
+    pub fn with_code_page(page: CodePage) -> Self {
+        Self {
+            utf16: None,
+            page,
+            pending: Vec::new(),
+        }
+    }
+
     /// Feed the next chunk and take every line it completed, without its line
     /// ending.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.pending.extend_from_slice(chunk);
-        if self.utf16.is_none() && self.pending.len() >= 2 {
-            self.utf16 = Some(looks_like_utf16le(&self.pending));
+        if self.utf16.is_none() {
+            self.utf16 = detect_utf16le_streaming(&self.pending);
         }
         let Some(utf16) = self.utf16 else {
             return Vec::new();
@@ -140,12 +157,23 @@ impl LineDecoder {
         let mut start = self.pending.len().saturating_sub(PROGRESS_TAIL);
         if utf16 {
             start += start % 2;
+        } else if start > 0 {
+            // Advance past any UTF-8 continuation bytes so slicing into the
+            // middle of a multi-byte character never forces an OEM fallback.
+            while start < self.pending.len() && (self.pending[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
         }
-        let tail = &self.pending[start..];
+        let mut tail = &self.pending[start..];
         let text = if utf16 {
             decode_utf16le(tail)
         } else {
-            decode_byte_line(tail, CodePage::Oem)
+            // Only complete redraws before the last `\r` are inspected; trim
+            // after the last `\r` so a partial UTF-8 character at the end of a
+            // pipe read does not invalidate UTF-8 decoding of earlier redraws.
+            let last_cr = tail.iter().rposition(|&b| b == b'\r')?;
+            tail = &tail[..=last_cr];
+            decode_byte_line(tail, self.page)
         };
         text.rsplit('\r')
             .skip(1)
@@ -158,7 +186,7 @@ impl LineDecoder {
         let text = if self.utf16 == Some(true) {
             decode_utf16le(line)
         } else {
-            decode_byte_line(line.strip_prefix(UTF8_BOM).unwrap_or(line), CodePage::Oem)
+            decode_byte_line(line.strip_prefix(UTF8_BOM).unwrap_or(line), self.page)
         };
         shown(&text).to_string()
     }
@@ -187,6 +215,45 @@ fn shown(text: &str) -> &str {
 /// and line ends do, SFC's output was read as bytes, and its repair log
 /// showed empty lines and no percentage for as long as it ran (#277). A
 /// unit that is all zero is no text in either encoding.
+/// Streaming UTF-16LE classification: delays committing to `Some(false)`
+/// until enough evidence arrives (a byte-oriented line break, UTF-8 BOM, a
+/// NUL code unit, or 256 buffered bytes) so small initial chunks of non-Latin
+/// UTF-16LE text (Cyrillic, Greek, CJK) without ASCII bytes do not lock in as
+/// byte-encoded.
+fn detect_utf16le_streaming(bytes: &[u8]) -> Option<bool> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return Some(true);
+    }
+    if bytes.starts_with(UTF8_BOM) {
+        return Some(false);
+    }
+    if bytes.len() < 2 {
+        return None;
+    }
+    let mut ascii_range = false;
+    for unit in bytes.as_chunks::<2>().0.iter().take(128) {
+        if *unit == [0, 0] {
+            return Some(false);
+        }
+        if unit[1] == 0 && unit[0] != 0 {
+            ascii_range = true;
+        }
+    }
+    if ascii_range {
+        return Some(true);
+    }
+    // A `\n` or `\r` at an odd offset or followed by a non-zero byte cannot
+    // be UTF-16LE (where they are always `[0x0A, 0x00]` / `[0x0D, 0x00]`).
+    let has_byte_break = bytes.iter().enumerate().any(|(i, &b)| {
+        matches!(b, b'\n' | b'\r')
+            && (i % 2 == 1 || bytes.get(i + 1).is_some_and(|&next| next != 0))
+    });
+    if has_byte_break || bytes.len() >= 256 {
+        return Some(false);
+    }
+    None
+}
+
 fn looks_like_utf16le(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return true;
@@ -529,5 +596,54 @@ mod tests {
     fn empty_output_decodes_to_nothing() {
         assert_eq!(decode_output(b""), "");
         assert_eq!(LineDecoder::new().finish(), None);
+    }
+
+    #[test]
+    fn non_latin_utf16le_in_small_chunks_does_not_lock_in_as_bytes() {
+        // First chunk is pure Cyrillic UTF-16LE with no BOM and no ASCII/NUL bytes.
+        let full = utf16("\u{41f}\u{440}\u{43e}\u{432}\u{435}\u{440}\u{43a}\u{430} 50%\r\n");
+        let mut decoder = LineDecoder::new();
+        let mut lines = Vec::new();
+        // Feed 4 bytes at a time: first 4 bytes are [0x1F, 0x04, 0x40, 0x04] (no zero high byte!).
+        for chunk in full.chunks(4) {
+            lines.extend(decoder.push(chunk));
+        }
+        lines.extend(decoder.finish());
+        assert_eq!(
+            lines,
+            vec!["\u{41f}\u{440}\u{43e}\u{432}\u{435}\u{440}\u{43a}\u{430} 50%"]
+        );
+    }
+
+    #[test]
+    fn line_decoder_respects_ansi_code_page() {
+        let mut decoder = LineDecoder::with_code_page(CodePage::Ansi);
+        let mut lines = decoder.push(PNPUTIL_DE);
+        lines.extend(decoder.finish());
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Gerät konnte nicht neu gestartet werden"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn progress_does_not_slice_mid_utf8_char_into_mojibake() {
+        let mut decoder = LineDecoder::new();
+        // Push > PROGRESS_TAIL bytes of multi-byte UTF-8 so `len - PROGRESS_TAIL`
+        // lands inside a 2-byte UTF-8 character (`ü` = C3 BC).
+        let mut data = Vec::new();
+        data.extend_from_slice("Überprüfung 10%\r".as_bytes());
+        // Pad with 1-byte offset + multi-byte chars so tail boundary cuts inside `ü`.
+        data.extend_from_slice(&"ü".repeat(600).into_bytes());
+        data.extend_from_slice("\rÜberprüfung 85% fertig\rÜber".as_bytes());
+        // Append an orphan first byte of a 2-byte UTF-8 char after the last `\r`.
+        data.push(0xC3);
+
+        decoder.push(&data);
+        assert_eq!(
+            decoder.progress().as_deref(),
+            Some("Überprüfung 85% fertig")
+        );
     }
 }

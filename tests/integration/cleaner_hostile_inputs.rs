@@ -535,8 +535,7 @@ async fn adv_test_winsxs_reclaimable_packages_without_cleanup_recommended() {
 #[tokio::test]
 async fn adv_test_diagnostic_engine_full_integration_with_system_cleaner() {
     use tokio_util::sync::CancellationToken;
-    use winmedic::config::AppConfig;
-    use winmedic::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions, ScanEvent};
+    use winmedic::engine::runner::{RepairEvent, RepairOptions, ScanEvent};
 
     let mock = MockCommandRunner::new();
     mock.add_response(
@@ -554,15 +553,9 @@ async fn adv_test_diagnostic_engine_full_integration_with_system_cleaner() {
         "AnalyzeComponentStore",
         CmdOutput::ok("Number of Reclaimable Packages : 0\n"),
     );
-    mock.add_response("vssadmin.exe", CmdOutput::ok("Shadow copies found"));
-    mock.add_response("dism.exe", CmdOutput::ok("No corruption detected"));
-    mock.add_response(
-        "sfc.exe",
-        CmdOutput::ok("Windows Resource Protection did not find any integrity violations."),
-    );
 
-    let config = AppConfig::default();
-    let engine = DiagnosticEngine::with_runner(&config, Arc::new(mock.clone()));
+    let ws = crate::common::TempWorkspace::new("adv_engine_full");
+    let engine = crate::common::sandboxed_engine_14(&ws, Arc::new(mock.clone()));
     assert_eq!(
         engine.modules().len(),
         14,

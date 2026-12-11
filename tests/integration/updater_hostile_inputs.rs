@@ -256,21 +256,14 @@ fn test_semver_adversarial_partial_versions() {
             pre: None
         })
     );
-    // 4-segment inputs parse the first 3 segments
-    assert_eq!(
-        SemVer::parse("1.2.3.4"),
-        Some(SemVer {
-            major: 1,
-            minor: 2,
-            patch: 3,
-            pre: None
-        })
-    );
+    // 4-segment inputs have trailing components and are rejected
+    assert_eq!(SemVer::parse("1.2.3.4"), None);
 }
 
 #[test]
 fn test_semver_adversarial_lenient_parsing() {
-    // Lenient recovery for multi-v prefixes, trailing dots, and skipped components
+    // Leading v/V prefixes are stripped, while empty/non-numeric components and
+    // trailing dots are rejected.
     assert_eq!(
         SemVer::parse("vv1.0.0"),
         Some(SemVer {
@@ -289,51 +282,11 @@ fn test_semver_adversarial_lenient_parsing() {
             pre: None
         })
     );
-    assert_eq!(
-        SemVer::parse("1..2"),
-        Some(SemVer {
-            major: 1,
-            minor: 0,
-            patch: 2,
-            pre: None
-        })
-    );
-    assert_eq!(
-        SemVer::parse("1."),
-        Some(SemVer {
-            major: 1,
-            minor: 0,
-            patch: 0,
-            pre: None
-        })
-    );
-    assert_eq!(
-        SemVer::parse("1.2."),
-        Some(SemVer {
-            major: 1,
-            minor: 2,
-            patch: 0,
-            pre: None
-        })
-    );
-    assert_eq!(
-        SemVer::parse("1.2.x"),
-        Some(SemVer {
-            major: 1,
-            minor: 2,
-            patch: 0,
-            pre: None
-        })
-    );
-    assert_eq!(
-        SemVer::parse("1.-2.3"),
-        Some(SemVer {
-            major: 1,
-            minor: 0,
-            patch: 0,
-            pre: Some("2.3".to_string())
-        })
-    );
+    assert_eq!(SemVer::parse("1..2"), None);
+    assert_eq!(SemVer::parse("1."), None);
+    assert_eq!(SemVer::parse("1.2."), None);
+    assert_eq!(SemVer::parse("1.2.x"), None);
+    assert_eq!(SemVer::parse("1.-2.3"), None);
 }
 
 #[test]

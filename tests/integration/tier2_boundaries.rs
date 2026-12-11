@@ -1,157 +1,23 @@
-#![allow(dead_code, unused_imports)]
-
 use crate::common;
 
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::File;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{
-    DISM_ANALYZE_CLEAN, DISM_ANALYZE_ENGLISH_RECLAIMABLE, MockWindowsPaths, ProgrammableMockRunner,
-    TempWorkspace, sandboxed_cleaner,
-};
-use winmedic::app::{App, ConfirmRequest, TAB_HOME};
+use common::{ProgrammableMockRunner, TempWorkspace, sandboxed_cleaner};
+use winmedic::app::{App, ConfirmRequest};
 use winmedic::config::AppConfig;
 use winmedic::engine::issue::{Issue, RiskScore, Severity};
 use winmedic::engine::runner::DiagnosticEngine;
 use winmedic::modules::system_cleaner::{
-    SystemCleanerModule, clean_log_dir_files, clean_path_contents, format_bytes,
-    parse_winsxs_analysis, scan_log_dir_files, scan_path_recursive,
+    clean_log_dir_files, clean_path_contents, format_bytes, parse_winsxs_analysis,
+    scan_log_dir_files, scan_path_recursive,
 };
-use winmedic::modules::{
-    DiagnosticModule, ModuleConfig, ModuleStatus, get_all_modules_with_runner,
-};
-use winmedic::utils::cmd::{CmdOutput, CommandRunner};
+use winmedic::modules::{DiagnosticModule, ModuleConfig, ModuleStatus};
+use winmedic::utils::cmd::CmdOutput;
 use winmedic::utils::updater::{
-    GitHubRelease, SemVer, UpdateInfo, check_for_update, is_safe_release_url, is_update_available,
-    validate_release_url,
+    SemVer, check_for_update, is_safe_release_url, is_update_available, validate_release_url,
 };
-
-// ============================================================================
-// FEATURE 1 BOUNDARIES: Git Branch Fast-Forward (F1)
-// ============================================================================
-
-#[test]
-fn test_tier2_f01_git_diverged_history_rejection_simulation() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::failed(1, "fatal: Not possible to fast-forward, aborting."),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run(
-                "git.exe",
-                &["merge", "--ff-only", "origin/main"],
-                Duration::from_secs(5),
-            )
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(!out.success);
-    assert!(out.stderr.contains("Not possible to fast-forward"));
-}
-
-#[test]
-fn test_tier2_f01_git_detached_head_simulation() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::ok("* (HEAD detached at 1a2b3c4)\n  main\n"),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run("git.exe", &["branch"], Duration::from_secs(5))
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(out.stdout.contains("HEAD detached"));
-}
-
-#[test]
-fn test_tier2_f01_git_dirty_worktree_conflict_simulation() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::failed(
-            1,
-            "error: Your local changes to the following files would be overwritten by merge",
-        ),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run(
-                "git.exe",
-                &["merge", "--ff-only", "main"],
-                Duration::from_secs(5),
-            )
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(!out.success);
-    assert!(out.stderr.contains("local changes"));
-}
-
-#[test]
-fn test_tier2_f01_git_invalid_ref_simulation() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::failed(128, "fatal: Not a valid object name non_existent_branch"),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run(
-                "git.exe",
-                &["rev-parse", "non_existent_branch"],
-                Duration::from_secs(5),
-            )
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(!out.success);
-}
-
-#[test]
-fn test_tier2_f01_git_empty_commit_history_simulation() {
-    let runner = ProgrammableMockRunner::new();
-    runner.set_response(
-        "git.exe",
-        CmdOutput::failed(
-            128,
-            "fatal: your current branch 'main' does not have any commits yet",
-        ),
-    );
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let res = rt.block_on(async {
-        runner
-            .run("git.exe", &["log", "-n", "1"], Duration::from_secs(5))
-            .await
-    });
-
-    assert!(res.is_ok());
-    let out = res.unwrap();
-    assert!(!out.success);
-}
 
 // ============================================================================
 // FEATURE 2 BOUNDARIES: WinSxS Deep Clean (F2)
@@ -311,22 +177,32 @@ fn test_tier2_f05_browser_cache_non_existent_browser_folders() {
     assert_eq!(stats.bytes, 0);
 }
 
+#[cfg(windows)]
 #[test]
 fn test_tier2_f05_browser_cache_locked_file_safely_skipped() {
+    use std::os::windows::fs::OpenOptionsExt;
+
     let ws = TempWorkspace::new("browser_locked");
     let dir = ws.create_dir("CacheDir");
     let file_path = ws.create_file("CacheDir/locked_data", &[0x11; 4096]);
     let unlocked_path = ws.create_file("CacheDir/unlocked_data", &[0x22; 2048]);
 
-    // Keep an exclusive write lock on the first file to simulate an active browser lock
-    let lock_handle = File::options().write(true).open(&file_path);
-    if let Ok(_handle) = lock_handle {
-        let clean = clean_path_contents(&dir);
-        // On Windows with exclusive lock, locked file cannot be removed
-        // Either it was skipped or cleaned if filesystem allowed
-        assert!(clean.deleted_files >= 1);
-        assert!(!unlocked_path.exists());
-    }
+    // Hold FILE_SHARE_NONE (share_mode(0)) so DeleteFile fails with a sharing
+    // violation, simulating an active browser lock.
+    let lock_handle = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&file_path)
+        .expect("failed to acquire exclusive lock on locked_data");
+
+    let clean = clean_path_contents(&dir);
+    drop(lock_handle);
+
+    assert_eq!(clean.deleted_files, 1);
+    assert_eq!(clean.freed_bytes, 2048);
+    assert_eq!(clean.skipped_locked, 1);
+    assert!(!unlocked_path.exists());
+    assert!(file_path.exists());
 }
 
 #[test]
@@ -1074,7 +950,7 @@ fn test_tier2_f14_semver_identical_versions_not_newer() {
 }
 
 // ============================================================================
-// FEATURE 15 BOUNDARIES: TUI Confirmation Modal (F15)
+// FEATURE 15 BOUNDARIES: GUI Confirmation Modal (F15)
 // ============================================================================
 
 #[test]
@@ -1156,7 +1032,7 @@ fn test_tier2_f16_browser_launch_shell_metacharacters() {
 
 #[test]
 fn test_tier2_f16_browser_launch_file_uri() {
-    let url = "file:///C:/Users/AMMAR-PC/AppData/Local/Temp/report.html";
+    let url = "file:///C:/Users/TestUser/AppData/Local/Temp/report.html";
     assert!(url.starts_with("file:///"));
     // Only https://github.com/ URLs may be handed to the browser launcher.
     assert!(!is_safe_release_url(url));
@@ -1164,13 +1040,18 @@ fn test_tier2_f16_browser_launch_file_uri() {
 
 #[test]
 fn test_tier2_f16_browser_launch_extremely_long_url() {
-    let long_url = format!("https://example.com/release?data={}", "x".repeat(3000));
-    assert!(long_url.len() > 3000);
+    let long_github_url = format!(
+        "https://github.com/SecretLUL/WinMedic/releases/tag/{}",
+        "x".repeat(2100)
+    );
+    assert!(long_github_url.len() > 2048);
+    assert!(!is_safe_release_url(&long_github_url));
+    assert!(validate_release_url(&long_github_url).is_err());
 }
 
 #[test]
 fn test_tier2_f16_browser_launch_whitespace_only_rejected() {
-    let _ = validate_release_url("   ");
+    assert!(validate_release_url("   ").is_err());
     assert!(validate_release_url("").is_err());
 }
 

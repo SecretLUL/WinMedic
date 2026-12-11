@@ -18,7 +18,35 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 ///
 /// Tasks in the root folder are machine-wide while settings are per user, so
 /// one shared name let two accounts overwrite and delete each other's task.
+/// Derived from the process token's SID rather than mutable environment
+/// variables (`USERDOMAIN`/`USERNAME`) so accounts cannot collide on hyphens
+/// or spoof another user's task name.
 pub fn helper_task_name() -> String {
+    #[cfg(windows)]
+    if let Some(sid) = crate::utils::admin::current_user_sid() {
+        return helper_task_name_for_sid(&sid);
+    }
+    legacy_helper_task_name()
+}
+
+fn helper_task_name_for_sid(sid: &str) -> String {
+    let clean: String = sid
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{HELPER_TASK_NAME}-{clean}")
+}
+
+/// The older env-based task name (`WinMedicHelper-DOMAIN-USER`), kept only
+/// for cleaning up pre-existing tasks registered by older releases or as a
+/// fallback if the token SID cannot be read.
+fn legacy_helper_task_name() -> String {
     let account = format!(
         "{}-{}",
         std::env::var("USERDOMAIN").unwrap_or_default(),
@@ -149,23 +177,27 @@ fn location_advice(problem: &str) -> String {
     )
 }
 
-/// Create or replace the helper task so that it runs `exe`.
+/// Create or replace the helper task so that it runs the canonicalized `exe`.
 #[cfg(windows)]
 fn register_helper_task(exe: &Path, frequency_hours: u32) -> Result<(), String> {
     if let Some(problem) = helper_location_problem(exe) {
         return Err(problem);
     }
+    let canonical = std::fs::canonicalize(exe)
+        .map(|resolved| crate::utils::acl::plain(&resolved))
+        .map_err(|e| format!("{} could not be resolved ({e})", exe.display()))?;
     let (schedule, modifier) = helper_schedule(frequency_hours).ok_or_else(|| {
         format!(
             "Task Scheduler cannot repeat every {frequency_hours} h: use 1-23 hours or whole days"
         )
     })?;
+    let name = helper_task_name();
     let output = schtasks(&[
         "/create",
         "/tn",
-        &helper_task_name(),
+        &name,
         "/tr",
-        &helper_command(&conhost()?, exe),
+        &helper_command(&conhost()?, &canonical),
         "/sc",
         schedule,
         "/mo",
@@ -176,23 +208,34 @@ fn register_helper_task(exe: &Path, frequency_hours: u32) -> Result<(), String> 
         "highest",
         "/f",
     ])?;
-    check(output, "Could not create the scheduled task")
+    check(output, "Could not create the scheduled task")?;
+    let legacy = legacy_helper_task_name();
+    if legacy != name && query_helper_task(&legacy).is_some() {
+        let _ = schtasks(&["/delete", "/tn", &legacy, "/f"]);
+    }
+    Ok(())
 }
 
-/// Delete the helper task, if there is one.
+/// Delete the helper task, if there is one (including any legacy env-named task).
 #[cfg(windows)]
 fn delete_helper_task() -> Result<(), String> {
     let name = helper_task_name();
+    let legacy = legacy_helper_task_name();
     if query_helper_task(&name).is_some() {
         // Only a task that exists is deleted, so a failure here is a real
         // one (access denied, say) rather than "there was nothing to delete".
         check(
             schtasks(&["/delete", "/tn", &name, "/f"])?,
             "Could not delete the scheduled task",
-        )
-    } else {
-        Ok(())
+        )?;
     }
+    if legacy != name && query_helper_task(&legacy).is_some() {
+        check(
+            schtasks(&["/delete", "/tn", &legacy, "/f"])?,
+            "Could not delete the scheduled task",
+        )?;
+    }
+    Ok(())
 }
 
 /// End the background scan the task is running right now, if it is one.
@@ -206,6 +249,10 @@ pub fn end_running_helper() {
         let name = helper_task_name();
         if query_helper_task(&name).is_some() {
             let _ = schtasks(&["/end", "/tn", &name]);
+        }
+        let legacy = legacy_helper_task_name();
+        if legacy != name && query_helper_task(&legacy).is_some() {
+            let _ = schtasks(&["/end", "/tn", &legacy]);
         }
     }
 }
@@ -233,48 +280,91 @@ fn helper_task_is_current(exe: &Path) -> bool {
     let Ok(conhost) = conhost() else {
         return false;
     };
-    query_helper_task(&helper_task_name()).is_some_and(|xml| task_runs(&xml, &conhost, exe))
+    let canonical = std::fs::canonicalize(exe)
+        .map(|resolved| crate::utils::acl::plain(&resolved))
+        .unwrap_or_else(|_| exe.to_path_buf());
+    query_helper_task(&helper_task_name()).is_some_and(|xml| task_runs(&xml, &conhost, &canonical))
+}
+
+/// Extract the trimmed inner text of `<tag>...</tag>` from XML, matching the
+/// tag names case-insensitively and unescaping XML entities in the body.
+fn xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open = format!("<{}>", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let start = lower.find(&open)? + open.len();
+    let end = lower[start..].find(&close)? + start;
+    Some(crate::utils::event_xml::unescape(xml[start..end].trim()))
+}
+
+/// Whether one path component from `schtasks /query /xml` matches `expected`.
+///
+/// Pure-ASCII components must match verbatim (case-insensitively). For a
+/// component containing non-ASCII characters (which `schtasks` may replace
+/// with `?` in the console code page), the length and every ASCII character
+/// must still match, and any preserved non-ASCII character must match too.
+fn component_matches_oem(actual: &str, expected: &str) -> bool {
+    if expected.is_ascii() {
+        return actual.eq_ignore_ascii_case(expected);
+    }
+    let actual_chars: Vec<char> = actual.chars().collect();
+    let expected_chars: Vec<char> = expected.chars().collect();
+    if actual_chars.len() != expected_chars.len() {
+        return false;
+    }
+    actual_chars.into_iter().zip(expected_chars).all(|(a, e)| {
+        if e.is_ascii() {
+            a.eq_ignore_ascii_case(&e)
+        } else {
+            a == '?' || a == '\u{FFFD}' || a.to_lowercase().eq(e.to_lowercase())
+        }
+    })
 }
 
 /// Whether the task `xml` describes, as `schtasks /query /xml` prints it,
 /// starts `exe` through `conhost` with the highest rights.
 fn task_runs(xml: &str, conhost: &Path, exe: &Path) -> bool {
-    let exe = exe.display().to_string();
-    // The path is text in the XML, where `&` reads `&amp;`: compared as it
-    // was, a path with one never matched, and the task was registered again,
-    // its schedule restarted, on every start of the window.
-    let xml = crate::utils::event_xml::unescape(xml).to_lowercase();
     // A task an older WinMedic registered with limited rights cannot start
     // this one, so it is registered again with the highest.
-    if !xml.contains("<runlevel>highestavailable</runlevel>") {
+    let Some(run_level) = xml_tag_value(xml, "RunLevel") else {
+        return false;
+    };
+    if !run_level.eq_ignore_ascii_case("HighestAvailable") {
         return false;
     }
     // WinMedic up to 0.12.0 registered `%SystemRoot%\System32\conhost.exe`,
     // which is expanded when the task starts. Such a task is registered
     // again, with the full path.
-    let command = format!("<command>{}</command>", conhost.display()).to_lowercase();
-    if !xml.contains(&command) {
+    let Some(command) = xml_tag_value(xml, "Command") else {
+        return false;
+    };
+    let expected_conhost = conhost.display().to_string();
+    if !command.eq_ignore_ascii_case(&expected_conhost) {
         return false;
     }
-    if exe.is_ascii() {
-        return xml.contains(&exe.to_lowercase());
+    // Match the exact `<Arguments>` element (`--headless "<exe>" --helper`)
+    // after XML unescaping so substring matches (`winmedic.exe.old`), altered
+    // flags, or directory relocations are never mistaken for current.
+    let Some(arguments) = xml_tag_value(xml, "Arguments") else {
+        return false;
+    };
+    let Some(inner) = arguments
+        .strip_prefix("--headless \"")
+        .and_then(|rest| rest.strip_suffix("\" --helper"))
+    else {
+        return false;
+    };
+    let expected_exe = exe.display().to_string();
+    if expected_exe.is_ascii() {
+        return inner.eq_ignore_ascii_case(&expected_exe);
     }
-    // schtasks writes the XML in the console code page, so a path outside ASCII
-    // cannot be compared byte for byte. Such a task is taken as current rather
-    // than re-created, and its schedule restarted, on every launch.
-    //
-    // Its file name can be compared when that is ASCII, as every release's
-    // is. Without this, an update that renamed winmedic-v0.12.0.exe to
-    // winmedic-v0.13.0.exe in a folder such as "Büro" left the task
-    // starting the old name, which the next start deletes: the background
-    // scan was dead until the setting was switched off and on.
-    match Path::new(&exe).file_name().and_then(|name| name.to_str()) {
-        Some(name) if name.is_ascii() => {
-            xml.contains(&format!("\\{}\"", name.to_lowercase()))
-                || xml.contains(&format!("\\{} ", name.to_lowercase()))
-        }
-        _ => true,
-    }
+    let actual_parts: Vec<&str> = inner.split('\\').collect();
+    let expected_parts: Vec<&str> = expected_exe.split('\\').collect();
+    actual_parts.len() == expected_parts.len()
+        && actual_parts
+            .into_iter()
+            .zip(expected_parts)
+            .all(|(actual, expected)| component_matches_oem(actual, expected))
 }
 
 /// Whether a Run value is the "Start with Windows" entry an older WinMedic
@@ -395,6 +485,19 @@ mod tests {
         let name = helper_task_name();
         assert!(name.starts_with(HELPER_TASK_NAME));
         assert!(!name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']));
+        #[cfg(windows)]
+        {
+            let sid = crate::utils::admin::current_user_sid().expect("current user SID");
+            assert_eq!(name, format!("{HELPER_TASK_NAME}-{sid}"));
+        }
+    }
+
+    #[test]
+    fn distinct_sids_never_collide_in_task_name() {
+        assert_ne!(
+            helper_task_name_for_sid("S-1-5-21-1-2-3-1001"),
+            helper_task_name_for_sid("S-1-5-21-1-2-3-1002")
+        );
     }
 
     /// The task as captured, registered without `/rl highest` and so without
@@ -472,6 +575,42 @@ mod tests {
             &xml,
             Path::new(CONHOST),
             Path::new(&at("winmedic-v0.13.0.exe"))
+        ));
+        // Relocating to a different non-ASCII directory must not match.
+        assert!(!task_runs(
+            &xml,
+            Path::new(CONHOST),
+            Path::new("C:\\Program Files\\\u{c4}nderung\\winmedic-v0.12.0.exe")
+        ));
+        // Relocating to a different ASCII parent directory must not match.
+        assert!(!task_runs(
+            &xml,
+            Path::new(CONHOST),
+            Path::new("C:\\Other\\B\u{fc}ro\\winmedic-v0.12.0.exe")
+        ));
+    }
+
+    #[test]
+    fn task_runs_rejects_substring_and_wrong_flag_matches() {
+        let xml = captured_task(TASK);
+        // Substring of `winmedic.exe.old` must not match `winmedic.exe`.
+        let old_exe_xml = xml.replace("winmedic.exe", "winmedic.exe.old");
+        assert!(!task_runs(&old_exe_xml, Path::new(CONHOST), Path::new(EXE)));
+
+        // Wrong flag (`--scan` instead of `--helper`) must not match.
+        let wrong_flag_xml = xml.replace("--helper", "--scan");
+        assert!(!task_runs(
+            &wrong_flag_xml,
+            Path::new(CONHOST),
+            Path::new(EXE)
+        ));
+
+        // Missing `--headless` wrapper must not match.
+        let no_headless_xml = xml.replace("--headless ", "");
+        assert!(!task_runs(
+            &no_headless_xml,
+            Path::new(CONHOST),
+            Path::new(EXE)
         ));
     }
 

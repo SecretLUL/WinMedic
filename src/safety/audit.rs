@@ -1,5 +1,7 @@
-use chrono::Local;
+use crate::utils::fs_stats;
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -92,45 +94,67 @@ impl AuditLogger {
     /// history.3.jsonl -> history.4.jsonl
     /// ...
     /// history.jsonl -> history.1.jsonl
+    ///
+    /// Serialized with an exclusive lock file (`share_mode(0)` +
+    /// `FILE_FLAG_DELETE_ON_CLOSE` on Windows) so concurrent GUI and
+    /// WinMedicHelper processes cannot shift generations twice and drop a
+    /// rotated file.
     fn rotate_if_needed(&self, dir: &Path, filename: &str, ext: &str) {
+        if !fs_stats::reached_without_link(dir) {
+            return;
+        }
         let base_path = dir.join(format!("{}.{}", filename, ext));
-        if let Ok(metadata) = std::fs::metadata(&base_path)
-            && metadata.len() >= self.max_file_size
-        {
-            // The active file moves aside first, and nothing else happens
-            // unless that worked. It was renamed last, with every result
-            // ignored: while a program held the file open (a viewer that
-            // follows it), each entry deleted the oldest generation, shifted
-            // the others and then failed to move the active file, which was
-            // still over the limit. After five entries all five generations
-            // were gone and the file went on growing.
-            //
-            // One left over from a rotation that was cut off is finished
-            // now instead of being written over.
-            let aside = dir.join(format!("{}.0.{}", filename, ext));
-            if !aside.exists() && std::fs::rename(&base_path, &aside).is_err() {
+        let aside = dir.join(format!("{}.0.{}", filename, ext));
+        let needs_rotate = std::fs::symlink_metadata(&base_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.len() >= self.max_file_size)
+            || aside
+                .symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink());
+        if !needs_rotate {
+            return;
+        }
+
+        let Some(_lock) = acquire_rotation_lock(dir, filename, ext) else {
+            return;
+        };
+
+        // Re-check under the exclusive lock so a second writer that raced on
+        // the size check does not rotate a freshly created file.
+        if !aside.exists() {
+            let still_over = std::fs::symlink_metadata(&base_path).is_ok_and(|meta| {
+                !meta.file_type().is_symlink() && meta.len() >= self.max_file_size
+            });
+            if !still_over || std::fs::rename(&base_path, &aside).is_err() {
                 return;
             }
-
-            // Delete the oldest rotated file if it exceeds the max backup count
-            let oldest = dir.join(format!("{}.{}.{}", filename, MAX_ROTATED_FILES, ext));
-            if oldest.exists() {
-                let _ = std::fs::remove_file(oldest);
-            }
-
-            // Shift existing rotated files downwards
-            for i in (1..MAX_ROTATED_FILES).rev() {
-                let src = dir.join(format!("{}.{}.{}", filename, i, ext));
-                let dst = dir.join(format!("{}.{}.{}", filename, i + 1, ext));
-                if src.exists() {
-                    let _ = std::fs::rename(src, dst);
-                }
-            }
-
-            // What was the active log file becomes .1
-            let first_backup = dir.join(format!("{}.1.{}", filename, ext));
-            let _ = std::fs::rename(&aside, first_backup);
+        } else if aside
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return;
         }
+
+        // Delete the oldest rotated file if it exceeds the max backup count.
+        let oldest = dir.join(format!("{}.{}.{}", filename, MAX_ROTATED_FILES, ext));
+        if oldest.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(oldest);
+        }
+
+        // Shift existing rotated files downwards.
+        for i in (1..MAX_ROTATED_FILES).rev() {
+            let src = dir.join(format!("{}.{}.{}", filename, i, ext));
+            let dst = dir.join(format!("{}.{}.{}", filename, i + 1, ext));
+            if src
+                .symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink())
+            {
+                let _ = std::fs::rename(src, dst);
+            }
+        }
+
+        // What was the active log file becomes .1.
+        let first_backup = dir.join(format!("{}.1.{}", filename, ext));
+        let _ = std::fs::rename(&aside, first_backup);
     }
 
     /// Append an entry in O(1) time to append-only JSONL and formatted text log.
@@ -145,7 +169,12 @@ impl AuditLogger {
         let Some(dir) = self.log_dir.as_deref() else {
             return;
         };
-        let _ = std::fs::create_dir_all(dir);
+        if !fs_stats::reached_without_link(dir) {
+            return;
+        }
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
         Self::migrate_legacy_json_if_needed(dir);
 
         let entry = AuditEntry {
@@ -170,18 +199,18 @@ impl AuditLogger {
             entry.details
         );
 
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file) {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        if let Ok(mut f) = fs_stats::open_no_follow(&log_file, &mut opts) {
             let _ = f.write_all(line.as_bytes());
         }
 
         // 2. Append-only JSONL log (history.jsonl)
         self.rotate_if_needed(dir, "history", "jsonl");
         let history_file = dir.join("history.jsonl");
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(history_file)
-        {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        if let Ok(mut f) = fs_stats::open_no_follow(&history_file, &mut opts) {
             append_entry(&mut f, &entry);
         }
     }
@@ -198,15 +227,46 @@ impl AuditLogger {
     }
 
     /// The end of the history that reaches back to `since` (`%Y-%m-%d
-    /// %H:%M:%S`, the log's own format), oldest first, for a report of what
-    /// one run did. It starts with an entry older than `since` unless the
-    /// file holds none: the caller picks its own.
+    /// %H:%M:%S`, or an offset-bearing timestamp), oldest first, for a report
+    /// of what one run did. It starts with an entry older than `since` unless
+    /// the file holds none: the caller picks its own.
+    ///
+    /// If rotation occurred mid-run (so active `history.jsonl` is empty or its
+    /// oldest entry is already `>= since`), also reads the tail of
+    /// `history.1.jsonl` (and any in-flight `history.0.jsonl`) so entries from
+    /// earlier in the run are never lost.
     pub fn history_since(&self, since: &str) -> Vec<AuditEntry> {
-        self.history_end(|entries| {
+        let Some(dir) = self.log_dir.as_deref() else {
+            return Vec::new();
+        };
+        Self::migrate_legacy_json_if_needed(dir);
+        let active = read_file_end(&dir.join("history.jsonl"), |entries| {
             entries
                 .first()
-                .is_some_and(|oldest| oldest.timestamp.as_str() < since)
-        })
+                .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since))
+        });
+
+        let reached_before = active
+            .first()
+            .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since));
+        if reached_before {
+            return active;
+        }
+
+        let mut combined = Vec::new();
+        for rotated in ["history.1.jsonl", "history.0.jsonl"] {
+            let path = dir.join(rotated);
+            if path.exists() {
+                let older = read_file_end(&path, |entries| {
+                    entries
+                        .first()
+                        .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since))
+                });
+                combined.extend(older);
+            }
+        }
+        combined.extend(active);
+        combined
     }
 
     /// The entries at the end of the active file, oldest first: read from a
@@ -217,16 +277,7 @@ impl AuditLogger {
             return Vec::new();
         };
         Self::migrate_legacy_json_if_needed(dir);
-        let history_file = dir.join("history.jsonl");
-        let mut window = FIRST_WINDOW_BYTES;
-        loop {
-            let mut entries = Vec::new();
-            let whole_file = read_end(&history_file, window, &mut entries);
-            if whole_file || enough(&entries) {
-                return entries;
-            }
-            window = window.saturating_mul(4);
-        }
+        read_file_end(&dir.join("history.jsonl"), enough)
     }
 
     /// Read all of the active history file, in chronological order. What the
@@ -277,19 +328,22 @@ impl AuditLogger {
 
     /// Migrate legacy history.json to history.jsonl if present.
     fn migrate_legacy_json_if_needed(dir: &Path) {
+        if !fs_stats::reached_without_link(dir) {
+            return;
+        }
         let legacy_file = dir.join("history.json");
         let jsonl_file = dir.join("history.jsonl");
 
         if legacy_file.exists() && !jsonl_file.exists() {
             if let Ok(content) = std::fs::read_to_string(&legacy_file)
                 && let Ok(legacy_entries) = serde_json::from_str::<Vec<AuditEntry>>(&content)
-                && let Ok(mut f) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&jsonl_file)
             {
-                for entry in &legacy_entries {
-                    append_entry(&mut f, entry);
+                let mut opts = OpenOptions::new();
+                opts.create(true).append(true);
+                if let Ok(mut f) = fs_stats::open_no_follow(&jsonl_file, &mut opts) {
+                    for entry in &legacy_entries {
+                        append_entry(&mut f, entry);
+                    }
                 }
             }
             let _ = std::fs::remove_file(legacy_file);
@@ -302,6 +356,59 @@ impl AuditLogger {
             .and_then(|dir| std::fs::read_to_string(dir.join("audit.log")).ok())
             .unwrap_or_default()
     }
+}
+
+/// Acquire an exclusive non-blocking rotation lock in `dir` for
+/// `<filename>.<ext>`. Returns `None` if another writer holds the lock.
+fn acquire_rotation_lock(dir: &Path, filename: &str, ext: &str) -> Option<File> {
+    let lock_path = dir.join(format!(".{filename}.{ext}.rotate.lock"));
+    if !fs_stats::reached_without_link(&lock_path) {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        opts.share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    opts.open(&lock_path).ok()
+}
+
+/// Read the tail of one JSONL file, growing the window until `enough` holds or
+/// the entire file has been read.
+fn read_file_end(path: &Path, enough: impl Fn(&[AuditEntry]) -> bool) -> Vec<AuditEntry> {
+    let mut window = FIRST_WINDOW_BYTES;
+    loop {
+        let mut entries = Vec::new();
+        let whole_file = read_end(path, window, &mut entries);
+        if whole_file || enough(&entries) {
+            return entries;
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
+/// Compare two audit timestamps, using UTC instants when both carry an offset
+/// (e.g. RFC3339 or `%Y-%m-%d %H:%M:%S %:z`, safe across DST fallbacks) and
+/// falling back to lexicographical comparison for legacy local timestamps.
+pub(crate) fn timestamp_ge(entry_ts: &str, since: &str) -> bool {
+    match (parse_utc_timestamp(entry_ts), parse_utc_timestamp(since)) {
+        (Some(a), Some(b)) => a.cmp(&b) != Ordering::Less,
+        _ => entry_ts >= since,
+    }
+}
+
+fn parse_utc_timestamp(ts: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(ts)
+        .or_else(|_| DateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S %:z"))
+        .or_else(|_| DateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S %z"))
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 /// Add the entries of the JSONL file `path` to `entries`, in the file's
@@ -840,5 +947,93 @@ mod tests {
         assert!(AuditLogger::inert().history_mentioning("needle").is_empty());
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn history_since_spans_mid_run_rotation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("winmedic_audit_since_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let make = |ts: &str, title: &str| AuditEntry {
+            timestamp: ts.to_string(),
+            action_type: "FIX".to_string(),
+            module_id: "network".to_string(),
+            title: title.to_string(),
+            status: "SUCCESS".to_string(),
+            details: String::new(),
+        };
+        {
+            let mut old = File::create(temp_dir.join("history.1.jsonl")).unwrap();
+            append_entry(&mut old, &make("2026-11-13 09:59:00", "Before run"));
+            append_entry(&mut old, &make("2026-11-13 10:00:05", "Early in run"));
+        }
+        {
+            let mut active = File::create(temp_dir.join("history.jsonl")).unwrap();
+            append_entry(&mut active, &make("2026-11-13 10:01:00", "After rotation"));
+        }
+
+        let logger = AuditLogger::with_dir_and_size(temp_dir.clone(), MAX_LOG_FILE_BYTES);
+        let entries = logger.history_since("2026-11-13 10:00:00");
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["Before run", "Early in run", "After rotation"]);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn concurrent_rotation_preserves_valid_jsonl_without_panic() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "winmedic_audit_concurrent_rot_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let logger = AuditLogger::with_dir_and_size(temp_dir.clone(), 120);
+
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let logger = &logger;
+                s.spawn(move || {
+                    for i in 0..25 {
+                        logger.log("FIX", "test", &format!("T{t}-{i}"), "SUCCESS", "payload");
+                    }
+                });
+            }
+        });
+
+        let all = logger.history_mentioning("payload");
+        assert!(!all.is_empty());
+        assert!(temp_dir.join("history.jsonl").exists());
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn unwritable_log_dir_fails_silently_without_panic() {
+        let blocker =
+            std::env::temp_dir().join(format!("winmedic_audit_blocker_{}", std::process::id()));
+        let _ = std::fs::remove_file(&blocker);
+        std::fs::write(&blocker, "not a directory").unwrap();
+
+        let logger = AuditLogger::with_dir_and_size(blocker.clone(), MAX_LOG_FILE_BYTES);
+        logger.log("SCAN", "test", "Title", "SUCCESS", "Details");
+        assert!(logger.get_history().is_empty());
+
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn timestamp_ge_orders_dst_offset_timestamps_by_utc_instant() {
+        // 02:30 +02:00 is 00:30 UTC; 02:15 +01:00 (after autumn DST fallback)
+        // is 01:15 UTC — strictly AFTER 02:30 +02:00 despite the smaller clock.
+        assert!(timestamp_ge(
+            "2026-10-25 02:15:00 +01:00",
+            "2026-10-25 02:30:00 +02:00"
+        ));
+        assert!(!timestamp_ge(
+            "2026-10-25 02:30:00 +02:00",
+            "2026-10-25 02:15:00 +01:00"
+        ));
     }
 }

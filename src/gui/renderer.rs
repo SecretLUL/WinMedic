@@ -72,16 +72,25 @@ fn first_device(
 /// The first of `adapters` that `open` succeeds on, and what it gave: the
 /// graphics cards in the order given, then the software renderers, wherever
 /// those were listed.
+///
+/// Each adapter probe and device-open call is wrapped in `catch_unwind` so a
+/// buggy hardware driver that panics during `get_info()` or `request_device()`
+/// does not abort before the next adapter or WARP software rendering is tried.
 fn first_that_opens<A, D>(
     adapters: Vec<A>,
     is_software: impl Fn(&A) -> bool,
     mut open: impl FnMut(&A) -> Option<D>,
 ) -> Option<(A, D)> {
-    let (software, cards): (Vec<A>, Vec<A>) = adapters.into_iter().partition(&is_software);
-    cards
-        .into_iter()
-        .chain(software)
-        .find_map(|adapter| open(&adapter).map(|opened| (adapter, opened)))
+    let (software, cards): (Vec<A>, Vec<A>) = adapters.into_iter().partition(|adapter| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| is_software(adapter)))
+            .unwrap_or(false)
+    });
+    cards.into_iter().chain(software).find_map(|adapter| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(&adapter)))
+            .ok()
+            .flatten()
+            .map(|opened| (adapter, opened))
+    })
 }
 
 /// Direct3D 12 and nothing else, every setting spelt out.
@@ -179,6 +188,18 @@ mod tests {
     fn no_device_anywhere_is_none() {
         let listed: Vec<Listed> = vec![("card", false), ("WARP", true)];
         assert!(first_that_opens(listed, software, |_| None::<()>).is_none());
+    }
+
+    #[test]
+    fn a_panicking_hardware_adapter_falls_through_to_warp() {
+        let listed: Vec<Listed> = vec![("broken_card", false), ("WARP", true)];
+        let opened = first_that_opens(listed, software, |adapter| {
+            if adapter.0 == "broken_card" {
+                panic!("simulated GPU driver panic");
+            }
+            Some(adapter.0)
+        });
+        assert_eq!(opened.map(|(_, device)| device), Some("WARP"));
     }
 
     /// What a PC without a working graphics driver gets: the device from

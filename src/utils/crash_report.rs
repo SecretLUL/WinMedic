@@ -260,20 +260,23 @@ impl Report {
             Some("--scan") | Some("helper") => "Headless (--scan)",
             _ => "",
         };
+        let bounded_summary = truncate(&summary, 240);
+        let bounded_version = truncate(&crash.version, 64);
+        let bounded_windows = truncate(
+            &identity.scrub(crash.windows.as_deref().unwrap_or(windows_now)),
+            128,
+        );
         let mut fields = vec![
             (
                 "what-happened",
-                format!("WinMedic ran into an error of its own: {summary}"),
+                format!("WinMedic ran into an error of its own: {bounded_summary}"),
             ),
             (
                 "reproduce",
                 "Not known. WinMedic wrote the crash log below.".to_string(),
             ),
-            ("version", format!("WinMedic {}", crash.version)),
-            (
-                "windows-build",
-                identity.scrub(crash.windows.as_deref().unwrap_or(windows_now)),
-            ),
+            ("version", format!("WinMedic {bounded_version}")),
+            ("windows-build", bounded_windows),
         ];
         if !mode.is_empty() {
             fields.push(("mode", mode.to_string()));
@@ -300,6 +303,7 @@ impl Report {
     /// The form's URL, with the crash log in "Anything else" when it fits,
     /// and otherwise left for the clipboard.
     pub fn draft(&self) -> IssueDraft {
+        const CLIPBOARD_NOTE: &str = "The crash log is on the clipboard: paste it here.";
         let fenced = format!("```text\n{}```", self.log);
         let with_log = self.url(&fenced);
         if with_log.len() <= MAX_URL_LEN {
@@ -308,8 +312,27 @@ impl Report {
                 to_paste: None,
             };
         }
+        let mut fallback = self.url(CLIPBOARD_NOTE);
+        if fallback.len() > MAX_URL_LEN {
+            // Heavy percent-encoding (e.g. non-ASCII or punctuation in summary)
+            // can still push the URL over MAX_URL_LEN; trim variable fields so
+            // the fallback URL always passes `validate_issue_url`.
+            let mut trimmed = self.clone();
+            for max_chars in [120, 60, 30, 10] {
+                for (name, value) in &mut trimmed.fields {
+                    if *name == "what-happened" || *name == "windows-build" || *name == "version" {
+                        *value = truncate(value, max_chars);
+                    }
+                }
+                trimmed.title = truncate(&trimmed.title, max_chars.min(60));
+                fallback = trimmed.url(CLIPBOARD_NOTE);
+                if fallback.len() <= MAX_URL_LEN {
+                    break;
+                }
+            }
+        }
         IssueDraft {
-            url: self.url("The crash log is on the clipboard: paste it here."),
+            url: fallback,
             to_paste: Some(fenced),
         }
     }
@@ -748,5 +771,22 @@ mod tests {
         }
         let long = format!("{ISSUE_URL_PREFIX}title={}", "a".repeat(MAX_URL_LEN));
         assert!(validate_issue_url(&long).is_err());
+    }
+
+    #[test]
+    fn huge_summary_and_version_still_produce_valid_bounded_url() {
+        let mut crash = Crash::from_crash_log(&written()).unwrap();
+        // Punctuation and multi-byte UTF-8 expand 3x-12x when percent-encoded.
+        crash.summary = "Ü!@#$%^&*()[]{}|;:'\",.<>?/ ".repeat(120);
+        crash.version = "0.19.0-".to_string() + &"x".repeat(300);
+        let draft = Report::of(&crash, &identity(), "unused").draft();
+
+        assert!(
+            draft.url.len() <= MAX_URL_LEN,
+            "fallback URL exceeded MAX_URL_LEN: {}",
+            draft.url.len()
+        );
+        assert!(draft.to_paste.is_some());
+        assert_eq!(validate_issue_url(&draft.url), Ok(()));
     }
 }
