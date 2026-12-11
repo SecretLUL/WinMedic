@@ -33,12 +33,17 @@ for it. Talk to the maintainer in the language they write in.
 - Nothing a test reaches may open a window, a browser or a UAC prompt, create
   a restore point, or touch files outside a temp directory. What could sits
   behind a seam that is inert by default (`SystemActions`,
-  `RestorePointService`, `CommandRunner`, `CleanerPaths`); only `main.rs`
-  switches on the real one.
+  `RestorePointService`, `AuditLogger`, `CommandRunner`, `CleanerPaths`);
+  only the production entry points (`src/main.rs` for headless/CLI and
+  `WinMedicApp::new` in `src/gui/mod.rs` via `App::enable_real_system_actions`
+  for the desktop window) switch on the real implementations.
 - A test that starts a real process starts a harmless one, such as
   `ping 127.0.0.1`, without a window.
-- Run tests under a time limit, e.g. `timeout 400 cargo test --locked <name>`.
-  A test that deadlocks otherwise hangs until the agent's tool gives up.
+- Run tests under a time limit so a deadlocked test does not hang until the
+  agent's tool gives up. Do not use `timeout 400 ...` on Windows (Windows
+  `timeout.exe` sleeps instead of running a command); in PowerShell run
+  `cargo test --locked <name>` under a timed job (`Start-Job` +
+  `Wait-Job -Timeout 400`) or your runner's command timeout.
 
 ## What Windows prints
 
