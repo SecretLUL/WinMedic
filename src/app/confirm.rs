@@ -4,14 +4,20 @@
 //! key for it goes through a [`ConfirmRequest`] first.
 
 use super::state::App;
+use super::{BackgroundEvent, DropGuard};
 use crate::config::AppConfig;
-use crate::safety::reg_backup::RegBackupManager;
+use crate::safety::reg_backup::{BackupRecord, RegBackupManager};
 use crate::safety::restore_point::RestorePointService;
 use crate::utils::self_remove;
-use crate::utils::self_update::{self, InstallPlan, InstallProgress, SelfUpdateService};
+use crate::utils::self_update::{
+    self, InstallPlan, InstallProgress, SelfUpdateService, UpdateFailure,
+};
 use crate::utils::updater::{self, UpdateDownload};
+use std::future::Future;
+use std::pin::Pin;
 
-use super::BackgroundEvent;
+/// Boxed future returned by [`SystemActions::list_restore_points`].
+pub type RestorePointsFuture = Pin<Box<dyn Future<Output = Vec<String>> + Send>>;
 
 /// Budget for each transfer an in-place update makes.
 ///
@@ -51,6 +57,11 @@ pub struct SystemActions {
     /// [`App::enable_real_system_actions`] exists instead of a plain
     /// assignment.
     pub restore_point: RestorePointService,
+    /// List Windows System Restore points asynchronously (PowerShell
+    /// `Get-ComputerRestorePoint` in production; inert empty list in tests).
+    pub list_restore_points: fn() -> RestorePointsFuture,
+    /// List recorded registry backups from disk/registry (inert empty list in tests).
+    pub list_backups: fn() -> Vec<BackupRecord>,
     /// Import a registry backup (`reg import`), from a blocking thread.
     pub restore_registry: fn(&str) -> Result<String, String>,
     /// Where the window's "Export report" writes. The inert one is the temp
@@ -89,6 +100,18 @@ pub struct SystemActions {
 
 fn real_restore_registry(file_path: &str) -> Result<String, String> {
     tokio::runtime::Handle::current().block_on(RegBackupManager::new().restore_key(file_path))
+}
+
+fn real_list_backups() -> Vec<BackupRecord> {
+    RegBackupManager::new().list_backups()
+}
+
+fn real_list_restore_points() -> RestorePointsFuture {
+    Box::pin(crate::safety::restore_point::list_restore_points())
+}
+
+fn inert_list_restore_points() -> RestorePointsFuture {
+    Box::pin(async { Vec::new() })
 }
 
 fn real_reports_dir() -> std::path::PathBuf {
@@ -144,6 +167,8 @@ impl SystemActions {
             self_update: SelfUpdateService::real(),
             start_installed_update: self_update::start_installed,
             restore_point: RestorePointService::real(),
+            list_restore_points: real_list_restore_points,
+            list_backups: real_list_backups,
             restore_registry: real_restore_registry,
             reports_dir: real_reports_dir,
             restart_system: real_restart_system,
@@ -164,6 +189,8 @@ impl SystemActions {
             self_update: SelfUpdateService::inert(),
             start_installed_update: |_| Ok(()),
             restore_point: RestorePointService::inert(),
+            list_restore_points: inert_list_restore_points,
+            list_backups: Vec::new,
             restore_registry: |_| Ok("Nothing was imported.".to_string()),
             reports_dir: std::env::temp_dir,
             restart_system: || Ok(()),
@@ -325,51 +352,7 @@ impl ConfirmRequest {
             // Named with their places, so "everything" is not taken on
             // trust: the registry backups are what a rollback needs.
             ConfirmRequest::Remove => {
-                let shown = |path: Option<std::path::PathBuf>| {
-                    path.map(|path| path.display().to_string())
-                        .unwrap_or_default()
-                };
-                let exe = std::env::current_exe().ok();
-                let from_winget = exe
-                    .as_deref()
-                    .and_then(self_remove::winget_product_code)
-                    .is_some();
-                let from_chocolatey = exe
-                    .as_deref()
-                    .and_then(self_remove::chocolatey_exe)
-                    .is_some();
-                let mut body = vec![
-                    "WinMedic closes and deletes itself, with everything it keeps on this PC:"
-                        .to_string(),
-                    String::new(),
-                    format!("  • the program: {}", shown(exe)),
-                    "  • the background scan task".to_string(),
-                    format!(
-                        "  • settings, logs and reports: {}",
-                        shown(AppConfig::config_path().parent().map(Into::into))
-                    ),
-                    format!(
-                        "  • registry backups: {}",
-                        shown(
-                            crate::safety::reg_backup::default_backup_dir()
-                                .parent()
-                                .map(Into::into)
-                        )
-                    ),
-                ];
-                if from_winget {
-                    body.push("  • WinGet's entry for WinMedic".to_string());
-                }
-                if from_chocolatey {
-                    body.push("  • Chocolatey's entry for WinMedic".to_string());
-                }
-                body.extend([
-                    String::new(),
-                    "Without the backups, earlier repairs can no longer be undone from WinMedic."
-                        .to_string(),
-                    "Windows' own restore points stay.".to_string(),
-                ]);
-                body
+                Self::remove_body_for_exe(std::env::current_exe().ok().as_deref())
             }
             ConfirmRequest::RepairWithoutRestorePoint { reason } => vec![
                 "Windows did not create a restore point, so nothing was repaired yet:".to_string(),
@@ -383,10 +366,90 @@ impl ConfirmRequest {
             ],
         }
     }
+
+    /// Build the [`ConfirmRequest::Remove`] body for an explicit executable path,
+    /// canonicalizing links (such as WinGet's `Links\winmedic.exe` symlink) so
+    /// package-manager detection matches [`self_remove::Removal::of`].
+    pub(crate) fn remove_body_for_exe(exe: Option<&std::path::Path>) -> Vec<String> {
+        let shown = |path: Option<std::path::PathBuf>| {
+            path.map(|path| path.display().to_string())
+                .unwrap_or_default()
+        };
+        let resolved = exe.map(|path| {
+            std::fs::canonicalize(path)
+                .map(|canon| crate::utils::acl::plain(&canon))
+                .unwrap_or_else(|_| path.to_path_buf())
+        });
+        let from_winget = resolved
+            .as_deref()
+            .and_then(self_remove::winget_product_code)
+            .is_some();
+        let from_chocolatey = resolved
+            .as_deref()
+            .and_then(self_remove::chocolatey_exe)
+            .is_some();
+        let mut body = vec![
+            "WinMedic closes and deletes itself, with everything it keeps on this PC:".to_string(),
+            String::new(),
+            format!("  • the program: {}", shown(resolved)),
+            "  • the background scan task".to_string(),
+            format!(
+                "  • settings, logs and reports: {}",
+                shown(AppConfig::config_path().parent().map(Into::into))
+            ),
+            format!(
+                "  • registry backups: {}",
+                shown(
+                    crate::safety::reg_backup::default_backup_dir()
+                        .parent()
+                        .map(Into::into)
+                )
+            ),
+        ];
+        if from_winget {
+            body.push("  • WinGet's entry for WinMedic".to_string());
+        }
+        if from_chocolatey {
+            body.push("  • Chocolatey's entry for WinMedic".to_string());
+        }
+        body.extend([
+            String::new(),
+            "Without the backups, earlier repairs can no longer be undone from WinMedic."
+                .to_string(),
+            "Windows' own restore points stay.".to_string(),
+        ]);
+        body
+    }
 }
 
 impl App {
+    /// Dialog body for the currently open confirmation modal, reusing the
+    /// precomputed [`ConfirmRequest::Remove`] body so Win32/FS calls are not
+    /// repeated on every GUI frame.
+    pub fn confirm_body(&mut self) -> Option<Vec<String>> {
+        let request = self.pending_confirm.as_ref()?;
+        if matches!(request, ConfirmRequest::Remove) {
+            return Some(
+                self.cached_remove_body
+                    .get_or_insert_with(|| ConfirmRequest::Remove.body())
+                    .clone(),
+            );
+        }
+        Some(request.body())
+    }
+
+    fn promote_deferred_confirm(&mut self) {
+        if self.pending_confirm.is_none()
+            && !self.should_quit
+            && !self.is_busy()
+            && let Some(next) = self.deferred_confirm.take()
+        {
+            self.pending_confirm = Some(next);
+        }
+    }
+
     pub fn dismiss_confirm(&mut self) {
+        self.cached_remove_body = None;
         if let Some(request) = self.pending_confirm.take() {
             match request {
                 ConfirmRequest::Rollback { .. } => {
@@ -411,6 +474,7 @@ impl App {
                     );
                 }
             }
+            self.promote_deferred_confirm();
         }
     }
 
@@ -419,11 +483,12 @@ impl App {
     /// Not while it works: the removal closes the window, and a repair cut
     /// short there is left half done, a download half written.
     pub fn request_remove(&mut self) {
-        if self.is_busy() || self.is_restoring || self.is_updating {
+        if self.is_busy() || self.is_updating {
             self.status_message =
                 Some("WinMedic is still working. Remove it once that has finished.".to_string());
             return;
         }
+        self.cached_remove_body = Some(ConfirmRequest::Remove.body());
         self.pending_confirm = Some(ConfirmRequest::Remove);
     }
 
@@ -537,12 +602,25 @@ impl App {
         let service = self.system_actions.self_update;
         let tx = self.bg_tx.clone();
         handle.spawn(async move {
+            let guard_tx = tx.clone();
+            let guard_version = version.clone();
+            let guard_url = release_url.clone();
+            let guard = DropGuard::new(move || {
+                let _ = guard_tx.send(BackgroundEvent::UpdateInstallFinished {
+                    version: guard_version,
+                    release_url: guard_url,
+                    result: Err(UpdateFailure::Install(
+                        "update task stopped unexpectedly".to_string(),
+                    )),
+                });
+            });
             let result = service.install(plan, Some(step_tx)).await;
             let _ = tx.send(BackgroundEvent::UpdateInstallFinished {
                 version,
                 release_url,
                 result,
             });
+            guard.disarm();
         });
     }
 
@@ -553,7 +631,7 @@ impl App {
     /// registry restore, and ending the process there would leave a repair half
     /// done. So the restart waits for it; this runs every frame.
     pub(super) fn restart_into_update_when_idle(&mut self) {
-        if self.is_busy() || self.is_restoring {
+        if self.is_busy() || self.pending_confirm.is_some() || self.deferred_confirm.is_some() {
             return;
         }
         let Some(exe) = self.restart_into.take() else {
@@ -571,6 +649,7 @@ impl App {
 
     /// Execute whatever action the confirmation dialog was asking about.
     pub fn confirm_pending_action(&mut self) {
+        self.cached_remove_body = None;
         let Some(request) = self.pending_confirm.take() else {
             return;
         };
@@ -581,17 +660,31 @@ impl App {
                 file_path,
                 ..
             } => {
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    self.status_message =
+                        Some("Rollback failed: no async runtime available.".to_string());
+                    self.promote_deferred_confirm();
+                    return;
+                };
                 self.is_restoring = true;
                 self.status_message = Some(format!("Restoring '{}'...", description));
 
                 let tx = self.bg_tx.clone();
                 let restore = self.system_actions.restore_registry;
-                tokio::task::spawn_blocking(move || {
+                handle.spawn_blocking(move || {
+                    let guard_tx = tx.clone();
+                    let guard = DropGuard::new(move || {
+                        let _ = guard_tx.send(BackgroundEvent::RollbackFinished {
+                            success: false,
+                            message: "Rollback failed unexpectedly.".to_string(),
+                        });
+                    });
                     let (success, message) = match restore(&file_path) {
                         Ok(msg) => (true, msg),
                         Err(err) => (false, format!("Rollback failed: {}", err)),
                     };
                     let _ = tx.send(BackgroundEvent::RollbackFinished { success, message });
+                    guard.disarm();
                 });
             }
             ConfirmRequest::UpdateAvailable {
@@ -599,29 +692,39 @@ impl App {
                 release_url,
                 download,
                 ..
-            } => match download {
-                Some(download) => self.start_update_install(latest_version, release_url, download),
-                None => {
-                    // Without a checksum the browser *is* what the button
-                    // offered, so this is not a fallback from a failure.
-                    if let Err(e) = (self.system_actions.open_release_page)(&release_url) {
-                        self.status_message = Some(format!("Could not launch a browser: {}", e));
-                    } else {
-                        self.status_message =
-                            Some("Opened the GitHub release page in your browser.".to_string());
+            } => {
+                match download {
+                    Some(download) => {
+                        self.start_update_install(latest_version, release_url, download)
                     }
-                    // The user has acted on it; stop offering it under [U].
-                    self.available_update = None;
+                    None => {
+                        // Without a checksum the browser *is* what the button
+                        // offered, so this is not a fallback from a failure.
+                        if let Err(e) = (self.system_actions.open_release_page)(&release_url) {
+                            self.status_message =
+                                Some(format!("Could not launch a browser: {}", e));
+                        } else {
+                            self.status_message =
+                                Some("Opened the GitHub release page in your browser.".to_string());
+                        }
+                        // The user has acted on it; stop offering it under [U].
+                        self.available_update = None;
+                    }
                 }
-            },
+                self.promote_deferred_confirm();
+            }
             ConfirmRequest::RestartRequired { .. } => {
+                self.deferred_confirm = None;
                 if let Err(e) = (self.system_actions.restart_system)() {
                     self.status_message = Some(format!("System restart failed: {}", e));
                 } else {
                     self.should_quit = true;
                 }
             }
-            ConfirmRequest::Remove => self.remove_from_this_pc(),
+            ConfirmRequest::Remove => {
+                self.deferred_confirm = None;
+                self.remove_from_this_pc();
+            }
             ConfirmRequest::RepairWithoutRestorePoint { .. } => {
                 self.start_repairs_without_restore_point()
             }

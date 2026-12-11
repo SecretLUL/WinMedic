@@ -25,6 +25,18 @@ pub struct CrashOffer {
 /// crashes of the version it replaced are worth offering once too.
 const FIRST_LOOK_BACK_DAYS: i64 = 7;
 
+/// Upper bound on bytes read from any single `%APPDATA%\WinMedic\logs\crash-*.log`
+/// file so a huge or user-tampered log cannot exhaust memory in an elevated process.
+const MAX_CRASH_LOG_BYTES: u64 = 256 * 1024;
+
+pub(super) fn read_bounded_crash_log(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_CRASH_LOG_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 impl App {
     /// Read the crash logs and what Windows logged of WinMedic's crashes, for
     /// [`App::offer_crashes`]. The desktop front end calls it once, as it
@@ -43,7 +55,7 @@ impl App {
         handle.spawn(async move {
             let logs = crash_log::crash_logs(&dir)
                 .iter()
-                .filter_map(|path| std::fs::read_to_string(path).ok())
+                .filter_map(|path| read_bounded_crash_log(path))
                 .collect();
             let query = crash_report::own_crashes_query();
             let query: Vec<&str> = query.iter().map(String::as_str).collect();

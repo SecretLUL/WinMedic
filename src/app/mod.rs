@@ -99,6 +99,49 @@ pub enum BackgroundEvent {
         logs: Vec<String>,
         events: Vec<crate::utils::event_xml::EventRecord>,
     },
+    /// Background completion of syncing the WinMedicHelper scheduled task.
+    HelperTaskSynced {
+        setting_index: usize,
+        requested_enabled: bool,
+        base_message: String,
+        result: Result<(), String>,
+    },
+    /// Background completion of startup scheduled-task reconciliation.
+    BackgroundReconciled(Result<(), String>),
+    /// Background check of `%APPDATA%\WinMedic\last_scan.json` for external
+    /// updates saved by WinMedicHelper.
+    ExternalScanChecked {
+        stamp: Option<(std::time::SystemTime, u64)>,
+        state: Option<ScanState>,
+    },
+}
+
+/// Runs a fallback closure on drop unless disarmed.
+///
+/// Used around spawned background tasks so a panic or task abort still emits
+/// a terminal [`BackgroundEvent`] and never leaves UI busy flags wedged.
+pub(super) struct DropGuard<F: FnOnce()> {
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce()> DropGuard<F> {
+    pub(super) fn new(on_drop: F) -> Self {
+        Self {
+            on_drop: Some(on_drop),
+        }
+    }
+
+    pub(super) fn disarm(mut self) {
+        self.on_drop = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for DropGuard<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
 }
 
 /// Append to a log buffer, evicting the oldest line once it is full.
