@@ -105,6 +105,92 @@ pub struct ArchivedFinding {
     pub archived_at: String,
 }
 
+/// Identifies one editable setting exposed in the Settings view.
+///
+/// Replaces raw positional `usize` indices (`0..10`) with compiler-checked
+/// exhaustiveness across config descriptions, toggles, numeric adjustments,
+/// and Settings page layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingId {
+    /// 0: Create a VSS system restore point before repairs.
+    CreateVssBeforeRepair,
+    /// 1: Export affected registry keys before modifying them.
+    AutoBackupRegistry,
+    /// 2: Automatically stop and restart Windows services during fixes.
+    AutoRestartServices,
+    /// 3: Check GitHub for newer WinMedic releases at startup.
+    CheckForUpdates,
+    /// 4: Temp/junk file reporting threshold in megabytes.
+    TempCleanThresholdMb,
+    /// 5: Event log lookback window in hours.
+    MaxEventLogHours,
+    /// 6: Emit verbose diagnostic traces in scan/repair logs.
+    VerboseLogging,
+    /// 7: Run automated background scans via WinMedicHelper.
+    HelperEnabled,
+    /// 8: How often WinMedicHelper scans in hours.
+    HelperFrequencyHours,
+    /// 9: Share anonymous usage counts after a scan or repair.
+    ShareUsageData,
+}
+
+impl SettingId {
+    /// Every editable setting, in canonical index order (`0..10`).
+    pub const ALL: [SettingId; 10] = [
+        SettingId::CreateVssBeforeRepair,
+        SettingId::AutoBackupRegistry,
+        SettingId::AutoRestartServices,
+        SettingId::CheckForUpdates,
+        SettingId::TempCleanThresholdMb,
+        SettingId::MaxEventLogHours,
+        SettingId::VerboseLogging,
+        SettingId::HelperEnabled,
+        SettingId::HelperFrequencyHours,
+        SettingId::ShareUsageData,
+    ];
+
+    /// Resolve a positional setting index (`0..10`) to its [`SettingId`].
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::CreateVssBeforeRepair),
+            1 => Some(Self::AutoBackupRegistry),
+            2 => Some(Self::AutoRestartServices),
+            3 => Some(Self::CheckForUpdates),
+            4 => Some(Self::TempCleanThresholdMb),
+            5 => Some(Self::MaxEventLogHours),
+            6 => Some(Self::VerboseLogging),
+            7 => Some(Self::HelperEnabled),
+            8 => Some(Self::HelperFrequencyHours),
+            9 => Some(Self::ShareUsageData),
+            _ => None,
+        }
+    }
+
+    /// The canonical positional index (`0..10`) for this setting.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::CreateVssBeforeRepair => 0,
+            Self::AutoBackupRegistry => 1,
+            Self::AutoRestartServices => 2,
+            Self::CheckForUpdates => 3,
+            Self::TempCleanThresholdMb => 4,
+            Self::MaxEventLogHours => 5,
+            Self::VerboseLogging => 6,
+            Self::HelperEnabled => 7,
+            Self::HelperFrequencyHours => 8,
+            Self::ShareUsageData => 9,
+        }
+    }
+
+    /// Whether this setting holds a numeric threshold/interval rather than a boolean toggle.
+    pub const fn is_numeric(self) -> bool {
+        matches!(
+            self,
+            Self::TempCleanThresholdMb | Self::MaxEventLogHours | Self::HelperFrequencyHours
+        )
+    }
+}
+
 /// Persistent user configuration.
 ///
 /// Every field is `#[serde(default)]` so that config files written by older or
@@ -271,14 +357,14 @@ impl AppConfig {
     }
 
     /// Number of editable settings exposed in the settings tab.
-    pub const SETTING_COUNT: usize = 10;
+    pub const SETTING_COUNT: usize = SettingId::ALL.len();
 
     /// The index of "Share anonymous usage data", which Settings shows only
     /// in a build that has somewhere to send it.
-    pub const USAGE_DATA_SETTING: usize = 9;
+    pub const USAGE_DATA_SETTING: usize = SettingId::ShareUsageData.index();
 
-    /// Human readable label, current value and explanation for setting `index`.
-    pub fn setting_row(&self, index: usize) -> Option<(&'static str, String, &'static str)> {
+    /// Human readable label, current value and explanation for setting `id`.
+    pub fn describe_id(&self, id: SettingId) -> (&'static str, String, &'static str) {
         let on_off = |b: bool| {
             if b {
                 "ON".to_string()
@@ -286,81 +372,86 @@ impl AppConfig {
                 "OFF".to_string()
             }
         };
-        match index {
-            0 => Some((
+        match id {
+            SettingId::CreateVssBeforeRepair => (
                 "Create a VSS restore point before repairs",
                 on_off(self.create_vss_before_repair),
                 "Creates a Windows System Restore point before every repair run. [Space/Enter] Toggle.",
-            )),
-            1 => Some((
+            ),
+            SettingId::AutoBackupRegistry => (
                 "Back up the registry before changing it",
                 on_off(self.auto_backup_registry),
                 "Exports affected keys as a .reg file. When OFF, registry fixes run without a safety net. [Space/Enter] Toggle.",
-            )),
-            2 => Some((
+            ),
+            SettingId::AutoRestartServices => (
                 "Restart services automatically",
                 on_off(self.auto_restart_services),
                 "Lets fixes stop and restart Windows services. When OFF, such fixes are skipped. [Space/Enter] Toggle.",
-            )),
-            3 => Some((
+            ),
+            SettingId::CheckForUpdates => (
                 "Check for updates automatically",
                 on_off(self.check_for_updates),
                 "Asks GitHub for a newer WinMedic at startup. [Space/Enter] Toggle.",
-            )),
-            4 => Some((
+            ),
+            SettingId::TempCleanThresholdMb => (
                 "Temp file threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
                 "Temp files are reported as an issue past this total size. [Enter] Custom value, [+/-] ±100 MB.",
-            )),
-            5 => Some((
+            ),
+            SettingId::MaxEventLogHours => (
                 "Event log analysis window",
                 format!("{} h", self.max_event_log_hours),
                 "How far back crash and hardware-error events are read. [Enter] Custom value, [+/-] ±6 h.",
-            )),
-            6 => Some((
+            ),
+            SettingId::VerboseLogging => (
                 "Enable verbose / debug logs",
                 on_off(self.verbose_logging),
                 "Adds every command, its output and timings to the scan and repair logs. [Space/Enter] Toggle.",
-            )),
-            7 => Some((
+            ),
+            SettingId::HelperEnabled => (
                 "WinMedicHelper background scan",
                 on_off(self.helper_enabled),
                 "Scans while you are signed in, even when WinMedic is closed. Not on battery power. [Space/Enter] Toggle.",
-            )),
-            8 => Some((
+            ),
+            SettingId::HelperFrequencyHours => (
                 "WinMedicHelper scan frequency",
                 format!("{} h", self.helper_frequency_hours),
                 "How often the background scan runs: every 1-23 hours or every whole number of days. [Enter] Custom value, [+/-] ±6 h / ±1 day.",
-            )),
-            9 => Some((
+            ),
+            SettingId::ShareUsageData => (
                 "Share anonymous usage data",
                 on_off(self.share_usage_data),
                 "Sends counts after a scan or a repair: which checks found something, which repairs failed. No names, no files. [Space/Enter] Toggle.",
-            )),
-            _ => None,
+            ),
         }
     }
 
-    /// Toggle the boolean setting at `index`. Returns true if anything changed.
-    pub fn toggle_setting(&mut self, index: usize) -> bool {
-        match index {
-            0 => self.create_vss_before_repair = !self.create_vss_before_repair,
-            1 => self.auto_backup_registry = !self.auto_backup_registry,
-            2 => self.auto_restart_services = !self.auto_restart_services,
-            3 => self.check_for_updates = !self.check_for_updates,
-            6 => self.verbose_logging = !self.verbose_logging,
-            7 => self.helper_enabled = !self.helper_enabled,
-            9 => self.share_usage_data = !self.share_usage_data,
-            _ => return false,
+    /// Toggle the boolean setting `id`. Returns `false` for numeric settings.
+    pub fn toggle_id(&mut self, id: SettingId) -> bool {
+        match id {
+            SettingId::CreateVssBeforeRepair => {
+                self.create_vss_before_repair = !self.create_vss_before_repair
+            }
+            SettingId::AutoBackupRegistry => self.auto_backup_registry = !self.auto_backup_registry,
+            SettingId::AutoRestartServices => {
+                self.auto_restart_services = !self.auto_restart_services
+            }
+            SettingId::CheckForUpdates => self.check_for_updates = !self.check_for_updates,
+            SettingId::VerboseLogging => self.verbose_logging = !self.verbose_logging,
+            SettingId::HelperEnabled => self.helper_enabled = !self.helper_enabled,
+            SettingId::ShareUsageData => self.share_usage_data = !self.share_usage_data,
+            SettingId::TempCleanThresholdMb
+            | SettingId::MaxEventLogHours
+            | SettingId::HelperFrequencyHours => return false,
         }
         true
     }
 
-    /// Increase (`delta > 0`) or decrease the numeric setting at `index`.
-    /// Returns true if anything changed.
-    pub fn adjust_setting(&mut self, index: usize, increase: bool) -> bool {
-        match index {
-            4 => {
+    /// Increase (`increase == true`) or decrease the numeric setting `id`, or
+    /// toggle a boolean setting. Returns `true` if anything changed.
+    pub fn adjust_id(&mut self, id: SettingId, increase: bool) -> bool {
+        match id {
+            SettingId::TempCleanThresholdMb => {
                 let new = if increase {
                     self.temp_clean_threshold_mb
                         .saturating_add(100)
@@ -372,7 +463,7 @@ impl AppConfig {
                 self.temp_clean_threshold_mb = new;
                 changed
             }
-            5 => {
+            SettingId::MaxEventLogHours => {
                 let new = if increase {
                     self.max_event_log_hours.saturating_add(6).min(720)
                 } else {
@@ -382,7 +473,7 @@ impl AppConfig {
                 self.max_event_log_hours = new;
                 changed
             }
-            8 => {
+            SettingId::HelperFrequencyHours => {
                 // Task Scheduler repeats every 1-23 hours or every whole number
                 // of days, so past a day the step is a day: 24 + 6 h has no
                 // schedule.
@@ -400,8 +491,24 @@ impl AppConfig {
                 self.helper_frequency_hours = new;
                 changed
             }
-            _ => self.toggle_setting(index),
+            other => self.toggle_id(other),
         }
+    }
+
+    /// Human readable label, current value and explanation for setting `index`.
+    pub fn setting_row(&self, index: usize) -> Option<(&'static str, String, &'static str)> {
+        SettingId::from_index(index).map(|id| self.describe_id(id))
+    }
+
+    /// Toggle the boolean setting at `index`. Returns true if anything changed.
+    pub fn toggle_setting(&mut self, index: usize) -> bool {
+        SettingId::from_index(index).is_some_and(|id| self.toggle_id(id))
+    }
+
+    /// Increase (`increase == true`) or decrease the numeric setting at `index`.
+    /// Returns true if anything changed.
+    pub fn adjust_setting(&mut self, index: usize, increase: bool) -> bool {
+        SettingId::from_index(index).is_some_and(|id| self.adjust_id(id, increase))
     }
 }
 
@@ -855,5 +962,31 @@ mod tests {
         assert_eq!(loaded.temp_clean_threshold_mb, 100_000);
         assert_eq!(loaded.max_event_log_hours, 720);
         assert_eq!(loaded.helper_frequency_hours, 1);
+    }
+
+    #[test]
+    fn setting_id_indices_and_typed_methods_match_all_ten_settings() {
+        assert_eq!(SettingId::ALL.len(), AppConfig::SETTING_COUNT);
+        for (expected_idx, id) in SettingId::ALL.into_iter().enumerate() {
+            assert_eq!(id.index(), expected_idx);
+            assert_eq!(SettingId::from_index(expected_idx), Some(id));
+        }
+        assert_eq!(SettingId::from_index(SettingId::ALL.len()), None);
+        assert_eq!(
+            SettingId::ShareUsageData.index(),
+            AppConfig::USAGE_DATA_SETTING
+        );
+
+        let mut cfg = AppConfig::default();
+        for id in SettingId::ALL {
+            assert_eq!(cfg.setting_row(id.index()), Some(cfg.describe_id(id)));
+            if id.is_numeric() {
+                assert!(!cfg.toggle_id(id));
+                assert!(cfg.adjust_id(id, true));
+            } else {
+                assert!(cfg.toggle_id(id));
+                assert!(cfg.toggle_id(id));
+            }
+        }
     }
 }
