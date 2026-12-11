@@ -213,8 +213,9 @@ pub fn run_native() -> Result<(), slint::PlatformError> {
     let main_window = MainWindow::new()?;
 
     let mut app = App::from_disk();
-    // Only the live desktop front end enables real system actions.
+    // Only the live desktop front end enables real system actions and OS clipboard.
     app.enable_real_system_actions();
+    modals::enable_real_clipboard();
     app.reconcile_background_integration();
     app.start_update_check();
     app.start_crash_check();
