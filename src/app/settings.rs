@@ -1,6 +1,8 @@
+use super::BackgroundEvent;
 use super::state::{App, SafetyFocus, SettingInput};
 use crate::config::AppConfig;
 use crate::utils::background_task::helper_schedule;
+use std::time::Duration;
 
 /// One page of the Settings view.
 ///
@@ -353,32 +355,44 @@ impl App {
         // Only the setting that changed is synced. Re-registering the task on
         // every change blocked the window on schtasks and, with no /ST, restarted
         // the helper's schedule each time.
-        let synced = match index {
-            7 => (self.system_actions.sync_helper_task)(
+        let needs_sync = match index {
+            7 => Some((
                 self.config.helper_enabled,
                 self.config.helper_frequency_hours,
-            ),
-            8 if self.config.helper_enabled => {
-                (self.system_actions.sync_helper_task)(true, self.config.helper_frequency_hours)
-            }
-            _ => Ok(()),
+            )),
+            8 if self.config.helper_enabled => Some((true, self.config.helper_frequency_hours)),
+            _ => None,
         };
-        match synced {
-            // A background scan that could not be set up is off, and the
-            // setting says so: left on, every start of the window tried again.
-            Err(e) if index == 7 && self.config.helper_enabled => {
-                self.config.helper_enabled = false;
-                message = format!("The background scan stays off: {e}");
-                if self.system_actions.persist_config
-                    && let Err(save) = self.config.save()
-                {
-                    message = format!("{message} The setting could not be saved: {save}");
-                }
+        if let Some((enabled, frequency_hours)) = needs_sync {
+            let sync = self.system_actions.sync_helper_task;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                self.status_message = Some(message.clone());
+                let tx = self.bg_tx.clone();
+                handle.spawn(async move {
+                    let blocking =
+                        tokio::task::spawn_blocking(move || sync(enabled, frequency_hours));
+                    let result = match tokio::time::timeout(Duration::from_secs(30), blocking).await
+                    {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(_)) => {
+                            Err("background scan task sync stopped unexpectedly".to_string())
+                        }
+                        Err(_) => Err("background scan task sync timed out".to_string()),
+                    };
+                    let _ = tx.send(BackgroundEvent::HelperTaskSynced {
+                        setting_index: index,
+                        requested_enabled: enabled,
+                        base_message: message,
+                        result,
+                    });
+                });
+            } else {
+                let result = sync(enabled, frequency_hours);
+                self.finish_helper_task_sync(index, enabled, message, result);
             }
-            Err(e) => message = format!("{message} - but Windows was not updated: {e}"),
-            Ok(()) => {}
+        } else {
+            self.status_message = Some(message);
         }
-        self.status_message = Some(message);
 
         // The running scan or repair keeps the engine it started with. The
         // new one is built when it ends: left at that, the modules kept the
@@ -391,11 +405,34 @@ impl App {
         self.rebuild_engine();
         let (progress, statuses) = Self::module_lists(&self.engine);
         self.module_progress_list = progress;
-        // Findings from the last scan stay on screen; only reset the per-module
-        // badges once there is nothing left to explain them.
-        if self.issues.is_empty() {
-            self.module_statuses = statuses;
+        // Preserve per-module scan badges (`Passed`, `Failed`, etc.) across
+        // setting changes even after a clean scan where `issues.is_empty()`.
+        self.module_statuses = Self::reconcile_module_statuses(&statuses, &self.module_statuses);
+    }
+
+    pub(super) fn finish_helper_task_sync(
+        &mut self,
+        index: usize,
+        requested_enabled: bool,
+        mut message: String,
+        synced: Result<(), String>,
+    ) {
+        match synced {
+            // A background scan that could not be set up is off, and the
+            // setting says so: left on, every start of the window tried again.
+            Err(e) if index == 7 && requested_enabled && self.config.helper_enabled => {
+                self.config.helper_enabled = false;
+                message = format!("The background scan stays off: {e}");
+                if self.system_actions.persist_config
+                    && let Err(save) = self.config.save()
+                {
+                    message = format!("{message} The setting could not be saved: {save}");
+                }
+            }
+            Err(e) => message = format!("{message} - but Windows was not updated: {e}"),
+            Ok(()) => {}
         }
+        self.status_message = Some(message);
     }
 }
 

@@ -1,11 +1,10 @@
 //! Backups, restore points and rollback requests — the safety half of the
 //! "Settings" tab.
 
-use super::BackgroundEvent;
 use super::confirm::ConfirmRequest;
 use super::state::{App, SafetyFocus};
+use super::{BackgroundEvent, DropGuard};
 use crate::safety::reg_backup::BackupRecord;
-use crate::safety::restore_point::list_restore_points;
 
 impl App {
     /// Refresh the audit log and backup list shown on the Settings tab.
@@ -14,7 +13,7 @@ impl App {
     /// jump, `[Tab]`, or the `←`/`→` arrows.
     pub fn load_safety_data(&mut self) {
         self.audit_entries = self.audit_logger.recent_history();
-        self.backup_records = self.reg_backup_mgr.list_backups();
+        self.backup_records = (self.system_actions.list_backups)();
         self.clamp_backup_selection();
 
         // Querying VSS costs a PowerShell round trip, so only do it the first
@@ -51,12 +50,18 @@ impl App {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let list_restore_points = self.system_actions.list_restore_points;
         self.restore_points_requested = true;
         self.restore_points_loading = true;
         let tx = self.bg_tx.clone();
         handle.spawn(async move {
+            let guard_tx = tx.clone();
+            let guard = DropGuard::new(move || {
+                let _ = guard_tx.send(BackgroundEvent::RestorePointsLoaded(Vec::new()));
+            });
             let points = list_restore_points().await;
             let _ = tx.send(BackgroundEvent::RestorePointsLoaded(points));
+            guard.disarm();
         });
     }
 

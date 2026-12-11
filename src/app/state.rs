@@ -2,7 +2,9 @@
 //! export. Behaviour that belongs to a specific feature lives in the sibling
 //! modules listed in [`crate::app`].
 
-use super::{BackgroundEvent, ScanState, TAB_COUNT, TAB_HOME, TAB_SETTINGS, push_bounded_log};
+use super::{
+    BackgroundEvent, DropGuard, ScanState, TAB_COUNT, TAB_HOME, TAB_SETTINGS, push_bounded_log,
+};
 use crate::config::{AppConfig, ConfigStatus};
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::reporter::DiagnosticReporter;
@@ -153,7 +155,6 @@ pub struct App {
     /// What the running scan took off the screen, for a scan that is
     /// cancelled; see [`BeforeScan`].
     pub(super) before_scan: Option<BeforeScan>,
-    pub selected_issue_index: usize,
     pub health_score: u8,
 
     // Issue Filtering & Search
@@ -206,12 +207,10 @@ pub struct App {
     pub last_repair: Option<(usize, usize)>,
     /// How many repairs the last simulation planned.
     pub last_simulation: Option<usize>,
-    pub vss_status: String,
     pub repair_console_lines: VecDeque<String>,
 
     // Safety: audit log, registry backups, VSS restore points
     pub audit_logger: AuditLogger,
-    pub reg_backup_mgr: RegBackupManager,
     pub audit_entries: Vec<AuditEntry>,
     pub backup_records: Vec<BackupRecord>,
     pub vss_restore_points: Vec<String>,
@@ -257,6 +256,18 @@ pub struct App {
     /// `(repaired, failed)`.
     pub(super) repair_tally: std::collections::BTreeMap<String, (u64, u64)>,
     pub pending_confirm: Option<ConfirmRequest>,
+    /// Confirmation request that arrived while another confirmation modal was
+    /// already open (e.g. `RestorePointMissing` arriving during
+    /// `UpdateAvailable`); promoted once the active modal closes.
+    pub(super) deferred_confirm: Option<ConfirmRequest>,
+    /// Precomputed body lines for [`ConfirmRequest::Remove`] so the modal does
+    /// not run Win32/FS calls on every GUI frame.
+    pub(super) cached_remove_body: Option<Vec<String>>,
+    /// Cached `(modified, len)` of `last_scan.json` so background polling does
+    /// not re-read/parse unchanged JSON on every tick.
+    pub(super) external_scan_file_stamp: Option<(std::time::SystemTime, u64)>,
+    /// True while an async `last_scan.json` check is already in flight.
+    pub(super) external_scan_poll_in_flight: bool,
     pub available_update: Option<UpdateInfo>,
     /// WinMedic's newest crash since the last start, in a banner until the
     /// user sends or dismisses it.
@@ -353,10 +364,9 @@ impl App {
                 .with_restore_points(system_actions.restore_point)
                 .with_audit_log(audit_logger.clone()),
         );
-        let reg_backup_mgr = RegBackupManager::new();
         let audit_entries = audit_logger.recent_history();
         let backup_records = if list_backups {
-            reg_backup_mgr.list_backups()
+            RegBackupManager::new().list_backups()
         } else {
             Vec::new()
         };
@@ -426,7 +436,6 @@ impl App {
             archived_issues,
             last_findings: Vec::new(),
             before_scan: None,
-            selected_issue_index: 0,
             health_score: saved_health,
             severity_filter: None,
             module_filter: None,
@@ -452,10 +461,8 @@ impl App {
             total_to_fix: 0,
             last_repair: None,
             last_simulation: None,
-            vss_status: "Ready".to_string(),
             repair_console_lines: VecDeque::from([String::from("Repair centre ready.")]),
             audit_logger,
-            reg_backup_mgr,
             audit_entries,
             backup_records,
             vss_restore_points: Vec::new(),
@@ -486,6 +493,10 @@ impl App {
             usage_session_since: chrono::Utc::now(),
             repair_tally: std::collections::BTreeMap::new(),
             pending_confirm: None,
+            deferred_confirm: None,
+            cached_remove_body: None,
+            external_scan_file_stamp: None,
+            external_scan_poll_in_flight: false,
             available_update: None,
             crash_offer: None,
             crash_report: None,
@@ -524,6 +535,8 @@ impl App {
     pub fn enable_real_system_actions(&mut self) {
         self.system_actions = SystemActions::real();
         self.audit_logger = AuditLogger::real();
+        self.backup_records = (self.system_actions.list_backups)();
+        self.clamp_backup_selection();
         self.rebuild_engine();
     }
 
@@ -579,7 +592,27 @@ impl App {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        if let Err(e) = (self.system_actions.reconcile_background)(&self.config, &exe) {
+        let reconcile = self.system_actions.reconcile_background;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let config = self.config.clone();
+            let tx = self.bg_tx.clone();
+            handle.spawn(async move {
+                let blocking = tokio::task::spawn_blocking(move || reconcile(&config, &exe));
+                let result = match tokio::time::timeout(Duration::from_secs(30), blocking).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => Err("background task reconciliation stopped unexpectedly".into()),
+                    Err(_) => Err("background task reconciliation timed out".into()),
+                };
+                let _ = tx.send(BackgroundEvent::BackgroundReconciled(result));
+            });
+            return;
+        }
+        let result = reconcile(&self.config, &exe);
+        self.finish_background_reconcile(result);
+    }
+
+    pub(super) fn finish_background_reconcile(&mut self, result: Result<(), String>) {
+        if let Err(e) = result {
             let problem = format!("The background scan could not be repaired: {e}");
             self.status_message = Some(match self.status_message.take() {
                 Some(existing) if existing != "Ready" => format!("{existing} {problem}"),
@@ -606,7 +639,7 @@ impl App {
 
     /// Open the restart confirmation dialog if there are issues pending a reboot.
     pub fn show_reboot_notice(&mut self) {
-        if self.pending_confirm.is_some() || self.is_fixing || self.is_scanning {
+        if self.pending_confirm.is_some() || self.is_busy() || self.is_updating {
             return;
         }
         let reboot_issues: Vec<String> = self
@@ -650,7 +683,7 @@ impl App {
 
     /// Saved module statuses laid over the current engine's module list, so a
     /// module added since the save still appears.
-    fn reconcile_module_statuses(
+    pub(super) fn reconcile_module_statuses(
         defaults: &[ModuleStatusRow],
         saved: &[ModuleStatusRow],
     ) -> Vec<ModuleStatusRow> {
@@ -697,9 +730,16 @@ impl App {
         ((done + step) / self.total_to_fix.max(1) as f32).clamp(0.0, 1.0)
     }
 
-    /// True while a scan or a repair run is in flight.
+    /// True while a scan, repair run, or registry rollback is in flight.
     pub fn is_busy(&self) -> bool {
-        self.is_scanning || self.is_fixing
+        self.is_scanning || self.is_fixing || self.is_restoring
+    }
+
+    /// True while an operation that modifies system state (repairs, registry
+    /// rollback, or self-update installation) is in flight and should not be
+    /// cut short by an immediate quit or reboot.
+    pub fn is_mutating(&self) -> bool {
+        self.is_fixing || self.is_restoring || self.is_updating
     }
 
     /// How far the running update's download is, from 0 to 1.
@@ -797,6 +837,11 @@ impl App {
 
     /// Export the current scan/repair report as an HTML file in the reports directory.
     pub fn export_report(&mut self) -> Result<std::path::PathBuf, String> {
+        if self.is_busy() {
+            return Err(
+                "Report export is not available while an operation is running.".to_string(),
+            );
+        }
         let report_dir = (self.system_actions.reports_dir)();
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
         let filename = format!("winmedic_report_{}.html", timestamp);
@@ -857,17 +902,45 @@ impl App {
     }
 
     /// Check if an external background scan (e.g. from WinMedicHelper) saved newer results.
+    ///
+    /// Gated on the background helper being enabled, offloaded off the UI thread
+    /// via `spawn_blocking`, and skipped while busy or while a confirmation
+    /// dialog is open so findings are never mutated underneath the user.
     pub fn poll_external_scan_updates(&mut self) {
-        if self.is_busy() || !self.system_actions.persist_scan_state {
+        if !self.config.helper_enabled
+            || self.is_busy()
+            || self.pending_confirm.is_some()
+            || !self.system_actions.persist_scan_state
+            || self.external_scan_poll_in_flight
+        {
             return;
         }
-        let Some(saved) = ScanState::load() else {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if self.last_scan_timestamp.as_deref() == Some(saved.timestamp.as_str()) {
-            return;
-        }
-        self.take_in_background_scan(saved);
+        self.external_scan_poll_in_flight = true;
+        let prev_stamp = self.external_scan_file_stamp;
+        let tx = self.bg_tx.clone();
+        handle.spawn_blocking(move || {
+            let guard_tx = tx.clone();
+            let guard = DropGuard::new(move || {
+                let _ = guard_tx.send(BackgroundEvent::ExternalScanChecked {
+                    stamp: prev_stamp,
+                    state: None,
+                });
+            });
+            let path = ScanState::file_path();
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+            let state = if stamp.is_some() && stamp != prev_stamp {
+                ScanState::load_from(&path)
+            } else {
+                None
+            };
+            let _ = tx.send(BackgroundEvent::ExternalScanChecked { stamp, state });
+            guard.disarm();
+        });
     }
 
     /// Show the results a background scan saved, the archived ones sorted
