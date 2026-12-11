@@ -46,9 +46,8 @@ fn module_with(mock: MockCommandRunner) -> SystemIntegrityModule {
     .with_downloads(None)
 }
 
-const DISM_REPAIR_CONTENT_MISSING: &[u8] = include_bytes!(
-    "../../../tests/fixtures/console/dism_restorehealth_repair_content_missing.bin"
-);
+const DISM_REPAIR_CONTENT_MISSING: &[u8] =
+    include_bytes!("../../../tests/fixtures/console/dism_restorehealth_repair_content_missing.bin");
 const MEDIA_MOUNTED_IT: &[u8] =
     include_bytes!("../../../tests/fixtures/console/powershell_install_media_mount.bin");
 const MEDIA_MOUNTED_ALREADY: &[u8] =
@@ -187,7 +186,10 @@ async fn non_zero_find_script_fails_and_dismounts_mounted_isos() {
         .fix("sys_dism_corrupt", None)
         .await
         .unwrap_err();
-    assert!(err.contains("Could not inspect Windows installation media"), "{err}");
+    assert!(
+        err.contains("Could not inspect Windows installation media"),
+        "{err}"
+    );
     assert!(err.contains("Access denied"), "{err}");
     let ran = mock.executed();
     assert!(
@@ -625,9 +627,7 @@ async fn enabling_the_recovery_environment_is_read_back() {
 #[test]
 fn wmi_failures_are_read_per_class() {
     assert_eq!(
-        wmi_failures(
-            "OK Win32_OperatingSystem\r\nOK Win32_ComputerSystem\r\nOK Win32_Volume\r\n"
-        ),
+        wmi_failures("OK Win32_OperatingSystem\r\nOK Win32_ComputerSystem\r\nOK Win32_Volume\r\n"),
         Some(vec![])
     );
     assert_eq!(
@@ -996,11 +996,9 @@ fn a_driver_file_is_judged_by_the_last_run_that_named_it() {
 
 #[test]
 fn sfcs_message_is_the_paragraph_after_its_progress() {
-    assert!(
-        sfc_message(&decode_output(SFC_REPAIRED)).starts_with(
-            "Der Windows-Ressourcenschutz hat beschädigte Dateien gefunden und erfolgreich repariert. "
-        )
-    );
+    assert!(sfc_message(&decode_output(SFC_REPAIRED)).starts_with(
+        "Der Windows-Ressourcenschutz hat beschädigte Dateien gefunden und erfolgreich repariert. "
+    ));
     assert_eq!(
         sfc_message(&decode_output(SFC_NOT_ELEVATED)),
         "Sie müssen als Administrator angemeldet sein und eine Konsolensitzung ausführen, um das SFC-Hilfsprogramm verwenden zu können."
@@ -1088,12 +1086,7 @@ struct Sfc {
 
 #[async_trait::async_trait]
 impl CommandRunner for Sfc {
-    async fn run(
-        &self,
-        program: &str,
-        args: &[&str],
-        _: Duration,
-    ) -> Result<CmdOutput, String> {
+    async fn run(&self, program: &str, args: &[&str], _: Duration) -> Result<CmdOutput, String> {
         Err(format!("not expected: {program} {args:?}"))
     }
 

@@ -299,7 +299,10 @@ async fn the_cbs_logs_system_integrity_reads_are_kept_when_nothing_holds_them() 
         "Windows/Logs/CBS/CbsPersist_20261008190827.log",
         reportable_payload(),
     );
-    let archive = td.write_file("Windows/Logs/CBS/CbsPersist_20261005062713.cab", [0u8; 2048]);
+    let archive = td.write_file(
+        "Windows/Logs/CBS/CbsPersist_20261005062713.cab",
+        [0u8; 2048],
+    );
 
     assert_eq!(
         scan_log_dir_files(&td.join("Windows/Logs/CBS")),
@@ -598,8 +601,7 @@ async fn a_used_or_old_scan_count_is_counted_again() {
 
     let td = TempDir::new("winsxs_count_old");
     let runner = mock();
-    let module =
-        sandboxed(&td, Arc::new(runner.clone())).with_scan_count_max_age(Duration::ZERO);
+    let module = sandboxed(&td, Arc::new(runner.clone())).with_scan_count_max_age(Duration::ZERO);
     module.scan(None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
     module.repair("sys_clean_winsxs", None).await.unwrap();
@@ -787,10 +789,7 @@ async fn the_analysis_is_read_while_a_restart_is_pending() {
     );
 }
 
-async fn store_steps(
-    mock: MockCommandRunner,
-    dir: &str,
-) -> (Vec<Issue>, Vec<String>, Vec<String>) {
+async fn store_steps(mock: MockCommandRunner, dir: &str) -> (Vec<Issue>, Vec<String>, Vec<String>) {
     let td = TempDir::new(dir);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ModuleProgress>(1024);
     let module = sandboxed(&td, Arc::new(mock));
@@ -996,10 +995,9 @@ async fn only_a_finished_analysis_is_remembered() {
         steps.push(p.current_step);
     }
     assert!(
-        steps
-            .iter()
-            .any(|s| s
-                == "Analysing the WinSxS component store (DISM, can take several minutes)..."),
+        steps.iter().any(
+            |s| s == "Analysing the WinSxS component store (DISM, can take several minutes)..."
+        ),
         "{steps:?}"
     );
     assert!(!note.exists());
@@ -1169,9 +1167,8 @@ fn every_drive_refusing_with_nothing_swept_is_a_failed_repair() {
 
 #[test]
 fn a_sweep_that_cleared_the_leftovers_rescues_a_refusing_shell() {
-    let report = RecycleBinReport::parse(
-        "DRIVE C ERR Das System kann die angegebene Datei nicht finden",
-    );
+    let report =
+        RecycleBinReport::parse("DRIVE C ERR Das System kann die angegebene Datei nicht finden");
     let swept = CleanStats {
         freed_bytes: 2607,
         deleted_files: 16,
@@ -1600,9 +1597,7 @@ fn inert_paths_discover_nothing_on_the_host() {
     assert!(discover_browser_cache_dirs(&paths.local_app_data, &paths.app_data).is_empty());
     assert!(discover_setup_log_dirs(&paths.sys_root).is_empty());
     assert!(discover_wer_and_dump_dirs(&paths.local_app_data, &paths.prog_data).is_empty());
-    assert!(
-        discover_shader_and_cert_dirs(&paths.local_app_data, &paths.user_profile).is_empty()
-    );
+    assert!(discover_shader_and_cert_dirs(&paths.local_app_data, &paths.user_profile).is_empty());
     assert!(discover_system_temp_dirs(&paths.sys_root).is_empty());
     assert!(paths.recycle_bins.is_empty());
     assert_eq!(paths.data_dir, None);

@@ -48,8 +48,7 @@ const STORE_HEALTH_NOT_CHECKED: &str =
     "The component store was not checked for damage: DISM gave no answer.";
 const VSS_NOT_CHECKED: &str =
     "Volume Shadow Copy was not checked: Windows did not say how the service starts.";
-const CBS_LOG_NOT_CHECKED: &str =
-    "System files (SFC) were not checked: CBS.log could not be read.";
+const CBS_LOG_NOT_CHECKED: &str = "System files (SFC) were not checked: CBS.log could not be read.";
 const RECOVERY_NOT_CHECKED: &str =
     "The recovery environment was not checked: its settings file could not be read.";
 const WMI_NOT_CHECKED: &str = "WMI was not checked: Windows did not answer the probe.";

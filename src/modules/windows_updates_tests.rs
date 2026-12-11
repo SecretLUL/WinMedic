@@ -60,7 +60,10 @@ async fn test_windows_updates_detects_disabled_service() {
         .find(|i| i.id == "wu_svc_disabled_wuauserv")
         .unwrap();
     assert!(
-        !disabled_wu.fix_steps.iter().any(|s| s.contains("net start")),
+        !disabled_wu
+            .fix_steps
+            .iter()
+            .any(|s| s.contains("net start")),
         "auto_restart_services is false: {:?}",
         disabled_wu.fix_steps
     );
@@ -270,8 +273,7 @@ async fn a_repair_run_does_not_count_the_pending_restart() {
 #[test]
 fn reading_the_registry_agrees_with_the_verdict() {
     let signals = read_reboot_signals();
-    let expected =
-        signals.cbs_pending_entries.is_some_and(|n| n > 0) || signals.wu_reboot_required;
+    let expected = signals.cbs_pending_entries.is_some_and(|n| n > 0) || signals.wu_reboot_required;
     assert_eq!(pending_reboot_reason(&signals).is_some(), expected);
 }
 

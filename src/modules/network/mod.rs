@@ -1112,7 +1112,14 @@ impl DiagnosticModule for NetworkModule {
             }
         }
 
-        send_progress(&progress_tx, self.id(), 100, "Network diagnostics complete", None).await;
+        send_progress(
+            &progress_tx,
+            self.id(),
+            100,
+            "Network diagnostics complete",
+            None,
+        )
+        .await;
 
         Ok(issues)
     }
