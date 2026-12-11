@@ -31,6 +31,8 @@
 //! ([`sweep_leftovers_beside_current_exe`]). A file still named after its
 //! release takes the new release's name on the way ([`install_target`]).
 
+use crate::utils::acl::{self, Part};
+use crate::utils::admin;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
 use crate::utils::updater::{
     CURL_NO_CONFIG, GITHUB_RELEASE_DOWNLOAD_PREFIX, GITHUB_USER_AGENT, MAX_UPDATE_BYTES, SemVer,
@@ -38,12 +40,15 @@ use crate::utils::updater::{
 };
 
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::fs;
 use std::future::Future;
-use std::io::Read;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -274,6 +279,14 @@ pub async fn curl_download(
         )));
     };
 
+    // Refuse to overwrite or remove a symlink/reparse point planted at `dest`.
+    if is_reparse_point(&request.dest) {
+        return Err(UpdateFailure::Verification(format!(
+            "refused to download into a link or junction at {}",
+            request.dest.display()
+        )));
+    }
+
     // A partial file from an abandoned attempt would otherwise be hashed as
     // though curl had just written it.
     let _ = fs::remove_file(&request.dest);
@@ -283,6 +296,9 @@ pub async fn curl_download(
     let user_agent = format!("User-Agent: {}", GITHUB_USER_AGENT);
     let args = [
         CURL_NO_CONFIG,
+        // Disable URL globbing (`{...}` / `[...]`) so release URLs are always
+        // fetched verbatim as a single URL.
+        "-g",
         // Silent, but still report transport errors, and treat an HTTP error
         // as a failure instead of writing the error page to disk as if it were
         // the binary.
@@ -303,6 +319,7 @@ pub async fn curl_download(
         &user_agent,
         "-o",
         dest,
+        "--",
         &request.url,
     ];
 
@@ -349,17 +366,23 @@ pub struct InstallPlan {
 
 impl InstallPlan {
     /// Target the running executable.
+    ///
+    /// Canonicalizes the executable path so a WinGet link
+    /// (`...\WinGet\Links\winmedic.exe`) resolves to its package binary under
+    /// `...\WinGet\Packages\...\winmedic.exe`, allowing WinGet detection and
+    /// in-place replacement of the actual binary instead of the link.
     pub fn for_current_exe(
         download: UpdateDownload,
         tag: &str,
         timeout: Duration,
     ) -> Result<Self, UpdateFailure> {
-        let exe = std::env::current_exe().map_err(|e| {
+        let raw = std::env::current_exe().map_err(|e| {
             UpdateFailure::Environment(format!(
                 "could not work out where WinMedic is installed: {}",
                 e
             ))
         })?;
+        let exe = canonicalize_install_exe(&raw);
         Ok(Self {
             download,
             exe,
@@ -367,6 +390,13 @@ impl InstallPlan {
             timeout,
         })
     }
+}
+
+/// Resolve symlinks/junctions on `exe` and strip any `\\?\` verbatim prefix.
+fn canonicalize_install_exe(exe: &Path) -> PathBuf {
+    std::fs::canonicalize(exe)
+        .map(|resolved| acl::plain(&resolved))
+        .unwrap_or_else(|_| exe.to_path_buf())
 }
 
 /// A completed update.
@@ -396,21 +426,97 @@ pub async fn install(
     plan: &InstallPlan,
     progress: Option<&UnboundedSender<InstallProgress>>,
 ) -> Result<InstalledUpdate, UpdateFailure> {
-    let staged = sibling(&plan.exe, STAGING_INFIX, &plan.tag)?;
+    let (staged, manifest) = prepare_staging_paths(plan)?;
     let retired = sibling(&plan.exe, RETIRED_INFIX, &plan.tag)?;
-    let manifest = with_suffix(&staged, ".sha256");
 
     let result =
         stage_verify_and_swap(fetch, runner, plan, &staged, &manifest, &retired, progress).await;
 
-    // The manifest has served its purpose either way. A staged file that never
-    // made it into place is a *rejected* binary sitting next to the one the user
-    // runs, which is the last thing to leave lying around.
+    // The staged file and manifest have served their purpose either way:
+    // bytes are streamed from the locked staging handle into the target on
+    // success, and rejected downloads must never survive on disk.
     let _ = fs::remove_file(&manifest);
-    if result.is_err() {
-        let _ = fs::remove_file(&staged);
-    }
+    let _ = fs::remove_file(&staged);
     result
+}
+
+/// Choose unpredictable staging paths for the binary and its checksum manifest.
+///
+/// When running elevated, staging happens inside an admin-only directory
+/// (`%ProgramData%\WinMedic\staging`) whose ACL is verified on an open
+/// non-following handle so no medium-integrity process can plant symlinks or
+/// tamper with files during download. When running unelevated (e.g. unit
+/// tests), a unique random sibling path beside `plan.exe` is used instead.
+fn prepare_staging_paths(plan: &InstallPlan) -> Result<(PathBuf, PathBuf), UpdateFailure> {
+    let nonce = random_nonce();
+    let tag = tag_slug(&plan.tag);
+
+    #[cfg(windows)]
+    if admin::is_admin() {
+        let dir = ensure_admin_staging_dir()?;
+        let staged = dir.join(format!("winmedic-{tag}-{nonce}.new"));
+        let manifest = with_suffix(&staged, ".sha256");
+        return Ok((staged, manifest));
+    }
+
+    let staged = sibling(&plan.exe, STAGING_INFIX, &format!("{tag}-{nonce}"))?;
+    let manifest = with_suffix(&staged, ".sha256");
+    Ok((staged, manifest))
+}
+
+fn random_nonce() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(seq);
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(dur.as_nanos());
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+#[cfg(windows)]
+fn ensure_admin_staging_dir() -> Result<PathBuf, UpdateFailure> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let program_data = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let dir = program_data.join("WinMedic").join("staging");
+    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
+
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir)
+        .map_err(|e| {
+            UpdateFailure::Environment(format!(
+                "could not open staging folder {}: {e}",
+                dir.display()
+            ))
+        })?;
+    if is_handle_reparse_point(&handle) {
+        return Err(UpdateFailure::Verification(format!(
+            "staging folder {} is a link or junction",
+            dir.display()
+        )));
+    }
+    if let Some(who) = acl::who_else_can_change_file(&handle, Part::Store)
+        .map_err(UpdateFailure::Environment)?
+    {
+        return Err(UpdateFailure::Verification(format!(
+            "{who} can change the staging folder {}",
+            dir.display()
+        )));
+    }
+    Ok(dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,28 +546,12 @@ async fn stage_verify_and_swap(
     )
     .await?;
 
-    // curl's --max-filesize only fires when the server announced a length, so
-    // the size the download actually reached is checked here as well.
-    let downloaded = fs::metadata(staged)
-        .map_err(|e| {
-            UpdateFailure::Download(format!(
-                "the download produced no file at {}: {}",
-                staged.display(),
-                e
-            ))
-        })?
-        .len();
-    if downloaded == 0 {
-        return Err(UpdateFailure::Download(
-            "the download produced an empty file".to_string(),
-        ));
-    }
-    if downloaded > MAX_UPDATE_BYTES {
-        return Err(UpdateFailure::Download(format!(
-            "the download reached {} bytes, past the {} byte ceiling",
-            downloaded, MAX_UPDATE_BYTES
-        )));
-    }
+    // Open `staged` once with FILE_SHARE_READ + FILE_FLAG_OPEN_REPARSE_POINT
+    // and hold that handle locked across size validation, SHA256 hashing,
+    // Authenticode verification, and writing into the final target. No other
+    // process can modify, replace, or delete `staged` while this handle is
+    // open, closing the TOCTOU window during PowerShell verification.
+    let (mut held, downloaded) = open_staged_locked(staged)?;
     // All of it, whatever size the release stated: the bar is full now.
     report(
         progress,
@@ -483,9 +573,11 @@ async fn stage_verify_and_swap(
 
     step(progress, "Verifying the SHA256 checksum...");
     let expected = read_checksum_manifest(manifest, &plan.download.binary_name)?;
-    let sha256 = verify_staged(staged, &expected)?;
+    let sha256 = verify_held(&mut held, &expected)?;
 
     step(progress, "Checking the Authenticode signature...");
+    // `held` stays open (FILE_SHARE_READ only), so PowerShell can read the
+    // exact verified bytes while nothing else can alter or swap them.
     let signature = authenticode_status(runner, staged, plan.timeout).await;
     if let SignatureStatus::Invalid(status) = &signature {
         return Err(UpdateFailure::Verification(format!(
@@ -497,7 +589,7 @@ async fn stage_verify_and_swap(
 
     step(progress, "Installing the new binary...");
     let target = install_target(&plan.exe, &plan.download.binary_name);
-    swap_in_place(&plan.exe, staged, retired, &target)?;
+    install_from_held(&plan.exe, &mut held, retired, &target)?;
 
     Ok(InstalledUpdate {
         installed: target,
@@ -506,6 +598,83 @@ async fn stage_verify_and_swap(
         sha256,
         signature,
     })
+}
+
+/// Open `staged` without following reparse points and lock it against
+/// concurrent writes, renames, or deletions (`FILE_SHARE_READ` only).
+fn open_staged_locked(staged: &Path) -> Result<(fs::File, u64), UpdateFailure> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(staged).map_err(|e| {
+        UpdateFailure::Download(format!(
+            "the download produced no readable file at {}: {}",
+            staged.display(),
+            e
+        ))
+    })?;
+    if is_handle_reparse_point(&file) {
+        return Err(UpdateFailure::Verification(format!(
+            "the staged download at {} is a link or junction",
+            staged.display()
+        )));
+    }
+    // curl's --max-filesize only fires when the server announced a length, so
+    // the size the download actually reached is checked on the locked handle.
+    let downloaded = file
+        .metadata()
+        .map_err(|e| {
+            UpdateFailure::Download(format!(
+                "the download metadata at {} could not be read: {}",
+                staged.display(),
+                e
+            ))
+        })?
+        .len();
+    if downloaded == 0 {
+        return Err(UpdateFailure::Download(
+            "the download produced an empty file".to_string(),
+        ));
+    }
+    if downloaded > MAX_UPDATE_BYTES {
+        return Err(UpdateFailure::Download(format!(
+            "the download reached {} bytes, past the {} byte ceiling",
+            downloaded, MAX_UPDATE_BYTES
+        )));
+    }
+    Ok((file, downloaded))
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+#[cfg(windows)]
+fn is_handle_reparse_point(file: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        // Fail closed if attributes cannot be read.
+        return true;
+    }
+    info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_handle_reparse_point(_file: &fs::File) -> bool {
+    false
 }
 
 /// Fetch `request`, reporting how much of it is on disk while it runs.
@@ -548,7 +717,28 @@ async fn fetch_reporting(
 
 /// Read the digest the release published for `binary_name`.
 pub fn read_checksum_manifest(manifest: &Path, binary_name: &str) -> Result<String, UpdateFailure> {
-    let size = fs::metadata(manifest)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(manifest).map_err(|e| {
+        UpdateFailure::Download(format!("the checksum file could not be read: {}", e))
+    })?;
+    if is_handle_reparse_point(&file) {
+        return Err(UpdateFailure::Verification(format!(
+            "the checksum file at {} is a link or junction",
+            manifest.display()
+        )));
+    }
+    let size = file
+        .metadata()
         .map_err(|e| {
             UpdateFailure::Download(format!("the checksum file could not be read: {}", e))
         })?
@@ -560,7 +750,8 @@ pub fn read_checksum_manifest(manifest: &Path, binary_name: &str) -> Result<Stri
         )));
     }
 
-    let content = fs::read_to_string(manifest).map_err(|e| {
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(|e| {
         UpdateFailure::Download(format!("the checksum file could not be read: {}", e))
     })?;
 
@@ -576,6 +767,27 @@ pub fn verify_staged(staged: &Path, expected_hex: &str) -> Result<String, Update
         ))
     })?;
 
+    check_digest(&actual, expected_hex)
+}
+
+/// Hash the already-locked staging handle and verify it against `expected_hex`.
+fn verify_held(held: &mut fs::File, expected_hex: &str) -> Result<String, UpdateFailure> {
+    held.seek(SeekFrom::Start(0)).map_err(|e| {
+        UpdateFailure::Verification(format!(
+            "the download could not be rewound for hashing: {}",
+            e
+        ))
+    })?;
+    let actual = sha256_reader(held).map_err(|e| {
+        UpdateFailure::Verification(format!(
+            "the download could not be read back for hashing: {}",
+            e
+        ))
+    })?;
+    check_digest(&actual, expected_hex)
+}
+
+fn check_digest(actual: &str, expected_hex: &str) -> Result<String, UpdateFailure> {
     if !actual.eq_ignore_ascii_case(expected_hex) {
         return Err(UpdateFailure::Verification(format!(
             "SHA256 mismatch - the release publishes {}, the download hashes to {}",
@@ -583,17 +795,21 @@ pub fn verify_staged(staged: &Path, expected_hex: &str) -> Result<String, Update
             actual
         )));
     }
-    Ok(actual)
+    Ok(actual.to_string())
 }
 
 /// SHA256 of a file, streamed so a whole binary never lands in memory at once.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
+    sha256_reader(&mut file)
+}
+
+fn sha256_reader(reader: &mut impl Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
 
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -699,12 +915,28 @@ pub fn swap_in_place(
     retired: &Path,
     target: &Path,
 ) -> Result<(), UpdateFailure> {
+    if is_reparse_point(staged) || is_reparse_point(retired) || is_reparse_point(target) {
+        return Err(UpdateFailure::Verification(
+            "refused to install through a link or junction".to_string(),
+        ));
+    }
+
     // A retired binary from an earlier update in this same session is still
     // mapped and cannot be removed; the rename below would then fail. Sweeping
     // it first costs nothing and covers the case where it *is* removable.
     let _ = fs::remove_file(retired);
 
-    fs::rename(exe, retired).map_err(|e| {
+    swap_in_place_with(exe, staged, retired, target, |from, to| fs::rename(from, to))
+}
+
+fn swap_in_place_with(
+    exe: &Path,
+    staged: &Path,
+    retired: &Path,
+    target: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), UpdateFailure> {
+    rename(exe, retired).map_err(|e| {
         UpdateFailure::Install(format!(
             "could not move the running binary aside to {}: {}",
             retired.display(),
@@ -712,8 +944,8 @@ pub fn swap_in_place(
         ))
     })?;
 
-    if let Err(e) = fs::rename(staged, target) {
-        let recovery = match fs::rename(retired, exe) {
+    if let Err(e) = rename(staged, target) {
+        let recovery = match rename(retired, exe) {
             Ok(()) => "the installed version was put back and is unchanged".to_string(),
             Err(restore_err) => format!(
                 "and it could not be put back ({}); the previous binary is at {}",
@@ -723,6 +955,72 @@ pub fn swap_in_place(
         };
         return Err(UpdateFailure::Install(format!(
             "could not move the verified download into place: {} - {}",
+            e, recovery
+        )));
+    }
+
+    Ok(())
+}
+
+/// Park `exe` at `retired` and stream the verified bytes directly from the
+/// locked `held` handle into a brand-new `target` file (`create_new` +
+/// `FILE_FLAG_OPEN_REPARSE_POINT`). Works across volumes (e.g. admin-only
+/// staging in `%ProgramData%` onto another drive) and never releases the
+/// staging lock before writing.
+fn install_from_held(
+    exe: &Path,
+    held: &mut fs::File,
+    retired: &Path,
+    target: &Path,
+) -> Result<(), UpdateFailure> {
+    if is_reparse_point(retired) || is_reparse_point(target) {
+        return Err(UpdateFailure::Verification(
+            "refused to install through a link or junction".to_string(),
+        ));
+    }
+    held.seek(SeekFrom::Start(0)).map_err(|e| {
+        UpdateFailure::Install(format!("could not rewind verified download: {}", e))
+    })?;
+
+    let _ = fs::remove_file(retired);
+    fs::rename(exe, retired).map_err(|e| {
+        UpdateFailure::Install(format!(
+            "could not move the running binary aside to {}: {}",
+            retired.display(),
+            e
+        ))
+    })?;
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            };
+            opts.share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut dest = opts.open(target)?;
+        std::io::copy(held, &mut dest)?;
+        dest.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(target);
+        let recovery = match fs::rename(retired, exe) {
+            Ok(()) => "the installed version was put back and is unchanged".to_string(),
+            Err(restore_err) => format!(
+                "and it could not be put back ({}); the previous binary is at {}",
+                restore_err,
+                retired.display()
+            ),
+        };
+        return Err(UpdateFailure::Install(format!(
+            "could not write the verified download into place: {} - {}",
             e, recovery
         )));
     }
@@ -830,11 +1128,21 @@ fn delete_retired(exe: &Path, attempts: u32, interval: Duration) -> bool {
     false
 }
 
+/// Why an elevated WinMedic must not auto-relaunch `exe` without a UAC prompt,
+/// if anything: `exe` sits in a location a non-administrator can modify or
+/// redirect, so relaunching it with an inherited Administrator token would
+/// allow medium-to-high privilege escalation.
+fn relaunch_location_problem(exe: &Path) -> Option<String> {
+    acl::admin_only_problem(exe)
+}
+
 /// Start the binary an update installed, as the desktop window.
 ///
 /// No arguments: the user asked for the update from the window, so the window
-/// is what comes back. It inherits this process's Administrator token, so the
-/// new version starts without a second UAC prompt.
+/// is what comes back. When running elevated, WinMedic only auto-relaunches if
+/// the target sits in an admin-only location (e.g. Program Files); otherwise
+/// the user is told to start the updated binary themselves rather than
+/// silently inheriting the Administrator token from a user-writable folder.
 ///
 /// `CREATE_NO_WINDOW` because this process has already given its console back
 /// (see [`crate::utils::console`]): a plain spawn would open a console window
@@ -842,6 +1150,14 @@ fn delete_retired(exe: &Path, attempts: u32, interval: Duration) -> bool {
 /// stdio for the same reason: there is none to pass on.
 pub fn start_installed(exe: &Path) -> Result<(), String> {
     use std::process::Stdio;
+
+    if admin::is_admin()
+        && let Some(problem) = relaunch_location_problem(exe)
+    {
+        return Err(format!(
+            "refusing to auto-relaunch elevated from a non-admin location: {problem}"
+        ));
+    }
 
     let mut cmd = std::process::Command::new(exe);
     cmd.stdin(Stdio::null())
@@ -1430,6 +1746,7 @@ mod tests {
         let cmd = &executed[0];
         // First, or curl has read the user's .curlrc by then.
         assert!(cmd.starts_with("curl.exe -q "), "{}", cmd);
+        assert!(cmd.contains(" -g "), "{}", cmd);
         assert!(cmd.contains("-sSf"), "{}", cmd);
         assert!(cmd.contains("--proto =https"), "{}", cmd);
         // Without this a redirect could drop the transfer onto plain HTTP.
@@ -1437,6 +1754,11 @@ mod tests {
         assert!(cmd.contains("--max-filesize 1234"), "{}", cmd);
         assert!(cmd.contains("--max-time 30"), "{}", cmd);
         assert!(cmd.contains(dest.to_str().unwrap()), "{}", cmd);
+        assert!(
+            cmd.contains(&format!(" -- {}/winmedic-v9.9.9.exe", DOWNLOAD_BASE)),
+            "{}",
+            cmd
+        );
     }
 
     #[tokio::test]
@@ -1978,5 +2300,198 @@ mod tests {
                 .unwrap(),
             "wm.exe.new-v0.3.3.sha256"
         );
+    }
+
+    // --------------------------------------------------- H1 & failure paths
+
+    #[tokio::test]
+    async fn an_empty_staged_download_is_rejected() {
+        let dir = TempDir::new("install_empty");
+        fs::write(dir.path.join("winmedic.exe"), "old").unwrap();
+        let plan = plan_for(&dir, "empty");
+        serve(&plan.download.binary_url, b"");
+
+        let mock = MockCommandRunner::new();
+        let err = install(stub_fetcher(), &mock, &plan, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "DOWNLOAD");
+        assert!(err.reason().contains("empty"), "{}", err.reason());
+        assert_eq!(fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(), "old");
+        assert_eq!(dir.names(), vec!["winmedic.exe"]);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_staged_download_is_rejected() {
+        fn oversized_fetcher() -> Fetcher {
+            fn fetch(request: FetchRequest) -> FetchFuture {
+                Box::pin(async move {
+                    let file = fs::File::create(&request.dest)
+                        .map_err(|e| UpdateFailure::Download(e.to_string()))?;
+                    file.set_len(MAX_UPDATE_BYTES + 1)
+                        .map_err(|e| UpdateFailure::Download(e.to_string()))?;
+                    Ok(())
+                })
+            }
+            Fetcher::from_fn(fetch)
+        }
+
+        let dir = TempDir::new("install_oversized");
+        fs::write(dir.path.join("winmedic.exe"), "old").unwrap();
+        let plan = plan_for(&dir, "oversized");
+
+        let mock = MockCommandRunner::new();
+        let err = install(oversized_fetcher(), &mock, &plan, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "DOWNLOAD");
+        assert!(err.reason().contains("ceiling"), "{}", err.reason());
+        assert_eq!(fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(), "old");
+        assert_eq!(dir.names(), vec!["winmedic.exe"]);
+    }
+
+    #[tokio::test]
+    async fn valid_and_unknown_signatures_install_and_report_status() {
+        for (ps_out, expected) in [
+            (
+                "WINMEDIC_SIG:Valid|CN=WinMedic Publisher",
+                SignatureStatus::Valid("CN=WinMedic Publisher".to_string()),
+            ),
+            (
+                "WINMEDIC_SIG:UnknownError|",
+                SignatureStatus::Unknown("Get-AuthenticodeSignature returned 'UnknownError'".to_string()),
+            ),
+        ] {
+            let label = match &expected {
+                SignatureStatus::Valid(_) => "sig_valid",
+                _ => "sig_unknown",
+            };
+            let dir = TempDir::new(label);
+            fs::write(dir.path.join("winmedic.exe"), "old").unwrap();
+            let plan = plan_for(&dir, label);
+
+            let payload = b"new verified bytes";
+            serve(&plan.download.binary_url, payload);
+            let probe = dir.file("probe", "");
+            fs::write(&probe, payload).unwrap();
+            let digest = sha256_file(&probe).unwrap();
+            fs::remove_file(&probe).unwrap();
+            serve(
+                &plan.download.checksum_url,
+                format!("{}  {}\n", digest, plan.download.binary_name).as_bytes(),
+            );
+
+            let mock = MockCommandRunner::new();
+            mock.add_response("powershell", CmdOutput::ok(ps_out));
+
+            let installed = install(stub_fetcher(), &mock, &plan, None).await.unwrap();
+            assert_eq!(installed.signature, expected);
+            assert_eq!(
+                fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(),
+                "new verified bytes"
+            );
+        }
+    }
+
+    /// When moving `staged -> target` fails AND restoring `retired -> exe`
+    /// also fails, the error reports the recovery failure and tells the user
+    /// where `retired` is parked.
+    #[test]
+    fn double_rename_failure_reports_unrecovered_retired_path() {
+        let exe = Path::new(r"C:\Tools\winmedic.exe");
+        let staged = Path::new(r"C:\Tools\winmedic.exe.new-v1");
+        let retired = Path::new(r"C:\Tools\winmedic.exe.old-v1");
+
+        let mut step = 0usize;
+        let err = swap_in_place_with(exe, staged, retired, exe, |_from, _to| {
+            step += 1;
+            match step {
+                1 => Ok(()),
+                2 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "target locked",
+                )),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "restore blocked",
+                )),
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(err.kind(), "INSTALL");
+        assert!(
+            err.reason().contains("could not be put back"),
+            "{}",
+            err.reason()
+        );
+        assert!(
+            err.reason().contains(&retired.display().to_string()),
+            "{}",
+            err.reason()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_staged_locked_blocks_concurrent_writes_while_allowing_reads() {
+        let dir = TempDir::new("staged_lock");
+        let staged = dir.file("winmedic.exe.new-v1", "verified bytes");
+
+        let (mut held, size) = open_staged_locked(&staged).unwrap();
+        assert_eq!(size, 14);
+
+        // Another reader (such as PowerShell Authenticode check) can read it.
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "verified bytes");
+
+        // Any writer or deleter is blocked while the lock is held.
+        assert!(fs::OpenOptions::new().write(true).open(&staged).is_err());
+        assert!(fs::remove_file(&staged).is_err());
+
+        // Hashing through the held handle still succeeds.
+        let expected = sha256_file(&staged).unwrap();
+        assert_eq!(verify_held(&mut held, &expected).unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canonicalize_install_exe_detects_winget_through_junction() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let dir = TempDir::new("winget_canon");
+        let pkg_dir = dir
+            .path
+            .join(r"WinGet\Packages\SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let pkg_exe = pkg_dir.join("winmedic.exe");
+        fs::write(&pkg_exe, "bin").unwrap();
+
+        let link_dir = dir.path.join(r"WinGet\Links");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&pkg_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let via_link = link_dir.join("winmedic.exe");
+        assert!(!is_winget_install(&via_link));
+        let canonical = canonicalize_install_exe(&via_link);
+        assert!(
+            is_winget_install(&canonical),
+            "canonical path {} should be detected as WinGet",
+            canonical.display()
+        );
+        let _ = fs::remove_dir(&link_dir);
+    }
+
+    #[test]
+    fn relaunch_location_problem_rejects_user_writable_temp_file() {
+        let dir = TempDir::new("relaunch_acl");
+        let exe = dir.file("winmedic.exe", "MZ");
+        assert!(relaunch_location_problem(&exe).is_some());
     }
 }
