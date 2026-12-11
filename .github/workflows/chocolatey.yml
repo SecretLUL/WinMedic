@@ -51,7 +51,7 @@ jobs:
     # choco pack needs Windows, and the Windows image comes with Chocolatey.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Decide whether this release goes to Chocolatey
         id: gate
@@ -131,7 +131,7 @@ jobs:
             Write-Host "::error::choco push failed with exit code $LASTEXITCODE. A version Chocolatey already has cannot be pushed again unless moderation sent it back."
             exit $LASTEXITCODE
           }
-          $version = $env:TAG.TrimStart('v')
+          $version = $env:TAG.TrimStart('v', 'V')
           @(
             "### ``$env:TAG`` pushed to Chocolatey"
             ''
