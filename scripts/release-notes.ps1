@@ -1,15 +1,15 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Write the release notes of a version with Claude, from what changed since
+    Write the release notes of a version with Gemini, from what changed since
     the version before.
 
 .DESCRIPTION
     The release workflow runs this when no hand-written
-    docs/release-notes/<tag>.md exists. Claude gets the commit messages and the
+    docs/release-notes/<tag>.md exists. Gemini gets the commit messages and the
     merged pull requests since the previous tag, and two notes that were
     written by hand as the style to follow. The title and the changelog link
-    are added here, not by Claude: both are facts this script knows.
+    are added here, not by Gemini: both are facts this script knows.
 
         ./scripts/release-notes.ps1 -Tag v0.18.1 -OutFile notes.md
         ./scripts/release-notes.ps1 -Tag v0.18.1 -ShowRequest   # calls nothing, costs nothing
@@ -17,15 +17,8 @@
     A release counts from the release before it, a pre-release from the tag
     before it, whichever kind that is.
 
-    It signs in with the first of these it finds:
-
-      1. ANTHROPIC_AUTH_TOKEN, an access token that already exists.
-      2. GitHub's OIDC token, exchanged for a short-lived access token
-         (Workload Identity Federation). That is what the workflow uses, so no
-         key is stored anywhere. Needs ANTHROPIC_FEDERATION_RULE_ID,
-         ANTHROPIC_ORGANIZATION_ID and ANTHROPIC_SERVICE_ACCOUNT_ID; a rule that
-         covers several workspaces also ANTHROPIC_WORKSPACE_ID.
-      3. ANTHROPIC_API_KEY, for a run by hand.
+    It authenticates with GEMINI_API_KEY against the Gemini Interactions API
+    (v1) using the x-goog-api-key header.
 
     Whatever goes wrong, it throws. The caller decides what a release without
     these notes falls back to.
@@ -44,13 +37,17 @@
     The commit the release is built from.
 
 .PARAMETER Model
-    The Claude model that writes.
+    The Gemini model that writes. Defaults to `gemini-4-neon`.
+
+.PARAMETER ThinkingLevel
+    The thinking effort passed in `generation_config.thinking_level`. Defaults
+    to `high`.
 
 .PARAMETER ApiBase
     The API root. Only a test points it anywhere else.
 
 .PARAMETER ShowRequest
-    Print what would be sent to Claude and stop, without signing in.
+    Print what would be sent to Gemini and stop, without signing in.
 #>
 [CmdletBinding()]
 param(
@@ -63,9 +60,11 @@ param(
 
     [string] $Head = 'HEAD',
 
-    [string] $Model = 'claude-opus-5-5',
+    [string] $Model = 'gemini-4-neon',
 
-    [string] $ApiBase = 'https://api.anthropic.com',
+    [string] $ThinkingLevel = 'high',
+
+    [string] $ApiBase = 'https://generativelanguage.googleapis.com',
 
     [switch] $ShowRequest
 )
@@ -120,6 +119,7 @@ $commits = @($log -split [regex]::Escape($separator) |
         Where-Object { $_ -and $_ -notmatch '^chore\(release\)' })
 
 $merges = @(git -C $root log --merges '--format=%s' "$start..$Head")
+if ($LASTEXITCODE) { throw 'Could not read the merge commits.' }
 $numbers = @($merges | ForEach-Object { if ($_ -match '^Merge pull request #(\d+)') { [int]$Matches[1] } } | Sort-Object -Unique)
 
 $pulls = @()
@@ -138,7 +138,7 @@ if (-not $commits -and -not $pulls) { throw "Nothing changed between $($previous
 
 # --- The style to follow -----------------------------------------------------
 
-# Without the title and the changelog link, which Claude is not asked for.
+# Without the title and the changelog link, which Gemini is not asked for.
 function Get-NotesBody([string] $Path) {
     $text = (Get-Content -Raw -LiteralPath $Path) -replace "`r`n", "`n"
     $text = $text -replace '\A# [^\n]*\n', ''
@@ -209,91 +209,62 @@ if ($commits) {
 $parts += "Write the notes of $Tag."
 
 $request = [ordered]@{
-    model         = $Model
-    max_tokens    = 16000
-    system        = $system
-    output_config = @{ effort = 'medium' }
-    # A request a safety classifier declines is answered by another model
-    # instead of coming back empty.
-    fallbacks     = 'default'
-    messages      = @(@{ role = 'user'; content = ($parts -join "`n`n") })
+    model              = $Model
+    system_instruction = $system
+    input              = ($parts -join "`n`n")
+    store              = $false
+    generation_config  = [ordered]@{
+        thinking_level = $ThinkingLevel
+    }
 }
 
 Write-Host "$Tag counts from $($previous.Name): $($commits.Count) commits, $($pulls.Count) pull requests." -ForegroundColor DarkGray
 
 if ($ShowRequest) {
-    $request.system
+    $request.system_instruction
     ''
-    $request.messages[0].content
+    $request.input
     return
 }
 
 # --- Signing in --------------------------------------------------------------
 
-function Get-AccessHeaders {
-    if ($env:ANTHROPIC_AUTH_TOKEN) {
-        return @{ authorization = "Bearer $env:ANTHROPIC_AUTH_TOKEN" }
-    }
-
-    if ($env:ACTIONS_ID_TOKEN_REQUEST_URL -and $env:ANTHROPIC_FEDERATION_RULE_ID) {
-        foreach ($name in 'ANTHROPIC_ORGANIZATION_ID', 'ANTHROPIC_SERVICE_ACCOUNT_ID') {
-            if (-not (Get-Item "env:$name" -ErrorAction Ignore)) { throw "$name is not set." }
-        }
-        # GitHub signs who is asking: this repository, this workflow, this
-        # branch. The token lives for about five minutes.
-        $identity = (Invoke-RestMethod -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" `
-                -Headers @{ Authorization = "Bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" }).value
-        if (-not $identity) { throw 'GitHub issued no OIDC token.' }
-
-        $exchange = [ordered]@{
-            grant_type         = 'urn:ietf:params:oauth:grant-type:jwt-bearer'
-            assertion          = $identity
-            federation_rule_id = $env:ANTHROPIC_FEDERATION_RULE_ID
-            organization_id    = $env:ANTHROPIC_ORGANIZATION_ID
-            service_account_id = $env:ANTHROPIC_SERVICE_ACCOUNT_ID
-        }
-        if ($env:ANTHROPIC_WORKSPACE_ID) { $exchange.workspace_id = $env:ANTHROPIC_WORKSPACE_ID }
-
-        try {
-            $token = Invoke-RestMethod -Method Post -Uri "$ApiBase/v1/oauth/token" -ContentType 'application/json' `
-                -Body ($exchange | ConvertTo-Json -Compress)
-        } catch {
-            # The answer is the same "Authentication failed" whatever was wrong.
-            throw "Claude did not accept GitHub's identity: $($_.Exception.Message) Why is on https://platform.claude.com/settings/workload-identity-federation?tab=history"
-        }
-        if (-not $token.access_token) { throw 'The token exchange returned no access token.' }
-        return @{ authorization = "Bearer $($token.access_token)" }
-    }
-
-    if ($env:ANTHROPIC_API_KEY) {
-        return @{ 'x-api-key' = $env:ANTHROPIC_API_KEY }
-    }
-
-    throw 'Nothing to sign in with: no ANTHROPIC_AUTH_TOKEN, no GitHub OIDC token with ANTHROPIC_FEDERATION_RULE_ID, no ANTHROPIC_API_KEY.'
+if (-not $env:GEMINI_API_KEY) {
+    throw 'No Gemini API key: set GEMINI_API_KEY.'
 }
 
-$headers = Get-AccessHeaders
-$headers['anthropic-version'] = '2026-10-21'
-$headers['anthropic-beta'] = 'server-side-fallback-2026-07-01'
+$headers = @{
+    'x-goog-api-key' = $env:GEMINI_API_KEY
+}
 
 # --- Writing -----------------------------------------------------------------
 
 $body = [System.Text.Encoding]::UTF8.GetBytes(($request | ConvertTo-Json -Depth 8 -Compress))
 try {
-    $response = Invoke-RestMethod -Method Post -Uri "$ApiBase/v1/messages" -Headers $headers `
+    $response = Invoke-RestMethod -Method Post -Uri "$ApiBase/v1/interactions" -Headers $headers `
         -ContentType 'application/json; charset=utf-8' -Body $body -TimeoutSec 300 `
         -MaximumRetryCount 1 -RetryIntervalSec 10
 } catch {
     $detail = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
-    throw "The Claude API call failed: $detail"
+    throw "The Gemini API call failed: $detail"
 }
 
-# Before the text: a reply that was declined or cut short is not notes.
-if ($response.stop_reason -ne 'end_turn') {
-    throw "Claude stopped with '$($response.stop_reason)' instead of finishing the notes."
+# Before the text: a reply that did not complete is not notes.
+$status = if ($response.PSObject.Properties['status']) { $response.status } else { '' }
+if ($status -ne 'completed') {
+    throw "Gemini stopped with '$status' instead of finishing the notes."
 }
-$text = (@($response.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join '').Trim()
-if (-not $text) { throw 'Claude returned no text.' }
+$steps = if ($response.PSObject.Properties['steps'] -and $response.steps) { @($response.steps) } else { @() }
+$text = (@(
+        $steps |
+            Where-Object { $_.PSObject.Properties['type'] -and $_.type -eq 'model_output' } |
+            ForEach-Object {
+                if ($_.PSObject.Properties['content'] -and $_.content) { @($_.content) }
+            } |
+            Where-Object { $_.PSObject.Properties['type'] -and $_.type -eq 'text' -and $_.PSObject.Properties['text'] } |
+            ForEach-Object { $_.text }
+    ) -join '').Trim()
+if (-not $text) { throw 'Gemini returned no text.' }
 
 # Asked not to write them; taken out all the same if they are there.
 $text = $text -replace '\A# [^\n]*\n+', ''
@@ -309,7 +280,22 @@ $notes = @(
     "**Full changelog**: https://github.com/$Repository/compare/$($previous.Name)...$Tag"
 ) -join "`n"
 
-Write-Host "Written by $($response.model): $($response.usage.input_tokens) tokens in, $($response.usage.output_tokens) out." -ForegroundColor DarkGray
+$usedModel = if ($response.PSObject.Properties['model'] -and $response.model) { $response.model } else { $Model }
+$usage = if ($response.PSObject.Properties['usage']) { $response.usage } else { $null }
+$usageParts = @()
+if ($usage) {
+    if ($usage.PSObject.Properties['total_input_tokens'] -and $null -ne $usage.total_input_tokens) {
+        $usageParts += "$($usage.total_input_tokens) tokens in"
+    }
+    if ($usage.PSObject.Properties['total_output_tokens'] -and $null -ne $usage.total_output_tokens) {
+        $usageParts += "$($usage.total_output_tokens) out"
+    }
+    if ($usage.PSObject.Properties['total_thought_tokens'] -and $null -ne $usage.total_thought_tokens) {
+        $usageParts += "$($usage.total_thought_tokens) thought"
+    }
+}
+$usageText = if ($usageParts) { ": $($usageParts -join ', ')" } else { '' }
+Write-Host "Written by $usedModel$usageText." -ForegroundColor DarkGray
 
 if ($OutFile) {
     Set-Content -LiteralPath $OutFile -Value $notes -Encoding utf8NoBOM

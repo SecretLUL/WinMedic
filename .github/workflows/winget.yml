@@ -163,7 +163,7 @@ jobs:
           REHEARSAL: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          version="${TAG#v}"
+          version="${TAG#[vV]}"
           fork="${REPO%%/*}/winget-pkgs"
           synced=true
           if [ "${REHEARSAL:-false}" = "true" ]; then

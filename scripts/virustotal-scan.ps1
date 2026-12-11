@@ -12,8 +12,9 @@
     vendor before users run into it.
 
     The verdict goes to the console and, in GitHub Actions, to the job summary.
-    Exit code 1 means at least one engine flags the file; an analysis that has
-    not finished in time is a warning, not a failure.
+    Exit code 1 means at least one engine flagged the file, the analysis did
+    not finish in time, or VirusTotal returned zero verdicts (an unscanned
+    binary never exits 0).
 
         ./scripts/virustotal-scan.ps1 target/release/winmedic.exe
 
@@ -55,11 +56,11 @@ if (-not $ApiKey) {
 }
 
 $headers = @{ 'x-apikey' = $ApiKey }
-$name = Split-Path $Path -Leaf
-$sha256 = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower()
+$name = Split-Path -LiteralPath $Path -Leaf
+$sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
 $report = "https://www.virustotal.com/gui/file/$sha256/detection"
 
-$upload = Invoke-RestMethod -Method Post -Uri "$ApiBase/files" -Headers $headers -Form @{ file = Get-Item $Path }
+$upload = Invoke-RestMethod -Method Post -Uri "$ApiBase/files" -Headers $headers -Form @{ file = Get-Item -LiteralPath $Path }
 $id = $upload.data.id
 Write-Host "Uploaded $name ($sha256), analysis $id"
 
@@ -78,12 +79,39 @@ for ($i = 0; $i -lt $MaxPolls; $i++) {
 }
 
 if (-not $attributes -or $attributes.status -ne 'completed') {
-    Write-Host "::warning::VirusTotal had not finished with $name after $($PollSeconds * $MaxPolls) s: $report"
-    exit 0
+    $timeoutSeconds = $PollSeconds * $MaxPolls
+    $summary = @(
+        "### VirusTotal: analysis timed out for $name"
+        ''
+        "VirusTotal did not complete scanning within $timeoutSeconds s. Refusing to treat an unscanned binary as clean."
+        ''
+        "[Report]($report)"
+    )
+    $summary | ForEach-Object { Write-Host $_ }
+    if ($env:GITHUB_STEP_SUMMARY) {
+        $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+    }
+    Write-Host "::error::VirusTotal had not finished with $name after $timeoutSeconds s: $report"
+    exit 1
 }
 
 $stats = $attributes.stats
 $verdicts = $stats.malicious + $stats.suspicious + $stats.undetected + $stats.harmless
+if ($verdicts -le 0) {
+    $summary = @(
+        "### VirusTotal: 0 engine verdicts for $name"
+        ''
+        'VirusTotal reported a completed analysis with zero engine verdicts. Refusing to treat an unscanned binary as clean.'
+        ''
+        "[Report]($report)"
+    )
+    $summary | ForEach-Object { Write-Host $_ }
+    if ($env:GITHUB_STEP_SUMMARY) {
+        $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+    }
+    Write-Host "::error::VirusTotal returned 0 engine verdicts for $name`: $report"
+    exit 1
+}
 $flagged = @(
     $attributes.results.PSObject.Properties.Value |
         Where-Object { $_.category -in 'malicious', 'suspicious' } |
