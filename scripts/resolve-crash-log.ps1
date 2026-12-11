@@ -86,11 +86,11 @@ $base = [uint64]0x140000000
 # SYMOPT_DEFERRED_LOADS: with it, no address of winmedic.exe resolved.
 [void][CrashLogSymbols]::SymSetOptions(0x2 -bor 0x10 -bor 0x200)
 $resolvedPdb = (Resolve-Path -LiteralPath $Pdb).Path
-$pdbLeaf = Split-Path -LiteralPath $resolvedPdb -Leaf
+$pdbLeaf = [System.IO.Path]::GetFileName($resolvedPdb)
 if ($pdbLeaf -ine 'winmedic.pdb') {
     Write-Warning "dbghelp searches the PDB directory for 'winmedic.pdb' (as embedded in winmedic.exe); '$pdbLeaf' will not be matched unless named 'winmedic.pdb'."
 }
-$pdbFolder = Split-Path -LiteralPath $resolvedPdb -Parent
+$pdbFolder = [System.IO.Path]::GetDirectoryName($resolvedPdb)
 if (-not [CrashLogSymbols]::SymInitializeW($session, $pdbFolder, $false)) {
     throw "dbghelp did not start: error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
 }
