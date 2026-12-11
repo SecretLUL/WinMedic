@@ -178,7 +178,7 @@ pub async fn send(
     if !receiver.url.starts_with("https://") {
         return Err("the receiver's address is not https".to_string());
     }
-    let seconds = timeout.as_secs().to_string();
+    let seconds = timeout.as_secs().max(1).to_string();
     let key = format!("App-Key: {}", receiver.app_key);
     let args = [
         CURL_NO_CONFIG,
@@ -234,15 +234,24 @@ const SENT_LOG_MAX_BYTES: u64 = 512 * 1024;
 pub fn record(dir: &Path, at: DateTime<Utc>, body: &str, outcome: &Result<(), String>) {
     use std::io::Write;
 
+    if !crate::utils::fs_stats::reached_without_link(dir) {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
     let path = dir.join(SENT_LOG);
-    let full = std::fs::metadata(&path).is_ok_and(|file| file.len() > SENT_LOG_MAX_BYTES);
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
+    if !crate::utils::fs_stats::reached_without_link(&path) {
+        return;
+    }
+    let full = std::fs::symlink_metadata(&path)
+        .is_ok_and(|file| !file.file_type().is_symlink() && file.len() > SENT_LOG_MAX_BYTES);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true)
         .append(!full)
         .write(true)
-        .truncate(full)
-        .open(&path)
-    else {
+        .truncate(full);
+    let Ok(mut file) = crate::utils::fs_stats::open_no_follow(&path, &mut opts) else {
         return;
     };
     let outcome = match outcome {
@@ -539,5 +548,29 @@ mod tests {
             "2026-11-17T12:00:00Z sent: [3]\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sub_second_timeout_clamps_curl_max_time_to_one_second() {
+        let mock = MockCommandRunner::new();
+        mock.add_response("curl.exe", CmdOutput::ok("{}\n200"));
+        send(&mock, &RECEIVER, "[]", Duration::from_millis(250))
+            .await
+            .unwrap();
+        let ran = mock.executed();
+        assert!(ran[0].contains("--max-time 1"), "{}", ran[0]);
+    }
+
+    #[test]
+    fn record_creates_missing_directory_automatically() {
+        let dir = std::env::temp_dir()
+            .join(format!("winmedic_usage_missing_{}", std::process::id()))
+            .join("nested");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+
+        record(&dir, noon(), "[1]", &Ok(()));
+        assert!(dir.join(SENT_LOG).exists());
+
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

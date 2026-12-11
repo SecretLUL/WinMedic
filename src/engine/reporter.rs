@@ -1,7 +1,7 @@
 use crate::engine::issue::{Issue, Severity};
 use crate::safety::audit::AuditEntry;
 use colored::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub struct DiagnosticReporter;
 
@@ -201,12 +201,13 @@ impl DiagnosticReporter {
                 Severity::Info => "[INFO]".cyan(),
             };
 
-            let status_str = if issue.is_fixed {
-                "[FIXED]".green().bold()
-            } else if issue.advice_only {
-                "[ADVICE]".white()
-            } else {
-                "[OPEN]".white()
+            let status_str = match Status::of(issue) {
+                Status::Fixed => "[FIXED]".green().bold(),
+                Status::NothingToRemove => "[NOTHING TO REMOVE]".green().bold(),
+                Status::Restart => "[RESTART]".yellow().bold(),
+                Status::Failed => "[FAILED]".red().bold(),
+                Status::Advice => "[ADVICE]".white(),
+                Status::Open => "[OPEN]".white(),
             };
 
             println!(
@@ -535,6 +536,8 @@ impl DiagnosticReporter {
                     "FAILED" => "<span class=\"badge badge-crit\">FAILED</span>",
                     "WARNING" => "<span class=\"badge badge-warn\">WARNING</span>",
                     "DRYRUN" => "<span class=\"badge badge-warn\">DRYRUN</span>",
+                    "CANCELLED" => "<span class=\"badge badge-warn\">CANCELLED</span>",
+                    "PARTIAL" => "<span class=\"badge badge-warn\">PARTIAL</span>",
                     _ => "<span class=\"badge badge-info\">INFO</span>",
                 };
                 rows.push_str(&format!(
@@ -951,11 +954,16 @@ impl DiagnosticReporter {
     /// ever logged on the PC (16,767 entries and 3.4 MB on the development
     /// machine) - a record of the machine nobody meant to pass on with it.
     pub fn audit_since(entries: &[AuditEntry], since: &str) -> Vec<AuditEntry> {
-        entries
+        // Entries arrive in append order from the log: once the first entry
+        // at or after `since` is reached, keep everything after it so entries
+        // written during an autumn DST fallback hour are never dropped.
+        match entries
             .iter()
-            .filter(|entry| entry.timestamp.as_str() >= since)
-            .cloned()
-            .collect()
+            .position(|entry| crate::safety::audit::timestamp_ge(&entry.timestamp, since))
+        {
+            Some(first) => entries[first..].to_vec(),
+            None => Vec::new(),
+        }
     }
 
     /// Save report to `path` detecting format by extension (`.html`, `.md`, `.json`).
@@ -995,14 +1003,7 @@ impl DiagnosticReporter {
             _ => Self::to_html(issues, health_score, audit_entries, archived, not_checked),
         };
 
-        let mut beside = path.as_os_str().to_owned();
-        beside.push(format!(".tmp-{}", std::process::id()));
-        let beside = PathBuf::from(beside);
-        std::fs::write(&beside, content)
-            .and_then(|()| std::fs::rename(&beside, path))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&beside);
-            })
+        crate::utils::fs_stats::write_atomic_no_follow(path, content.as_bytes())
     }
 }
 
@@ -1439,5 +1440,39 @@ mod tests {
         assert!(!outside.lines().any(|line| line.starts_with("# not")));
         assert!(outside.contains("| one two |"));
         assert_table_rows_keep_their_columns(&outside);
+    }
+
+    #[test]
+    fn html_report_renders_cancelled_and_partial_audit_badges() {
+        let mut cancelled = audit_entry("Background scan", "stopped");
+        cancelled.status = "CANCELLED".to_string();
+        let mut partial = audit_entry("Background scan", "1 failed");
+        partial.status = "PARTIAL".to_string();
+
+        let html = DiagnosticReporter::to_html(&[], 100, &[cancelled, partial], 0, &[]);
+        assert!(html.contains("<span class=\"badge badge-warn\">CANCELLED</span>"));
+        assert!(html.contains("<span class=\"badge badge-warn\">PARTIAL</span>"));
+    }
+
+    #[test]
+    fn audit_since_preserves_entries_across_dst_fallback_hour() {
+        let entry = |ts: &str| AuditEntry {
+            timestamp: ts.to_string(),
+            action_type: "FIX".to_string(),
+            module_id: "engine".to_string(),
+            title: ts.to_string(),
+            status: "SUCCESS".to_string(),
+            details: String::new(),
+        };
+        let history = [
+            entry("2026-10-25 02:50:00"),
+            entry("2026-10-25 02:58:00"),
+            // Clock fell back from 03:00 -> 02:00 during the same run.
+            entry("2026-10-25 02:05:00"),
+        ];
+        let run = DiagnosticReporter::audit_since(&history, "2026-10-25 02:55:00");
+        assert_eq!(run.len(), 2);
+        assert_eq!(run[0].timestamp, "2026-10-25 02:58:00");
+        assert_eq!(run[1].timestamp, "2026-10-25 02:05:00");
     }
 }

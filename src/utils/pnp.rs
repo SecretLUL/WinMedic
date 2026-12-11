@@ -33,40 +33,52 @@ pub struct PnpDevice {
 pub fn connected_devices() -> Result<Vec<PnpDevice>, String> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_Get_DevNode_Status, CR_SUCCESS, DIGCF_ALLCLASSES, DIGCF_PRESENT, DN_HAS_PROBLEM,
-        SP_DEVINFO_DATA, SPDRP_CLASS, SPDRP_DEVICEDESC, SPDRP_DRIVER, SPDRP_FRIENDLYNAME,
-        SPDRP_SERVICE, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-        SetupDiGetDeviceInstanceIdW,
+        HDEVINFO, SP_DEVINFO_DATA, SPDRP_CLASS, SPDRP_DEVICEDESC, SPDRP_DRIVER,
+        SPDRP_FRIENDLYNAME, SPDRP_SERVICE, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+        SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
     };
 
+    /// RAII guard for a SetupAPI `HDEVINFO` handle so it is destroyed even on
+    /// early return or unwind.
+    struct DeviceInfoSet(HDEVINFO);
+    impl Drop for DeviceInfoSet {
+        fn drop(&mut self) {
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+
     // SAFETY: every pointer handed to SetupAPI and CfgMgr32 points at a live
-    // local of the size the call is told; the device information set is
-    // destroyed exactly once, after the last use of it.
+    // local of the size the call is told; `DeviceInfoSet` destroys the handle
+    // exactly once on drop.
     unsafe {
-        let set = SetupDiGetClassDevsW(
+        let raw = SetupDiGetClassDevsW(
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null_mut(),
             DIGCF_ALLCLASSES | DIGCF_PRESENT,
         );
-        if set == -1 {
+        if raw == -1 {
             return Err(format!(
                 "Windows did not list its devices: {}",
                 std::io::Error::last_os_error()
             ));
         }
+        let set = DeviceInfoSet(raw);
 
         let mut devices = Vec::new();
         for index in 0.. {
             let mut info: SP_DEVINFO_DATA = std::mem::zeroed();
             info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
-            if SetupDiEnumDeviceInfo(set, index, &mut info) == 0 {
+            if SetupDiEnumDeviceInfo(set.0, index, &mut info) == 0 {
                 break;
             }
 
             // Device instance IDs are at most 200 characters.
             let mut id = [0u16; 256];
             if SetupDiGetDeviceInstanceIdW(
-                set,
+                set.0,
                 &info,
                 id.as_mut_ptr(),
                 id.len() as u32,
@@ -81,7 +93,7 @@ pub fn connected_devices() -> Result<Vec<PnpDevice>, String> {
                 == CR_SUCCESS
                 && status & DN_HAS_PROBLEM != 0;
 
-            let text = |property| registry_text(set, &info, property);
+            let text = |property| registry_text(set.0, &info, property);
             devices.push(PnpDevice {
                 problem: if has_problem { problem } else { 0 },
                 class: text(SPDRP_CLASS).unwrap_or_default(),
@@ -94,7 +106,6 @@ pub fn connected_devices() -> Result<Vec<PnpDevice>, String> {
             });
         }
 
-        SetupDiDestroyDeviceInfoList(set);
         Ok(devices)
     }
 }
