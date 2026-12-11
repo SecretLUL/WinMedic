@@ -56,7 +56,7 @@ if (-not $ApiKey) {
 }
 
 $headers = @{ 'x-apikey' = $ApiKey }
-$name = Split-Path -LiteralPath $Path -Leaf
+$name = [System.IO.Path]::GetFileName($Path)
 $sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
 $report = "https://www.virustotal.com/gui/file/$sha256/detection"
 
