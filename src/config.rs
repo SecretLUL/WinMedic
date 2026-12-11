@@ -191,6 +191,61 @@ impl SettingId {
     }
 }
 
+/// Preferred window color scheme.
+///
+/// `System` follows Windows' light/dark app theme; `Light` and `Dark` force
+/// the corresponding Fluent Petrol/Teal palette.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    /// All supported preferences in UI display order.
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    /// Human-readable label shown in Settings.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// Zero-based index matching [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    /// Resolve a zero-based index back to a [`ThemePreference`].
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::System),
+            1 => Some(Self::Light),
+            2 => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    /// Next preference in display order, wrapping around.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
+
 /// Persistent user configuration.
 ///
 /// Every field is `#[serde(default)]` so that config files written by older or
@@ -233,6 +288,8 @@ pub struct AppConfig {
     /// written before the question existed, and one of a user who was never
     /// asked, load as off.
     pub share_usage_data: bool,
+    /// Preferred window color scheme (`system`, `light`, `dark`).
+    pub theme: ThemePreference,
 }
 
 impl Default for AppConfig {
@@ -251,6 +308,7 @@ impl Default for AppConfig {
             archived_findings: Vec::new(),
             crashes_offered_until: None,
             share_usage_data: false,
+            theme: ThemePreference::System,
         }
     }
 }
@@ -802,6 +860,36 @@ mod tests {
         assert!(!cfg.verbose_logging);
         assert_eq!(cfg.max_event_log_hours, 24);
         assert_eq!(cfg.temp_clean_threshold_mb, 500);
+        assert_eq!(cfg.theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn theme_preference_defaults_and_round_trips_through_disk() {
+        assert_eq!(ThemePreference::default(), ThemePreference::System);
+
+        // Config written before `theme` existed loads as `System`.
+        let older: AppConfig = serde_json::from_str(r#"{"check_for_updates": true}"#).unwrap();
+        assert_eq!(older.theme, ThemePreference::System);
+
+        let dir = TempDir::new("theme");
+        for (index, pref) in ThemePreference::ALL.into_iter().enumerate() {
+            assert_eq!(pref.index(), index);
+            assert_eq!(ThemePreference::from_index(index), Some(pref));
+            assert!(!pref.label().is_empty());
+
+            let cfg = AppConfig {
+                theme: pref,
+                ..Default::default()
+            };
+            cfg.save_to(&dir.config()).unwrap();
+            let (loaded, status) = AppConfig::load_from(&dir.config());
+            assert_eq!(status, ConfigStatus::Loaded);
+            assert_eq!(loaded.theme, pref);
+        }
+        assert_eq!(ThemePreference::from_index(3), None);
+        assert_eq!(ThemePreference::System.next(), ThemePreference::Light);
+        assert_eq!(ThemePreference::Light.next(), ThemePreference::Dark);
+        assert_eq!(ThemePreference::Dark.next(), ThemePreference::System);
     }
 
     #[test]

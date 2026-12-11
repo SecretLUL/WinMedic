@@ -252,13 +252,12 @@ pub struct UpdateState {
 
 /// Anonymous usage reporting opt-in, preview, and session identifier.
 pub struct UsageState {
-    /// The question whether to share anonymous usage data
-    /// ([`super::usage`]), on screen: it takes the whole window after a
-    /// first start's introduction.
+    /// The compact `UsageConsent` modal on screen ([`super::usage`]).
     pub question: bool,
-    /// Set at a first start: leaving the introduction, read or skipped, then
-    /// asks the question, once.
-    pub ask_after_welcome: bool,
+    /// Checkbox state inside the `UsageConsent` modal. Starts `true` when the
+    /// modal opens, while `config.share_usage_data` remains `false` until the
+    /// user explicitly clicks `Continue`.
+    pub consent_checked: bool,
     /// Where usage reports go. `None` in a build without a receiver, which
     /// neither asks nor offers the setting nor sends.
     pub receiver: Option<crate::utils::usage_data::Receiver>,
@@ -283,9 +282,6 @@ pub struct UiOverlays {
     pub focus_search: bool,
     pub setting_input: Option<SettingInput>,
     pub show_help: bool,
-    /// The page of the introduction on screen ([`super::welcome`]), which
-    /// then takes the whole window.
-    pub welcome: Option<usize>,
     /// WinMedic's newest crash since the last start, in a banner until the
     /// user sends or dismisses it.
     pub crash_offer: Option<super::crash_offer::CrashOffer>,
@@ -373,25 +369,26 @@ impl App {
     }
 
     /// The app the window runs: the user's settings, their last scan and
-    /// their registry backups. A first start opens with the introduction.
+    /// their registry backups. A first start opens directly in Easy mode with
+    /// the compact usage-consent modal when a receiver is configured.
     pub fn from_disk() -> Self {
         let (config, config_status) = AppConfig::load_reporting();
         Self::opening(config, config_status, ScanState::load(), true)
     }
 
-    /// [`Self::build`], on the introduction when what was found on disk
-    /// makes this a first start.
+    /// [`Self::build`], opening the compact usage-consent modal once on a
+    /// first start (`ConfigStatus::Missing` and no saved scan) when a receiver
+    /// is configured.
     pub(super) fn opening(
         config: AppConfig,
         config_status: ConfigStatus,
         saved: Option<ScanState>,
         list_backups: bool,
     ) -> Self {
-        let first_start = super::welcome::is_first_start(&config_status, saved.is_some());
+        let first_start = config_status == ConfigStatus::Missing && saved.is_none();
         let mut app = Self::build(config, config_status, saved, list_backups);
-        if first_start {
-            app.overlays.welcome = Some(0);
-            app.usage.ask_after_welcome = true;
+        if first_start && app.offers_usage_data() {
+            app.open_usage_question();
         }
         app
     }
@@ -552,7 +549,7 @@ impl App {
             update: UpdateState::default(),
             usage: UsageState {
                 question: false,
-                ask_after_welcome: false,
+                consent_checked: true,
                 receiver: crate::utils::usage_data::RECEIVER,
                 preview: None,
                 last_report: None,
@@ -819,7 +816,6 @@ impl App {
             || self.overlays.crash_report.is_some()
             || self.overlays.setting_input.is_some()
             || self.overlays.show_help
-            || self.overlays.welcome.is_some()
             || self.usage.question
             || self.usage.preview.is_some()
     }
