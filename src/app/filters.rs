@@ -7,9 +7,25 @@
 use super::state::App;
 use crate::engine::issue::Severity;
 
+/// Allocation-free ASCII case-insensitive substring check with Unicode fallback.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        return h
+            .windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 impl App {
     /// Indices into `self.issues` that survive the active filters and search.
     pub fn filtered_issue_indices(&self) -> Vec<usize> {
+        let query_lower = (!self.search_query.is_empty()).then(|| self.search_query.to_lowercase());
         self.issues
             .iter()
             .enumerate()
@@ -26,20 +42,14 @@ impl App {
                 {
                     return false;
                 }
-                // Search query
-                if !self.search_query.is_empty() {
-                    let q = self.search_query.to_lowercase();
-                    let matches_title = issue.title.to_lowercase().contains(&q);
-                    let matches_desc = issue.description.to_lowercase().contains(&q);
-                    let matches_cat = issue.category.to_lowercase().contains(&q);
-                    let matches_mod = issue.module_id.to_lowercase().contains(&q);
-                    let matches_tech = issue.technical_details.to_lowercase().contains(&q);
-                    if !matches_title
-                        && !matches_desc
-                        && !matches_cat
-                        && !matches_mod
-                        && !matches_tech
-                    {
+                // Search query (lowercased once before iterating)
+                if let Some(ref q) = query_lower {
+                    let matched = contains_case_insensitive(&issue.title, q)
+                        || contains_case_insensitive(&issue.description, q)
+                        || contains_case_insensitive(&issue.category, q)
+                        || contains_case_insensitive(&issue.module_id, q)
+                        || contains_case_insensitive(&issue.technical_details, q);
+                    if !matched {
                         return false;
                     }
                 }

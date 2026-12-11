@@ -72,7 +72,10 @@ const PAGE_STEP: usize = 10;
 fn needs_advanced_mode(app: &App, code: Key) -> bool {
     let on_home = app.active_tab == TAB_HOME;
     match code {
-        Key::Char('a' | 'A' | 'n' | 'N' | 'd' | 'D') => true,
+        Key::Char('a' | 'A' | 'n' | 'N') => true,
+        // Never enable simulation in Easy mode, but allow turning it back off
+        // if it was left enabled after switching from Advanced mode.
+        Key::Char('d' | 'D') => !app.dry_run,
         Key::Char(
             ' ' | '/' | 'c' | 'C' | 'w' | 'W' | 'i' | 'I' | 'm' | 'M' | 'x' | 'X' | 'j' | 'k',
         )
@@ -137,26 +140,11 @@ pub fn handle_key(app: &mut App, code: Key) {
         return;
     }
 
-    // A pending setting numeric input modal captures typing until saved or cancelled.
-    if let Some(input) = app.setting_input.as_mut() {
-        match code {
-            Key::Char(c) if c.is_ascii_digit() => {
-                if input.buffer.len() < 10 {
-                    input.buffer.push(c);
-                    input.error_msg = None;
-                }
-            }
-            Key::Backspace => {
-                input.buffer.pop();
-                input.error_msg = None;
-            }
-            Key::Enter => {
-                app.submit_setting_input();
-            }
-            Key::Esc => {
-                app.cancel_setting_input();
-            }
-            _ => {}
+    // A pending setting numeric input modal owns its own TextEdit in the GUI;
+    // swallow shortcuts so keys cannot leak behind it, and let Esc cancel.
+    if app.setting_input.is_some() {
+        if code == Key::Esc {
+            app.cancel_setting_input();
         }
         return;
     }
@@ -216,9 +204,7 @@ pub fn handle_key(app: &mut App, code: Key) {
         // every finding, the ones that start unticked on purpose included,
         // and `n`, which also answers the dialogs Settings raises, unticked
         // them all: nothing on that page showed it, and it was saved.
-        Key::Char('a') | Key::Char('A') if app.active_tab == TAB_HOME => {
-            app.toggle_select_all_issues()
-        }
+        Key::Char('a') | Key::Char('A') if app.active_tab == TAB_HOME => app.select_all_issues(),
         Key::Char('n') | Key::Char('N') if app.active_tab == TAB_HOME => app.deselect_all_issues(),
 
         Key::Char('u') | Key::Char('U') => {
@@ -893,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_input_modal_captures_digits_and_submits_on_enter() {
+    fn setting_input_modal_swallows_shortcuts_and_cancels_on_esc() {
         let mut app = app();
         app.config.temp_clean_threshold_mb = 500;
         app.active_tab = TAB_SETTINGS;
@@ -904,36 +890,16 @@ mod tests {
         handle_key(&mut app, Key::Enter);
         assert!(app.setting_input.is_some());
 
-        // Backspace 3 times
-        handle_key(&mut app, Key::Backspace);
-        handle_key(&mut app, Key::Backspace);
-        handle_key(&mut app, Key::Backspace);
-        assert_eq!(app.setting_input.as_ref().unwrap().buffer, "");
-
-        // Type '8', '0', '0'
-        handle_key(&mut app, Key::Char('8'));
-        handle_key(&mut app, Key::Char('0'));
-        handle_key(&mut app, Key::Char('0'));
-        assert_eq!(app.setting_input.as_ref().unwrap().buffer, "800");
-
-        // Non-digits are ignored
-        handle_key(&mut app, Key::Char('a'));
+        // Shortcuts behind the modal are swallowed
         handle_key(&mut app, Key::Char('q'));
-        assert_eq!(app.setting_input.as_ref().unwrap().buffer, "800");
+        handle_key(&mut app, Key::Char('s'));
         assert!(!app.should_quit, "modal swallows 'q'");
-
-        // Enter submits and saves
-        handle_key(&mut app, Key::Enter);
-        assert!(app.setting_input.is_none());
-        assert_eq!(app.config.temp_clean_threshold_mb, 800);
+        assert!(!app.is_scanning, "modal swallows 's'");
 
         // Esc cancels without saving
-        handle_key(&mut app, Key::Enter);
-        assert!(app.setting_input.is_some());
-        handle_key(&mut app, Key::Char('9'));
         handle_key(&mut app, Key::Esc);
         assert!(app.setting_input.is_none());
-        assert_eq!(app.config.temp_clean_threshold_mb, 800);
+        assert_eq!(app.config.temp_clean_threshold_mb, 500);
     }
 
     #[test]

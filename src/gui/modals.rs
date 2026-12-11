@@ -72,12 +72,12 @@ fn confirm(ctx: &egui::Context, app: &mut App, arrived: f32) {
     // Cloned out of `app` before the closure, which needs `app` mutably in
     // order to answer the question the request is asking.
     let title = request.title();
-    let body = request.body();
     let confirm_label = request.confirm_label();
     let dismiss_label = request.dismiss_label();
     // Red like the button that asked, so the dialog does not make taking
     // WinMedic off the PC look like the step everyone takes.
     let removes = matches!(request, ConfirmRequest::Remove);
+    let body = app.confirm_body().unwrap_or_default();
 
     let mut confirmed = false;
     let mut dismissed = false;
