@@ -76,12 +76,17 @@ fn ps_list(isos: &[String]) -> String {
 /// - `IMAGE  <index>  <edition id>  <version>  <languages>  <file>`,
 /// - `FAILED  <iso or file>  <message>`.
 ///
+/// WIM XML fields (`EditionId`, `Version`, `Languages`) have control
+/// characters (`\r`, `\n`, `\t`, etc.) stripped before emitting so a crafted
+/// ISO cannot inject synthetic lines into stdout.
+///
 /// `Get-WindowsImage` needs elevation, as every repair does.
 pub fn find_script(isos: &[PathBuf]) -> String {
     let isos: Vec<String> = isos.iter().map(|p| p.display().to_string()).collect();
     format!(
-        r#"$os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-"WINDOWS`t$($os.EditionID)`t$($os.CurrentBuild)`t$($os.DisplayVersion)"
+        r#"$clean = {{ param($v) (([string]$v) -replace '[\r\n\t\x00-\x1F]', ' ').Trim() }}
+$os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+"WINDOWS`t$(& $clean $os.EditionID)`t$(& $clean $os.CurrentBuild)`t$(& $clean $os.DisplayVersion)"
 foreach ($iso in {isos}) {{
     try {{
         $image = Get-DiskImage -ImagePath $iso -ErrorAction Stop
@@ -90,7 +95,7 @@ foreach ($iso in {isos}) {{
             "MOUNTED`t$iso"
         }}
         "ISO`t$(($image | Get-Volume).DriveLetter)`t$iso"
-    }} catch {{ "FAILED`t$iso`t$($_.Exception.Message)" }}
+    }} catch {{ "FAILED`t$iso`t$(& $clean $_.Exception.Message)" }}
 }}
 foreach ($volume in Get-Volume) {{
     if (-not $volume.DriveLetter) {{ continue }}
@@ -100,9 +105,9 @@ foreach ($volume in Get-Volume) {{
         try {{
             foreach ($entry in Get-WindowsImage -ImagePath $file -ErrorAction Stop) {{
                 $image = Get-WindowsImage -ImagePath $file -Index $entry.ImageIndex -ErrorAction Stop
-                "IMAGE`t$($image.ImageIndex)`t$($image.EditionId)`t$($image.Version)`t$($image.Languages -join ',')`t$file"
+                "IMAGE`t$($image.ImageIndex)`t$(& $clean $image.EditionId)`t$(& $clean $image.Version)`t$(& $clean ($image.Languages -join ','))`t$file"
             }}
-        }} catch {{ "FAILED`t$file`t$($_.Exception.Message)" }}
+        }} catch {{ "FAILED`t$file`t$(& $clean $_.Exception.Message)" }}
     }}
 }}"#,
         isos = ps_list(&isos)
@@ -141,6 +146,45 @@ fn is_windows_11(build: u32) -> bool {
     build >= 22000
 }
 
+/// Whether `file` is strictly `<DriveLetter>:\sources\install.wim` or
+/// `<DriveLetter>:\sources\install.esd` with no control characters, traversal,
+/// or UNC prefix. Prevents crafted WIM metadata from pointing elevated
+/// `dism.exe /Source:` at an arbitrary or remote path.
+pub fn is_valid_image_file(file: &str) -> bool {
+    if file.chars().any(char::is_control) {
+        return false;
+    }
+    let bytes = file.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    let rest = &file[3..];
+    rest.eq_ignore_ascii_case(r"sources\install.wim")
+        || rest.eq_ignore_ascii_case(r"sources\install.esd")
+}
+
+/// Whether `path` looks like a local `.iso` path (drive-letter anchored, no
+/// control characters, no parent traversal).
+fn is_valid_iso_path(path: &str) -> bool {
+    if path.chars().any(char::is_control) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() < 8 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    if !path.to_ascii_lowercase().ends_with(".iso") {
+        return false;
+    }
+    !Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
 /// The Windows this PC runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThisWindows {
@@ -157,12 +201,6 @@ impl ThisWindows {
     }
 
     /// "the current Windows 11 ISO", for telling the user which ISO to get.
-    ///
-    /// Not this PC's own release: the download page offers only the newest
-    /// one, 26H2 since 2026-09-29, and [`Media::best`] takes any image of
-    /// this edition and Windows, the newest when this build is not there.
-    /// The page's ISO holds several editions: the 25H2 one Home, Education,
-    /// Pro and Pro for Workstations, each also as N.
     pub fn iso_to_get(&self) -> String {
         let name = if self.is_windows_11() {
             "Windows 11"
@@ -244,7 +282,10 @@ impl Media {
             }
             match fields.as_slice() {
                 ["WINDOWS", edition, build, display_version] => {
-                    if let Ok(build) = build.parse() {
+                    if !has_control_chars(edition)
+                        && !has_control_chars(display_version)
+                        && let Ok(build) = build.parse()
+                    {
                         media.windows = Some(ThisWindows {
                             edition: edition.to_string(),
                             build,
@@ -252,14 +293,26 @@ impl Media {
                         });
                     }
                 }
-                ["MOUNTED", iso] => media.mounted.push(iso.to_string()),
+                ["MOUNTED", iso] => {
+                    if is_valid_iso_path(iso) {
+                        media.mounted.push(iso.to_string());
+                    }
+                }
                 ["ISO", letter, iso] => {
-                    if let Some(letter) = letter.chars().next() {
+                    if let Some(letter) = letter.chars().next().filter(char::is_ascii_alphabetic)
+                        && is_valid_iso_path(iso)
+                    {
                         media.isos.push((letter, iso.to_string()));
                     }
                 }
                 ["IMAGE", index, edition, version, languages, file] => {
-                    if let Ok(index) = index.parse() {
+                    if is_valid_image_file(file)
+                        && !has_control_chars(edition)
+                        && !has_control_chars(version)
+                        && !has_control_chars(languages)
+                        && let Ok(index) = index.parse::<u32>()
+                        && index > 0
+                    {
                         media.images.push(MediaImage {
                             index,
                             edition: edition.to_string(),
@@ -276,13 +329,23 @@ impl Media {
         media
     }
 
+    /// Keep only `MOUNTED` entries that match one of `requested_isos` when
+    /// callers know the exact set of ISOs handed to [`find_script`].
+    pub fn retain_mounted_from(&mut self, requested_isos: &[PathBuf]) {
+        if requested_isos.is_empty() {
+            return;
+        }
+        let allowed: Vec<String> = requested_isos
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        self.mounted
+            .retain(|m| allowed.iter().any(|a| a.eq_ignore_ascii_case(m)));
+    }
+
     /// The image to repair from: one of this PC's edition and Windows
     /// version, from the same build if there is one, the newest otherwise.
     /// DISM decides whether its files fit.
-    ///
-    /// A Windows 10 image was picked for a Windows 11 PC when nothing better
-    /// was there, and the repair install then offered from it would have
-    /// been a downgrade.
     pub fn best(&self) -> Option<&MediaImage> {
         let windows = self.windows.as_ref()?;
         self.images
@@ -311,8 +374,8 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::utils::decode::decode_output;
+    use crate::utils::test_tmp::TempDir;
 
     // What `find_script` printed, elevated, for the German 25H2 ISO from
     // microsoft.com; see tests/fixtures/README.md.
@@ -374,8 +437,6 @@ mod tests {
 
     #[test]
     fn a_file_that_is_no_iso_does_not_stop_the_search() {
-        // The real ISO was still mounted from the capture before, so it is
-        // found as a drive, not by its name.
         let media = Media::parse(&decode_output(NOT_AN_ISO));
         assert_eq!(
             media.failed,
@@ -457,6 +518,37 @@ mod tests {
         assert_eq!(media.images.len(), 10);
     }
 
+    /// M12: Crafted WIM metadata or injected IMAGE/MOUNTED lines with UNC
+    /// paths, arbitrary paths, traversal, or control characters are rejected.
+    #[test]
+    fn parse_rejects_injected_paths_and_control_characters() {
+        let hostile = format!(
+            "{THIS_PC}\
+             MOUNTED\t\\\\attacker\\share\\evil.iso\r\n\
+             MOUNTED\tC:\\Users\\user\\..\\Windows\\evil.iso\r\n\
+             MOUNTED\tC:\\Users\\user\\Downloads\\good.iso\r\n\
+             IMAGE\t1\tProfessional\t10.0.26200.8037\ten-US\t\\\\attacker\\share\\install.wim\r\n\
+             IMAGE\t2\tProfessional\t10.0.26200.8037\ten-US\tC:\\Users\\evil\\install.wim\r\n\
+             IMAGE\t3\tProfessional\t10.0.26200.8037\ten-US\tD:\\sources\\..\\install.wim\r\n\
+             IMAGE\t4\tProfessional\x07\t10.0.26200.8037\ten-US\tD:\\sources\\install.wim\r\n\
+             IMAGE\t0\tProfessional\t10.0.26200.8037\ten-US\tD:\\sources\\install.wim\r\n\
+             IMAGE\t5\tProfessional\t10.0.26200.8037\ten-US\tD:\\sources\\install.wim\r\n"
+        );
+        let mut media = Media::parse(&hostile);
+        assert_eq!(media.images.len(), 1, "{:?}", media.images);
+        assert_eq!(media.images[0].index, 5);
+        assert_eq!(media.mounted, vec![r"C:\Users\user\Downloads\good.iso"]);
+
+        media.retain_mounted_from(&[PathBuf::from(r"C:\Users\user\Downloads\other.iso")]);
+        assert!(media.mounted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn find_script_parses_cleanly() {
+        let script = find_script(&[PathBuf::from(r"C:\Users\O'Brien\Downloads\win.iso")]);
+        assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
+    }
+
     /// #274. Windows 10 1809 to 2004, LTSC 2019 included, has no
     /// `DisplayVersion`: the script's line about this PC ends in a tab.
     #[test]
@@ -476,8 +568,6 @@ mod tests {
         assert_eq!(media.best().map(|image| image.index), Some(1));
     }
 
-    /// The download page offers only the newest release, so a 25H2 PC is
-    /// asked for the current ISO, not for a 25H2 one.
     #[test]
     fn the_current_iso_is_asked_for() {
         let windows = Media::parse(THIS_PC).windows.unwrap();
@@ -506,16 +596,12 @@ mod tests {
 
     #[test]
     fn only_isos_are_taken_from_downloads_the_newest_first() {
-        let folder = std::env::temp_dir().join(format!("winmedic-isos-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let old = folder.join("old.ISO");
-        let new = folder.join("new.iso");
-        std::fs::write(&old, b"").unwrap();
-        std::fs::write(folder.join("notes.txt"), b"").unwrap();
+        let folder = TempDir::new("isos_downloads");
+        let old = folder.write_file("old.ISO", b"");
+        folder.write_file("notes.txt", b"");
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(&new, b"").unwrap();
-        let isos = isos_in(&folder);
-        let _ = std::fs::remove_dir_all(&folder);
+        let new = folder.write_file("new.iso", b"");
+        let isos = isos_in(folder.path());
         assert_eq!(isos, vec![new, old]);
     }
 }
