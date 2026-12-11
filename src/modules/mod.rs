@@ -1,31 +1,29 @@
+// Registered diagnostic modules (14), instantiated in [`all_modules`].
 pub mod clock_restart;
 pub mod crash_analysis;
-/// What changed before the crashes began, for the crash analysis.
-pub mod crash_timeline;
 pub mod devices;
 pub mod event_log;
-/// Windows features whose installation was rolled back, for System
-/// Integrity.
-pub mod feature_rollback;
-/// Windows installation media as the repair source for DISM.
-pub mod install_media;
 pub mod network;
-/// A graphics card whose OpenGL driver Windows cannot find, for the devices
-/// check.
-pub mod opengl_driver;
 pub mod page_file;
 pub mod registry_startup;
 pub mod scheduled_tasks;
-/// Why a service cannot start, down to the device, for the tweaks check.
-pub mod service_chain;
-/// Explorer crashing in a program's add-on, for the crash analysis.
-pub mod shell_extensions;
 pub mod storage;
 pub mod system_cleaner;
 pub mod system_integrity;
 pub mod tweaks;
 pub mod whea_logger;
 pub mod windows_updates;
+
+// Helper submodules owned by specific diagnostic modules (kept publicly
+// reachable at `crate::modules::<name>` for callers and tests).
+/// What changed before the crashes began, for [`crash_analysis`].
+pub mod crash_timeline;
+/// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
+pub mod opengl_driver;
+/// Explorer crashing in a program's add-on, for [`crash_analysis`].
+pub mod shell_extensions;
+pub use system_integrity::{feature_rollback, install_media};
+pub use tweaks::service_chain;
 
 use crate::config::AppConfig;
 use crate::engine::issue::{Issue, Severity};
@@ -43,7 +41,8 @@ use tokio::sync::mpsc::Sender;
 /// catch a tool that never comes back.
 ///
 /// A repair that is given this hour takes minutes, and Easy mode says so
-/// before it starts: name it in [`crate::app::preview::Pace::of`].
+/// before it starts: set its pace with [`Issue::with_pace`] (read by
+/// [`crate::app::preview::Pace::of`]).
 pub const SERVICING_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Keeps DISM from asking whether to restart Windows; every DISM call passes
@@ -393,7 +392,10 @@ fn all_modules(
             cfg.clone(),
             runner.clone(),
         )),
-        Arc::new(network::NetworkModule::with_runner(runner.clone())),
+        Arc::new(
+            network::NetworkModule::with_runner(runner.clone())
+                .backing_up_registry(cfg.auto_backup_registry),
+        ),
         Arc::new(event_log::EventLogModule::with_runner(runner.clone())),
         Arc::new(storage::StorageModule::with_runner(
             cfg.clone(),
@@ -482,6 +484,29 @@ mod tests {
         assert!(
             issues.is_empty(),
             "inert CleanerPaths must not discover host files: {issues:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_all_modules_with_runner_passes_auto_backup_registry_to_network() {
+        let runner = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+        runner.add_response("reg.exe", crate::utils::cmd::CmdOutput::ok(""));
+
+        let cfg = ModuleConfig {
+            auto_backup_registry: false,
+            ..ModuleConfig::default()
+        };
+        let modules = get_all_modules_with_runner(&cfg, runner.clone());
+        let network = modules
+            .into_iter()
+            .find(|m| m.id() == "network")
+            .expect("network registered");
+
+        let _ = network.fix("net_proxy_active", None).await;
+        assert!(
+            !runner.executed().iter().any(|cmd| cmd.contains("export")),
+            "auto_backup_registry = false must skip reg export in NetworkModule: {:?}",
+            runner.executed()
         );
     }
 }

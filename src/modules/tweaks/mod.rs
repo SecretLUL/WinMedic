@@ -16,6 +16,8 @@ mod defender;
 mod devices;
 mod hosts;
 mod policies;
+/// Why a service cannot start, down to the device, for the tweaks check.
+pub mod service_chain;
 mod services;
 
 #[cfg(test)]
@@ -44,7 +46,6 @@ use services::{
 };
 
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
-use crate::modules::service_chain::{self, Chain, DriverOff};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
@@ -52,6 +53,7 @@ use crate::utils::pnp::{PnpDevice, Remedy, meaning, remedy};
 use crate::utils::registry;
 use crate::utils::service::{self, SERVICE_DISABLED};
 use crate::utils::system_info::{RamSource, real_ram};
+use service_chain::{Chain, DriverOff};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
