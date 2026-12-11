@@ -28,6 +28,7 @@ impl AdapterIpv4 {
         self.dhcp && !self.addresses.is_empty() && self.addresses.iter().all(|a| is_apipa(a))
     }
 
+    #[cfg(test)]
     pub(super) fn has_usable_address(&self) -> bool {
         self.addresses.iter().any(|a| !is_apipa(a))
     }
