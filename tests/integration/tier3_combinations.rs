@@ -528,7 +528,7 @@ async fn test_tier3_triage_search_filtering_by_system_cleaner_title() {
     app.issues.push(Issue::new(
         "sys_clean_winsxs",
         "system_cleaner",
-        "WinSxS Komponentenspeicher",
+        "WinSxS Component Store",
         "System & Cache Cleaner",
         Severity::Warning,
         RiskScore::Medium,
@@ -540,7 +540,7 @@ async fn test_tier3_triage_search_filtering_by_system_cleaner_title() {
     app.issues.push(Issue::new(
         "sys_clean_browser_cache",
         "system_cleaner",
-        "Browser-Caches Chrome & Edge",
+        "Browser Caches Chrome & Edge",
         "System & Cache Cleaner",
         Severity::Info,
         RiskScore::Low,
