@@ -24,7 +24,8 @@ impl App {
     }
 
     fn module_progress_mut(&mut self, module_id: &str) -> Option<&mut ModuleScanProgress> {
-        self.module_progress_list
+        self.scan
+            .module_progress_list
             .iter_mut()
             .find(|m| m.id == module_id)
     }
@@ -40,16 +41,18 @@ impl App {
     /// percent, and a scan stood at 99% for most of its time.
     fn recalculate_scan_progress(&mut self) {
         let total: usize = self
+            .scan
             .module_progress_list
             .iter()
             .map(|m| m.weight as usize)
             .sum();
         let sum: usize = self
+            .scan
             .module_progress_list
             .iter()
             .map(|m| m.percent as usize * m.weight as usize)
             .sum();
-        self.scan_overall_progress = (sum / total.max(1)) as u8;
+        self.scan.overall_progress = (sum / total.max(1)) as u8;
     }
 
     fn process_scan_events(&mut self) {
@@ -58,7 +61,7 @@ impl App {
         // pin all of `self` for the duration.
         let mut batch = Vec::new();
         let mut disconnected = false;
-        if let Some(ref mut rx) = self.scan_event_rx {
+        if let Some(ref mut rx) = self.scan.event_rx {
             loop {
                 match rx.try_recv() {
                     Ok(event) => batch.push(event),
@@ -96,7 +99,7 @@ impl App {
                         module.set_step(&prog.current_step);
                     }
                     if let Some(msg) = prog.log_message {
-                        push_bounded_log(&mut self.scan_log_messages, msg);
+                        push_bounded_log(&mut self.scan.log_messages, msg);
                     }
                     self.recalculate_scan_progress();
                 }
@@ -105,16 +108,17 @@ impl App {
                     mut issues,
                     not_checked,
                 } => {
-                    self.not_checked
+                    self.scan
+                        .not_checked
                         .extend(crate::modules::NotChecked::of(&module_id, &not_checked));
-                    carry_over(&mut issues, &self.last_findings);
+                    carry_over(&mut issues, &self.scan.last_findings);
                     // A repair kept waiting since the scan started gives way
                     // to its fresh report, which carries the wait over.
                     let reported = |kept: &Issue| {
                         kept.module_id == module_id && issues.iter().any(|i| i.id == kept.id)
                     };
                     self.issues.retain(|kept| !reported(kept));
-                    self.archived_issues.retain(|kept| !reported(kept));
+                    self.scan.archived_issues.retain(|kept| !reported(kept));
                     let (issues, archived) = split_archived(issues, &self.config.archived_findings);
                     if let Some(module) = self.module_progress_mut(&module_id) {
                         module.percent = 100;
@@ -129,7 +133,7 @@ impl App {
                         ));
                     }
                     self.issues.extend(issues);
-                    self.archived_issues.extend(archived);
+                    self.scan.archived_issues.extend(archived);
                     // Counting a repair that still waits for the restart, as
                     // the badge does when the scan is loaded again.
                     if let Some(pos) = self.module_statuses.iter().position(|m| m.0 == module_id) {
@@ -139,7 +143,7 @@ impl App {
                     }
                     self.recalculate_scan_progress();
                     push_bounded_log(
-                        &mut self.scan_log_messages,
+                        &mut self.scan.log_messages,
                         format!("Module '{}' finished.", module_id),
                     );
                 }
@@ -158,7 +162,7 @@ impl App {
                     }
                     self.recalculate_scan_progress();
                     push_bounded_log(
-                        &mut self.scan_log_messages,
+                        &mut self.scan.log_messages,
                         format!("Error in module '{}': {}", module_id, error),
                     );
                 }
@@ -166,16 +170,16 @@ impl App {
                     completed_modules,
                     total_modules,
                 } => {
-                    self.is_scanning = false;
+                    self.scan.is_scanning = false;
                     scan_ended = Some(ScanEnd::Cancelled);
                     // Some checks never ran, so what the others found is no
                     // result: the last complete scan comes back.
-                    if let Some(before) = self.before_scan.take() {
+                    if let Some(before) = self.scan.before_scan.take() {
                         self.issues = before.issues;
-                        self.archived_issues = before.archived_issues;
+                        self.scan.archived_issues = before.archived_issues;
                         self.module_statuses = before.module_statuses;
-                        self.not_checked = before.not_checked;
-                        self.health_score = before.health_score;
+                        self.scan.not_checked = before.not_checked;
+                        self.scan.health_score = before.health_score;
                     }
                     for item in &mut self.module_statuses {
                         if item.3 == ModuleStatus::Scanning {
@@ -184,7 +188,7 @@ impl App {
                     }
                     // Nothing is running any more, so nothing should still
                     // be animating a step it will never complete.
-                    for module in &mut self.module_progress_list {
+                    for module in &mut self.scan.module_progress_list {
                         if !module.is_done {
                             module.is_done = true;
                             module.set_step("Cancelled");
@@ -194,53 +198,53 @@ impl App {
                         "Scan cancelled after {} of {} checks. {}",
                         completed_modules,
                         total_modules,
-                        if self.last_scan_timestamp.is_some() {
+                        if self.scan.last_timestamp.is_some() {
                             "The last complete scan is shown."
                         } else {
                             "Nothing was scanned to the end yet."
                         }
                     );
-                    push_bounded_log(&mut self.scan_log_messages, format!("[STOP] {}", msg));
+                    push_bounded_log(&mut self.scan.log_messages, format!("[STOP] {}", msg));
                     self.status_message = Some(msg);
                 }
                 // The engine counted the archived findings too.
                 ScanEvent::ScanCompleted { .. } => {
-                    self.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
-                    self.scan_overall_progress = 100;
-                    self.is_scanning = false;
+                    self.scan.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
+                    self.scan.overall_progress = 100;
+                    self.scan.is_scanning = false;
                     scan_ended = Some(ScanEnd::Completed);
-                    self.before_scan = None;
+                    self.scan.before_scan = None;
                     self.status_message = Some(format!(
                         "Scan finished: {} issues found (health: {}/100)",
                         self.issues.len(),
-                        self.health_score
+                        self.scan.health_score
                     ));
                 }
             }
         }
         if scan_ended.is_none() && disconnected {
-            self.is_scanning = false;
+            self.scan.is_scanning = false;
             scan_ended = Some(ScanEnd::Aborted);
-            if let Some(before) = self.before_scan.take() {
+            if let Some(before) = self.scan.before_scan.take() {
                 self.issues = before.issues;
-                self.archived_issues = before.archived_issues;
+                self.scan.archived_issues = before.archived_issues;
                 self.module_statuses = before.module_statuses;
-                self.not_checked = before.not_checked;
-                self.health_score = before.health_score;
+                self.scan.not_checked = before.not_checked;
+                self.scan.health_score = before.health_score;
             }
             for item in &mut self.module_statuses {
                 if item.3 == ModuleStatus::Scanning {
                     item.3 = ModuleStatus::Idle;
                 }
             }
-            for module in &mut self.module_progress_list {
+            for module in &mut self.scan.module_progress_list {
                 if !module.is_done {
                     module.is_done = true;
                     module.set_step("Stopped unexpectedly");
                 }
             }
             let msg = "Diagnostic scan stopped unexpectedly.".to_string();
-            push_bounded_log(&mut self.scan_log_messages, format!("[X] {}", msg));
+            push_bounded_log(&mut self.scan.log_messages, format!("[X] {}", msg));
             self.status_message = Some(msg);
         }
         if let Some(end) = scan_ended {
@@ -250,15 +254,15 @@ impl App {
             if end == ScanEnd::Completed {
                 // Freeze the clock. Left running, "DIAGNOSTICS COMPLETE"
                 // would go on counting up for as long as the app stayed open.
-                self.scan_duration = self.scan_started_at.map(|start| start.elapsed());
-                self.last_scan_timestamp =
+                self.scan.duration = self.scan.started_at.map(|start| start.elapsed());
+                self.scan.last_timestamp =
                     Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
             }
-            self.scan_started_at = None;
-            self.last_findings.clear();
-            self.scan_event_rx = None;
+            self.scan.started_at = None;
+            self.scan.last_findings.clear();
+            self.scan.event_rx = None;
             self.cancel_token = None;
-            self.audit_entries = self.audit_logger.recent_history();
+            self.safety.audit_entries = self.safety.audit_logger.recent_history();
             if end == ScanEnd::Completed {
                 self.save_scan_state();
                 let report = self.scan_usage_report();
@@ -270,14 +274,14 @@ impl App {
 
     /// A step of the repair run begins; its clock and percentage start over.
     fn start_repair_step(&mut self, title: &str) {
-        self.current_fix_title = title.to_string();
-        self.repair_step_since = Some(Instant::now());
-        self.repair_step_percent = None;
+        self.repair.current_fix_title = title.to_string();
+        self.repair.step_since = Some(Instant::now());
+        self.repair.step_percent = None;
     }
 
     fn end_repair_step(&mut self) {
-        self.repair_step_since = None;
-        self.repair_step_percent = None;
+        self.repair.step_since = None;
+        self.repair.step_percent = None;
     }
 
     /// DISM and SFC redraw their progress on one line, and so does the log:
@@ -285,18 +289,19 @@ impl App {
     /// adding a line for every tenth of a percent.
     fn push_fix_output(&mut self, line: String) {
         if let Some(step_percent) = percent(&line) {
-            let redraw = self.repair_step_percent.is_some()
+            let redraw = self.repair.step_percent.is_some()
                 && self
-                    .repair_console_lines
+                    .repair
+                    .console_lines
                     .back()
                     .is_some_and(|last| percent(last).is_some());
-            self.repair_step_percent = Some(step_percent);
-            if redraw && let Some(last) = self.repair_console_lines.back_mut() {
+            self.repair.step_percent = Some(step_percent);
+            if redraw && let Some(last) = self.repair.console_lines.back_mut() {
                 *last = line;
                 return;
             }
         }
-        push_bounded_log(&mut self.repair_console_lines, line);
+        push_bounded_log(&mut self.repair.console_lines, line);
     }
 
     fn process_repair_events(&mut self) {
@@ -305,7 +310,7 @@ impl App {
         let mut disconnected = false;
         // Taken out while it drains, so that handling an event can reach the
         // rest of `App`; see `process_scan_events`.
-        if let Some(mut rx) = self.repair_event_rx.take() {
+        if let Some(mut rx) = self.repair.event_rx.take() {
             loop {
                 let event = match rx.try_recv() {
                     Ok(event) => event,
@@ -318,7 +323,7 @@ impl App {
                 match event {
                     RepairEvent::DryRunStarted { issue_count } => {
                         push_bounded_log(
-                            &mut self.repair_console_lines,
+                            &mut self.repair.console_lines,
                             format!(
                                 "Simulating {} repair(s) - no restore point needed.",
                                 issue_count
@@ -328,7 +333,7 @@ impl App {
                     RepairEvent::VssStarted => {
                         self.start_repair_step("Creating a restore point");
                         push_bounded_log(
-                            &mut self.repair_console_lines,
+                            &mut self.repair.console_lines,
                             "Creating a Windows System Restore point (VSS)...",
                         );
                     }
@@ -337,15 +342,15 @@ impl App {
                         message,
                     } => {
                         push_bounded_log(
-                            &mut self.repair_console_lines,
+                            &mut self.repair.console_lines,
                             format!("VSS: {}", message),
                         );
                     }
                     RepairEvent::RestorePointMissing { message } => {
-                        self.is_fixing = false;
+                        self.repair.is_fixing = false;
                         repair_ended = true;
                         push_bounded_log(
-                            &mut self.repair_console_lines,
+                            &mut self.repair.console_lines,
                             format!("[STOP] Nothing was repaired: {message}"),
                         );
                         self.status_message = Some(
@@ -356,14 +361,14 @@ impl App {
                             if self.pending_confirm.is_none() {
                                 self.pending_confirm = Some(req);
                             } else {
-                                self.deferred_confirm = Some(req);
+                                self.overlays.deferred_confirm = Some(req);
                             }
                         }
                     }
                     RepairEvent::FixStarted { issue_id: _, title } => {
                         self.start_repair_step(&title);
                         push_bounded_log(
-                            &mut self.repair_console_lines,
+                            &mut self.repair.console_lines,
                             if self.dry_run {
                                 format!("Simulating: {}", title)
                             } else {
@@ -395,7 +400,7 @@ impl App {
                                 .find(|i| i.id == issue_id)
                                 .map(|i| i.module_id.clone())
                         {
-                            let counts = self.repair_tally.entry(check).or_default();
+                            let counts = self.repair.tally.entry(check).or_default();
                             match &result {
                                 Ok(_) => counts.0 += 1,
                                 Err(_) => counts.1 += 1,
@@ -403,16 +408,16 @@ impl App {
                         }
                         match result {
                             Ok(repaired) => {
-                                self.fixed_count += 1;
+                                self.repair.fixed_count += 1;
                                 push_bounded_log(
-                                    &mut self.repair_console_lines,
+                                    &mut self.repair.console_lines,
                                     format!("[OK] {}", repaired.message()),
                                 );
                             }
                             Err(message) => {
-                                self.failed_count += 1;
+                                self.repair.failed_count += 1;
                                 push_bounded_log(
-                                    &mut self.repair_console_lines,
+                                    &mut self.repair.console_lines,
                                     format!("[X] Error: {}", message),
                                 );
                             }
@@ -423,29 +428,31 @@ impl App {
                         failed_count,
                         remaining,
                     } => {
-                        self.is_fixing = false;
+                        self.repair.is_fixing = false;
                         repair_ended = true;
-                        self.fixed_count = fixed_count;
-                        self.failed_count = failed_count;
+                        self.repair.fixed_count = fixed_count;
+                        self.repair.failed_count = failed_count;
                         self.record_repair_run();
-                        self.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
+                        self.scan.health_score =
+                            DiagnosticEngine::calculate_health_score(&self.issues);
                         let msg = format!(
                             "Repairs cancelled: {} done, {} failed, {} never attempted.",
                             fixed_count, failed_count, remaining
                         );
-                        push_bounded_log(&mut self.repair_console_lines, format!("[STOP] {}", msg));
+                        push_bounded_log(&mut self.repair.console_lines, format!("[STOP] {}", msg));
                         self.status_message = Some(msg);
                     }
                     RepairEvent::AllRepairsCompleted {
                         fixed_count,
                         failed_count,
                     } => {
-                        self.is_fixing = false;
+                        self.repair.is_fixing = false;
                         repair_ended = true;
-                        self.fixed_count = fixed_count;
-                        self.failed_count = failed_count;
+                        self.repair.fixed_count = fixed_count;
+                        self.repair.failed_count = failed_count;
                         self.record_repair_run();
-                        self.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
+                        self.scan.health_score =
+                            DiagnosticEngine::calculate_health_score(&self.issues);
                         self.status_message = Some(if self.dry_run {
                             format!(
                                 "Simulation finished: {} repair(s) planned, nothing changed.",
@@ -466,26 +473,26 @@ impl App {
                     }
                 }
             }
-            self.repair_event_rx = Some(rx);
+            self.repair.event_rx = Some(rx);
         }
         if !repair_ended && disconnected {
-            self.is_fixing = false;
+            self.repair.is_fixing = false;
             repair_ended = true;
-            self.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
+            self.scan.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
             let msg = "Repairs stopped unexpectedly.".to_string();
-            push_bounded_log(&mut self.repair_console_lines, format!("[X] {}", msg));
+            push_bounded_log(&mut self.repair.console_lines, format!("[X] {}", msg));
             self.status_message = Some(msg);
         }
         if repair_recorded && !repair_ended {
             self.save_scan_state();
         }
         if repair_ended {
-            self.current_fix_title.clear();
+            self.repair.current_fix_title.clear();
             self.end_repair_step();
-            self.repair_event_rx = None;
+            self.repair.event_rx = None;
             self.cancel_token = None;
-            self.audit_entries = self.audit_logger.recent_history();
-            self.backup_records = (self.system_actions.list_backups)();
+            self.safety.audit_entries = self.safety.audit_logger.recent_history();
+            self.safety.backup_records = (self.system_actions.list_backups)();
             self.clamp_backup_selection();
             self.save_scan_state();
             if let Some(report) = self.repair_usage_report() {
@@ -502,9 +509,9 @@ impl App {
     /// repaired nothing, so it leaves the last real run's counts alone.
     fn record_repair_run(&mut self) {
         if self.dry_run {
-            self.last_simulation = Some(self.fixed_count);
+            self.repair.last_simulation = Some(self.repair.fixed_count);
         } else {
-            self.last_repair = Some((self.fixed_count, self.failed_count));
+            self.repair.last_repair = Some((self.repair.fixed_count, self.repair.failed_count));
         }
     }
 
@@ -515,25 +522,25 @@ impl App {
                     self.offer_crashes(&logs, &events, chrono::Utc::now());
                 }
                 BackgroundEvent::RestorePointsLoaded(points) => {
-                    self.restore_points_loading = false;
+                    self.safety.restore_points_loading = false;
                     self.status_message = Some(if points.is_empty() {
                         "No Windows restore points found.".to_string()
                     } else {
                         format!("{} restore points loaded.", points.len())
                     });
-                    self.vss_restore_points = points;
+                    self.safety.vss_restore_points = points;
                 }
                 BackgroundEvent::RollbackFinished { success, message } => {
-                    self.is_restoring = false;
+                    self.safety.is_restoring = false;
                     self.status_message = Some(message.clone());
-                    self.audit_logger.log(
+                    self.safety.audit_logger.log(
                         "RESTORE",
                         "reg_backup",
                         "Registry rollback",
                         if success { "SUCCESS" } else { "FAILED" },
                         &message,
                     );
-                    self.audit_entries = self.audit_logger.recent_history();
+                    self.safety.audit_entries = self.safety.audit_logger.recent_history();
                     self.catch_up_on_settings();
                     if self.quit_when_repairs_end && !self.is_mutating() {
                         self.should_quit = true;
@@ -558,7 +565,7 @@ impl App {
                     // A step that arrives after the run finished would overwrite
                     // the outcome the user is reading.
                     if self.is_updating {
-                        self.update_step = Some(step.clone());
+                        self.update.step = Some(step.clone());
                         self.status_message = Some(step);
                     }
                 }
@@ -566,7 +573,7 @@ impl App {
                     // Like a late step: after the run it would bring back a
                     // bar for an update that is over.
                     if self.is_updating {
-                        self.update_download = Some((received, total));
+                        self.update.download = Some((received, total));
                     }
                 }
                 BackgroundEvent::UpdateInstallFinished {
@@ -575,13 +582,13 @@ impl App {
                     result,
                 } => {
                     self.is_updating = false;
-                    self.update_step = None;
-                    self.update_download = None;
+                    self.update.step = None;
+                    self.update.download = None;
                     let version = version.trim_start_matches(['v', 'V']).to_string();
 
                     match result {
                         Ok(installed) => {
-                            self.audit_logger.log(
+                            self.safety.audit_logger.log(
                                 "UPDATE",
                                 "self_update",
                                 &format!("Installed WinMedic v{}", version),
@@ -623,10 +630,10 @@ impl App {
                                 }
                             }
                             self.status_message = Some(message);
-                            self.restart_into = Some(installed.installed);
+                            self.update.restart_into = Some(installed.installed);
                         }
                         Err(err) => {
-                            self.audit_logger.log(
+                            self.safety.audit_logger.log(
                                 "UPDATE",
                                 "self_update",
                                 &format!("Did not install WinMedic v{}", version),
@@ -636,7 +643,7 @@ impl App {
                             self.fall_back_to_browser(&release_url, &err.reason());
                         }
                     }
-                    self.audit_entries = self.audit_logger.recent_history();
+                    self.safety.audit_entries = self.safety.audit_logger.recent_history();
                     if self.quit_when_repairs_end && !self.is_mutating() {
                         self.should_quit = true;
                     }
@@ -658,19 +665,20 @@ impl App {
                     self.finish_background_reconcile(result);
                 }
                 BackgroundEvent::ExternalScanChecked { stamp, state } => {
-                    self.external_scan_poll_in_flight = false;
+                    self.scan.external_poll_in_flight = false;
                     if self.is_busy() || self.pending_confirm.is_some() {
                         // Do not advance the stamp if we had a new state to take
                         // in, so it is re-checked once the modal/operation ends.
                         if state.is_none() {
-                            self.external_scan_file_stamp = stamp;
+                            self.scan.external_file_stamp = stamp;
                         }
                         continue;
                     }
-                    self.external_scan_file_stamp = stamp;
+                    self.scan.external_file_stamp = stamp;
                     if let Some(saved) = state
                         && self
-                            .last_scan_timestamp
+                            .scan
+                            .last_timestamp
                             .as_deref()
                             .is_none_or(|cur| saved.timestamp.as_str() > cur)
                     {

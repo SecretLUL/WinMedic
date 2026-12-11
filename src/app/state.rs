@@ -137,15 +137,22 @@ pub(super) struct BeforeScan {
     pub health_score: u8,
 }
 
-pub struct App {
-    pub active_tab: usize,
-    pub config: AppConfig,
-
-    // Diagnostic & Engine
-    pub engine: Arc<DiagnosticEngine>,
-    /// The findings shown. Archived ones are sorted out as they come in, see
-    /// [`crate::app::archive`].
-    pub issues: Vec<Issue>,
+/// Live scan state, findings archive, and background-poll cache.
+pub struct ScanSession {
+    pub is_scanning: bool,
+    pub overall_progress: u8,
+    /// When the running scan started. Cleared once it ends, so the readout
+    /// stops rather than counting up forever under "DIAGNOSTICS COMPLETE".
+    pub started_at: Option<Instant>,
+    /// How long the last completed scan took.
+    pub duration: Option<Duration>,
+    /// Exact timestamp when the last scan was performed.
+    pub last_timestamp: Option<String>,
+    pub module_progress_list: Vec<ModuleScanProgress>,
+    /// What the scan on screen left unchecked in checks that finished, see
+    /// [`crate::modules::DiagnosticModule::not_checked`].
+    pub not_checked: Vec<NotChecked>,
+    pub log_messages: VecDeque<String>,
     /// The findings of the last scan the user archived, kept so that one
     /// brought back in Settings is shown at once.
     pub archived_issues: Vec<Issue>,
@@ -156,49 +163,24 @@ pub struct App {
     /// cancelled; see [`BeforeScan`].
     pub(super) before_scan: Option<BeforeScan>,
     pub health_score: u8,
+    /// Cached `(modified, len)` of `last_scan.json` so background polling does
+    /// not re-read/parse unchanged JSON on every tick.
+    pub(super) external_file_stamp: Option<(std::time::SystemTime, u64)>,
+    /// True while an async `last_scan.json` check is already in flight.
+    pub(super) external_poll_in_flight: bool,
+    pub event_rx: Option<Receiver<ScanEvent>>,
+}
 
-    // Issue Filtering & Search
-    pub severity_filter: Option<Severity>,
-    pub module_filter: Option<String>,
-    pub search_query: String,
-    /// A one-shot request from the `/` binding: put the caret in the triage
-    /// search box.
-    ///
-    /// The terminal front end had to capture every keystroke itself and append
-    /// it to [`Self::search_query`]. A window has a real text field bound to
-    /// that same string, so the only thing `/` still has to do is say where the
-    /// keyboard should go. The front end clears the flag as it honours it.
-    pub focus_search: bool,
-    pub selected_filtered_index: usize,
-
-    // Live Scanner State
-    pub is_scanning: bool,
-    pub scan_overall_progress: u8,
-    /// When the running scan started. Cleared once it ends, so the readout
-    /// stops rather than counting up forever under "DIAGNOSTICS COMPLETE".
-    pub scan_started_at: Option<Instant>,
-    /// How long the last completed scan took.
-    pub scan_duration: Option<Duration>,
-    /// Exact timestamp when the last scan was performed.
-    pub last_scan_timestamp: Option<String>,
-    pub module_progress_list: Vec<ModuleScanProgress>,
-    pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
-    /// What the scan on screen left unchecked in checks that finished, see
-    /// [`crate::modules::DiagnosticModule::not_checked`].
-    pub not_checked: Vec<NotChecked>,
-    pub scan_log_messages: VecDeque<String>,
-
-    // Live Repair State
+/// Live repair / simulation run progress and output log.
+pub struct RepairSession {
     pub is_fixing: bool,
-    /// Simulate repairs instead of executing them.
-    pub dry_run: bool,
     pub current_fix_title: String,
     /// When the running step of the repair run began: the restore point,
     /// then each repair. DISM runs for many minutes with nothing else to show,
     /// so how long it has been at it is what tells working from hung.
-    pub repair_step_since: Option<Instant>,
+    pub step_since: Option<Instant>,
     /// How far the running step's tool says it got, when it says.
-    pub repair_step_percent: Option<f32>,
+    pub step_percent: Option<f32>,
     pub fixed_count: usize,
     pub failed_count: usize,
     pub total_to_fix: usize,
@@ -207,9 +189,15 @@ pub struct App {
     pub last_repair: Option<(usize, usize)>,
     /// How many repairs the last simulation planned.
     pub last_simulation: Option<usize>,
-    pub repair_console_lines: VecDeque<String>,
+    pub console_lines: VecDeque<String>,
+    /// What the repair run under way repaired and failed at, per check:
+    /// `(repaired, failed)`.
+    pub(super) tally: std::collections::BTreeMap<String, (u64, u64)>,
+    pub event_rx: Option<Receiver<RepairEvent>>,
+}
 
-    // Safety: audit log, registry backups, VSS restore points
+/// Safety surface state: audit log, registry backups, restore points, rollback.
+pub struct SafetyState {
     pub audit_logger: AuditLogger,
     pub audit_entries: Vec<AuditEntry>,
     pub backup_records: Vec<BackupRecord>,
@@ -218,44 +206,65 @@ pub struct App {
     pub restore_points_loading: bool,
     pub(super) restore_points_requested: bool,
     pub is_restoring: bool,
-
-    // Settings
-    pub selected_setting_index: usize,
-    pub setting_input: Option<SettingInput>,
     /// Which list on the Settings tab the arrow keys drive.
-    pub safety_focus: SafetyFocus,
+    pub focus: SafetyFocus,
+}
 
-    // UI state
-    pub status_message: Option<String>,
+/// In-place update download and deferred-restart state.
+#[derive(Default)]
+pub struct UpdateState {
+    /// The step the running update is at, for the banner: the status line
+    /// shows it too, until the next message takes its place.
+    pub step: Option<String>,
+    /// How much of the running update's binary has arrived, and of how much
+    /// (0 when the release does not say). `None` before the first bytes.
+    pub download: Option<(u64, u64)>,
+    /// The installed update to restart into, once no scan, repair or restore
+    /// is running.
+    pub restart_into: Option<std::path::PathBuf>,
+}
+
+/// Anonymous usage reporting opt-in, preview, and session identifier.
+pub struct UsageState {
+    /// The question whether to share anonymous usage data
+    /// ([`super::usage`]), on screen: it takes the whole window after a
+    /// first start's introduction.
+    pub question: bool,
+    /// Set at a first start: leaving the introduction, read or skipped, then
+    /// asks the question, once.
+    pub ask_after_welcome: bool,
+    /// Where usage reports go. `None` in a build without a receiver, which
+    /// neither asks nor offers the setting nor sends.
+    pub receiver: Option<crate::utils::usage_data::Receiver>,
+    /// "Show what is sent", on screen: the report as text.
+    pub preview: Option<String>,
+    /// The last report handed to the sender, as it went out.
+    pub last_report: Option<String>,
+    /// The number this start's reports carry
+    /// ([`crate::utils::usage_data::new_session`]); the next start has another.
+    pub(super) session: String,
+    /// When that number was made. After a day it is replaced: the receiver
+    /// drops reports whose number is older than a week, and a window left
+    /// open that long would report into nothing.
+    pub(super) session_since: chrono::DateTime<chrono::Utc>,
+}
+
+/// Ephemeral UI overlays, modal state, and one-shot focus requests.
+#[derive(Default)]
+pub struct UiOverlays {
+    /// A one-shot request from the `/` binding: put the caret in the triage
+    /// search box.
+    pub focus_search: bool,
+    pub setting_input: Option<SettingInput>,
     pub show_help: bool,
     /// The page of the introduction on screen ([`super::welcome`]), which
     /// then takes the whole window.
     pub welcome: Option<usize>,
-    /// The question whether to share anonymous usage data
-    /// ([`super::usage`]), on screen: it takes the whole window after a
-    /// first start's introduction.
-    pub usage_question: bool,
-    /// Set at a first start: leaving the introduction, read or skipped, then
-    /// asks the question, once.
-    pub ask_usage_after_welcome: bool,
-    /// Where usage reports go. `None` in a build without a receiver, which
-    /// neither asks nor offers the setting nor sends.
-    pub usage_receiver: Option<crate::utils::usage_data::Receiver>,
-    /// "Show what is sent", on screen: the report as text.
-    pub usage_preview: Option<String>,
-    /// The last report handed to the sender, as it went out.
-    pub last_usage_report: Option<String>,
-    /// The number this start's reports carry
-    /// ([`crate::utils::usage_data::new_session`]); the next start has another.
-    pub(super) usage_session: String,
-    /// When that number was made. After a day it is replaced: the receiver
-    /// drops reports whose number is older than a week, and a window left
-    /// open that long would report into nothing.
-    pub(super) usage_session_since: chrono::DateTime<chrono::Utc>,
-    /// What the repair run under way repaired and failed at, per check:
-    /// `(repaired, failed)`.
-    pub(super) repair_tally: std::collections::BTreeMap<String, (u64, u64)>,
-    pub pending_confirm: Option<ConfirmRequest>,
+    /// WinMedic's newest crash since the last start, in a banner until the
+    /// user sends or dismisses it.
+    pub crash_offer: Option<super::crash_offer::CrashOffer>,
+    /// The report on screen before it is sent.
+    pub crash_report: Option<crate::utils::crash_report::Report>,
     /// Confirmation request that arrived while another confirmation modal was
     /// already open (e.g. `RestorePointMissing` arriving during
     /// `UpdateAvailable`); promoted once the active modal closes.
@@ -263,29 +272,42 @@ pub struct App {
     /// Precomputed body lines for [`ConfirmRequest::Remove`] so the modal does
     /// not run Win32/FS calls on every GUI frame.
     pub(super) cached_remove_body: Option<Vec<String>>,
-    /// Cached `(modified, len)` of `last_scan.json` so background polling does
-    /// not re-read/parse unchanged JSON on every tick.
-    pub(super) external_scan_file_stamp: Option<(std::time::SystemTime, u64)>,
-    /// True while an async `last_scan.json` check is already in flight.
-    pub(super) external_scan_poll_in_flight: bool,
+}
+
+pub struct App {
+    pub active_tab: usize,
+    pub config: AppConfig,
+    pub engine: Arc<DiagnosticEngine>,
+
+    /// The findings shown. Archived ones are sorted out as they come in, see
+    /// [`crate::app::archive`].
+    pub issues: Vec<Issue>,
+    pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
+
+    // Issue Filtering & Search
+    pub severity_filter: Option<Severity>,
+    pub module_filter: Option<String>,
+    pub search_query: String,
+    pub selected_filtered_index: usize,
+
+    /// Simulate repairs instead of executing them.
+    pub dry_run: bool,
+    pub selected_setting_index: usize,
+    pub status_message: Option<String>,
+    pub pending_confirm: Option<ConfirmRequest>,
     pub available_update: Option<UpdateInfo>,
-    /// WinMedic's newest crash since the last start, in a banner until the
-    /// user sends or dismisses it.
-    pub crash_offer: Option<super::crash_offer::CrashOffer>,
-    /// The report on screen before it is sent.
-    pub crash_report: Option<crate::utils::crash_report::Report>,
     /// True from the moment the user accepts an update until the download has
     /// either been installed or given up on.
     pub is_updating: bool,
-    /// The step the running update is at, for the banner: the status line
-    /// shows it too, until the next message takes its place.
-    pub update_step: Option<String>,
-    /// How much of the running update's binary has arrived, and of how much
-    /// (0 when the release does not say). `None` before the first bytes.
-    pub update_download: Option<(u64, u64)>,
-    /// The installed update to restart into, once no scan, repair or restore
-    /// is running.
-    pub restart_into: Option<std::path::PathBuf>,
+
+    // Cohesive domain sub-states
+    pub scan: ScanSession,
+    pub repair: RepairSession,
+    pub safety: SafetyState,
+    pub update: UpdateState,
+    pub usage: UsageState,
+    pub overlays: UiOverlays,
+
     /// What this app is allowed to do to the machine it runs on: browser
     /// windows, UAC prompts, restore points.
     ///
@@ -294,16 +316,13 @@ pub struct App {
     /// does — see [`SystemActions`].
     pub system_actions: SystemActions,
     pub should_quit: bool,
-    /// Set by [`App::request_quit`] while repairs run: the window closes
-    /// once the run it cancelled has ended.
+    /// Set by [`App::request_quit`] while repairs/mutating operations run: the
+    /// window closes once they have ended.
     pub(super) quit_when_repairs_end: bool,
     /// A setting was changed while a scan or repair ran; the engine is
     /// rebuilt with it when the run ends. See [`App::catch_up_on_settings`].
     pub(super) settings_changed_while_busy: bool,
 
-    // Internal async event channels
-    pub scan_event_rx: Option<Receiver<ScanEvent>>,
-    pub repair_event_rx: Option<Receiver<RepairEvent>>,
     /// Cancels whichever scan or repair run is currently active.
     pub(super) cancel_token: Option<CancellationToken>,
     pub(super) bg_tx: UnboundedSender<BackgroundEvent>,
@@ -345,8 +364,8 @@ impl App {
         let first_start = super::welcome::is_first_start(&config_status, saved.is_some());
         let mut app = Self::build(config, config_status, saved, list_backups);
         if first_start {
-            app.welcome = Some(0);
-            app.ask_usage_after_welcome = true;
+            app.overlays.welcome = Some(0);
+            app.usage.ask_after_welcome = true;
         }
         app
     }
@@ -428,51 +447,19 @@ impl App {
             )
         };
 
+        let now = chrono::Utc::now();
         let mut app = Self {
             active_tab: TAB_HOME,
             config,
             engine,
             issues: saved_issues,
-            archived_issues,
-            last_findings: Vec::new(),
-            before_scan: None,
-            health_score: saved_health,
+            module_statuses,
             severity_filter: None,
             module_filter: None,
             search_query: String::new(),
-            focus_search: false,
             selected_filtered_index: 0,
-            is_scanning: false,
-            scan_overall_progress: 0,
-            scan_started_at: None,
-            scan_duration: saved_duration,
-            last_scan_timestamp: saved_timestamp,
-            module_progress_list,
-            module_statuses,
-            not_checked,
-            scan_log_messages: VecDeque::from([init_msg]),
-            is_fixing: false,
             dry_run: false,
-            current_fix_title: String::new(),
-            repair_step_since: None,
-            repair_step_percent: None,
-            fixed_count: 0,
-            failed_count: 0,
-            total_to_fix: 0,
-            last_repair: None,
-            last_simulation: None,
-            repair_console_lines: VecDeque::from([String::from("Repair centre ready.")]),
-            audit_logger,
-            audit_entries,
-            backup_records,
-            vss_restore_points: Vec::new(),
-            selected_backup_index: 0,
-            restore_points_loading: false,
-            restore_points_requested: false,
-            is_restoring: false,
             selected_setting_index: 0,
-            setting_input: None,
-            safety_focus: SafetyFocus::default(),
             // A corrupt config file is the one startup condition worth
             // interrupting the user's first glance for: their saved settings
             // are not in effect and the defaults silently re-enable things
@@ -482,34 +469,66 @@ impl App {
                     .warning()
                     .unwrap_or_else(|| "Ready".to_string()),
             ),
-            show_help: false,
-            welcome: None,
-            usage_question: false,
-            ask_usage_after_welcome: false,
-            usage_receiver: crate::utils::usage_data::RECEIVER,
-            usage_preview: None,
-            last_usage_report: None,
-            usage_session: crate::utils::usage_data::new_session(chrono::Utc::now()),
-            usage_session_since: chrono::Utc::now(),
-            repair_tally: std::collections::BTreeMap::new(),
             pending_confirm: None,
-            deferred_confirm: None,
-            cached_remove_body: None,
-            external_scan_file_stamp: None,
-            external_scan_poll_in_flight: false,
             available_update: None,
-            crash_offer: None,
-            crash_report: None,
             is_updating: false,
-            update_step: None,
-            update_download: None,
-            restart_into: None,
+            scan: ScanSession {
+                is_scanning: false,
+                overall_progress: 0,
+                started_at: None,
+                duration: saved_duration,
+                last_timestamp: saved_timestamp,
+                module_progress_list,
+                not_checked,
+                log_messages: VecDeque::from([init_msg]),
+                archived_issues,
+                last_findings: Vec::new(),
+                before_scan: None,
+                health_score: saved_health,
+                external_file_stamp: None,
+                external_poll_in_flight: false,
+                event_rx: None,
+            },
+            repair: RepairSession {
+                is_fixing: false,
+                current_fix_title: String::new(),
+                step_since: None,
+                step_percent: None,
+                fixed_count: 0,
+                failed_count: 0,
+                total_to_fix: 0,
+                last_repair: None,
+                last_simulation: None,
+                console_lines: VecDeque::from([String::from("Repair centre ready.")]),
+                tally: std::collections::BTreeMap::new(),
+                event_rx: None,
+            },
+            safety: SafetyState {
+                audit_logger,
+                audit_entries,
+                backup_records,
+                vss_restore_points: Vec::new(),
+                selected_backup_index: 0,
+                restore_points_loading: false,
+                restore_points_requested: false,
+                is_restoring: false,
+                focus: SafetyFocus::default(),
+            },
+            update: UpdateState::default(),
+            usage: UsageState {
+                question: false,
+                ask_after_welcome: false,
+                receiver: crate::utils::usage_data::RECEIVER,
+                preview: None,
+                last_report: None,
+                session: crate::utils::usage_data::new_session(now),
+                session_since: now,
+            },
+            overlays: UiOverlays::default(),
             system_actions,
             should_quit: false,
             quit_when_repairs_end: false,
             settings_changed_while_busy: false,
-            scan_event_rx: None,
-            repair_event_rx: None,
             cancel_token: None,
             bg_tx,
             bg_rx,
@@ -534,8 +553,8 @@ impl App {
     /// time.
     pub fn enable_real_system_actions(&mut self) {
         self.system_actions = SystemActions::real();
-        self.audit_logger = AuditLogger::real();
-        self.backup_records = (self.system_actions.list_backups)();
+        self.safety.audit_logger = AuditLogger::real();
+        self.safety.backup_records = (self.system_actions.list_backups)();
         self.clamp_backup_selection();
         self.rebuild_engine();
     }
@@ -546,7 +565,7 @@ impl App {
         self.engine = Arc::new(
             DiagnosticEngine::new(&self.config)
                 .with_restore_points(self.system_actions.restore_point)
-                .with_audit_log(self.audit_logger.clone()),
+                .with_audit_log(self.safety.audit_logger.clone()),
         );
     }
 
@@ -701,16 +720,17 @@ impl App {
 
     /// How long the scan has been running, or how long the last one took.
     pub fn scan_elapsed(&self) -> Option<Duration> {
-        match self.scan_started_at {
+        match self.scan.started_at {
             Some(start) => Some(start.elapsed()),
-            None => self.scan_duration,
+            None => self.scan.duration,
         }
     }
 
     /// How long the running repair step has been at it.
     pub fn repair_step_elapsed(&self) -> Option<Duration> {
-        self.repair_step_since
-            .filter(|_| self.is_fixing)
+        self.repair
+            .step_since
+            .filter(|_| self.repair.is_fixing)
             .map(|since| since.elapsed())
     }
 
@@ -718,28 +738,28 @@ impl App {
     /// to get as far as its tool says, stretched to the rest of the way.
     /// `None` while the tool has said nothing, or too little to go on.
     pub fn repair_step_remaining(&self) -> Option<Duration> {
-        time_left(self.repair_step_elapsed()?, self.repair_step_percent?)
+        time_left(self.repair_step_elapsed()?, self.repair.step_percent?)
     }
 
     /// How much of the repair run is done, counting the part of the running
     /// step its tool reports. The bar moves while DISM works instead of
     /// standing still for ten minutes.
     pub fn repair_fraction(&self) -> f32 {
-        let done = (self.fixed_count + self.failed_count) as f32;
-        let step = self.repair_step_percent.unwrap_or(0.0) / 100.0;
-        ((done + step) / self.total_to_fix.max(1) as f32).clamp(0.0, 1.0)
+        let done = (self.repair.fixed_count + self.repair.failed_count) as f32;
+        let step = self.repair.step_percent.unwrap_or(0.0) / 100.0;
+        ((done + step) / self.repair.total_to_fix.max(1) as f32).clamp(0.0, 1.0)
     }
 
     /// True while a scan, repair run, or registry rollback is in flight.
     pub fn is_busy(&self) -> bool {
-        self.is_scanning || self.is_fixing || self.is_restoring
+        self.scan.is_scanning || self.repair.is_fixing || self.safety.is_restoring
     }
 
     /// True while an operation that modifies system state (repairs, registry
     /// rollback, or self-update installation) is in flight and should not be
     /// cut short by an immediate quit or reboot.
     pub fn is_mutating(&self) -> bool {
-        self.is_fixing || self.is_restoring || self.is_updating
+        self.repair.is_fixing || self.safety.is_restoring || self.is_updating
     }
 
     /// How far the running update's download is, from 0 to 1.
@@ -751,7 +771,7 @@ impl App {
         if !self.is_updating {
             return None;
         }
-        match self.update_download? {
+        match self.update.download? {
             (_, 0) => None,
             (received, total) => Some((received as f32 / total as f32).clamp(0.0, 1.0)),
         }
@@ -761,12 +781,12 @@ impl App {
     /// the ones `handle_key` answers before anything else.
     pub fn dialog_open(&self) -> bool {
         self.pending_confirm.is_some()
-            || self.crash_report.is_some()
-            || self.setting_input.is_some()
-            || self.show_help
-            || self.welcome.is_some()
-            || self.usage_question
-            || self.usage_preview.is_some()
+            || self.overlays.crash_report.is_some()
+            || self.overlays.setting_input.is_some()
+            || self.overlays.show_help
+            || self.overlays.welcome.is_some()
+            || self.usage.question
+            || self.usage.preview.is_some()
     }
 
     /// Advance to the next tab in cyclic order (BIOS-style right navigation).
@@ -812,22 +832,22 @@ impl App {
     // ------------------------------------------------------------ log buffers
 
     pub fn push_scan_log(&mut self, msg: impl Into<String>) {
-        push_bounded_log(&mut self.scan_log_messages, msg);
+        push_bounded_log(&mut self.scan.log_messages, msg);
     }
 
     pub fn push_repair_log(&mut self, line: impl Into<String>) {
-        push_bounded_log(&mut self.repair_console_lines, line);
+        push_bounded_log(&mut self.repair.console_lines, line);
     }
 
     /// When the scan on screen started, in the audit log's format: its end
     /// minus its duration.
     fn scan_started(&self) -> Option<String> {
         let ended = chrono::NaiveDateTime::parse_from_str(
-            self.last_scan_timestamp.as_deref()?,
+            self.scan.last_timestamp.as_deref()?,
             "%Y-%m-%d %H:%M:%S",
         )
         .ok()?;
-        let took = chrono::TimeDelta::from_std(self.scan_duration.unwrap_or_default()).ok()?;
+        let took = chrono::TimeDelta::from_std(self.scan.duration.unwrap_or_default()).ok()?;
         Some(
             (ended - took - chrono::TimeDelta::seconds(1))
                 .format("%Y-%m-%d %H:%M:%S")
@@ -848,21 +868,27 @@ impl App {
         let path = report_dir.join(filename);
 
         let health = DiagnosticEngine::calculate_health_score(&self.issues);
-        self.audit_entries = self.audit_logger.recent_history();
+        self.safety.audit_entries = self.safety.audit_logger.recent_history();
         let entries = match self.scan_started() {
-            Some(since) => {
-                DiagnosticReporter::audit_since(&self.audit_logger.history_since(&since), &since)
-            }
+            Some(since) => DiagnosticReporter::audit_since(
+                &self.safety.audit_logger.history_since(&since),
+                &since,
+            ),
             None => Vec::new(),
         };
 
-        let notes: Vec<String> = self.not_checked.iter().map(|n| n.note.clone()).collect();
+        let notes: Vec<String> = self
+            .scan
+            .not_checked
+            .iter()
+            .map(|n| n.note.clone())
+            .collect();
         DiagnosticReporter::save_report(
             &path,
             &self.issues,
             health,
             &entries,
-            self.archived_issues.len(),
+            self.scan.archived_issues.len(),
             &notes,
         )
         .map(|_| path)
@@ -888,15 +914,15 @@ impl App {
         // a new scan, and [`Self::poll_external_scan_updates`] tells a scan from
         // another process apart by exactly this timestamp. Nothing scanned,
         // nothing to save — and nothing to overwrite a helper's results with.
-        let timestamp = self.last_scan_timestamp.clone()?;
+        let timestamp = self.scan.last_timestamp.clone()?;
         let mut state = ScanState::new(
-            self.health_score,
+            self.scan.health_score,
             self.issues.clone(),
             self.module_statuses.clone(),
-            self.scan_duration.map(|d| d.as_secs()),
+            self.scan.duration.map(|d| d.as_secs()),
         )
-        .with_archived(self.archived_issues.clone())
-        .with_not_checked(self.not_checked.clone());
+        .with_archived(self.scan.archived_issues.clone())
+        .with_not_checked(self.scan.not_checked.clone());
         state.timestamp = timestamp;
         Some(state)
     }
@@ -911,15 +937,15 @@ impl App {
             || self.is_busy()
             || self.pending_confirm.is_some()
             || !self.system_actions.persist_scan_state
-            || self.external_scan_poll_in_flight
+            || self.scan.external_poll_in_flight
         {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        self.external_scan_poll_in_flight = true;
-        let prev_stamp = self.external_scan_file_stamp;
+        self.scan.external_poll_in_flight = true;
+        let prev_stamp = self.scan.external_file_stamp;
         let tx = self.bg_tx.clone();
         handle.spawn_blocking(move || {
             let guard_tx = tx.clone();
@@ -953,7 +979,7 @@ impl App {
         let known: Vec<Issue> = self
             .issues
             .iter()
-            .chain(&self.archived_issues)
+            .chain(&self.scan.archived_issues)
             .cloned()
             .collect();
         carry_over(&mut all, &known);
@@ -963,19 +989,19 @@ impl App {
         let (_, default_statuses) = Self::module_lists(&self.engine);
         self.module_statuses =
             Self::reconcile_module_statuses(&default_statuses, &saved.module_statuses);
-        self.not_checked = std::mem::take(&mut saved.not_checked);
-        self.health_score = DiagnosticEngine::calculate_health_score(&shown);
+        self.scan.not_checked = std::mem::take(&mut saved.not_checked);
+        self.scan.health_score = DiagnosticEngine::calculate_health_score(&shown);
         self.issues = shown;
-        self.archived_issues = archived;
+        self.scan.archived_issues = archived;
         self.recount_module_statuses();
-        self.scan_duration = saved.scan_duration_secs.map(Duration::from_secs);
+        self.scan.duration = saved.scan_duration_secs.map(Duration::from_secs);
         self.clamp_filtered_selection();
 
         let message = format!(
             "Loaded background scan from {} (health: {}/100).",
-            saved.timestamp, self.health_score
+            saved.timestamp, self.scan.health_score
         );
-        self.last_scan_timestamp = Some(saved.timestamp);
+        self.scan.last_timestamp = Some(saved.timestamp);
         self.push_scan_log(message.clone());
         self.status_message = Some(message);
     }

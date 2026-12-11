@@ -18,7 +18,7 @@ const COLUMN: f32 = 620.0;
 const TEXT_HEIGHT: f32 = 270.0;
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    let Some(page) = app.welcome else {
+    let Some(page) = app.overlays.welcome else {
         return;
     };
     egui::ScrollArea::vertical()

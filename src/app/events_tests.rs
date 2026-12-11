@@ -12,9 +12,9 @@ use tokio::sync::mpsc::channel;
 fn scanning_app() -> (App, tokio::sync::mpsc::Sender<ScanEvent>) {
     let mut app = App::new();
     let (tx, rx) = channel::<ScanEvent>(64);
-    app.scan_event_rx = Some(rx);
-    app.is_scanning = true;
-    app.scan_started_at = Some(std::time::Instant::now());
+    app.scan.event_rx = Some(rx);
+    app.scan.is_scanning = true;
+    app.scan.started_at = Some(std::time::Instant::now());
     (app, tx)
 }
 
@@ -28,7 +28,8 @@ fn progress(module_id: &str, percent: u8, step: &str) -> ScanEvent {
 }
 
 fn find<'a>(app: &'a App, id: &str) -> &'a ModuleScanProgress {
-    app.module_progress_list
+    app.scan
+        .module_progress_list
         .iter()
         .find(|m| m.id == id)
         .expect("module is registered")
@@ -66,11 +67,12 @@ async fn a_trace_line_leaves_the_bar_and_the_step_alone() {
     assert_eq!(module.step, "Measuring junk & temp file size...");
     assert_eq!(module.step_since, since, "and its clock keeps running");
     assert!(
-        app.scan_log_messages
+        app.scan
+            .log_messages
             .iter()
             .any(|line| line.ends_with("C:\\Windows\\Temp (directory)")),
         "the line still reaches the log: {:?}",
-        app.scan_log_messages
+        app.scan.log_messages
     );
 }
 
@@ -161,7 +163,7 @@ async fn overall_progress_averages_the_modules_by_their_weight() {
     let weight = find(&app, "system_cleaner").weight as usize;
     assert!(weight > 1);
     assert_eq!(find(&app, "network").weight, 1);
-    let total = app.module_progress_list.len() - 1 + weight;
+    let total = app.scan.module_progress_list.len() - 1 + weight;
 
     tx.send(progress("system_cleaner", 10, "Analysing..."))
         .await
@@ -172,7 +174,7 @@ async fn overall_progress_averages_the_modules_by_their_weight() {
     app.process_background_events();
 
     assert_eq!(
-        app.scan_overall_progress as usize,
+        app.scan.overall_progress as usize,
         (10 * weight + 80) / total
     );
 }
@@ -183,6 +185,7 @@ async fn overall_progress_averages_the_modules_by_their_weight() {
 async fn the_bar_still_has_room_while_only_the_cleaner_runs() {
     let (mut app, tx) = scanning_app();
     let ids: Vec<String> = app
+        .scan
         .module_progress_list
         .iter()
         .map(|m| m.id.clone())
@@ -196,9 +199,9 @@ async fn the_bar_still_has_room_while_only_the_cleaner_runs() {
     app.process_background_events();
 
     assert!(
-        (70..=80).contains(&app.scan_overall_progress),
+        (70..=80).contains(&app.scan.overall_progress),
         "{}",
-        app.scan_overall_progress
+        app.scan.overall_progress
     );
 }
 
@@ -216,7 +219,7 @@ fn app_with_scratch_audit_log() -> (App, PathBuf) {
             .as_nanos()
     ));
     let mut app = App::new();
-    app.audit_logger = AuditLogger::with_dir_and_size(dir.clone(), 5 * 1024 * 1024);
+    app.safety.audit_logger = AuditLogger::with_dir_and_size(dir.clone(), 5 * 1024 * 1024);
     app.is_updating = true;
     (app, dir)
 }
@@ -267,6 +270,7 @@ async fn an_installed_update_clears_the_notice_and_restarts_into_it() {
 
     // Replacing the binary is exactly the kind of change this tool records.
     let entry = app
+        .safety
         .audit_entries
         .iter()
         .find(|e| e.action_type == "UPDATE")
@@ -325,7 +329,7 @@ async fn a_renamed_install_names_the_new_file_and_moves_the_background_entries()
 #[tokio::test]
 async fn a_run_in_flight_holds_the_restart_until_it_ends() {
     let (mut app, dir) = app_with_scratch_audit_log();
-    app.is_fixing = true;
+    app.repair.is_fixing = true;
 
     app.bg_tx
         .send(BackgroundEvent::UpdateInstallFinished {
@@ -343,7 +347,7 @@ async fn a_run_in_flight_holds_the_restart_until_it_ends() {
         "{message}"
     );
 
-    app.is_fixing = false;
+    app.repair.is_fixing = false;
     app.process_background_events();
     assert!(app.should_quit);
 
@@ -367,7 +371,10 @@ async fn a_restart_that_cannot_start_the_update_stays_open_and_says_so() {
     app.process_background_events();
 
     assert!(!app.should_quit);
-    assert!(app.restart_into.is_none(), "it would retry every frame");
+    assert!(
+        app.update.restart_into.is_none(),
+        "it would retry every frame"
+    );
     let message = app.status_message.clone().unwrap();
     assert!(message.contains("access denied"), "{message}");
     assert!(message.contains("Restart WinMedic"), "{message}");
@@ -399,6 +406,7 @@ async fn a_failed_install_falls_back_to_the_release_page_with_the_reason() {
     assert!(message.contains("release page"), "{}", message);
 
     let entry = app
+        .safety
         .audit_entries
         .iter()
         .find(|e| e.action_type == "UPDATE")
@@ -431,7 +439,7 @@ async fn a_running_update_knows_how_far_its_download_is() {
             .send(BackgroundEvent::UpdateDownloaded { received, total })
             .unwrap();
         app.process_background_events();
-        assert_eq!(app.update_download, Some((received, total)));
+        assert_eq!(app.update.download, Some((received, total)));
         assert_eq!(
             app.update_download_fraction(),
             fraction,
@@ -446,7 +454,7 @@ async fn a_running_update_knows_how_far_its_download_is() {
         .unwrap();
     app.process_background_events();
     assert_eq!(
-        app.update_step.as_deref(),
+        app.update.step.as_deref(),
         Some("Verifying the SHA256 checksum...")
     );
 }
@@ -457,8 +465,8 @@ async fn a_running_update_knows_how_far_its_download_is() {
 async fn an_update_that_ended_leaves_no_progress_behind() {
     let (mut app, dir) = app_with_scratch_audit_log();
     app.is_updating = true;
-    app.update_step = Some("Installing the new binary...".to_string());
-    app.update_download = Some((10, 10));
+    app.update.step = Some("Installing the new binary...".to_string());
+    app.update.download = Some((10, 10));
 
     app.bg_tx
         .send(BackgroundEvent::UpdateInstallFinished {
@@ -475,8 +483,8 @@ async fn an_update_that_ended_leaves_no_progress_behind() {
         .unwrap();
     app.process_background_events();
 
-    assert_eq!(app.update_step, None);
-    assert_eq!(app.update_download, None);
+    assert_eq!(app.update.step, None);
+    assert_eq!(app.update.download, None);
     assert_eq!(app.update_download_fraction(), None);
 
     let _ = std::fs::remove_dir_all(dir);
@@ -528,7 +536,7 @@ async fn a_late_progress_step_does_not_overwrite_the_outcome() {
 #[tokio::test]
 async fn the_elapsed_clock_stops_when_the_scan_does() {
     let (mut app, tx) = scanning_app();
-    app.scan_started_at = Some(std::time::Instant::now() - Duration::from_secs(90));
+    app.scan.started_at = Some(std::time::Instant::now() - Duration::from_secs(90));
 
     tx.send(ScanEvent::ScanCompleted {
         total_issues: 0,
@@ -548,9 +556,9 @@ async fn the_elapsed_clock_stops_when_the_scan_does() {
 fn repairing_app(total: usize) -> (App, tokio::sync::mpsc::Sender<RepairEvent>) {
     let mut app = App::new();
     let (tx, rx) = channel::<RepairEvent>(64);
-    app.repair_event_rx = Some(rx);
-    app.is_fixing = true;
-    app.total_to_fix = total;
+    app.repair.event_rx = Some(rx);
+    app.repair.is_fixing = true;
+    app.repair.total_to_fix = total;
     (app, tx)
 }
 
@@ -606,8 +614,8 @@ async fn a_simulation_leaves_the_last_real_runs_counts_alone() {
     .await
     .unwrap();
     app.process_background_events();
-    assert_eq!(app.last_repair, Some((2, 1)));
-    assert_eq!(app.last_simulation, None);
+    assert_eq!(app.repair.last_repair, Some((2, 1)));
+    assert_eq!(app.repair.last_simulation, None);
 
     for (end, planned) in [
         (
@@ -627,15 +635,15 @@ async fn a_simulation_leaves_the_last_real_runs_counts_alone() {
         ),
     ] {
         let (tx, rx) = channel::<RepairEvent>(4);
-        app.repair_event_rx = Some(rx);
-        app.is_fixing = true;
+        app.repair.event_rx = Some(rx);
+        app.repair.is_fixing = true;
         app.dry_run = true;
         tx.send(end).await.unwrap();
         app.process_background_events();
 
-        assert!(!app.is_fixing);
-        assert_eq!(app.last_repair, Some((2, 1)));
-        assert_eq!(app.last_simulation, Some(planned));
+        assert!(!app.repair.is_fixing);
+        assert_eq!(app.repair.last_repair, Some((2, 1)));
+        assert_eq!(app.repair.last_simulation, Some(planned));
     }
 }
 
@@ -664,7 +672,7 @@ async fn a_missing_restore_point_is_a_question_and_yes_repairs_without_one() {
 
     app.process_background_events();
 
-    assert!(!app.is_fixing, "the run has ended");
+    assert!(!app.repair.is_fixing, "the run has ended");
     assert!(!app.issues[0].is_fixed);
     let Some(ConfirmRequest::RepairWithoutRestorePoint { reason }) = &app.pending_confirm else {
         panic!("no question: {:?}", app.pending_confirm);
@@ -672,13 +680,14 @@ async fn a_missing_restore_point_is_a_question_and_yes_repairs_without_one() {
     assert!(reason.contains("System Protection is off"));
 
     app.confirm_pending_action();
-    assert!(app.is_fixing, "yes starts the repairs");
+    assert!(app.repair.is_fixing, "yes starts the repairs");
     assert!(
-        app.repair_console_lines
+        app.repair
+            .console_lines
             .iter()
             .any(|line| line.contains("without a restore point")),
         "and asks for no restore point: {:?}",
-        app.repair_console_lines
+        app.repair.console_lines
     );
 }
 
@@ -694,7 +703,7 @@ fn output(line: &str) -> RepairEvent {
 #[tokio::test]
 async fn a_step_follows_its_tools_percentage() {
     let (mut app, tx) = repairing_app(4);
-    app.repair_console_lines.clear();
+    app.repair.console_lines.clear();
     tx.send(RepairEvent::FixStarted {
         issue_id: "sys_dism_corrupt".to_string(),
         title: "Windows component store is corrupted".to_string(),
@@ -711,14 +720,14 @@ async fn a_step_follows_its_tools_percentage() {
     app.process_background_events();
 
     assert_eq!(
-        app.current_fix_title,
+        app.repair.current_fix_title,
         "Windows component store is corrupted"
     );
-    assert_eq!(app.repair_step_percent, Some(50.0));
+    assert_eq!(app.repair.step_percent, Some(50.0));
     assert!(app.repair_step_elapsed().is_some());
     assert_eq!(app.repair_fraction(), 0.5 / 4.0);
     assert_eq!(
-        Vec::from(app.repair_console_lines.clone()),
+        Vec::from(app.repair.console_lines.clone()),
         [
             "Repairing: Windows component store is corrupted",
             "Image Version: 10.0.26200.9457",
@@ -733,7 +742,7 @@ async fn a_step_follows_its_tools_percentage() {
     .await
     .unwrap();
     app.process_background_events();
-    assert_eq!(app.repair_step_percent, None);
+    assert_eq!(app.repair.step_percent, None);
     assert_eq!(app.repair_step_elapsed(), None);
     assert_eq!(app.repair_fraction(), 1.0 / 4.0);
 }
@@ -748,7 +757,7 @@ async fn a_dism_bar_takes_one_line_of_the_log() {
     lines.extend(decoder.finish());
 
     let (mut app, tx) = repairing_app(1);
-    app.repair_console_lines.clear();
+    app.repair.console_lines.clear();
     tx.send(RepairEvent::FixStarted {
         issue_id: "sys_dism_corrupt".to_string(),
         title: "Windows component store is corrupted".to_string(),
@@ -762,16 +771,18 @@ async fn a_dism_bar_takes_one_line_of_the_log() {
         app.process_background_events();
     }
 
-    assert_eq!(app.repair_step_percent, Some(100.0));
+    assert_eq!(app.repair.step_percent, Some(100.0));
     let bars: Vec<&String> = app
-        .repair_console_lines
+        .repair
+        .console_lines
         .iter()
         .filter(|l| l.contains('%'))
         .collect();
-    assert_eq!(bars.len(), 1, "{:?}", app.repair_console_lines);
+    assert_eq!(bars.len(), 1, "{:?}", app.repair.console_lines);
     assert!(bars[0].contains("100.0%"));
     assert!(
-        app.repair_console_lines
+        app.repair
+            .console_lines
             .contains(&"The component store is repairable.".to_string())
     );
 }
@@ -781,7 +792,7 @@ async fn a_dism_bar_takes_one_line_of_the_log() {
 #[tokio::test]
 async fn a_new_step_starts_its_own_progress_line() {
     let (mut app, tx) = repairing_app(2);
-    app.repair_console_lines.clear();
+    app.repair.console_lines.clear();
     for title in ["first", "second"] {
         tx.send(RepairEvent::FixStarted {
             issue_id: title.to_string(),
@@ -796,7 +807,8 @@ async fn a_new_step_starts_its_own_progress_line() {
     app.process_background_events();
 
     let bars = app
-        .repair_console_lines
+        .repair
+        .console_lines
         .iter()
         .filter(|l| l.contains("100.0%"))
         .count();
@@ -834,9 +846,9 @@ fn scanning_again(mut app: App) -> (App, tokio::sync::mpsc::Sender<ScanEvent>) {
     // No modules: the scan must not check this machine.
     app.engine = std::sync::Arc::new(DiagnosticEngine::with_modules(Vec::new()));
     app.start_scan();
-    assert!(app.is_scanning);
+    assert!(app.scan.is_scanning);
     let (tx, rx) = channel::<ScanEvent>(16);
-    app.scan_event_rx = Some(rx);
+    app.scan.event_rx = Some(rx);
     (app, tx)
 }
 
@@ -881,9 +893,9 @@ fn page_file_issue(id: &str) -> Issue {
 /// End a repair run in which `first` was repaired and `second` failed.
 async fn repair_run(app: &mut App, first: &str, second: &str) {
     let (tx, rx) = channel::<RepairEvent>(10);
-    app.repair_event_rx = Some(rx);
-    app.is_fixing = true;
-    app.repair_tally.clear();
+    app.repair.event_rx = Some(rx);
+    app.repair.is_fixing = true;
+    app.repair.tally.clear();
     tx.send(RepairEvent::FixFinished {
         issue_id: first.to_string(),
         result: Ok(Repaired::Changed("Done.".to_string())),
@@ -910,10 +922,10 @@ async fn repair_run(app: &mut App, first: &str, second: &str) {
 #[tokio::test]
 async fn a_finished_scan_and_repair_run_are_reported_when_the_user_agreed() {
     let sent = |app: &mut App| -> serde_json::Value {
-        serde_json::from_str(&app.last_usage_report.take().expect("a report")).unwrap()
+        serde_json::from_str(&app.usage.last_report.take().expect("a report")).unwrap()
     };
     let mut app = App::new();
-    app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
     app.config.share_usage_data = true;
 
     let (mut app, tx) = scanning_again(app);
@@ -942,14 +954,14 @@ async fn a_finished_scan_and_repair_run_are_reported_when_the_user_agreed() {
 
     app.dry_run = true;
     repair_run(&mut app, "one", "two").await;
-    assert_eq!(app.last_usage_report, None, "a simulation repaired nothing");
+    assert_eq!(app.usage.last_report, None, "a simulation repaired nothing");
 }
 
 /// Without the yes, the same scan and the same repairs send nothing.
 #[tokio::test]
 async fn nothing_is_reported_for_a_user_who_did_not_agree() {
     let mut app = App::new();
-    app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
     let (mut app, tx) = scanning_again(app);
     finish(
         &mut app,
@@ -958,7 +970,7 @@ async fn nothing_is_reported_for_a_user_who_did_not_agree() {
     )
     .await;
     repair_run(&mut app, "one", "missing").await;
-    assert_eq!(app.last_usage_report, None);
+    assert_eq!(app.usage.last_report, None);
 }
 
 /// #255: Q, or the close button, while repairs run. The window does not
@@ -968,8 +980,8 @@ async fn nothing_is_reported_for_a_user_who_did_not_agree() {
 async fn quitting_during_repairs_cancels_the_run_and_closes_once_it_has_ended() {
     let mut app = App::new();
     let (tx, rx) = channel::<RepairEvent>(8);
-    app.repair_event_rx = Some(rx);
-    app.is_fixing = true;
+    app.repair.event_rx = Some(rx);
+    app.repair.is_fixing = true;
     let cancel = tokio_util::sync::CancellationToken::new();
     app.cancel_token = Some(cancel.clone());
 
@@ -987,8 +999,8 @@ async fn quitting_during_repairs_cancels_the_run_and_closes_once_it_has_ended() 
     .await
     .unwrap();
     app.process_background_events();
-    assert!(!app.is_fixing);
-    assert_eq!(app.last_repair, Some((1, 0)), "the run is on record");
+    assert!(!app.repair.is_fixing);
+    assert_eq!(app.repair.last_repair, Some((1, 0)), "the run is on record");
     assert!(app.should_quit);
 }
 
@@ -1001,7 +1013,7 @@ fn quitting_closes_at_once_when_no_repair_runs() {
     assert!(app.should_quit);
 
     let mut app = App::new();
-    app.is_scanning = true;
+    app.scan.is_scanning = true;
     app.request_quit();
     assert!(app.should_quit);
 }
@@ -1015,26 +1027,26 @@ async fn a_cancelled_scan_brings_the_last_complete_scan_back() {
     let scanned_at = "2026-11-01 10:00:00";
     let mut app = App::new();
     app.issues = vec![dirty_bit()];
-    app.health_score = DiagnosticEngine::calculate_health_score(&app.issues);
-    app.last_scan_timestamp = Some(scanned_at.to_string());
-    app.scan_duration = Some(std::time::Duration::from_secs(42));
+    app.scan.health_score = DiagnosticEngine::calculate_health_score(&app.issues);
+    app.scan.last_timestamp = Some(scanned_at.to_string());
+    app.scan.duration = Some(std::time::Duration::from_secs(42));
     let storage = app
         .module_statuses
         .iter()
         .position(|m| m.0 == "storage")
         .expect("the storage check");
     app.module_statuses[storage].3 = ModuleStatus::Critical(1);
-    let health = app.health_score;
+    let health = app.scan.health_score;
     assert!(health < 100);
 
     let last_time =
         crate::modules::NotChecked::of("storage", &["Not checked last time.".to_string()]);
-    app.not_checked = last_time.clone();
+    app.scan.not_checked = last_time.clone();
 
     let (mut app, tx) = scanning_again(app);
     assert!(app.issues.is_empty(), "off the screen while the scan runs");
     assert!(
-        app.not_checked.is_empty(),
+        app.scan.not_checked.is_empty(),
         "and so is what it left unchecked"
     );
     tx.send(ScanEvent::ModuleFinished {
@@ -1052,14 +1064,14 @@ async fn a_cancelled_scan_brings_the_last_complete_scan_back() {
     .unwrap();
     app.process_background_events();
 
-    assert!(!app.is_scanning);
+    assert!(!app.scan.is_scanning);
     let shown: Vec<&str> = app.issues.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(shown, [dirty_bit().id.as_str()]);
-    assert_eq!(app.health_score, health);
+    assert_eq!(app.scan.health_score, health);
     assert_eq!(app.module_statuses[storage].3, ModuleStatus::Critical(1));
-    assert_eq!(app.not_checked, last_time);
-    assert_eq!(app.last_scan_timestamp.as_deref(), Some(scanned_at));
-    assert_eq!(app.scan_duration, Some(std::time::Duration::from_secs(42)));
+    assert_eq!(app.scan.not_checked, last_time);
+    assert_eq!(app.scan.last_timestamp.as_deref(), Some(scanned_at));
+    assert_eq!(app.scan.duration, Some(std::time::Duration::from_secs(42)));
     let message = app.status_message.clone().unwrap();
     assert!(
         message.contains("1 of 14") && message.contains("last complete scan"),
@@ -1093,14 +1105,14 @@ async fn what_a_finished_check_left_unchecked_is_kept_without_a_finding() {
     app.process_background_events();
 
     assert_eq!(
-        app.not_checked,
+        app.scan.not_checked,
         crate::modules::NotChecked::of(
             "system_cleaner",
             &["The component store was not checked.".to_string()]
         )
     );
     assert!(app.issues.is_empty());
-    assert_eq!(app.health_score, 100);
+    assert_eq!(app.scan.health_score, 100);
 }
 
 /// A first scan that is cancelled leaves no scan: no time, nothing to
@@ -1116,8 +1128,8 @@ async fn a_cancelled_first_scan_is_no_scan() {
     .unwrap();
     app.process_background_events();
 
-    assert!(!app.is_scanning);
-    assert_eq!(app.last_scan_timestamp, None);
+    assert!(!app.scan.is_scanning);
+    assert_eq!(app.scan.last_timestamp, None);
     assert!(app.scan_to_save().is_none());
     assert!(
         app.module_statuses
@@ -1174,7 +1186,7 @@ async fn a_repair_the_new_scan_no_longer_reports_still_waits_for_the_restart() {
     let windows = crate::modules::windows_updates::reboot_pending_finding("windows_updates", "e");
     let mut app = App::new();
     app.issues = vec![page_file, waiting(windows)];
-    app.archived_issues = vec![archived];
+    app.scan.archived_issues = vec![archived];
     let (mut app, tx) = scanning_again(app);
 
     finish(
@@ -1190,8 +1202,8 @@ async fn a_repair_the_new_scan_no_longer_reports_still_waits_for_the_restart() {
 
     let ids = |issues: &[Issue]| issues.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&app.issues), ["pagefile_disabled"]);
-    assert_eq!(ids(&app.archived_issues), ["winsock_reset"]);
-    assert!(app.issues[0].is_reboot_pending && app.archived_issues[0].is_reboot_pending);
+    assert_eq!(ids(&app.scan.archived_issues), ["winsock_reset"]);
+    assert!(app.issues[0].is_reboot_pending && app.scan.archived_issues[0].is_reboot_pending);
     assert_eq!(app.repairs_waiting_for_restart(), 1);
     let page_file = app.module_statuses.iter().find(|m| m.0 == "page_file");
     assert_eq!(page_file.map(|m| &m.3), Some(&ModuleStatus::Warning(1)));
@@ -1252,8 +1264,8 @@ async fn repairs_requiring_reboot_leave_the_restart_to_the_user() {
 
     app.issues.push(issue);
     let (tx, rx) = channel::<RepairEvent>(10);
-    app.repair_event_rx = Some(rx);
-    app.is_fixing = true;
+    app.repair.event_rx = Some(rx);
+    app.repair.is_fixing = true;
 
     tx.send(RepairEvent::FixFinished {
         issue_id: "pagefile_disabled".to_string(),
@@ -1273,7 +1285,7 @@ async fn repairs_requiring_reboot_leave_the_restart_to_the_user() {
 
     app.process_background_events();
 
-    assert!(!app.is_fixing);
+    assert!(!app.repair.is_fixing);
     assert!(app.issues[0].is_reboot_pending);
     assert!(!app.issues[0].is_fixed);
     assert_eq!(app.repairs_waiting_for_restart(), 1);
@@ -1305,8 +1317,8 @@ async fn a_cleanup_with_nothing_to_remove_is_no_failed_repair() {
         vec![],
     )];
     let (tx, rx) = channel::<RepairEvent>(10);
-    app.repair_event_rx = Some(rx);
-    app.is_fixing = true;
+    app.repair.event_rx = Some(rx);
+    app.repair.is_fixing = true;
     let why = "DISM still reports 2 reclaimable package(s).";
 
     tx.send(RepairEvent::FixFinished {
@@ -1326,11 +1338,12 @@ async fn a_cleanup_with_nothing_to_remove_is_no_failed_repair() {
     assert!(app.issues[0].is_fixed);
     assert_eq!(app.issues[0].nothing_to_remove.as_deref(), Some(why));
     assert_eq!(app.issues[0].fix_error, None);
-    assert_eq!(app.last_repair, Some((1, 0)));
+    assert_eq!(app.repair.last_repair, Some((1, 0)));
     assert!(
-        app.repair_console_lines
+        app.repair
+            .console_lines
             .contains(&format!("[OK] Nothing to remove: {why}")),
         "{:?}",
-        app.repair_console_lines
+        app.repair.console_lines
     );
 }

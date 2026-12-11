@@ -13,13 +13,13 @@ use eframe::egui::{self, RichText};
 pub fn show(ctx: &egui::Context, app: &mut App) {
     let overlay = if app.pending_confirm.is_some() {
         Some(Overlay::Confirm)
-    } else if app.crash_report.is_some() {
+    } else if app.overlays.crash_report.is_some() {
         Some(Overlay::CrashReport)
-    } else if app.usage_preview.is_some() {
+    } else if app.usage.preview.is_some() {
         Some(Overlay::UsagePreview)
-    } else if app.setting_input.is_some() {
+    } else if app.overlays.setting_input.is_some() {
         Some(Overlay::SettingInput)
-    } else if app.show_help {
+    } else if app.overlays.show_help {
         Some(Overlay::Help)
     } else {
         None
@@ -130,11 +130,15 @@ fn confirm(ctx: &egui::Context, app: &mut App, arrived: f32) {
 
 /// What a crash report will say, shown before anything leaves the PC (#236).
 fn crash_report(ctx: &egui::Context, app: &mut App, arrived: f32) {
-    let Some(report) = app.crash_report.as_ref() else {
+    let Some(report) = app.overlays.crash_report.as_ref() else {
         return;
     };
     let preview = report.preview();
-    let earlier = app.crash_offer.as_ref().map_or(0, |offer| offer.earlier);
+    let earlier = app
+        .overlays
+        .crash_offer
+        .as_ref()
+        .map_or(0, |offer| offer.earlier);
 
     let mut send = false;
     let mut save = false;
@@ -200,7 +204,7 @@ fn crash_report(ctx: &egui::Context, app: &mut App, arrived: f32) {
 
 /// "Show what is sent": a usage report as the sender is handed it.
 fn usage_preview(ctx: &egui::Context, app: &mut App, arrived: f32) {
-    let Some(report) = app.usage_preview.clone() else {
+    let Some(report) = app.usage.preview.clone() else {
         return;
     };
     let mut close = false;
@@ -244,7 +248,7 @@ fn setting_input(ctx: &egui::Context, app: &mut App, arrived: f32) {
 
     // Held across the closure so the text field can write straight into the
     // buffer `submit_setting_input` validates.
-    let Some(input) = app.setting_input.as_mut() else {
+    let Some(input) = app.overlays.setting_input.as_mut() else {
         return;
     };
     let title = input.setting_name.clone();
@@ -356,7 +360,7 @@ fn help(ctx: &egui::Context, app: &mut App, arrived: f32) {
     if introduction {
         app.open_welcome();
     } else if close {
-        app.show_help = false;
+        app.overlays.show_help = false;
     }
 }
 

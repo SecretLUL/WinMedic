@@ -61,7 +61,7 @@ fn the_desktop_front_end_gets_the_real_machine() {
     assert!(app.system_actions.self_update.is_live());
     assert!(app.system_actions.persist_scan_state);
     assert!(app.system_actions.persist_config);
-    assert!(app.audit_logger.is_live());
+    assert!(app.safety.audit_logger.is_live());
     assert!(app.engine.records_audit_log());
 }
 
@@ -80,7 +80,7 @@ fn a_default_app_repairs_without_creating_restore_points() {
 fn a_default_app_writes_no_audit_log() {
     let app = App::new();
 
-    assert!(!app.audit_logger.is_live());
+    assert!(!app.safety.audit_logger.is_live());
     assert!(!app.engine.records_audit_log());
 }
 
@@ -335,7 +335,7 @@ fn confirming_the_removal_notes_it_and_closes_the_window() {
     };
     app.system_actions.persist_config = true;
     app.system_actions.persist_scan_state = true;
-    app.restart_into = Some(std::path::PathBuf::from("winmedic-v9.9.9.exe"));
+    app.update.restart_into = Some(std::path::PathBuf::from("winmedic-v9.9.9.exe"));
 
     app.request_remove();
     let request = app.pending_confirm.clone().expect("the button did not ask");
@@ -369,7 +369,10 @@ fn confirming_the_removal_notes_it_and_closes_the_window() {
     // `main` is about to delete, and bring them back.
     assert!(!app.system_actions.persist_config);
     assert!(!app.system_actions.persist_scan_state);
-    assert_eq!(app.restart_into, None, "it would restart into an update");
+    assert_eq!(
+        app.update.restart_into, None,
+        "it would restart into an update"
+    );
 }
 
 /// The default app's removal does nothing, like its other actions.
@@ -391,9 +394,9 @@ fn a_default_app_removes_nothing() {
 #[test]
 fn the_removal_is_not_offered_while_winmedic_works() {
     let busy: [fn(&mut App); 4] = [
-        |app| app.is_scanning = true,
-        |app| app.is_fixing = true,
-        |app| app.is_restoring = true,
+        |app| app.scan.is_scanning = true,
+        |app| app.repair.is_fixing = true,
+        |app| app.safety.is_restoring = true,
         |app| app.is_updating = true,
     ];
     for make_busy in busy {

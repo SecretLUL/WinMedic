@@ -105,7 +105,7 @@ pub fn handle_key(app: &mut App, code: Key) {
 
     // The introduction takes the whole window, so every key that drives what
     // it covers is inert: a stray `s` would start a scan behind it.
-    if app.welcome.is_some() {
+    if app.overlays.welcome.is_some() {
         match code {
             Key::Enter | Key::Right => app.welcome_next(),
             Key::Left | Key::Backspace => app.welcome_back(),
@@ -116,7 +116,7 @@ pub fn handle_key(app: &mut App, code: Key) {
     }
 
     // The crash report on screen swallows keys too: sending takes a click.
-    if app.crash_report.is_some() {
+    if app.overlays.crash_report.is_some() {
         if code == Key::Esc {
             app.close_crash_report();
         }
@@ -124,7 +124,7 @@ pub fn handle_key(app: &mut App, code: Key) {
     }
 
     // "Show what is sent" lies over the question and over Settings.
-    if app.usage_preview.is_some() {
+    if app.usage.preview.is_some() {
         if code == Key::Esc {
             app.close_usage_preview();
         }
@@ -133,7 +133,7 @@ pub fn handle_key(app: &mut App, code: Key) {
 
     // The question about usage data takes the whole window too. Esc leaves
     // it unanswered, which is a no; a yes takes a click on Yes.
-    if app.usage_question {
+    if app.usage.question {
         if code == Key::Esc {
             app.answer_usage_question(false);
         }
@@ -142,17 +142,17 @@ pub fn handle_key(app: &mut App, code: Key) {
 
     // A pending setting numeric input modal owns its own TextEdit in the GUI;
     // swallow shortcuts so keys cannot leak behind it, and let Esc cancel.
-    if app.setting_input.is_some() {
+    if app.overlays.setting_input.is_some() {
         if code == Key::Esc {
             app.cancel_setting_input();
         }
         return;
     }
 
-    if app.show_help {
+    if app.overlays.show_help {
         match code {
             Key::Char('?') | Key::Esc | Key::Char('q') | Key::Char('Q') => {
-                app.show_help = false;
+                app.overlays.show_help = false;
             }
             _ => {}
         }
@@ -165,7 +165,7 @@ pub fn handle_key(app: &mut App, code: Key) {
 
     match code {
         Key::Char('q') | Key::Char('Q') => app.request_quit(),
-        Key::Char('?') => app.show_help = true,
+        Key::Char('?') => app.overlays.show_help = true,
         Key::F7 => app.toggle_advanced_mode(),
 
         Key::Char('1') => app.goto_tab(TAB_HOME),
@@ -269,7 +269,7 @@ pub fn handle_key(app: &mut App, code: Key) {
         Key::Home if app.active_tab == TAB_HOME => app.first_issue(),
         Key::End if app.active_tab == TAB_HOME => app.last_issue(),
 
-        Key::Char('/') if app.active_tab == TAB_HOME => app.focus_search = true,
+        Key::Char('/') if app.active_tab == TAB_HOME => app.overlays.focus_search = true,
         Key::Char('c') | Key::Char('C') if app.active_tab == TAB_HOME => {
             app.toggle_severity_filter(Severity::Critical);
         }

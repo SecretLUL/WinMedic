@@ -31,7 +31,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     // Before the body, so the body gets whatever height the log leaves.
     log_panel(ui, app);
 
-    if app.is_scanning || app.issues.is_empty() {
+    if app.scan.is_scanning || app.issues.is_empty() {
         checks(ui, app);
     } else {
         findings::show(ui, app);
@@ -77,7 +77,7 @@ pub(super) fn deletes_ticked_files(app: &App) -> bool {
 }
 
 pub(super) fn has_scanned(app: &App) -> bool {
-    app.scan_duration.is_some() || app.last_scan_timestamp.is_some() || !app.issues.is_empty()
+    app.scan.duration.is_some() || app.scan.last_timestamp.is_some() || !app.issues.is_empty()
 }
 
 /// What the page has to say, in either mode: each is a page of its own to
@@ -91,9 +91,9 @@ pub(crate) enum Stage {
 }
 
 pub(crate) fn stage(app: &App) -> Stage {
-    if app.is_scanning {
+    if app.scan.is_scanning {
         Stage::Scanning
-    } else if app.is_fixing {
+    } else if app.repair.is_fixing {
         Stage::Repairing
     } else if !has_scanned(app) {
         Stage::Unscanned
@@ -129,14 +129,15 @@ fn cancel(ui: &mut egui::Ui, app: &App, text: &str) -> egui::Response {
 fn header(ui: &mut egui::Ui, app: &mut App) {
     let palette = theme::palette(ui);
 
-    if app.is_scanning {
+    if app.scan.is_scanning {
         headline(ui, "Scanning this PC...", None);
-        progress(ui, app.scan_overall_progress as f32 / 100.0, None);
-        let mut line = vec![format!("{}% complete", app.scan_overall_progress)];
+        progress(ui, app.scan.overall_progress as f32 / 100.0, None);
+        let mut line = vec![format!("{}% complete", app.scan.overall_progress)];
         if let Some(elapsed) = app.scan_elapsed() {
             line.push(format!("running for {}", format_duration(elapsed)));
         }
         let running: Vec<&str> = app
+            .scan
             .module_progress_list
             .iter()
             .filter(|m| !m.is_done && m.percent > 0)
@@ -150,7 +151,7 @@ fn header(ui: &mut egui::Ui, app: &mut App) {
         if cancel(ui, app, "Cancel scan").clicked() {
             app.cancel_current_operation();
         }
-    } else if app.is_fixing {
+    } else if app.repair.is_fixing {
         headline(
             ui,
             if app.dry_run {
@@ -160,17 +161,17 @@ fn header(ui: &mut egui::Ui, app: &mut App) {
             },
             None,
         );
-        let done = app.fixed_count + app.failed_count;
+        let done = app.repair.fixed_count + app.repair.failed_count;
         progress(
             ui,
             app.repair_fraction(),
-            (app.failed_count > 0).then_some(palette.amber),
+            (app.repair.failed_count > 0).then_some(palette.amber),
         );
-        let mut line = format!("{done} of {} done", app.total_to_fix);
-        if !app.current_fix_title.is_empty() {
-            line.push_str(&format!(" · now: {}", app.current_fix_title));
+        let mut line = format!("{done} of {} done", app.repair.total_to_fix);
+        if !app.repair.current_fix_title.is_empty() {
+            line.push_str(&format!(" · now: {}", app.repair.current_fix_title));
         }
-        if let Some(percent) = app.repair_step_percent {
+        if let Some(percent) = app.repair.step_percent {
             line.push_str(&format!(" · {percent:.0}%"));
         }
         if let Some(elapsed) = app.repair_step_elapsed() {
@@ -270,7 +271,7 @@ fn progress(ui: &mut egui::Ui, fraction: f32, fill: Option<egui::Color32>) {
 fn last_runs(ui: &mut egui::Ui, app: &App) {
     let palette = theme::palette(ui);
     ui.horizontal_wrapped(|ui| {
-        match (&app.last_scan_timestamp, app.scan_duration) {
+        match (&app.scan.last_timestamp, app.scan.duration) {
             (Some(timestamp), Some(duration)) => {
                 ui.label(theme::muted(format!(
                     "Last scan: {timestamp} (took {})",
@@ -288,8 +289,11 @@ fn last_runs(ui: &mut egui::Ui, app: &App) {
             }
             (None, None) => {}
         }
-        ui.label(theme::muted(format!("· Health {} / 100", app.health_score)));
-        if let Some((repaired, failed)) = app.last_repair {
+        ui.label(theme::muted(format!(
+            "· Health {} / 100",
+            app.scan.health_score
+        )));
+        if let Some((repaired, failed)) = app.repair.last_repair {
             ui.label(theme::muted("· Last repair:"));
             ui.colored_label(palette.green, format!("{repaired} repaired"));
             if failed > 0 {
@@ -297,7 +301,7 @@ fn last_runs(ui: &mut egui::Ui, app: &App) {
             }
         }
         // A simulation repairs nothing; while simulating, what it planned.
-        if let Some(planned) = app.last_simulation.filter(|_| app.dry_run) {
+        if let Some(planned) = app.repair.last_simulation.filter(|_| app.dry_run) {
             ui.label(theme::muted(format!(
                 "· Last simulation: {planned} planned"
             )));
@@ -337,7 +341,7 @@ fn actions(ui: &mut egui::Ui, app: &mut App, open: usize) {
 fn notices(ui: &mut egui::Ui, app: &mut App) {
     let palette = theme::palette(ui);
 
-    if !app.is_scanning {
+    if !app.scan.is_scanning {
         for (_, name, _, status) in &app.module_statuses {
             if let ModuleStatus::Failed(reason) = status {
                 ui.colored_label(
@@ -355,7 +359,10 @@ fn checks(ui: &mut egui::Ui, app: &mut App) {
     ui.add_space(4.0);
     theme::section(
         ui,
-        &format!("What the scan checks ({})", app.module_progress_list.len()),
+        &format!(
+            "What the scan checks ({})",
+            app.scan.module_progress_list.len()
+        ),
     );
     egui::ScrollArea::vertical()
         .id_salt("checks")
@@ -366,10 +373,10 @@ fn checks(ui: &mut egui::Ui, app: &mut App) {
                 .striped(true)
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
-                    for module in &app.module_progress_list {
+                    for module in &app.scan.module_progress_list {
                         ui.label(&module.name).on_hover_text(&module.id);
 
-                        if app.is_scanning {
+                        if app.scan.is_scanning {
                             let fill = if module.failure.is_some() {
                                 palette.red
                             } else if module.is_done {
@@ -426,7 +433,11 @@ fn checks(ui: &mut egui::Ui, app: &mut App) {
                                 .map(|(.., status)| status);
                             // A check that left a part unchecked did not pass
                             // all of it, whatever its findings say (#336).
-                            let partly = app.not_checked.iter().any(|n| n.module_id == module.id);
+                            let partly = app
+                                .scan
+                                .not_checked
+                                .iter()
+                                .any(|n| n.module_id == module.id);
                             let (text, color) = match status {
                                 Some(ModuleStatus::Passed) if partly => {
                                     ("Partly not checked".to_string(), Some(palette.amber))
@@ -518,7 +529,7 @@ fn log_panel(ui: &mut egui::Ui, app: &mut App) {
     // Until the user picks one, show whichever run happened last. Only a pick
     // is stored: stored on every frame, the default of the first frame, before
     // any repair, would stick.
-    let default_kind = if app.is_fixing || app.total_to_fix > 0 {
+    let default_kind = if app.repair.is_fixing || app.repair.total_to_fix > 0 {
         LogKind::Repair
     } else {
         LogKind::Scan
@@ -572,11 +583,11 @@ fn log_panel(ui: &mut egui::Ui, app: &mut App) {
         if open {
             ui.add_space(4.0);
             match kind {
-                LogKind::Scan => log_view(ui, "scan_log", &app.scan_log_messages, |_, _| None),
+                LogKind::Scan => log_view(ui, "scan_log", &app.scan.log_messages, |_, _| None),
                 LogKind::Repair => log_view(
                     ui,
                     "repair_log",
-                    &app.repair_console_lines,
+                    &app.repair.console_lines,
                     // The engine already marks its own outcomes in the text, so
                     // colouring on those markers keeps a long run scannable
                     // without the view having to parse anything.

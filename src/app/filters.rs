@@ -73,7 +73,7 @@ impl App {
     /// changed only the list on screen: a finding unticked while DISM ran
     /// was repaired anyway (#262).
     pub fn selection_locked(&self) -> bool {
-        self.is_fixing
+        self.repair.is_fixing
     }
 
     pub fn toggle_selected_issue(&mut self) {
@@ -232,7 +232,7 @@ impl App {
         self.severity_filter = None;
         self.module_filter = None;
         self.search_query.clear();
-        self.focus_search = false;
+        self.overlays.focus_search = false;
         self.clamp_filtered_selection();
     }
 
@@ -381,7 +381,7 @@ mod tests {
         let mut app = app_with_issues();
         app.deselect_all_issues();
         app.issues[1].is_selected = true;
-        app.is_fixing = true;
+        app.repair.is_fixing = true;
 
         app.select_all_issues();
         app.toggle_select_all_issues();
@@ -394,7 +394,7 @@ mod tests {
         app.deselect_all_issues();
         assert!(app.issues[1].is_selected);
 
-        app.is_fixing = false;
+        app.repair.is_fixing = false;
         app.deselect_all_issues();
         assert!(
             !app.issues[1].is_selected,

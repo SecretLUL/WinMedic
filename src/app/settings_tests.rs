@@ -52,7 +52,7 @@ fn every_reachable_index_has_a_label() {
 #[test]
 fn every_setting_is_on_exactly_one_page() {
     let mut app = App::new();
-    app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
     let mut order: Vec<usize> = app
         .settings_in_order()
         .into_iter()
@@ -65,7 +65,7 @@ fn every_setting_is_on_exactly_one_page() {
 
     // Without a receiver the switch for usage data is on no page, and
     // the arrow keys never reach it.
-    app.usage_receiver = None;
+    app.usage.receiver = None;
     let order = app.settings_in_order();
     assert_eq!(order.len(), AppConfig::SETTING_COUNT - 1);
     assert!(!order.contains(&SettingId::ShareUsageData));
@@ -76,7 +76,7 @@ fn every_setting_is_on_exactly_one_page() {
 #[test]
 fn the_page_follows_the_keyboard() {
     let mut app = App::new();
-    app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
     app.select_setting(SettingId::CreateVssBeforeRepair);
     let mut seen = vec![app.settings_page()];
     for _ in 1..AppConfig::SETTING_COUNT {
@@ -104,28 +104,28 @@ fn the_page_follows_the_keyboard() {
 #[test]
 fn switching_usage_data_on_in_settings_asks_the_question() {
     let mut app = App::new();
-    app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
     app.select_setting(SettingId::ShareUsageData);
 
     app.toggle_current_setting();
-    assert!(app.usage_question);
+    assert!(app.usage.question);
     assert!(!app.config.share_usage_data);
     app.answer_usage_question(false);
 
     for increase in [true, false] {
         app.adjust_current_setting(increase);
-        assert!(app.usage_question);
+        assert!(app.usage.question);
         assert!(!app.config.share_usage_data);
         app.answer_usage_question(false);
     }
     app.open_setting_input();
-    assert!(app.usage_question);
+    assert!(app.usage.question);
     app.answer_usage_question(true);
     assert!(app.config.share_usage_data);
 
     app.toggle_current_setting();
     assert!(!app.config.share_usage_data, "off needs no question");
-    assert!(!app.usage_question);
+    assert!(!app.usage.question);
 }
 
 #[test]
@@ -171,15 +171,15 @@ fn open_setting_input_opens_dialog_for_numeric_settings() {
     app.select_setting(SettingId::TempCleanThresholdMb);
     app.open_setting_input();
 
-    assert!(app.setting_input.is_some());
-    let input = app.setting_input.as_ref().unwrap();
+    assert!(app.overlays.setting_input.is_some());
+    let input = app.overlays.setting_input.as_ref().unwrap();
     assert_eq!(input.setting_id, SettingId::TempCleanThresholdMb);
     assert_eq!(input.setting_name, "Temp file threshold");
     assert_eq!(input.buffer, "500");
 
     app.select_setting(SettingId::MaxEventLogHours);
     app.open_setting_input();
-    let input5 = app.setting_input.as_ref().unwrap();
+    let input5 = app.overlays.setting_input.as_ref().unwrap();
     assert_eq!(input5.setting_id, SettingId::MaxEventLogHours);
     assert_eq!(input5.setting_name, "Event log analysis window");
     assert_eq!(input5.buffer, "24");
@@ -220,44 +220,58 @@ fn submit_setting_input_validates_and_updates_config() {
     app.open_setting_input();
 
     // Valid edit
-    if let Some(input) = app.setting_input.as_mut() {
+    if let Some(input) = app.overlays.setting_input.as_mut() {
         input.buffer = "750".to_string();
     }
     assert!(app.submit_setting_input());
-    assert!(app.setting_input.is_none());
+    assert!(app.overlays.setting_input.is_none());
     assert_eq!(app.config.temp_clean_threshold_mb, 750);
 
     // Invalid edit: empty
     app.select_setting(SettingId::TempCleanThresholdMb);
     app.open_setting_input();
-    if let Some(input) = app.setting_input.as_mut() {
+    if let Some(input) = app.overlays.setting_input.as_mut() {
         input.buffer = "".to_string();
     }
     assert!(!app.submit_setting_input());
-    assert!(app.setting_input.is_some());
-    assert!(app.setting_input.as_ref().unwrap().error_msg.is_some());
+    assert!(app.overlays.setting_input.is_some());
+    assert!(
+        app.overlays
+            .setting_input
+            .as_ref()
+            .unwrap()
+            .error_msg
+            .is_some()
+    );
 
     // Cancel dialog
     app.cancel_setting_input();
-    assert!(app.setting_input.is_none());
+    assert!(app.overlays.setting_input.is_none());
 
     // Test helper frequency setting
     app.select_setting(SettingId::HelperFrequencyHours);
     app.open_setting_input();
-    assert!(app.setting_input.is_some());
-    let input8 = app.setting_input.as_ref().unwrap();
+    assert!(app.overlays.setting_input.is_some());
+    let input8 = app.overlays.setting_input.as_ref().unwrap();
     assert_eq!(input8.setting_id, SettingId::HelperFrequencyHours);
     assert_eq!(input8.setting_name, "WinMedicHelper scan frequency");
     assert_eq!(input8.buffer, "24");
 
     // In range, but Task Scheduler has no way to repeat every 30 h.
-    if let Some(input) = app.setting_input.as_mut() {
+    if let Some(input) = app.overlays.setting_input.as_mut() {
         input.buffer = "30".to_string();
     }
     assert!(!app.submit_setting_input());
-    assert!(app.setting_input.as_ref().unwrap().error_msg.is_some());
+    assert!(
+        app.overlays
+            .setting_input
+            .as_ref()
+            .unwrap()
+            .error_msg
+            .is_some()
+    );
 
-    if let Some(input) = app.setting_input.as_mut() {
+    if let Some(input) = app.overlays.setting_input.as_mut() {
         input.buffer = "48".to_string();
     }
     assert!(app.submit_setting_input());

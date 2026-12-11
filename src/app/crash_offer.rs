@@ -83,20 +83,20 @@ impl App {
             // which is better than not at all.
             let _ = self.config.save();
         }
-        self.crash_offer = crashes.first().map(|crash| CrashOffer {
+        self.overlays.crash_offer = crashes.first().map(|crash| CrashOffer {
             crash: crash.clone(),
             earlier: crashes.len() - 1,
         });
     }
 
     pub fn dismiss_crash_offer(&mut self) {
-        self.crash_offer = None;
+        self.overlays.crash_offer = None;
     }
 
     /// Show what the report will say, before anything is sent.
     pub fn open_crash_report(&mut self) {
-        if let Some(offer) = &self.crash_offer {
-            self.crash_report = Some(Report::of(
+        if let Some(offer) = &self.overlays.crash_offer {
+            self.overlays.crash_report = Some(Report::of(
                 &offer.crash,
                 &Identity::of_this_pc(),
                 &crash_log::windows_build(),
@@ -105,13 +105,13 @@ impl App {
     }
 
     pub fn close_crash_report(&mut self) {
-        self.crash_report = None;
+        self.overlays.crash_report = None;
     }
 
     /// Open the filled-in form in the browser. Returns what has to go on the
     /// clipboard, because the URL could not carry it.
     pub fn send_crash_report(&mut self) -> Option<String> {
-        let draft = self.crash_report.as_ref()?.draft();
+        let draft = self.overlays.crash_report.as_ref()?.draft();
         match (self.system_actions.open_issue_form)(&draft.url) {
             Ok(()) => {
                 self.status_message = Some(if draft.to_paste.is_some() {
@@ -119,8 +119,8 @@ impl App {
                 } else {
                     "The bug report form is open in your browser.".to_string()
                 });
-                self.crash_report = None;
-                self.crash_offer = None;
+                self.overlays.crash_report = None;
+                self.overlays.crash_offer = None;
                 draft.to_paste
             }
             Err(e) => {
@@ -132,7 +132,7 @@ impl App {
 
     /// Save the report into the reports folder, for sending some other way.
     pub fn save_crash_report(&mut self) {
-        let Some(report) = &self.crash_report else {
+        let Some(report) = &self.overlays.crash_report else {
             return;
         };
         let dir = (self.system_actions.reports_dir)();
@@ -171,7 +171,7 @@ mod tests {
     fn the_newest_crash_is_offered_once() {
         let mut app = App::new();
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
-        let offer = app.crash_offer.clone().unwrap();
+        let offer = app.overlays.crash_offer.clone().unwrap();
         assert_eq!(
             offer.crash.summary,
             "Exception c0000409 in winmedic.exe+0x1035"
@@ -185,7 +185,7 @@ mod tests {
             &own_crash(),
             a_day_after_it() + chrono::Duration::hours(1),
         );
-        assert_eq!(app.crash_offer, None);
+        assert_eq!(app.overlays.crash_offer, None);
     }
 
     #[test]
@@ -196,7 +196,7 @@ mod tests {
             &own_crash(),
             a_day_after_it() + chrono::Duration::days(FIRST_LOOK_BACK_DAYS),
         );
-        assert_eq!(app.crash_offer, None);
+        assert_eq!(app.overlays.crash_offer, None);
     }
 
     #[test]
@@ -206,13 +206,13 @@ mod tests {
 
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
         app.open_crash_report();
-        let shown = app.crash_report.clone().unwrap();
+        let shown = app.overlays.crash_report.clone().unwrap();
         assert!(shown.preview().contains("winmedic.exe+0x1035"));
 
         // The inert action opens nothing and says yes.
         assert_eq!(app.send_crash_report(), None);
-        assert_eq!(app.crash_report, None);
-        assert_eq!(app.crash_offer, None);
+        assert_eq!(app.overlays.crash_report, None);
+        assert_eq!(app.overlays.crash_offer, None);
         assert_eq!(
             app.status_message.as_deref(),
             Some("The bug report form is open in your browser.")
@@ -226,7 +226,7 @@ mod tests {
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
         app.open_crash_report();
         assert_eq!(app.send_crash_report(), None);
-        assert!(app.crash_report.is_some());
+        assert!(app.overlays.crash_report.is_some());
         assert_eq!(app.status_message.as_deref(), Some("URL rejected"));
     }
 
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(
             std::fs::read_to_string(saved[0].path()).unwrap(),
-            app.crash_report.as_ref().unwrap().preview()
+            app.overlays.crash_report.as_ref().unwrap().preview()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
