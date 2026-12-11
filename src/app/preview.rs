@@ -439,4 +439,22 @@ mod tests {
         assert!(preview.needs_restart);
         assert_eq!(preview.benefits, vec![Benefit::Memory]);
     }
+
+    #[test]
+    fn typed_issue_metadata_takes_precedence_over_legacy_id_matching() {
+        let custom = issue("brand_new_future_finding", Severity::Warning)
+            .with_benefit(Benefit::Updates)
+            .with_pace(Pace::Long)
+            .with_frees_unmeasured(true)
+            .with_deletes_files(true);
+        assert_eq!(Benefit::of(&custom), Some(Benefit::Updates));
+        assert_eq!(Pace::of(&custom), Pace::Long);
+        assert!(crate::gui::views::home::deletes_files(&custom));
+
+        let app = app_with(vec![custom]);
+        let preview = app.repair_preview();
+        assert_eq!(preview.benefits, vec![Benefit::Updates]);
+        assert_eq!(preview.pace, Pace::Long);
+        assert!(preview.frees_unmeasured);
+    }
 }

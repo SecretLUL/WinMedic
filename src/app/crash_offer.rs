@@ -249,4 +249,17 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn read_bounded_crash_log_caps_large_files() {
+        let path =
+            std::env::temp_dir().join(format!("winmedic_bounded_crash_{}.log", std::process::id()));
+        let oversized = vec![b'A'; (MAX_CRASH_LOG_BYTES as usize) + 64 * 1024];
+        std::fs::write(&path, &oversized).unwrap();
+
+        let read = read_bounded_crash_log(&path).expect("should read capped log");
+        assert_eq!(read.len(), MAX_CRASH_LOG_BYTES as usize);
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

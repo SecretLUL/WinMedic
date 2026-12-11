@@ -443,3 +443,28 @@ fn test_dismiss_restart_action_leaves_status_message() {
             .is_some_and(|m| m.contains("Restart postponed"))
     );
 }
+
+#[test]
+fn remove_body_reports_winget_package_and_caches_in_request_remove() {
+    let winget_exe = std::path::Path::new(
+        r"C:\Users\Test\AppData\Local\Microsoft\WinGet\Packages\SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe\winmedic.exe",
+    );
+    let body = ConfirmRequest::remove_body_for_exe(Some(winget_exe));
+    assert!(
+        body.iter().any(|l| l.contains("WinGet's entry")),
+        "expected WinGet line in {:?}",
+        body
+    );
+
+    let mut app = App::new();
+    app.request_remove();
+    assert!(
+        app.overlays.cached_remove_body.is_some(),
+        "request_remove must precompute and cache Remove body"
+    );
+    let cached = app.overlays.cached_remove_body.clone().unwrap();
+    assert_eq!(app.confirm_body().as_deref(), Some(cached.as_slice()));
+
+    app.dismiss_confirm();
+    assert!(app.overlays.cached_remove_body.is_none());
+}

@@ -286,3 +286,148 @@ fn test_app_persists_and_restores_scan_state() {
 
     let _ = std::fs::remove_file(tmp);
 }
+
+#[test]
+fn is_restoring_blocks_scan_repair_archive_reboot_quit_and_export() {
+    let mut app = App::new();
+    let mut reboot_issue = finding("chkdsk");
+    reboot_issue.is_reboot_pending = true;
+    app.issues = vec![finding("dns"), reboot_issue];
+    app.safety.is_restoring = true;
+
+    assert!(app.is_busy());
+    assert!(app.is_mutating());
+
+    app.start_scan();
+    assert!(!app.scan.is_scanning);
+
+    app.start_repairs();
+    assert!(!app.repair.is_fixing);
+
+    app.archive_issue(0);
+    assert_eq!(app.issues.len(), 2, "archive blocked while restoring");
+
+    app.show_reboot_notice();
+    assert!(
+        app.pending_confirm.is_none(),
+        "reboot blocked while restoring"
+    );
+
+    assert!(
+        app.export_report().is_err(),
+        "export blocked while restoring"
+    );
+
+    app.request_quit();
+    assert!(!app.should_quit, "immediate quit blocked while restoring");
+    assert!(app.quit_when_repairs_end);
+}
+
+#[test]
+fn is_updating_blocks_reboot_and_immediate_quit() {
+    let mut app = App::new();
+    let mut reboot_issue = finding("chkdsk");
+    reboot_issue.is_reboot_pending = true;
+    app.issues = vec![reboot_issue];
+    app.is_updating = true;
+
+    assert!(app.is_mutating());
+
+    app.show_reboot_notice();
+    assert!(
+        app.pending_confirm.is_none(),
+        "reboot blocked while updating"
+    );
+
+    app.request_quit();
+    assert!(!app.should_quit, "immediate quit blocked while updating");
+    assert!(app.quit_when_repairs_end);
+}
+
+#[test]
+fn sync_calls_without_tokio_runtime_do_not_panic() {
+    let mut app = App::new();
+    app.issues = vec![finding("dns")];
+
+    app.start_scan();
+    assert!(!app.scan.is_scanning);
+
+    app.start_repairs();
+    assert!(!app.repair.is_fixing);
+
+    app.pending_confirm = Some(ConfirmRequest::Rollback {
+        description: "b1".to_string(),
+        key_path: "HKCU\\Test".to_string(),
+        file_path: "C:\\b1.reg".to_string(),
+    });
+    app.confirm_pending_action();
+    assert!(!app.safety.is_restoring);
+}
+
+#[tokio::test]
+async fn opening_settings_on_default_app_is_completely_inert() {
+    let mut app = App::new();
+    app.goto_tab(TAB_SETTINGS);
+    // Inert `list_restore_points` resolves immediately to an empty Vec without
+    // spawning PowerShell, and inert `list_backups` reads nothing from the host.
+    for _ in 0..20 {
+        app.process_background_events();
+        if !app.safety.restore_points_loading {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!app.safety.restore_points_loading);
+    assert!(app.safety.vss_restore_points.is_empty());
+    assert!(app.safety.backup_records.is_empty());
+}
+
+#[tokio::test]
+async fn poll_external_scan_updates_respects_helper_enabled_and_confirm_modal() {
+    let mut app = App::new();
+    app.system_actions.persist_scan_state = true;
+    app.config.helper_enabled = false;
+
+    app.poll_external_scan_updates();
+    assert!(
+        !app.scan.external_poll_in_flight,
+        "polling must stay skipped when helper_enabled is false"
+    );
+
+    // Even with helper enabled, an open confirm dialog blocks polling and
+    // prevents external scan events from mutating `issues`.
+    app.config.helper_enabled = true;
+    app.pending_confirm = Some(ConfirmRequest::Remove);
+    app.poll_external_scan_updates();
+    assert!(!app.scan.external_poll_in_flight);
+
+    // And an ExternalScanChecked arriving while a confirm modal is open must
+    // not mutate `issues`.
+    app.issues = vec![finding("keep_me")];
+    app.scan.last_timestamp = Some("2026-10-10 12:00:00".to_string());
+    let mut incoming = ScanState::new(50, vec![finding("external")], Vec::new(), None);
+    incoming.timestamp = "2026-10-10 13:00:00".to_string();
+    app.bg_tx
+        .send(BackgroundEvent::ExternalScanChecked {
+            stamp: None,
+            state: Some(incoming),
+        })
+        .unwrap();
+    app.process_background_events();
+    assert_eq!(app.issues.len(), 1);
+    assert_eq!(app.issues[0].id, "keep_me");
+
+    // Once modal closes, an older/stale timestamp must not replace newer results.
+    app.pending_confirm = None;
+    let mut stale = ScanState::new(50, vec![finding("stale")], Vec::new(), None);
+    stale.timestamp = "2026-10-10 11:00:00".to_string();
+    app.bg_tx
+        .send(BackgroundEvent::ExternalScanChecked {
+            stamp: None,
+            state: Some(stale),
+        })
+        .unwrap();
+    app.process_background_events();
+    assert_eq!(app.issues.len(), 1);
+    assert_eq!(app.issues[0].id, "keep_me");
+}

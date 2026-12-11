@@ -190,6 +190,18 @@ mod tests {
         assert!(first_that_opens(listed, software, |_| None::<()>).is_none());
     }
 
+    #[test]
+    fn a_panicking_hardware_adapter_falls_through_to_warp() {
+        let listed: Vec<Listed> = vec![("broken_card", false), ("WARP", true)];
+        let opened = first_that_opens(listed, software, |adapter| {
+            if adapter.0 == "broken_card" {
+                panic!("simulated GPU driver panic");
+            }
+            Some(adapter.0)
+        });
+        assert_eq!(opened.map(|(_, device)| device), Some("WARP"));
+    }
+
     /// What a PC without a working graphics driver gets: the device from
     /// Windows' software renderer, and on it egui's shader, compiled by FXC,
     /// and its pipeline. No window and no surface. Listing the adapters makes
