@@ -14,7 +14,10 @@
       for large Explorer views), each rendered from the SVG itself rather than
       scaled down from a big bitmap, so the small ones stay sharp. Every image
       is stored as PNG, which rc.exe copies as is and Windows reads since Vista.
-    - `assets/logo.png` - 256 px, the window icon `main.rs` hands to eframe.
+    - `assets/logo.png` - 256 px, the brand logo embedded by Slint (`ui/app.slint`,
+      `ui/shell.slint`, `ui/modals.slint`) and referenced by the Chocolatey
+      package metadata. (The native Win32 titlebar/taskbar icons are loaded from
+      `assets/icon.ico` directly in `src/gui/window.rs`.)
 
     Run it after changing the SVG:
 
