@@ -1,0 +1,261 @@
+import { Theme } from "../theme.slint";
+
+export component FluentCheckbox inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <string> label: "";
+    in property <string> accessible-name: "";
+    in property <bool> enabled: true;
+
+    callback toggled(bool);
+
+    min-height: 24px;
+    background: Colors.transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    accessible-role: checkbox;
+    accessible-label: root.accessible-name != "" ? root.accessible-name : root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        spacing: root.label != "" ? 8px : 0px;
+        alignment: start;
+
+        box := Rectangle {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-sm;
+            border-width: root.checked ? 0px : 1.5px;
+            border-color: touch.has-hover && root.enabled ? Theme.accent : Theme.muted;
+            background: root.checked
+                ? (touch.has-hover && root.enabled ? Theme.accent-hover : Theme.accent)
+                : (touch.has-hover && root.enabled ? Theme.hover : Theme.card);
+
+            animate background { duration: Theme.anim-fast; }
+            animate border-color { duration: Theme.anim-fast; }
+
+            if root.checked : Path {
+                width: 12px;
+                height: 12px;
+                x: 3px;
+                y: 3px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                stroke: Theme.on-accent;
+                stroke-width: 2px;
+                MoveTo { x: 2; y: 6.2; }
+                LineTo { x: 4.8; y: 9.2; }
+                LineTo { x: 10.2; y: 3.0; }
+            }
+        }
+
+        if root.label != "" : Text {
+            text: root.label;
+            font-family: Theme.font-family;
+            font-size: Theme.font-body;
+            color: Theme.text;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component FluentSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <string> accessible-name: "";
+    in property <bool> enabled: true;
+
+    callback toggled(bool);
+
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: root.checked ? 0px : 1px;
+    border-color: touch.has-hover && root.enabled ? Theme.accent : Theme.muted;
+    background: root.checked
+        ? (touch.has-hover && root.enabled ? Theme.accent-hover : Theme.accent)
+        : (touch.has-hover && root.enabled ? Theme.hover : Theme.subtle);
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    animate background { duration: Theme.anim-fast; }
+
+    accessible-role: switch;
+    accessible-label: root.accessible-name;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        y: (parent.height - self.height) / 2;
+        x: root.checked ? (parent.width - self.width - 4px) : 4px;
+        border-radius: 7px;
+        background: root.checked ? Theme.on-accent : Theme.muted;
+
+        animate x { duration: Theme.anim-normal; easing: ease-out; }
+    }
+}
+
+export component FluentSegmentedControl inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> selected-index: 0;
+    in property <bool> enabled: true;
+
+    callback selected(int);
+
+    height: 32px;
+    border-radius: Theme.radius-md;
+    background: Theme.subtle;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+
+        for label[idx] in root.options : Rectangle {
+            private property <bool> active: idx == root.selected-index;
+            min-width: 72px;
+            border-radius: Theme.radius-sm;
+            background: self.active ? Theme.card : (seg-touch.has-hover && root.enabled ? Theme.hover : Colors.transparent);
+            border-width: self.active ? 1px : 0px;
+            border-color: Theme.border;
+
+            animate background { duration: Theme.anim-fast; }
+
+            accessible-role: tab;
+            accessible-label: label;
+            accessible-item-selectable: true;
+            accessible-item-selected: self.active;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                if (root.enabled) {
+                    root.selected-index = idx;
+                    root.selected(idx);
+                }
+            }
+
+            seg-touch := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => {
+                    root.selected-index = idx;
+                    root.selected(idx);
+                }
+            }
+
+            Text {
+                text: label;
+                font-family: Theme.font-family;
+                font-size: Theme.font-caption;
+                font-weight: parent.active ? 600 : 400;
+                color: parent.active ? Theme.accent : Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component FluentTextInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> enabled: true;
+    in property <string> accessible-name: "";
+    out property <bool> input-focused: input.has-focus;
+
+    callback edited(string);
+    callback accepted(string);
+    callback focus-changed(bool);
+
+    public function focus-input() {
+        input.focus();
+    }
+
+    height: 32px;
+    border-radius: Theme.radius-md;
+    background: Theme.card;
+    border-width: input.has-focus ? 1.5px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+
+    animate border-color { duration: Theme.anim-fast; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: stretch;
+
+        Rectangle {
+            clip: true;
+
+            if root.text == "" && root.placeholder != "" : Text {
+                text: root.placeholder;
+                font-family: Theme.font-family;
+                font-size: Theme.font-body;
+                color: Theme.muted;
+                vertical-alignment: center;
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+            }
+
+            input := TextInput {
+                text <=> root.text;
+                enabled: root.enabled;
+                font-family: Theme.font-family;
+                font-size: Theme.font-body;
+                color: Theme.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                vertical-alignment: center;
+                single-line: true;
+                width: parent.width;
+                height: parent.height;
+
+                accessible-role: text-input;
+                accessible-label: root.accessible-name != "" ? root.accessible-name : root.placeholder;
+
+                edited => {
+                    root.edited(self.text);
+                }
+                accepted => {
+                    root.accepted(self.text);
+                }
+                changed has-focus => {
+                    root.focus-changed(self.has-focus);
+                }
+            }
+        }
+    }
+}

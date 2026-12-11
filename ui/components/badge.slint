@@ -1,0 +1,103 @@
+import { Theme } from "../theme.slint";
+
+// Severity pill: 0 = Info, 1 = Warning, 2 = Critical.
+export component SeverityBadge inherits Rectangle {
+    in property <int> severity: 0;
+    in property <string> label: severity == 2 ? "CRITICAL" : (severity == 1 ? "WARNING" : "INFO");
+
+    height: 22px;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    background: root.severity == 2 ? Theme.danger-bg : (root.severity == 1 ? Theme.caution-bg : Theme.info-bg);
+    border-color: root.severity == 2 ? Theme.danger-border : (root.severity == 1 ? Theme.caution-border : Theme.info-border);
+
+    accessible-role: text;
+    accessible-label: root.label;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        spacing: 5px;
+        alignment: center;
+
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            y: (parent.height - self.height) / 2;
+            background: root.severity == 2 ? Theme.red : (root.severity == 1 ? Theme.amber : Theme.blue);
+        }
+
+        Text {
+            text: root.label;
+            font-family: Theme.font-family;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.severity == 2 ? Theme.red : (root.severity == 1 ? Theme.amber : Theme.blue);
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Generic colored status badge: tone 0 = muted, 1 = green, 2 = amber, 3 = red, 4 = blue.
+export component StatusPill inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0;
+
+    height: 22px;
+    border-radius: Theme.radius-sm;
+    background: {
+        if (root.tone == 1) { Theme.success-bg }
+        else if (root.tone == 2) { Theme.caution-bg }
+        else if (root.tone == 3) { Theme.danger-bg }
+        else if (root.tone == 4) { Theme.info-bg }
+        else { Theme.subtle }
+    };
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            font-family: Theme.font-family;
+            font-size: Theme.font-caption;
+            font-weight: 600;
+            color: {
+                if (root.tone == 1) { Theme.green }
+                else if (root.tone == 2) { Theme.amber }
+                else if (root.tone == 3) { Theme.red }
+                else if (root.tone == 4) { Theme.blue }
+                else { Theme.muted }
+            };
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component KeyCap inherits Rectangle {
+    in property <string> key-text;
+
+    height: 22px;
+    min-width: 24px;
+    border-radius: Theme.radius-sm;
+    background: Theme.subtle;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: center;
+
+        Text {
+            text: root.key-text;
+            font-family: Theme.mono-family;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+    }
+}

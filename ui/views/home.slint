@@ -1,0 +1,206 @@
+import { Theme } from "../theme.slint";
+import { HomeState, FindingsState } from "../types.slint";
+import {
+    FluentButton,
+    FluentCard,
+    FluentCheckbox,
+    FluentDivider,
+    FluentProgressBar,
+    FluentSectionHeader,
+} from "../components/mod.slint";
+import { FindingsView } from "findings.slint";
+
+// Advanced mode Home view — Phase 1 contract stub for Phase 2.
+export component HomeView inherits Rectangle {
+    in property <HomeState> state;
+    in property <FindingsState> findings;
+
+    callback start-scan();
+    callback start-repairs();
+    callback cancel-operation();
+    callback toggle-dry-run();
+    callback toggle-log-open();
+    callback select-log-kind(int);
+
+    // Findings callbacks forwarded cleanly
+    callback search-changed(string);
+    callback search-focus-changed(bool);
+    callback toggle-severity-filter(int);
+    callback select-module-filter(int);
+    callback clear-filters();
+    callback select-all();
+    callback select-none();
+    callback select-row(int);
+    callback toggle-issue(int, int);
+    callback archive-issue(int);
+
+    background: Theme.canvas;
+
+    private property <color> headline-color: {
+        if (root.state.headline-tone == 1) { Theme.green }
+        else if (root.state.headline-tone == 2) { Theme.amber }
+        else if (root.state.headline-tone == 3) { Theme.red }
+        else if (root.state.headline-tone == 4) { Theme.blue }
+        else { Theme.text }
+    };
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // Header card
+        FluentCard {
+            card-padding: 16px;
+
+            Text {
+                text: root.state.headline;
+                font-family: Theme.font-family;
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: root.headline-color;
+            }
+
+            if root.state.body-text != "" : Text {
+                text: root.state.body-text;
+                font-family: Theme.font-family;
+                font-size: Theme.font-body;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+
+            if root.state.stage == 1 || root.state.stage == 2 : VerticalLayout {
+                spacing: 6px;
+
+                FluentProgressBar {
+                    progress: root.state.progress-fraction;
+                    indeterminate: root.state.progress-indeterminate;
+                    tone: root.state.progress-warn ? 2 : 0;
+                    bar-height: 8px;
+                }
+
+                Text {
+                    text: root.state.progress-line;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                if root.state.stage == 0 : FluentButton {
+                    text: "Scan now";
+                    shortcut: "S";
+                    variant: "primary";
+                    clicked => { root.start-scan(); }
+                }
+
+                if root.state.stage == 1 || root.state.stage == 2 : FluentButton {
+                    text: root.state.cancel-label;
+                    shortcut: root.state.cancel-show-esc ? "Esc" : "";
+                    variant: "secondary";
+                    clicked => { root.cancel-operation(); }
+                }
+
+                if root.state.stage == 3 && root.state.open-count > 0 : FluentButton {
+                    text: root.state.repair-label;
+                    shortcut: "F";
+                    variant: "primary";
+                    enabled: root.state.selected-count > 0 && !root.state.is-busy;
+                    clicked => { root.start-repairs(); }
+                }
+
+                if root.state.stage == 3 : FluentButton {
+                    text: "Scan again";
+                    shortcut: "S";
+                    variant: root.state.open-count == 0 ? "primary" : "secondary";
+                    enabled: !root.state.is-busy;
+                    clicked => { root.start-scan(); }
+                }
+
+                if root.state.stage == 3 : FluentCheckbox {
+                    checked: root.state.dry-run;
+                    label: "Simulate only (change nothing)";
+                    toggled(_) => { root.toggle-dry-run(); }
+                }
+            }
+        }
+
+        // Body: checks grid or findings master-detail
+        if root.state.show-checks : FluentCard {
+            vertical-stretch: 1;
+            card-padding: 14px;
+
+            FluentSectionHeader {
+                text: root.state.checks-heading;
+            }
+
+            for item in root.state.checks : HorizontalLayout {
+                spacing: 12px;
+                height: 28px;
+
+                Text {
+                    text: item.name;
+                    width: 200px;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: item.status-text;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    color: item.status-tone == 1 ? Theme.green : (item.status-tone == 2 ? Theme.amber : (item.status-tone == 3 ? Theme.red : Theme.muted));
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+
+        if !root.state.show-checks : FindingsView {
+            vertical-stretch: 1;
+            state: root.findings;
+            search-changed(v) => { root.search-changed(v); }
+            search-focus-changed(f) => { root.search-focus-changed(f); }
+            toggle-severity-filter(s) => { root.toggle-severity-filter(s); }
+            select-module-filter(i) => { root.select-module-filter(i); }
+            clear-filters => { root.clear-filters(); }
+            select-all => { root.select-all(); }
+            select-none => { root.select-none(); }
+            select-row(p) => { root.select-row(p); }
+            toggle-issue(p, i) => { root.toggle-issue(p, i); }
+            archive-issue(i) => { root.archive-issue(i); }
+        }
+
+        FluentDivider {}
+
+        // Collapsible log drawer bar
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            FluentButton {
+                text: root.state.log-open ? "Hide log" : "Show log";
+                variant: "subtle";
+                clicked => { root.toggle-log-open(); }
+            }
+
+            if root.state.log-open : FluentButton {
+                text: "Scan log";
+                variant: root.state.log-kind == 0 ? "primary" : "subtle";
+                clicked => { root.select-log-kind(0); }
+            }
+
+            if root.state.log-open : FluentButton {
+                text: "Repair output";
+                variant: root.state.log-kind == 1 ? "primary" : "subtle";
+                clicked => { root.select-log-kind(1); }
+            }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+import { Theme } from "../theme.slint";
+import { FluentButton } from "button.slint";
+
+// Top-of-window collapsible Fluent notification banner.
+// tone: "caution" | "info" | "danger" | "subtle"
+export component FluentBanner inherits Rectangle {
+    in property <string> tone: "info";
+    in property <string> title;
+    in property <string> detail: "";
+    in property <string> primary-label: "";
+    in property <string> primary-shortcut: "";
+    in property <bool> primary-enabled: true;
+    in property <string> secondary-label: "";
+
+    callback primary-clicked();
+    callback secondary-clicked();
+
+    background: {
+        if (root.tone == "caution") { Theme.caution-bg }
+        else if (root.tone == "danger") { Theme.danger-bg }
+        else if (root.tone == "subtle") { Theme.chrome }
+        else { Theme.info-bg }
+    };
+    border-width: 0px;
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 12px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: root.title;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.detail != "" : Text {
+                    text: root.detail;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                if root.primary-label != "" : FluentButton {
+                    text: root.primary-label;
+                    shortcut: root.primary-shortcut;
+                    variant: "secondary";
+                    enabled: root.primary-enabled;
+                    clicked => { root.primary-clicked(); }
+                }
+
+                if root.secondary-label != "" : FluentButton {
+                    text: root.secondary-label;
+                    variant: "subtle";
+                    clicked => { root.secondary-clicked(); }
+                }
+            }
+        }
+
+        // Optional expandable content slot (e.g. not-checked details)
+        @children
+
+        Rectangle {
+            height: 1px;
+            background: {
+                if (root.tone == "caution") { Theme.caution-border }
+                else if (root.tone == "danger") { Theme.danger-border }
+                else if (root.tone == "subtle") { Theme.border }
+                else { Theme.info-border }
+            };
+        }
+    }
+}

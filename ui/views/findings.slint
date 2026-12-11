@@ -1,0 +1,185 @@
+import { Theme } from "../theme.slint";
+import { FindingsState } from "../types.slint";
+import {
+    FluentButton,
+    FluentCard,
+    FluentCheckbox,
+    FluentDivider,
+    FluentTextInput,
+    SeverityBadge,
+} from "../components/mod.slint";
+
+// Advanced mode Findings master-detail view — Phase 1 contract stub for Phase 2.
+export component FindingsView inherits Rectangle {
+    in property <FindingsState> state;
+
+    callback search-changed(string);
+    callback search-focus-changed(bool);
+    callback toggle-severity-filter(int);
+    callback select-module-filter(int);
+    callback clear-filters();
+    callback select-all();
+    callback select-none();
+    callback select-row(int);
+    callback toggle-issue(int, int);
+    callback archive-issue(int);
+
+    background: Theme.canvas;
+
+    VerticalLayout {
+        spacing: 8px;
+
+        // Filter row
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            search-box := FluentTextInput {
+                width: 220px;
+                text: root.state.search-query;
+                placeholder: "Search findings (/)";
+                accessible-name: "Search findings";
+                edited(value) => { root.search-changed(value); }
+                focus-changed(focused) => { root.search-focus-changed(focused); }
+            }
+
+            FluentButton {
+                text: "Critical";
+                variant: root.state.severity-filter == 2 ? "primary" : "secondary";
+                clicked => { root.toggle-severity-filter(2); }
+            }
+            FluentButton {
+                text: "Warning";
+                variant: root.state.severity-filter == 1 ? "primary" : "secondary";
+                clicked => { root.toggle-severity-filter(1); }
+            }
+            FluentButton {
+                text: "Info";
+                variant: root.state.severity-filter == 0 ? "primary" : "secondary";
+                clicked => { root.toggle-severity-filter(0); }
+            }
+
+            if root.state.has-active-filters : FluentButton {
+                text: "Clear filters";
+                variant: "subtle";
+                clicked => { root.clear-filters(); }
+            }
+        }
+
+        // Selection bar
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            Text {
+                text: root.state.summary-text;
+                font-family: Theme.font-family;
+                font-size: Theme.font-caption;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                FluentButton {
+                    text: "Select all";
+                    shortcut: "A";
+                    enabled: !root.state.selection-locked;
+                    clicked => { root.select-all(); }
+                }
+
+                FluentButton {
+                    text: "Select none";
+                    shortcut: "N";
+                    enabled: !root.state.selection-locked;
+                    clicked => { root.select-none(); }
+                }
+            }
+        }
+
+        FluentDivider {}
+
+        // Master-detail split
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 1;
+
+            FluentCard {
+                horizontal-stretch: 1;
+                card-padding: 8px;
+
+                for item[pos] in root.state.items : Rectangle {
+                    height: 36px;
+                    border-radius: Theme.radius-sm;
+                    background: item.highlighted ? Theme.selected : Colors.transparent;
+
+                    TouchArea {
+                        clicked => { root.select-row(pos); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+
+                        if item.row-mode == 0 : FluentCheckbox {
+                            checked: item.is-selected;
+                            enabled: !root.state.selection-locked;
+                            accessible-name: "Select " + item.title;
+                            toggled(_) => { root.toggle-issue(pos, item.issue-index); }
+                        }
+
+                        SeverityBadge {
+                            severity: item.severity;
+                            label: item.severity-label;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Text {
+                            text: item.title;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-body;
+                            color: item.is-fixed ? Theme.muted : Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+
+            FluentCard {
+                width: 360px;
+                card-padding: 14px;
+
+                if root.state.detail.has-selection : VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: root.state.detail.title;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-subtitle;
+                        font-weight: 600;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.state.detail.description;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+
+                    if root.state.detail.can-archive : FluentButton {
+                        text: "Archive";
+                        variant: "secondary";
+                        clicked => { root.archive-issue(root.state.detail.issue-index); }
+                    }
+                }
+            }
+        }
+    }
+}
