@@ -1,0 +1,289 @@
+// Shared Slint view-model structs for WinMedic.
+//
+// Phase 2 workers build against these stable types so shell, views, and modals
+// can be implemented in parallel with zero merge conflicts.
+
+// Severity levels mirrored from Rust: 0 = Info, 1 = Warning, 2 = Critical.
+// Risk levels mirrored from Rust: 0 = Low, 1 = Medium, 2 = High.
+// Easy stage mirrored from Rust: 0 = Unscanned, 1 = Scanning, 2 = Repairing, 3 = Result, 4 = Restart.
+// Active modal mirrored from Rust:
+//   0 = None, 1 = Confirm, 2 = CrashReport, 3 = UsagePreview,
+//   4 = UsageConsent, 5 = SettingInput, 6 = Help.
+
+export struct NotCheckedGroup {
+    module-name: string,
+    notes-text: string,
+}
+
+export struct BannerState {
+    // Restart pending banner
+    show-restart: bool,
+    restart-text: string,
+    can-restart: bool,
+
+    // Partly not checked banner
+    show-not-checked: bool,
+    not-checked-summary: string,
+    not-checked-single: bool,
+    not-checked-expanded: bool,
+    not-checked-groups: [NotCheckedGroup],
+
+    // Update available / downloading banner
+    show-update: bool,
+    update-quote: string,
+    update-line: string,
+    is-updating: bool,
+    update-has-fraction: bool,
+    update-fraction: float,
+    update-show-shortcut: bool,
+
+    // Crash report offer banner
+    show-crash: bool,
+}
+
+export struct EasyState {
+    // 0 = Unscanned, 1 = Scanning, 2 = Repairing, 3 = Result, 4 = Restart
+    stage: int,
+    headline: string,
+    // 0 = neutral, 1 = green, 2 = amber, 3 = red, 4 = blue
+    headline-tone: int,
+    subtitle: string,
+    health-score: int,
+    has-health: bool,
+
+    // Scanning / Repairing progress
+    progress-fraction: float,
+    progress-indeterminate: bool,
+    progress-status: string,
+    progress-note: string,
+    show-reassurance: bool,
+    reassurance-title: string,
+    reassurance-detail: string,
+
+    // Result / Forecast
+    show-forecast: bool,
+    forecast-lines: [string],
+    pace-text: string,
+    can-repair: bool,
+    repair-label: string,
+    scan-is-primary: bool,
+    is-busy: bool,
+    can-restart: bool,
+    dry-run: bool,
+    safety-note: string,
+    failed-repairs-text: string,
+    left-alone-text: string,
+    failed-checks-text: string,
+    show-advanced-link: bool,
+}
+
+export struct ModuleCheckItem {
+    id: string,
+    name: string,
+    percent: float,
+    is-done: bool,
+    has-failure: bool,
+    step-text: string,
+    elapsed-text: string,
+    status-text: string,
+    // 0 = muted, 1 = green, 2 = amber, 3 = red
+    status-tone: int,
+}
+
+export struct LogLine {
+    text: string,
+    // 0 = default, 1 = green, 2 = red
+    tone: int,
+}
+
+export struct HomeState {
+    // 0 = Unscanned, 1 = Scanning, 2 = Repairing, 3 = Result
+    stage: int,
+    headline: string,
+    // 0 = neutral, 1 = green, 2 = amber, 3 = red, 4 = blue
+    headline-tone: int,
+    body-text: string,
+    progress-fraction: float,
+    progress-indeterminate: bool,
+    progress-warn: bool,
+    progress-line: string,
+    cancel-label: string,
+    cancel-show-esc: bool,
+
+    // Result metadata & actions
+    last-scan-text: string,
+    health-text: string,
+    has-last-repair: bool,
+    last-repaired-text: string,
+    last-failed-text: string,
+    last-simulation-text: string,
+    open-count: int,
+    selected-count: int,
+    repair-label: string,
+    dry-run: bool,
+    is-busy: bool,
+    failed-notices: [string],
+
+    // Checks list vs Findings view
+    show-checks: bool,
+    checks-heading: string,
+    checks: [ModuleCheckItem],
+
+    // Collapsible log drawer
+    log-open: bool,
+    // 0 = Scan log, 1 = Repair output
+    log-kind: int,
+    log-lines: [LogLine],
+}
+
+export struct FindingItem {
+    issue-index: int,
+    title: string,
+    category: string,
+    // 0 = Info, 1 = Warning, 2 = Critical
+    severity: int,
+    severity-label: string,
+    is-selected: bool,
+    is-fixed: bool,
+    // 0 = Checkbox, 1 = Fixed, 2 = Restart, 3 = Advice, 4 = Done
+    row-mode: int,
+    status-badge: string,
+    // 0 = none, 1 = red, 2 = muted
+    status-badge-tone: int,
+    highlighted: bool,
+}
+
+export struct FindingDetail {
+    has-selection: bool,
+    issue-index: int,
+    title: string,
+    category-line: string,
+    // 0 = Info, 1 = Warning, 2 = Critical
+    severity: int,
+    severity-label: string,
+    risk-label: string,
+    risk-is-high: bool,
+    can-archive: bool,
+    description: string,
+    fix-error: string,
+    nothing-to-remove: string,
+    technical-details: string,
+    fix-heading: string,
+    recommended-fix: string,
+    fix-steps: [string],
+}
+
+export struct ModuleFilterOption {
+    id: string,
+    label: string,
+}
+
+export struct FindingsState {
+    search-query: string,
+    focus-search-tick: int,
+    // -1 = All, 0 = Info, 1 = Warning, 2 = Critical
+    severity-filter: int,
+    module-filter-index: int,
+    module-filter-labels: [string],
+    has-active-filters: bool,
+    summary-text: string,
+    selection-locked: bool,
+    items: [FindingItem],
+    detail: FindingDetail,
+}
+
+export struct SettingRow {
+    id-index: int,
+    label: string,
+    description: string,
+    value-text: string,
+    checked: bool,
+    is-numeric: bool,
+    is-usage-setting: bool,
+    selected: bool,
+}
+
+export struct BackupRow {
+    position: int,
+    timestamp: string,
+    description: string,
+    key-path: string,
+    selected: bool,
+}
+
+export struct ArchivedRow {
+    id: string,
+    title: string,
+    archived-at: string,
+}
+
+export struct AuditRow {
+    timestamp: string,
+    status: string,
+    // 0 = muted, 1 = green, 2 = red
+    status-tone: int,
+    title: string,
+    details: string,
+}
+
+export struct SettingsState {
+    // 0 = Repairs, 1 = Undo, 2 = Scans, 3 = Logs, 4 = General
+    active-page: int,
+    page-title: string,
+    page-summary: string,
+    // 0 = System, 1 = Light, 2 = Dark
+    theme-index: int,
+    settings: [SettingRow],
+    // Undo page
+    backups: [BackupRow],
+    backups-focused: bool,
+    restore-points-loading: bool,
+    restore-points: [string],
+    // Scans page
+    archived: [ArchivedRow],
+    // Logs page
+    audit-entries: [AuditRow],
+    log-folder: string,
+    // Shared
+    is-busy: bool,
+}
+
+export struct ShortcutRow {
+    keys: string,
+    description: string,
+}
+
+export struct ModalState {
+    // 0 = None, 1 = Confirm, 2 = CrashReport, 3 = UsagePreview,
+    // 4 = UsageConsent, 5 = SettingInput, 6 = Help
+    active-modal: int,
+
+    // Confirm modal
+    confirm-title: string,
+    confirm-body: string,
+    confirm-label: string,
+    dismiss-label: string,
+    confirm-is-danger: bool,
+
+    // Crash report modal
+    crash-earlier-note: string,
+    crash-preview: string,
+
+    // Usage preview modal
+    usage-preview-text: string,
+
+    // Usage consent modal
+    usage-where-it-goes: string,
+    usage-consent-checked: bool,
+    usage-from-settings: bool,
+
+    // Setting numeric input modal
+    input-title: string,
+    input-range-hint: string,
+    input-buffer: string,
+    input-error: string,
+
+    // Help modal
+    help-advanced: bool,
+    help-shortcuts: [ShortcutRow],
+}

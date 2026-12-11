@@ -1,0 +1,390 @@
+import { Theme } from "theme.slint";
+import { ModalState } from "types.slint";
+import {
+    FluentButton,
+    FluentCard,
+    FluentCheckbox,
+    FluentDivider,
+    FluentTextInput,
+    KeyCap,
+} from "components/mod.slint";
+
+// Stacked modal overlays in exact precedence order:
+// 1 = Confirm, 2 = CrashReport, 3 = UsagePreview, 4 = UsageConsent,
+// 5 = SettingInput, 6 = Help.
+export component ModalOverlay inherits Rectangle {
+    in property <ModalState> state;
+
+    callback confirm-accept();
+    callback confirm-dismiss();
+    callback crash-send();
+    callback crash-save();
+    callback crash-close();
+    callback usage-preview-open();
+    callback usage-preview-close();
+    callback usage-consent-toggled(bool);
+    callback usage-consent-continue();
+    callback setting-input-changed(string);
+    callback setting-input-submit();
+    callback setting-input-cancel();
+    callback setting-input-focus-changed(bool);
+    callback help-close();
+
+    visible: root.state.active-modal != 0;
+    background: Theme.scrim;
+
+    // Swallow background pointer events while a modal is active.
+    TouchArea {}
+
+    HorizontalLayout {
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+
+            // 1: Confirmation modal
+            if root.state.active-modal == 1 : FluentCard {
+                width: 520px;
+                card-padding: 20px;
+
+                Text {
+                    text: root.state.confirm-title;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-subtitle;
+                    font-weight: 600;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.state.confirm-body;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                FluentDivider {}
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    FluentButton {
+                        text: root.state.dismiss-label;
+                        variant: "secondary";
+                        clicked => { root.confirm-dismiss(); }
+                    }
+
+                    FluentButton {
+                        text: root.state.confirm-label;
+                        variant: root.state.confirm-is-danger ? "danger" : "primary";
+                        clicked => { root.confirm-accept(); }
+                    }
+                }
+            }
+
+            // 2: Crash report modal
+            if root.state.active-modal == 2 : FluentCard {
+                width: 600px;
+                card-padding: 20px;
+
+                Text {
+                    text: "Send a crash report";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-subtitle;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "It becomes a public issue on GitHub. Your user name, your computer's name and your user folder are replaced.";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                if root.state.crash-earlier-note != "" : Text {
+                    text: root.state.crash-earlier-note;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 200px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.log-bg;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    Text {
+                        x: 10px;
+                        y: 10px;
+                        width: parent.width - 20px;
+                        text: root.state.crash-preview;
+                        font-family: Theme.mono-family;
+                        font-size: Theme.font-caption;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                FluentDivider {}
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    FluentButton {
+                        text: "Close";
+                        variant: "subtle";
+                        clicked => { root.crash-close(); }
+                    }
+
+                    FluentButton {
+                        text: "Save to file";
+                        variant: "secondary";
+                        clicked => { root.crash-save(); }
+                    }
+
+                    FluentButton {
+                        text: "Open on GitHub";
+                        variant: "primary";
+                        clicked => { root.crash-send(); }
+                    }
+                }
+            }
+
+            // 3: Usage preview modal
+            if root.state.active-modal == 3 : FluentCard {
+                width: 560px;
+                card-padding: 20px;
+
+                Text {
+                    text: "What is sent";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-subtitle;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+
+                Rectangle {
+                    height: 220px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.log-bg;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    Text {
+                        x: 10px;
+                        y: 10px;
+                        width: parent.width - 20px;
+                        text: root.state.usage-preview-text;
+                        font-family: Theme.mono-family;
+                        font-size: Theme.font-caption;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                FluentDivider {}
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    FluentButton {
+                        text: "Close";
+                        variant: "secondary";
+                        clicked => { root.usage-preview-close(); }
+                    }
+                }
+            }
+
+            // 4: Compact UsageConsent modal (privacy invariant: nothing sent until Continue)
+            if root.state.active-modal == 4 : FluentCard {
+                width: 500px;
+                card-padding: 20px;
+
+                Text {
+                    text: "Anonymous usage data";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-subtitle;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "Help improve WinMedic by sending anonymous scan and repair counts. No file names, device names, user names, or finding text are ever sent.";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                if root.state.usage-where-it-goes != "" : Text {
+                    text: root.state.usage-where-it-goes;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                FluentCheckbox {
+                    checked: root.state.usage-consent-checked;
+                    label: "Share anonymous usage data after scans and repairs";
+                    toggled(checked) => { root.usage-consent-toggled(checked); }
+                }
+
+                FluentButton {
+                    text: "Show exactly what is sent";
+                    variant: "link";
+                    clicked => { root.usage-preview-open(); }
+                }
+
+                FluentDivider {}
+
+                HorizontalLayout {
+                    alignment: space-between;
+
+                    Text {
+                        text: "Settings > General changes this at any time.";
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-caption;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+
+                    FluentButton {
+                        text: "Continue";
+                        variant: "primary";
+                        clicked => { root.usage-consent-continue(); }
+                    }
+                }
+            }
+
+            // 5: Setting numeric input modal
+            if root.state.active-modal == 5 : FluentCard {
+                width: 420px;
+                card-padding: 20px;
+
+                Text {
+                    text: root.state.input-title;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-subtitle;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: root.state.input-range-hint;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                }
+
+                FluentTextInput {
+                    text: root.state.input-buffer;
+                    placeholder: "Enter a number";
+                    accessible-name: root.state.input-title;
+                    edited(v) => { root.setting-input-changed(v); }
+                    accepted(_) => { root.setting-input-submit(); }
+                    focus-changed(f) => { root.setting-input-focus-changed(f); }
+                }
+
+                if root.state.input-error != "" : Text {
+                    text: root.state.input-error;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.red;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    FluentButton {
+                        text: "Cancel";
+                        variant: "secondary";
+                        clicked => { root.setting-input-cancel(); }
+                    }
+
+                    FluentButton {
+                        text: "Save";
+                        variant: "primary";
+                        clicked => { root.setting-input-submit(); }
+                    }
+                }
+            }
+
+            // 6: Help / Keyboard shortcuts modal (no Welcome / Introduction button)
+            if root.state.active-modal == 6 : FluentCard {
+                width: 520px;
+                card-padding: 20px;
+
+                Text {
+                    text: "Keyboard shortcuts";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-subtitle;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "Every action below is also a button in the window; these are the shortcuts.";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+
+                    for row in root.state.help-shortcuts : HorizontalLayout {
+                        spacing: 12px;
+
+                        KeyCap {
+                            key-text: row.keys;
+                            width: 110px;
+                        }
+
+                        Text {
+                            text: row.description;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-body;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+
+                if !root.state.help-advanced : Text {
+                    text: "Advanced mode (F7) adds the keys for ticking, filtering and simulating.";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                FluentDivider {}
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    FluentButton {
+                        text: "Close";
+                        variant: "secondary";
+                        clicked => { root.help-close(); }
+                    }
+                }
+            }
+        }
+    }
+}

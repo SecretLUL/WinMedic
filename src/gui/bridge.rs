@@ -1,0 +1,481 @@
+//! State synchronization and callback wiring between [`crate::app::App`] and
+//! Slint's [`crate::gui::MainWindow`].
+
+use crate::app::{App, SafetyFocus, TAB_SETTINGS, handle_key};
+use crate::config::{SettingId, ThemePreference};
+use crate::engine::issue::Severity;
+use crate::gui::{
+    BannerState, MainWindow, NotCheckedGroup, Theme, WinMedicRuntime, keys, modals, motion,
+    resolve_dark_mode, views,
+};
+use crate::utils::fs_stats::format_bytes;
+use crate::utils::updater::UpdateInfo;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::hash::{BuildHasher, RandomState};
+use std::rc::Rc;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Which log the Advanced log drawer shows; UI-only ephemeral state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogKind {
+    Scan,
+    Repair,
+}
+
+/// UI-only ephemeral state that does not belong on [`App`].
+#[derive(Debug, Default)]
+pub struct UiState {
+    pub not_checked_expanded: bool,
+    pub log_open: bool,
+    pub log_kind: Option<LogKind>,
+    pub focus_search_tick: i32,
+}
+
+impl UiState {
+    pub fn effective_log_kind(&self, app: &App) -> LogKind {
+        self.log_kind.unwrap_or_else(|| {
+            if app.repair.is_fixing || app.repair.total_to_fix > 0 {
+                LogKind::Repair
+            } else {
+                LogKind::Scan
+            }
+        })
+    }
+}
+
+/// Push all relevant [`App`] and [`UiState`] fields into Slint's [`MainWindow`].
+pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
+    if app.scan.is_scanning {
+        ui.not_checked_expanded = false;
+    }
+    if app.overlays.focus_search {
+        ui.focus_search_tick = ui.focus_search_tick.wrapping_add(1);
+        app.overlays.focus_search = false;
+    }
+
+    let dark = resolve_dark_mode(app.config.theme);
+    let theme = window.global::<Theme>();
+    theme.set_dark_mode(dark);
+    theme.set_reduced_motion(motion::reduced_motion());
+
+    window.set_active_tab(app.active_tab as i32);
+    window.set_advanced_mode(app.config.advanced_mode);
+    window.set_is_busy(app.is_busy());
+    window.set_status_message(app.status_message.as_deref().unwrap_or("Ready").into());
+    window.set_version_text(format!("WinMedic {}", env!("CARGO_PKG_VERSION")).into());
+
+    window.set_banners(build_banners(app, ui));
+    window.set_easy(views::easy::build_state(app));
+    let log_kind = ui.effective_log_kind(app);
+    window.set_home(views::home::build_state(app, ui.log_open, log_kind));
+    window.set_findings(views::findings::build_state(app, ui.focus_search_tick));
+    window.set_settings(views::settings::build_state(app));
+    window.set_modals(modals::build_state(app));
+}
+
+/// Wire every Slint callback on [`MainWindow`] to [`WinMedicRuntime`].
+pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>) {
+    macro_rules! on {
+        ($method:ident, |$rt:ident, $win:ident| $body:block) => {{
+            let weak = window.as_weak();
+            let rt = Rc::clone(&runtime);
+            window.$method(move || {
+                let mut $rt = rt.borrow_mut();
+                if let Some($win) = weak.upgrade() {
+                    $body
+                    let WinMedicRuntime { app, ui, .. } = &mut *$rt;
+                    sync_to_window(&$win, app, ui);
+                }
+            });
+        }};
+        ($method:ident, |$rt:ident, $win:ident, $($arg:ident),+| $body:block) => {{
+            let weak = window.as_weak();
+            let rt = Rc::clone(&runtime);
+            window.$method(move |$($arg),+| {
+                let mut $rt = rt.borrow_mut();
+                if let Some($win) = weak.upgrade() {
+                    $body
+                    let WinMedicRuntime { app, ui, .. } = &mut *$rt;
+                    sync_to_window(&$win, app, ui);
+                }
+            });
+        }};
+    }
+
+    // Keyboard shortcut dispatch
+    {
+        let weak = window.as_weak();
+        let rt = Rc::clone(&runtime);
+        window.on_key_pressed(move |event| {
+            let Some(win) = weak.upgrade() else {
+                return slint::private_unstable_api::re_exports::EventResult::Reject;
+            };
+            let mut rt = rt.borrow_mut();
+            let typing = win.get_text_input_focused();
+            let dialog_open = rt.app.dialog_open();
+            let Some(key) = keys::translate(
+                event.text.as_str(),
+                event.modifiers.control,
+                event.modifiers.shift,
+                event.repeat,
+                typing,
+                dialog_open,
+            ) else {
+                return slint::private_unstable_api::re_exports::EventResult::Reject;
+            };
+            handle_key(&mut rt.app, key);
+            let WinMedicRuntime { app, ui, .. } = &mut *rt;
+            sync_to_window(&win, app, ui);
+            if app.should_quit {
+                let _ = win.hide();
+            }
+            slint::private_unstable_api::re_exports::EventResult::Accept
+        });
+    }
+
+    // Navigation & Shell
+    on!(on_select_tab, |rt, _win, tab| {
+        if let Ok(index) = usize::try_from(tab) {
+            rt.app.goto_tab(index);
+        }
+    });
+    on!(on_toggle_advanced_mode, |rt, _win| {
+        rt.app.toggle_advanced_mode();
+    });
+    on!(on_export_report, |rt, _win| {
+        rt.app.status_message = Some(match rt.app.export_report() {
+            Ok(path) => format!("Report exported: {}", path.display()),
+            Err(err) => err,
+        });
+    });
+    on!(on_open_help, |rt, _win| {
+        rt.app.overlays.show_help = true;
+    });
+    on!(on_restart_now, |rt, _win| {
+        rt.app.show_reboot_notice();
+    });
+    on!(on_toggle_not_checked_details, |rt, _win| {
+        rt.ui.not_checked_expanded = !rt.ui.not_checked_expanded;
+    });
+    on!(on_update_now, |rt, _win| {
+        rt.app.show_update_notice();
+    });
+    on!(on_open_crash_report, |rt, _win| {
+        rt.app.open_crash_report();
+    });
+    on!(on_dismiss_crash_offer, |rt, _win| {
+        rt.app.dismiss_crash_offer();
+    });
+
+    // Scan / Repair / Log
+    on!(on_start_scan, |rt, _win| {
+        rt.app.start_scan();
+    });
+    on!(on_start_repairs, |rt, _win| {
+        rt.app.start_repairs();
+    });
+    on!(on_cancel_operation, |rt, _win| {
+        rt.app.cancel_current_operation();
+    });
+    on!(on_toggle_dry_run, |rt, _win| {
+        rt.app.toggle_dry_run();
+    });
+    on!(on_toggle_log_open, |rt, _win| {
+        rt.ui.log_open = !rt.ui.log_open;
+    });
+    on!(on_select_log_kind, |rt, _win, kind| {
+        rt.ui.log_kind = Some(if kind == 1 {
+            LogKind::Repair
+        } else {
+            LogKind::Scan
+        });
+    });
+
+    // Findings
+    on!(on_search_changed, |rt, _win, query| {
+        rt.app.search_query = query.to_string();
+        rt.app.clamp_filtered_selection();
+    });
+    on!(on_toggle_severity_filter, |rt, _win, sev| {
+        let severity = match sev {
+            2 => Severity::Critical,
+            1 => Severity::Warning,
+            _ => Severity::Info,
+        };
+        rt.app.toggle_severity_filter(severity);
+    });
+    on!(on_select_module_filter, |rt, _win, idx| {
+        rt.app.module_filter = usize::try_from(idx)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| rt.app.module_statuses.get(i))
+            .map(|(id, ..)| id.clone());
+        rt.app.clamp_filtered_selection();
+    });
+    on!(on_clear_filters, |rt, _win| {
+        rt.app.clear_filters();
+    });
+    on!(on_select_all, |rt, _win| {
+        rt.app.select_all_issues();
+    });
+    on!(on_select_none, |rt, _win| {
+        rt.app.deselect_all_issues();
+    });
+    on!(on_select_row, |rt, _win, pos| {
+        if let Ok(position) = usize::try_from(pos) {
+            rt.app.selected_filtered_index = position;
+            rt.app.clamp_filtered_selection();
+        }
+    });
+    on!(on_toggle_issue, |rt, _win, pos, issue_index| {
+        if !rt.app.selection_locked()
+            && let (Ok(position), Ok(idx)) = (usize::try_from(pos), usize::try_from(issue_index))
+            && let Some(issue) = rt.app.issues.get_mut(idx)
+            && !issue.is_fixed
+            && !issue.advice_only
+            && !issue.is_reboot_pending
+        {
+            issue.is_selected = !issue.is_selected;
+            rt.app.selected_filtered_index = position;
+            rt.app.save_scan_state();
+        }
+    });
+    on!(on_archive_issue, |rt, _win, issue_index| {
+        if let Ok(idx) = usize::try_from(issue_index) {
+            rt.app.archive_issue(idx);
+        }
+    });
+
+    // Settings
+    on!(on_select_settings_page, |rt, _win, idx| {
+        if let Some(page) = views::settings::page_from_index(idx) {
+            rt.app.open_settings_page(page);
+        }
+    });
+    on!(on_set_theme, |rt, _win, idx| {
+        if let Ok(i) = usize::try_from(idx)
+            && let Some(pref) = ThemePreference::from_index(i)
+        {
+            rt.app.set_theme_preference(pref);
+        }
+    });
+    on!(on_toggle_setting, |rt, _win, id_index| {
+        if let Ok(idx) = usize::try_from(id_index)
+            && let Some(id) = SettingId::from_index(idx)
+        {
+            rt.app.safety.focus = SafetyFocus::Settings;
+            rt.app.select_setting(id);
+            rt.app.toggle_current_setting();
+        }
+    });
+    on!(on_edit_setting, |rt, _win, id_index| {
+        if let Ok(idx) = usize::try_from(id_index)
+            && let Some(id) = SettingId::from_index(idx)
+        {
+            rt.app.safety.focus = SafetyFocus::Settings;
+            rt.app.select_setting(id);
+            rt.app.open_setting_input();
+        }
+    });
+    on!(on_open_usage_preview, |rt, _win| {
+        rt.app.open_usage_preview();
+    });
+    on!(on_select_backup, |rt, _win, pos| {
+        if let Ok(position) = usize::try_from(pos) {
+            rt.app.safety.focus = SafetyFocus::Backups;
+            rt.app.safety.selected_backup_index = position;
+        }
+    });
+    on!(on_restore_backup, |rt, _win| {
+        rt.app.request_rollback();
+    });
+    on!(on_refresh_restore_points, |rt, _win| {
+        rt.app.refresh_restore_points();
+    });
+    on!(on_show_archived_again, |rt, _win, id| {
+        rt.app.show_archived_again(id.as_str());
+    });
+    on!(on_request_remove, |rt, _win| {
+        rt.app.request_remove();
+    });
+
+    // Modals
+    on!(on_confirm_accept, |rt, _win| {
+        rt.app.confirm_pending_action();
+    });
+    on!(on_confirm_dismiss, |rt, _win| {
+        rt.app.dismiss_confirm();
+    });
+    on!(on_crash_send, |rt, _win| {
+        if let Some(text) = rt.app.send_crash_report() {
+            modals::copy_to_clipboard(&text);
+        }
+    });
+    on!(on_crash_save, |rt, _win| {
+        rt.app.save_crash_report();
+    });
+    on!(on_crash_close, |rt, _win| {
+        rt.app.close_crash_report();
+    });
+    on!(on_usage_preview_close, |rt, _win| {
+        rt.app.close_usage_preview();
+    });
+    on!(on_usage_consent_toggled, |rt, _win, checked| {
+        rt.app.set_usage_consent_checked(checked);
+    });
+    on!(on_usage_consent_continue, |rt, _win| {
+        rt.app.confirm_usage_question();
+    });
+    on!(on_setting_input_changed, |rt, _win, value| {
+        if let Some(input) = rt.app.overlays.setting_input.as_mut() {
+            input.buffer = value.to_string();
+            input.error_msg = None;
+        }
+    });
+    on!(on_setting_input_submit, |rt, _win| {
+        rt.app.submit_setting_input();
+    });
+    on!(on_setting_input_cancel, |rt, _win| {
+        rt.app.cancel_setting_input();
+    });
+    on!(on_help_close, |rt, _win| {
+        rt.app.overlays.show_help = false;
+    });
+}
+
+// ----------------------------------------------------------------- Banners
+
+const UPDATE_QUOTES: [&str; 6] = [
+    "Even medics need their booster shot.",
+    "Physician, heal thyself.",
+    "An update a day keeps the bluescreen away.",
+    "Doctor's orders: one update, to be taken now.",
+    "This medic is still reading last year's textbook.",
+    "Fresh medicine just arrived. No appointment needed.",
+];
+
+const QUOTE_SECONDS: u64 = 30;
+
+fn update_quote() -> &'static str {
+    static TURNS: OnceLock<(Instant, [usize; UPDATE_QUOTES.len()])> = OnceLock::new();
+    let (since, order) = TURNS.get_or_init(|| (Instant::now(), shuffled(&RandomState::new())));
+    let turn = since.elapsed().as_secs() / QUOTE_SECONDS;
+    UPDATE_QUOTES[order[turn as usize % order.len()]]
+}
+
+fn shuffled(seed: &RandomState) -> [usize; UPDATE_QUOTES.len()] {
+    let mut order = std::array::from_fn(|i| i);
+    order.sort_by_key(|&i| seed.hash_one(i));
+    order
+}
+
+fn version(tag: &str) -> String {
+    format!("v{}", tag.trim_start_matches(['v', 'V']))
+}
+
+fn update_line(app: &App, update: &UpdateInfo) -> String {
+    let latest = version(&update.latest_version);
+    if !app.is_updating {
+        return format!(
+            "WinMedic {latest} is ready, you have {}.",
+            version(&update.current_version)
+        );
+    }
+    match app.update.download {
+        Some((received, total)) if received < total => format!(
+            "Downloading WinMedic {latest}: {} of {}",
+            format_bytes(received),
+            format_bytes(total)
+        ),
+        Some((received, 0)) => format!("Downloading WinMedic {latest}: {}", format_bytes(received)),
+        Some(_) => app
+            .update
+            .step
+            .clone()
+            .unwrap_or_else(|| format!("Installing WinMedic {latest}...")),
+        None => format!("Downloading WinMedic {latest}..."),
+    }
+}
+
+fn build_banners(app: &App, ui: &UiState) -> BannerState {
+    let page_asks = app.active_tab != TAB_SETTINGS && views::easy::asks_for_restart(app);
+    let show_restart = app.restart_pending() && !page_asks;
+    let repairs = app.repairs_waiting_for_restart();
+    let restart_text = if repairs > 0 {
+        format!(
+            "Restart Windows to finish {}.",
+            views::home::plural(repairs, "repair")
+        )
+    } else {
+        "Windows is waiting for a restart to finish its updates.".to_string()
+    };
+
+    let show_not_checked = !app.scan.is_scanning && !app.scan.not_checked.is_empty();
+    let (not_checked_summary, not_checked_single, not_checked_groups) = if show_not_checked {
+        if let [only] = app.scan.not_checked.as_slice() {
+            (only.note.clone(), true, Vec::new())
+        } else {
+            let mut checks: Vec<&str> = Vec::new();
+            for unchecked in &app.scan.not_checked {
+                if !checks.contains(&unchecked.module_id.as_str()) {
+                    checks.push(&unchecked.module_id);
+                }
+            }
+            let summary = format!(
+                "{} could not check everything.",
+                views::home::plural(checks.len(), "check")
+            );
+            let groups: Vec<NotCheckedGroup> = checks
+                .into_iter()
+                .map(|check| {
+                    let module_name = app
+                        .module_statuses
+                        .iter()
+                        .find(|(id, ..)| id == check)
+                        .map_or(check, |(_, name, ..)| name.as_str());
+                    let notes: Vec<&str> = app
+                        .scan
+                        .not_checked
+                        .iter()
+                        .filter(|n| n.module_id == check)
+                        .map(|n| n.note.as_str())
+                        .collect();
+                    NotCheckedGroup {
+                        module_name: module_name.into(),
+                        notes_text: notes.join("\n").into(),
+                    }
+                })
+                .collect();
+            (summary, false, groups)
+        }
+    } else {
+        (String::new(), true, Vec::new())
+    };
+
+    let (show_update, update_quote_str, update_line_str) = match app.available_update.as_ref() {
+        Some(update) => (true, update_quote(), update_line(app, update)),
+        None => (false, "", String::new()),
+    };
+    let update_fraction_opt = app.update_download_fraction();
+
+    BannerState {
+        show_restart,
+        restart_text: restart_text.into(),
+        can_restart: !app.is_busy() && !app.is_updating,
+        show_not_checked,
+        not_checked_summary: not_checked_summary.into(),
+        not_checked_single,
+        not_checked_expanded: ui.not_checked_expanded,
+        not_checked_groups: ModelRc::from(Rc::new(VecModel::from(not_checked_groups))),
+        show_update,
+        update_quote: SharedString::from(update_quote_str),
+        update_line: update_line_str.into(),
+        is_updating: app.is_updating,
+        update_has_fraction: update_fraction_opt.is_some(),
+        update_fraction: update_fraction_opt.unwrap_or(0.0),
+        update_show_shortcut: app.active_tab != TAB_SETTINGS,
+        show_crash: app.overlays.crash_offer.is_some(),
+    }
+}

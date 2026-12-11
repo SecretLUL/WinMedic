@@ -1,371 +1,22 @@
-//! The overlays, stacked in the order the terminal front end stacked them.
-//!
-//! Precedence matters and is not cosmetic: a pending confirmation is a question
-//! about the machine that must be answered before anything else happens, so it
-//! outranks the crash report on screen, which outranks a setting being edited,
-//! which in turn outranks the help sheet. [`crate::app::input`] enforces
-//! exactly the same order for the keyboard.
+//! Modal view-model projection in strict precedence order:
+//! `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`.
 
-use crate::app::{App, ConfirmRequest};
-use crate::gui::{motion, theme};
-use eframe::egui::{self, RichText};
+use crate::app::{App, ConfirmRequest, TAB_SETTINGS};
+use crate::gui::{ModalState, ShortcutRow};
+use slint::{ModelRc, SharedString, VecModel};
+use std::rc::Rc;
 
-pub fn show(ctx: &egui::Context, app: &mut App) {
-    let overlay = if app.pending_confirm.is_some() {
-        Some(Overlay::Confirm)
-    } else if app.overlays.crash_report.is_some() {
-        Some(Overlay::CrashReport)
-    } else if app.usage.preview.is_some() {
-        Some(Overlay::UsagePreview)
-    } else if app.overlays.setting_input.is_some() {
-        Some(Overlay::SettingInput)
-    } else if app.overlays.show_help {
-        Some(Overlay::Help)
-    } else {
-        None
-    };
-    // Asked in every frame, with or without an overlay, so that the next one
-    // to open is known as a change. `arrived` is how far it has opened.
-    let arrived = motion::since_change(
-        ctx,
-        egui::Id::unique("winmedic_overlay"),
-        egui::Id::unique(overlay),
-        motion::NORMAL,
-    );
-    match overlay {
-        Some(Overlay::Confirm) => confirm(ctx, app, arrived),
-        Some(Overlay::CrashReport) => crash_report(ctx, app, arrived),
-        Some(Overlay::UsagePreview) => usage_preview(ctx, app, arrived),
-        Some(Overlay::SettingInput) => setting_input(ctx, app, arrived),
-        Some(Overlay::Help) => help(ctx, app, arrived),
-        None => {}
-    }
-}
+/// Active modal identifiers mirrored in `ui/modals.slint`.
+pub const MODAL_NONE: i32 = 0;
+pub const MODAL_CONFIRM: i32 = 1;
+pub const MODAL_CRASH_REPORT: i32 = 2;
+pub const MODAL_USAGE_PREVIEW: i32 = 3;
+pub const MODAL_USAGE_CONSENT: i32 = 4;
+pub const MODAL_SETTING_INPUT: i32 = 5;
+pub const MODAL_HELP: i32 = 6;
 
-#[derive(Debug, Clone, Copy, Hash)]
-enum Overlay {
-    Confirm,
-    CrashReport,
-    UsagePreview,
-    SettingInput,
-    Help,
-}
-
-/// The frame every overlay shares: modal, centred, not resizable.
-///
-/// It opens the way a Windows 11 dialog does: egui fades it in, and it
-/// settles from a little larger into its size as `arrived` goes to 1.
-fn modal_window(ctx: &egui::Context, title: &str, arrived: f32) -> egui::Modal {
-    let id = egui::Id::unique(title);
-    ctx.set_transform_layer(
-        egui::LayerId::new(egui::Order::Foreground, id),
-        motion::settling(ctx, arrived),
-    );
-    egui::Modal::new(id)
-}
-
-fn confirm(ctx: &egui::Context, app: &mut App, arrived: f32) {
-    let Some(request) = app.pending_confirm.as_ref() else {
-        return;
-    };
-
-    // Cloned out of `app` before the closure, which needs `app` mutably in
-    // order to answer the question the request is asking.
-    let title = request.title();
-    let confirm_label = request.confirm_label();
-    let dismiss_label = request.dismiss_label();
-    // Red like the button that asked, so the dialog does not make taking
-    // WinMedic off the PC look like the step everyone takes.
-    let removes = matches!(request, ConfirmRequest::Remove);
-    let body = app.confirm_body().unwrap_or_default();
-
-    let mut confirmed = false;
-    let mut dismissed = false;
-
-    modal_window(ctx, title, arrived).show(ctx, |ui| {
-        ui.set_max_width(560.0);
-        ui.label(theme::heading(ui, title, 15.0));
-        ui.add_space(8.0);
-
-        ui.spacing_mut().item_spacing.y = 2.0;
-        for line in &body {
-            if line.is_empty() {
-                ui.add_space(6.0);
-            } else {
-                ui.label(line);
-            }
-        }
-        ui.spacing_mut().item_spacing.y = 5.0;
-
-        ui.add_space(8.0);
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            let confirm = if removes {
-                theme::danger_button(ui, confirm_label)
-            } else {
-                theme::primary_button(
-                    ui,
-                    true,
-                    RichText::new(confirm_label),
-                    None,
-                    egui::Vec2::ZERO,
-                )
-            };
-            if confirm.clicked() {
-                confirmed = true;
-            }
-            if ui.button(dismiss_label).clicked() {
-                dismissed = true;
-            }
-        });
-    });
-
-    if confirmed {
-        app.confirm_pending_action();
-    } else if dismissed {
-        app.dismiss_confirm();
-    }
-}
-
-/// What a crash report will say, shown before anything leaves the PC (#236).
-fn crash_report(ctx: &egui::Context, app: &mut App, arrived: f32) {
-    let Some(report) = app.overlays.crash_report.as_ref() else {
-        return;
-    };
-    let preview = report.preview();
-    let earlier = app
-        .overlays
-        .crash_offer
-        .as_ref()
-        .map_or(0, |offer| offer.earlier);
-
-    let mut send = false;
-    let mut save = false;
-    let mut close = false;
-
-    modal_window(ctx, "Send a crash report", arrived).show(ctx, |ui| {
-        ui.set_max_width(640.0);
-        ui.label(theme::heading(ui, "Send a crash report", 15.0));
-        ui.add_space(8.0);
-        ui.label(
-            "It becomes a public issue on GitHub. Your user name, your computer's name and your user folder are replaced.",
-        );
-        if earlier > 0 {
-            ui.label(format!(
-                "This is the newest of {} crashes; the crash logs are in %APPDATA%\\WinMedic\\logs.",
-                earlier + 1
-            ));
-        }
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .max_height(280.0)
-            .show(ui, |ui| {
-                let mut text = preview.as_str();
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            if theme::primary_button(
-                ui,
-                true,
-                RichText::new("Open on GitHub"),
-                None,
-                egui::Vec2::ZERO,
-            )
-                .clicked()
-            {
-                send = true;
-            }
-            if ui.button("Save to file").clicked() {
-                save = true;
-            }
-            if ui.button("Close").clicked() {
-                close = true;
-            }
-        });
-    });
-
-    if send {
-        if let Some(text) = app.send_crash_report() {
-            ctx.copy_text(text);
-        }
-    } else if save {
-        app.save_crash_report();
-    } else if close {
-        app.close_crash_report();
-    }
-}
-
-/// "Show what is sent": a usage report as the sender is handed it.
-fn usage_preview(ctx: &egui::Context, app: &mut App, arrived: f32) {
-    let Some(report) = app.usage.preview.clone() else {
-        return;
-    };
-    let mut close = false;
-
-    modal_window(ctx, "What is sent", arrived).show(ctx, |ui| {
-        ui.set_max_width(560.0);
-        ui.label(theme::heading(ui, "What is sent", 15.0));
-        ui.add_space(8.0);
-        ui.label(
-            "This is the whole report of a scan, with the numbers of your last scan (zero before the first). A repair sends the same with its own counts: repaired and failed, per check.",
-        );
-        ui.label(theme::muted(
-            "Every report that was sent is also written to usage-data.log in the log folder.",
-        ));
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .max_height(300.0)
-            .show(ui, |ui| {
-                let mut text = report.as_str();
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        ui.add_space(8.0);
-        ui.separator();
-        if ui.button("Close").clicked() {
-            close = true;
-        }
-    });
-
-    if close {
-        app.close_usage_preview();
-    }
-}
-
-fn setting_input(ctx: &egui::Context, app: &mut App, arrived: f32) {
-    let mut submitted = false;
-    let mut cancelled = false;
-
-    // Held across the closure so the text field can write straight into the
-    // buffer `submit_setting_input` validates.
-    let Some(input) = app.overlays.setting_input.as_mut() else {
-        return;
-    };
-    let title = input.setting_name.clone();
-    let unit = input.unit.clone();
-    let min = input.min_value;
-    let max = input.max_value;
-    let error = input.error_msg.clone();
-
-    modal_window(ctx, "Edit setting", arrived).show(ctx, |ui| {
-        ui.set_max_width(420.0);
-        ui.label(theme::heading(ui, &title, 15.0));
-        ui.label(theme::muted(format!("Allowed: {min}–{max} {unit}")));
-        ui.add_space(6.0);
-
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut input.buffer)
-                .desired_width(f32::INFINITY)
-                .hint_text("Enter a number"),
-        );
-        // Opening the dialog should put the caret in the field, the way the
-        // terminal front end put every keystroke there.
-        if field.changed() {
-            input.error_msg = None;
-        }
-        // Enter saves when it was typed into the field, which gives up the
-        // caret on it. Any Enter in the frame counted before: the one that
-        // opened this dialog from the settings list was still there, so the
-        // dialog saved the value it opened with and was never seen.
-        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        field.request_focus();
-
-        if let Some(message) = error.as_deref() {
-            ui.add_space(4.0);
-            ui.colored_label(theme::palette(ui).red, message);
-        }
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let save =
-                theme::primary_button(ui, true, RichText::new("Save"), None, egui::Vec2::ZERO);
-            if save.clicked() || entered {
-                submitted = true;
-            }
-            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                cancelled = true;
-            }
-        });
-    });
-
-    if submitted {
-        app.submit_setting_input();
-    } else if cancelled {
-        app.cancel_setting_input();
-    }
-}
-
-fn help(ctx: &egui::Context, app: &mut App, arrived: f32) {
-    let mut close = false;
-    let mut introduction = false;
-
-    modal_window(ctx, "Keyboard shortcuts", arrived).show(ctx, |ui| {
-        ui.set_max_width(520.0);
-        ui.label(theme::heading(ui, "Keyboard shortcuts", 15.0));
-        ui.label(theme::muted(
-            "Every action below is also a button in the window; these are the shortcuts.",
-        ));
-        ui.add_space(8.0);
-
-        // Easy mode leaves the keys for the controls it does not draw inert,
-        // so listing them there would promise something that does not happen.
-        let advanced = app.config.advanced_mode;
-        egui::Grid::new("shortcuts")
-            .num_columns(2)
-            .striped(true)
-            .spacing([16.0, 4.0])
-            .show(ui, |ui| {
-                for (keys, description, advanced_only) in SHORTCUTS {
-                    if *advanced_only && !advanced {
-                        continue;
-                    }
-                    ui.label(RichText::new(*keys).strong());
-                    ui.label(*description);
-                    ui.end_row();
-                }
-            });
-        if !advanced {
-            ui.add_space(4.0);
-            ui.label(theme::muted(
-                "Advanced mode (F7) adds the keys for ticking, filtering and simulating.",
-            ));
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                close = true;
-            }
-            if ui
-                .button("Show the introduction")
-                .on_hover_text("What WinMedic does and which buttons you need")
-                .clicked()
-            {
-                introduction = true;
-            }
-        });
-    });
-
-    if introduction {
-        app.open_welcome();
-    } else if close {
-        app.overlays.show_help = false;
-    }
-}
-
-/// Key, what it does, and whether only Advanced mode binds it.
-const SHORTCUTS: &[(&str, &str, bool)] = &[
+/// Key, description, and whether only Advanced mode binds it.
+pub const SHORTCUTS: &[(&str, &str, bool)] = &[
     ("S", "Scan this PC", false),
     ("F", "Repair the ticked findings", false),
     ("F7", "Switch between Easy and Advanced mode", false),
@@ -397,24 +48,153 @@ const SHORTCUTS: &[(&str, &str, bool)] = &[
     ("Q", "Quit", false),
 ];
 
-#[cfg(test)]
-mod tests {
-    /// #251: `ctx.copy_text` reaches Windows only through arboard, which
-    /// eframe's `clipboard` feature brings. Built without it, egui copies
-    /// into a clipboard of its own: "The crash log is on the clipboard" was
-    /// shown while Windows still held whatever the user had copied before.
-    #[test]
-    fn the_windows_clipboard_is_built_in() {
-        let manifest = include_str!("../../Cargo.toml");
-        let eframe = manifest
-            .split("\neframe = ")
-            .nth(1)
-            .and_then(|rest| rest.split(']').next())
-            .expect("eframe's features");
-        assert!(eframe.contains("\"clipboard\""), "{eframe}");
-        assert!(
-            include_str!("../../Cargo.lock").contains("name = \"arboard\""),
-            "no clipboard backend in Cargo.lock"
-        );
+/// Project the active modal (if any) from [`App`] into Slint's [`ModalState`].
+pub fn build_state(app: &mut App) -> ModalState {
+    let active_modal = if app.pending_confirm.is_some() {
+        MODAL_CONFIRM
+    } else if app.overlays.crash_report.is_some() {
+        MODAL_CRASH_REPORT
+    } else if app.usage.preview.is_some() {
+        MODAL_USAGE_PREVIEW
+    } else if app.usage.question {
+        MODAL_USAGE_CONSENT
+    } else if app.overlays.setting_input.is_some() {
+        MODAL_SETTING_INPUT
+    } else if app.overlays.show_help {
+        MODAL_HELP
+    } else {
+        MODAL_NONE
+    };
+
+    let mut state = ModalState {
+        active_modal,
+        confirm_title: SharedString::new(),
+        confirm_body: SharedString::new(),
+        confirm_label: SharedString::new(),
+        dismiss_label: SharedString::new(),
+        confirm_is_danger: false,
+        crash_earlier_note: SharedString::new(),
+        crash_preview: SharedString::new(),
+        usage_preview_text: SharedString::new(),
+        usage_where_it_goes: SharedString::new(),
+        usage_consent_checked: app.usage.consent_checked,
+        usage_from_settings: app.active_tab == TAB_SETTINGS,
+        input_title: SharedString::new(),
+        input_range_hint: SharedString::new(),
+        input_buffer: SharedString::new(),
+        input_error: SharedString::new(),
+        help_advanced: app.config.advanced_mode,
+        help_shortcuts: ModelRc::default(),
+    };
+
+    match active_modal {
+        MODAL_CONFIRM => {
+            if let Some(req) = app.pending_confirm.as_ref() {
+                state.confirm_title = req.title().into();
+                state.confirm_label = req.confirm_label().into();
+                state.dismiss_label = req.dismiss_label().into();
+                state.confirm_is_danger = matches!(req, ConfirmRequest::Remove);
+            }
+            if let Some(body) = app.confirm_body() {
+                state.confirm_body = body.join("\n").into();
+            }
+        }
+        MODAL_CRASH_REPORT => {
+            if let Some(report) = app.overlays.crash_report.as_ref() {
+                state.crash_preview = report.preview().into();
+            }
+            let earlier = app
+                .overlays
+                .crash_offer
+                .as_ref()
+                .map_or(0, |offer| offer.earlier);
+            if earlier > 0 {
+                state.crash_earlier_note = format!(
+                    "This is the newest of {} crashes; the crash logs are in %APPDATA%\\WinMedic\\logs.",
+                    earlier + 1
+                )
+                .into();
+            }
+        }
+        MODAL_USAGE_PREVIEW => {
+            if let Some(text) = app.usage.preview.as_deref() {
+                state.usage_preview_text = text.into();
+            }
+        }
+        MODAL_USAGE_CONSENT => {
+            if let Some(receiver) = app.usage.receiver {
+                state.usage_where_it_goes = receiver.where_it_goes.into();
+            }
+            state.usage_consent_checked = app.usage.consent_checked;
+        }
+        MODAL_SETTING_INPUT => {
+            if let Some(input) = app.overlays.setting_input.as_ref() {
+                state.input_title = input.setting_name.clone().into();
+                state.input_range_hint = format!(
+                    "Allowed: {}–{} {}",
+                    input.min_value, input.max_value, input.unit
+                )
+                .into();
+                state.input_buffer = input.buffer.clone().into();
+                if let Some(err) = input.error_msg.as_deref() {
+                    state.input_error = err.into();
+                }
+            }
+        }
+        MODAL_HELP => {
+            let advanced = app.config.advanced_mode;
+            let rows: Vec<ShortcutRow> = SHORTCUTS
+                .iter()
+                .filter(|(_, _, adv_only)| !*adv_only || advanced)
+                .map(|(keys, desc, _)| ShortcutRow {
+                    keys: (*keys).into(),
+                    description: (*desc).into(),
+                })
+                .collect();
+            state.help_shortcuts = ModelRc::from(Rc::new(VecModel::from(rows)));
+        }
+        _ => {}
+    }
+
+    state
+}
+
+/// Copy UTF-8 text to the Windows clipboard (used when opening a crash report
+/// on GitHub). Inert outside Windows or in tests.
+pub fn copy_to_clipboard(text: &str) {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+
+        // CF_UNICODETEXT = 13
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return;
+            }
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !hmem.is_null() {
+                let dst = GlobalLock(hmem) as *mut u16;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(CF_UNICODETEXT, hmem);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = text;
     }
 }

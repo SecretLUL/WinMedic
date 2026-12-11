@@ -1,0 +1,222 @@
+import { Theme } from "../theme.slint";
+import { SettingsState } from "../types.slint";
+import {
+    FluentButton,
+    FluentCard,
+    FluentSectionHeader,
+    FluentSegmentedControl,
+    FluentSwitch,
+} from "../components/mod.slint";
+
+// Settings & Safety view — Phase 1 contract stub for Phase 2.
+export component SettingsView inherits Rectangle {
+    in property <SettingsState> state;
+
+    callback select-page(int);
+    callback set-theme(int);
+    callback toggle-setting(int);
+    callback edit-setting(int);
+    callback open-usage-preview();
+    callback select-backup(int);
+    callback restore-backup();
+    callback refresh-restore-points();
+    callback show-archived-again(string);
+    callback request-remove();
+
+    background: Theme.canvas;
+
+    HorizontalLayout {
+        padding: 16px;
+        spacing: 20px;
+
+        // Left navigation rail (5 pages)
+        VerticalLayout {
+            width: 180px;
+            spacing: 4px;
+            alignment: start;
+
+            for page-label[idx] in ["Repairs", "Undo changes", "Scans", "Logs", "General"] : Rectangle {
+                private property <bool> active: idx == root.state.active-page;
+                height: 36px;
+                border-radius: Theme.radius-md;
+                background: self.active ? Theme.selected : (nav-touch.has-hover ? Theme.hover : Colors.transparent);
+
+                accessible-role: tab;
+                accessible-label: page-label;
+                accessible-item-selectable: true;
+                accessible-item-selected: self.active;
+                accessible-action-default => { root.select-page(idx); }
+
+                nav-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select-page(idx); }
+                }
+
+                if self.active : Rectangle {
+                    x: 2px;
+                    y: 8px;
+                    width: 3px;
+                    height: 20px;
+                    border-radius: 1.5px;
+                    background: Theme.accent;
+                }
+
+                Text {
+                    x: 14px;
+                    text: page-label;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    font-weight: parent.active ? 600 : 400;
+                    color: parent.active ? Theme.text : Theme.muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Right page body
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 12px;
+            alignment: start;
+
+            Text {
+                text: root.state.page-title;
+                font-family: Theme.font-family;
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text;
+            }
+
+            Text {
+                text: root.state.page-summary;
+                font-family: Theme.font-family;
+                font-size: Theme.font-body;
+                color: Theme.muted;
+            }
+
+            // General page Appearance selector (System / Light / Dark)
+            if root.state.active-page == 4 : FluentCard {
+                card-padding: 14px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+
+                        Text {
+                            text: "Appearance";
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+
+                        Text {
+                            text: "Follow Windows light or dark mode, or choose a theme.";
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                        }
+                    }
+
+                    FluentSegmentedControl {
+                        options: ["System", "Light", "Dark"];
+                        selected-index: root.state.theme-index;
+                        selected(idx) => { root.set-theme(idx); }
+                    }
+                }
+            }
+
+            // Settings rows for active page
+            for row in root.state.settings : FluentCard {
+                card-padding: 12px;
+                highlighted: row.selected;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+
+                        Text {
+                            text: row.label;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text;
+                        }
+
+                        Text {
+                            text: row.description;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        if row.is-usage-setting : FluentButton {
+                            text: "Show what is sent";
+                            variant: "link";
+                            clicked => { root.open-usage-preview(); }
+                        }
+                    }
+
+                    if !row.is-numeric : FluentSwitch {
+                        checked: row.checked;
+                        accessible-name: row.label;
+                        toggled(_) => { root.toggle-setting(row.id-index); }
+                    }
+
+                    if row.is-numeric : HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: row.value-text;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+
+                        FluentButton {
+                            text: "Change";
+                            variant: "secondary";
+                            clicked => { root.edit-setting(row.id-index); }
+                        }
+                    }
+                }
+            }
+
+            if root.state.active-page == 4 : FluentCard {
+                card-padding: 14px;
+
+                FluentSectionHeader {
+                    text: "Remove from this PC";
+                }
+
+                Text {
+                    text: "Deletes WinMedic and everything it keeps on this PC: the program, its settings, logs, reports and registry backups.";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+
+                    FluentButton {
+                        text: "Remove WinMedic from this PC";
+                        variant: "danger";
+                        clicked => { root.request-remove(); }
+                    }
+                }
+            }
+        }
+    }
+}

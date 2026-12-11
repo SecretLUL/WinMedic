@@ -1,0 +1,159 @@
+import { Theme } from "../theme.slint";
+import { EasyState } from "../types.slint";
+import { FluentButton, FluentCard, FluentProgressBar } from "../components/mod.slint";
+
+// Easy mode view — Phase 1 compilable foundation; Phase 2 fleshes out full polish.
+export component EasyView inherits Rectangle {
+    in property <EasyState> state;
+
+    callback start-scan();
+    callback start-repairs();
+    callback cancel-operation();
+    callback restart-now();
+    callback turn-off-dry-run();
+    callback switch-to-advanced();
+
+    background: Theme.canvas;
+
+    private property <color> headline-color: {
+        if (root.state.headline-tone == 1) { Theme.green }
+        else if (root.state.headline-tone == 2) { Theme.amber }
+        else if (root.state.headline-tone == 3) { Theme.red }
+        else if (root.state.headline-tone == 4) { Theme.blue }
+        else { Theme.text }
+    };
+
+    VerticalLayout {
+        padding: 28px;
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+
+            FluentCard {
+                width: Math.min(parent.width, 620px);
+                card-padding: 24px;
+
+                Text {
+                    text: root.state.headline;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-display;
+                    font-weight: 700;
+                    color: root.headline-color;
+                    wrap: word-wrap;
+                }
+
+                if root.state.subtitle != "" : Text {
+                    text: root.state.subtitle;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body-lg;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                if root.state.stage == 1 || root.state.stage == 2 : VerticalLayout {
+                    spacing: 8px;
+
+                    FluentProgressBar {
+                        progress: root.state.progress-fraction;
+                        indeterminate: root.state.progress-indeterminate;
+                        bar-height: 8px;
+                    }
+
+                    if root.state.progress-status != "" : Text {
+                        text: root.state.progress-status;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-caption;
+                        color: Theme.muted;
+                    }
+                }
+
+                if root.state.show-forecast : VerticalLayout {
+                    spacing: 4px;
+
+                    Text {
+                        text: "What Repair does";
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body-lg;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+
+                    for line in root.state.forecast-lines : Text {
+                        text: "• " + line;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+
+                    if root.state.stage == 0 : FluentButton {
+                        text: "Scan now";
+                        shortcut: "S";
+                        variant: "primary";
+                        large: true;
+                        clicked => { root.start-scan(); }
+                    }
+
+                    if root.state.stage == 1 || root.state.stage == 2 : FluentButton {
+                        text: "Cancel";
+                        shortcut: "Esc";
+                        variant: "secondary";
+                        clicked => { root.cancel-operation(); }
+                    }
+
+                    if root.state.stage == 4 : FluentButton {
+                        text: "Restart now";
+                        variant: "primary";
+                        large: true;
+                        enabled: root.state.can-restart;
+                        clicked => { root.restart-now(); }
+                    }
+
+                    if root.state.stage == 3 && root.state.can-repair : FluentButton {
+                        text: root.state.repair-label;
+                        shortcut: "F";
+                        variant: "primary";
+                        large: true;
+                        enabled: !root.state.is-busy;
+                        clicked => { root.start-repairs(); }
+                    }
+
+                    if root.state.stage == 3 || root.state.stage == 4 : FluentButton {
+                        text: "Scan again";
+                        shortcut: "S";
+                        variant: root.state.scan-is-primary ? "primary" : "secondary";
+                        large: true;
+                        enabled: !root.state.is-busy;
+                        clicked => { root.start-scan(); }
+                    }
+                }
+
+                if root.state.safety-note != "" : Text {
+                    text: root.state.safety-note;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+
+                if root.state.dry-run : FluentButton {
+                    text: "Turn off simulation";
+                    variant: "link";
+                    clicked => { root.turn-off-dry-run(); }
+                }
+
+                if root.state.show-advanced-link : FluentButton {
+                    text: "Show details in Advanced mode (F7)";
+                    variant: "link";
+                    clicked => { root.switch-to-advanced(); }
+                }
+            }
+        }
+    }
+}
