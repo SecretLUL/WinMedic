@@ -1,0 +1,1180 @@
+mod adapters;
+mod dns;
+mod proxy;
+mod winsock;
+
+#[cfg(test)]
+mod tests;
+
+pub use adapters::{AdapterIpv4, PhysicalAdapter, parse_adapters, parse_physical_adapters};
+pub use dns::{dns_probe_resolved, server_timed_out, static_dns_servers};
+pub use proxy::{ProxyProbe, WinHttpProxy, proxy_endpoints, proxy_is_on_this_pc, winhttp_proxy};
+pub use winsock::{WinsockProvider, provider_is_missing, winsock_catalog_providers};
+
+use adapters::{
+    ADAPTERS_SCRIPT, adapter_off_issue_id, dead_dns_issue_id, enable_adapter_script,
+    find_adapter_for_issue, no_dhcp_issue_id,
+};
+use dns::{
+    DNS_PROBE_NAMES, DnsProbe, TCPIP_INTERFACES_KEY, dns_probe_failure, dns_probe_said_no,
+    dns_probe_script, reset_dns_script, server_probe_script,
+};
+use proxy::{INTERNET_SETTINGS_KEY, WINHTTP_KEY, real_proxy_probe};
+use winsock::WINSOCK_CATALOG;
+
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
+use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
+use crate::safety::reg_backup::RegBackupManager;
+use crate::utils::cmd::{CommandRunner, SystemCommandRunner, is_timeout};
+use crate::utils::registry::{self, RegKeyValues};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::Sender;
+use tokio::time::sleep;
+
+pub struct NetworkModule {
+    runner: Arc<dyn CommandRunner>,
+    proxy_probe: ProxyProbe,
+    /// Where registry backups go.
+    backup_dir: PathBuf,
+    /// Whether repairs back up touched registry keys before changing them.
+    auto_backup_registry: bool,
+    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
+    not_checked: crate::modules::Unchecked,
+}
+
+// What the window says after a scan that gave a part of this check up
+// (#338). Until then each was only a step text, gone when the check
+// finished. Only what could not be asked is here. A proxy or a DNS server
+// that is not judged because nothing at all is reachable is not: the
+// finding about the connection says that.
+const ADAPTERS_NOT_CHECKED: &str =
+    "The network adapters were not checked: Windows did not list them.";
+const DNS_SERVERS_NOT_CHECKED: &str =
+    "The adapters' DNS servers were not checked: their settings could not be read.";
+const RESOLVER_NOT_CHECKED: &str =
+    "Whether names resolve (DNS) was not checked: the test could not be started.";
+const PROXY_NOT_CHECKED: &str = "The proxy was not checked: its settings could not be read.";
+const WINHTTP_NOT_CHECKED: &str =
+    "The system proxy (WinHTTP) was not checked: its settings could not be read.";
+const WINSOCK_NOT_CHECKED: &str = "The Winsock catalog was not checked: it could not be read.";
+
+impl Default for NetworkModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetworkModule {
+    pub fn new() -> Self {
+        Self::with_runner(Arc::new(SystemCommandRunner::new()))
+    }
+
+    pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            runner,
+            proxy_probe: real_proxy_probe(),
+            backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
+            auto_backup_registry: true,
+            not_checked: Default::default(),
+        }
+    }
+
+    /// Control whether registry-editing repairs back up their target key first.
+    pub fn backing_up_registry(mut self, enabled: bool) -> Self {
+        self.auto_backup_registry = enabled;
+        self
+    }
+
+    /// For tests: keep registry backups here.
+    pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
+        self.backup_dir = dir;
+        self
+    }
+
+    /// For tests: decide whether a proxy answers without touching the network.
+    pub fn with_proxy_probe(mut self, probe: ProxyProbe) -> Self {
+        self.proxy_probe = probe;
+        self
+    }
+
+    async fn configured_winhttp_proxy(&self) -> Result<Option<WinHttpProxy>, String> {
+        let keys = crate::utils::registry::query(&*self.runner, WINHTTP_KEY, false)
+            .await?
+            .unwrap_or_default();
+        Ok(
+            crate::utils::registry::find(&keys, WINHTTP_KEY, "WinHttpSettings")
+                .and_then(|v| winhttp_proxy(&v.data)),
+        )
+    }
+
+    /// The proxy this user's connections go through (Settings > Network &
+    /// internet > Proxy), or `None` when it is switched off.
+    async fn configured_user_proxy(&self) -> Result<Option<String>, String> {
+        let keys = crate::utils::registry::query(&*self.runner, INTERNET_SETTINGS_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let enabled = crate::utils::registry::find(&keys, INTERNET_SETTINGS_KEY, "ProxyEnable")
+            .and_then(|v| v.number())
+            == Some(1);
+        let server = crate::utils::registry::find(&keys, INTERNET_SETTINGS_KEY, "ProxyServer")
+            .map(|v| v.data.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(server.filter(|_| enabled))
+    }
+
+    /// Switch the user's proxy off, then read the setting back. The proxy's
+    /// address stays where it is, so switching it on again restores it.
+    async fn fix_user_proxy(&self) -> Result<String, String> {
+        let Some(server) = self.configured_user_proxy().await? else {
+            return Ok("The proxy is already switched off.".to_string());
+        };
+        if self.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_key_with(
+                    &*self.runner,
+                    INTERNET_SETTINGS_KEY,
+                    &format!("Before switching off the user proxy '{server}'"),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of '{INTERNET_SETTINGS_KEY}' failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+        let out = self
+            .runner
+            .run(
+                "reg.exe",
+                &[
+                    "add",
+                    INTERNET_SETTINGS_KEY,
+                    "/v",
+                    "ProxyEnable",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "0",
+                    "/f",
+                ],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "The proxy could not be switched off (reg add exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        match self.configured_user_proxy().await? {
+            None => Ok(format!(
+                "The proxy {server} is switched off. Its address is kept: to use it again, switch on 'Use a proxy server' under Settings > Network & internet > Proxy."
+            )),
+            Some(_) => Err(format!(
+                "The proxy {server} is still switched on after the change. A group policy or the program that set it is putting it back."
+            )),
+        }
+    }
+
+    /// `Ok(())` as soon as one endpoint of `server` answers, otherwise what
+    /// each one did. A list that names no endpoint cannot be judged and counts
+    /// as answering.
+    async fn proxy_answers(&self, server: &str) -> Result<(), Vec<String>> {
+        let mut log = Vec::new();
+        for endpoint in proxy_endpoints(server) {
+            let probe = self.proxy_probe.clone();
+            let target = endpoint.clone();
+            let result = tokio::task::spawn_blocking(move || probe(&target))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match result {
+                Ok(()) => return Ok(()),
+                Err(why) => log.push(format!("{endpoint}: {why}")),
+            }
+        }
+        if log.is_empty() { Ok(()) } else { Err(log) }
+    }
+
+    /// Switch WinHTTP back to a direct connection, then read the value back.
+    async fn fix_winhttp_proxy(&self) -> Result<String, String> {
+        let Some(before) = self.configured_winhttp_proxy().await? else {
+            return Ok("WinHTTP already connects directly.".to_string());
+        };
+        let out = self
+            .runner
+            .run(
+                "netsh.exe",
+                &["winhttp", "reset", "proxy"],
+                Duration::from_secs(15),
+            )
+            .await?;
+        if !out.success {
+            // Without elevation: "Error writing proxy settings. (5)".
+            let said = [out.stdout.trim(), out.stderr.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Err(format!(
+                "netsh winhttp reset proxy failed (exit code {:?}): {said}",
+                out.exit_code
+            ));
+        }
+        match self.configured_winhttp_proxy().await? {
+            None => Ok(format!(
+                "WinHTTP connects directly again. It pointed at {}; `{}` puts that back.",
+                before.server,
+                before.restore_command()
+            )),
+            Some(still) => Err(format!(
+                "netsh winhttp reset proxy ran (exit code {:?}) but WinHTTP still points at {}. A group policy, or the software that set the proxy, is putting it back.",
+                out.exit_code, still.server
+            )),
+        }
+    }
+
+    async fn physical_adapters(&self) -> Result<Vec<PhysicalAdapter>, String> {
+        let out = self
+            .runner
+            .query_powershell(ADAPTERS_SCRIPT, Duration::from_secs(20))
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "the adapter query failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        Ok(parse_physical_adapters(&out.stdout))
+    }
+
+    async fn tcpip_interfaces(&self) -> Result<Vec<RegKeyValues>, String> {
+        Ok(registry::query(&*self.runner, TCPIP_INTERFACES_KEY, true)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// The DNS servers typed in for `adapter` and what each probe said, when
+    /// none of them answers. `None` when it has none, one answers, or one
+    /// could not be asked.
+    async fn dead_static_dns(
+        &self,
+        adapter: &PhysicalAdapter,
+        interfaces: &[RegKeyValues],
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let servers = static_dns_servers(interfaces, &adapter.guid);
+        if servers.is_empty() {
+            return None;
+        }
+        let mut log = Vec::new();
+        for server in &servers {
+            match self
+                .runner
+                .run_powershell(&server_probe_script(server), Duration::from_secs(20))
+                .await
+            {
+                Ok(out) if server_timed_out(&out) => {
+                    log.push(format!("{server}: {}", dns_probe_failure(&out)))
+                }
+                _ => return None,
+            }
+        }
+        Some((servers, log))
+    }
+
+    /// Whether 1.1.1.1 answers a ping: the internet is reachable by address.
+    async fn ip_reachable(&self) -> bool {
+        self.runner
+            .run(
+                "ping.exe",
+                &["-n", "1", "-w", "1500", "1.1.1.1"],
+                Duration::from_secs(4),
+            )
+            .await
+            .is_ok_and(|out| out.stdout.contains("TTL="))
+    }
+
+    /// Back up the adapter's TCP/IP key (when enabled), hand its DNS servers
+    /// back to DHCP, then read the key back and ask the resolver.
+    async fn fix_dead_dns(&self, issue_id: &str) -> Result<String, String> {
+        let interfaces = self.tcpip_interfaces().await?;
+        let Some(adapter) = find_adapter_for_issue(
+            self.physical_adapters().await?,
+            issue_id,
+            "net_static_dns_dead_",
+            |a| !static_dns_servers(&interfaces, &a.guid).is_empty(),
+        ) else {
+            return Ok("The adapter is no longer there - nothing to change.".to_string());
+        };
+        let servers = static_dns_servers(&interfaces, &adapter.guid);
+        if servers.is_empty() {
+            return Ok(format!(
+                "'{}' already takes its DNS servers from the router.",
+                adapter.name
+            ));
+        }
+        // The finding may be older than the state it described, or come from
+        // a scan that asked the servers while names resolved.
+        if self.resolver_works().await.0 {
+            return Ok(format!(
+                "Names resolve with the DNS servers of '{}' ({}) - nothing was changed.",
+                adapter.name,
+                servers.join(", ")
+            ));
+        }
+        if self.auto_backup_registry {
+            let key = format!(r"{TCPIP_INTERFACES_KEY}\{}", adapter.guid);
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_key_with(
+                    &*self.runner,
+                    &key,
+                    &format!("Before resetting the DNS servers of '{}'", adapter.name),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+
+        let out = self
+            .runner
+            .run_powershell(&reset_dns_script(&adapter.guid), Duration::from_secs(30))
+            .await?;
+        let still = static_dns_servers(&self.tcpip_interfaces().await?, &adapter.guid);
+        if !still.is_empty() {
+            return Err(format!(
+                "'{}' still uses {} (Set-DnsClientServerAddress exit code {:?}): {}",
+                adapter.name,
+                still.join(", "),
+                out.exit_code,
+                out.stderr.lines().next().unwrap_or("").trim()
+            ));
+        }
+        let undo = format!(
+            "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses {}",
+            adapter.name,
+            servers.join(",")
+        );
+        match self.resolver_works().await {
+            (true, _) => Ok(format!(
+                "'{}' takes its DNS servers from the router again, and names resolve. It used {}; `{undo}` puts them back.",
+                adapter.name,
+                servers.join(", ")
+            )),
+            (false, log) => Err(format!(
+                "'{}' takes its DNS servers from the router again (it used {}), but names still do not resolve: {}. Restart the router, or check a VPN.",
+                adapter.name,
+                servers.join(", "),
+                log.join("; ")
+            )),
+        }
+    }
+
+    /// Switch the adapter on, then read its `AdminStatus` back.
+    async fn fix_adapter_off(&self, issue_id: &str) -> Result<String, String> {
+        let Some(adapter) = find_adapter_for_issue(
+            self.physical_adapters().await?,
+            issue_id,
+            "net_adapter_disabled_",
+            PhysicalAdapter::switched_off,
+        ) else {
+            return Ok("The adapter is no longer there - nothing to switch on.".to_string());
+        };
+        if !adapter.switched_off() {
+            return Ok(format!("'{}' is already switched on.", adapter.name));
+        }
+        let out = self
+            .runner
+            .run_powershell(
+                &enable_adapter_script(&adapter.guid),
+                Duration::from_secs(30),
+            )
+            .await?;
+        let after = self
+            .physical_adapters()
+            .await?
+            .into_iter()
+            .find(|a| a.guid.eq_ignore_ascii_case(&adapter.guid));
+        match after {
+            Some(after) if !after.switched_off() => Ok(format!(
+                "'{}' is switched on again. It takes a few seconds to connect; the next scan checks its address and DNS.",
+                adapter.name
+            )),
+            _ => Err(format!(
+                "'{}' is still switched off (Enable-NetAdapter exit code {:?}): {}",
+                adapter.name,
+                out.exit_code,
+                out.stderr.lines().next().unwrap_or("").trim()
+            )),
+        }
+    }
+
+    /// Ask the adapter's DHCP server again, then look at the address it holds.
+    ///
+    /// `ipconfig /renew` exits with an error when no server answers, but that
+    /// message is in the display language; the address afterwards is not.
+    async fn fix_no_dhcp(&self, issue_id: &str) -> Result<String, String> {
+        let up_adapters: Vec<PhysicalAdapter> = self
+            .physical_adapters()
+            .await?
+            .into_iter()
+            .filter(PhysicalAdapter::is_up)
+            .collect();
+        let Some(adapter) = find_adapter_for_issue(
+            up_adapters,
+            issue_id,
+            "net_no_dhcp_",
+            PhysicalAdapter::dhcp_failed,
+        ) else {
+            return Ok("The adapter is no longer connected - nothing to renew.".to_string());
+        };
+        if !adapter.dhcp_failed() {
+            return Ok(format!(
+                "'{}' already holds an address from DHCP ({}).",
+                adapter.name,
+                adapter.addresses.join(", ")
+            ));
+        }
+
+        let _ = self
+            .runner
+            .run(
+                "ipconfig.exe",
+                &["/renew", &adapter.name],
+                Duration::from_secs(90),
+            )
+            .await;
+
+        match self
+            .physical_adapters()
+            .await?
+            .into_iter()
+            .find(|a| a.guid.eq_ignore_ascii_case(&adapter.guid))
+        {
+            Some(after) if after.has_usable_address() => Ok(format!(
+                "'{}' received an address from the DHCP server: {}.",
+                after.name,
+                after.addresses.join(", ")
+            )),
+            _ => Err(format!(
+                "'{}' asked for an address again, but no DHCP server answered. The fault is outside this PC: restart the router, check the cable or the Wi-Fi connection, and whether the router's DHCP server is switched on.",
+                adapter.name
+            )),
+        }
+    }
+
+    /// Ask the machine's own resolver for one name.
+    ///
+    /// Deliberately *without* a server argument. Naming one (`-Server
+    /// 8.8.8.8`) bypasses the configured resolver and queries that server
+    /// directly over port 53, which corporate networks, filtering routers,
+    /// VPN split-DNS setups and DNS-over-HTTPS-only configurations all block
+    /// as a matter of policy. On such a machine the probe failed while name
+    /// resolution was perfectly healthy, and the resulting critical finding
+    /// came back on every scan — `ipconfig /flushdns` cannot unblock somebody
+    /// else's firewall.
+    async fn probe_name(&self, name: &str) -> DnsProbe {
+        match self
+            .runner
+            .run_powershell(&dns_probe_script(name), Duration::from_secs(20))
+            .await
+        {
+            Ok(out) if dns_probe_resolved(&out) => DnsProbe {
+                resolved: Some(true),
+                detail: format!("{name} resolved"),
+            },
+            // The resolver was asked and said no: the script's own line.
+            Ok(out) if dns_probe_said_no(&out) => DnsProbe {
+                resolved: Some(false),
+                detail: format!("{name}: {}", dns_probe_failure(&out)),
+            },
+            // A resolver that is dead keeps the lookup waiting.
+            Err(err) if is_timeout(&err) => DnsProbe {
+                resolved: Some(false),
+                detail: format!("{name} could not be looked up: {err}"),
+            },
+            // PowerShell did not start, or ended without the script's
+            // line: nobody asked the resolver.
+            Ok(out) => DnsProbe {
+                resolved: None,
+                detail: format!("{name} was not looked up: {}", dns_probe_failure(&out)),
+            },
+            Err(err) => DnsProbe {
+                resolved: None,
+                detail: format!("{name} was not looked up: {err}"),
+            },
+        }
+    }
+
+    /// Whether the system resolver answers at all, with the per-probe log:
+    /// `Some(true)` as soon as one name resolves, `Some(false)` when none
+    /// does, `None` when no probe got to ask it. A probe that did not run
+    /// counted as "not resolved", and a PC on which PowerShell could not be
+    /// started got a critical "DNS name resolution failed" (#272).
+    ///
+    /// The log is returned either way: it is what the finding's technical
+    /// details show, and what the repair uses to say whether it changed
+    /// anything.
+    async fn resolver_state(&self) -> (Option<bool>, Vec<String>) {
+        let mut log = Vec::new();
+        let mut asked = false;
+        for name in DNS_PROBE_NAMES {
+            let probe = self.probe_name(name).await;
+            log.push(probe.detail);
+            match probe.resolved {
+                Some(true) => return (Some(true), log),
+                Some(false) => asked = true,
+                None => {}
+            }
+        }
+        (asked.then_some(false), log)
+    }
+
+    /// [`Self::resolver_state`] for a repair, which has changed something
+    /// and can only call it a success when names are seen to resolve.
+    async fn resolver_works(&self) -> (bool, Vec<String>) {
+        let (state, log) = self.resolver_state().await;
+        (state == Some(true), log)
+    }
+}
+
+#[async_trait::async_trait]
+impl DiagnosticModule for NetworkModule {
+    fn id(&self) -> &'static str {
+        "network"
+    }
+
+    fn name(&self) -> &'static str {
+        "Network & DNS Connectivity"
+    }
+
+    fn description(&self) -> &'static str {
+        "Checks DHCP addresses, DNS resolution, the Winsock catalog, the TCP/IP stack and broken proxy configurations"
+    }
+
+    fn icon(&self) -> &'static str {
+        "[NET]"
+    }
+
+    fn not_checked(&self) -> Vec<String> {
+        self.not_checked.notes()
+    }
+
+    async fn scan(
+        &self,
+        progress_tx: Option<Sender<ModuleProgress>>,
+    ) -> Result<Vec<Issue>, String> {
+        let mut issues = Vec::new();
+        self.not_checked.clear();
+
+        // 1. Adapters that got no address from DHCP
+        send_progress(
+            &progress_tx,
+            self.id(),
+            10,
+            "Checking the network adapters' addresses...",
+            Some("Get-NetAdapter / Get-NetIPAddress..."),
+        )
+        .await;
+
+        // One query for the addresses judged here and for the switched-off
+        // adapters judged below.
+        let physical = match self.physical_adapters().await {
+            Ok(physical) => physical,
+            Err(err) => {
+                self.not_checked.push(ADAPTERS_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    15,
+                    "The network adapters could not be read",
+                    Some(&err),
+                )
+                .await;
+                Vec::new()
+            }
+        };
+
+        // 2. DNS Resolution Check. Before the adapters are judged: what the
+        // resolver and the ping say is also what tells whether this PC is
+        // connected at all.
+        send_progress(
+            &progress_tx,
+            self.id(),
+            12,
+            "Testing DNS name resolution...",
+            Some("Asking the machine's own resolver for two independent names..."),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        let (resolver, probe_log) = self.resolver_state().await;
+        let dns_healthy = resolver == Some(true);
+        // By address, asked only when names do not resolve.
+        let ip_reachable = if dns_healthy {
+            None
+        } else {
+            Some(self.ip_reachable().await)
+        };
+
+        // Whether this PC is connected without the adapter in question:
+        // names resolve, 1.1.1.1 answers, or a physical adapter holds an
+        // address. Only the adapters used to count, and only physical ones
+        // with an IPv4 address: behind a Hyper-V switch or a network bridge
+        // the address sits on a virtual adapter, and an adapter switched off
+        // on purpose became "this PC has no network", ticked (#272). When
+        // the adapters could not be read, there is none to judge by it.
+        let connected = dns_healthy
+            || ip_reachable == Some(true)
+            || physical.iter().any(PhysicalAdapter::has_usable_address);
+        for adapter in physical.iter().filter(|a| a.dhcp_failed()) {
+            let (severity, consequence) = if connected {
+                (
+                    Severity::Info,
+                    "Another adapter is connected, so this may be a cable to a device that hands out no addresses.",
+                )
+            } else {
+                (
+                    Severity::Warning,
+                    "No other adapter has an address either, so this PC is cut off from the network.",
+                )
+            };
+            let mut issue = Issue::new(
+                no_dhcp_issue_id(adapter),
+                self.id(),
+                format!("'{}' received no address from the router", adapter.name),
+                "Network & DNS",
+                severity,
+                RiskScore::Low,
+                format!(
+                    "The adapter asked for an address (DHCP) and nobody answered, so Windows gave it a stand-in address from 169.254.x.x that reaches nothing. {consequence} Usual causes: the router is off or hung, a loose cable, or a Wi-Fi connection that has not finished."
+                ),
+                format!(
+                    "Adapter: {}\nInterfaceGuid: {}\nDHCP: enabled\nIPv4: {}",
+                    adapter.name,
+                    adapter.guid,
+                    adapter.addresses.join(", ")
+                ),
+                "Ask the DHCP server for an address again (ipconfig /renew)",
+                vec![
+                    format!("Run ipconfig /renew \"{}\"", adapter.name),
+                    "Check that the adapter now holds a real address".to_string(),
+                ],
+            )
+            .with_benefit(RepairBenefit::Internet);
+            issue.is_selected = severity == Severity::Warning;
+            issues.push(issue);
+        }
+        let mut adapter_explains_offline =
+            !connected && physical.iter().any(PhysicalAdapter::dhcp_failed);
+
+        // Physical adapters switched off in Windows.
+        for adapter in physical.iter().filter(|a| a.switched_off()) {
+            let (severity, consequence) = if connected {
+                (
+                    Severity::Info,
+                    "This PC is connected without it, so it may have been switched off on purpose.",
+                )
+            } else {
+                (
+                    Severity::Warning,
+                    "No other adapter is connected, so this PC has no network.",
+                )
+            };
+            let mut issue = Issue::new(
+                adapter_off_issue_id(adapter),
+                self.id(),
+                format!("Network adapter '{}' is switched off", adapter.name),
+                "Network & DNS",
+                severity,
+                RiskScore::Low,
+                format!(
+                    "The adapter is disabled in Windows, so it does not connect at all. {consequence}"
+                ),
+                format!(
+                    "Adapter: {}\nStatus: {}\nAdminStatus: {}\nInterfaceGuid: {}",
+                    adapter.name, adapter.status, adapter.admin_status, adapter.guid
+                ),
+                "Switch the adapter on (Enable-NetAdapter)",
+                vec![
+                    format!("Enable-NetAdapter \"{}\"", adapter.name),
+                    "Check that the adapter is switched on".to_string(),
+                ],
+            )
+            .with_benefit(RepairBenefit::Internet);
+            issue.is_selected = severity == Severity::Warning;
+            issues.push(issue);
+        }
+        // Switching it on is the repair; a Winsock reset is not.
+        adapter_explains_offline |= !connected && physical.iter().any(|a| a.switched_off());
+
+        // DNS servers typed in on a connected adapter, left behind by a VPN
+        // or an ad blocker that is gone. Judged only while names do not
+        // resolve: asked directly, a server does not answer either where a
+        // VPN keeps DNS inside its tunnel or the network lets only DNS over
+        // HTTPS through, and there the servers are the ones that work. Then
+        // only while the internet answers by address, since a router that
+        // is off answers nothing either, and only when none of them answers.
+        let mut dead_static_dns = false;
+        let up: Vec<&PhysicalAdapter> = physical.iter().filter(|a| a.is_up()).collect();
+        if resolver == Some(false) && !up.is_empty() {
+            match self.tcpip_interfaces().await {
+                Ok(interfaces) => {
+                    for adapter in up {
+                        let Some((servers, log)) = self.dead_static_dns(adapter, &interfaces).await
+                        else {
+                            continue;
+                        };
+                        if ip_reachable != Some(true) {
+                            send_progress(
+                                &progress_tx,
+                                self.id(),
+                                18,
+                                "DNS servers not judged",
+                                Some(&format!(
+                                    "No DNS server set on '{}' answers, but neither does 1.1.1.1.",
+                                    adapter.name
+                                )),
+                            )
+                            .await;
+                            continue;
+                        }
+                        dead_static_dns = true;
+                        let recommended_fix = if self.auto_backup_registry {
+                            "Switch the adapter back to automatic DNS (after a registry backup)"
+                        } else {
+                            "Switch the adapter back to automatic DNS"
+                        };
+                        let mut steps = Vec::new();
+                        if self.auto_backup_registry {
+                            steps.push("Back up the adapter's TCP/IP settings".to_string());
+                        }
+                        steps.push(format!(
+                            "Set-DnsClientServerAddress -InterfaceAlias \"{}\" -ResetServerAddresses",
+                            adapter.name
+                        ));
+                        steps.push("Check that names resolve again".to_string());
+                        issues.push(
+                            Issue::new(
+                                dead_dns_issue_id(adapter),
+                                self.id(),
+                                format!("'{}' uses DNS servers that do not answer", adapter.name),
+                                "Network & DNS",
+                                Severity::Warning,
+                                RiskScore::Low,
+                                "The DNS servers of this adapter were set by hand or by a program, often a VPN or an ad blocker that has since been removed, and none of them answers. Websites then do not open although the connection works. Automatic DNS uses the router's servers again.",
+                                format!(
+                                    "{TCPIP_INTERFACES_KEY}\\{}\nNameServer: {}\n{}\nping 1.1.1.1 succeeded",
+                                    adapter.guid,
+                                    servers.join(","),
+                                    log.join("\n")
+                                ),
+                                recommended_fix,
+                                steps,
+                            )
+                            .with_benefit(RepairBenefit::Internet),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.not_checked.push(DNS_SERVERS_NOT_CHECKED);
+                    send_progress(
+                        &progress_tx,
+                        self.id(),
+                        18,
+                        "The DNS server settings could not be read",
+                        Some(&err),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if resolver.is_none() {
+            // Nobody asked the resolver, so there is no verdict on it.
+            self.not_checked.push(RESOLVER_NOT_CHECKED);
+            send_progress(
+                &progress_tx,
+                self.id(),
+                45,
+                "DNS name resolution not checked",
+                Some(&probe_log.join("; ")),
+            )
+            .await;
+        } else if !dns_healthy {
+            let ip_reachable = ip_reachable == Some(true);
+            let evidence = probe_log.join("\n");
+
+            if ip_reachable && dead_static_dns {
+                // Flushing the cache cannot bring a dead server back; the
+                // finding above names it and its repair.
+            } else if ip_reachable {
+                issues.push(
+                    Issue::new(
+                        "net_dns_failure",
+                        self.id(),
+                        "DNS name resolution failed (IP reachable)",
+                        "Network & DNS",
+                        Severity::Critical,
+                        RiskScore::Low,
+                        "Websites cannot be resolved by domain name even though IP connectivity to the internet works. The usual cause is a stale DNS cache or broken resolver settings.",
+                        format!("{}\nping 1.1.1.1 succeeded", evidence),
+                        "Flush the DNS cache (ipconfig /flushdns) and refresh the DHCP leases (ipconfig /registerdns)",
+                        vec![
+                            "Run ipconfig /flushdns".to_string(),
+                            "Run ipconfig /registerdns".to_string(),
+                            "Confirm that name resolution works again".to_string(),
+                        ],
+                    )
+                    .with_benefit(RepairBenefit::Internet),
+                );
+            } else if adapter_explains_offline {
+                // Resetting Winsock and the IP stack cannot hand out an address
+                // or switch an adapter on; the adapter finding above names the
+                // actual fault and its repair.
+            } else {
+                // A reset of Winsock and the IP stack cannot bring back a
+                // router that is off, and it wipes static addresses and VPN
+                // entries on the way, so this is advice.
+                issues.push(
+                    Issue::new(
+                        "net_offline_warning",
+                        self.id(),
+                        "No connection to the internet",
+                        "Network & DNS",
+                        Severity::Warning,
+                        RiskScore::Low,
+                        "This PC reaches neither the internet nor a DNS server. That is almost always the router, the cable, the Wi-Fi or a VPN, not Windows.",
+                        format!("{}\nping 1.1.1.1 got no reply", evidence),
+                        "Restart the router and check the cable or the Wi-Fi connection",
+                        vec![
+                            "Restart the router and wait until it is back online".to_string(),
+                            "Check the network cable, or connect to the Wi-Fi again".to_string(),
+                            "Disconnect a VPN, then scan again".to_string(),
+                        ],
+                    )
+                    .with_advice_only(),
+                );
+            }
+        } else {
+            send_progress(
+                &progress_tx,
+                self.id(),
+                45,
+                "DNS resolution successful",
+                Some("DNS name resolution and IP routing are working correctly."),
+            )
+            .await;
+        }
+
+        // 3. The proxy set for this user. A company or school proxy that
+        // answers is how that network works, so only a dead one is a finding.
+        send_progress(
+            &progress_tx,
+            self.id(),
+            65,
+            "Checking the proxy settings...",
+            Some("Internet Settings: ProxyEnable / ProxyServer..."),
+        )
+        .await;
+
+        // With nothing reachable at all, a proxy that does not answer says
+        // nothing about the proxy: a router that is off answers nowhere. The
+        // finding was raised then, ticked, and Repair switched off the proxy
+        // a school or company network needs (#272). One on this PC itself is
+        // judged all the same.
+        let offline = resolver == Some(false) && ip_reachable == Some(false);
+        let not_judged = |server: &str| offline && !proxy_is_on_this_pc(server);
+
+        match self.configured_user_proxy().await {
+            Ok(Some(server)) => {
+                if not_judged(&server) {
+                    send_progress(
+                        &progress_tx,
+                        self.id(),
+                        70,
+                        "Proxy not judged",
+                        Some(&format!(
+                            "This PC reaches nothing at all, so whether the proxy {server} answers says nothing."
+                        )),
+                    )
+                    .await;
+                } else if let Err(log) = self.proxy_answers(&server).await {
+                    let recommended_fix = if self.auto_backup_registry {
+                        "Switch the proxy off (the address is kept, after a registry backup)"
+                    } else {
+                        "Switch the proxy off (the address is kept)"
+                    };
+                    let mut steps = Vec::new();
+                    if self.auto_backup_registry {
+                        steps.push(format!("Back up {INTERNET_SETTINGS_KEY}"));
+                    }
+                    steps.push(format!(
+                        "Set ProxyEnable to 0 under {INTERNET_SETTINGS_KEY}"
+                    ));
+                    steps.push("Check that the proxy is switched off".to_string());
+                    issues.push(
+                        Issue::new(
+                            "net_proxy_active",
+                            self.id(),
+                            format!("The proxy set for this user does not answer: {server}"),
+                            "Network & DNS",
+                            Severity::Warning,
+                            RiskScore::Low,
+                            format!(
+                                "Browsers and most programs connect through the proxy {server}, and nothing answers there, so their connections fail. VPN clients and debugging tools leave such a setting behind. If this PC is managed by a company or school, ask its IT first."
+                            ),
+                            format!(
+                                "{INTERNET_SETTINGS_KEY}\nProxyEnable: 1\nProxyServer: {server}\n{}",
+                                log.join("\n")
+                            ),
+                            recommended_fix,
+                            steps,
+                        )
+                        .with_benefit(RepairBenefit::Internet),
+                    );
+                }
+            }
+            Ok(None) => {
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    70,
+                    "No proxy set",
+                    Some("Connections go out directly."),
+                )
+                .await;
+            }
+            Err(err) => {
+                self.not_checked.push(PROXY_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    70,
+                    "The proxy settings could not be read",
+                    Some(&err),
+                )
+                .await;
+            }
+        }
+
+        // 4. The WinHTTP proxy services and Windows Update connect through
+        match self.configured_winhttp_proxy().await {
+            Ok(Some(proxy)) => {
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    75,
+                    "Checking the WinHTTP proxy...",
+                    Some(&format!("WinHTTP proxy: {}", proxy.server)),
+                )
+                .await;
+                if not_judged(&proxy.server) {
+                    send_progress(
+                        &progress_tx,
+                        self.id(),
+                        75,
+                        "WinHTTP proxy not judged",
+                        Some("This PC reaches nothing at all."),
+                    )
+                    .await;
+                } else if let Err(log) = self.proxy_answers(&proxy.server).await {
+                    issues.push(
+                        Issue::new(
+                            "net_winhttp_proxy_dead",
+                            self.id(),
+                            format!("Windows Update's proxy does not answer: {}", proxy.server),
+                            "Network & DNS",
+                            Severity::Warning,
+                            RiskScore::Low,
+                            format!(
+                                "Windows Update, the Microsoft Store and many background services connect through the WinHTTP proxy, which is set apart from the browser's. It points at {}, and nothing answers there, so those connections fail while the browser still works. VPN clients, debugging proxies and company networks leave such a setting behind. If this PC is managed by a company, ask its IT first.",
+                                proxy.server
+                            ),
+                            format!(
+                                "{WINHTTP_KEY}\\WinHttpSettings\nProxy: {}\nBypass list: {}\n{}",
+                                proxy.server,
+                                proxy.bypass.as_deref().unwrap_or("(none)"),
+                                log.join("\n")
+                            ),
+                            "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy)",
+                            vec![
+                                "Run netsh winhttp reset proxy".to_string(),
+                                "Check that WinHTTP no longer names a proxy".to_string(),
+                            ],
+                        )
+                        .with_benefit(RepairBenefit::Updates),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.not_checked.push(WINHTTP_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    75,
+                    "The WinHTTP proxy could not be read",
+                    Some(&err),
+                )
+                .await;
+            }
+        }
+
+        // 5. Winsock Catalog
+        send_progress(
+            &progress_tx,
+            self.id(),
+            85,
+            "Checking Winsock catalog integrity...",
+            Some("reg query of the Winsock catalog (Protocol_Catalog9)..."),
+        )
+        .await;
+
+        let catalog = match registry::query(&*self.runner, WINSOCK_CATALOG, true).await {
+            Ok(Some(keys)) => winsock_catalog_providers(&keys).ok_or_else(|| {
+                "an entry holds no provider path, or the catalog's key was not listed".to_string()
+            }),
+            Ok(None) => Err("reg query found no catalog".to_string()),
+            Err(err) => Err(err),
+        };
+        match catalog {
+            // A catalog that could not be read is not one without providers
+            // (#272): no finding, and the reason in the scan log.
+            Err(reason) => {
+                self.not_checked.push(WINSOCK_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    95,
+                    "Winsock catalog not checked",
+                    Some(&format!("The Winsock catalog could not be read: {reason}")),
+                )
+                .await;
+            }
+            Ok(providers) => {
+                let missing: Vec<&String> = providers
+                    .iter()
+                    .filter(|provider| provider_is_missing(provider))
+                    .map(|provider| &provider.path)
+                    .collect();
+                let evidence = if providers.is_empty() {
+                    Some("The Winsock catalog in the registry has no entry.".to_string())
+                } else if !missing.is_empty() {
+                    Some(format!(
+                        "Catalog entries whose provider DLL does not exist:\n{}",
+                        missing
+                            .iter()
+                            .map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ))
+                } else {
+                    None
+                };
+                if let Some(evidence) = evidence {
+                    // The reset also removes the entries of VPN and security
+                    // software that is still installed, and needs a restart.
+                    let mut issue = Issue::new(
+                        "net_winsock_corrupt",
+                        self.id(),
+                        "The Winsock catalog is damaged",
+                        "Network & DNS",
+                        Severity::Warning,
+                        RiskScore::High,
+                        "The Winsock catalog names network components whose files are gone, usually left by an uninstalled VPN or security program. That breaks connections. The reset removes every added component, also those of programs still installed, which may need reinstalling afterwards.",
+                        evidence,
+                        "Reset the Winsock catalog (netsh winsock reset), then restart",
+                        vec![
+                            "Run netsh winsock reset".to_string(),
+                            "Restart Windows".to_string(),
+                        ],
+                    )
+                    .with_requires_reboot(true)
+                    .with_benefit(RepairBenefit::Internet);
+                    issue.is_selected = false;
+                    issues.push(issue);
+                } else {
+                    send_progress(
+                        &progress_tx,
+                        self.id(),
+                        95,
+                        "Winsock catalog intact",
+                        Some("The Winsock LSP catalog is consistent."),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        send_progress(&progress_tx, self.id(), 100, "Network diagnostics complete", None).await;
+
+        Ok(issues)
+    }
+
+    async fn fix(
+        &self,
+        issue_id: &str,
+        _progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<String, String> {
+        match issue_id {
+            id if id.starts_with("net_no_dhcp_") => self.fix_no_dhcp(id).await,
+            id if id.starts_with("net_adapter_disabled_") => self.fix_adapter_off(id).await,
+            id if id.starts_with("net_static_dns_dead_") => self.fix_dead_dns(id).await,
+            "net_winhttp_proxy_dead" => self.fix_winhttp_proxy().await,
+            "net_dns_failure" => {
+                let _ = self
+                    .runner
+                    .run("ipconfig.exe", &["/flushdns"], Duration::from_secs(8))
+                    .await;
+                let _ = self
+                    .runner
+                    .run("ipconfig.exe", &["/registerdns"], Duration::from_secs(8))
+                    .await;
+
+                // Neither command reports whether resolution actually recovered,
+                // and both exit zero on a machine whose resolver is still dead.
+                // Reporting success there marked the issue fixed, and the next
+                // scan raised the identical critical finding - the loop the user
+                // sees. Asking the resolver again is the only honest answer.
+                let (resolves, probe_log) = self.resolver_works().await;
+                if resolves {
+                    Ok("DNS cache flushed and DHCP leases refreshed - name resolution is working again.".to_string())
+                } else {
+                    Err(format!(
+                        "The DNS cache was flushed and the DHCP leases refreshed, but names still do not resolve: {}. The fault is outside what WinMedic can reset - check the DNS servers configured on the adapter, the router, or an active VPN.",
+                        probe_log.join("; ")
+                    ))
+                }
+            }
+            // Only Winsock: `netsh int ip reset` would also wipe static
+            // addresses and DNS servers, which have nothing to do with a
+            // catalog entry whose file is gone.
+            "net_winsock_corrupt" => {
+                let out = self
+                    .runner
+                    .run("netsh.exe", &["winsock", "reset"], Duration::from_secs(30))
+                    .await?;
+                if out.success {
+                    Ok(
+                        "The Winsock catalog was reset. It takes effect after a restart."
+                            .to_string(),
+                    )
+                } else {
+                    Err(format!(
+                        "netsh winsock reset failed (exit code {:?}): {}",
+                        out.exit_code,
+                        [out.stdout.trim(), out.stderr.trim()].join(" ").trim()
+                    ))
+                }
+            }
+            "net_proxy_active" => self.fix_user_proxy().await,
+            _ => Err(format!("Unknown issue id: {}", issue_id)),
+        }
+    }
+}
