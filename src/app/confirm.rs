@@ -496,8 +496,9 @@ impl App {
     /// Close the window and have `main` remove WinMedic once it has closed
     /// ([`self_remove`]).
     ///
-    /// The window cannot do it itself: on its way out eframe writes the
-    /// window's position into the very folder that has to go.
+    /// The window cannot do it itself: on its way out the desktop front end
+    /// persists `window_geometry.json` into `%APPDATA%\WinMedic`, the very
+    /// folder that has to go.
     fn remove_from_this_pc(&mut self) {
         // Nothing of this window is written back into folders that are
         // about to be deleted, and no update is started on the way out.

@@ -2,15 +2,16 @@
 name = "winmedic"
 version = "0.19.0"
 edition = "2024"
-# Verified against the locked dependency tree: edition 2024 itself needs 1.85,
-# and CI enforces this exact MSRV in the `msrv` job so the two never drift apart.
+# Minimum supported Rust version: edition 2024 requires at least 1.85, and
+# WinMedic targets 1.95 against the locked Slint 1.19.1 dependency tree.
+# CI enforces this exact version in the `msrv` job so the two never drift apart.
 rust-version = "1.95"
 build = "build.rs"
 authors = ["Ammar <https://github.com/SecretLUL>"]
 description = "High-performance Windows Self-Healing & Diagnostic GUI in Rust"
 readme = "README.md"
 license = "GPL-3.0-only"
-keywords = ["windows", "diagnostics", "repair", "gui", "slint"]
+keywords = ["windows", "diagnostics", "repair", "slint", "fluent"]
 categories = ["gui", "system-administration"]
 
 [lib]
