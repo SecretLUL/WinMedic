@@ -1,31 +1,29 @@
+// Registered diagnostic modules (14), instantiated in [`all_modules`].
 pub mod clock_restart;
 pub mod crash_analysis;
-/// What changed before the crashes began, for the crash analysis.
-pub mod crash_timeline;
 pub mod devices;
 pub mod event_log;
-/// Windows features whose installation was rolled back, for System
-/// Integrity.
-pub mod feature_rollback;
-/// Windows installation media as the repair source for DISM.
-pub mod install_media;
 pub mod network;
-/// A graphics card whose OpenGL driver Windows cannot find, for the devices
-/// check.
-pub mod opengl_driver;
 pub mod page_file;
 pub mod registry_startup;
 pub mod scheduled_tasks;
-/// Why a service cannot start, down to the device, for the tweaks check.
-pub mod service_chain;
-/// Explorer crashing in a program's add-on, for the crash analysis.
-pub mod shell_extensions;
 pub mod storage;
 pub mod system_cleaner;
 pub mod system_integrity;
 pub mod tweaks;
 pub mod whea_logger;
 pub mod windows_updates;
+
+// Helper submodules owned by specific diagnostic modules (kept publicly
+// reachable at `crate::modules::<name>` for callers and tests).
+/// What changed before the crashes began, for [`crash_analysis`].
+pub mod crash_timeline;
+/// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
+pub mod opengl_driver;
+/// Explorer crashing in a program's add-on, for [`crash_analysis`].
+pub mod shell_extensions;
+pub use system_integrity::{feature_rollback, install_media};
+pub use tweaks::service_chain;
 
 use crate::config::AppConfig;
 use crate::engine::issue::{Issue, Severity};
@@ -43,7 +41,8 @@ use tokio::sync::mpsc::Sender;
 /// catch a tool that never comes back.
 ///
 /// A repair that is given this hour takes minutes, and Easy mode says so
-/// before it starts: name it in [`crate::app::preview::Pace::of`].
+/// before it starts: set its pace with [`Issue::with_pace`] (read by
+/// [`crate::app::preview::Pace::of`]).
 pub const SERVICING_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Keeps DISM from asking whether to restart Windows; every DISM call passes
@@ -226,6 +225,26 @@ impl ModuleProgress {
     }
 }
 
+/// Emit a progress update for `module_id` on `progress_tx`, if a channel was provided.
+pub async fn send_progress(
+    progress_tx: &Option<Sender<ModuleProgress>>,
+    module_id: &str,
+    percent: u8,
+    step: &str,
+    log: Option<&str>,
+) {
+    if let Some(tx) = progress_tx {
+        let _ = tx
+            .send(ModuleProgress {
+                module_id: module_id.to_string(),
+                progress_percent: percent,
+                current_step: step.to_string(),
+                log_message: log.map(str::to_string),
+            })
+            .await;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FixProgress {
     pub issue_id: String,
@@ -330,14 +349,30 @@ pub trait DiagnosticModule: Send + Sync {
 }
 
 /// Create every diagnostic module, configured from the user's settings with a specific CommandRunner.
+///
+/// Uses [`system_cleaner::CleanerPaths::inert`] and [`crate::safety::audit::AuditLogger::inert`]
+/// by default so tests and callers injecting a custom runner never scan or touch
+/// host directories. Use [`get_all_modules_with_runner_and_paths`] when an
+/// explicit [`system_cleaner::CleanerPaths`] (such as `CleanerPaths::rooted_at`)
+/// is needed.
 pub fn get_all_modules_with_runner(
     cfg: &ModuleConfig,
     runner: Arc<dyn crate::utils::cmd::CommandRunner>,
 ) -> Vec<Arc<dyn DiagnosticModule>> {
+    get_all_modules_with_runner_and_paths(cfg, runner, system_cleaner::CleanerPaths::inert())
+}
+
+/// Create every diagnostic module with an explicit [`crate::utils::cmd::CommandRunner`]
+/// and [`system_cleaner::CleanerPaths`].
+pub fn get_all_modules_with_runner_and_paths(
+    cfg: &ModuleConfig,
+    runner: Arc<dyn crate::utils::cmd::CommandRunner>,
+    cleaner_paths: system_cleaner::CleanerPaths,
+) -> Vec<Arc<dyn DiagnosticModule>> {
     all_modules(
         cfg,
         runner,
-        system_cleaner::CleanerPaths::from_env(),
+        cleaner_paths,
         crate::safety::audit::AuditLogger::inert(),
     )
 }
@@ -357,7 +392,10 @@ fn all_modules(
             cfg.clone(),
             runner.clone(),
         )),
-        Arc::new(network::NetworkModule::with_runner(runner.clone())),
+        Arc::new(
+            network::NetworkModule::with_runner(runner.clone())
+                .backing_up_registry(cfg.auto_backup_registry),
+        ),
         Arc::new(event_log::EventLogModule::with_runner(runner.clone())),
         Arc::new(storage::StorageModule::with_runner(
             cfg.clone(),
@@ -415,4 +453,60 @@ pub fn get_all_modules(cfg: &ModuleConfig) -> Vec<Arc<dyn DiagnosticModule>> {
         system_cleaner::CleanerPaths::from_env_remembering(),
         crate::safety::audit::AuditLogger::real(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_progress_delivers_module_progress_or_ignores_none() {
+        send_progress(&None, "demo", 10, "Step", None).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        send_progress(&Some(tx), "demo", 42, "Working", Some("detail")).await;
+        let msg = rx.recv().await.expect("progress message");
+        assert_eq!(msg.module_id, "demo");
+        assert_eq!(msg.progress_percent, 42);
+        assert_eq!(msg.current_step, "Working");
+        assert_eq!(msg.log_message.as_deref(), Some("detail"));
+    }
+
+    #[tokio::test]
+    async fn get_all_modules_with_runner_uses_inert_cleaner_paths() {
+        let runner = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+        let modules = get_all_modules_with_runner(&ModuleConfig::default(), runner);
+        let cleaner = modules
+            .into_iter()
+            .find(|m| m.id() == "system_cleaner")
+            .expect("system_cleaner registered");
+        let issues = cleaner.scan(None).await.expect("inert cleaner scan");
+        assert!(
+            issues.is_empty(),
+            "inert CleanerPaths must not discover host files: {issues:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_all_modules_with_runner_passes_auto_backup_registry_to_network() {
+        let runner = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+        runner.add_response("reg.exe", crate::utils::cmd::CmdOutput::ok(""));
+
+        let cfg = ModuleConfig {
+            auto_backup_registry: false,
+            ..ModuleConfig::default()
+        };
+        let modules = get_all_modules_with_runner(&cfg, runner.clone());
+        let network = modules
+            .into_iter()
+            .find(|m| m.id() == "network")
+            .expect("network registered");
+
+        let _ = network.fix("net_proxy_active", None).await;
+        assert!(
+            !runner.executed().iter().any(|cmd| cmd.contains("export")),
+            "auto_backup_registry = false must skip reg export in NetworkModule: {:?}",
+            runner.executed()
+        );
+    }
 }

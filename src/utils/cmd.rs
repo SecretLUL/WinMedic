@@ -247,188 +247,7 @@ impl CommandRunner for SystemCommandRunner {
     }
 }
 
-/// Mock runner allowing tests to inject canned command outputs and verify executed commands.
-#[derive(Default, Clone)]
-pub struct MockCommandRunner {
-    responses: Arc<Mutex<Vec<(String, CmdOutput)>>>,
-    /// `(trigger, match_substring, output)`, see [`Self::add_response_after`].
-    responses_after: Arc<Mutex<Vec<(String, String, CmdOutput)>>>,
-    default_response: Arc<Mutex<Option<CmdOutput>>>,
-    executed_commands: Arc<Mutex<Vec<String>>>,
-    devices: Arc<Mutex<Vec<PnpDevice>>>,
-    devices_after: Arc<Mutex<Vec<DevicesAfter>>>,
-    written_files: Arc<Mutex<Vec<WrittenFile>>>,
-}
-
-/// `(trigger, devices)`, see [`MockCommandRunner::set_devices_after`].
-type DevicesAfter = (String, Vec<PnpDevice>);
-
-/// `(match_substring, argument, bytes)`, see
-/// [`MockCommandRunner::add_written_file`].
-type WrittenFile = (String, usize, Vec<u8>);
-
-impl MockCommandRunner {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_default_success() -> Self {
-        let mock = Self::default();
-        *mock.default_response.lock().unwrap() = Some(CmdOutput::ok(""));
-        mock
-    }
-
-    /// Register a mock response for commands matching `match_substring`.
-    pub fn add_response(&self, match_substring: impl Into<String>, output: CmdOutput) {
-        self.responses
-            .lock()
-            .unwrap()
-            .push((match_substring.into(), output));
-    }
-
-    /// Like [`Self::add_response`], but only once a command matching
-    /// `trigger` has run - the state a repair leaves behind, which is what
-    /// its read-back has to see. Takes precedence over `add_response`.
-    pub fn add_response_after(
-        &self,
-        trigger: impl Into<String>,
-        match_substring: impl Into<String>,
-        output: CmdOutput,
-    ) {
-        self.responses_after
-            .lock()
-            .unwrap()
-            .push((trigger.into(), match_substring.into(), output));
-    }
-
-    /// What [`Self::executed`] lists where a module waited in
-    /// [`CommandRunner::after_pending_powershell`].
-    pub const WAITED_FOR_POWERSHELL: &'static str = "(waited for the pending PowerShell calls)";
-
-    /// Retrieve all executed command strings.
-    pub fn executed(&self) -> Vec<String> {
-        self.executed_commands.lock().unwrap().clone()
-    }
-
-    /// The devices [`CommandRunner::connected_devices`] answers with.
-    pub fn set_devices(&self, devices: Vec<PnpDevice>) {
-        *self.devices.lock().unwrap() = devices;
-    }
-
-    /// Like [`Self::set_devices`], but only once a command matching `trigger`
-    /// has run. Takes precedence over `set_devices`.
-    pub fn set_devices_after(&self, trigger: impl Into<String>, devices: Vec<PnpDevice>) {
-        self.devices_after
-            .lock()
-            .unwrap()
-            .push((trigger.into(), devices));
-    }
-
-    /// For a command that writes a file, such as `reg export`: whenever a
-    /// command matching `match_substring` runs, `bytes` are written to the
-    /// file its argument number `argument` names. What it answers is set
-    /// with [`Self::add_response`] as for any other command.
-    pub fn add_written_file(
-        &self,
-        match_substring: impl Into<String>,
-        argument: usize,
-        bytes: impl Into<Vec<u8>>,
-    ) {
-        self.written_files
-            .lock()
-            .unwrap()
-            .push((match_substring.into(), argument, bytes.into()));
-    }
-}
-
-#[async_trait::async_trait]
-impl CommandRunner for MockCommandRunner {
-    async fn run(
-        &self,
-        program: &str,
-        args: &[&str],
-        _timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
-        let full_cmd = format!("{} {}", program, args.join(" "));
-        let matches = |pattern: &str| full_cmd.contains(pattern) || program.contains(pattern);
-
-        let mut executed = self.executed_commands.lock().unwrap();
-        let after = self
-            .responses_after
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(trigger, pattern, _)| {
-                matches(pattern) && executed.iter().any(|done| done.contains(trigger.as_str()))
-            })
-            .map(|(_, _, output)| output.clone());
-        executed.push(full_cmd.clone());
-        drop(executed);
-        for (pattern, argument, bytes) in self.written_files.lock().unwrap().iter() {
-            if let Some(path) = args.get(*argument).filter(|_| matches(pattern)) {
-                std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
-            }
-        }
-        if let Some(output) = after {
-            return Ok(output);
-        }
-
-        let responses = self.responses.lock().unwrap();
-        for (pattern, output) in responses.iter() {
-            if matches(pattern) {
-                return Ok(output.clone());
-            }
-        }
-
-        let def = self.default_response.lock().unwrap();
-        if let Some(ref default_out) = *def {
-            return Ok(default_out.clone());
-        }
-
-        Err(format!(
-            "No mock response configured for command: '{}'",
-            full_cmd
-        ))
-    }
-
-    async fn run_streaming(
-        &self,
-        program: &str,
-        args: &[&str],
-        log_tx: Option<Sender<String>>,
-        timeout_duration: Duration,
-    ) -> Result<CmdOutput, String> {
-        let res = self.run(program, args, timeout_duration).await?;
-        if let Some(ref tx) = log_tx {
-            for line in res.stdout.lines() {
-                let _ = tx.send(line.to_string()).await;
-            }
-            for line in res.stderr.lines() {
-                let _ = tx.send(format!("[STDERR] {}", line)).await;
-            }
-        }
-        Ok(res)
-    }
-
-    async fn after_pending_powershell(&self) {
-        self.executed_commands
-            .lock()
-            .unwrap()
-            .push(Self::WAITED_FOR_POWERSHELL.to_string());
-    }
-
-    async fn connected_devices(&self) -> Result<Vec<PnpDevice>, String> {
-        let executed = self.executed_commands.lock().unwrap();
-        let after = self
-            .devices_after
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(trigger, _)| executed.iter().any(|done| done.contains(trigger.as_str())))
-            .map(|(_, devices)| devices.clone());
-        Ok(after.unwrap_or_else(|| self.devices.lock().unwrap().clone()))
-    }
-}
+pub use crate::utils::cmd_mock::MockCommandRunner;
 
 /// What a process-creation error code means, in the terms the log needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,18 +649,19 @@ pub async fn run_cmd_streaming(
         job,
     } = start(program, args)?;
 
+    let page = CodePage::of(program);
     let stdout_lines = Arc::new(Mutex::new(Vec::new()));
     let stderr_lines = Arc::new(Mutex::new(Vec::new()));
     let stdout_handle = {
         let (tx, sink) = (log_tx.clone(), stdout_lines.clone());
         tokio::task::spawn_blocking(move || {
-            forward_lines(stdout, |line| send(&tx, line), "", &sink)
+            forward_lines(stdout, page, |line| send(&tx, line), "", &sink)
         })
     };
     let stderr_handle = {
         let (tx, sink) = (log_tx, stderr_lines.clone());
         tokio::task::spawn_blocking(move || {
-            forward_lines(stderr, |line| send(&tx, line), "[STDERR] ", &sink)
+            forward_lines(stderr, page, |line| send(&tx, line), "[STDERR] ", &sink)
         })
     };
 
@@ -881,11 +701,12 @@ pub async fn run_cmd_streaming(
 /// time it changes; only finished lines become the command's output.
 fn forward_lines(
     mut pipe: impl Read,
+    page: CodePage,
     mut send: impl FnMut(String),
     prefix: &str,
     lines: &Mutex<Vec<String>>,
 ) {
-    let mut decoder = LineDecoder::new();
+    let mut decoder = LineDecoder::with_code_page(page);
     let mut buf = [0u8; 4096];
     let mut sent_progress = None;
     loop {
@@ -1116,7 +937,13 @@ mod tests {
             include_bytes!("../../tests/fixtures/console/sfc_verifyonly_progress_de.bin");
         let mut forwarded = Vec::new();
         let lines = Mutex::new(Vec::new());
-        forward_lines(captured, |line| forwarded.push(line), "", &lines);
+        forward_lines(
+            captured,
+            CodePage::Oem,
+            |line| forwarded.push(line),
+            "",
+            &lines,
+        );
         let lines = lines.into_inner().unwrap();
 
         let done = forwarded

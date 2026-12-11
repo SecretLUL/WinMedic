@@ -1,22 +1,26 @@
-use crate::engine::issue::{Issue, RiskScore, Severity};
-use crate::modules::crash_timeline::{DEFENDER_SIGNATURES, STORE_SERVICE, WU_PROVIDER, logged_at};
-use crate::modules::system_cleaner::{
-    clean_path_contents, cleanup_result, format_bytes, sweep_blocking,
-};
-use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress};
+use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
+use crate::modules::system_cleaner::{clean_path_contents, cleanup_result, sweep_blocking};
+use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::event_xml::{EventRecord, read_events, system_log_query};
-use crate::utils::fs_stats::{dir_stats_recursive, measure_dirs};
+use crate::utils::event_xml::{
+    DEFENDER_SIGNATURES, EventRecord, STORE_SERVICE, WU_PROVIDER, logged_at, read_events,
+    system_log_query,
+};
+use crate::utils::fs_stats::{dir_stats_recursive, format_bytes, measure_dirs};
 use crate::utils::service::{
     self, SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED, StartAgain,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tokio::time::sleep;
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+
+/// Source for the registry-backed pending-reboot check, injectable in tests
+/// so unit tests do not read the live host's `HKLM` keys.
+pub type RebootSignalsSource = Arc<dyn Fn() -> RebootSignals + Send + Sync>;
 
 pub struct WindowsUpdatesModule {
     config: ModuleConfig,
@@ -26,6 +30,8 @@ pub struct WindowsUpdatesModule {
     /// `%SystemRoot%\SoftwareDistribution` and `%SystemRoot%\System32\catroot2`,
     /// which the component reset renames.
     component_dirs: [PathBuf; 2],
+    /// How pending-reboot registry keys are read.
+    reboot_signals: RebootSignalsSource,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
@@ -378,7 +384,7 @@ impl FailureCause {
 
 /// The folders an earlier reset renamed `dir` to: its siblings named
 /// `<dir>.winmedic-<time>`. Only real folders; a link is not followed.
-fn earlier_copies(dir: &std::path::Path) -> Vec<PathBuf> {
+fn earlier_copies(dir: &Path) -> Vec<PathBuf> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return Vec::new();
     };
@@ -397,6 +403,23 @@ fn earlier_copies(dir: &std::path::Path) -> Vec<PathBuf> {
         })
         .map(|entry| entry.path())
         .collect()
+}
+
+/// Pick a non-colliding sibling backup path `<dir>.<base_suffix>` (appending
+/// `-2`, `-3`, ... if two resets happen within the same second).
+fn next_backup_path(dir: &Path, base_suffix: &str) -> PathBuf {
+    let base_name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let candidate = dir.with_file_name(format!("{base_name}.{base_suffix}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for n in 2u32.. {
+        let candidate = dir.with_file_name(format!("{base_name}.{base_suffix}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 /// The finding for updates whose error code names no more specific cause.
@@ -460,9 +483,12 @@ pub fn failed_update_findings(module_id: &str, failed: &[FailedUpdate]) -> Vec<I
                     vec![
                         "Stop wuauserv, bits and cryptsvc, after the running services that depend on them".to_string(),
                         r"Rename %SystemRoot%\SoftwareDistribution and %SystemRoot%\System32\catroot2".to_string(),
+                        "Delete any earlier .winmedic-* backup copies of those folders after the rename succeeds".to_string(),
                         "Start the services again".to_string(),
                     ],
-                );
+                )
+                .with_benefit(RepairBenefit::Updates)
+                .with_deletes_files(true);
                 // The history is gone afterwards: the user's call.
                 issue.is_selected = false;
                 return issue;
@@ -500,6 +526,7 @@ impl WindowsUpdatesModule {
                 root.join("SoftwareDistribution"),
                 root.join(r"System32\catroot2"),
             ],
+            reboot_signals: Arc::new(read_reboot_signals),
             not_checked: Default::default(),
         }
     }
@@ -513,6 +540,12 @@ impl WindowsUpdatesModule {
     /// For tests: empty this folder instead of the real download cache.
     pub fn with_download_dir(mut self, dir: PathBuf) -> Self {
         self.download_dir = dir;
+        self
+    }
+
+    /// For tests: supply pending-reboot registry signals without touching `HKLM`.
+    pub fn with_reboot_signals(mut self, source: RebootSignalsSource) -> Self {
+        self.reboot_signals = source;
         self
     }
 
@@ -541,9 +574,11 @@ impl WindowsUpdatesModule {
     }
 
     /// Reset Windows Update's components the way Microsoft describes it: stop
-    /// the services, rename `SoftwareDistribution` and `catroot2`, start the
-    /// services. Windows creates both folders anew. A folder that is not
-    /// there is skipped; when the second rename fails, the first is undone.
+    /// the services, rename `SoftwareDistribution` and `catroot2`, delete any
+    /// prior `.winmedic-*` backups only after both renames succeed, and start
+    /// the services. Windows creates both folders anew. A folder that is not
+    /// there is skipped; when the second rename fails, the first is undone and
+    /// prior backups remain untouched.
     async fn reset_components(&self, log_tx: Option<&Sender<String>>) -> Result<String, String> {
         let say = |line: String| async move {
             if let Some(tx) = log_tx {
@@ -553,24 +588,14 @@ impl WindowsUpdatesModule {
         say("Stopping the Windows Update services...".to_string()).await;
         let guard = self.stop_services("nothing was renamed").await?;
 
-        // What earlier resets renamed. Nothing referred to those folders
-        // again: each reset left a SoftwareDistribution.winmedic-<time>
-        // (the download cache and the datastore, possibly gigabytes) and a
-        // catroot2.winmedic-<time> behind for good. A reset that is asked
-        // for again shows the earlier one did not help, so its copies go.
-        let mut cleared = 0;
-        for dir in &self.component_dirs {
-            for old in earlier_copies(dir) {
-                say(format!(
-                    "Deleting {} from an earlier reset...",
-                    old.display()
-                ))
-                .await;
-                if std::fs::remove_dir_all(&old).is_ok() {
-                    cleared += 1;
-                }
-            }
-        }
+        // Snapshot prior `.winmedic-*` copies before renaming, but DO NOT
+        // delete them until both renames succeed so a failed rename truly
+        // leaves everything unchanged.
+        let prior_copies: Vec<PathBuf> = self
+            .component_dirs
+            .iter()
+            .flat_map(|dir| earlier_copies(dir))
+            .collect();
 
         let suffix = format!("winmedic-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
         let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -578,9 +603,7 @@ impl WindowsUpdatesModule {
             if !dir.exists() {
                 continue;
             }
-            let mut name = dir.file_name().unwrap_or_default().to_os_string();
-            name.push(format!(".{suffix}"));
-            let to = dir.with_file_name(name);
+            let to = next_backup_path(dir, &suffix);
             say(format!("Renaming {} to {}...", dir.display(), to.display())).await;
             if let Err(e) = std::fs::rename(dir, &to) {
                 let undone = renamed
@@ -598,6 +621,23 @@ impl WindowsUpdatesModule {
                 ));
             }
             renamed.push((dir.clone(), to));
+        }
+
+        // Both renames succeeded; now remove earlier `.winmedic-*` copies on a
+        // blocking thread so multi-GB deletions do not block Tokio workers.
+        let mut cleared = 0;
+        for old in prior_copies {
+            say(format!(
+                "Deleting {} from an earlier reset...",
+                old.display()
+            ))
+            .await;
+            if sweep_blocking(move || std::fs::remove_dir_all(&old).is_ok())
+                .await
+                .unwrap_or(false)
+            {
+                cleared += 1;
+            }
         }
 
         say("Starting the Windows Update services again...".to_string()).await;
@@ -658,24 +698,6 @@ impl WindowsUpdatesModule {
             stats,
         )
     }
-
-    async fn send_progress(
-        progress_tx: &Option<Sender<ModuleProgress>>,
-        percent: u8,
-        step: &str,
-        log: Option<&str>,
-    ) {
-        if let Some(tx) = progress_tx {
-            let _ = tx
-                .send(ModuleProgress {
-                    module_id: "windows_updates".to_string(),
-                    progress_percent: percent,
-                    current_step: step.to_string(),
-                    log_message: log.map(|s| s.to_string()),
-                })
-                .await;
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -708,8 +730,9 @@ impl DiagnosticModule for WindowsUpdatesModule {
         self.not_checked.clear();
 
         // 1. Service Status
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             15,
             "Checking the Windows Update services (wuauserv, bits, cryptsvc)...",
             Some("Querying service status..."),
@@ -726,25 +749,30 @@ impl DiagnosticModule for WindowsUpdatesModule {
         for (svc, svc_name) in services {
             match service::start_type(&*self.runner, svc).await {
                 Ok(Some(SERVICE_DISABLED)) => {
-                    issues.push(Issue::new(
-                        format!("wu_svc_disabled_{}", svc),
-                        self.id(),
-                        format!("Service '{}' is disabled", svc_name),
-                        "Windows Update & Services",
-                        Severity::Critical,
-                        RiskScore::Medium,
-                        format!("The system service '{}' ({}) is disabled. Without it Windows cannot install security updates.", svc_name, svc),
-                        format!("sc qc {}: START_TYPE 4 (DISABLED)", svc),
-                        format!("Reset service '{}' to start type 'Manual/Demand'", svc),
-                        vec![
-                            format!("sc config {} start= demand", svc),
-                            format!("net start {}", svc),
-                        ],
-                    ));
+                    let mut steps = vec![format!("sc config {} start= demand", svc)];
+                    if self.config.auto_restart_services {
+                        steps.push(format!("net start {}", svc));
+                    }
+                    issues.push(
+                        Issue::new(
+                            format!("wu_svc_disabled_{}", svc),
+                            self.id(),
+                            format!("Service '{}' is disabled", svc_name),
+                            "Windows Update & Services",
+                            Severity::Critical,
+                            RiskScore::Medium,
+                            format!("The system service '{}' ({}) is disabled. Without it Windows cannot install security updates.", svc_name, svc),
+                            format!("sc qc {}: START_TYPE 4 (DISABLED)", svc),
+                            format!("Reset service '{}' to start type 'Manual/Demand'", svc),
+                            steps,
+                        )
+                        .with_benefit(RepairBenefit::Updates),
+                    );
                 }
                 Ok(Some(_)) => {
-                    Self::send_progress(
+                    send_progress(
                         &progress_tx,
+                        self.id(),
                         35,
                         &format!("Service '{}' enabled", svc),
                         Some(&format!(
@@ -758,8 +786,9 @@ impl DiagnosticModule for WindowsUpdatesModule {
                     // One sentence for all three: the window does not list
                     // service names in Easy mode.
                     self.not_checked.push(SERVICE_NOT_CHECKED);
-                    Self::send_progress(
+                    send_progress(
                         &progress_tx,
+                        self.id(),
                         35,
                         &format!("Service '{}' not checked", svc),
                         Some(&format!(
@@ -773,8 +802,9 @@ impl DiagnosticModule for WindowsUpdatesModule {
         }
 
         // 2. SoftwareDistribution Cache
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             55,
             "Checking SoftwareDistribution cache integrity...",
             Some("Checking SoftwareDistribution\\Download..."),
@@ -794,26 +824,30 @@ impl DiagnosticModule for WindowsUpdatesModule {
             let file_count = stats.files;
 
             if total_size_mb > 5000 {
-                issues.push(Issue::new(
-                    "wu_cache_bloat",
-                    self.id(),
-                    format!("Windows Update download cache is oversized ({} MB)", total_size_mb),
-                    "Windows Update & Services",
-                    Severity::Warning,
-                    RiskScore::Low,
-                    format!("The 'SoftwareDistribution\\Download' folder holds {} temporary update files totalling {} MB that are no longer needed or have been orphaned.", file_count, total_size_mb),
-                    format!("Files: {}, total size: {} MB", file_count, total_size_mb),
-                    "Safely clean the SoftwareDistribution download folder",
-                    vec![
-                        "Temporarily stop the Windows Update services and the running services that depend on them".to_string(),
-                        "Empty the temporary download cache".to_string(),
-                        "Restart the services cleanly".to_string(),
-                    ],
-                )
-                .with_reclaimable_bytes(stats.bytes));
+                issues.push(
+                    Issue::new(
+                        "wu_cache_bloat",
+                        self.id(),
+                        format!("Windows Update download cache is oversized ({} MB)", total_size_mb),
+                        "Windows Update & Services",
+                        Severity::Warning,
+                        RiskScore::Low,
+                        format!("The 'SoftwareDistribution\\Download' folder holds {} temporary update files totalling {} MB that are no longer needed or have been orphaned.", file_count, total_size_mb),
+                        format!("Files: {}, total size: {} MB", file_count, total_size_mb),
+                        "Safely clean the SoftwareDistribution download folder",
+                        vec![
+                            "Temporarily stop the Windows Update services and the running services that depend on them".to_string(),
+                            "Empty the temporary download cache".to_string(),
+                            "Restart the services cleanly".to_string(),
+                        ],
+                    )
+                    .with_reclaimable_bytes(stats.bytes)
+                    .with_deletes_files(true),
+                );
             } else {
-                Self::send_progress(
+                send_progress(
                     &progress_tx,
+                    self.id(),
                     75,
                     "Update cache unremarkable",
                     Some(&format!(
@@ -826,8 +860,9 @@ impl DiagnosticModule for WindowsUpdatesModule {
         }
 
         // 3. Pending Reboot Keys
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             85,
             "Checking for a pending system reboot...",
             Some("Checking the RebootPending registry keys..."),
@@ -835,12 +870,13 @@ impl DiagnosticModule for WindowsUpdatesModule {
         .await;
         sleep(Duration::from_millis(150)).await;
 
-        let signals = read_reboot_signals();
+        let signals = (self.reboot_signals)();
         match pending_reboot_reason(&signals) {
             Some(evidence) => issues.push(reboot_pending_finding(self.id(), &evidence)),
             None => {
-                Self::send_progress(
+                send_progress(
                     &progress_tx,
+                    self.id(),
                     95,
                     "No pending update reboots",
                     Some(&no_pending_reboot_log(&signals)),
@@ -850,8 +886,9 @@ impl DiagnosticModule for WindowsUpdatesModule {
         }
 
         // 4. Updates that keep failing
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             95,
             "Checking for updates that keep failing...",
             Some("Reading Windows Update's install events (19 and 20)..."),
@@ -867,8 +904,9 @@ impl DiagnosticModule for WindowsUpdatesModule {
             Ok(events) => {
                 let failed = failing_updates(&events);
                 if failed.is_empty() {
-                    Self::send_progress(
+                    send_progress(
                         &progress_tx,
+                        self.id(),
                         98,
                         "No update keeps failing",
                         Some(&format!(
@@ -881,13 +919,20 @@ impl DiagnosticModule for WindowsUpdatesModule {
             }
             Err(err) => {
                 self.not_checked.push(FAILED_UPDATES_NOT_CHECKED);
-                Self::send_progress(&progress_tx, 98, "Failed updates not checked", Some(&err))
-                    .await;
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    98,
+                    "Failed updates not checked",
+                    Some(&err),
+                )
+                .await;
             }
         }
 
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             100,
             "Windows Update diagnostics complete",
             None,
@@ -1015,703 +1060,5 @@ impl DiagnosticModule for WindowsUpdatesModule {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
-
-    use crate::utils::service::test_support::{
-        ServiceManager, enumdepend_cryptsvc, enumdepend_cryptsvc_running, enumdepend_none,
-        sc_qc_output, sc_query_output,
-    };
-
-    #[tokio::test]
-    async fn test_windows_updates_detects_disabled_service() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("qc wuauserv", CmdOutput::ok(sc_qc_output("wuauserv", 4)));
-        mock.add_response("qc bits", CmdOutput::ok(sc_qc_output("bits", 2)));
-        mock.add_response("qc cryptsvc", CmdOutput::ok(sc_qc_output("cryptsvc", 2)));
-
-        let module = WindowsUpdatesModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let issues = module.scan(None).await.unwrap();
-
-        let disabled_wu = issues.iter().find(|i| i.id == "wu_svc_disabled_wuauserv");
-        assert!(disabled_wu.is_some());
-        assert_eq!(disabled_wu.unwrap().severity, Severity::Critical);
-        assert!(!issues.iter().any(|i| i.id == "wu_svc_disabled_bits"));
-    }
-
-    /// A disabled service set back to Manual: what `sc query` says after
-    /// `net start` decides whether the message may say it started.
-    fn disabled_service_repair(state_after_start: u32) -> MockCommandRunner {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "config wuauserv",
-            CmdOutput::ok("[SC] ChangeServiceConfig ERFOLG"),
-        );
-        mock.add_response("qc wuauserv", CmdOutput::ok(sc_qc_output("wuauserv", 3)));
-        mock.add_response("net.exe start wuauserv", CmdOutput::ok(""));
-        mock.add_response(
-            "query wuauserv",
-            CmdOutput::ok(sc_query_output("wuauserv", state_after_start)),
-        );
-        mock
-    }
-
-    #[tokio::test]
-    async fn a_service_set_back_to_manual_is_called_started_only_when_it_runs() {
-        let module = WindowsUpdatesModule::with_runner(
-            ModuleConfig::default(),
-            Arc::new(disabled_service_repair(SERVICE_RUNNING)),
-        );
-        let msg = module.fix("wu_svc_disabled_wuauserv", None).await.unwrap();
-        assert!(msg.ends_with("and started."), "{msg}");
-
-        let module = WindowsUpdatesModule::with_runner(
-            ModuleConfig::default(),
-            Arc::new(disabled_service_repair(SERVICE_STOPPED)),
-        );
-        let msg = module.fix("wu_svc_disabled_wuauserv", None).await.unwrap();
-        assert!(msg.contains("did not start (it is stopped)"), "{msg}");
-        assert!(!msg.contains("and started"), "{msg}");
-    }
-
-    #[tokio::test]
-    async fn a_service_disable_that_windows_does_not_keep_is_a_failed_repair() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "config wuauserv",
-            CmdOutput::ok("[SC] ChangeServiceConfig ERFOLG"),
-        );
-        // Read back after the change: still 4, as a group policy would keep it.
-        mock.add_response("qc wuauserv", CmdOutput::ok(sc_qc_output("wuauserv", 4)));
-
-        let module = WindowsUpdatesModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let err = module
-            .fix("wu_svc_disabled_wuauserv", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("still disabled"), "{err}");
-    }
-
-    /// A finding from a saved scan can name any service after the prefix.
-    /// Only the three the scan checks are set to Manual and started.
-    #[tokio::test]
-    async fn a_disabled_service_finding_for_another_service_is_not_repaired() {
-        for id in [
-            "wu_svc_disabled_RemoteRegistry",
-            "wu_svc_disabled_",
-            "wu_svc_disabled_wu_svc_disabled_wuauserv",
-            "wu_svc_disabled_wuauserv start= auto",
-            "wu_svc_disabled_WUAUSERV",
-        ] {
-            let mock = MockCommandRunner::with_default_success();
-            let module =
-                WindowsUpdatesModule::with_runner(ModuleConfig::default(), Arc::new(mock.clone()));
-            let err = module.fix(id, None).await.unwrap_err();
-            assert_eq!(err, format!("Unknown issue ID: {id}"));
-            assert!(mock.executed().is_empty(), "{:?}", mock.executed());
-        }
-    }
-
-    /// Every finding the scan raises for a disabled service is one the repair
-    /// knows. Here Windows keeps each service disabled, so the repairs fail,
-    /// but not as unknown.
-    #[tokio::test]
-    async fn every_disabled_service_the_scan_reports_can_be_repaired() {
-        let mock = MockCommandRunner::with_default_success();
-        for svc in ["wuauserv", "bits", "cryptsvc"] {
-            mock.add_response(format!("qc {svc}"), CmdOutput::ok(sc_qc_output(svc, 4)));
-        }
-        let module = WindowsUpdatesModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let issues = module.scan(None).await.unwrap();
-        let disabled: Vec<&str> = issues
-            .iter()
-            .map(|i| i.id.as_str())
-            .filter(|id| id.starts_with("wu_svc_disabled_"))
-            .collect();
-        assert_eq!(disabled.len(), 3, "{disabled:?}");
-        for id in disabled {
-            let err = module.fix(id, None).await.unwrap_err();
-            assert!(err.contains("still disabled"), "{id}: {err}");
-        }
-    }
-
-    /// The false positive this detection was rewritten for. Windows leaves the
-    /// CBS `RebootPending` key behind after the very restart that emptied it,
-    /// so testing for the key's existence reports a pending reboot that no
-    /// reboot can ever clear: the user restarts, scans again, and WinMedic says
-    /// the same thing.
-    #[test]
-    fn an_empty_cbs_reboot_pending_key_is_not_a_pending_reboot() {
-        let signals = RebootSignals {
-            cbs_pending_entries: Some(0),
-            ..Default::default()
-        };
-        assert_eq!(pending_reboot_reason(&signals), None);
-    }
-
-    #[test]
-    fn a_cbs_key_still_holding_work_is_a_pending_reboot() {
-        let signals = RebootSignals {
-            cbs_pending_entries: Some(2),
-            ..Default::default()
-        };
-        let reason = pending_reboot_reason(&signals).expect("2 queued entries are evidence");
-        assert!(reason.contains("2 queued entries"), "{}", reason);
-    }
-
-    #[test]
-    fn windows_update_alone_is_a_pending_reboot() {
-        let signals = RebootSignals {
-            cbs_pending_entries: None,
-            wu_reboot_required: true,
-            pending_file_renames: 1,
-        };
-        let reason = pending_reboot_reason(&signals).expect("RebootRequired is enough on its own");
-        assert!(reason.contains("RebootRequired"), "{}", reason);
-        assert!(
-            !reason.contains("PendingFileRenameOperations"),
-            "{}",
-            reason
-        );
-    }
-
-    /// What the development PC had after a restart: two deletes the boot did
-    /// not carry out, and neither update key. They came back after every
-    /// restart, and so did the finding and the banner.
-    #[test]
-    fn file_renames_the_boot_left_behind_are_no_pending_reboot() {
-        let signals = RebootSignals {
-            cbs_pending_entries: None,
-            wu_reboot_required: false,
-            pending_file_renames: 2,
-        };
-        assert_eq!(pending_reboot_reason(&signals), None);
-        let log = no_pending_reboot_log(&signals);
-        assert!(log.contains("lists 2 file operation(s)"), "{log}");
-    }
-
-    #[test]
-    fn a_machine_with_nothing_queued_reports_nothing() {
-        assert_eq!(pending_reboot_reason(&RebootSignals::default()), None);
-    }
-
-    /// Windows' own pending restart is advice: nothing to tick, no steps to
-    /// run, only what to do.
-    #[test]
-    fn a_pending_restart_is_advice() {
-        let issue = reboot_pending_finding("windows_updates", "evidence");
-        assert!(issue.advice_only && !issue.is_selected && !issue.will_repair());
-        assert!(issue.fix_steps.is_empty());
-        assert!(issue.recommended_fix.starts_with("Restart Windows"));
-    }
-
-    /// A repair run neither runs it nor counts it.
-    #[tokio::test]
-    async fn a_repair_run_does_not_count_the_pending_restart() {
-        use crate::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions};
-
-        let module = WindowsUpdatesModule::with_runner(
-            ModuleConfig::default(),
-            Arc::new(MockCommandRunner::new()),
-        );
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(module)]);
-        let mut issues = vec![reboot_pending_finding("windows_updates", "evidence")];
-        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
-        let options = RepairOptions {
-            create_vss: false,
-            dry_run: false,
-            verbose_logging: false,
-        };
-
-        let counted = engine
-            .run_repairs(
-                &mut issues,
-                options,
-                tx,
-                tokio_util::sync::CancellationToken::new(),
-            )
-            .await;
-
-        assert_eq!(counted, (0, 0));
-        assert!(!issues[0].is_fixed && !issues[0].is_reboot_pending);
-        while let Ok(event) = rx.try_recv() {
-            assert!(
-                !matches!(event, RepairEvent::FixStarted { .. }),
-                "{event:?}"
-            );
-        }
-    }
-
-    /// Reading the live registry must work on any machine and say something
-    /// consistent; which signals it finds is the machine's business.
-    #[test]
-    fn reading_the_registry_agrees_with_the_verdict() {
-        let signals = read_reboot_signals();
-        let expected =
-            signals.cbs_pending_entries.is_some_and(|n| n > 0) || signals.wu_reboot_required;
-        assert_eq!(pending_reboot_reason(&signals).is_some(), expected);
-    }
-
-    /// A download cache in a temp folder with one 200 KB file.
-    struct Cache(PathBuf);
-
-    impl Cache {
-        fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("winmedic_wu_{tag}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("sub")).unwrap();
-            std::fs::write(dir.join("sub").join("update.cab"), vec![0u8; 200 * 1024]).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Cache {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// `sc query` answers `before` for every service until a `net start`
-    /// ran, then `after`. The services that depend on cryptsvc are stopped,
-    /// as on the development PC.
-    fn services(before: u32, after: u32) -> MockCommandRunner {
-        let mock = MockCommandRunner::new();
-        mock.add_response("net.exe", CmdOutput::ok(""));
-        mock.add_response("enumdepend wuauserv", CmdOutput::ok(enumdepend_none()));
-        mock.add_response("enumdepend bits", CmdOutput::ok(enumdepend_none()));
-        mock.add_response("enumdepend cryptsvc", CmdOutput::ok(enumdepend_cryptsvc()));
-        for svc in CACHE_SERVICES {
-            mock.add_response(
-                format!("query {svc}"),
-                CmdOutput::ok(sc_query_output(svc, before)),
-            );
-            mock.add_response_after(
-                "net.exe start",
-                format!("query {svc}"),
-                CmdOutput::ok(sc_query_output(svc, after)),
-            );
-        }
-        mock
-    }
-
-    fn module(mock: &MockCommandRunner, cache: &Cache) -> WindowsUpdatesModule {
-        WindowsUpdatesModule::with_runner(ModuleConfig::default(), Arc::new(mock.clone()))
-            .with_download_dir(cache.0.clone())
-    }
-
-    #[tokio::test]
-    async fn the_cache_is_emptied_between_a_checked_stop_and_start() {
-        let cache = Cache::new("clean");
-        let mock = services(SERVICE_STOPPED, SERVICE_RUNNING);
-        let msg = module(&mock, &cache)
-            .fix("wu_cache_bloat", None)
-            .await
-            .unwrap();
-        assert!(msg.contains("200.0 KB freed"), "{msg}");
-        assert_eq!(std::fs::read_dir(&cache.0).unwrap().count(), 0);
-        let starts = mock
-            .executed()
-            .iter()
-            .filter(|c| c.starts_with("net.exe start"))
-            .count();
-        assert_eq!(starts, 3);
-    }
-
-    #[tokio::test]
-    async fn a_service_that_does_not_stop_leaves_the_cache_and_is_started_again() {
-        let cache = Cache::new("no_stop");
-        let mock = services(SERVICE_RUNNING, SERVICE_RUNNING);
-        let err = module(&mock, &cache)
-            .fix("wu_cache_bloat", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("'wuauserv' did not stop"), "{err}");
-        assert!(cache.0.join("sub").join("update.cab").exists());
-        settle().await;
-        // What it tried to stop, and only that.
-        let started: Vec<String> = mock
-            .executed()
-            .into_iter()
-            .filter(|c| c.starts_with("net.exe start"))
-            .collect();
-        assert_eq!(started, ["net.exe start wuauserv"]);
-    }
-
-    /// Lets the start that a dropped repair spawns on the runtime run.
-    async fn settle() {
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    /// The three services, and those that depend on cryptsvc running, as in
-    /// Windows Sandbox: AppIDSvc (AppLocker), the Smartlocker filter driver,
-    /// which depends on AppIDSvc too, and IsolationSession.
-    fn services_with_dependents() -> ServiceManager {
-        ServiceManager::running(&[
-            "wuauserv",
-            "bits",
-            "cryptsvc",
-            "IsolationSession",
-            "applockerfltr",
-            "AppIDSvc",
-        ])
-        .depends(
-            "cryptsvc",
-            &["IsolationSession", "applockerfltr", "AppIDSvc"],
-        )
-        .depends("AppIDSvc", &["applockerfltr"])
-        .enumdepend("wuauserv", enumdepend_none())
-        .enumdepend("bits", enumdepend_none())
-        .enumdepend("cryptsvc", enumdepend_cryptsvc_running())
-    }
-
-    /// While services that depend on cryptsvc run, `net stop cryptsvc` asks
-    /// before stopping them and, its input NUL, stops nothing. They are
-    /// stopped first, in the order `sc enumdepend` lists them, and started
-    /// again after cryptsvc, the other way round.
-    #[tokio::test]
-    async fn services_that_depend_on_cryptsvc_are_stopped_first_and_started_again() {
-        let cache = Cache::new("dependents");
-        let scm = Arc::new(services_with_dependents());
-        let msg = WindowsUpdatesModule::with_runner(ModuleConfig::default(), scm.clone())
-            .with_download_dir(cache.0.clone())
-            .fix("wu_cache_bloat", None)
-            .await
-            .unwrap();
-        assert!(msg.contains("200.0 KB freed"), "{msg}");
-        assert_eq!(
-            scm.net_commands(),
-            [
-                "net.exe stop wuauserv",
-                "net.exe stop bits",
-                "net.exe stop IsolationSession",
-                "net.exe stop applockerfltr",
-                "net.exe stop AppIDSvc",
-                "net.exe stop cryptsvc",
-                "net.exe start cryptsvc",
-                "net.exe start AppIDSvc",
-                "net.exe start applockerfltr",
-                "net.exe start IsolationSession",
-                "net.exe start bits",
-                "net.exe start wuauserv",
-            ]
-        );
-        for svc in ["wuauserv", "bits", "cryptsvc", "AppIDSvc", "applockerfltr"] {
-            assert!(scm.runs(svc), "{svc}");
-        }
-    }
-
-    /// A service that depends on cryptsvc and does not stop: the cache is
-    /// left alone, the error names it, and what was stopped is started again.
-    #[tokio::test]
-    async fn a_dependent_that_does_not_stop_leaves_the_cache_and_is_named() {
-        let cache = Cache::new("dependent_stays");
-        // A service the list does not show keeps IsolationSession running.
-        let scm = Arc::new(services_with_dependents().depends("IsolationSession", &["Unlisted"]));
-        scm.run("net.exe", &["start", "Unlisted"], Duration::ZERO)
-            .await
-            .unwrap();
-        let err = WindowsUpdatesModule::with_runner(ModuleConfig::default(), scm.clone())
-            .with_download_dir(cache.0.clone())
-            .fix("wu_cache_bloat", None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.contains("'IsolationSession', which depends on 'cryptsvc', did not stop"),
-            "{err}"
-        );
-        assert!(err.contains("the cache was left alone"), "{err}");
-        assert!(cache.0.join("sub").join("update.cab").exists());
-        settle().await;
-        assert_eq!(
-            scm.net_commands(),
-            [
-                "net.exe start Unlisted",
-                "net.exe stop wuauserv",
-                "net.exe stop bits",
-                "net.exe stop IsolationSession",
-                "net.exe start IsolationSession",
-                "net.exe start bits",
-                "net.exe start wuauserv",
-            ]
-        );
-        assert!(scm.runs("wuauserv") && scm.runs("bits") && scm.runs("cryptsvc"));
-    }
-
-    // Captured on a German Windows 11; see tests/fixtures/README.md.
-    const FAILED_STORE: &[u8] =
-        include_bytes!("../../tests/fixtures/events/wevtutil_wu_failed_20_store.bin");
-    const INSTALLED: &[u8] =
-        include_bytes!("../../tests/fixtures/events/wevtutil_wu_installed_19_de.bin");
-
-    /// Windows Update's own service, next to the Store's.
-    const WU_SERVICE: &str = "{9482f4b4-e343-43b6-b170-9a65bc822c77}";
-
-    fn text(bytes: &[u8]) -> String {
-        crate::utils::decode::decode_output_in(bytes, crate::utils::decode::CodePage::Ansi)
-    }
-
-    /// The four captured failures as Windows Update failing one update: its
-    /// service instead of the Store's, one `updateGuid`, the newest failure
-    /// with `newest_code`.
-    fn one_update_failing(newest_code: &str) -> String {
-        let mut xml = text(FAILED_STORE).replace(STORE_SERVICE, WU_SERVICE);
-        for guid in [
-            "{8d2eb37a-ec42-47cd-bd49-0df3df4bbe34}",
-            "{01e84f1c-8841-476e-8113-879c8e7a2ca7}",
-            "{5ef639d5-48dd-4a53-86a6-c73766c99346}",
-        ] {
-            xml = xml.replace(guid, "{a71d945c-a477-45f6-8f5d-3b4daab59c9d}");
-        }
-        xml.replacen("0x80073d02", newest_code, 1)
-    }
-
-    fn parse(xml: &str) -> Vec<EventRecord> {
-        crate::utils::event_xml::parse_events(xml)
-    }
-
-    #[test]
-    fn store_apps_failing_are_not_counted() {
-        // The capture machine: three Store apps failed with 0x80073d02.
-        assert_eq!(parse(&text(FAILED_STORE)).len(), 4);
-        assert!(failing_updates(&parse(&text(FAILED_STORE))).is_empty());
-    }
-
-    #[test]
-    fn an_update_that_fails_again_and_again_is_found() {
-        let failed = failing_updates(&parse(&one_update_failing("0x800f081f")));
-        assert_eq!(
-            failed,
-            [FailedUpdate {
-                title: "9MWPM2CQNLHN-Microsoft.GamingServices".to_string(),
-                error_code: "0x800f081f".to_string(),
-                failures: 4,
-            }]
-        );
-        // July's installs came before, so they change nothing.
-        let mut events = parse(&text(INSTALLED));
-        events.extend(parse(&one_update_failing("0x800f081f")));
-        assert_eq!(failing_updates(&events).len(), 1);
-    }
-
-    #[test]
-    fn an_install_after_the_failures_clears_them() {
-        // The Visual C++ update, the one install in the capture that counts.
-        let later = text(INSTALLED).replacen(
-            "2026-07-26T16:06:15.2191749Z",
-            "2026-09-01T10:00:00.0000000Z",
-            1,
-        );
-        let mut events = parse(&one_update_failing("0x800f081f"));
-        events.extend(parse(&later));
-        assert!(failing_updates(&events).is_empty());
-    }
-
-    #[test]
-    fn one_failure_is_not_enough() {
-        let xml = one_update_failing("0x800f081f");
-        let first = &xml[..xml.find("</Event>").unwrap() + "</Event>".len()];
-        assert!(failing_updates(&parse(first)).is_empty());
-    }
-
-    #[test]
-    fn the_error_code_names_the_repair() {
-        assert_eq!(FailureCause::of("0x800F081F"), FailureCause::ComponentStore);
-        assert_eq!(FailureCause::of("0x80070070"), FailureCause::DiskFull);
-        assert_eq!(FailureCause::of("0x8024402c"), FailureCause::Connection);
-        assert_eq!(FailureCause::of("0x80072f8f"), FailureCause::Clock);
-        assert_eq!(
-            FailureCause::of("0x80070422"),
-            FailureCause::ServiceDisabled
-        );
-        assert_eq!(FailureCause::of("0x80073d02"), FailureCause::Other);
-
-        let failed = failing_updates(&parse(&one_update_failing("0x800f081f")));
-        let issues = failed_update_findings("windows_updates", &failed);
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].id, "wu_failed_component_store");
-        assert!(issues[0].advice_only);
-        assert!(issues[0].fix_steps[0].contains("RestoreHealth"));
-        assert!(
-            issues[0]
-                .technical_details
-                .contains("0x800f081f (4 failures)")
-        );
-    }
-
-    #[test]
-    fn an_unknown_code_offers_the_reset_unticked() {
-        let failed = failing_updates(&parse(&one_update_failing("0x80246007")));
-        let issues = failed_update_findings("windows_updates", &failed);
-        assert_eq!(issues[0].id, UPDATE_RESET);
-        assert!(issues[0].is_repairable());
-        assert!(!issues[0].is_selected, "the update history is lost");
-        assert_eq!(issues[0].risk_score, RiskScore::Medium);
-    }
-
-    /// What a scan tells the window it left unchecked, after one that left
-    /// a note of its own.
-    async fn notes_after(mock: MockCommandRunner) -> Vec<String> {
-        let module = WindowsUpdatesModule::with_runner(ModuleConfig::default(), Arc::new(mock))
-            .with_download_dir(std::env::temp_dir().join("winmedic_wu_no_such_cache"));
-        module.not_checked.push("From the scan before.");
-        module.scan(None).await.unwrap();
-        module.not_checked()
-    }
-
-    /// #338: three services without a start type are one sentence, and the
-    /// event log that could not be read is another.
-    #[tokio::test]
-    async fn services_and_an_event_log_that_did_not_answer_are_told_to_the_window() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("sc.exe", CmdOutput::failed(5, "Access is denied."));
-        mock.add_response("wevtutil.exe", CmdOutput::failed(5, "Access is denied."));
-        assert_eq!(
-            notes_after(mock).await,
-            [SERVICE_NOT_CHECKED, FAILED_UPDATES_NOT_CHECKED]
-        );
-    }
-
-    /// A check that got through everything leaves no note, and takes the
-    /// last scan's back.
-    #[tokio::test]
-    async fn a_check_that_got_through_everything_leaves_no_note() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-        mock.add_response("wevtutil.exe", CmdOutput::ok(""));
-        let notes = notes_after(mock).await;
-        assert!(notes.is_empty(), "{notes:?}");
-    }
-
-    #[tokio::test]
-    async fn the_scan_reads_the_install_events() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "wevtutil.exe",
-            CmdOutput::ok(one_update_failing("0x80246007")),
-        );
-        mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-        let issues =
-            WindowsUpdatesModule::with_runner(ModuleConfig::default(), Arc::new(mock.clone()))
-                .with_download_dir(std::env::temp_dir().join("winmedic_wu_no_such_cache"))
-                .scan(None)
-                .await
-                .unwrap();
-        assert!(issues.iter().any(|i| i.id == UPDATE_RESET), "{issues:?}");
-        let query = mock
-            .executed()
-            .into_iter()
-            .find(|c| c.starts_with("wevtutil.exe"))
-            .unwrap();
-        assert!(
-            query.contains("(EventID=19 or EventID=20)")
-                && query.contains("timediff(@SystemTime) <= 2592000000"),
-            "{query}"
-        );
-    }
-
-    /// `SoftwareDistribution` and `catroot2` in a temp folder.
-    fn component_dirs(cache: &Cache) -> [PathBuf; 2] {
-        let dirs = [
-            cache.0.join("SoftwareDistribution"),
-            cache.0.join("catroot2"),
-        ];
-        for dir in &dirs {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("DataStore.edb"), b"x").unwrap();
-        }
-        dirs
-    }
-
-    #[tokio::test]
-    async fn the_reset_renames_both_folders_between_a_checked_stop_and_start() {
-        let cache = Cache::new("reset");
-        let dirs = component_dirs(&cache);
-        let mock = services(SERVICE_STOPPED, SERVICE_RUNNING);
-        let msg = module(&mock, &cache)
-            .with_component_dirs(dirs.clone())
-            .fix(UPDATE_RESET, None)
-            .await
-            .unwrap();
-        assert!(msg.contains("components were reset"), "{msg}");
-        for dir in &dirs {
-            assert!(!dir.exists(), "{} was renamed", dir.display());
-        }
-        let renamed: Vec<String> = std::fs::read_dir(&cache.0)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".winmedic-"))
-            .collect();
-        assert_eq!(renamed.len(), 2, "{renamed:?}");
-
-        // Windows creates the folders anew; a second reset renames those and
-        // takes the first one's copies away instead of piling up.
-        let dirs = component_dirs(&cache);
-        let again = cache
-            .0
-            .join("SoftwareDistribution.winmedic-20260101-000000");
-        std::fs::create_dir_all(again.join("Download")).unwrap();
-        std::fs::write(again.join("Download").join("old.cab"), b"x").unwrap();
-        // Not a copy of either folder: left alone.
-        let other = cache.0.join("SoftwareDistribution.bak");
-        std::fs::create_dir_all(&other).unwrap();
-        let mock = services(SERVICE_STOPPED, SERVICE_RUNNING);
-        let msg = module(&mock, &cache)
-            .with_component_dirs(dirs)
-            .fix(UPDATE_RESET, None)
-            .await
-            .unwrap();
-        assert!(
-            msg.contains("3 folder(s) an earlier reset had renamed were deleted"),
-            "{msg}"
-        );
-        assert!(msg.contains("can be deleted"), "{msg}");
-        let left: Vec<String> = std::fs::read_dir(&cache.0)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".winmedic-"))
-            .collect();
-        assert_eq!(left.len(), 2, "{left:?}");
-        assert!(!again.exists() && other.exists());
-    }
-
-    /// 0x80070103: the driver offered is installed already, or no better.
-    #[test]
-    fn a_driver_that_is_not_needed_gets_no_reset() {
-        let failed = failing_updates(&parse(&one_update_failing("0x80070103")));
-        assert!(!failed.is_empty());
-        assert!(failed_update_findings("windows_updates", &failed).is_empty());
-        // Any other code without a cause of its own still does.
-        let failed = failing_updates(&parse(&one_update_failing("0x80246007")));
-        let issues = failed_update_findings("windows_updates", &failed);
-        assert_eq!(issues[0].id, UPDATE_RESET);
-    }
-
-    #[tokio::test]
-    async fn a_service_that_does_not_stop_leaves_the_folders() {
-        let cache = Cache::new("reset_no_stop");
-        let dirs = component_dirs(&cache);
-        let mock = services(SERVICE_RUNNING, SERVICE_RUNNING);
-        let err = module(&mock, &cache)
-            .with_component_dirs(dirs.clone())
-            .fix(UPDATE_RESET, None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("nothing was renamed"), "{err}");
-        assert!(dirs.iter().all(|d| d.exists()));
-    }
-
-    #[tokio::test]
-    async fn services_that_do_not_come_back_are_a_failure() {
-        let cache = Cache::new("no_start");
-        let mock = services(SERVICE_STOPPED, SERVICE_STOPPED);
-        let err = module(&mock, &cache)
-            .fix("wu_cache_bloat", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("did not start again: cryptsvc"), "{err}");
-    }
-}
+#[path = "windows_updates_tests.rs"]
+mod tests;

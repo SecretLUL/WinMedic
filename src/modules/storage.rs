@@ -1,13 +1,13 @@
-use crate::engine::issue::{Issue, RiskScore, Severity};
+use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
 use crate::modules::system_cleaner::{
-    CleanStats, TEMP_FILE_MIN_AGE, clean_temp_dir, cleanup_result, format_bytes, scan_temp_dir,
-    sweep_blocking,
+    CleanStats, TEMP_FILE_MIN_AGE, clean_temp_dir, cleanup_result, scan_temp_dir, sweep_blocking,
 };
-use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress};
+use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, read_events, system_log_query};
-use crate::utils::fs_stats::{measure_dirs, reached_without_link};
+use crate::utils::fs_stats::{format_bytes, measure_dirs, reached_without_link};
+use crate::utils::known_folders;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,8 @@ pub struct StorageModule {
 
 // What the window says after a scan that gave a part of this check up
 // (#338). Until then each was only a step text, gone when the check finished.
+const DIRTY_BIT_NOT_CHECKED: &str =
+    "The file system dirty bit was not checked: Windows did not report it.";
 const SMART_NOT_CHECKED: &str =
     "The drives' health (SMART) was not checked: Windows did not report it.";
 const STORAGE_ERRORS_NOT_CHECKED: &str =
@@ -298,14 +300,14 @@ impl StorageModule {
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
         let temp_dirs = distinct_folders(
             [
-                std::env::var_os("TEMP").map(PathBuf::from),
+                known_folders::validated_temp_dir(),
                 Some(crate::utils::cmd::windows_root().join("Temp")),
             ]
             .into_iter()
             .flatten(),
         );
-        let explorer_dir = std::env::var_os("LOCALAPPDATA")
-            .map(|local| PathBuf::from(local).join(r"Microsoft\Windows\Explorer"));
+        let explorer_dir =
+            known_folders::local_app_data().map(|local| local.join(r"Microsoft\Windows\Explorer"));
         Self::with_paths(config, runner, temp_dirs, explorer_dir)
             .with_temp_min_age(TEMP_FILE_MIN_AGE)
             .with_system_drive(&system_drive())
@@ -350,6 +352,9 @@ impl StorageModule {
 
     /// The icon cache files and their size together; nothing for a folder
     /// that is a link or lies behind one ([`reached_without_link`]).
+    ///
+    /// Uses `symlink_metadata` so a symlink inside the Explorer folder is
+    /// never followed or counted as an icon cache file.
     fn icon_cache(&self) -> (usize, u64) {
         let Some(dir) = self
             .explorer_dir
@@ -363,39 +368,28 @@ impl StorageModule {
                 entries
                     .flatten()
                     .filter(|e| is_icon_cache_file(&e.file_name().to_string_lossy()))
-                    .filter_map(|e| e.metadata().ok())
+                    .filter_map(|e| std::fs::symlink_metadata(e.path()).ok())
                     .filter(|m| m.is_file())
                     .fold((0, 0), |(count, bytes), m| (count + 1, bytes + m.len()))
             })
             .unwrap_or((0, 0))
     }
 
-    /// Stops Explorer, deletes the icon cache while nothing holds it (Windows
-    /// starts Explorer again by itself within seconds, so it tries for a
-    /// while), starts Explorer if it is not back, and prints `freed|left`.
+    /// Stops Explorer, deletes the icon cache while nothing holds it, waits
+    /// for Winlogon's `AutoRestartShell` to bring Explorer back, and only if
+    /// Explorer is still absent starts it non-elevated (`runas /trustlevel:0x20000`
+    /// — never directly from an elevated PowerShell token, which would break
+    /// UAC desktop isolation). Prints `freed|left`.
     fn icon_cache_script(dir: &Path) -> String {
+        let win_root = crate::utils::cmd::windows_root();
+        let runas = win_root.join("System32").join("runas.exe");
+        let explorer = win_root.join("explorer.exe");
         format!(
-            "$dir = {}; $freed = 0; Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 20; $i++) {{ $files = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -ErrorAction SilentlyContinue); if ($files.Count -eq 0) {{ break }}; foreach ($f in $files) {{ $len = $f.Length; try {{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $freed += $len }} catch {{ }} }}; Start-Sleep -Milliseconds 250 }}; $left = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -ErrorAction SilentlyContinue).Count; if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {{ Start-Process explorer }}; '{{0}}|{{1}}' -f $freed, $left",
-            ps_single_quoted(&dir.to_string_lossy())
+            "$dir = {}; $freed = 0; Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 20; $i++) {{ $files = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue); if ($files.Count -eq 0) {{ break }}; foreach ($f in $files) {{ $len = $f.Length; try {{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $freed += $len }} catch {{ }} }}; Start-Sleep -Milliseconds 250 }}; $left = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue).Count; for ($w = 0; $w -lt 16; $w++) {{ if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {{ break }}; Start-Sleep -Milliseconds 250 }}; if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {{ $runas = {}; $explorer = {}; Start-Process -FilePath $runas -ArgumentList '/trustlevel:0x20000', $explorer -WindowStyle Hidden -ErrorAction SilentlyContinue }}; '{{0}}|{{1}}' -f $freed, $left",
+            ps_single_quoted(&dir.to_string_lossy()),
+            ps_single_quoted(&runas.to_string_lossy()),
+            ps_single_quoted(&explorer.to_string_lossy()),
         )
-    }
-
-    async fn send_progress(
-        progress_tx: &Option<Sender<ModuleProgress>>,
-        percent: u8,
-        step: &str,
-        log: Option<&str>,
-    ) {
-        if let Some(tx) = progress_tx {
-            let _ = tx
-                .send(ModuleProgress {
-                    module_id: "storage".to_string(),
-                    progress_percent: percent,
-                    current_step: step.to_string(),
-                    log_message: log.map(|s| s.to_string()),
-                })
-                .await;
-        }
     }
 }
 
@@ -429,8 +423,9 @@ impl DiagnosticModule for StorageModule {
         self.not_checked.clear();
 
         // 1. Filesystem Dirty Bit
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             15,
             &format!(
                 "Checking file system integrity (dirty bit on drive {})...",
@@ -463,7 +458,7 @@ impl DiagnosticModule for StorageModule {
                         ),
                         "Storage & File System",
                         Severity::Critical,
-                        RiskScore::Medium,
+                        RiskScore::High,
                         format!(
                             "Drive {} has the file system integrity flag ('dirty bit') set. That points to incompletely written sectors or abrupt shutdowns.",
                             self.system_drive
@@ -478,14 +473,20 @@ impl DiagnosticModule for StorageModule {
                             "Restart Windows".to_string(),
                         ],
                     )
-                    .with_requires_reboot(true),
+                    .with_requires_reboot(true)
+                    .with_benefit(RepairBenefit::Disk)
+                    .with_pace(RepairPace::Long),
                 );
             } else {
-                Self::send_progress(
+                send_progress(
                     &progress_tx,
+                    self.id(),
                     35,
-                    "File system C: is clean",
-                    Some("File system C: no dirty-bit inconsistencies."),
+                    &format!("File system {} is clean", self.system_drive),
+                    Some(&format!(
+                        "File system {}: no dirty-bit inconsistencies.",
+                        self.system_drive
+                    )),
                 )
                 .await;
             }
@@ -493,15 +494,25 @@ impl DiagnosticModule for StorageModule {
             // Both need elevation to read the dirty bit. A refused query says
             // nothing about the volume, and treating its error text as a verdict
             // is how a healthy disk ends up scheduled for chkdsk.
+            self.not_checked.push(DIRTY_BIT_NOT_CHECKED);
             dbg.warn(
                 "neither WMI nor fsutil could read the dirty bit - the volume state is unknown, not bad",
+            )
+            .await;
+            send_progress(
+                &progress_tx,
+                self.id(),
+                35,
+                "Dirty bit not checked",
+                Some(DIRTY_BIT_NOT_CHECKED),
             )
             .await;
         }
 
         // 2. Physical Disk SMART Health
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             45,
             "Checking physical drives & SMART status...",
             Some("PowerShell Get-PhysicalDisk..."),
@@ -528,8 +539,9 @@ impl DiagnosticModule for StorageModule {
         match disks {
             Ok(disks) => {
                 for disk in &disks {
-                    Self::send_progress(
+                    send_progress(
                         &progress_tx,
+                        self.id(),
                         60,
                         "SMART status checked",
                         Some(&format!("Drive: {}", disk.summary())),
@@ -542,8 +554,9 @@ impl DiagnosticModule for StorageModule {
             }
             Err(err) => {
                 self.not_checked.push(SMART_NOT_CHECKED);
-                Self::send_progress(
+                send_progress(
                     &progress_tx,
+                    self.id(),
                     60,
                     "SMART status not checked",
                     Some(&format!("The drives' health could not be read: {err}")),
@@ -567,8 +580,9 @@ impl DiagnosticModule for StorageModule {
             ) {
                 Some(issue) => issues.push(issue),
                 None => {
-                    Self::send_progress(
+                    send_progress(
                         &progress_tx,
+                        self.id(),
                         70,
                         "No storage errors logged",
                         Some(&format!(
@@ -580,14 +594,21 @@ impl DiagnosticModule for StorageModule {
             },
             Err(err) => {
                 self.not_checked.push(STORAGE_ERRORS_NOT_CHECKED);
-                Self::send_progress(&progress_tx, 70, "Storage errors not checked", Some(&err))
-                    .await;
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    70,
+                    "Storage errors not checked",
+                    Some(&err),
+                )
+                .await;
             }
         }
 
         // 3. Junk & Temp Files Size
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             75,
             "Measuring junk & temp file size...",
             Some("Scanning %TEMP% and Windows\\Temp..."),
@@ -631,11 +652,13 @@ impl DiagnosticModule for StorageModule {
                         .map(|d| format!("Clean {}", d.display()))
                         .collect(),
                 )
-                .with_reclaimable_bytes(temp_bytes),
+                .with_reclaimable_bytes(temp_bytes)
+                .with_deletes_files(true),
             );
         } else {
-            Self::send_progress(
+            send_progress(
                 &progress_tx,
+                self.id(),
                 88,
                 "Temporary files within the normal range",
                 Some(&format!(
@@ -647,8 +670,9 @@ impl DiagnosticModule for StorageModule {
         }
 
         // 4. Explorer Icon & Thumbnail Cache
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             92,
             "Checking the Explorer icon & thumbnail cache...",
             Some("IconCache.db integrity..."),
@@ -679,13 +703,17 @@ impl DiagnosticModule for StorageModule {
                     format!("Delete {ICON_CACHE_PATTERN}"),
                     "Start Explorer again".to_string(),
                 ],
-            );
+            )
+            .with_benefit(RepairBenefit::WindowsParts)
+            .with_frees_unmeasured(true)
+            .with_deletes_files(true);
             issue.is_selected = false;
             issues.push(issue);
         }
 
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             100,
             "Storage and file system diagnostics complete",
             None,
@@ -847,8 +875,8 @@ impl StorageModule {
         .unwrap_or_default()
     }
 
-    /// Whether C:'s dirty bit is set, and what said so; `None` when neither
-    /// WMI nor fsutil would tell.
+    /// Whether the system drive's dirty bit is set, and what said so; `None`
+    /// when neither WMI nor fsutil would tell.
     ///
     /// WMI first: `DirtyBitSet` is a boolean, the same on every Windows.
     /// fsutil answers in a sentence in the display language, which only the
@@ -965,10 +993,10 @@ pub fn volume_is_dirty(output: &str) -> bool {
 /// Logged before the call so a spawn failure can be told apart from a missing
 /// image without a second run.
 fn chkdsk_candidates() -> Vec<PathBuf> {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let sys_root = crate::utils::cmd::windows_root();
     vec![
-        PathBuf::from(&sys_root).join("System32").join("chkdsk.exe"),
-        PathBuf::from(&sys_root).join("SysWOW64").join("chkdsk.exe"),
+        sys_root.join("System32").join("chkdsk.exe"),
+        sys_root.join("SysWOW64").join("chkdsk.exe"),
     ]
 }
 
@@ -984,867 +1012,5 @@ fn chkdsk_exit_meaning(code: i32) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
-
-    /// Constructed in the shape of real classic events; see
-    /// tests/fixtures/README.md.
-    const STORAGE_ERRORS_XML: &str =
-        include_str!("../../tests/fixtures/events/storage_errors_constructed.xml");
-
-    fn storage_errors() -> Vec<EventRecord> {
-        crate::utils::event_xml::parse_events(STORAGE_ERRORS_XML)
-    }
-
-    /// The disk query as captured: one healthy NVMe disk.
-    const PHYSICAL_DISKS: &str =
-        include_str!("../../tests/fixtures/console/powershell_physical_disks.bin");
-
-    /// A scan whose disk query answers `disks`, with the progress lines.
-    async fn scan_disks(disks: Result<CmdOutput, ()>) -> (Vec<Issue>, Vec<String>) {
-        let mock = MockCommandRunner::new();
-        mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
-        if let Ok(disks) = disks {
-            mock.add_response("Get-PhysicalDisk", disks);
-        }
-        mock.add_response("wevtutil.exe", CmdOutput::ok(""));
-        let module =
-            StorageModule::with_paths(ModuleConfig::default(), Arc::new(mock), Vec::new(), None);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
-        let issues = module.scan(Some(tx)).await.unwrap();
-        let mut steps = Vec::new();
-        while let Ok(progress) = rx.try_recv() {
-            steps.push(format!(
-                "{}: {}",
-                progress.current_step,
-                progress.log_message.unwrap_or_default()
-            ));
-        }
-        (issues, steps)
-    }
-
-    #[test]
-    fn the_captured_disk_is_read_field_by_field() {
-        let disks = parse_physical_disks(PHYSICAL_DISKS);
-        assert_eq!(
-            disks,
-            [PhysicalDisk {
-                serial: "0025_3800_0000_0001.".to_string(),
-                unique_id: "eui.0025380000000001".to_string(),
-                health: "Healthy".to_string(),
-                status: "OK".to_string(),
-                name: "Samsung SSD 980 PRO 2TB".to_string(),
-            }]
-        );
-        assert!(!disks[0].degraded());
-        assert_eq!(
-            disks[0].issue_id(),
-            "storage_smart_warning_0025_3800_0000_0001"
-        );
-    }
-
-    /// #266. Each disk has a finding of its own, named after it, so that
-    /// archiving one leaves the other standing.
-    #[tokio::test]
-    async fn each_unhealthy_disk_has_its_own_finding() {
-        let (healthy, _) = scan_disks(Ok(CmdOutput::ok(PHYSICAL_DISKS))).await;
-        assert!(healthy.is_empty(), "{healthy:?}");
-
-        let two = PHYSICAL_DISKS.replace("|Healthy|", "|Warning|")
-            + "WD-WX12A34B5C6D|5000C500A1B2C3D4|Unhealthy|Predictive Failure|WDC WD20EZRZ\r\n"
-            + "||Warning|OK|Generic | USB Disk\r\n";
-        let (issues, _) = scan_disks(Ok(CmdOutput::ok(two))).await;
-
-        let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "storage_smart_warning_0025_3800_0000_0001",
-                "storage_smart_warning_wd_wx12a34b5c6d",
-                "storage_smart_warning_generic___usb_disk",
-            ]
-        );
-        assert!(issues.iter().all(|i| i.advice_only));
-        assert!(
-            issues[1].title.contains("'WDC WD20EZRZ'"),
-            "{}",
-            issues[1].title
-        );
-        assert!(issues[2].title.contains("'Generic | USB Disk'"));
-    }
-
-    /// #266. A query that fails or never answers is said to be unchecked.
-    #[tokio::test]
-    async fn a_disk_query_that_fails_is_not_a_clean_bill_of_health() {
-        for answer in [
-            Ok(CmdOutput::failed(1, "Get-PhysicalDisk : Access denied")),
-            Err(()),
-        ] {
-            let (issues, steps) = scan_disks(answer).await;
-            assert!(issues.is_empty());
-            assert!(
-                steps
-                    .iter()
-                    .any(|s| s.starts_with("SMART status not checked: ")),
-                "{steps:?}"
-            );
-            assert!(!steps.iter().any(|s| s.starts_with("SMART status checked")));
-        }
-    }
-
-    /// A scan whose disk query and event log answer as given, and what it
-    /// tells the window it left unchecked.
-    async fn notes_after(disks: CmdOutput, events: CmdOutput) -> Vec<String> {
-        let mock = MockCommandRunner::new();
-        mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
-        mock.add_response("Get-PhysicalDisk", disks);
-        mock.add_response("wevtutil.exe", events);
-        let module =
-            StorageModule::with_paths(ModuleConfig::default(), Arc::new(mock), Vec::new(), None);
-        module.not_checked.push("From the scan before.");
-        module.scan(None).await.unwrap();
-        module.not_checked()
-    }
-
-    /// #338: the step text is gone with the scan, the window is told.
-    #[tokio::test]
-    async fn unread_disks_and_an_unread_event_log_are_told_to_the_window() {
-        let notes = notes_after(
-            CmdOutput::failed(1, "Get-PhysicalDisk : Access denied"),
-            CmdOutput::failed(5, "Access is denied."),
-        )
-        .await;
-        assert_eq!(notes, [SMART_NOT_CHECKED, STORAGE_ERRORS_NOT_CHECKED]);
-    }
-
-    /// A check that got through everything leaves no note, and takes the
-    /// last scan's back.
-    #[tokio::test]
-    async fn a_check_that_got_through_everything_leaves_no_note() {
-        let notes = notes_after(CmdOutput::ok(PHYSICAL_DISKS), CmdOutput::ok("")).await;
-        assert!(notes.is_empty(), "{notes:?}");
-    }
-
-    #[test]
-    fn named_storage_errors_are_listed_with_their_device() {
-        let issue = storage_errors_finding("storage", &storage_errors(), &[]).unwrap();
-        assert!(
-            issue.title.contains("4 storage error(s)"),
-            "{}",
-            issue.title
-        );
-        assert_eq!(issue.severity, Severity::Critical);
-        assert!(issue.advice_only);
-        let details = &issue.technical_details;
-        assert!(
-            details.contains("disk  Event 7  bad block  \\Device\\Harddisk1\\DR1"),
-            "{details}"
-        );
-        assert!(
-            details.contains("controller stopped answering"),
-            "{details}"
-        );
-        assert!(details.contains("Ntfs  Event 55  file system structure damaged  D:"));
-    }
-
-    #[test]
-    fn retries_and_resets_alone_are_a_warning() {
-        let events: Vec<EventRecord> = storage_errors()
-            .into_iter()
-            .filter(|e| matches!(e.event_id, 129 | 153))
-            .collect();
-        let issue = storage_errors_finding("storage", &events, &[]).unwrap();
-        assert_eq!(issue.severity, Severity::Warning);
-    }
-
-    /// The one `<Event>` of the constructed fixture that contains `needle`.
-    fn fixture_event(needle: &str) -> &'static str {
-        STORAGE_ERRORS_XML
-            .split_inclusive("</Event>")
-            .find(|event| event.contains(needle))
-            .unwrap()
-    }
-
-    /// A burst of resets fills the 20 events the query reads (`/c:20`), so
-    /// there may have been more: the title must not claim exactly 20. The
-    /// fixture's reset event, repeated.
-    #[test]
-    fn a_full_query_is_not_an_exact_count() {
-        let reset = fixture_event(">129</EventID>");
-        let resets = crate::utils::event_xml::parse_events(&reset.repeat(STORAGE_ERROR_LIMIT));
-        let issue = storage_errors_finding("storage", &resets, &[]).unwrap();
-        assert!(
-            issue.title.contains("logged 20 or more storage error(s)"),
-            "{}",
-            issue.title
-        );
-        assert_eq!(issue.severity, Severity::Warning);
-
-        let issue = storage_errors_finding("storage", &resets[1..], &[]).unwrap();
-        assert!(
-            issue.title.contains("logged 19 storage error(s)"),
-            "{}",
-            issue.title
-        );
-
-        // A bad block among the 20 that the second query finds again counts
-        // once.
-        let mut events = resets.clone();
-        let bad_block = crate::utils::event_xml::parse_events(fixture_event(">7</EventID>"));
-        events[STORAGE_ERROR_LIMIT - 1] = bad_block[0].clone();
-        let issue = storage_errors_finding("storage", &events, &bad_block).unwrap();
-        assert!(issue.title.contains("logged 20 or more"), "{}", issue.title);
-        assert_eq!(issue.severity, Severity::Critical);
-    }
-
-    /// 20 resets, newer than a bad block: the storage error query stops at
-    /// the resets, and only the query for data loss still sees the bad block.
-    /// Before, the finding said Warning.
-    #[tokio::test]
-    async fn a_bad_block_behind_a_burst_of_resets_is_still_critical() {
-        let mock = MockCommandRunner::new();
-        // Only the storage error query asks for 129; the data-loss one does
-        // not, and gets the fixture's bad block.
-        mock.add_response(
-            "EventID=129",
-            CmdOutput::ok(fixture_event(">129</EventID>").repeat(STORAGE_ERROR_LIMIT)),
-        );
-        mock.add_response("wevtutil.exe", CmdOutput::ok(fixture_event(">7</EventID>")));
-        let issues = StorageModule::with_paths(
-            ModuleConfig::default(),
-            Arc::new(mock.clone()),
-            Vec::new(),
-            None,
-        )
-        .scan(None)
-        .await
-        .unwrap();
-        let issue = issues
-            .iter()
-            .find(|i| i.id == "storage_disk_errors")
-            .unwrap();
-        assert_eq!(issue.severity, Severity::Critical);
-        assert!(issue.title.contains("logged 21 or more"), "{}", issue.title);
-        assert!(
-            issue
-                .technical_details
-                .ends_with("disk  Event 7  bad block  \\Device\\Harddisk1\\DR1"),
-            "{}",
-            issue.technical_details
-        );
-
-        let queries: Vec<String> = mock
-            .executed()
-            .into_iter()
-            .filter(|c| c.starts_with("wevtutil.exe"))
-            .collect();
-        assert_eq!(queries.len(), 2, "{queries:?}");
-        assert!(
-            !queries[1].contains("EventID=129") && !queries[1].contains("EventID=153"),
-            "{}",
-            queries[1]
-        );
-        assert!(queries[1].contains("and Level<=3"), "{}", queries[1]);
-    }
-
-    #[test]
-    fn no_storage_error_is_no_finding() {
-        assert!(storage_errors_finding("storage", &[], &[]).is_none());
-        // Anything else the query might return is not named here.
-        let other = crate::utils::event_xml::parse_events(include_str!(
-            "../../tests/fixtures/events/system_errors.xml"
-        ));
-        assert!(storage_errors_finding("storage", &other, &[]).is_none());
-    }
-
-    #[tokio::test]
-    async fn the_scan_asks_for_named_storage_errors_only() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("wevtutil.exe", CmdOutput::ok(STORAGE_ERRORS_XML));
-        let issues = StorageModule::with_paths(
-            ModuleConfig::default(),
-            Arc::new(mock.clone()),
-            Vec::new(),
-            None,
-        )
-        .scan(None)
-        .await
-        .unwrap();
-        assert!(issues.iter().any(|i| i.id == "storage_disk_errors"));
-        let query = mock
-            .executed()
-            .into_iter()
-            .find(|c| c.starts_with("wevtutil.exe"))
-            .unwrap();
-        assert!(query.contains("and Level<=3"), "{query}");
-        assert!(
-            query.contains("timediff(@SystemTime) <= 2592000000"),
-            "{query}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_storage_detects_dirty_bit() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("dirty query C:", CmdOutput::ok("Volume - C: is Dirty"));
-        mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
-
-        let module = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let issues = module.scan(None).await.unwrap();
-
-        let dirty_issue = issues.iter().find(|i| i.id == "storage_dirty_bit");
-        assert!(dirty_issue.is_some());
-        assert_eq!(dirty_issue.unwrap().severity, Severity::Critical);
-    }
-
-    /// #278. Where Windows is on D:, it is D: that is read, reported and
-    /// checked, by WMI, by fsutil and by chkdsk.
-    #[tokio::test]
-    async fn the_dirty_bit_is_that_of_the_drive_windows_is_on() {
-        assert_eq!(drive_of(r"D:\Windows").as_deref(), Some("D:"));
-        assert_eq!(drive_of(r"c:\WINDOWS").as_deref(), Some("C:"));
-        assert_eq!(drive_of(r"\\server\share\Windows"), None);
-        assert_eq!(drive_of(""), None);
-        assert_eq!(system_drive().len(), 2);
-
-        let on_d = |mock: &MockCommandRunner| {
-            StorageModule::with_paths(
-                ModuleConfig::default(),
-                Arc::new(mock.clone()),
-                Vec::new(),
-                None,
-            )
-            .with_system_drive("D:")
-        };
-
-        // WMI answers for D:.
-        let mock = MockCommandRunner::new();
-        mock.add_response("DriveLetter='D:'", CmdOutput::ok("True\r\n"));
-        mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
-        mock.add_response("wevtutil.exe", CmdOutput::ok(""));
-        let issues = on_d(&mock).scan(None).await.unwrap();
-        let issue = issues.iter().find(|i| i.id == "storage_dirty_bit").unwrap();
-        assert!(issue.title.contains("system drive D:"), "{}", issue.title);
-        assert_eq!(issue.fix_steps[0], "Run chkdsk D: /scan online");
-        assert!(issue.technical_details.contains("Win32_Volume D:"));
-
-        // WMI does not know: fsutil is asked about D:, and chkdsk checks D:.
-        let mock = MockCommandRunner::new();
-        mock.add_response("DriveLetter='D:'", CmdOutput::ok("\r\n"));
-        mock.add_response("dirty query D:", CmdOutput::ok("Volume - D: is Dirty"));
-        mock.add_response("chkdsk.exe", CmdOutput::ok(""));
-        let module = on_d(&mock);
-        let _ = module.fix("storage_dirty_bit", None).await;
-        let executed = mock.executed();
-        assert!(
-            executed.iter().any(|c| c == "chkdsk.exe D: /scan"),
-            "{executed:?}"
-        );
-        assert!(!executed.iter().any(|c| c.contains("C:")), "{executed:?}");
-
-        // Only a drive letter is taken.
-        let module = on_d(&mock).with_system_drive("E:' or '1'='1");
-        assert_eq!(module.system_drive, "D:");
-    }
-
-    #[tokio::test]
-    async fn wmi_decides_the_dirty_bit_without_asking_fsutil() {
-        for (answer, dirty) in [("True\r\n", true), ("False\r\n", false)] {
-            let mock = MockCommandRunner::new();
-            mock.add_response("DirtyBitSet", CmdOutput::ok(answer));
-            mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
-
-            let module =
-                StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock.clone()));
-            let issues = module.scan(None).await.unwrap();
-
-            assert_eq!(
-                issues.iter().any(|i| i.id == "storage_dirty_bit"),
-                dirty,
-                "WMI said {answer:?}"
-            );
-            assert!(
-                !mock.executed().iter().any(|c| c.contains("fsutil")),
-                "a WMI verdict needs no fsutil sentence to interpret"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn without_a_wmi_verdict_fsutil_is_asked() {
-        let mock = MockCommandRunner::new();
-        // Unelevated, WMI leaves DirtyBitSet empty.
-        mock.add_response("DirtyBitSet", CmdOutput::ok("\r\n"));
-        mock.add_response("dirty query C:", CmdOutput::ok("Volume - C: is Dirty"));
-        mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
-
-        let module = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let issues = module.scan(None).await.unwrap();
-        assert!(issues.iter().any(|i| i.id == "storage_dirty_bit"));
-    }
-
-    #[test]
-    fn only_a_boolean_is_a_wmi_verdict() {
-        assert_eq!(parse_dirty_bit_set("True\r\n"), Some(true));
-        assert_eq!(parse_dirty_bit_set("False"), Some(false));
-        assert_eq!(parse_dirty_bit_set(""), None);
-        assert_eq!(parse_dirty_bit_set("Zugriff verweigert"), None);
-    }
-
-    /// The regression that started this: on a German system `fsutil` answers
-    /// "ist NICHT fehlerhaft" for a healthy volume, the old substring match saw
-    /// "fehlerhaft" and reported a critical file system fault on every clean
-    /// disk — then sent chkdsk after it.
-    #[test]
-    fn a_negated_verdict_is_not_a_dirty_volume() {
-        for clean in [
-            "Volume - C: ist NICHT fehlerhaft.",
-            "Volume - C: is NOT Dirty",
-            "Volume - C: ist nicht beschädigt.",
-            "Volume - C: ist nicht beschaedigt.",
-        ] {
-            assert!(!volume_is_dirty(clean), "false alarm on: {}", clean);
-        }
-    }
-
-    #[test]
-    fn an_actually_dirty_volume_is_still_detected() {
-        for dirty in [
-            "Volume - C: is Dirty",
-            "Volume - C: ist fehlerhaft.",
-            "Volume - C: ist beschädigt.",
-        ] {
-            assert!(volume_is_dirty(dirty), "missed: {}", dirty);
-        }
-    }
-
-    /// Anything that is not the verdict line must be ignored — the usage text
-    /// alone mentions "dirty" often enough to trip a naive match.
-    #[test]
-    fn output_without_a_verdict_is_not_dirty() {
-        for other in [
-            "",
-            "Fehler 5: Zugriff verweigert",
-            "Usage: fsutil dirty {query | set} <volume path>",
-            "---- DIRTY Meaning: the dirty bit is set",
-        ] {
-            assert!(!volume_is_dirty(other), "false alarm on: {}", other);
-        }
-    }
-
-    /// A refused `fsutil` call carries no verdict, so it must not raise the
-    /// issue — an unelevated run used to be enough to schedule a chkdsk.
-    #[tokio::test]
-    async fn a_clean_volume_raises_no_issue_in_either_language() {
-        for output in [
-            "Volume - C: ist NICHT fehlerhaft.",
-            "Volume - C: is NOT Dirty",
-        ] {
-            let mock = MockCommandRunner::new();
-            mock.add_response("dirty query C:", CmdOutput::ok(output));
-            mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
-
-            let module = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-            let issues = module.scan(None).await.unwrap();
-
-            assert!(
-                !issues.iter().any(|i| i.id == "storage_dirty_bit"),
-                "'{}' was read as a fault",
-                output
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_refused_dirty_query_raises_no_issue() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "dirty query C:",
-            CmdOutput::failed(1, "Fehler 5: Zugriff verweigert"),
-        );
-        mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
-
-        let module = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let issues = module.scan(None).await.unwrap();
-
-        assert!(!issues.iter().any(|i| i.id == "storage_dirty_bit"));
-    }
-
-    /// Windows refusing to *start* chkdsk says nothing about the volume, and the
-    /// old message ("Failed to spawn command ...") read as though the check had
-    /// run and come back unhappy.
-    #[tokio::test]
-    async fn a_chkdsk_that_never_started_says_the_volume_was_not_checked() {
-        // A mock with no configured response fails the call the same way a
-        // refused CreateProcess does: an error instead of an exit code.
-        let module =
-            StorageModule::with_runner(ModuleConfig::default(), Arc::new(MockCommandRunner::new()));
-
-        let err = module.fix("storage_dirty_bit", None).await.unwrap_err();
-        assert!(
-            err.contains("could not be started") && err.contains("not checked"),
-            "unhelpful message: {}",
-            err
-        );
-    }
-
-    /// Exit code 3 means chkdsk found damage it could not repair online. Folding
-    /// that into a bare "chkdsk ran" hid the one outcome that needs a reboot.
-    /// It is no repair either: the finding stays.
-    #[tokio::test]
-    async fn an_unrepairable_volume_is_named_in_the_result() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("chkdsk.exe", CmdOutput::failed(3, ""));
-
-        let module = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let msg = module.fix("storage_dirty_bit", None).await.unwrap_err();
-
-        assert!(msg.contains("exit code 3"), "{}", msg);
-        assert!(msg.contains("offline check"), "{}", msg);
-    }
-
-    #[test]
-    fn every_chkdsk_exit_code_has_a_sentence() {
-        for code in 0..=3 {
-            assert!(!chkdsk_exit_meaning(code).is_empty());
-        }
-        assert!(chkdsk_exit_meaning(99).contains("unexpected"));
-    }
-
-    /// The verbose trace has to reach the console rather than being dropped on
-    /// the floor, and it must stay silent when the setting is off.
-    #[tokio::test]
-    async fn the_chkdsk_preflight_is_traced_only_in_verbose_mode() {
-        use crate::utils::debug_log::parse_debug_line;
-
-        for verbose in [false, true] {
-            let mock = MockCommandRunner::new();
-            mock.add_response("chkdsk.exe", CmdOutput::ok(""));
-            let config = ModuleConfig {
-                verbose_logging: verbose,
-                ..ModuleConfig::default()
-            };
-            let module = StorageModule::with_runner(config, Arc::new(mock));
-
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<FixProgress>(256);
-            let _ = module.fix("storage_dirty_bit", Some(tx)).await;
-
-            let mut traces = Vec::new();
-            while let Ok(progress) = rx.try_recv() {
-                if let Some(line) = progress.console_line
-                    && parse_debug_line(&line).is_some()
-                {
-                    traces.push(line);
-                }
-            }
-
-            if verbose {
-                let joined = traces.join("\n");
-                assert!(joined.contains("chkdsk.exe C: /scan"), "{}", joined);
-            } else {
-                assert!(
-                    traces.is_empty(),
-                    "traces leaked with verbose off: {:?}",
-                    traces
-                );
-            }
-        }
-    }
-
-    /// A folder under the temp directory, removed when dropped.
-    struct Sandbox(PathBuf);
-
-    impl Sandbox {
-        fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("winmedic_storage_{tag}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Sandbox {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn sandboxed(
-        temp: &Sandbox,
-        explorer: Option<&Sandbox>,
-        mock: &MockCommandRunner,
-    ) -> StorageModule {
-        let config = ModuleConfig {
-            temp_clean_threshold_mb: 0,
-            ..ModuleConfig::default()
-        };
-        StorageModule::with_paths(
-            config,
-            Arc::new(mock.clone()),
-            vec![temp.0.clone()],
-            explorer.map(|e| e.0.clone()),
-        )
-    }
-
-    /// Three files of 100 KB each: every one of them counted as 0 MB before.
-    #[tokio::test]
-    async fn small_temp_files_count_in_what_is_freed() {
-        let temp = Sandbox::new("temp_small");
-        for name in ["a.tmp", "b.tmp", "c.tmp"] {
-            std::fs::write(temp.0.join(name), vec![0u8; 100 * 1024]).unwrap();
-        }
-        let mock = MockCommandRunner::with_default_success();
-        let module = sandboxed(&temp, None, &mock);
-
-        let issues = module.scan(None).await.unwrap();
-        let issue = issues
-            .iter()
-            .find(|i| i.id == "storage_temp_bloat")
-            .unwrap();
-        assert_eq!(issue.reclaimable_bytes, Some(300 * 1024));
-
-        let msg = module.fix("storage_temp_bloat", None).await.unwrap();
-        assert!(msg.contains("3 files deleted (300.0 KB freed"), "{msg}");
-        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 0);
-    }
-
-    /// #250: the finding counts, and the repair deletes, only what was
-    /// written more than a day ago. The module for the real machine waits
-    /// that day.
-    #[tokio::test]
-    async fn temp_files_written_in_the_last_day_stay() {
-        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-        let temp = Sandbox::new("temp_age");
-        let old = temp.0.join("old.tmp");
-        let fresh = temp.0.join("fresh.tmp");
-        std::fs::write(&old, vec![0u8; 100 * 1024]).unwrap();
-        std::fs::write(&fresh, vec![0u8; 900 * 1024]).unwrap();
-        crate::modules::system_cleaner::tests::written_ago(&old, 3 * DAY, 2 * DAY);
-        let mock = MockCommandRunner::with_default_success();
-        let module = sandboxed(&temp, None, &mock).with_temp_min_age(TEMP_FILE_MIN_AGE);
-
-        let issues = module.scan(None).await.unwrap();
-        let issue = issues
-            .iter()
-            .find(|i| i.id == "storage_temp_bloat")
-            .unwrap();
-        assert_eq!(issue.reclaimable_bytes, Some(100 * 1024));
-        assert!(issue.title.contains("(1 files)"), "{}", issue.title);
-
-        let msg = module.fix("storage_temp_bloat", None).await.unwrap();
-        assert!(msg.contains("1 files deleted (100.0 KB freed"), "{msg}");
-        assert!(!old.exists() && fresh.exists());
-
-        let real = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        assert_eq!(real.temp_min_age, TEMP_FILE_MIN_AGE);
-    }
-
-    /// A folder under a base that does not exist, so only its spelling counts.
-    fn missing_folder(name: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join("winmedic_no_such_storage_folder")
-            .join(name)
-    }
-
-    /// One folder under two spellings: a different case, a trailing separator,
-    /// or a `..` that comes back to the same place.
-    #[test]
-    fn the_same_folder_is_recognised_whatever_its_spelling() {
-        let upper = PathBuf::from(format!("{}\\", missing_folder("TEMP").display()));
-        assert!(same_folder(&missing_folder("Temp"), &upper));
-        assert!(
-            same_folder(&missing_folder("Ärger"), &missing_folder("ärger")),
-            "non-ASCII letters fold too"
-        );
-
-        let root = Sandbox::new("same_folder");
-        let sub = root.0.join("Sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        assert!(same_folder(
-            &sub,
-            &root.0.join("Sub").join("..").join("Sub")
-        ));
-    }
-
-    #[test]
-    fn two_different_folders_are_not_the_same() {
-        assert!(!same_folder(
-            &missing_folder("Temp"),
-            &missing_folder("Other")
-        ));
-
-        let root = Sandbox::new("different_folders");
-        std::fs::create_dir_all(root.0.join("a")).unwrap();
-        std::fs::create_dir_all(root.0.join("b")).unwrap();
-        assert!(!same_folder(&root.0.join("a"), &root.0.join("b")));
-        assert!(!same_folder(&root.0.join("a"), &root.0));
-    }
-
-    /// The second spelling of a folder is dropped and the first is kept; a
-    /// folder that is really different stays in the list.
-    #[test]
-    fn a_folder_listed_twice_is_listed_once() {
-        let kept = distinct_folders([
-            missing_folder("Temp"),
-            PathBuf::from(format!("{}\\", missing_folder("temp").display())),
-            missing_folder("Other"),
-        ]);
-        assert_eq!(kept, vec![missing_folder("Temp"), missing_folder("Other")]);
-    }
-
-    /// `%TEMP%` and `%SystemRoot%\Temp` naming one real folder, as they do for
-    /// a service account: its bytes are reported once, not twice.
-    #[tokio::test]
-    async fn a_temp_folder_listed_twice_is_measured_once() {
-        let temp = Sandbox::new("temp_twice");
-        std::fs::write(temp.0.join("a.tmp"), vec![0u8; 1000]).unwrap();
-        std::fs::write(temp.0.join("b.tmp"), vec![0u8; 2000]).unwrap();
-        let again = PathBuf::from(format!("{}\\", temp.0.display()));
-        let config = ModuleConfig {
-            temp_clean_threshold_mb: 0,
-            ..ModuleConfig::default()
-        };
-        let module = StorageModule::with_paths(
-            config,
-            Arc::new(MockCommandRunner::with_default_success()),
-            distinct_folders([temp.0.clone(), again]),
-            None,
-        );
-
-        let issues = module.scan(None).await.unwrap();
-        let issue = issues
-            .iter()
-            .find(|i| i.id == "storage_temp_bloat")
-            .unwrap();
-        assert_eq!(issue.reclaimable_bytes, Some(3000));
-        assert!(issue.title.contains("(2 files)"), "{}", issue.title);
-    }
-
-    #[tokio::test]
-    async fn the_icon_cache_is_measured_where_explorer_keeps_it() {
-        let temp = Sandbox::new("icon_temp");
-        let explorer = Sandbox::new("icon_explorer");
-        let big = std::fs::File::create(explorer.0.join("iconcache_256.db")).unwrap();
-        big.set_len(ICON_CACHE_LIMIT_BYTES + 1).unwrap();
-        drop(big);
-        std::fs::write(explorer.0.join("thumbcache_256.db"), b"not the icon cache").unwrap();
-        let mock = MockCommandRunner::with_default_success();
-
-        let issues = sandboxed(&temp, Some(&explorer), &mock)
-            .scan(None)
-            .await
-            .unwrap();
-        let issue = issues
-            .iter()
-            .find(|i| i.id == "storage_icon_cache_bloated")
-            .expect("256 MB of icon cache");
-        assert!(
-            issue
-                .technical_details
-                .contains("in 1 iconcache_*.db files")
-        );
-        assert!(!issue.is_selected, "it restarts Explorer");
-    }
-
-    #[tokio::test]
-    async fn a_normal_icon_cache_is_not_a_finding() {
-        let temp = Sandbox::new("icon_small_temp");
-        let explorer = Sandbox::new("icon_small_explorer");
-        std::fs::write(explorer.0.join("iconcache_32.db"), vec![0u8; 4096]).unwrap();
-        let mock = MockCommandRunner::with_default_success();
-        let issues = sandboxed(&temp, Some(&explorer), &mock)
-            .scan(None)
-            .await
-            .unwrap();
-        assert!(!issues.iter().any(|i| i.id == "storage_icon_cache_bloated"));
-    }
-
-    #[tokio::test]
-    async fn the_icon_cache_repair_reads_what_it_deleted() {
-        let temp = Sandbox::new("icon_fix_temp");
-        let explorer = Sandbox::new("icon_fix_explorer");
-        let mock = MockCommandRunner::new();
-        mock.add_response("iconcache_", CmdOutput::ok("80000000|0\r\n"));
-        let module = sandboxed(&temp, Some(&explorer), &mock);
-        let msg = module
-            .fix("storage_icon_cache_bloated", None)
-            .await
-            .unwrap();
-        assert!(msg.contains("76.3 MB deleted"), "{msg}");
-
-        let mock = MockCommandRunner::new();
-        mock.add_response("iconcache_", CmdOutput::ok("0|2\r\n"));
-        let module = sandboxed(&temp, Some(&explorer), &mock);
-        let err = module
-            .fix("storage_icon_cache_bloated", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("2 icon cache file(s) stayed in use"), "{err}");
-    }
-
-    /// A junction where Explorer keeps the icon cache, to a folder holding a
-    /// file of that name: not measured, and the repair starts nothing.
-    #[tokio::test]
-    async fn an_icon_cache_folder_that_is_a_link_is_left_alone() {
-        use std::os::windows::process::CommandExt;
-
-        let temp = Sandbox::new("icon_link_temp");
-        let target = Sandbox::new("icon_link_target");
-        let big = std::fs::File::create(target.0.join("iconcache_256.db")).unwrap();
-        big.set_len(ICON_CACHE_LIMIT_BYTES + 1).unwrap();
-        drop(big);
-        // Dropped, the junction itself is removed, not what it points at.
-        let link = Sandbox::new("icon_link_explorer");
-        std::fs::remove_dir(&link.0).unwrap();
-        let made =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&link.0)
-                .arg(&target.0)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .output()
-                .unwrap();
-        assert!(made.status.success(), "{made:?}");
-
-        let mock = MockCommandRunner::with_default_success();
-        let issues = sandboxed(&temp, Some(&link), &mock)
-            .scan(None)
-            .await
-            .unwrap();
-        assert!(!issues.iter().any(|i| i.id == "storage_icon_cache_bloated"));
-
-        let mock = MockCommandRunner::new();
-        let err = sandboxed(&temp, Some(&link), &mock)
-            .fix("storage_icon_cache_bloated", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("is a link"), "{err}");
-        assert!(mock.executed().is_empty(), "{:?}", mock.executed());
-        assert!(target.0.join("iconcache_256.db").exists());
-    }
-
-    #[tokio::test]
-    async fn the_icon_cache_script_parses() {
-        let script = StorageModule::icon_cache_script(Path::new(r"C:\Users\x\Explorer"));
-        assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
-    }
-
-    #[tokio::test]
-    async fn a_check_that_ran_reads_the_flag_again() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("chkdsk.exe", CmdOutput::ok(""));
-        mock.add_response("DirtyBitSet", CmdOutput::ok("True"));
-        let module = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock.clone()));
-        let msg = module.fix("storage_dirty_bit", None).await.unwrap();
-        assert!(msg.contains("Restart Windows"), "{msg}");
-
-        let mock = MockCommandRunner::new();
-        mock.add_response("chkdsk.exe", CmdOutput::ok(""));
-        mock.add_response("DirtyBitSet", CmdOutput::ok("False"));
-        let module = StorageModule::with_runner(ModuleConfig::default(), Arc::new(mock));
-        let msg = module.fix("storage_dirty_bit", None).await.unwrap();
-        assert!(msg.contains("The flag is cleared"), "{msg}");
-    }
-}
+#[path = "storage_tests.rs"]
+mod tests;

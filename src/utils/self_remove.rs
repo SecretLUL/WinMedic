@@ -21,6 +21,7 @@
 
 use crate::config::AppConfig;
 use crate::safety::reg_backup;
+use crate::utils::acl;
 use crate::utils::background_task;
 use crate::utils::cmd::{powershell_module_path, ps_single_quoted, system_dir, system_program};
 use crate::utils::self_update::update_leftovers;
@@ -130,7 +131,7 @@ impl Removal {
         // Started through WinGet's link, the running file is the link; the
         // program is where it points, and both go.
         let target = std::fs::canonicalize(exe)
-            .map(|path| without_verbatim_prefix(&path))
+            .map(|path| acl::plain(&path))
             .unwrap_or_else(|_| exe.to_path_buf());
         // Any other file is one file, however its path is spelled: as
         // `C:\Users\RUNNER~1\...` and as `C:\Users\runneradmin\...` it, and
@@ -188,8 +189,15 @@ impl Removal {
         }
 
         let winget = winget_exe.and_then(|winget_exe| {
+            let product_code = winget_product_code(&target)?;
+            // For machine-scope installs (under Program Files or any admin-only
+            // path), refusing to execute a user-writable `winget.exe` closes
+            // medium-to-high privilege escalation inside elevated PowerShell.
+            if is_machine_scope_winget(&target) && !is_trusted_winget_exe(&winget_exe) {
+                return None;
+            }
             Some(WingetInstall {
-                product_code: winget_product_code(&target)?,
+                product_code,
                 winget_exe,
             })
         });
@@ -422,29 +430,206 @@ fn chocolatey_root(exe: &Path) -> Option<PathBuf> {
     lib.parent().map(Path::to_path_buf)
 }
 
-/// `winget.exe` of the account WinMedic runs as, when it has one.
-///
-/// By its full path, not through `PATH`. The folder belongs to the user,
-/// like the WinGet package folder winmedic.exe itself then runs from: who
-/// can change one can change the other.
+/// Whether a WinGet package path is a machine-scope installation (such as
+/// `C:\Program Files\WinGet\Packages\...`) rather than a per-user install.
+fn is_machine_scope_winget(target: &Path) -> bool {
+    let under_program_files = target.components().any(|part| {
+        let s = part.as_os_str().to_string_lossy();
+        s.eq_ignore_ascii_case("Program Files") || s.eq_ignore_ascii_case("Program Files (x86)")
+    });
+    under_program_files || acl::admin_only_problem(target).is_none()
+}
+
+/// `winget.exe` of the account WinMedic runs as, when it is verified to be
+/// either an authentic Windows App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`)
+/// resolving to an admin-protected `Program Files\WindowsApps` binary or an
+/// admin-only executable.
 fn winget_exe() -> Option<PathBuf> {
     let exe = dirs::data_local_dir()?
         .join("Microsoft")
         .join("WindowsApps")
         .join("winget.exe");
-    // An app execution alias: `exists` cannot open it, its entry is there.
-    std::fs::symlink_metadata(&exe).ok().map(|_| exe)
+    is_trusted_winget_exe(&exe).then_some(exe)
 }
 
-/// `C:\x` for the `\\?\C:\x` that `canonicalize` answers with. PowerShell's
-/// `-LiteralPath` and WinGet take the plain form.
-fn without_verbatim_prefix(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.starts_with("UNC\\") => PathBuf::from(format!(r"\\{}", &rest[4..])),
-        Some(rest) => PathBuf::from(rest),
-        None => path.to_path_buf(),
+/// Whether `winget_exe` is safe to execute from an elevated PowerShell:
+/// either it passes `acl::admin_only_problem`, or it is an authentic Windows
+/// `IO_REPARSE_TAG_APPEXECLINK` pointing into `Program Files\WindowsApps`.
+fn is_trusted_winget_exe(winget_exe: &Path) -> bool {
+    if acl::admin_only_problem(winget_exe).is_none() {
+        return true;
     }
+    #[cfg(windows)]
+    {
+        if let Some(target) = read_app_exec_link_target(winget_exe) {
+            return is_admin_windows_apps_target(&target);
+        }
+    }
+    false
+}
+
+/// Whether `target` (the resolved target path stored inside an AppExecLink
+/// reparse point) lives directly under `<drive>:\Program Files\WindowsApps\`
+/// (or `Program Files (x86)`) with no traversal components.
+fn is_admin_windows_apps_target(target: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    let components: Vec<Component<'_>> = target.components().collect();
+    if components.len() < 6 {
+        return false;
+    }
+    if components
+        .iter()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    let has_drive_prefix = matches!(
+        components[0],
+        Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !has_drive_prefix || !matches!(components[1], Component::RootDir) {
+        return false;
+    }
+    let (Component::Normal(program_files), Component::Normal(windows_apps)) =
+        (components[2], components[3])
+    else {
+        return false;
+    };
+    let Some(program_files) = program_files.to_str() else {
+        return false;
+    };
+    let Some(windows_apps) = windows_apps.to_str() else {
+        return false;
+    };
+    let is_program_files = program_files.eq_ignore_ascii_case("Program Files")
+        || program_files.eq_ignore_ascii_case("Program Files (x86)");
+    if !is_program_files || !windows_apps.eq_ignore_ascii_case("WindowsApps") {
+        return false;
+    }
+    // Must be inside a package folder beneath WindowsApps and end with `.exe`.
+    components[4..]
+        .iter()
+        .all(|c| matches!(c, Component::Normal(_)))
+        && target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// Reparse tag for Windows App Execution Aliases (`IO_REPARSE_TAG_APPEXECLINK`).
+const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+/// Parse the target executable path (3rd NUL-terminated UTF-16LE string in a
+/// version-3 `IO_REPARSE_TAG_APPEXECLINK` `REPARSE_DATA_BUFFER`).
+fn parse_app_exec_link_target(buf: &[u8]) -> Option<PathBuf> {
+    // 8-byte REPARSE_DATA_BUFFER header + 4-byte Version field.
+    if buf.len() < 12 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    let data_len = u16::from_le_bytes(buf[4..6].try_into().ok()?) as usize;
+    let payload_end = 8usize.checked_add(data_len)?;
+    if payload_end > buf.len() || data_len < 4 {
+        return None;
+    }
+    let version = u32::from_le_bytes(buf[8..12].try_into().ok()?);
+    if version != 3 {
+        return None;
+    }
+    let strings_bytes = &buf[12..payload_end];
+    let units: Vec<u16> = strings_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    // Fields: [0] PackageId, [1] AppUserModelId, [2] TargetPath.
+    let target_units = units.split(|&u| u == 0).nth(2)?;
+    if target_units.is_empty() {
+        return None;
+    }
+    let target = String::from_utf16(target_units).ok()?;
+    Some(acl::plain(Path::new(&target)))
+}
+
+/// Read the `IO_REPARSE_TAG_APPEXECLINK` target path from `path` using
+/// `FSCTL_GET_REPARSE_POINT` on a non-following handle. Returns `None` if
+/// `path` is missing, is a regular file, or carries any other reparse tag.
+#[cfg(windows)]
+fn read_app_exec_link_target(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            hdevice: HANDLE,
+            dwiocontrolcode: u32,
+            lpinbuffer: *const core::ffi::c_void,
+            ninbuffersize: u32,
+            lpoutbuffer: *mut core::ffi::c_void,
+            noutbuffersize: u32,
+            lpbytesreturned: *mut u32,
+            lpoverlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let handle = OwnedHandle(handle);
+
+    let mut buffer = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    buffer.truncate(returned as usize);
+    parse_app_exec_link_target(&buffer)
 }
 
 /// Add `path` unless it is there already, compared the way Windows does.
@@ -1023,5 +1208,98 @@ mod tests {
     fn nothing_is_requested_until_someone_asks() {
         // No test calls `request`: it would stay set for every test after.
         assert!(!requested());
+    }
+
+    // --------------------------------------------------- H2 winget trust
+
+    fn build_app_exec_link_buffer(tag: u32, version: u32, fields: &[&str]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&version.to_le_bytes());
+        for field in fields {
+            for unit in field.encode_utf16() {
+                payload.extend_from_slice(&unit.to_le_bytes());
+            }
+            payload.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&payload);
+        buf
+    }
+
+    #[test]
+    fn app_exec_link_target_parsing_and_validation() {
+        let valid = build_app_exec_link_buffer(
+            IO_REPARSE_TAG_APPEXECLINK,
+            3,
+            &[
+                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
+                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget",
+                r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0_x64__8wekyb3d8bbwe\winget.exe",
+            ],
+        );
+        let parsed = parse_app_exec_link_target(&valid).expect("valid AppExecLink");
+        assert!(
+            is_admin_windows_apps_target(&parsed),
+            "{}",
+            parsed.display()
+        );
+
+        // Wrong reparse tag (e.g. symlink) must be rejected.
+        let symlink_tag = build_app_exec_link_buffer(
+            0xA000_000C,
+            3,
+            &[
+                "pkg",
+                "aumid",
+                r"C:\Program Files\WindowsApps\pkg\winget.exe",
+            ],
+        );
+        assert_eq!(parse_app_exec_link_target(&symlink_tag), None);
+
+        // User-writable target or path traversal outside WindowsApps must be rejected.
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"C:\Users\Bob\AppData\Local\Microsoft\WindowsApps\winget.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"C:\Users\Evil\Program Files\WindowsApps\winget.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"C:\Users\Evil\Program Files\WindowsApps\Pkg\winget.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"\\evil\share\Program Files\WindowsApps\Pkg\winget.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"C:\Program Files\WindowsApps\..\Temp\evil.exe"
+        )));
+        assert!(!is_admin_windows_apps_target(Path::new(
+            r"C:\Program Files\WindowsApps\winget.exe"
+        )));
+        assert!(is_admin_windows_apps_target(Path::new(
+            r"C:\Program Files (x86)\WindowsApps\Pkg\winget.exe"
+        )));
+    }
+
+    #[test]
+    fn machine_scope_winget_skips_untrusted_user_writable_winget_exe() {
+        let dir = TempDir::new("winget_machine_untrusted");
+        let fake_winget = dir.file("winget.exe");
+        let code = "SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe";
+        let machine_exe = PathBuf::from(format!(
+            r"C:\Program Files\WinGet\Packages\{code}\winmedic.exe"
+        ));
+
+        assert!(is_machine_scope_winget(&machine_exe));
+        assert!(!is_trusted_winget_exe(&fake_winget));
+
+        let removal = Removal::of(&machine_exe, vec![], 1, Some(fake_winget)).unwrap();
+        assert_eq!(
+            removal.winget, None,
+            "user-writable winget.exe must be skipped for machine-scope installs"
+        );
+        assert!(!removal.cleanup_script().contains("uninstall"));
     }
 }

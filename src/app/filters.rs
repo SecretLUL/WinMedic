@@ -7,9 +7,25 @@
 use super::state::App;
 use crate::engine::issue::Severity;
 
+/// Allocation-free ASCII case-insensitive substring check with Unicode fallback.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        return h
+            .windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 impl App {
     /// Indices into `self.issues` that survive the active filters and search.
     pub fn filtered_issue_indices(&self) -> Vec<usize> {
+        let query_lower = (!self.search_query.is_empty()).then(|| self.search_query.to_lowercase());
         self.issues
             .iter()
             .enumerate()
@@ -26,20 +42,14 @@ impl App {
                 {
                     return false;
                 }
-                // Search query
-                if !self.search_query.is_empty() {
-                    let q = self.search_query.to_lowercase();
-                    let matches_title = issue.title.to_lowercase().contains(&q);
-                    let matches_desc = issue.description.to_lowercase().contains(&q);
-                    let matches_cat = issue.category.to_lowercase().contains(&q);
-                    let matches_mod = issue.module_id.to_lowercase().contains(&q);
-                    let matches_tech = issue.technical_details.to_lowercase().contains(&q);
-                    if !matches_title
-                        && !matches_desc
-                        && !matches_cat
-                        && !matches_mod
-                        && !matches_tech
-                    {
+                // Search query (lowercased once before iterating)
+                if let Some(ref q) = query_lower {
+                    let matched = contains_case_insensitive(&issue.title, q)
+                        || contains_case_insensitive(&issue.description, q)
+                        || contains_case_insensitive(&issue.category, q)
+                        || contains_case_insensitive(&issue.module_id, q)
+                        || contains_case_insensitive(&issue.technical_details, q);
+                    if !matched {
                         return false;
                     }
                 }
@@ -63,7 +73,7 @@ impl App {
     /// changed only the list on screen: a finding unticked while DISM ran
     /// was repaired anyway (#262).
     pub fn selection_locked(&self) -> bool {
-        self.is_fixing
+        self.repair.is_fixing
     }
 
     pub fn toggle_selected_issue(&mut self) {
@@ -222,7 +232,7 @@ impl App {
         self.severity_filter = None;
         self.module_filter = None;
         self.search_query.clear();
-        self.focus_search = false;
+        self.overlays.focus_search = false;
         self.clamp_filtered_selection();
     }
 
@@ -371,7 +381,7 @@ mod tests {
         let mut app = app_with_issues();
         app.deselect_all_issues();
         app.issues[1].is_selected = true;
-        app.is_fixing = true;
+        app.repair.is_fixing = true;
 
         app.select_all_issues();
         app.toggle_select_all_issues();
@@ -384,7 +394,7 @@ mod tests {
         app.deselect_all_issues();
         assert!(app.issues[1].is_selected);
 
-        app.is_fixing = false;
+        app.repair.is_fixing = false;
         app.deselect_all_issues();
         assert!(
             !app.issues[1].is_selected,

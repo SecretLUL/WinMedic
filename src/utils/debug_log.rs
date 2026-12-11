@@ -101,7 +101,8 @@ pub fn parse_debug_line(line: &str) -> Option<ParsedDebugLine<'_>> {
     let close = rest.find(']')?;
     let stamp = &line[..DEBUG_MARKER.len() + close + 1];
     let after = rest[close + 1..].strip_prefix(' ')?;
-    let (label, message) = after.split_at(after.len().min(4));
+    let label = after.get(..4)?;
+    let message = after.get(4..)?;
     let tag = DebugTag::from_label(label)?;
     Some(ParsedDebugLine {
         stamp,
@@ -461,6 +462,10 @@ mod tests {
             "[DBG] EXEC something",
             "[DBG 09:30:48.123] NOPE unknown tag",
             "[DBG 09:30:48.123]",
+            // Multi-byte UTF-8 crossing byte index 4 must not panic.
+            "[DBG 1] abcÜ",
+            "[DBG 1] ab—x",
+            "[DBG 1] äöü",
         ] {
             assert!(parse_debug_line(line).is_none(), "wrongly parsed: {}", line);
         }

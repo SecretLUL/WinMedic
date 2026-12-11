@@ -10,6 +10,7 @@
 //! of small print in Easy mode's window, which cannot be made larger.
 
 use crate::app::{App, SafetyFocus, SettingsPage};
+use crate::config::SettingId;
 use crate::gui::{motion, theme};
 use eframe::egui::{self, RichText};
 
@@ -65,8 +66,8 @@ fn page_body(ui: &mut egui::Ui, app: &mut App, page: SettingsPage) {
             ui.label(theme::heading(ui, page.title(), 20.0));
             ui.label(theme::muted(app.settings_summary(page)));
             ui.add_space(10.0);
-            for index in app.settings_on(page) {
-                setting(ui, app, index);
+            for id in app.settings_on(page) {
+                setting(ui, app, id);
             }
             match page {
                 SettingsPage::Repairs => {}
@@ -122,6 +123,14 @@ fn pages(ui: &mut egui::Ui, app: &mut App, current: SettingsPage) {
         if let Some(fill) = fill {
             ui.painter().rect_filled(rect, 4, fill);
         }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                4,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
         if selected {
             current_entry = Some(rect);
         }
@@ -171,11 +180,6 @@ fn current_page_mark(ui: &egui::Ui, entry: egui::Rect, top: f32) {
     );
 }
 
-/// The settings that take a number, and open the input dialog to get one.
-fn is_numeric(index: usize) -> bool {
-    matches!(index, 4 | 5 | 8)
-}
-
 /// The two lists of the Settings view the arrow keys move through, as
 /// [`theme::keep_in_view`] tells them apart: going from one to the other is a
 /// move too.
@@ -185,14 +189,12 @@ const BACKUP_ROWS: usize = 1;
 /// One setting: its name with the tick box or the value, and under it one
 /// line on what it does. The row the arrow keys point at is tinted, so the
 /// keyboard moves something visible.
-fn setting(ui: &mut egui::Ui, app: &mut App, index: usize) {
-    let Some((label, value, explanation)) = app.config.setting_row(index) else {
-        return;
-    };
+fn setting(ui: &mut egui::Ui, app: &mut App, id: SettingId) {
+    let (label, value, explanation) = app.config.describe_id(id);
     // The keyboard hints live in the help sheet; the description keeps only
     // what the setting does.
     let description = explanation.split(" [").next().unwrap_or(explanation);
-    let keyboard = !app.backups_focused() && index == app.selected_setting_index;
+    let keyboard = !app.backups_focused() && id == app.selected_setting();
 
     let fill = if keyboard {
         ui.visuals().selection.bg_fill.gamma_multiply(0.2)
@@ -205,7 +207,7 @@ fn setting(ui: &mut egui::Ui, app: &mut App, index: usize) {
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let clicked = if is_numeric(index) {
+            let clicked = if id.is_numeric() {
                 ui.horizontal(|ui| {
                     ui.add_space(NAME_INDENT);
                     ui.label(label);
@@ -229,22 +231,25 @@ fn setting(ui: &mut egui::Ui, app: &mut App, index: usize) {
                 .show(ui, |ui| {
                     ui.label(theme::muted(description).size(12.5));
                     // Not behind the switch: looking takes no yes.
-                    if index == crate::config::AppConfig::USAGE_DATA_SETTING
-                        && ui.link("Show what is sent").clicked()
-                    {
+                    if id == SettingId::ShareUsageData && ui.link("Show what is sent").clicked() {
                         app.open_usage_preview();
                     }
                 });
             clicked
         });
     if keyboard {
-        theme::keep_in_view(ui, "settings", (SETTING_ROWS, index), row.response.rect);
+        theme::keep_in_view(
+            ui,
+            "settings",
+            (SETTING_ROWS, id.index()),
+            row.response.rect,
+        );
     }
 
     if row.inner {
-        app.safety_focus = SafetyFocus::Settings;
-        app.selected_setting_index = index;
-        if is_numeric(index) {
+        app.safety.focus = SafetyFocus::Settings;
+        app.select_setting(id);
+        if id.is_numeric() {
             app.open_setting_input();
         } else {
             app.toggle_current_setting();
@@ -285,6 +290,7 @@ fn archived(ui: &mut egui::Ui, app: &mut App) {
 fn log_folder(ui: &mut egui::Ui, app: &App) {
     theme::section(ui, "Log folder");
     let folder = app
+        .safety
         .audit_logger
         .log_dir()
         .map_or_else(|| "Not recorded".into(), |dir| dir.to_string_lossy());
@@ -311,9 +317,8 @@ fn remove(ui: &mut egui::Ui, app: &mut App) {
 
 fn backups(ui: &mut egui::Ui, app: &mut App) {
     theme::section(ui, "Registry backups");
-    let records: Vec<_> = app.backups_newest_first().into_iter().cloned().collect();
 
-    if records.is_empty() {
+    if app.safety.backup_records.is_empty() {
         ui.label(theme::muted(
             "No registry snapshot has been taken yet. WinMedic writes one before it changes a key.",
         ));
@@ -321,8 +326,10 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
     }
 
     let focused = app.backups_focused();
-    for (position, record) in records.iter().enumerate() {
-        let selected = position == app.selected_backup_index;
+    let selected_index = app.safety.selected_backup_index;
+    let mut clicked_position = None;
+    for (position, record) in app.safety.backup_records.iter().rev().enumerate() {
+        let selected = position == selected_index;
         let response = ui
             .selectable_label(
                 selected,
@@ -330,8 +337,7 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
             )
             .on_hover_text(&record.key_path);
         if response.clicked() {
-            app.safety_focus = SafetyFocus::Backups;
-            app.selected_backup_index = position;
+            clicked_position = Some(position);
         }
         if selected && focused {
             theme::keep_in_view(ui, "settings", (BACKUP_ROWS, position), response.rect);
@@ -344,11 +350,15 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
             });
         }
     }
+    if let Some(position) = clicked_position {
+        app.safety.focus = SafetyFocus::Backups;
+        app.safety.selected_backup_index = position;
+    }
 
     ui.add_space(4.0);
     if ui
         .add_enabled(
-            !app.is_restoring,
+            !app.is_busy(),
             theme::keyed(ui, "Restore the selected snapshot", "U"),
         )
         .on_hover_text("Asks for confirmation first")
@@ -360,18 +370,18 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
 
 fn restore_points(ui: &mut egui::Ui, app: &mut App) {
     theme::section(ui, "System restore points");
-    if app.restore_points_loading {
+    if app.safety.restore_points_loading {
         ui.horizontal(|ui| {
-            ui.spinner();
+            crate::gui::busy_spinner(ui);
             ui.label(theme::muted("Asking Windows for its restore points..."));
         });
         return;
     }
 
-    if app.vss_restore_points.is_empty() {
+    if app.safety.vss_restore_points.is_empty() {
         ui.label(theme::muted("No restore points reported."));
     } else {
-        for point in &app.vss_restore_points {
+        for point in &app.safety.vss_restore_points {
             ui.label(point);
         }
     }
@@ -386,12 +396,12 @@ fn restore_points(ui: &mut egui::Ui, app: &mut App) {
 fn activity(ui: &mut egui::Ui, app: &mut App) {
     const SHOWN: usize = crate::safety::audit::RECENT_ENTRIES;
     theme::section(ui, "Recent activity");
-    if app.audit_entries.is_empty() {
+    if app.safety.audit_entries.is_empty() {
         ui.label(theme::muted("Nothing recorded yet."));
         return;
     }
     let palette = theme::palette(ui);
-    for entry in app.audit_entries.iter().rev().take(SHOWN) {
+    for entry in app.safety.audit_entries.iter().rev().take(SHOWN) {
         ui.horizontal(|ui| {
             ui.label(theme::muted(&entry.timestamp));
             let status = entry.status.to_uppercase();
@@ -408,8 +418,10 @@ fn activity(ui: &mut egui::Ui, app: &mut App) {
                 egui::Label::new(match color {
                     Some(color) => text.color(color),
                     None => text.weak(),
-                }),
-            );
+                })
+                .truncate(),
+            )
+            .on_hover_text(&entry.status);
             let title = ui.add(egui::Label::new(&entry.title).truncate());
             if !entry.details.is_empty() {
                 title.on_hover_text(&entry.details);

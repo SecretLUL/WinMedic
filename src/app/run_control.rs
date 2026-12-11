@@ -13,18 +13,23 @@ impl App {
         if self.is_busy() {
             return;
         }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.status_message =
+                Some("Could not start scan: no async runtime available.".to_string());
+            return;
+        };
 
-        self.is_scanning = true;
-        self.scan_overall_progress = 0;
-        self.scan_started_at = Some(Instant::now());
+        self.scan.is_scanning = true;
+        self.scan.overall_progress = 0;
+        self.scan.started_at = Some(Instant::now());
+        self.repair.total_to_fix = 0;
         self.active_tab = TAB_HOME;
         self.set_findings_aside();
-        self.selected_issue_index = 0;
         self.selected_filtered_index = 0;
-        self.scan_log_messages.clear();
+        self.scan.log_messages.clear();
         self.push_scan_log("Starting a full system health scan...");
 
-        for item in &mut self.module_progress_list {
+        for item in &mut self.scan.module_progress_list {
             item.reset();
         }
         for item in &mut self.module_statuses {
@@ -32,13 +37,13 @@ impl App {
         }
 
         let (tx, rx) = channel::<ScanEvent>(100);
-        self.scan_event_rx = Some(rx);
+        self.scan.event_rx = Some(rx);
 
         let cancel = CancellationToken::new();
         self.cancel_token = Some(cancel.clone());
 
         let engine_clone = self.engine.clone();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             engine_clone.run_scan(tx, cancel).await;
         });
 
@@ -48,25 +53,25 @@ impl App {
     /// Take the findings off the screen for the scan that starts now, and
     /// remember them in case it is cancelled.
     pub(super) fn set_findings_aside(&mut self) {
-        self.before_scan = Some(BeforeScan {
+        self.scan.before_scan = Some(BeforeScan {
             issues: self.issues.clone(),
-            archived_issues: self.archived_issues.clone(),
+            archived_issues: self.scan.archived_issues.clone(),
             module_statuses: self.module_statuses.clone(),
-            not_checked: std::mem::take(&mut self.not_checked),
-            health_score: self.health_score,
+            not_checked: std::mem::take(&mut self.scan.not_checked),
+            health_score: self.scan.health_score,
         });
         // What was decided against the findings on screen carries over to
         // the new scan's, see `carry_over`. A repair that waits for the
         // restart stays: no restart can have happened while this process
         // ran, and the scan may no longer report it.
-        self.last_findings = self
+        self.scan.last_findings = self
             .issues
             .iter()
-            .chain(&self.archived_issues)
+            .chain(&self.scan.archived_issues)
             .cloned()
             .collect();
         self.issues.retain(repair_waits_for_restart);
-        self.archived_issues.retain(repair_waits_for_restart);
+        self.scan.archived_issues.retain(repair_waits_for_restart);
     }
 
     /// Q, or the window's close button.
@@ -78,17 +83,28 @@ impl App {
     /// window closes once it has ended. A scan changes nothing and is left
     /// behind at once.
     pub fn request_quit(&mut self) {
-        if !self.is_fixing {
+        if !self.is_mutating() {
             self.should_quit = true;
             return;
         }
         self.quit_when_repairs_end = true;
-        if let Some(cancel) = &self.cancel_token {
-            cancel.cancel();
+        if self.repair.is_fixing {
+            if let Some(cancel) = &self.cancel_token {
+                cancel.cancel();
+            }
+            self.status_message = Some(
+                "Stopping the repair that is running. WinMedic closes once it has stopped."
+                    .to_string(),
+            );
+        } else if self.safety.is_restoring {
+            self.status_message = Some(
+                "A registry restore is running. WinMedic closes once it has finished.".to_string(),
+            );
+        } else if self.is_updating {
+            self.status_message = Some(
+                "An update is being installed. WinMedic closes once it has finished.".to_string(),
+            );
         }
-        self.status_message = Some(
-            "Stopping the repair that is running. WinMedic closes once it has stopped.".to_string(),
-        );
     }
 
     pub fn start_repairs(&mut self) {
@@ -111,24 +127,27 @@ impl App {
             self.status_message = Some("No open issues selected for repair.".to_string());
             return;
         }
-
-        self.is_fixing = true;
-        self.active_tab = TAB_HOME;
-        self.fixed_count = 0;
-        self.failed_count = 0;
-        self.repair_tally.clear();
-        self.total_to_fix = selected_count;
-        self.vss_status = if self.dry_run {
-            "Simulation".to_string()
-        } else if !create_vss {
-            "Skipped".to_string()
-        } else {
-            "Initialising...".to_string()
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.status_message =
+                Some("Could not start repairs: no async runtime available.".to_string());
+            return;
         };
-        self.repair_console_lines.clear();
+
+        self.repair.is_fixing = true;
+        self.active_tab = TAB_HOME;
+        self.repair.fixed_count = 0;
+        self.repair.failed_count = 0;
+        self.repair.tally.clear();
+        self.repair.total_to_fix = selected_count;
+        self.repair.console_lines.clear();
         self.push_repair_log(if self.dry_run {
             format!(
                 "SIMULATION: showing the planned steps for {} issues. Nothing will be changed.",
+                selected_count
+            )
+        } else if !create_vss {
+            format!(
+                "Starting repairs for {} selected issues (without a restore point)...",
                 selected_count
             )
         } else {
@@ -136,7 +155,7 @@ impl App {
         });
 
         let (tx, rx) = channel::<RepairEvent>(100);
-        self.repair_event_rx = Some(rx);
+        self.repair.event_rx = Some(rx);
 
         let cancel = CancellationToken::new();
         self.cancel_token = Some(cancel.clone());
@@ -148,7 +167,7 @@ impl App {
             ..RepairOptions::from_config(&self.config, self.dry_run)
         };
 
-        tokio::spawn(async move {
+        handle.spawn(async move {
             engine_clone
                 .run_repairs(&mut issues_clone, options, tx, cancel)
                 .await;
@@ -173,13 +192,17 @@ impl App {
         }
 
         token.cancel();
-        let target = if self.is_scanning { "Scan" } else { "Repair" };
+        let target = if self.scan.is_scanning {
+            "Scan"
+        } else {
+            "Repair"
+        };
         self.status_message = Some(format!("Cancelling the {}...", target.to_lowercase()));
         let line = format!(
             "[STOP] Cancellation requested - stopping the running {}.",
             target.to_lowercase()
         );
-        if self.is_scanning {
+        if self.scan.is_scanning {
             self.push_scan_log(line);
         } else {
             self.push_repair_log(line);

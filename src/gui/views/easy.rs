@@ -13,6 +13,7 @@ use super::home::{
     selected_for_repair,
 };
 use crate::app::App;
+use crate::app::preview::RepairPreview;
 use crate::app::state::waits_for_restart;
 use crate::engine::issue::Severity;
 use crate::gui::theme;
@@ -36,9 +37,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     let mut more = false;
-                    if app.is_scanning {
+                    if app.scan.is_scanning {
                         scanning(ui, app);
-                    } else if app.is_fixing {
+                    } else if app.repair.is_fixing {
                         repairing(ui, app);
                     } else if !has_scanned(app) {
                         unscanned(ui, app);
@@ -93,8 +94,8 @@ fn unscanned(ui: &mut egui::Ui, app: &mut App) {
 fn scanning(ui: &mut egui::Ui, app: &mut App) {
     headline(ui, "Checking your PC...", None);
     ui.add_space(10.0);
-    progress(ui, app.scan_overall_progress as f32 / 100.0);
-    let mut status = format!("{}%", app.scan_overall_progress);
+    progress(ui, app.scan.overall_progress as f32 / 100.0);
+    let mut status = format!("{}%", app.scan.overall_progress);
     if let Some(elapsed) = app.scan_elapsed() {
         status.push_str(&format!(" · {}", format_duration(elapsed)));
     }
@@ -110,7 +111,7 @@ fn scanning(ui: &mut egui::Ui, app: &mut App) {
     // for a minute or more: that is where it looks stuck.
     if app
         .scan_elapsed()
-        .is_some_and(|elapsed| app.is_scanning && elapsed >= PATIENCE)
+        .is_some_and(|elapsed| app.scan.is_scanning && elapsed >= PATIENCE)
     {
         ui.add_space(16.0);
         reassurance(
@@ -125,6 +126,7 @@ fn scanning(ui: &mut egui::Ui, app: &mut App) {
 /// one or two, so the page says what takes so long, and their number else.
 fn still_checking(app: &App) -> Option<String> {
     let running: Vec<&str> = app
+        .scan
         .module_progress_list
         .iter()
         .filter(|module| !module.is_done)
@@ -149,9 +151,9 @@ fn repairing(ui: &mut egui::Ui, app: &mut App) {
         None,
     );
     ui.add_space(10.0);
-    let done = app.fixed_count + app.failed_count;
+    let done = app.repair.fixed_count + app.repair.failed_count;
     progress(ui, app.repair_fraction());
-    note(ui, format!("{done} of {} done", app.total_to_fix));
+    note(ui, format!("{done} of {} done", app.repair.total_to_fix));
     ui.add_space(16.0);
     if ui.add(theme::keyed(ui, "Cancel", "Esc")).clicked() {
         app.cancel_current_operation();
@@ -232,8 +234,8 @@ fn reassurance(ui: &mut egui::Ui, text: &str, detail: Option<String>) {
 /// The restart banner stays away then, or the window would ask twice.
 pub(crate) fn asks_for_restart(app: &App) -> bool {
     !app.config.advanced_mode
-        && !app.is_scanning
-        && !app.is_fixing
+        && !app.scan.is_scanning
+        && !app.repair.is_fixing
         && has_scanned(app)
         && app.restart_pending()
         && app
@@ -270,7 +272,8 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
         );
         ui.add_space(20.0);
         ui.horizontal(|ui| {
-            if theme::big_button(ui, "Restart now", None, true, true).clicked() {
+            let can_restart = !app.is_busy() && !app.is_updating;
+            if theme::big_button(ui, "Restart now", None, true, can_restart).clicked() {
                 app.show_reboot_notice();
             }
             scan_again(ui, app, false);
@@ -294,7 +297,7 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
             Some(palette.green),
         );
         ui.add_space(4.0);
-        line(ui, format!("Health {} / 100", app.health_score));
+        line(ui, format!("Health {} / 100", app.scan.health_score));
         ui.add_space(20.0);
         scan_again(ui, app, true);
         return false;
@@ -310,15 +313,16 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
         Some(theme::severity_color(ui, worst)),
     );
     ui.add_space(4.0);
-    line(ui, format!("Health {} / 100", app.health_score));
+    line(ui, format!("Health {} / 100", app.scan.health_score));
     ui.add_space(16.0);
 
-    if to_repair > 0 {
-        forecast(ui, app);
+    let preview = (to_repair > 0).then(|| app.repair_preview());
+    if let Some(ref preview) = preview {
+        forecast(ui, app, preview);
         // A simulation runs no repair, so it is over in a moment.
         if !app.dry_run {
             ui.add_space(10.0);
-            line(ui, app.repair_preview().pace.text());
+            line(ui, preview.pace.text());
         }
         ui.add_space(16.0);
     } else {
@@ -329,7 +333,7 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
     ui.horizontal(|ui| {
         if to_repair > 0 {
             let label = repair_label(app.dry_run, to_repair, "problem");
-            if theme::big_button(ui, &label, Some("F"), true, true).clicked() {
+            if theme::big_button(ui, &label, Some("F"), true, !app.is_busy()).clicked() {
                 app.start_repairs();
             }
         }
@@ -337,7 +341,7 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
     });
 
     ui.add_space(10.0);
-    if to_repair > 0 {
+    if let Some(ref preview) = preview {
         let mut text = Vec::new();
         if app.dry_run {
             // Nothing is changed, so nothing needs a restore point or a
@@ -355,11 +359,16 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
             } else {
                 text.push("Restore points are switched off in Settings.");
             }
-            if app.repair_preview().needs_restart {
+            if preview.needs_restart {
                 text.push("Windows needs a restart afterwards.");
             }
         }
         note(ui, text.join(" "));
+        if app.dry_run && ui.link("Turn off simulation").clicked() {
+            app.toggle_dry_run();
+        }
+    } else if app.dry_run && ui.link("Turn off simulation").clicked() {
+        app.toggle_dry_run();
     }
 
     let failed = app
@@ -386,12 +395,11 @@ fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
 }
 
 /// What the Repair button will do, in a few short lines.
-fn forecast(ui: &mut egui::Ui, app: &App) {
-    let preview = app.repair_preview();
+fn forecast(ui: &mut egui::Ui, app: &App, preview: &RepairPreview) {
     let mut lines: Vec<String> = Vec::new();
     lines.extend(preview.space_line());
     lines.extend(preview.benefits.iter().map(|b| b.text().to_string()));
-    if preview.health_after > app.health_score {
+    if preview.health_after > app.scan.health_score {
         lines.push(format!(
             "Health goes up to about {} / 100",
             preview.health_after
@@ -420,7 +428,7 @@ fn forecast(ui: &mut egui::Ui, app: &App) {
 }
 
 fn scan_again(ui: &mut egui::Ui, app: &mut App, primary: bool) {
-    if theme::big_button(ui, "Scan again", Some("S"), primary, true).clicked() {
+    if theme::big_button(ui, "Scan again", Some("S"), primary, !app.is_busy()).clicked() {
         app.start_scan();
     }
 }
@@ -434,7 +442,7 @@ fn scan_again(ui: &mut egui::Ui, app: &mut App, primary: bool) {
 fn notices(ui: &mut egui::Ui, app: &mut App, mut more: bool) {
     let palette = theme::palette(ui);
 
-    if !app.is_scanning {
+    if !app.scan.is_scanning {
         // A command's error text says nothing to someone who has never opened
         // a terminal, so the module is named and the reason left to Advanced.
         let failed: Vec<&str> = app

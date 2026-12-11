@@ -117,7 +117,7 @@ pub fn who_else_can_change(
     grants
         .iter()
         .find(|grant| {
-            !grant.inherit_only
+            (!grant.inherit_only || part == Part::Store)
                 && grant.mask & change_rights(part) != 0
                 && !is_trusted(&grant.account.sid)
         })
@@ -155,15 +155,27 @@ pub(crate) fn plain(path: &Path) -> PathBuf {
 }
 
 /// What keeps the file at `path` from being changeable by administrators
-/// only: who else can change it or a folder above it, or that it is not on a
-/// fixed drive of this PC. `None` when nothing does.
+/// only: who else can change it or a folder above it, any reparse point
+/// (symlink or junction) along the way, or that it is not on a fixed drive of
+/// this PC. `None` when nothing does.
 ///
-/// `path` is checked as written and as it resolves, past links and
-/// junctions, since Windows follows them when it opens the file.
+/// `path` is checked as written and as it resolves; failing to resolve fails
+/// closed. Every component is opened without following reparse points so a
+/// user-owned junction cannot hide behind an admin-only target's permissions.
 pub fn admin_only_problem(path: &Path) -> Option<String> {
-    let mut ways = vec![path.to_path_buf()];
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        ways.push(plain(&resolved));
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => plain(&resolved),
+        Err(e) => {
+            return Some(format!("{} could not be resolved ({e})", path.display()));
+        }
+    };
+    let raw = plain(path);
+    let mut ways = vec![raw];
+    if !ways[0]
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&resolved.to_string_lossy())
+    {
+        ways.push(resolved);
     }
     for way in &ways {
         let chain = path_chain(way);
@@ -175,18 +187,24 @@ pub fn admin_only_problem(path: &Path) -> Option<String> {
                 way.display()
             ));
         }
-        for (item, part) in &chain {
-            let found = match permissions(item) {
-                Ok((owner, grants)) => who_else_can_change(*part, &owner, grants.as_deref()),
+        // Walk from drive root down to the file so an untrusted reparse point
+        // is rejected before anything beneath it is opened.
+        for (item, part) in chain.iter().rev() {
+            match inspect_component(item) {
+                Ok(ComponentInspection::ReparsePoint) => {
+                    return Some(format!("{} is a link or junction", item.display()));
+                }
+                Ok(ComponentInspection::Security(owner, grants)) => {
+                    if let Some(who) = who_else_can_change(*part, &owner, grants.as_deref()) {
+                        return Some(format!("{who} can change {}", item.display()));
+                    }
+                }
                 Err(e) => {
                     return Some(format!(
                         "the permissions of {} could not be read ({e})",
                         item.display()
                     ));
                 }
-            };
-            if let Some(who) = found {
-                return Some(format!("{who} can change {}", item.display()));
             }
         }
     }
@@ -299,23 +317,70 @@ fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
 }
 
-/// The owner of `path` and the entries of its permission list that allow
-/// something; `None` for a missing list.
+enum ComponentInspection {
+    ReparsePoint,
+    Security(Account, Option<Vec<Grant>>),
+}
+
+/// Inspect `path` without following reparse points on its final component:
+/// reject any reparse point (junction, symlink, mount point) and otherwise
+/// read the owner and DACL from the same non-following handle.
 #[cfg(windows)]
-fn permissions(path: &Path) -> Result<(Account, Option<Vec<Grant>>), String> {
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING, READ_CONTROL,
+    };
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 
     let name = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let handle = OwnedHandle(handle);
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(ComponentInspection::ReparsePoint);
+    }
+
     let mut owner: PSID = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let status = unsafe {
-        GetNamedSecurityInfoW(
-            name.as_ptr(),
+        GetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -330,7 +395,9 @@ fn permissions(path: &Path) -> Result<(Account, Option<Vec<Grant>>), String> {
     }
     let result = unsafe { read_descriptor(owner, dacl) };
     unsafe { LocalFree(descriptor) };
-    result.ok_or_else(|| "the permission list is not readable".to_string())
+    let (owner, grants) =
+        result.ok_or_else(|| "the permission list is not readable".to_string())?;
+    Ok(ComponentInspection::Security(owner, grants))
 }
 
 /// The account `owner` and the entries of the permission list `dacl` that
@@ -379,7 +446,7 @@ unsafe fn read_descriptor(
 }
 
 #[cfg(not(windows))]
-fn permissions(_path: &Path) -> Result<(Account, Option<Vec<Grant>>), String> {
+fn inspect_component(_path: &Path) -> Result<ComponentInspection, String> {
     Err("permissions are only read on Windows".to_string())
 }
 
@@ -741,5 +808,97 @@ mod tests {
         let problem = admin_only_problem(&file);
         let _ = std::fs::remove_file(&file);
         assert!(problem.is_some());
+    }
+
+    #[test]
+    fn inherit_only_write_grant_is_rejected_on_store_only() {
+        let (owner, mut grants) = program_files();
+        grants.push(Grant {
+            inherit_only: true,
+            ..grant(USERS, r"BUILTIN\Users", MODIFY)
+        });
+        assert_eq!(who_else_can_change(Part::Root, &owner, Some(&grants)), None);
+        assert_eq!(
+            who_else_can_change(Part::Folder, &owner, Some(&grants)),
+            None
+        );
+        assert_eq!(
+            who_else_can_change(Part::Store, &owner, Some(&grants)).as_deref(),
+            Some(r"BUILTIN\Users")
+        );
+    }
+
+    #[test]
+    fn missing_file_fails_closed_in_admin_only_problem() {
+        let missing =
+            std::env::temp_dir().join(format!("winmedic_acl_missing_{}.exe", std::process::id()));
+        let problem = admin_only_problem(&missing).expect("missing path must fail closed");
+        assert!(problem.contains("could not be resolved"), "{problem}");
+    }
+
+    /// A directory junction pointing to an admin-only folder (System32) must
+    /// be rejected by `admin_only_problem` instead of inheriting the target's
+    /// permissions through `GetNamedSecurityInfoW`.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_junction_to_an_admin_folder_is_rejected() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_acl_junction_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let junction = base.join("syslink");
+        let target = crate::utils::cmd::system_dir().unwrap_or(Path::new(r"C:\Windows\System32"));
+
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("cmd.exe did not start");
+        assert!(
+            made.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+
+        let inspected = inspect_component(&junction);
+        let problem = admin_only_problem(&junction.join("cmd.exe"));
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(
+            matches!(inspected, Ok(ComponentInspection::ReparsePoint)),
+            "junction must be flagged as a reparse point"
+        );
+        let problem = problem.expect("junction to System32 must be rejected");
+        assert!(
+            problem.contains("link or junction") || problem.contains("can change"),
+            "{problem}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_component_reads_system32_cmd_as_regular_file() {
+        let cmd = crate::utils::cmd::system_program("cmd.exe").expect("cmd.exe in System32");
+        let inspected = inspect_component(&cmd).expect("cmd.exe security descriptor is readable");
+        match inspected {
+            ComponentInspection::Security(owner, grants) => {
+                assert_eq!(
+                    who_else_can_change(Part::File, &owner, grants.as_deref()),
+                    None
+                );
+            }
+            ComponentInspection::ReparsePoint => panic!("cmd.exe must not be a reparse point"),
+        }
     }
 }

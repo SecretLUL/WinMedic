@@ -1,44 +1,35 @@
-#![allow(dead_code, unused_imports)]
-
 use crate::common;
 
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::File;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::channel;
 use tokio_util::sync::CancellationToken;
 
 use common::{
-    DISM_ANALYZE_CLEAN, DISM_ANALYZE_ENGLISH_RECLAIMABLE, DISM_ANALYZE_GERMAN_RECLAIMABLE,
-    GITHUB_RELEASE_NEWER_JSON, MockWindowsPaths, ProgrammableMockRunner, TempWorkspace,
-    sandboxed_cleaner,
+    DISM_ANALYZE_ENGLISH_RECLAIMABLE, DISM_ANALYZE_GERMAN_RECLAIMABLE, GITHUB_RELEASE_NEWER_JSON,
+    ProgrammableMockRunner, TempWorkspace, sandboxed_cleaner, sandboxed_cleaner_with_workspace,
+    sandboxed_engine_14,
 };
-use winmedic::app::{App, BackgroundEvent, ConfirmRequest, TAB_HOME, TAB_SETTINGS};
+use winmedic::app::{App, ConfirmRequest, TAB_SETTINGS};
 use winmedic::config::AppConfig;
 use winmedic::engine::exit_code;
 use winmedic::engine::issue::{Issue, RiskScore, Severity};
 use winmedic::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions, ScanEvent};
-use winmedic::modules::system_cleaner::{
-    SystemCleanerModule, clean_log_dir_files, clean_path_contents, scan_log_dir_files,
-    scan_path_recursive,
-};
-use winmedic::modules::{DiagnosticModule, ModuleConfig, Repaired, get_all_modules_with_runner};
-use winmedic::safety::audit::{AuditEntry, AuditLogger, MAX_LOG_FILE_BYTES};
-use winmedic::utils::cmd::{CmdOutput, CommandRunner};
-use winmedic::utils::updater::{UpdateInfo, check_for_update};
+use winmedic::modules::system_cleaner::{clean_log_dir_files, clean_path_contents};
+use winmedic::modules::{DiagnosticModule, Repaired};
+use winmedic::utils::cmd::CmdOutput;
+use winmedic::utils::updater::check_for_update;
 
 // ============================================================================
-// SCENARIO 1: Full System Scan & Dry-Run Triage across all 9 modules (F2–F12)
+// SCENARIO 1: Full System Scan & Dry-Run Triage across all 14 modules (F2–F12)
 // ============================================================================
 
 #[tokio::test]
 async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     let ws = TempWorkspace::new("scenario1_full_scan");
-    ws.populate_mock_windows_tree();
 
-    // Populate mock files
+    // Populate sandboxed files under CleanerPaths::rooted_at(ws.path())
     let f_wudo = ws.create_file(
         "Windows/SoftwareDistribution/DeliveryOptimization/chunk.dat",
         &[0x11; 50000],
@@ -58,8 +49,7 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     );
     runner.set_response("powershell.exe", CmdOutput::ok(""));
 
-    let config = AppConfig::default();
-    let engine = DiagnosticEngine::with_runner(&config, runner);
+    let engine = sandboxed_engine_14(&ws, runner.clone());
     let (tx, mut rx) = channel(100);
     let cancel = CancellationToken::new();
 
@@ -85,7 +75,7 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
         issue.is_selected = true;
     }
 
-    // 3. Dry-Run simulation
+    // 3. Dry-Run simulation against the same sandboxed engine (inert audit log & restore points)
     let (rep_tx, mut rep_rx) = channel(100);
     let rep_cancel = CancellationToken::new();
     let options = RepairOptions {
@@ -94,7 +84,7 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
         verbose_logging: false,
     };
 
-    let engine2 = DiagnosticEngine::new(&config);
+    let engine2 = sandboxed_engine_14(&ws, runner);
     let dry_run_handle = tokio::spawn(async move {
         let res = engine2
             .run_repairs(&mut issues, options, rep_tx, rep_cancel)
@@ -132,16 +122,16 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
 #[tokio::test]
 async fn test_scenario_2_selective_cleanup_browser_and_logs() {
     let ws = TempWorkspace::new("scenario2_selective");
-    let chrome_dir = ws.create_dir("ChromeCache");
-    let logs_dir = ws.create_dir("Logs");
-    ws.create_dir("Temp");
 
-    let f_chrome = ws.create_file("ChromeCache/data_0", &[0xAA; 10000]);
-    let f_log = ws.create_file("Logs/setup.log", &[0xBB; 20000]);
-    let f_temp = ws.create_file("Temp/preserve.tmp", &[0xCC; 50000]);
+    let f_chrome = ws.create_file(
+        "AppData/Local/Google/Chrome/User Data/Default/Cache/data_0",
+        &[0xAA; 10000],
+    );
+    let f_log = ws.create_file("Windows/Panther/setup.log", &[0xBB; 20000]);
+    let f_temp = ws.create_file("Windows/SystemTemp/preserve.tmp", &[0xCC; 50000]);
 
     // Setup issues representing the 3 categories
-    let mut issues = [
+    let mut issues = vec![
         Issue::new(
             "sys_clean_browser_cache",
             "system_cleaner",
@@ -185,12 +175,29 @@ async fn test_scenario_2_selective_cleanup_browser_and_logs() {
     issues[1].is_selected = true;
     issues[2].is_selected = false;
 
-    // Directly execute selective cleaning
-    let c1 = clean_path_contents(&chrome_dir);
-    let c2 = clean_log_dir_files(&logs_dir);
+    let runner = Arc::new(ProgrammableMockRunner::new());
+    let cleaner = sandboxed_cleaner_with_workspace(&ws, runner);
+    let engine = DiagnosticEngine::with_modules(vec![Arc::new(cleaner)]);
+    let (tx, mut rx) = channel(50);
+    let cancel = CancellationToken::new();
+    let options = RepairOptions {
+        create_vss: false,
+        dry_run: false,
+        verbose_logging: false,
+    };
 
-    assert_eq!(c1.deleted_files, 1);
-    assert_eq!(c2.deleted_files, 1);
+    let fix_handle = tokio::spawn(async move {
+        let res = engine.run_repairs(&mut issues, options, tx, cancel).await;
+        (issues, res)
+    });
+    while let Some(_evt) = rx.recv().await {}
+
+    let (repaired, (fixed, failed)) = fix_handle.await.unwrap();
+    assert_eq!(fixed, 2);
+    assert_eq!(failed, 0);
+    assert!(repaired[0].is_fixed);
+    assert!(repaired[1].is_fixed);
+    assert!(!repaired[2].is_fixed);
 
     assert!(!f_chrome.exists());
     assert!(!f_log.exists());
@@ -275,8 +282,11 @@ async fn test_scenario_4_disabled_update_check_workflow() {
 // SCENARIO 5: Locked File Resilience during Browser, Temp, and Log Cleaning (F5, F6, F10, F11)
 // ============================================================================
 
+#[cfg(windows)]
 #[test]
 fn test_scenario_5_locked_file_resilience() {
+    use std::os::windows::fs::OpenOptionsExt;
+
     let ws = TempWorkspace::new("scenario5_locked");
     let browser_dir = ws.create_dir("BrowserCache");
     let logs_dir = ws.create_dir("Logs");
@@ -286,22 +296,38 @@ fn test_scenario_5_locked_file_resilience() {
     let locked_log_file = ws.create_file("Logs/active_cbs.log", &[0x33; 8192]);
     let unlocked_log_file = ws.create_file("Logs/old_setup.log", &[0x44; 4096]);
 
-    // Acquire write locks on the designated locked files
-    let lock1 = File::options().write(true).open(&locked_browser_file);
-    let lock2 = File::options().write(true).open(&locked_log_file);
+    // Hold FILE_SHARE_NONE (share_mode(0)) so Windows refuses deletion of both locked files.
+    let lock1 = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&locked_browser_file)
+        .expect("failed to acquire exclusive lock on locked_cache.dat");
+    let lock2 = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&locked_log_file)
+        .expect("failed to acquire exclusive lock on active_cbs.log");
 
-    if lock1.is_ok() && lock2.is_ok() {
-        let b_clean = clean_path_contents(&browser_dir);
-        let l_clean = clean_log_dir_files(&logs_dir);
+    let b_clean = clean_path_contents(&browser_dir);
+    let l_clean = clean_log_dir_files(&logs_dir);
 
-        // Verify unlocked files were cleaned safely without errors
-        assert!(!unlocked_browser_file.exists());
-        assert!(!unlocked_log_file.exists());
+    drop(lock1);
+    drop(lock2);
 
-        // Verify stats record freed bytes
-        assert!(b_clean.freed_bytes >= 2048);
-        assert!(l_clean.freed_bytes >= 4096);
-    }
+    // Unlocked files are deleted; locked files survive.
+    assert!(!unlocked_browser_file.exists());
+    assert!(locked_browser_file.exists());
+    assert!(!unlocked_log_file.exists());
+    assert!(locked_log_file.exists());
+
+    // Exact byte and lock accounting: clean_path_contents counts skipped_locked;
+    // clean_log_dir_files probes deletability upfront and leaves held logs untouched.
+    assert_eq!(b_clean.deleted_files, 1);
+    assert_eq!(b_clean.skipped_locked, 1);
+    assert_eq!(b_clean.freed_bytes, 2048);
+
+    assert_eq!(l_clean.deleted_files, 1);
+    assert_eq!(l_clean.freed_bytes, 4096);
 }
 
 // ============================================================================
