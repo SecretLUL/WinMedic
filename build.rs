@@ -1,7 +1,19 @@
-#[cfg(windows)]
 fn main() {
-    println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+
+    slint_build::compile_with_config(
+        "ui/app.slint",
+        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
+    )
+    .expect("Failed to compile Slint UI (ui/app.slint)");
+
+    #[cfg(windows)]
+    compile_windows_resources();
+}
+
+#[cfg(windows)]
+fn compile_windows_resources() {
+    println!("cargo:rerun-if-changed=assets/icon.ico");
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/icon.ico");
@@ -30,6 +42,3 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=winmedic=/DEPENDENTLOADFLAG:0x800");
     }
 }
-
-#[cfg(not(windows))]
-fn main() {}

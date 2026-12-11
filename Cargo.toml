@@ -3,15 +3,14 @@ name = "winmedic"
 version = "0.19.0"
 edition = "2024"
 # Verified against the locked dependency tree: edition 2024 itself needs 1.85,
-# but egui/eframe raises the floor to 1.95. CI enforces this exact version in
-# the `msrv` job so the two can never drift apart.
+# and CI enforces this exact MSRV in the `msrv` job so the two never drift apart.
 rust-version = "1.95"
 build = "build.rs"
 authors = ["Ammar <https://github.com/SecretLUL>"]
 description = "High-performance Windows Self-Healing & Diagnostic GUI in Rust"
 readme = "README.md"
 license = "GPL-3.0-only"
-keywords = ["windows", "diagnostics", "repair", "gui", "egui"]
+keywords = ["windows", "diagnostics", "repair", "gui", "slint"]
 categories = ["gui", "system-administration"]
 
 [lib]
@@ -51,14 +50,17 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -66,35 +68,23 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# The desktop front end. Default features are off because most of them are for
-# platforms WinMedic does not target: `wayland` and `x11` are Linux display
-# servers, `web_screen_reader` is for the wasm build. What is left is the wgpu
-# renderer without the graphics APIs it brings by default (`wgpu` below picks
-# one), the bundled fonts, AccessKit for screen readers, `persistence` so the
-# window comes back where the user left it, and `clipboard`: without it egui
-# copies into a clipboard of its own that no other program can paste from.
-eframe = { version = "0.37", default-features = false, features = [
-    "accesskit",
-    "clipboard",
-    "default_fonts",
-    "persistence",
-    "wgpu_no_default_features",
+# The desktop front end: Slint pinned to 1.19.1 (GPL-3.0-only) with the winit
+# backend and pure-CPU software renderer so WinMedic never depends on fragile
+# GPU drivers or Direct3D 12/Vulkan runtime libraries.
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "accessibility",
+    "raw-window-handle-06",
 ] }
-# The one graphics API the window draws with: Direct3D 12, which every Windows
-# 10 and 11 has, together with WARP, its software renderer for a PC whose
-# graphics driver offers none (see `gui::renderer`). Here only to switch that
-# backend on, so it must be the wgpu eframe uses: raise the two together. A
-# test fails when they part.
-wgpu = { version = "30", default-features = false, features = ["dx12"] }
-# Waits for wgpu's adapters and the window's device, which `gui::renderer`
-# makes before the window opens: the crate eframe waits for them with.
-pollster = "1"
-# The window's handle, which its taskbar button is addressed by
-# (`gui::taskbar`). eframe hands it out through this crate's trait without
-# re-exporting it; the crate is in the tree already, through eframe.
+# The window's handle, which its taskbar button (`gui::taskbar`) and Windows
+# title bar / geometry helpers (`gui::window`) address via Win32 HWND.
 raw-window-handle = "0.6"
 
 [build-dependencies]
+slint-build = "=1.19.1"
 winresource = "0.1"
 
 [profile.dev]
@@ -118,4 +108,5 @@ panic = "unwind"
 debug = "line-tables-only"
 
 [dev-dependencies]
-egui_kittest = "0.37.0"
+i-slint-backend-testing = "=1.19.1"
+png = "0.17"
