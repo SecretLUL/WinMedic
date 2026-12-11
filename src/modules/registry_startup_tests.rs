@@ -80,13 +80,15 @@ async fn an_entry_whose_program_is_gone_is_found() {
 #[tokio::test]
 async fn colliding_slugs_get_distinct_issue_ids_and_backup_step_follows_config() {
     let mock = MockCommandRunner::new();
-    mock.add_response(
-        "HKLM",
-        CmdOutput::ok(run_key_plus(&[
-            ("My Tool", r"C:\WinMedic-no-such-dir\a.exe"),
-            ("My_Tool", r"C:\WinMedic-no-such-dir\b.exe"),
-        ])),
+    // Standalone Run key with only synthetic entries so the count does not
+    // depend on host-installed software referenced by the captured fixture.
+    let synthetic_run_key = concat!(
+        "\r\n",
+        "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n",
+        "    My Tool    REG_SZ    C:\\WinMedic-no-such-dir\\a.exe\r\n",
+        "    My_Tool    REG_SZ    C:\\WinMedic-no-such-dir\\b.exe\r\n",
     );
+    mock.add_response("HKLM", CmdOutput::ok(synthetic_run_key));
     mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
 
     let config = ModuleConfig {
