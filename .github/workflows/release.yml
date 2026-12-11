@@ -135,23 +135,19 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  release:
-    name: Build & Publish Windows Release
-    # The notes come first, and a release goes on without them.
-    needs: notes
-    if: ${{ !cancelled() }}
+  # Runs in parallel with `notes` so the Windows build does not wait ~2 minutes
+  # for Gemini to finish writing release notes before compiling. `GEMINI_API_KEY`
+  # stays isolated in `notes` and is never exposed to Cargo build scripts.
+  build:
+    name: Build Windows Release
     runs-on: windows-latest
     permissions:
       contents: write
-      pull-requests: write
       # To read whether CI passed on the commit being released.
       actions: read
-    # Read by the `winget` job below (and by `prune`, `virustotal` and `chocolatey`),
-    # which needs to know both which version
-    # shipped and whether it actually reached the releases page.
     outputs:
       tag: ${{ steps.v.outputs.tag }}
-      published: ${{ steps.published.outputs.published }}
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -429,6 +425,18 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+      # Hand the built binary and checksum to the fast Linux publish job, which
+      # waits for both this build and Gemini's release notes.
+      - name: Hand the binary to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets
+          path: |
+            target/release/winmedic-${{ steps.v.outputs.tag }}.exe
+            target/release/winmedic-${{ steps.v.outputs.tag }}.exe.sha256
+          if-no-files-found: error
+          retention-days: 1
+
       # Pushed only once the binary has been built and vetted, so a failed build
       # does not leave a tag behind that nothing was ever released under.
       #
@@ -441,6 +449,34 @@ jobs:
         env:
           TAG: ${{ steps.v.outputs.tag }}
         run: git push origin "refs/tags/$env:TAG"
+
+  # Runs on Ubuntu once the Windows build has finished (and after `notes`, which
+  # runs in parallel with the build and usually finishes first). A failure in
+  # `notes` does not stop publishing: `if` requires only `build` to succeed.
+  release:
+    name: Publish Windows Release
+    needs: [build, notes]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    # Read by the `winget` job below (and by `prune`, `virustotal` and `chocolatey`),
+    # which needs to know both which version
+    # shipped and whether it actually reached the releases page.
+    outputs:
+      tag: ${{ needs.build.outputs.tag }}
+      published: ${{ steps.published.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the built release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-assets
+          path: release-assets
 
       # Downloaded this late so the file is not in the tree while the bump is
       # committed and the binary built.
@@ -459,7 +495,7 @@ jobs:
         id: notes
         shell: pwsh
         env:
-          TAG: ${{ steps.v.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           $path = "docs/release-notes/$env:TAG.md"
           $written = 'generated-notes/release-notes.md'
@@ -484,14 +520,14 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
-          tag_name: ${{ steps.v.outputs.tag }}
-          name: ${{ steps.v.outputs.tag }}
-          prerelease: ${{ contains(steps.v.outputs.tag, '-') }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: ${{ needs.build.outputs.tag }}
+          prerelease: ${{ contains(needs.build.outputs.tag, '-') }}
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: ${{ steps.notes.outputs.generate }}
           files: |
-            target/release/winmedic-*.exe
-            target/release/winmedic-*.exe.sha256
+            release-assets/winmedic-*.exe
+            release-assets/winmedic-*.exe.sha256
         env:
           # Kept on GITHUB_TOKEN even when RELEASE_TOKEN exists: a release
           # published by a PAT would re-fire the `release: published` trigger
@@ -556,7 +592,7 @@ jobs:
         shell: pwsh
         env:
           BRANCH: ${{ github.ref_name }}
-          TAG: ${{ steps.v.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -566,7 +602,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
 
           $head    = "release/$env:TAG"
-          $commit  = git rev-parse HEAD
           $prUrl   = ''
           $reasons = @()
 
@@ -590,12 +625,20 @@ jobs:
             $reasons += 'No RELEASE_TOKEN secret is set, so the direct push can only succeed while the branch is unprotected.'
           }
 
-          git @auth push $remote "HEAD:refs/heads/$env:BRANCH"
+          # The bump commit was created and tagged by the `build` job.
+          git @auth fetch $remote "+refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Could not fetch tag $env:TAG to update $env:BRANCH."
+            exit 1
+          }
+          $commit = (git rev-parse "refs/tags/$($env:TAG)^{commit}").Trim()
+
+          git @auth push $remote "${commit}:refs/heads/$env:BRANCH"
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::warning::Branch protection rejected the push to $env:BRANCH. Falling back to a pull request, which will leave this step red until it is merged."
             $reasons += "The direct push to $env:BRANCH was rejected."
 
-            git @auth push --force $remote "HEAD:refs/heads/$head"
+            git @auth push --force $remote "${commit}:refs/heads/$head"
             if ($LASTEXITCODE -ne 0) {
               $reasons += "The fallback branch $head could not be pushed either, so the bump exists only inside this run."
             } else {
@@ -688,7 +731,7 @@ jobs:
   winget:
     name: Publish to WinGet
     needs: release
-    if: ${{ always() && needs.release.outputs.published == 'true' }}
+    if: ${{ always() && needs.release.outputs.published == 'true' && !contains(needs.release.outputs.tag, '-') }}
     uses: ./.github/workflows/winget.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
@@ -760,7 +803,7 @@ jobs:
   chocolatey:
     name: Publish to Chocolatey
     needs: [release, virustotal]
-    if: ${{ always() && needs.release.outputs.published == 'true' && needs.virustotal.result == 'success' }}
+    if: ${{ always() && needs.release.outputs.published == 'true' && !contains(needs.release.outputs.tag, '-') && needs.virustotal.result == 'success' }}
     uses: ./.github/workflows/chocolatey.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
