@@ -120,9 +120,10 @@ only for this:
   click *Yes, share*, and **Settings → General** switches it on or off at any
   time. With it on, the window sends a short report after each scan and each
   repair: the WinMedic version, the Windows build number, Easy or Advanced
-  mode, how long the scan took, the health score, and for each check only
-  numbers (found, repaired, failed), with the time and a random number that
-  is new at every start. Never names of devices, files or folders, your user
+  mode, how long the scan or repair took, the health score, which check took
+  longest, and for each check only counts (found, unchecked, repaired, failed,
+  cancelled) plus built-in repair and error categories, with the time and a
+  random number that is new at every start. Never names of devices, files or folders, your user
   or computer name, the text of a finding, or a number that stays the same
   from one start to the next. *Show what is sent* shows a report before
   anything goes out, and every report that was sent is also written to

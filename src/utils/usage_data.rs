@@ -60,6 +60,175 @@ pub struct Report {
     props: Map<String, Value>,
 }
 
+/// Counts for a single diagnostic check in a repair run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckRepairCounts {
+    pub repaired: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+}
+
+/// Inputs for a completed [`Report::scan`].
+///
+/// Every check name here must come from WinMedic's own allowlist of compiled
+/// module IDs (or `"other"`), never from PC-specific text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSummary<'a> {
+    pub advanced: bool,
+    pub seconds: u64,
+    pub health: u8,
+    pub found: &'a [&'a str],
+    pub failed_checks: &'a [&'a str],
+    pub not_checked: &'a [&'a str],
+    pub slowest_check: Option<(&'a str, u64)>,
+}
+
+/// Inputs for a finished or cancelled [`Report::repair`].
+///
+/// Every check name, fix kind and failure reason must come from WinMedic's
+/// static allowlists ([`fix_kind`], [`failure_reason_kind`]), never free text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairSummary {
+    pub advanced: bool,
+    pub seconds: u64,
+    pub selected: u64,
+    pub remaining: u64,
+    pub vss_seconds: Option<u64>,
+    pub vss_failed: bool,
+    pub by_check: BTreeMap<String, CheckRepairCounts>,
+    pub slowest: Option<(String, &'static str, u64)>,
+    pub failed_fix: Option<(&'static str, &'static str)>,
+    pub cancelled_fix: Option<&'static str>,
+}
+
+/// Map a finding's id onto a static lowercase token from WinMedic's own source,
+/// stripping any PC-specific suffix (device ID, task name, drive letter,
+/// registry value name). Unknown or edited IDs become `"other"`.
+pub fn fix_kind(issue_id: &str) -> &'static str {
+    match issue_id {
+        // system_cleaner
+        "sys_clean_winsxs" => "sys_clean_winsxs",
+        "sys_clean_delivery_optimization" => "sys_clean_delivery_optimization",
+        "sys_clean_browser_cache" => "sys_clean_browser_cache",
+        "sys_clean_setup_logs" => "sys_clean_setup_logs",
+        "sys_clean_error_reporting" => "sys_clean_error_reporting",
+        "sys_clean_shader_certs" => "sys_clean_shader_certs",
+        "sys_clean_recycle_bin" => "sys_clean_recycle_bin",
+        "sys_clean_system_temp" => "sys_clean_system_temp",
+        // system_integrity
+        "sys_dism_corrupt" => "sys_dism_corrupt",
+        "sys_dism_unrepairable" => "sys_dism_unrepairable",
+        "sys_sfc_corrupt" => "sys_sfc_corrupt",
+        "sys_vss_disabled" => "sys_vss_disabled",
+        "sys_winre_disabled" => "sys_winre_disabled",
+        "sys_wmi_broken" => "sys_wmi_broken",
+        "sys_appx_broken" => "sys_appx_broken",
+        "sys_appx_offline" => "sys_appx_offline",
+        // windows_updates
+        "wu_reboot_pending" => "wu_reboot_pending",
+        "wu_update_reset" => "wu_update_reset",
+        "wu_failed_component_store" => "wu_failed_component_store",
+        "wu_failed_disk_full" => "wu_failed_disk_full",
+        "wu_failed_connection" => "wu_failed_connection",
+        "wu_failed_clock" => "wu_failed_clock",
+        "wu_failed_service" => "wu_failed_service",
+        "wu_cache_bloat" => "wu_cache_bloat",
+        // network
+        "net_dns_failure" => "net_dns_failure",
+        "net_offline_warning" => "net_offline_warning",
+        "net_proxy_active" => "net_proxy_active",
+        "net_winhttp_proxy_dead" => "net_winhttp_proxy_dead",
+        "net_winsock_corrupt" => "net_winsock_corrupt",
+        // devices
+        "dev_print_queue_stuck" => "dev_print_queue_stuck",
+        "dev_wu_drivers_excluded" => "dev_wu_drivers_excluded",
+        // storage
+        "storage_disk_errors" => "storage_disk_errors",
+        "storage_dirty_bit" => "storage_dirty_bit",
+        "storage_temp_bloat" => "storage_temp_bloat",
+        "storage_icon_cache_bloated" => "storage_icon_cache_bloated",
+        // page_file
+        "pagefile_disabled" => "pagefile_disabled",
+        // tweaks
+        "tweak_hosts_blocks_windows" => "tweak_hosts_blocks_windows",
+        "tweak_svchost_split_threshold" => "tweak_svchost_split_threshold",
+        "tweak_policy_wsus" => "tweak_policy_wsus",
+        "tweak_policy_wu_blocked" => "tweak_policy_wu_blocked",
+        "tweak_policy_no_auto_update" => "tweak_policy_no_auto_update",
+        "tweak_policy_store_off" => "tweak_policy_store_off",
+        // clock_restart
+        "clock_offset" => "clock_offset",
+        "restart_overdue" => "restart_overdue",
+        // crash_analysis
+        "crash_stale_dumps" => "crash_stale_dumps",
+        "crash_video_tdr" => "crash_video_tdr",
+        "crash_memory_bugcheck" => "crash_memory_bugcheck",
+        "crash_bugcheck_history" => "crash_bugcheck_history",
+        "crash_unexpected_shutdown" => "crash_unexpected_shutdown",
+        "crash_what_changed" => "crash_what_changed",
+        // event_log & whea_logger
+        "evt_memory_test_failed" => "evt_memory_test_failed",
+        "whea_cpu_cache_error" => "whea_cpu_cache_error",
+        "whea_pcie_bus_error" => "whea_pcie_bus_error",
+        "whea_memory_error" => "whea_memory_error",
+        "whea_storage_platform_error" => "whea_storage_platform_error",
+        // Dynamic-suffix finding IDs: map strictly by built-in prefix.
+        id if id.starts_with("sys_feature_rolled_back_") => "sys_feature_rolled_back",
+        id if id.starts_with("wu_svc_disabled_") => "wu_svc_disabled",
+        id if id.starts_with("net_no_dhcp_") => "net_no_dhcp",
+        id if id.starts_with("net_adapter_disabled_") => "net_adapter_disabled",
+        id if id.starts_with("net_static_dns_dead_") => "net_static_dns_dead",
+        id if id.starts_with("dev_no_driver_") => "dev_no_driver",
+        id if id.starts_with("dev_failed_") => "dev_failed",
+        id if id.starts_with("dev_cannot_start_") => "dev_cannot_start",
+        id if id.starts_with("dev_opengl_") => "dev_opengl",
+        id if id.starts_with("sched_orphaned_") => "sched_orphaned",
+        id if id.starts_with("sched_failing_") => "sched_failing",
+        id if id.starts_with("sched_reenable_") => "sched_reenable",
+        id if id.starts_with("reg_orphaned_hkcu_") => "reg_orphaned_hkcu",
+        id if id.starts_with("reg_orphaned_hklm_") => "reg_orphaned_hklm",
+        id if id.starts_with("storage_smart_warning_") => "storage_smart_warning",
+        id if id.starts_with("pagefile_low_space_") => "pagefile_low_space",
+        id if id.starts_with("pagefile_fixed_size_") => "pagefile_fixed_size",
+        id if id.starts_with("tweak_svc_") => "tweak_svc",
+        id if id.starts_with("tweak_dev_") => "tweak_dev",
+        id if id.starts_with("tweak_chain_") => "tweak_chain",
+        id if id.starts_with("tweak_driver_off_") => "tweak_driver_off",
+        id if id.starts_with("crash_shellext_") => "crash_shellext",
+        _ => "other",
+    }
+}
+
+/// Classify a repair error message into a small, static category word.
+/// The raw error text stays on the PC.
+pub fn failure_reason_kind(error: &str) -> &'static str {
+    if crate::utils::cmd::is_timeout(error) {
+        return "timeout";
+    }
+    let lower = error.to_ascii_lowercase();
+    if error.contains("os error 740") || error.contains("ELEVATION_REQUIRED") {
+        "elevation_required"
+    } else if error.contains("os error 5")
+        || error.contains("ACCESS_DENIED")
+        || lower.contains("access is denied")
+        || lower.contains("access denied")
+    {
+        "access_denied"
+    } else if lower.contains("all locked") || lower.contains("still in use") {
+        "locked_files"
+    } else if lower.contains("stopped unexpectedly") {
+        "panic"
+    } else if lower.contains("dism") {
+        "dism_error"
+    } else if lower.contains("sfc") {
+        "sfc_error"
+    } else if lower.contains("restore point") {
+        "restore_point_missing"
+    } else {
+        "other"
+    }
+}
+
 /// Easy or Advanced mode, as a report names it.
 fn mode(advanced: bool) -> &'static str {
     if advanced { "advanced" } else { "easy" }
@@ -68,30 +237,39 @@ fn mode(advanced: bool) -> &'static str {
 impl Report {
     /// A scan that ran to its end.
     ///
-    /// `found` is the check (the module's id, such as `network`) of every
-    /// finding, `failed_checks` the checks that could not run. A check's id
-    /// is a word from WinMedic's own source and names nothing on the PC.
-    pub fn scan(
-        advanced: bool,
-        seconds: u64,
-        health: u8,
-        found: &[&str],
-        failed_checks: &[&str],
-    ) -> Self {
+    /// `summary.found` is the check (the module's id, such as `network`) of
+    /// every finding, `summary.failed_checks` the checks that could not run,
+    /// `summary.not_checked` the checks that skipped a sub-check, and
+    /// `summary.slowest_check` the check that took the longest.
+    pub fn scan(summary: &ScanSummary<'_>) -> Self {
         let mut props = Map::new();
-        props.insert("mode".into(), mode(advanced).into());
-        props.insert("seconds".into(), seconds.into());
-        props.insert("health".into(), health.into());
-        props.insert("findings".into(), found.len().into());
+        props.insert("mode".into(), mode(summary.advanced).into());
+        props.insert("seconds".into(), summary.seconds.into());
+        props.insert("health".into(), summary.health.into());
+        props.insert("findings".into(), summary.found.len().into());
         let mut by_check: BTreeMap<&str, u64> = BTreeMap::new();
-        for check in found {
+        for check in summary.found {
             *by_check.entry(check).or_default() += 1;
         }
         for (check, count) in by_check {
             props.insert(format!("found_{check}"), count.into());
         }
-        for check in failed_checks {
+        for check in summary.failed_checks {
             props.insert(format!("check_failed_{check}"), 1.into());
+        }
+        if !summary.not_checked.is_empty() {
+            props.insert("not_checked".into(), summary.not_checked.len().into());
+            let mut unchecked_by_check: BTreeMap<&str, u64> = BTreeMap::new();
+            for check in summary.not_checked {
+                *unchecked_by_check.entry(check).or_default() += 1;
+            }
+            for (check, count) in unchecked_by_check {
+                props.insert(format!("not_checked_{check}"), count.into());
+            }
+        }
+        if let Some((check, secs)) = summary.slowest_check {
+            props.insert("slowest_check".into(), check.into());
+            props.insert("slowest_seconds".into(), secs.into());
         }
         Self {
             event: "scan",
@@ -99,21 +277,54 @@ impl Report {
         }
     }
 
-    /// A repair run that ended, with what it repaired and what failed for
-    /// each check: `(repaired, failed)`.
-    pub fn repair(advanced: bool, by_check: &BTreeMap<String, (u64, u64)>) -> Self {
+    /// A repair run that ended (completed, cancelled, or stopped on VSS), with
+    /// per-check counts, duration, slowest step, and static fix/failure kinds.
+    pub fn repair(summary: &RepairSummary) -> Self {
         let mut props = Map::new();
-        props.insert("mode".into(), mode(advanced).into());
-        let total = |pick: fn(&(u64, u64)) -> u64| by_check.values().map(pick).sum::<u64>();
-        props.insert("repaired".into(), total(|counts| counts.0).into());
-        props.insert("failed".into(), total(|counts| counts.1).into());
-        for (check, (repaired, failed)) in by_check {
-            if *repaired > 0 {
-                props.insert(format!("repaired_{check}"), (*repaired).into());
+        props.insert("mode".into(), mode(summary.advanced).into());
+        props.insert("seconds".into(), summary.seconds.into());
+        if summary.selected > 0 {
+            props.insert("selected".into(), summary.selected.into());
+        }
+        let repaired: u64 = summary.by_check.values().map(|c| c.repaired).sum();
+        let failed: u64 = summary.by_check.values().map(|c| c.failed).sum();
+        let cancelled: u64 = summary.by_check.values().map(|c| c.cancelled).sum();
+        props.insert("repaired".into(), repaired.into());
+        props.insert("failed".into(), failed.into());
+        if cancelled > 0 {
+            props.insert("cancelled".into(), cancelled.into());
+        }
+        if summary.remaining > 0 {
+            props.insert("remaining".into(), summary.remaining.into());
+        }
+        if let Some(secs) = summary.vss_seconds {
+            props.insert("vss_seconds".into(), secs.into());
+        }
+        if summary.vss_failed {
+            props.insert("vss_failed".into(), 1.into());
+        }
+        for (check, counts) in &summary.by_check {
+            if counts.repaired > 0 {
+                props.insert(format!("repaired_{check}"), counts.repaired.into());
             }
-            if *failed > 0 {
-                props.insert(format!("repair_failed_{check}"), (*failed).into());
+            if counts.failed > 0 {
+                props.insert(format!("repair_failed_{check}"), counts.failed.into());
             }
+            if counts.cancelled > 0 {
+                props.insert(format!("repair_cancelled_{check}"), counts.cancelled.into());
+            }
+        }
+        if let Some((check, fix, secs)) = &summary.slowest {
+            props.insert("slowest_check".into(), check.clone().into());
+            props.insert("slowest_fix".into(), (*fix).into());
+            props.insert("slowest_seconds".into(), (*secs).into());
+        }
+        if let Some((fix, reason)) = summary.failed_fix {
+            props.insert("failed_fix".into(), fix.into());
+            props.insert("failed_reason".into(), reason.into());
+        }
+        if let Some(fix) = summary.cancelled_fix {
+            props.insert("cancelled_fix".into(), fix.into());
         }
         Self {
             event: "repair",
@@ -301,13 +512,15 @@ mod tests {
     }
 
     fn scan() -> Report {
-        Report::scan(
-            false,
-            74,
-            60,
-            &["network", "network", "system_cleaner"],
-            &["system_integrity"],
-        )
+        Report::scan(&ScanSummary {
+            advanced: false,
+            seconds: 74,
+            health: 60,
+            found: &["network", "network", "system_cleaner"],
+            failed_checks: &["system_integrity"],
+            not_checked: &["system_cleaner"],
+            slowest_check: Some(("system_cleaner", 71)),
+        })
     }
 
     /// What the window promises under "Where it goes" names everyone who
@@ -363,6 +576,10 @@ mod tests {
                     "found_network": 2,
                     "found_system_cleaner": 1,
                     "check_failed_system_integrity": 1,
+                    "not_checked": 1,
+                    "not_checked_system_cleaner": 1,
+                    "slowest_check": "system_cleaner",
+                    "slowest_seconds": 71,
                 },
             }])
         );
@@ -371,21 +588,101 @@ mod tests {
     #[test]
     fn a_repair_report_counts_per_check_and_leaves_zeros_out() {
         let mut by_check = BTreeMap::new();
-        by_check.insert("network".to_string(), (2, 0));
-        by_check.insert("system_integrity".to_string(), (0, 1));
-        let sent = Report::repair(true, &by_check).json("1", noon(), "unknown");
+        by_check.insert(
+            "network".to_string(),
+            CheckRepairCounts {
+                repaired: 2,
+                failed: 0,
+                cancelled: 0,
+            },
+        );
+        by_check.insert(
+            "system_integrity".to_string(),
+            CheckRepairCounts {
+                repaired: 0,
+                failed: 1,
+                cancelled: 0,
+            },
+        );
+        by_check.insert(
+            "system_cleaner".to_string(),
+            CheckRepairCounts {
+                repaired: 0,
+                failed: 0,
+                cancelled: 1,
+            },
+        );
+        let summary = RepairSummary {
+            advanced: true,
+            seconds: 512,
+            selected: 4,
+            remaining: 0,
+            vss_seconds: Some(18),
+            vss_failed: false,
+            by_check,
+            slowest: Some(("system_cleaner".to_string(), "sys_clean_winsxs", 488)),
+            failed_fix: Some(("sys_dism_corrupt", "timeout")),
+            cancelled_fix: Some("sys_clean_winsxs"),
+        };
+        let sent = Report::repair(&summary).json("1", noon(), "unknown");
         assert_eq!(
             sent[0]["props"],
             json!({
                 "mode": "advanced",
+                "seconds": 512,
+                "selected": 4,
                 "repaired": 2,
                 "failed": 1,
+                "cancelled": 1,
+                "vss_seconds": 18,
                 "repaired_network": 2,
                 "repair_failed_system_integrity": 1,
+                "repair_cancelled_system_cleaner": 1,
+                "slowest_check": "system_cleaner",
+                "slowest_fix": "sys_clean_winsxs",
+                "slowest_seconds": 488,
+                "failed_fix": "sys_dism_corrupt",
+                "failed_reason": "timeout",
+                "cancelled_fix": "sys_clean_winsxs",
             })
         );
         assert_eq!(sent[0]["eventName"], "repair");
         assert_eq!(sent[0]["systemProps"]["osVersion"], "unknown");
+    }
+
+    #[test]
+    fn fix_kind_and_failure_reason_strip_all_pc_specific_text() {
+        assert_eq!(fix_kind("sys_clean_winsxs"), "sys_clean_winsxs");
+        assert_eq!(fix_kind(r"dev_no_driver_USB\VID_046D_Bob"), "dev_no_driver");
+        assert_eq!(fix_kind("sched_failing_bobs_backup_1234"), "sched_failing");
+        assert_eq!(
+            fix_kind("reg_orphaned_hkcu_secret_app_abcd"),
+            "reg_orphaned_hkcu"
+        );
+        assert_eq!(fix_kind("C:\\Users\\Bob\\custom"), "other");
+
+        assert_eq!(
+            failure_reason_kind("Command 'dism.exe' timed out after 900s"),
+            "timeout"
+        );
+        assert_eq!(
+            failure_reason_kind("Failed to spawn: Access is denied (os error 5)"),
+            "access_denied"
+        );
+        assert_eq!(
+            failure_reason_kind(
+                "Browser caches failed: none of the 5 files could be removed (all locked, 12 MB still in use)"
+            ),
+            "locked_files"
+        );
+        assert_eq!(
+            failure_reason_kind("DISM error during StartComponentCleanup: 0x800f081f"),
+            "dism_error"
+        );
+        assert_eq!(
+            failure_reason_kind("Something naming C:\\Users\\Bob\\file.txt"),
+            "other"
+        );
     }
 
     /// The edition and the release ("Pro 25H2") stay on the PC.

@@ -1495,3 +1495,220 @@ async fn restore_point_missing_does_not_overwrite_open_confirm_or_clobber_restar
     app.process_background_events();
     assert!(app.should_quit);
 }
+
+#[tokio::test]
+async fn a_fix_substep_resets_percentage_and_updates_title() {
+    let (mut app, tx) = repairing_app(2);
+    app.repair.fixed_count = 1;
+    tx.send(RepairEvent::FixStarted {
+        issue_id: "sys_clean_winsxs".to_string(),
+        title: "WinSxS component store cleanup recommended (2 reclaimable packages)".to_string(),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::FixOutput {
+        issue_id: "sys_clean_winsxs".to_string(),
+        line: "[==========================100.0%==========================]".to_string(),
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(app.repair.step_percent, Some(100.0));
+    assert_eq!(app.repair_fraction(), 1.0);
+
+    // Moving into post-cleanup verification updates the title and clears the stale 100%.
+    tx.send(RepairEvent::FixStep {
+        issue_id: "sys_clean_winsxs".to_string(),
+        step: "Verifying WinSxS component store after cleanup (DISM)...".to_string(),
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(
+        app.repair.current_fix_title,
+        "Verifying WinSxS component store after cleanup (DISM)..."
+    );
+    assert_eq!(app.repair.step_percent, None);
+    assert!(app.repair_fraction() < 1.0);
+
+    tx.send(RepairEvent::FixOutput {
+        issue_id: "sys_clean_winsxs".to_string(),
+        line: "[=========                  42.0%                          ]".to_string(),
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(app.repair.step_percent, Some(42.0));
+}
+
+#[tokio::test]
+async fn a_cancelled_repair_is_reported_as_cancelled_not_failed() {
+    use crate::engine::issue::{RiskScore, Severity};
+
+    let (mut app, tx) = repairing_app(5);
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.config.share_usage_data = true;
+    app.repair.started_at = Some(std::time::Instant::now());
+    app.issues = vec![
+        Issue::new(
+            "sched_failing_bobs_task_1234",
+            "scheduled_tasks",
+            "Task",
+            "Scheduled Tasks",
+            Severity::Warning,
+            RiskScore::Medium,
+            "",
+            "",
+            "",
+            vec![],
+        ),
+        Issue::new(
+            "sys_dism_corrupt",
+            "system_integrity",
+            "DISM",
+            "System Integrity",
+            Severity::Critical,
+            RiskScore::Medium,
+            "",
+            "",
+            "",
+            vec![],
+        ),
+        Issue::new(
+            "sys_clean_winsxs",
+            "system_cleaner",
+            "WinSxS",
+            "System & Cache Cleaner",
+            Severity::Warning,
+            RiskScore::Medium,
+            "",
+            "",
+            "",
+            vec![],
+        ),
+    ];
+
+    tx.send(RepairEvent::FixStarted {
+        issue_id: "sched_failing_bobs_task_1234".to_string(),
+        title: "Task".to_string(),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::FixFinished {
+        issue_id: "sched_failing_bobs_task_1234".to_string(),
+        result: Ok(Repaired::Changed("disabled".to_string())),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::FixStarted {
+        issue_id: "sys_dism_corrupt".to_string(),
+        title: "DISM".to_string(),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::FixFinished {
+        issue_id: "sys_dism_corrupt".to_string(),
+        result: Err("Command 'dism.exe' timed out after 3600s".to_string()),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::FixStarted {
+        issue_id: "sys_clean_winsxs".to_string(),
+        title: "WinSxS".to_string(),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::FixCancelled {
+        issue_id: "sys_clean_winsxs".to_string(),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::RepairsCancelled {
+        fixed_count: 1,
+        failed_count: 1,
+        remaining: 2,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+
+    let sent = app.usage.last_report.expect("repair report sent");
+    assert!(!sent.contains("bobs_task"), "no PC text in report: {sent}");
+    let json: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    let props = &json[0]["props"];
+    assert_eq!(props["repaired"], 1);
+    assert_eq!(props["failed"], 1);
+    assert_eq!(props["cancelled"], 1);
+    assert_eq!(props["remaining"], 2);
+    assert_eq!(props["selected"], 5);
+    assert_eq!(props["repaired_scheduled_tasks"], 1);
+    assert_eq!(props["repair_failed_system_integrity"], 1);
+    assert_eq!(props["repair_cancelled_system_cleaner"], 1);
+    assert!(props.get("repair_failed_system_cleaner").is_none());
+    assert_eq!(props["failed_fix"], "sys_dism_corrupt");
+    assert_eq!(props["failed_reason"], "timeout");
+    assert_eq!(props["cancelled_fix"], "sys_clean_winsxs");
+}
+
+#[tokio::test]
+async fn a_missing_restore_point_is_reported_in_usage_data() {
+    let (mut app, tx) = repairing_app(3);
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.config.share_usage_data = true;
+    app.repair.started_at = Some(std::time::Instant::now());
+
+    tx.send(RepairEvent::VssStarted).await.unwrap();
+    tx.send(RepairEvent::VssCompleted {
+        success: false,
+        message: "System Protection is off".to_string(),
+    })
+    .await
+    .unwrap();
+    tx.send(RepairEvent::RestorePointMissing {
+        message: "System Protection is off".to_string(),
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+
+    let sent = app.usage.last_report.expect("VSS failure reported");
+    let json: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    let props = &json[0]["props"];
+    assert_eq!(props["vss_failed"], 1);
+    assert!(props.get("vss_seconds").is_some());
+    assert_eq!(props["repaired"], 0);
+    assert_eq!(props["failed"], 0);
+}
+
+#[tokio::test]
+async fn a_scan_usage_report_includes_slowest_check_and_not_checked() {
+    let (mut app, tx) = scanning_app();
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.config.share_usage_data = true;
+
+    tx.send(ScanEvent::ModuleStarted("system_cleaner".to_string()))
+        .await
+        .unwrap();
+    tx.send(ScanEvent::ModuleFinished {
+        module_id: "system_cleaner".to_string(),
+        issues: vec![],
+        not_checked: vec!["The component store was not checked.".to_string()],
+    })
+    .await
+    .unwrap();
+    tx.send(ScanEvent::ScanCompleted {
+        total_issues: 0,
+        health_score: 100,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+
+    let sent = app.usage.last_report.expect("scan report sent");
+    let json: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    let props = &json[0]["props"];
+    assert_eq!(props["not_checked"], 1);
+    assert_eq!(props["not_checked_system_cleaner"], 1);
+    assert_eq!(props["slowest_check"], "system_cleaner");
+    assert!(props.get("slowest_seconds").is_some());
+}

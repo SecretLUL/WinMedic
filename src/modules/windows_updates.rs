@@ -1,6 +1,8 @@
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::system_cleaner::{clean_path_contents, cleanup_result, sweep_blocking};
-use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
+use crate::modules::{
+    DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, console_lines, send_progress,
+};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::event_xml::{
     DEFENDER_SIGNATURES, EventRecord, STORE_SERVICE, WU_PROVIDER, logged_at, read_events,
@@ -947,27 +949,7 @@ impl DiagnosticModule for WindowsUpdatesModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
-        let log_tx = if let Some(ref tx) = progress_tx {
-            let (str_tx, mut str_rx) = tokio::sync::mpsc::channel::<String>(100);
-            let tx_clone = tx.clone();
-            let issue_id_clone = issue_id.to_string();
-            tokio::spawn(async move {
-                while let Some(line) = str_rx.recv().await {
-                    let _ = tx_clone
-                        .send(FixProgress {
-                            issue_id: issue_id_clone.clone(),
-                            step_description: "Update repair in progress...".to_string(),
-                            is_success: true,
-                            error: None,
-                            console_line: Some(line),
-                        })
-                        .await;
-                }
-            });
-            Some(str_tx)
-        } else {
-            None
-        };
+        let log_tx = console_lines(issue_id, progress_tx.as_ref());
 
         if let Some(svc) = issue_id.strip_prefix("wu_svc_disabled_") {
             // The id can come from a saved scan, a file any program of the

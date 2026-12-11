@@ -138,6 +138,15 @@ impl App {
         self.repair.fixed_count = 0;
         self.repair.failed_count = 0;
         self.repair.tally.clear();
+        self.repair.started_at = Some(Instant::now());
+        self.repair.fix_started_at = None;
+        self.repair.vss_started_at = None;
+        self.repair.vss_seconds = None;
+        self.repair.vss_failed = false;
+        self.repair.remaining_on_cancel = 0;
+        self.repair.slowest = None;
+        self.repair.last_failed = None;
+        self.repair.cancelled_fix = None;
         self.repair.total_to_fix = selected_count;
         self.repair.console_lines.clear();
         self.push_repair_log(if self.dry_run {

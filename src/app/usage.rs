@@ -10,7 +10,7 @@ use crate::config::AppConfig;
 use crate::engine::runner::DiagnosticEngine;
 use crate::modules::ModuleStatus;
 use crate::utils::crash_log;
-use crate::utils::usage_data::{self, Report};
+use crate::utils::usage_data::{self, CheckRepairCounts, RepairSummary, Report, ScanSummary};
 use chrono::Utc;
 
 /// What a report calls a check it does not know.
@@ -83,8 +83,9 @@ impl App {
         self.usage.preview = None;
     }
 
-    /// The report of the scan on screen: the check of every finding, and the
-    /// checks that could not run.
+    /// The report of the scan on screen: the check of every finding, the
+    /// checks that could not run, the checks that left a part unchecked, and
+    /// which check took the longest.
     pub(super) fn scan_usage_report(&self) -> Report {
         let known = known_checks();
         let found: Vec<&str> = self
@@ -98,32 +99,66 @@ impl App {
             .filter(|status| matches!(status.3, ModuleStatus::Failed(_)))
             .map(|status| check_name(&known, &status.0))
             .collect();
-        Report::scan(
-            self.config.advanced_mode,
-            self.scan.duration.map_or(0, |duration| duration.as_secs()),
-            self.scan.health_score,
-            &found,
-            &failed,
-        )
+        let not_checked: Vec<&str> = self
+            .scan
+            .not_checked
+            .iter()
+            .map(|note| check_name(&known, &note.module_id))
+            .collect();
+        let slowest_check = self
+            .scan
+            .module_progress_list
+            .iter()
+            .filter_map(|module| module.duration.map(|d| (module.id.as_str(), d)))
+            .max_by_key(|(_, duration)| *duration)
+            .map(|(id, duration)| (check_name(&known, id), duration.as_secs()));
+        Report::scan(&ScanSummary {
+            advanced: self.config.advanced_mode,
+            seconds: self.scan.duration.map_or(0, |duration| duration.as_secs()),
+            health: self.scan.health_score,
+            found: &found,
+            failed_checks: &failed,
+            not_checked: &not_checked,
+            slowest_check,
+        })
     }
 
-    /// The report of the repair run that just ended, or none when it
-    /// repaired nothing and failed at nothing: a simulation, or a run
-    /// cancelled before its first repair.
+    /// The report of the repair run that just ended, or none when it was a
+    /// simulation or stopped before doing anything (no finished, failed,
+    /// cancelled, or VSS-blocked step).
     pub(super) fn repair_usage_report(&self) -> Option<Report> {
-        if self.dry_run || self.repair.tally.is_empty() {
+        if self.dry_run || (self.repair.tally.is_empty() && !self.repair.vss_failed) {
             return None;
         }
         let known = known_checks();
         let mut by_check = std::collections::BTreeMap::new();
-        for (module_id, (repaired, failed)) in &self.repair.tally {
-            let counts: &mut (u64, u64) = by_check
+        for (module_id, counts) in &self.repair.tally {
+            let entry: &mut CheckRepairCounts = by_check
                 .entry(check_name(&known, module_id).to_string())
                 .or_default();
-            counts.0 += repaired;
-            counts.1 += failed;
+            entry.repaired += counts.repaired;
+            entry.failed += counts.failed;
+            entry.cancelled += counts.cancelled;
         }
-        Some(Report::repair(self.config.advanced_mode, &by_check))
+        let slowest =
+            self.repair.slowest.as_ref().map(|(module_id, fix, secs)| {
+                (check_name(&known, module_id).to_string(), *fix, *secs)
+            });
+        Some(Report::repair(&RepairSummary {
+            advanced: self.config.advanced_mode,
+            seconds: self
+                .repair
+                .started_at
+                .map_or(0, |started| started.elapsed().as_secs()),
+            selected: self.repair.total_to_fix as u64,
+            remaining: self.repair.remaining_on_cancel,
+            vss_seconds: self.repair.vss_seconds,
+            vss_failed: self.repair.vss_failed,
+            by_check,
+            slowest,
+            failed_fix: self.repair.last_failed,
+            cancelled_fix: self.repair.cancelled_fix,
+        }))
     }
 
     /// Hand `report` to the sender, if the user said yes and there is a
@@ -289,8 +324,22 @@ pub(crate) mod tests {
             issue("b", "DESKTOP-BOB"),
             issue("c", "network"),
         ];
-        app.repair.tally.insert("DESKTOP-BOB".to_string(), (1, 0));
-        app.repair.tally.insert(r"C:\Users\Bob".to_string(), (0, 2));
+        app.repair.tally.insert(
+            "DESKTOP-BOB".to_string(),
+            CheckRepairCounts {
+                repaired: 1,
+                failed: 0,
+                cancelled: 0,
+            },
+        );
+        app.repair.tally.insert(
+            r"C:\Users\Bob".to_string(),
+            CheckRepairCounts {
+                repaired: 0,
+                failed: 2,
+                cancelled: 0,
+            },
+        );
 
         for report in [app.scan_usage_report(), app.repair_usage_report().unwrap()] {
             app.report_usage(report);
@@ -348,7 +397,14 @@ pub(crate) mod tests {
         let mut app = App::new();
         assert!(app.repair_usage_report().is_none());
 
-        app.repair.tally.insert("network".to_string(), (1, 0));
+        app.repair.tally.insert(
+            "network".to_string(),
+            CheckRepairCounts {
+                repaired: 1,
+                failed: 0,
+                cancelled: 0,
+            },
+        );
         app.dry_run = true;
         assert!(app.repair_usage_report().is_none());
         app.dry_run = false;

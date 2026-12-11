@@ -573,11 +573,15 @@ pub async fn run_headless_with(
                     "[X] Nothing was repaired: {message}\n    Run again with --no-vss to repair without a restore point."
                 ),
                 RepairEvent::FixStarted { title, .. } => println!("Fix: {}", title),
+                RepairEvent::FixStep { step, .. } => println!("   ... {}", step),
                 RepairEvent::FixOutput { line, .. } => println!("   [LOG] {}", line),
                 RepairEvent::FixFinished { result, .. } => match result {
                     Ok(repaired) => println!("   [OK] {}", repaired.message()),
                     Err(message) => println!("   [X] Failed: {}", message),
                 },
+                RepairEvent::FixCancelled { .. } => {
+                    println!("   [STOP] Cancelled by the user.")
+                }
                 RepairEvent::RepairsCancelled {
                     fixed_count,
                     failed_count,

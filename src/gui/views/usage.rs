@@ -82,9 +82,10 @@ fn text(ui: &mut egui::Ui, app: &mut App, receiver: crate::utils::usage_data::Re
         ui,
         "What is sent",
         "The WinMedic version, the Windows build number, Easy or Advanced mode, how long the \
-         scan took, the health score, and for each check only numbers: found, repaired, \
-         failed. With them go the time of the report and a random number that is new every \
-         time WinMedic starts.",
+         scan or repair took, the health score, which check took longest, and for each check \
+         only counts (found, unchecked, repaired, failed, cancelled) plus built-in repair and \
+         error categories. With them go the time of the report and a random number that is new \
+         every time WinMedic starts.",
     );
     part(
         ui,
