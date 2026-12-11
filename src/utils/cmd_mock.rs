@@ -15,19 +15,24 @@ type DevicesAfter = (String, Vec<PnpDevice>);
 /// [`MockCommandRunner::add_written_file`].
 type WrittenFile = (String, usize, Vec<u8>);
 
+type CmdResult = Result<CmdOutput, String>;
+type ResponseEntries = Vec<(String, CmdResult)>;
+type ResponseAfterEntries = Vec<(String, String, CmdResult)>;
+type SequenceEntries = Vec<(String, VecDeque<CmdResult>)>;
+type RegistryValueEntries = Vec<(String, Result<Vec<RegValue>, String>)>;
+
 /// Custom callback hook matching `(program, args)` to an optional result.
-type CommandHook =
-    Arc<dyn Fn(&str, &[&str]) -> Option<Result<CmdOutput, String>> + Send + Sync + 'static>;
+type CommandHook = Arc<dyn Fn(&str, &[&str]) -> Option<CmdResult> + Send + Sync + 'static>;
 
 /// Mock runner allowing tests to inject canned command outputs, sequenced
 /// responses, errors/timeouts, callbacks, and verify executed commands.
 #[derive(Default, Clone)]
 pub struct MockCommandRunner {
-    responses: Arc<Mutex<Vec<(String, Result<CmdOutput, String>)>>>,
+    responses: Arc<Mutex<ResponseEntries>>,
     /// `(trigger, match_substring, output)`, see [`Self::add_response_after`].
-    responses_after: Arc<Mutex<Vec<(String, String, Result<CmdOutput, String>)>>>,
+    responses_after: Arc<Mutex<ResponseAfterEntries>>,
     /// Ordered per-pattern response queues drained one per matching call.
-    sequences: Arc<Mutex<Vec<(String, VecDeque<Result<CmdOutput, String>>)>>>,
+    sequences: Arc<Mutex<SequenceEntries>>,
     /// Custom callback hooks evaluated before static responses.
     hooks: Arc<Mutex<Vec<CommandHook>>>,
     default_response: Arc<Mutex<Option<CmdOutput>>>,
@@ -35,7 +40,7 @@ pub struct MockCommandRunner {
     devices: Arc<Mutex<Vec<PnpDevice>>>,
     devices_after: Arc<Mutex<Vec<DevicesAfter>>>,
     written_files: Arc<Mutex<Vec<WrittenFile>>>,
-    registry_values: Arc<Mutex<Vec<(String, Result<Vec<RegValue>, String>)>>>,
+    registry_values: Arc<Mutex<RegistryValueEntries>>,
 }
 
 impl MockCommandRunner {

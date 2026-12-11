@@ -860,7 +860,7 @@ mod tests {
         let made = std::process::Command::new("cmd.exe")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&junction)
-            .arg(&target)
+            .arg(target)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .expect("cmd.exe did not start");
