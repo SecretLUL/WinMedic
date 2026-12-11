@@ -247,7 +247,7 @@ fn setting(ui: &mut egui::Ui, app: &mut App, id: SettingId) {
     }
 
     if row.inner {
-        app.safety_focus = SafetyFocus::Settings;
+        app.safety.focus = SafetyFocus::Settings;
         app.select_setting(id);
         if id.is_numeric() {
             app.open_setting_input();
@@ -290,6 +290,7 @@ fn archived(ui: &mut egui::Ui, app: &mut App) {
 fn log_folder(ui: &mut egui::Ui, app: &App) {
     theme::section(ui, "Log folder");
     let folder = app
+        .safety
         .audit_logger
         .log_dir()
         .map_or_else(|| "Not recorded".into(), |dir| dir.to_string_lossy());
@@ -317,7 +318,7 @@ fn remove(ui: &mut egui::Ui, app: &mut App) {
 fn backups(ui: &mut egui::Ui, app: &mut App) {
     theme::section(ui, "Registry backups");
 
-    if app.backup_records.is_empty() {
+    if app.safety.backup_records.is_empty() {
         ui.label(theme::muted(
             "No registry snapshot has been taken yet. WinMedic writes one before it changes a key.",
         ));
@@ -325,9 +326,9 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
     }
 
     let focused = app.backups_focused();
-    let selected_index = app.selected_backup_index;
+    let selected_index = app.safety.selected_backup_index;
     let mut clicked_position = None;
-    for (position, record) in app.backup_records.iter().rev().enumerate() {
+    for (position, record) in app.safety.backup_records.iter().rev().enumerate() {
         let selected = position == selected_index;
         let response = ui
             .selectable_label(
@@ -350,8 +351,8 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
         }
     }
     if let Some(position) = clicked_position {
-        app.safety_focus = SafetyFocus::Backups;
-        app.selected_backup_index = position;
+        app.safety.focus = SafetyFocus::Backups;
+        app.safety.selected_backup_index = position;
     }
 
     ui.add_space(4.0);
@@ -369,7 +370,7 @@ fn backups(ui: &mut egui::Ui, app: &mut App) {
 
 fn restore_points(ui: &mut egui::Ui, app: &mut App) {
     theme::section(ui, "System restore points");
-    if app.restore_points_loading {
+    if app.safety.restore_points_loading {
         ui.horizontal(|ui| {
             crate::gui::busy_spinner(ui);
             ui.label(theme::muted("Asking Windows for its restore points..."));
@@ -377,10 +378,10 @@ fn restore_points(ui: &mut egui::Ui, app: &mut App) {
         return;
     }
 
-    if app.vss_restore_points.is_empty() {
+    if app.safety.vss_restore_points.is_empty() {
         ui.label(theme::muted("No restore points reported."));
     } else {
-        for point in &app.vss_restore_points {
+        for point in &app.safety.vss_restore_points {
             ui.label(point);
         }
     }
@@ -395,12 +396,12 @@ fn restore_points(ui: &mut egui::Ui, app: &mut App) {
 fn activity(ui: &mut egui::Ui, app: &mut App) {
     const SHOWN: usize = crate::safety::audit::RECENT_ENTRIES;
     theme::section(ui, "Recent activity");
-    if app.audit_entries.is_empty() {
+    if app.safety.audit_entries.is_empty() {
         ui.label(theme::muted("Nothing recorded yet."));
         return;
     }
     let palette = theme::palette(ui);
-    for entry in app.audit_entries.iter().rev().take(SHOWN) {
+    for entry in app.safety.audit_entries.iter().rev().take(SHOWN) {
         ui.horizontal(|ui| {
             ui.label(theme::muted(&entry.timestamp));
             let status = entry.status.to_uppercase();

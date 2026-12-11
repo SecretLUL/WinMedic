@@ -41,16 +41,16 @@ impl App {
     /// Whether this build has somewhere to send usage data. Without it the
     /// question is not asked, Settings offers no switch and nothing is sent.
     pub fn offers_usage_data(&self) -> bool {
-        self.usage_receiver.is_some()
+        self.usage.receiver.is_some()
     }
 
     /// Answer the question after the introduction. Only a yes switches the
     /// reports on; leaving the page any other way is a no.
     pub fn answer_usage_question(&mut self, share: bool) {
-        if !std::mem::take(&mut self.usage_question) {
+        if !std::mem::take(&mut self.usage.question) {
             return;
         }
-        self.usage_preview = None;
+        self.usage.preview = None;
         self.config.share_usage_data = share && self.offers_usage_data();
         let unsaved = if self.system_actions.persist_config {
             self.config.save().err()
@@ -72,15 +72,15 @@ impl App {
     /// same text the sender is handed.
     pub fn open_usage_preview(&mut self) {
         let shown = self.scan_usage_report().shown(
-            &self.usage_session,
+            &self.usage.session,
             Utc::now(),
             &crash_log::windows_build(),
         );
-        self.usage_preview = Some(shown);
+        self.usage.preview = Some(shown);
     }
 
     pub fn close_usage_preview(&mut self) {
-        self.usage_preview = None;
+        self.usage.preview = None;
     }
 
     /// The report of the scan on screen: the check of every finding, and the
@@ -100,8 +100,8 @@ impl App {
             .collect();
         Report::scan(
             self.config.advanced_mode,
-            self.scan_duration.map_or(0, |duration| duration.as_secs()),
-            self.health_score,
+            self.scan.duration.map_or(0, |duration| duration.as_secs()),
+            self.scan.health_score,
             &found,
             &failed,
         )
@@ -111,12 +111,12 @@ impl App {
     /// repaired nothing and failed at nothing: a simulation, or a run
     /// cancelled before its first repair.
     pub(super) fn repair_usage_report(&self) -> Option<Report> {
-        if self.dry_run || self.repair_tally.is_empty() {
+        if self.dry_run || self.repair.tally.is_empty() {
             return None;
         }
         let known = known_checks();
         let mut by_check = std::collections::BTreeMap::new();
-        for (module_id, (repaired, failed)) in &self.repair_tally {
+        for (module_id, (repaired, failed)) in &self.repair.tally {
             let counts: &mut (u64, u64) = by_check
                 .entry(check_name(&known, module_id).to_string())
                 .or_default();
@@ -132,16 +132,16 @@ impl App {
         if !self.config.share_usage_data {
             return;
         }
-        let Some(receiver) = self.usage_receiver else {
+        let Some(receiver) = self.usage.receiver else {
             return;
         };
         let now = Utc::now();
-        if now - self.usage_session_since > chrono::Duration::days(1) {
-            self.usage_session = usage_data::new_session(now);
-            self.usage_session_since = now;
+        if now - self.usage.session_since > chrono::Duration::days(1) {
+            self.usage.session = usage_data::new_session(now);
+            self.usage.session_since = now;
         }
-        let sent = report.json(&self.usage_session, now, &crash_log::windows_build());
-        self.last_usage_report = Some(sent.to_string());
+        let sent = report.json(&self.usage.session, now, &crash_log::windows_build());
+        self.usage.last_report = Some(sent.to_string());
         (self.system_actions.send_usage_data)(receiver, sent.to_string());
     }
 }
@@ -175,8 +175,8 @@ pub(crate) mod tests {
 
     fn asked() -> App {
         let mut app = App::new();
-        app.usage_receiver = Some(RECEIVER);
-        app.usage_question = true;
+        app.usage.receiver = Some(RECEIVER);
+        app.usage.question = true;
         app
     }
 
@@ -184,12 +184,12 @@ pub(crate) mod tests {
     fn only_a_yes_switches_the_reports_on() {
         let mut app = asked();
         app.answer_usage_question(false);
-        assert!(!app.usage_question);
+        assert!(!app.usage.question);
         assert!(!app.config.share_usage_data);
 
         let mut app = asked();
         app.answer_usage_question(true);
-        assert!(!app.usage_question);
+        assert!(!app.usage.question);
         assert!(app.config.share_usage_data);
         assert!(
             app.status_message
@@ -199,7 +199,7 @@ pub(crate) mod tests {
 
         // No question on screen: nothing to answer.
         let mut app = App::new();
-        app.usage_receiver = Some(RECEIVER);
+        app.usage.receiver = Some(RECEIVER);
         app.answer_usage_question(true);
         assert!(!app.config.share_usage_data);
     }
@@ -208,9 +208,9 @@ pub(crate) mod tests {
     #[test]
     fn without_a_receiver_nothing_is_on_and_nothing_is_sent() {
         let mut app = App::new();
-        app.usage_receiver = None;
+        app.usage.receiver = None;
         assert!(!app.offers_usage_data());
-        app.usage_question = true;
+        app.usage.question = true;
         app.answer_usage_question(true);
         assert!(!app.config.share_usage_data);
 
@@ -218,21 +218,21 @@ pub(crate) mod tests {
         app.config.share_usage_data = true;
         let report = app.scan_usage_report();
         app.report_usage(report);
-        assert_eq!(app.last_usage_report, None);
+        assert_eq!(app.usage.last_report, None);
     }
 
     #[test]
     fn nothing_is_reported_until_the_user_said_yes() {
         let mut app = App::new();
-        app.usage_receiver = Some(RECEIVER);
+        app.usage.receiver = Some(RECEIVER);
         let report = app.scan_usage_report();
         app.report_usage(report);
-        assert_eq!(app.last_usage_report, None);
+        assert_eq!(app.usage.last_report, None);
 
         app.config.share_usage_data = true;
         let report = app.scan_usage_report();
         app.report_usage(report);
-        assert!(app.last_usage_report.is_some());
+        assert!(app.usage.last_report.is_some());
     }
 
     /// The names a finding carries, in its id, its title and its details,
@@ -240,15 +240,15 @@ pub(crate) mod tests {
     #[test]
     fn a_report_names_checks_and_counts_and_nothing_of_the_pc() {
         let mut app = App::new();
-        app.usage_receiver = Some(RECEIVER);
+        app.usage.receiver = Some(RECEIVER);
         app.config.share_usage_data = true;
         app.issues = vec![
             issue(r"dev_problem_USB\VID_046D", "devices"),
             issue("dev_problem_other", "devices"),
             issue("dns", "network"),
         ];
-        app.health_score = 70;
-        app.scan_duration = Some(std::time::Duration::from_secs(74));
+        app.scan.health_score = 70;
+        app.scan.duration = Some(std::time::Duration::from_secs(74));
         if let Some(status) = app.module_statuses.first_mut() {
             status.3 = ModuleStatus::Failed(r"C:\Users\Bob could not be read".to_string());
         }
@@ -256,7 +256,7 @@ pub(crate) mod tests {
 
         let report = app.scan_usage_report();
         app.report_usage(report);
-        let sent = app.last_usage_report.clone().unwrap();
+        let sent = app.usage.last_report.clone().unwrap();
         let json: serde_json::Value = serde_json::from_str(&sent).unwrap();
         let props = &json[0]["props"];
         assert_eq!(props["findings"], 3);
@@ -282,19 +282,19 @@ pub(crate) mod tests {
     #[test]
     fn a_check_the_build_does_not_know_is_reported_as_other() {
         let mut app = App::new();
-        app.usage_receiver = Some(RECEIVER);
+        app.usage.receiver = Some(RECEIVER);
         app.config.share_usage_data = true;
         app.issues = vec![
             issue("a", r"C:\Users\Bob"),
             issue("b", "DESKTOP-BOB"),
             issue("c", "network"),
         ];
-        app.repair_tally.insert("DESKTOP-BOB".to_string(), (1, 0));
-        app.repair_tally.insert(r"C:\Users\Bob".to_string(), (0, 2));
+        app.repair.tally.insert("DESKTOP-BOB".to_string(), (1, 0));
+        app.repair.tally.insert(r"C:\Users\Bob".to_string(), (0, 2));
 
         for report in [app.scan_usage_report(), app.repair_usage_report().unwrap()] {
             app.report_usage(report);
-            let sent = app.last_usage_report.take().unwrap();
+            let sent = app.usage.last_report.take().unwrap();
             assert!(!sent.contains("Bob") && !sent.contains("BOB"), "{sent}");
             assert!(sent.contains("_other\""), "{sent}");
         }
@@ -311,36 +311,36 @@ pub(crate) mod tests {
     #[test]
     fn a_window_open_for_days_gets_a_new_number() {
         let mut app = App::new();
-        app.usage_receiver = Some(RECEIVER);
+        app.usage.receiver = Some(RECEIVER);
         app.config.share_usage_data = true;
-        let first = app.usage_session.clone();
+        let first = app.usage.session.clone();
 
         let report = app.scan_usage_report();
         app.report_usage(report);
-        assert!(app.last_usage_report.as_ref().unwrap().contains(&first));
+        assert!(app.usage.last_report.as_ref().unwrap().contains(&first));
 
-        app.usage_session_since = Utc::now() - chrono::Duration::days(2);
+        app.usage.session_since = Utc::now() - chrono::Duration::days(2);
         let report = app.scan_usage_report();
         app.report_usage(report);
-        assert_ne!(app.usage_session, first);
-        assert!(!app.last_usage_report.as_ref().unwrap().contains(&first));
+        assert_ne!(app.usage.session, first);
+        assert!(!app.usage.last_report.as_ref().unwrap().contains(&first));
     }
 
     /// The preview is the report itself, for the scan on screen.
     #[test]
     fn show_what_is_sent_shows_the_report_of_the_last_scan() {
         let mut app = App::new();
-        app.usage_receiver = Some(RECEIVER);
+        app.usage.receiver = Some(RECEIVER);
         app.issues = vec![issue("dns", "network")];
         app.open_usage_preview();
-        let shown = app.usage_preview.clone().unwrap();
+        let shown = app.usage.preview.clone().unwrap();
         let json: serde_json::Value = serde_json::from_str(&shown).unwrap();
         assert_eq!(json[0]["eventName"], "scan");
         assert_eq!(json[0]["props"]["found_network"], 1);
-        assert_eq!(json[0]["sessionId"], app.usage_session.as_str());
+        assert_eq!(json[0]["sessionId"], app.usage.session.as_str());
 
         app.close_usage_preview();
-        assert_eq!(app.usage_preview, None);
+        assert_eq!(app.usage.preview, None);
     }
 
     #[test]
@@ -348,7 +348,7 @@ pub(crate) mod tests {
         let mut app = App::new();
         assert!(app.repair_usage_report().is_none());
 
-        app.repair_tally.insert("network".to_string(), (1, 0));
+        app.repair.tally.insert("network".to_string(), (1, 0));
         app.dry_run = true;
         assert!(app.repair_usage_report().is_none());
         app.dry_run = false;

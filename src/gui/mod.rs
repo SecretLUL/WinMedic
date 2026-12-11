@@ -72,7 +72,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
 
     // The introduction takes the whole window: the navigation and the
     // banners are what it has not explained yet.
-    if let Some(page) = app.welcome {
+    if let Some(page) = app.overlays.welcome {
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(12))
             .show(ui, |ui| {
@@ -85,7 +85,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     }
 
     // So does the one question that follows a first start's introduction.
-    if app.usage_question {
+    if app.usage.question {
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(12))
             .show(ui, |ui| {
@@ -116,11 +116,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     );
     // Not while a scan runs: the notes are the last scan's, and this one may
     // get the check done.
-    if app.is_scanning {
+    if app.scan.is_scanning {
         // The next scan's notes start folded.
         ui.data_mut(|data| data.remove::<bool>(not_checked_details_id()));
     }
-    let mut not_checked = !app.is_scanning && !app.not_checked.is_empty();
+    let mut not_checked = !app.scan.is_scanning && !app.scan.not_checked.is_empty();
     banner_panel("not_checked_banner", theme::caution_fill(ui)).show_collapsible(
         ui,
         &mut not_checked,
@@ -136,7 +136,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             }
         },
     );
-    let mut crashed = app.crash_offer.is_some();
+    let mut crashed = app.overlays.crash_offer.is_some();
     banner_panel("crash_banner", ui.visuals().faint_bg_color).show_collapsible(
         ui,
         &mut crashed,
@@ -222,7 +222,7 @@ fn navigation(ui: &mut egui::Ui, app: &mut App) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(theme::keyed(ui, "Help", "?")).clicked() {
-                app.show_help = true;
+                app.overlays.show_help = true;
             }
             if ui
                 .add_enabled(!app.is_busy(), theme::keyed(ui, "Export report", "E"))
@@ -392,7 +392,7 @@ fn update_line(app: &App, update: &UpdateInfo) -> String {
             version(&update.current_version)
         );
     }
-    match app.update_download {
+    match app.update.download {
         // Still arriving, against the size the release states.
         Some((received, total)) if received < total => format!(
             "Downloading WinMedic {latest}: {} of {}",
@@ -404,7 +404,8 @@ fn update_line(app: &App, update: &UpdateInfo) -> String {
         Some((received, 0)) => format!("Downloading WinMedic {latest}: {}", format_bytes(received)),
         // Past the download, the step the update is at.
         Some(_) => app
-            .update_step
+            .update
+            .step
             .clone()
             .unwrap_or_else(|| format!("Installing WinMedic {latest}...")),
         None => format!("Downloading WinMedic {latest}..."),
@@ -447,14 +448,14 @@ fn restart_banner(ui: &mut egui::Ui, app: &mut App) {
 fn not_checked_banner(ui: &mut egui::Ui, app: &App) {
     let text = ui.visuals().strong_text_color();
     let line = |said: String| RichText::new(said).strong().size(15.0).color(text);
-    if let [only] = app.not_checked.as_slice() {
+    if let [only] = app.scan.not_checked.as_slice() {
         ui.label(line(only.note.clone()));
         return;
     }
 
     // The checks in the order they reported.
     let mut checks: Vec<&str> = Vec::new();
-    for unchecked in &app.not_checked {
+    for unchecked in &app.scan.not_checked {
         if !checks.contains(&unchecked.module_id.as_str()) {
             checks.push(&unchecked.module_id);
         }
@@ -493,7 +494,7 @@ fn not_checked_banner(ui: &mut egui::Ui, app: &App) {
                     .find(|(id, ..)| id == check)
                     .map_or(check, |(_, name, ..)| name.as_str());
                 ui.label(RichText::new(name).strong().color(text));
-                for unchecked in app.not_checked.iter().filter(|n| n.module_id == check) {
+                for unchecked in app.scan.not_checked.iter().filter(|n| n.module_id == check) {
                     ui.label(RichText::new(&unchecked.note).color(text));
                 }
                 ui.add_space(4.0);
@@ -627,7 +628,8 @@ impl WinMedicApp {
         // from work happening elsewhere.
         // An update's download and restore-point lookup count too.
         ctx.request_repaint_after(
-            if self.app.is_busy() || self.app.is_updating || self.app.restore_points_loading {
+            if self.app.is_busy() || self.app.is_updating || self.app.safety.restore_points_loading
+            {
                 BUSY_REPAINT
             } else {
                 IDLE_REPAINT

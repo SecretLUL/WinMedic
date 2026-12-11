@@ -42,7 +42,10 @@ pub use confirm::{ConfirmRequest, SystemActions};
 pub use input::{Key, handle_key};
 pub use scan_state::ScanState;
 pub use settings::SettingsPage;
-pub use state::{App, SafetyFocus, SettingInput};
+pub use state::{
+    App, RepairSession, SafetyFocus, SafetyState, ScanSession, SettingInput, UiOverlays,
+    UpdateState, UsageState,
+};
 
 /// Maximum number of log lines kept in memory for scan and repair terminal buffers.
 pub const MAX_LOG_LINES: usize = 2000;

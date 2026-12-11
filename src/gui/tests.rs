@@ -42,8 +42,8 @@ fn fresh_app() -> App {
     // A build that has somewhere to send usage data, so that what it
     // adds to the window is drawn and tested. Nothing is sent: the
     // sender of a test is inert.
-    app.usage_receiver = Some(crate::app::usage::tests::RECEIVER);
-    app.backup_records = vec![BackupRecord {
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    app.safety.backup_records = vec![BackupRecord {
         id: "b1".to_string(),
         timestamp: "2026-01-01 12:00:00".to_string(),
         description: "Startup entry removed".to_string(),
@@ -52,10 +52,10 @@ fn fresh_app() -> App {
     }];
     // A line of the captured list (tests/fixtures/README.md), as Settings
     // gets it.
-    app.vss_restore_points = crate::safety::restore_point::settings_lines(
+    app.safety.vss_restore_points = crate::safety::restore_point::settings_lines(
         "255 | WinMedic Auto-Restore Point (before repairs) | 20261009201051.313055-000",
     );
-    app.audit_entries = vec![AuditEntry {
+    app.safety.audit_entries = vec![AuditEntry {
         timestamp: "2026-01-01 12:00:00".to_string(),
         action_type: "FIX".to_string(),
         module_id: "registry_startup".to_string(),
@@ -89,14 +89,14 @@ fn scanned_app() -> App {
         issue("a", "DNS cache full", Severity::Critical),
         issue("b", "Temp bloat files", Severity::Warning),
     ];
-    app.health_score = 60;
-    app.last_scan_timestamp = Some("2026-09-22 14:30:00".to_string());
-    app.scan_duration = Some(Duration::from_secs(74));
+    app.scan.health_score = 60;
+    app.scan.last_timestamp = Some("2026-09-22 14:30:00".to_string());
+    app.scan.duration = Some(Duration::from_secs(74));
     app.push_scan_log("Module 'network' finished.");
     // Shaped the way `app::events` shapes it when the engine reports: a
     // module that failed carries both the reason and the step line that
     // states it, and its dashboard status says the same.
-    if let Some(module) = app.module_progress_list.get_mut(1) {
+    if let Some(module) = app.scan.module_progress_list.get_mut(1) {
         module.percent = 100;
         module.is_done = true;
         module.failure = Some("DISM returned 0x800f081f".to_string());
@@ -106,10 +106,10 @@ fn scanned_app() -> App {
         status.3 = ModuleStatus::Failed("DISM returned 0x800f081f".to_string());
     }
 
-    app.total_to_fix = 3;
-    app.fixed_count = 2;
-    app.failed_count = 1;
-    app.last_repair = Some((2, 1));
+    app.repair.total_to_fix = 3;
+    app.repair.fixed_count = 2;
+    app.repair.failed_count = 1;
+    app.repair.last_repair = Some((2, 1));
     app.push_repair_log("[OK] DNS cache flushed.");
     app.push_repair_log("[X] Failed: access denied.");
     app
@@ -282,7 +282,7 @@ fn findings_are_counted_and_the_repair_button_follows_the_ticks() {
 #[test]
 fn the_header_displays_exact_last_scan_timestamp() {
     let mut app = scanned_app();
-    app.scan_duration = Some(Duration::from_secs(15));
+    app.scan.duration = Some(Duration::from_secs(15));
 
     let harness = window(app);
     assert!(
@@ -318,15 +318,17 @@ fn a_finished_run_says_what_it_left_unchecked() {
     let note = "The component store was not checked: DISM's analysis took longer than 15 minutes.";
     for mode in [scanned_app, easy_scanned_app] {
         let mut app = mode();
-        app.not_checked = crate::modules::NotChecked::of("system_cleaner", &[note.to_string()]);
+        app.scan.not_checked =
+            crate::modules::NotChecked::of("system_cleaner", &[note.to_string()]);
         let harness = window(app);
         assert!(harness.query_by_label(note).is_some());
     }
     assert!(window(scanned_app()).query_by_label(note).is_none());
 
     let mut scanning = scanned_app();
-    scanning.not_checked = crate::modules::NotChecked::of("system_cleaner", &[note.to_string()]);
-    scanning.is_scanning = true;
+    scanning.scan.not_checked =
+        crate::modules::NotChecked::of("system_cleaner", &[note.to_string()]);
+    scanning.scan.is_scanning = true;
     assert!(window(scanning).query_by_label(note).is_none());
 }
 
@@ -341,8 +343,9 @@ fn several_notes_are_one_line_until_their_details_are_asked_for() {
     let storage = ["The drives' health was not checked.".to_string()];
     for mode in [scanned_app, easy_scanned_app] {
         let mut app = mode();
-        app.not_checked = crate::modules::NotChecked::of("network", &network);
-        app.not_checked
+        app.scan.not_checked = crate::modules::NotChecked::of("network", &network);
+        app.scan
+            .not_checked
             .extend(crate::modules::NotChecked::of("storage", &storage));
         let mut harness = window(app);
         assert!(
@@ -373,7 +376,7 @@ fn the_opened_details_keep_their_height() {
             .map(|n| format!("Part {n} was not checked: Windows did not answer."))
             .collect();
         let mut app = fresh_app();
-        app.not_checked = crate::modules::NotChecked::of("network", &notes);
+        app.scan.not_checked = crate::modules::NotChecked::of("network", &notes);
         let mut harness = Harness::builder()
             .with_size(crate::gui::window::MIN_SIZE)
             .build_ui_state(
@@ -409,7 +412,7 @@ fn the_opened_details_keep_their_height() {
 fn a_check_that_left_a_part_unchecked_is_not_listed_as_passed() {
     let scanned = |cleaner: ModuleStatus| {
         let mut app = fresh_app();
-        app.last_scan_timestamp = Some("2026-11-18 21:30:00".to_string());
+        app.scan.last_timestamp = Some("2026-11-18 21:30:00".to_string());
         for status in &mut app.module_statuses {
             status.3 = if status.0 == "system_cleaner" {
                 cleaner.clone()
@@ -417,7 +420,7 @@ fn a_check_that_left_a_part_unchecked_is_not_listed_as_passed() {
                 ModuleStatus::Passed
             };
         }
-        app.not_checked = crate::modules::NotChecked::of(
+        app.scan.not_checked = crate::modules::NotChecked::of(
             "system_cleaner",
             &["The component store was not checked.".to_string()],
         );
@@ -449,12 +452,12 @@ fn a_simulation_is_not_reported_as_a_repair() {
     app.issues
         .push(issue("c", "Proxy left on", Severity::Warning));
     app.dry_run = true;
-    app.is_fixing = true;
-    app.total_to_fix = 3;
-    app.fixed_count = 0;
-    app.failed_count = 0;
+    app.repair.is_fixing = true;
+    app.repair.total_to_fix = 3;
+    app.repair.fixed_count = 0;
+    app.repair.failed_count = 0;
     let (tx, rx) = tokio::sync::mpsc::channel(8);
-    app.repair_event_rx = Some(rx);
+    app.repair.event_rx = Some(rx);
     for id in ["a", "b", "c"] {
         tx.try_send(RepairEvent::FixFinished {
             issue_id: id.to_string(),
@@ -492,8 +495,8 @@ fn a_simulation_is_not_reported_as_a_repair() {
 #[test]
 fn a_running_scan_shows_each_check() {
     let mut app = scanned_app();
-    app.is_scanning = true;
-    app.scan_overall_progress = 40;
+    app.scan.is_scanning = true;
+    app.scan.overall_progress = 40;
     let harness = window(app);
 
     assert!(harness.query_by_label("Scanning this PC...").is_some());
@@ -520,8 +523,8 @@ fn a_running_scan_shows_each_check() {
 fn a_busy_window_asks_for_no_repaint_of_its_own() {
     for (scanning, fixing) in [(true, false), (false, true)] {
         let mut app = scanned_app();
-        app.is_scanning = scanning;
-        app.is_fixing = fixing;
+        app.scan.is_scanning = scanning;
+        app.repair.is_fixing = fixing;
         let mut harness = window(app);
         // Still there for a screen reader.
         assert!(
@@ -537,7 +540,7 @@ fn a_busy_window_asks_for_no_repaint_of_its_own() {
         );
         // Nor does a bar on its way to a new value: it moves when the
         // window is drawn.
-        harness.state_mut().scan_overall_progress = 90;
+        harness.state_mut().scan.overall_progress = 90;
         assert_eq!(
             harness.try_run().ok(),
             Some(1),
@@ -641,13 +644,13 @@ fn a_settings_page_picked_from_the_list_comes_in_and_the_list_stays() {
 #[test]
 fn a_dialog_that_opened_stands_where_it_is_drawn_at_once() {
     let mut help = fresh_app();
-    help.show_help = true;
+    help.overlays.show_help = true;
     let at_once = window(help).get_by_label("Close").rect();
 
     let mut harness = animated_window(fresh_app());
     harness.get_by_label("Help").click();
     harness.run();
-    assert!(harness.state().show_help);
+    assert!(harness.state().overlays.show_help);
     assert_eq!(harness.get_by_label("Close").rect(), at_once);
 }
 
@@ -698,13 +701,13 @@ fn a_banner_that_slid_in_stands_where_it_is_drawn_at_once() {
 #[test]
 fn a_running_repair_says_how_far_its_step_got() {
     let mut app = scanned_app();
-    app.is_fixing = true;
-    app.total_to_fix = 8;
-    app.fixed_count = 1;
-    app.failed_count = 0;
-    app.current_fix_title = "Windows component store is corrupted".to_string();
-    app.repair_step_percent = Some(62.3);
-    app.repair_step_since = Instant::now().checked_sub(Duration::from_secs(252));
+    app.repair.is_fixing = true;
+    app.repair.total_to_fix = 8;
+    app.repair.fixed_count = 1;
+    app.repair.failed_count = 0;
+    app.repair.current_fix_title = "Windows component store is corrupted".to_string();
+    app.repair.step_percent = Some(62.3);
+    app.repair.step_since = Instant::now().checked_sub(Duration::from_secs(252));
     let harness = window(app);
 
     assert!(
@@ -802,16 +805,16 @@ fn the_open_log_leaves_the_findings_their_room() {
 #[test]
 fn the_log_opens_on_a_repair_that_ran_after_the_page_was_drawn() {
     let mut app = scanned_app();
-    app.total_to_fix = 0;
-    app.fixed_count = 0;
-    app.failed_count = 0;
-    app.repair_console_lines.clear();
+    app.repair.total_to_fix = 0;
+    app.repair.fixed_count = 0;
+    app.repair.failed_count = 0;
+    app.repair.console_lines.clear();
     let mut harness = window(app);
 
     let app = harness.state_mut();
-    app.total_to_fix = 3;
-    app.fixed_count = 2;
-    app.failed_count = 1;
+    app.repair.total_to_fix = 3;
+    app.repair.fixed_count = 2;
+    app.repair.failed_count = 1;
     app.push_repair_log("[X] Failed: access denied.");
     harness.run();
     harness.get_by_label("Show log").click();
@@ -940,7 +943,7 @@ fn a_settings_page_shows_only_its_own_part() {
 /// draws it.
 fn asked_app() -> App {
     let mut app = easy_fresh_app();
-    app.usage_question = true;
+    app.usage.question = true;
     app
 }
 
@@ -985,7 +988,7 @@ fn the_usage_question_is_answered_by_its_two_buttons_only() {
     let mut harness = window(asked_app());
     harness.get_by_label("Yes, share").click();
     harness.run_steps(2);
-    assert!(!harness.state().usage_question);
+    assert!(!harness.state().usage.question);
     assert!(harness.state().config.share_usage_data);
     assert!(
         harness.query_by_label("Scan now").is_some(),
@@ -995,17 +998,17 @@ fn the_usage_question_is_answered_by_its_two_buttons_only() {
     let mut harness = window(asked_app());
     harness.get_by_label("No, thanks").click();
     harness.run_steps(2);
-    assert!(!harness.state().usage_question);
+    assert!(!harness.state().usage.question);
     assert!(!harness.state().config.share_usage_data);
 
     // Enter, which moved through the introduction, agrees to nothing.
     let mut harness = window_with_keys(asked_app());
     harness.key_press(egui::Key::Enter);
     harness.run();
-    assert!(harness.state().usage_question);
+    assert!(harness.state().usage.question);
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(!harness.state().usage_question);
+    assert!(!harness.state().usage.question);
     assert!(!harness.state().config.share_usage_data);
 }
 
@@ -1046,11 +1049,11 @@ fn a_first_start_ends_on_the_usage_question() {
             crate::app::welcome::PAGES - 1
         };
         let mut app = welcome_app(page);
-        app.ask_usage_after_welcome = true;
+        app.usage.ask_after_welcome = true;
         let mut harness = window(app);
         harness.get_by_label(leave).click();
         harness.run_steps(2);
-        assert_eq!(harness.state().welcome, None);
+        assert_eq!(harness.state().overlays.welcome, None);
         assert!(
             harness
                 .query_by_label("Share anonymous usage data?")
@@ -1072,21 +1075,21 @@ fn the_report_can_be_read_before_and_after_the_answer() {
             .query_by_label_contains("This is the whole report of a scan")
             .is_some()
     );
-    let shown = harness.state().usage_preview.clone().unwrap();
+    let shown = harness.state().usage.preview.clone().unwrap();
     assert!(shown.contains("\"eventName\": \"scan\""), "{shown}");
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(harness.state().usage_preview.is_none());
-    assert!(harness.state().usage_question, "still to be answered");
+    assert!(harness.state().usage.preview.is_none());
+    assert!(harness.state().usage.question, "still to be answered");
 
     let mut harness = settings_window(fresh_app(), SettingsPage::General);
     harness.get_by_label("Show what is sent").click();
     harness.run_steps(2);
-    assert!(harness.state().usage_preview.is_some());
+    assert!(harness.state().usage.preview.is_some());
     assert!(!harness.state().config.share_usage_data);
     harness.get_by_label("Close").click();
     harness.run_steps(2);
-    assert!(harness.state().usage_preview.is_none());
+    assert!(harness.state().usage.preview.is_none());
 }
 
 /// The switch in Settings is the question's answer, changed later.
@@ -1113,14 +1116,14 @@ fn settings_switch_usage_data_on_and_off() {
     harness.get_by_label("Share anonymous usage data").click();
     harness.run_steps(2);
     assert!(!harness.state().config.share_usage_data);
-    assert!(!harness.state().usage_question);
+    assert!(!harness.state().usage.question);
 }
 
 /// A build with nowhere to send it offers nothing: no switch, no link.
 #[test]
 fn a_build_without_a_receiver_offers_no_usage_data() {
     let mut app = fresh_app();
-    app.usage_receiver = None;
+    app.usage.receiver = None;
     let harness = settings_window(app, SettingsPage::General);
     assert!(
         harness
@@ -1643,7 +1646,7 @@ fn easy_mode_on_a_machine_never_scanned_offers_the_scan_and_nothing_else() {
 fn easy_mode_on_a_healthy_pc_says_so() {
     let mut app = easy_scanned_app();
     app.issues.clear();
-    app.health_score = 100;
+    app.scan.health_score = 100;
     for status in &mut app.module_statuses {
         status.3 = ModuleStatus::Passed;
     }
@@ -1663,7 +1666,7 @@ fn easy_mode_claims_no_fix_for_a_repair_with_nothing_to_remove() {
     app.issues[0].record_repair(&Ok(crate::modules::Repaired::NothingToRemove(
         "Windows keeps both packages.".to_string(),
     )));
-    app.health_score = 100;
+    app.scan.health_score = 100;
     let harness = window(app);
 
     assert!(harness.query_by_label("Your PC is in good shape").is_some());
@@ -1674,8 +1677,8 @@ fn easy_mode_claims_no_fix_for_a_repair_with_nothing_to_remove() {
 #[test]
 fn a_running_scan_in_easy_mode_shows_progress_but_no_module_table() {
     let mut app = easy_scanned_app();
-    app.is_scanning = true;
-    app.scan_overall_progress = 40;
+    app.scan.is_scanning = true;
+    app.scan.overall_progress = 40;
     let harness = window(app);
 
     assert!(harness.query_by_label("Checking your PC...").is_some());
@@ -1696,12 +1699,12 @@ fn a_running_scan_in_easy_mode_shows_progress_but_no_module_table() {
 /// its tool at `percent`.
 fn easy_repairing(seconds: u64, percent: Option<f32>) -> Harness<'static, App> {
     let mut app = easy_scanned_app();
-    app.is_fixing = true;
-    app.total_to_fix = 8;
-    app.fixed_count = 1;
-    app.failed_count = 0;
-    app.repair_step_since = Instant::now().checked_sub(Duration::from_secs(seconds));
-    app.repair_step_percent = percent;
+    app.repair.is_fixing = true;
+    app.repair.total_to_fix = 8;
+    app.repair.fixed_count = 1;
+    app.repair.failed_count = 0;
+    app.repair.step_since = Instant::now().checked_sub(Duration::from_secs(seconds));
+    app.repair.step_percent = percent;
     window(app)
 }
 
@@ -1754,10 +1757,10 @@ fn a_repair_running_half_a_minute_says_all_is_well_and_no_time_yet() {
 /// named in `unfinished`.
 fn easy_scanning(seconds: u64, unfinished: &[&str]) -> Harness<'static, App> {
     let mut app = easy_fresh_app();
-    app.is_scanning = true;
-    app.scan_overall_progress = 99;
-    app.scan_started_at = Instant::now().checked_sub(Duration::from_secs(seconds));
-    for module in &mut app.module_progress_list {
+    app.scan.is_scanning = true;
+    app.scan.overall_progress = 99;
+    app.scan.started_at = Instant::now().checked_sub(Duration::from_secs(seconds));
+    for module in &mut app.scan.module_progress_list {
         module.is_done = !unfinished.contains(&module.id.as_str());
     }
     sized_window(app, (window::MIN_SIZE.x, window::MIN_SIZE.y))
@@ -1811,7 +1814,7 @@ fn a_short_scan_needs_no_reassurance() {
 #[test]
 fn a_finished_scan_shows_no_reassurance() {
     let mut app = easy_scanned_app();
-    app.scan_duration = Some(Duration::from_secs(122));
+    app.scan.duration = Some(Duration::from_secs(122));
     let harness = window(app);
     assert!(harness.query_by_label(STILL_CHECKING).is_none());
 }
@@ -1950,8 +1953,8 @@ fn a_running_update_shows_how_far_it_is_in_the_banner() {
     let updating = |download: Option<(u64, u64)>, step: Option<&str>| {
         let mut app = with_update(scanned_app());
         app.is_updating = true;
-        app.update_download = download;
-        app.update_step = step.map(str::to_string);
+        app.update.download = download;
+        app.update.step = step.map(str::to_string);
         window(app)
     };
 
@@ -2192,7 +2195,7 @@ fn a_finding_archived_from_its_details_comes_back_from_settings() {
     harness.run_steps(2);
     assert!(harness.query_by_label("Nothing archived.").is_some());
     assert_eq!(harness.state().issues.len(), 2);
-    assert!(harness.state().archived_issues.is_empty());
+    assert!(harness.state().scan.archived_issues.is_empty());
 }
 
 /// A fixed finding has nothing to hide, and nothing is archived while a
@@ -2208,7 +2211,7 @@ fn archive_is_offered_for_open_findings_and_not_during_a_run() {
 
     let mut app = scanned_app();
     app.selected_filtered_index = 0;
-    app.is_fixing = true;
+    app.repair.is_fixing = true;
     let harness = window(app);
     assert!(
         harness
@@ -2295,7 +2298,7 @@ fn update_now_shows_its_key_only_where_the_key_opens_the_update() {
 fn cancel_scan_shows_esc_only_while_esc_cancels() {
     let width = |filter: Option<Severity>| {
         let mut app = scanned_app();
-        app.is_scanning = true;
+        app.scan.is_scanning = true;
         app.severity_filter = filter;
         window(app).get_by_label("Cancel scan").rect().width()
     };
@@ -2361,11 +2364,11 @@ fn esc_closes_a_dialog_whose_field_has_the_caret() {
     app.select_setting(crate::config::SettingId::TempCleanThresholdMb);
     app.open_setting_input();
     let mut harness = window_with_keys(app);
-    assert!(harness.state().setting_input.is_some());
+    assert!(harness.state().overlays.setting_input.is_some());
 
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(harness.state().setting_input.is_none());
+    assert!(harness.state().overlays.setting_input.is_none());
 }
 
 /// Enter on a setting that takes a number opens its dialog. The dialog
@@ -2380,14 +2383,14 @@ fn enter_opens_the_number_dialog_and_a_second_enter_saves_it() {
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert!(
-        harness.state().setting_input.is_some(),
+        harness.state().overlays.setting_input.is_some(),
         "the dialog is open: {:?}",
         harness.state().status_message
     );
 
     harness.key_press(egui::Key::Enter);
     harness.run();
-    assert!(harness.state().setting_input.is_none());
+    assert!(harness.state().overlays.setting_input.is_none());
     assert!(
         harness
             .state()
@@ -2539,14 +2542,14 @@ fn f7_switches_modes_even_while_typing_in_the_search_box() {
     // The box is gone, and with it the caret: shortcuts answer again.
     harness.event(egui::Event::Text("?".to_string()));
     harness.run();
-    assert!(harness.state().show_help);
+    assert!(harness.state().overlays.show_help);
 }
 
 /// Easy mode before the first scan, behind page `page` of the
 /// introduction: what a first start draws.
 fn welcome_app(page: usize) -> App {
     let mut app = easy_fresh_app();
-    app.welcome = Some(page);
+    app.overlays.welcome = Some(page);
     app
 }
 
@@ -2634,7 +2637,7 @@ fn skip_is_as_big_as_next_and_leaves_at_once() {
 
         harness.get_by_label("Skip").click();
         harness.run();
-        assert_eq!(harness.state().welcome, None);
+        assert_eq!(harness.state().overlays.welcome, None);
         assert!(harness.query_by_label("Scan now").is_some());
         assert!(harness.query_by_label("Help").is_some());
     }
@@ -2652,7 +2655,7 @@ fn next_reads_through_the_introduction_and_into_the_window() {
     ] {
         harness.get_by_label(button).click();
         harness.run();
-        assert_eq!(harness.state().welcome, lands_on, "after {button}");
+        assert_eq!(harness.state().overlays.welcome, lands_on, "after {button}");
     }
     assert!(
         harness
@@ -2716,12 +2719,12 @@ fn the_introduction_promises_a_restore_point_only_while_one_is_made() {
 #[test]
 fn help_brings_the_introduction_back() {
     let mut app = easy_fresh_app();
-    app.show_help = true;
+    app.overlays.show_help = true;
     let mut harness = window(app);
     harness.get_by_label("Show the introduction").click();
     harness.run();
-    assert_eq!(harness.state().welcome, Some(0));
-    assert!(!harness.state().show_help);
+    assert_eq!(harness.state().overlays.welcome, Some(0));
+    assert!(!harness.state().overlays.show_help);
     assert!(harness.query_by_label("Welcome to WinMedic").is_some());
     assert!(harness.query_by_label("Keyboard shortcuts").is_none());
 }
@@ -2732,27 +2735,27 @@ fn the_keyboard_reads_on_and_skips_the_introduction() {
     let mut harness = window_with_keys(welcome_app(0));
     harness.key_press(egui::Key::Enter);
     harness.run();
-    assert_eq!(harness.state().welcome, Some(1));
+    assert_eq!(harness.state().overlays.welcome, Some(1));
     harness.event(egui::Event::Text("s".to_string()));
     harness.run();
-    assert!(!harness.state().is_scanning, "no scan behind the page");
-    assert_eq!(harness.state().welcome, Some(1));
+    assert!(!harness.state().scan.is_scanning, "no scan behind the page");
+    assert_eq!(harness.state().overlays.welcome, Some(1));
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert_eq!(harness.state().welcome, None);
+    assert_eq!(harness.state().overlays.welcome, None);
 }
 
 /// Help lists the keys the current mode binds, and no others.
 #[test]
 fn help_lists_only_the_keys_the_current_mode_binds() {
     let mut app = easy_fresh_app();
-    app.show_help = true;
+    app.overlays.show_help = true;
     let harness = window(app);
     assert!(harness.query_by_label("F7").is_some());
     assert!(harness.query_by_label("Tick all or none").is_none());
 
     let mut app = fresh_app();
-    app.show_help = true;
+    app.overlays.show_help = true;
     let harness = window(app);
     assert!(harness.query_by_label("F7").is_some());
     assert!(harness.query_by_label("Tick all or none").is_some());
@@ -2815,6 +2818,7 @@ fn send_report_shows_the_report_before_anything_is_sent() {
     assert!(
         harness
             .state()
+            .overlays
             .crash_report
             .as_ref()
             .is_some_and(|report| report.preview().contains("winmedic.exe+0x1035"))
@@ -2822,7 +2826,7 @@ fn send_report_shows_the_report_before_anything_is_sent() {
 
     harness.key_press(egui::Key::Escape);
     harness.run_steps(2);
-    assert!(harness.state().crash_report.is_none());
-    assert!(harness.state().crash_offer.is_some());
+    assert!(harness.state().overlays.crash_report.is_none());
+    assert!(harness.state().overlays.crash_offer.is_some());
     assert!(harness.query_by_label(CRASH_BANNER).is_some());
 }

@@ -149,10 +149,10 @@ impl App {
         }
         match page.settings().first() {
             Some(&first) => {
-                self.safety_focus = SafetyFocus::Settings;
+                self.safety.focus = SafetyFocus::Settings;
                 self.select_setting(first);
             }
-            None => self.safety_focus = SafetyFocus::Backups,
+            None => self.safety.focus = SafetyFocus::Backups,
         }
     }
 
@@ -199,7 +199,7 @@ impl App {
         let asks =
             self.selected_setting() == SettingId::ShareUsageData && !self.config.share_usage_data;
         if asks && self.offers_usage_data() {
-            self.usage_question = true;
+            self.usage.question = true;
         }
         asks
     }
@@ -242,7 +242,7 @@ impl App {
     pub fn open_setting_input(&mut self) {
         match self.selected_setting() {
             SettingId::TempCleanThresholdMb => {
-                self.setting_input = Some(SettingInput {
+                self.overlays.setting_input = Some(SettingInput {
                     setting_id: SettingId::TempCleanThresholdMb,
                     setting_name: "Temp file threshold".to_string(),
                     unit: "MB".to_string(),
@@ -253,7 +253,7 @@ impl App {
                 });
             }
             SettingId::MaxEventLogHours => {
-                self.setting_input = Some(SettingInput {
+                self.overlays.setting_input = Some(SettingInput {
                     setting_id: SettingId::MaxEventLogHours,
                     setting_name: "Event log analysis window".to_string(),
                     unit: "Hours (h)".to_string(),
@@ -264,7 +264,7 @@ impl App {
                 });
             }
             SettingId::HelperFrequencyHours => {
-                self.setting_input = Some(SettingInput {
+                self.overlays.setting_input = Some(SettingInput {
                     setting_id: SettingId::HelperFrequencyHours,
                     setting_name: "WinMedicHelper scan frequency".to_string(),
                     unit: "Hours (h)".to_string(),
@@ -282,7 +282,7 @@ impl App {
 
     /// Validate and apply the value in the active setting input modal.
     pub fn submit_setting_input(&mut self) -> bool {
-        let Some(input) = self.setting_input.as_mut() else {
+        let Some(input) = self.overlays.setting_input.as_mut() else {
             return false;
         };
 
@@ -329,14 +329,14 @@ impl App {
             _ => {}
         }
 
-        self.setting_input = None;
+        self.overlays.setting_input = None;
         self.apply_config_change(id);
         true
     }
 
     /// Close the active setting input modal without applying changes.
     pub fn cancel_setting_input(&mut self) {
-        self.setting_input = None;
+        self.overlays.setting_input = None;
     }
 
     /// Switch between Easy and Advanced mode — F7, as in a BIOS setup screen
@@ -429,7 +429,7 @@ impl App {
 
         self.rebuild_engine();
         let (progress, statuses) = Self::module_lists(&self.engine);
-        self.module_progress_list = progress;
+        self.scan.module_progress_list = progress;
         // Preserve per-module scan badges (`Passed`, `Failed`, etc.) across
         // setting changes even after a clean scan where `issues.is_empty()`.
         self.module_statuses = Self::reconcile_module_statuses(&statuses, &self.module_statuses);

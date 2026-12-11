@@ -26,9 +26,9 @@ impl Progress {
     /// The bar for what `app` is doing: the same fraction the window's own
     /// progress bar shows.
     pub fn of(app: &App) -> Self {
-        let fraction = if app.is_scanning {
-            f32::from(app.scan_overall_progress) / 100.0
-        } else if app.is_fixing {
+        let fraction = if app.scan.is_scanning {
+            f32::from(app.scan.overall_progress) / 100.0
+        } else if app.repair.is_fixing {
             app.repair_fraction()
         } else if app.is_updating {
             // The steps around the download take a second or two and have
@@ -219,19 +219,19 @@ mod tests {
         let mut app = App::new();
         assert_eq!(Progress::of(&app), Progress::Idle);
 
-        app.is_scanning = true;
+        app.scan.is_scanning = true;
         assert_eq!(Progress::of(&app), Progress::Starting);
-        app.scan_overall_progress = 40;
+        app.scan.overall_progress = 40;
         assert_eq!(Progress::of(&app), Progress::Percent(40));
 
-        app.is_scanning = false;
-        app.is_fixing = true;
-        app.total_to_fix = 4;
+        app.scan.is_scanning = false;
+        app.repair.is_fixing = true;
+        app.repair.total_to_fix = 4;
         assert_eq!(Progress::of(&app), Progress::Starting);
-        app.fixed_count = 1;
+        app.repair.fixed_count = 1;
         assert_eq!(Progress::of(&app), Progress::Percent(25));
 
-        app.is_fixing = false;
+        app.repair.is_fixing = false;
         assert_eq!(Progress::of(&app), Progress::Idle);
     }
 
@@ -243,21 +243,21 @@ mod tests {
         app.is_updating = true;
         assert_eq!(Progress::of(&app), Progress::Starting);
 
-        app.update_download = Some((4_000_000, 16_000_000));
+        app.update.download = Some((4_000_000, 16_000_000));
         assert_eq!(Progress::of(&app), Progress::Percent(25));
-        app.update_download = Some((16_000_000, 16_000_000));
+        app.update.download = Some((16_000_000, 16_000_000));
         assert_eq!(Progress::of(&app), Progress::Percent(100));
 
         // A release that does not say how large the file is.
-        app.update_download = Some((4_000_000, 0));
+        app.update.download = Some((4_000_000, 0));
         assert_eq!(Progress::of(&app), Progress::Starting);
 
         // A scan that runs meanwhile is what the button shows.
-        app.is_scanning = true;
-        app.scan_overall_progress = 40;
+        app.scan.is_scanning = true;
+        app.scan.overall_progress = 40;
         assert_eq!(Progress::of(&app), Progress::Percent(40));
 
-        app.is_scanning = false;
+        app.scan.is_scanning = false;
         app.is_updating = false;
         assert_eq!(Progress::of(&app), Progress::Idle);
     }

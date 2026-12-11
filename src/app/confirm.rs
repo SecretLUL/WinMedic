@@ -430,7 +430,8 @@ impl App {
         let request = self.pending_confirm.as_ref()?;
         if matches!(request, ConfirmRequest::Remove) {
             return Some(
-                self.cached_remove_body
+                self.overlays
+                    .cached_remove_body
                     .get_or_insert_with(|| ConfirmRequest::Remove.body())
                     .clone(),
             );
@@ -442,14 +443,14 @@ impl App {
         if self.pending_confirm.is_none()
             && !self.should_quit
             && !self.is_busy()
-            && let Some(next) = self.deferred_confirm.take()
+            && let Some(next) = self.overlays.deferred_confirm.take()
         {
             self.pending_confirm = Some(next);
         }
     }
 
     pub fn dismiss_confirm(&mut self) {
-        self.cached_remove_body = None;
+        self.overlays.cached_remove_body = None;
         if let Some(request) = self.pending_confirm.take() {
             match request {
                 ConfirmRequest::Rollback { .. } => {
@@ -488,7 +489,7 @@ impl App {
                 Some("WinMedic is still working. Remove it once that has finished.".to_string());
             return;
         }
-        self.cached_remove_body = Some(ConfirmRequest::Remove.body());
+        self.overlays.cached_remove_body = Some(ConfirmRequest::Remove.body());
         self.pending_confirm = Some(ConfirmRequest::Remove);
     }
 
@@ -502,7 +503,7 @@ impl App {
         // about to be deleted, and no update is started on the way out.
         self.system_actions.persist_config = false;
         self.system_actions.persist_scan_state = false;
-        self.restart_into = None;
+        self.update.restart_into = None;
 
         (self.system_actions.request_removal)();
         self.status_message = Some("Removing WinMedic from this PC...".to_string());
@@ -573,8 +574,8 @@ impl App {
         };
 
         self.is_updating = true;
-        self.update_step = None;
-        self.update_download = None;
+        self.update.step = None;
+        self.update.download = None;
         self.status_message = Some(format!(
             "Downloading WinMedic v{}...",
             version.trim_start_matches(['v', 'V'])
@@ -631,10 +632,13 @@ impl App {
     /// registry restore, and ending the process there would leave a repair half
     /// done. So the restart waits for it; this runs every frame.
     pub(super) fn restart_into_update_when_idle(&mut self) {
-        if self.is_busy() || self.pending_confirm.is_some() || self.deferred_confirm.is_some() {
+        if self.is_busy()
+            || self.pending_confirm.is_some()
+            || self.overlays.deferred_confirm.is_some()
+        {
             return;
         }
-        let Some(exe) = self.restart_into.take() else {
+        let Some(exe) = self.update.restart_into.take() else {
             return;
         };
         match (self.system_actions.start_installed_update)(&exe) {
@@ -649,7 +653,7 @@ impl App {
 
     /// Execute whatever action the confirmation dialog was asking about.
     pub fn confirm_pending_action(&mut self) {
-        self.cached_remove_body = None;
+        self.overlays.cached_remove_body = None;
         let Some(request) = self.pending_confirm.take() else {
             return;
         };
@@ -666,7 +670,7 @@ impl App {
                     self.promote_deferred_confirm();
                     return;
                 };
-                self.is_restoring = true;
+                self.safety.is_restoring = true;
                 self.status_message = Some(format!("Restoring '{}'...", description));
 
                 let tx = self.bg_tx.clone();
@@ -714,7 +718,7 @@ impl App {
                 self.promote_deferred_confirm();
             }
             ConfirmRequest::RestartRequired { .. } => {
-                self.deferred_confirm = None;
+                self.overlays.deferred_confirm = None;
                 if let Err(e) = (self.system_actions.restart_system)() {
                     self.status_message = Some(format!("System restart failed: {}", e));
                 } else {
@@ -722,7 +726,7 @@ impl App {
                 }
             }
             ConfirmRequest::Remove => {
-                self.deferred_confirm = None;
+                self.overlays.deferred_confirm = None;
                 self.remove_from_this_pc();
             }
             ConfirmRequest::RepairWithoutRestorePoint { .. } => {

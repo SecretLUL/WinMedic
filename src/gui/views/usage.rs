@@ -22,7 +22,7 @@ const COLUMN: f32 = 620.0;
 const ANSWERS: f32 = 70.0;
 
 pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    let Some(receiver) = app.usage_receiver else {
+    let Some(receiver) = app.usage.receiver else {
         return;
     };
     let whole = ui.available_rect_before_wrap();

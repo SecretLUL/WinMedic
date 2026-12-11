@@ -116,15 +116,15 @@ fn confirm_modal_keys_test() {
 #[test]
 fn help_overlay_only_responds_to_its_own_keys() {
     let mut app = app();
-    app.show_help = true;
+    app.overlays.show_help = true;
     app.active_tab = TAB_HOME;
 
     handle_key(&mut app, Key::Char('2'));
-    assert!(app.show_help, "still open");
+    assert!(app.overlays.show_help, "still open");
     assert_eq!(app.active_tab, TAB_HOME, "tab switch was swallowed");
 
     handle_key(&mut app, Key::Esc);
-    assert!(!app.show_help);
+    assert!(!app.overlays.show_help);
 }
 
 /// `/` asks for the search box; it does not start capturing text itself.
@@ -154,11 +154,14 @@ fn slash_requests_the_search_box_only_on_the_findings_view() {
 
     app.active_tab = TAB_SETTINGS;
     handle_key(&mut app, Key::Char('/'));
-    assert!(!app.focus_search, "nothing to focus on the settings view");
+    assert!(
+        !app.overlays.focus_search,
+        "nothing to focus on the settings view"
+    );
 
     app.active_tab = TAB_HOME;
     handle_key(&mut app, Key::Char('/'));
-    assert!(app.focus_search);
+    assert!(app.overlays.focus_search);
     assert_eq!(app.search_query, "", "and types nothing by itself");
 }
 
@@ -270,7 +273,7 @@ fn u_means_rollback_on_settings_and_update_notice_everywhere_else() {
     assert!(app.pending_confirm.is_none());
 
     app.active_tab = TAB_SETTINGS;
-    app.backup_records.clear();
+    app.safety.backup_records.clear();
     handle_key(&mut app, Key::Char('u'));
     // No backups to roll back, so it explains itself instead.
     assert!(app.pending_confirm.is_none());
@@ -281,17 +284,20 @@ fn u_means_rollback_on_settings_and_update_notice_everywhere_else() {
 fn b_hands_the_arrow_keys_to_the_backup_list_and_back() {
     let mut app = app();
     app.active_tab = TAB_SETTINGS;
-    app.backup_records = vec![backup("a"), backup("b"), backup("c")];
+    app.safety.backup_records = vec![backup("a"), backup("b"), backup("c")];
     app.select_setting(SettingId::CreateVssBeforeRepair);
 
     // Focus starts on the settings list.
     handle_key(&mut app, Key::Down);
     assert_eq!(app.selected_setting(), SettingId::AutoBackupRegistry);
-    assert_eq!(app.selected_backup_index, 0, "the backup list stayed put");
+    assert_eq!(
+        app.safety.selected_backup_index, 0,
+        "the backup list stayed put"
+    );
 
     handle_key(&mut app, Key::Char('b'));
     handle_key(&mut app, Key::Down);
-    assert_eq!(app.selected_backup_index, 1);
+    assert_eq!(app.safety.selected_backup_index, 1);
     assert_eq!(
         app.selected_setting(),
         SettingId::AutoBackupRegistry,
@@ -304,7 +310,10 @@ fn b_hands_the_arrow_keys_to_the_backup_list_and_back() {
     handle_key(&mut app, Key::Char('+'));
     assert_eq!(app.config.temp_clean_threshold_mb, before);
     handle_key(&mut app, Key::Enter);
-    assert!(app.setting_input.is_none(), "Enter opens no input dialog");
+    assert!(
+        app.overlays.setting_input.is_none(),
+        "Enter opens no input dialog"
+    );
 
     // Esc gives the arrow keys back before it navigates anywhere.
     handle_key(&mut app, Key::Esc);
@@ -330,26 +339,26 @@ fn no_key_agrees_to_usage_data_and_esc_declines() {
         Key::F7,
     ] {
         let mut app = app();
-        app.usage_question = true;
+        app.usage.question = true;
         let mode = app.config.advanced_mode;
         handle_key(&mut app, key);
-        assert!(app.usage_question, "{key:?} left the question");
+        assert!(app.usage.question, "{key:?} left the question");
         assert!(!app.config.share_usage_data, "{key:?} agreed");
-        assert!(!app.is_scanning, "{key:?} reached the window behind");
+        assert!(!app.scan.is_scanning, "{key:?} reached the window behind");
         assert_eq!(app.config.advanced_mode, mode);
     }
 
     let mut app = app();
-    app.usage_question = true;
-    app.usage_preview = Some("[]".to_string());
+    app.usage.question = true;
+    app.usage.preview = Some("[]".to_string());
     handle_key(&mut app, Key::Esc);
     assert!(
-        app.usage_preview.is_none(),
+        app.usage.preview.is_none(),
         "the first Esc closes the preview"
     );
-    assert!(app.usage_question);
+    assert!(app.usage.question);
     handle_key(&mut app, Key::Esc);
-    assert!(!app.usage_question);
+    assert!(!app.usage.question);
     assert!(!app.config.share_usage_data);
 }
 
@@ -443,7 +452,7 @@ fn f7_waits_while_a_dialog_is_open() {
     assert!(app.config.advanced_mode);
 
     app.pending_confirm = None;
-    app.show_help = true;
+    app.overlays.show_help = true;
     handle_key(&mut app, Key::F7);
     assert!(app.config.advanced_mode);
 }
@@ -464,7 +473,7 @@ fn easy_mode_leaves_the_keys_for_hidden_controls_inert() {
 
     assert!(app.issues.iter().all(|i| i.is_selected), "nothing unticked");
     assert!(!app.has_active_filters(), "nothing filtered");
-    assert!(!app.focus_search, "no search box to focus");
+    assert!(!app.overlays.focus_search, "no search box to focus");
     assert!(!app.dry_run, "simulation untouched");
     assert_eq!(app.selected_filtered_index, 0, "the cursor did not move");
 
@@ -472,7 +481,7 @@ fn easy_mode_leaves_the_keys_for_hidden_controls_inert() {
     handle_key(&mut app, Key::Char('2'));
     assert_eq!(app.active_tab, TAB_SETTINGS);
     handle_key(&mut app, Key::Char('?'));
-    assert!(app.show_help);
+    assert!(app.overlays.show_help);
 }
 
 /// The introduction covers the whole window, so no key may reach what is
@@ -482,7 +491,7 @@ fn the_introduction_answers_its_own_keys_and_no_others() {
     let mut app = app_with_issues();
     app.config.advanced_mode = false;
     app.active_tab = TAB_HOME;
-    app.welcome = Some(0);
+    app.overlays.welcome = Some(0);
 
     for key in "sSrRfFdDqQ?12eEuUaAnNbB ".chars() {
         handle_key(&mut app, Key::Char(key));
@@ -499,36 +508,39 @@ fn the_introduction_answers_its_own_keys_and_no_others() {
     ] {
         handle_key(&mut app, key);
     }
-    assert_eq!(app.welcome, Some(0), "still on its first page");
-    assert!(!app.is_scanning && !app.is_fixing, "nothing started");
+    assert_eq!(app.overlays.welcome, Some(0), "still on its first page");
+    assert!(
+        !app.scan.is_scanning && !app.repair.is_fixing,
+        "nothing started"
+    );
     assert_eq!(app.active_tab, TAB_HOME);
     assert!(!app.config.advanced_mode, "F7 switched nothing");
-    assert!(!app.show_help && !app.should_quit && !app.dry_run);
+    assert!(!app.overlays.show_help && !app.should_quit && !app.dry_run);
     assert!(app.issues.iter().all(|i| i.is_selected), "nothing unticked");
 
     handle_key(&mut app, Key::Enter);
-    assert_eq!(app.welcome, Some(1));
+    assert_eq!(app.overlays.welcome, Some(1));
     handle_key(&mut app, Key::Right);
-    assert_eq!(app.welcome, Some(2));
+    assert_eq!(app.overlays.welcome, Some(2));
     handle_key(&mut app, Key::Left);
-    assert_eq!(app.welcome, Some(1));
+    assert_eq!(app.overlays.welcome, Some(1));
     handle_key(&mut app, Key::Backspace);
-    assert_eq!(app.welcome, Some(0));
+    assert_eq!(app.overlays.welcome, Some(0));
     handle_key(&mut app, Key::Esc);
-    assert_eq!(app.welcome, None, "Esc skips it");
+    assert_eq!(app.overlays.welcome, None, "Esc skips it");
 
     // And the window's own keys answer again.
     handle_key(&mut app, Key::Char('?'));
-    assert!(app.show_help);
+    assert!(app.overlays.show_help);
 }
 
 /// Enter on the last page is its own button, Get started.
 #[test]
 fn enter_on_the_last_page_of_the_introduction_leaves_it() {
     let mut app = app();
-    app.welcome = Some(crate::app::welcome::PAGES - 1);
+    app.overlays.welcome = Some(crate::app::welcome::PAGES - 1);
     handle_key(&mut app, Key::Enter);
-    assert_eq!(app.welcome, None);
+    assert_eq!(app.overlays.welcome, None);
 }
 
 /// The settings view looks the same in both modes, so it keys the same.
@@ -556,7 +568,7 @@ fn unbound_keys_are_ignored() {
 
     assert_eq!(app.active_tab, before);
     assert!(!app.should_quit);
-    assert!(!app.show_help);
+    assert!(!app.overlays.show_help);
 }
 
 #[test]
@@ -569,17 +581,17 @@ fn setting_input_modal_swallows_shortcuts_and_cancels_on_esc() {
 
     // Enter opens input modal
     handle_key(&mut app, Key::Enter);
-    assert!(app.setting_input.is_some());
+    assert!(app.overlays.setting_input.is_some());
 
     // Shortcuts behind the modal are swallowed
     handle_key(&mut app, Key::Char('q'));
     handle_key(&mut app, Key::Char('s'));
     assert!(!app.should_quit, "modal swallows 'q'");
-    assert!(!app.is_scanning, "modal swallows 's'");
+    assert!(!app.scan.is_scanning, "modal swallows 's'");
 
     // Esc cancels without saving
     handle_key(&mut app, Key::Esc);
-    assert!(app.setting_input.is_none());
+    assert!(app.overlays.setting_input.is_none());
     assert_eq!(app.config.temp_clean_threshold_mb, 500);
 }
 

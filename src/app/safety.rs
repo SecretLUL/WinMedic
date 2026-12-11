@@ -12,13 +12,13 @@ impl App {
     /// Called whenever that tab is opened, from any direction — the direct `[5]`
     /// jump, `[Tab]`, or the `←`/`→` arrows.
     pub fn load_safety_data(&mut self) {
-        self.audit_entries = self.audit_logger.recent_history();
-        self.backup_records = (self.system_actions.list_backups)();
+        self.safety.audit_entries = self.safety.audit_logger.recent_history();
+        self.safety.backup_records = (self.system_actions.list_backups)();
         self.clamp_backup_selection();
 
         // Querying VSS costs a PowerShell round trip, so only do it the first
         // time the tab is opened. [R] forces a refresh afterwards.
-        if !self.restore_points_requested {
+        if !self.safety.restore_points_requested {
             self.refresh_restore_points();
         }
     }
@@ -28,7 +28,7 @@ impl App {
     /// Both panes live on the same tab and both want the arrow keys, so one of
     /// them has to hold focus. `[B]` is the toggle.
     pub fn toggle_safety_focus(&mut self) {
-        self.safety_focus = match self.safety_focus {
+        self.safety.focus = match self.safety.focus {
             SafetyFocus::Settings => SafetyFocus::Backups,
             SafetyFocus::Backups => SafetyFocus::Settings,
         };
@@ -36,11 +36,11 @@ impl App {
 
     /// True while the backup list owns the arrow keys.
     pub fn backups_focused(&self) -> bool {
-        self.safety_focus == SafetyFocus::Backups
+        self.safety.focus == SafetyFocus::Backups
     }
 
     pub fn refresh_restore_points(&mut self) {
-        if self.restore_points_loading {
+        if self.safety.restore_points_loading {
             return;
         }
         // Merging this tab into Settings means every `[Tab]` and `→` that lands
@@ -51,8 +51,8 @@ impl App {
             return;
         };
         let list_restore_points = self.system_actions.list_restore_points;
-        self.restore_points_requested = true;
-        self.restore_points_loading = true;
+        self.safety.restore_points_requested = true;
+        self.safety.restore_points_loading = true;
         let tx = self.bg_tx.clone();
         handle.spawn(async move {
             let guard_tx = tx.clone();
@@ -66,45 +66,45 @@ impl App {
     }
 
     pub(super) fn clamp_backup_selection(&mut self) {
-        if self.backup_records.is_empty() {
-            self.selected_backup_index = 0;
-        } else if self.selected_backup_index >= self.backup_records.len() {
-            self.selected_backup_index = self.backup_records.len() - 1;
+        if self.safety.backup_records.is_empty() {
+            self.safety.selected_backup_index = 0;
+        } else if self.safety.selected_backup_index >= self.safety.backup_records.len() {
+            self.safety.selected_backup_index = self.safety.backup_records.len() - 1;
         }
     }
 
     /// Backup records newest first — the order the history tab renders them in.
     pub fn backups_newest_first(&self) -> Vec<&BackupRecord> {
-        self.backup_records.iter().rev().collect()
+        self.safety.backup_records.iter().rev().collect()
     }
 
     pub fn next_backup(&mut self) {
-        if !self.backup_records.is_empty() {
-            self.selected_backup_index =
-                (self.selected_backup_index + 1) % self.backup_records.len();
+        if !self.safety.backup_records.is_empty() {
+            self.safety.selected_backup_index =
+                (self.safety.selected_backup_index + 1) % self.safety.backup_records.len();
         }
     }
 
     pub fn prev_backup(&mut self) {
-        if !self.backup_records.is_empty() {
-            if self.selected_backup_index == 0 {
-                self.selected_backup_index = self.backup_records.len() - 1;
+        if !self.safety.backup_records.is_empty() {
+            if self.safety.selected_backup_index == 0 {
+                self.safety.selected_backup_index = self.safety.backup_records.len() - 1;
             } else {
-                self.selected_backup_index -= 1;
+                self.safety.selected_backup_index -= 1;
             }
         }
     }
 
     /// Ask for confirmation before importing the selected `.reg` backup.
     pub fn request_rollback(&mut self) {
-        if self.is_busy() || self.is_restoring {
+        if self.is_busy() || self.safety.is_restoring {
             self.status_message =
                 Some("A rollback cannot start while another operation is running.".to_string());
             return;
         }
 
         let ordered = self.backups_newest_first();
-        let Some(record) = ordered.get(self.selected_backup_index) else {
+        let Some(record) = ordered.get(self.safety.selected_backup_index) else {
             self.status_message = Some(
                 "No registry backup available. Backups are created by registry fixes.".to_string(),
             );
@@ -136,42 +136,42 @@ mod tests {
     #[test]
     fn backup_navigation_wraps_and_reads_newest_first() {
         let mut app = App::new();
-        app.backup_records = vec![record("a"), record("b"), record("c")];
+        app.safety.backup_records = vec![record("a"), record("b"), record("c")];
 
         // Records are stored oldest first but presented newest first.
         assert_eq!(app.backups_newest_first()[0].id, "c");
 
-        assert_eq!(app.selected_backup_index, 0);
+        assert_eq!(app.safety.selected_backup_index, 0);
         app.prev_backup();
-        assert_eq!(app.selected_backup_index, 2);
+        assert_eq!(app.safety.selected_backup_index, 2);
         app.next_backup();
-        assert_eq!(app.selected_backup_index, 0);
+        assert_eq!(app.safety.selected_backup_index, 0);
     }
 
     #[test]
     fn backup_navigation_on_an_empty_list_does_not_panic() {
         let mut app = App::new();
-        app.backup_records.clear();
+        app.safety.backup_records.clear();
         app.next_backup();
         app.prev_backup();
-        assert_eq!(app.selected_backup_index, 0);
+        assert_eq!(app.safety.selected_backup_index, 0);
     }
 
     #[test]
     fn selection_is_clamped_when_the_record_list_shrinks() {
         let mut app = App::new();
-        app.backup_records = vec![record("a"), record("b"), record("c")];
-        app.selected_backup_index = 2;
+        app.safety.backup_records = vec![record("a"), record("b"), record("c")];
+        app.safety.selected_backup_index = 2;
 
-        app.backup_records.truncate(1);
+        app.safety.backup_records.truncate(1);
         app.clamp_backup_selection();
-        assert_eq!(app.selected_backup_index, 0);
+        assert_eq!(app.safety.selected_backup_index, 0);
     }
 
     #[test]
     fn rollback_without_any_backup_explains_itself_instead_of_confirming() {
         let mut app = App::new();
-        app.backup_records.clear();
+        app.safety.backup_records.clear();
 
         app.request_rollback();
 
@@ -185,9 +185,9 @@ mod tests {
     #[test]
     fn rollback_targets_the_record_the_list_is_showing() {
         let mut app = App::new();
-        app.backup_records = vec![record("a"), record("b"), record("c")];
+        app.safety.backup_records = vec![record("a"), record("b"), record("c")];
         // Index 0 of the rendered list is the *newest* record.
-        app.selected_backup_index = 0;
+        app.safety.selected_backup_index = 0;
 
         app.request_rollback();
 
@@ -220,8 +220,8 @@ mod tests {
     #[test]
     fn rollback_is_refused_while_another_operation_runs() {
         let mut app = App::new();
-        app.backup_records = vec![record("a")];
-        app.is_scanning = true;
+        app.safety.backup_records = vec![record("a")];
+        app.scan.is_scanning = true;
 
         app.request_rollback();
 

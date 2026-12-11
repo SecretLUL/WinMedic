@@ -114,7 +114,7 @@ fn still_open(saved: ScanState) -> Vec<String> {
         Some(saved),
         false,
     );
-    assert!(app.archived_issues.is_empty());
+    assert!(app.scan.archived_issues.is_empty());
     app.issues
         .iter()
         .filter(|i| !i.is_fixed)
@@ -218,21 +218,21 @@ fn test_app_export_report() {
 #[test]
 fn the_scan_log_evicts_its_oldest_lines_once_it_is_full() {
     let mut app = App::new();
-    app.scan_log_messages.clear();
+    app.scan.log_messages.clear();
 
     // Push 2100 messages (exceeding MAX_LOG_LINES = 2000)
     for i in 0..2100 {
         app.push_scan_log(format!("Log line {}", i));
     }
 
-    assert_eq!(app.scan_log_messages.len(), MAX_LOG_LINES);
+    assert_eq!(app.scan.log_messages.len(), MAX_LOG_LINES);
     // The first 100 messages should have been evicted; line 100 should be the oldest
     assert_eq!(
-        app.scan_log_messages.front(),
+        app.scan.log_messages.front(),
         Some(&"Log line 100".to_string())
     );
     assert_eq!(
-        app.scan_log_messages.back(),
+        app.scan.log_messages.back(),
         Some(&"Log line 2099".to_string())
     );
 }
@@ -268,10 +268,10 @@ fn test_app_persists_and_restores_scan_state() {
         "Clean temp files",
         vec!["Delete temp files".to_string()],
     )];
-    app.health_score = 85;
+    app.scan.health_score = 85;
 
     let state = ScanState::new(
-        app.health_score,
+        app.scan.health_score,
         app.issues.clone(),
         app.module_statuses.clone(),
         Some(5),
