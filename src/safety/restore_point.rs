@@ -418,6 +418,19 @@ impl RestorePointService {
         }
     }
 
+    /// Never completes: for testing cancellation while a slow VSS checkpoint
+    /// is in flight.
+    #[cfg(test)]
+    pub(crate) fn pending() -> Self {
+        fn checkpoint(_description: String) -> RestorePointFuture {
+            Box::pin(std::future::pending())
+        }
+        Self {
+            checkpoint,
+            live: false,
+        }
+    }
+
     /// Whether [`Self::create`] reaches the real Windows System Restore.
     pub fn is_live(&self) -> bool {
         self.live
