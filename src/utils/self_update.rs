@@ -508,8 +508,8 @@ fn ensure_admin_staging_dir() -> Result<PathBuf, UpdateFailure> {
             dir.display()
         )));
     }
-    if let Some(who) = acl::who_else_can_change_file(&handle, Part::Store)
-        .map_err(UpdateFailure::Environment)?
+    if let Some(who) =
+        acl::who_else_can_change_file(&handle, Part::Store).map_err(UpdateFailure::Environment)?
     {
         return Err(UpdateFailure::Verification(format!(
             "{who} can change the staging folder {}",
@@ -926,7 +926,9 @@ pub fn swap_in_place(
     // it first costs nothing and covers the case where it *is* removable.
     let _ = fs::remove_file(retired);
 
-    swap_in_place_with(exe, staged, retired, target, |from, to| fs::rename(from, to))
+    swap_in_place_with(exe, staged, retired, target, |from, to| {
+        fs::rename(from, to)
+    })
 }
 
 fn swap_in_place_with(
@@ -2317,7 +2319,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), "DOWNLOAD");
         assert!(err.reason().contains("empty"), "{}", err.reason());
-        assert_eq!(fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(), "old");
+        assert_eq!(
+            fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(),
+            "old"
+        );
         assert_eq!(dir.names(), vec!["winmedic.exe"]);
     }
 
@@ -2346,7 +2351,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), "DOWNLOAD");
         assert!(err.reason().contains("ceiling"), "{}", err.reason());
-        assert_eq!(fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(), "old");
+        assert_eq!(
+            fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(),
+            "old"
+        );
         assert_eq!(dir.names(), vec!["winmedic.exe"]);
     }
 
@@ -2359,7 +2367,9 @@ mod tests {
             ),
             (
                 "WINMEDIC_SIG:UnknownError|",
-                SignatureStatus::Unknown("Get-AuthenticodeSignature returned 'UnknownError'".to_string()),
+                SignatureStatus::Unknown(
+                    "Get-AuthenticodeSignature returned 'UnknownError'".to_string(),
+                ),
             ),
         ] {
             let label = match &expected {

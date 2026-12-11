@@ -684,8 +684,7 @@ async fn a_tampered_asset_url_downgrades_the_update_to_the_browser_flow() {
 /// never a reason to reach for the launching one in a test.
 #[test]
 fn no_test_in_the_tree_launches_a_browser() {
-    let offenders =
-        crate::utils::test_guard::integration_test_lines_mentioning("launch_browser(");
+    let offenders = crate::utils::test_guard::integration_test_lines_mentioning("launch_browser(");
 
     assert!(
         offenders.is_empty(),

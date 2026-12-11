@@ -395,7 +395,8 @@ fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
     }
     let result = unsafe { read_descriptor(owner, dacl) };
     unsafe { LocalFree(descriptor) };
-    let (owner, grants) = result.ok_or_else(|| "the permission list is not readable".to_string())?;
+    let (owner, grants) =
+        result.ok_or_else(|| "the permission list is not readable".to_string())?;
     Ok(ComponentInspection::Security(owner, grants))
 }
 
@@ -829,10 +830,8 @@ mod tests {
 
     #[test]
     fn missing_file_fails_closed_in_admin_only_problem() {
-        let missing = std::env::temp_dir().join(format!(
-            "winmedic_acl_missing_{}.exe",
-            std::process::id()
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("winmedic_acl_missing_{}.exe", std::process::id()));
         let problem = admin_only_problem(&missing).expect("missing path must fail closed");
         assert!(problem.contains("could not be resolved"), "{problem}");
     }
@@ -894,7 +893,10 @@ mod tests {
         let inspected = inspect_component(&cmd).expect("cmd.exe security descriptor is readable");
         match inspected {
             ComponentInspection::Security(owner, grants) => {
-                assert_eq!(who_else_can_change(Part::File, &owner, grants.as_deref()), None);
+                assert_eq!(
+                    who_else_can_change(Part::File, &owner, grants.as_deref()),
+                    None
+                );
             }
             ComponentInspection::ReparsePoint => panic!("cmd.exe must not be a reparse point"),
         }
