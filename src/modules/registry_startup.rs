@@ -1,5 +1,5 @@
-use crate::engine::issue::{Issue, RiskScore, Severity};
-use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress};
+use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegValue};
@@ -20,12 +20,24 @@ const RUN_KEYS: [(&str, &str); 2] = [
     ),
 ];
 
+/// Stable 32-bit FNV-1a hash so values whose slugs match (`"My Tool"` vs
+/// `"My_Tool"`) never collide on the same finding id.
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 /// The id of the finding for the Run value `name` under the key with
-/// `prefix`: `reg_orphaned_hkcu_my_tool` for "My Tool".
+/// `prefix`: `reg_orphaned_hkcu_my_tool_<hash>` for "My Tool".
 ///
 /// Only an id: the repair reads the key again and deletes the value by its
 /// real name. Turning the id back into a name made every `_` a space, so a
-/// value named `My_Tool` was never deleted, or another one was.
+/// value named `My_Tool` was never deleted, or another one was; the short hash
+/// keeps `"My Tool"` and `"My_Tool"` distinct.
 fn issue_id(prefix: &str, name: &str) -> String {
     let slug: String = name
         .chars()
@@ -37,7 +49,8 @@ fn issue_id(prefix: &str, name: &str) -> String {
             }
         })
         .collect();
-    format!("{prefix}{slug}")
+    let hash = fnv1a_32(name.to_lowercase().as_bytes());
+    format!("{prefix}{slug}_{hash:08x}")
 }
 
 pub use crate::utils::system_info::{DRIVE_FIXED, DriveTypeSource};
@@ -58,14 +71,33 @@ fn missing_target(value: &RegValue, drive_type: &dyn Fn(char) -> u32) -> Option<
         return None;
     }
     let path = RegistryStartupModule::extract_exe_path(&value.data)?;
-    let nothing_there = program_candidates(&value.data)
-        .iter()
-        .all(|candidate| is_gone(candidate));
+    // Unexpanded environment variables anywhere in the path (e.g.
+    // `C:\Users\%USERNAME%\...`) cannot be judged from the elevated session:
+    // `%` is a legal NTFS character so `try_exists` would return `Ok(false)`.
+    if path.to_string_lossy().contains('%') {
+        return None;
+    }
+    let candidates = program_candidates(&value.data);
+    let nothing_there =
+        !candidates.is_empty() && candidates.iter().all(|candidate| is_gone(candidate));
     (path.is_absolute() && on_fixed_drive(&path, drive_type) && nothing_there).then_some(path)
 }
 
 /// The extensions a Run command's program is recognised by.
-const PROGRAM_EXTENSIONS: [&str; 4] = [".exe", ".bat", ".cmd", ".vbs"];
+const PROGRAM_EXTENSIONS: [&str; 5] = [".exe", ".com", ".bat", ".cmd", ".vbs"];
+
+/// Extensions Windows tries when an executable path omits its extension.
+const IMPLICIT_EXECUTABLE_EXTENSIONS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
+
+/// Characters illegal in a Windows file/folder component (outside the drive
+/// prefix). Unquoted argument tokens such as `--url=https://.../?a=1` or
+/// `/cfg:C:\foo.ini` carry these and must stop word-prefix candidate
+/// generation so `try_exists()` does not fail with an invalid-path error.
+fn has_illegal_path_char(token: &str) -> bool {
+    token
+        .chars()
+        .any(|c| matches!(c, ':' | '?' | '*' | '<' | '>' | '"' | '|'))
+}
 
 /// Where the words of an unquoted command end: before each run of
 /// whitespace, and at its end.
@@ -85,7 +117,8 @@ fn word_ends(command: &str) -> impl Iterator<Item = usize> + '_ {
 /// A quoted program is that file. For an unquoted command `CreateProcess`
 /// tries each run of words from the start (`C:\Program`, then
 /// `C:\Program Files\App\launcher`, ...), and completes a name that has no
-/// extension with `.exe`. The entry works when any of them is there.
+/// extension with `.exe`/`.com`/`.bat`/`.cmd`. The entry works when any of
+/// them is there.
 fn program_candidates(command: &str) -> Vec<PathBuf> {
     let trimmed = command.trim();
     let named: Vec<&str> = match trimmed
@@ -93,18 +126,31 @@ fn program_candidates(command: &str) -> Vec<PathBuf> {
         .and_then(|rest| rest.split_once('"'))
     {
         Some((quoted, _)) => vec![quoted],
-        None => word_ends(trimmed).map(|end| &trimmed[..end]).collect(),
+        None => {
+            let mut prefixes = Vec::new();
+            let mut prev_end = 0;
+            for (idx, end) in word_ends(trimmed).enumerate() {
+                if idx > 0 && has_illegal_path_char(&trimmed[prev_end..end]) {
+                    break;
+                }
+                prefixes.push(&trimmed[..end]);
+                prev_end = end;
+            }
+            prefixes
+        }
     };
     named
         .into_iter()
         .filter(|name| !name.is_empty())
         .flat_map(|name| {
             let path = PathBuf::from(name);
-            let completed = path
-                .extension()
-                .is_none()
-                .then(|| PathBuf::from(format!("{name}.exe")));
-            std::iter::once(path).chain(completed)
+            let mut out = vec![path.clone()];
+            if path.extension().is_none() {
+                for ext in IMPLICIT_EXECUTABLE_EXTENSIONS {
+                    out.push(PathBuf::from(format!("{name}{ext}")));
+                }
+            }
+            out
         })
         .collect()
 }
@@ -114,6 +160,7 @@ pub struct RegistryStartupModule {
     runner: Arc<dyn CommandRunner>,
     drive_type: DriveTypeSource,
     backup_dir: PathBuf,
+    not_checked: crate::modules::Unchecked,
 }
 
 impl RegistryStartupModule {
@@ -127,12 +174,19 @@ impl RegistryStartupModule {
             runner,
             drive_type: real_drive_type(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
+            not_checked: Default::default(),
         }
     }
 
     /// For tests: drives other than the machine's own.
     pub fn with_drive_type(mut self, drive_type: DriveTypeSource) -> Self {
         self.drive_type = drive_type;
+        self
+    }
+
+    /// For tests: registry backups go into this folder.
+    pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
+        self.backup_dir = dir;
         self
     }
 
@@ -146,7 +200,7 @@ impl RegistryStartupModule {
         }
 
         RegBackupManager::with_dir(self.backup_dir.clone())
-            .export_key(key_path, description)
+            .export_key_with(&*self.runner, key_path, description)
             .await
             .map(|_| ())
             .map_err(|e| {
@@ -172,24 +226,6 @@ impl RegistryStartupModule {
             .await?
             .unwrap_or_default();
         Ok(keys.into_iter().flat_map(|k| k.values).collect())
-    }
-
-    async fn send_progress(
-        progress_tx: &Option<Sender<ModuleProgress>>,
-        percent: u8,
-        step: &str,
-        log: Option<&str>,
-    ) {
-        if let Some(tx) = progress_tx {
-            let _ = tx
-                .send(ModuleProgress {
-                    module_id: "registry_startup".to_string(),
-                    progress_percent: percent,
-                    current_step: step.to_string(),
-                    log_message: log.map(|s| s.to_string()),
-                })
-                .await;
-        }
     }
 
     fn extract_exe_path(raw_cmd: &str) -> Option<PathBuf> {
@@ -314,15 +350,21 @@ impl DiagnosticModule for RegistryStartupModule {
         "[REG]"
     }
 
+    fn not_checked(&self) -> Vec<String> {
+        self.not_checked.notes()
+    }
+
     async fn scan(
         &self,
         progress_tx: Option<Sender<ModuleProgress>>,
     ) -> Result<Vec<Issue>, String> {
         let mut issues: Vec<Issue> = Vec::new();
+        self.not_checked.clear();
 
         for (step, (key, prefix)) in RUN_KEYS.iter().enumerate() {
-            Self::send_progress(
+            send_progress(
                 &progress_tx,
+                self.id(),
                 20 + 40 * step as u8,
                 &format!("Scanning {key}..."),
                 Some("Checking autostart entries..."),
@@ -332,8 +374,12 @@ impl DiagnosticModule for RegistryStartupModule {
             let values = match self.run_values(key).await {
                 Ok(values) => values,
                 Err(err) => {
-                    Self::send_progress(
+                    self.not_checked.push(format!(
+                        "{key} could not be read, so its autostart entries were not checked."
+                    ));
+                    send_progress(
                         &progress_tx,
+                        self.id(),
                         40 + 40 * step as u8,
                         "Not readable",
                         Some(&err),
@@ -349,32 +395,47 @@ impl DiagnosticModule for RegistryStartupModule {
                     continue;
                 };
                 let id = issue_id(prefix, &value.name);
-                // "My Tool" and "My_Tool" share an id; the repair removes both.
                 if issues.iter().any(|i| i.id == id) {
                     continue;
                 }
-                issues.push(Issue::new(
-                    id,
-                    self.id(),
-                    format!("Autostart entry without its program: '{}'", value.name),
-                    "Registry & Autostart",
-                    Severity::Warning,
-                    RiskScore::Low,
-                    format!(
-                        "The autostart entry '{}' starts a file that does not exist ({}), usually left by a program that was uninstalled.",
-                        value.name,
-                        path.display()
-                    ),
-                    format!("{key}\n{} = {}", value.name, value.data),
-                    "Remove the autostart entry after a .reg backup",
-                    vec![
-                        "Take a registry snapshot".to_string(),
-                        format!("Delete '{}' from {key}", value.name),
-                    ],
-                ));
+                let (recommended_fix, fix_steps) = if self.config.auto_backup_registry {
+                    (
+                        "Remove the autostart entry after a .reg backup",
+                        vec![
+                            "Take a registry snapshot".to_string(),
+                            format!("Delete '{}' from {key}", value.name),
+                        ],
+                    )
+                } else {
+                    (
+                        "Remove the autostart entry",
+                        vec![format!("Delete '{}' from {key}", value.name)],
+                    )
+                };
+                issues.push(
+                    Issue::new(
+                        id,
+                        self.id(),
+                        format!("Autostart entry without its program: '{}'", value.name),
+                        "Registry & Autostart",
+                        Severity::Warning,
+                        RiskScore::Low,
+                        format!(
+                            "The autostart entry '{}' starts a file that does not exist ({}), usually left by a program that was uninstalled.",
+                            value.name,
+                            path.display()
+                        ),
+                        format!("{key}\n{} = {}", value.name, value.data),
+                        recommended_fix,
+                        fix_steps,
+                    )
+                    .with_benefit(RepairBenefit::Leftovers)
+                    .with_pace(RepairPace::Quick),
+                );
             }
-            Self::send_progress(
+            send_progress(
                 &progress_tx,
+                self.id(),
                 40 + 40 * step as u8,
                 "Autostart entries checked",
                 Some(&format!("{key}: {valid} entries intact.")),
@@ -382,8 +443,9 @@ impl DiagnosticModule for RegistryStartupModule {
             .await;
         }
 
-        Self::send_progress(
+        send_progress(
             &progress_tx,
+            self.id(),
             100,
             "Registry and autostart diagnostics complete",
             None,
@@ -408,392 +470,5 @@ impl DiagnosticModule for RegistryStartupModule {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
-
-    /// `reg query` of the HKLM Run key on a German Windows 11, as captured.
-    fn real_run_key() -> String {
-        crate::utils::decode::decode_output(include_bytes!(
-            "../../tests/fixtures/console/reg_query_run_hklm.bin"
-        ))
-    }
-
-    /// The same key with one more value, whose program is gone.
-    fn run_key_with(name: &str) -> String {
-        format!(
-            "{}\r\n    {name}    REG_SZ    \"C:\\WinMedic-no-such-dir\\tool.exe\" --tray\r\n",
-            real_run_key().trim_end()
-        )
-    }
-
-    /// The same key with these values added, each `(name, data)` as REG_SZ.
-    fn run_key_plus(values: &[(&str, &str)]) -> String {
-        let mut text = real_run_key().trim_end().to_string();
-        for (name, data) in values {
-            text.push_str(&format!("\r\n    {name}    REG_SZ    {data}"));
-        }
-        text + "\r\n"
-    }
-
-    /// What `GetDriveTypeW` reports for the other kinds of drive.
-    const DRIVE_NO_ROOT_DIR: u32 = 1;
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_REMOTE: u32 = 4;
-
-    /// The drives the tests' PC has, whatever the machine running them has:
-    /// C: is its disk, E: a USB stick, Z: a mapped share, and no other
-    /// letter is in use.
-    fn drives(letter: char) -> u32 {
-        match letter {
-            'C' => DRIVE_FIXED,
-            'E' => DRIVE_REMOVABLE,
-            'Z' => DRIVE_REMOTE,
-            _ => DRIVE_NO_ROOT_DIR,
-        }
-    }
-
-    fn module(mock: &MockCommandRunner) -> RegistryStartupModule {
-        let config = ModuleConfig {
-            auto_backup_registry: false,
-            ..ModuleConfig::default()
-        };
-        RegistryStartupModule::with_runner(config, Arc::new(mock.clone()))
-            .with_drive_type(Arc::new(drives))
-    }
-
-    #[tokio::test]
-    async fn an_entry_whose_program_is_gone_is_found() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("HKLM", CmdOutput::ok(run_key_with("My_Old Tool")));
-        mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
-        let issues = module(&mock).scan(None).await.unwrap();
-
-        let issue = issues
-            .iter()
-            .find(|i| i.id == "reg_orphaned_hklm_my_old_tool")
-            .expect("the program is gone");
-        assert!(issue.title.contains("'My_Old Tool'"));
-        assert!(
-            !issues.iter().any(|i| i.id.contains("securityhealth")),
-            "%windir% is not an absolute path to judge"
-        );
-    }
-
-    // Elevated, WinMedic does not see the drives the user mapped; a USB disk
-    // may be unplugged, a share may not answer. None of them proves that a
-    // program is gone. None of these paths exists on any machine, so each
-    // was a finding before.
-    #[tokio::test]
-    async fn only_a_program_missing_from_a_fixed_drive_is_judged() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "HKLM",
-            CmdOutput::ok(run_key_plus(&[
-                (
-                    "Mapped Tool",
-                    r#""Z:\WinMedic-no-such-dir\tool.exe" --tray"#,
-                ),
-                ("Stick Tool", r"E:\WinMedic-no-such-dir\tool.exe"),
-                ("Unplugged Disk", r"Y:\WinMedic-no-such-dir\tool.exe /min"),
-                ("Share Tool", r#""\\winmedic.invalid\share\tool.exe""#),
-                ("Verbatim Share", r"\\?\UNC\winmedic.invalid\share\tool.exe"),
-                ("Verbatim Gone", r"\\?\C:\WinMedic-no-such-dir\tool.exe"),
-                ("Lower Case Gone", r"c:\WinMedic-no-such-dir\tool.exe"),
-            ])),
-        );
-        mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
-        let issues = module(&mock).scan(None).await.unwrap();
-        let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
-
-        for left_alone in [
-            "reg_orphaned_hklm_mapped_tool",
-            "reg_orphaned_hklm_stick_tool",
-            "reg_orphaned_hklm_unplugged_disk",
-            "reg_orphaned_hklm_share_tool",
-            "reg_orphaned_hklm_verbatim_share",
-        ] {
-            assert!(!ids.contains(&left_alone), "{left_alone}: {ids:?}");
-        }
-        // On the fixed drive a missing file still is one.
-        assert!(ids.contains(&"reg_orphaned_hklm_verbatim_gone"), "{ids:?}");
-        assert!(
-            ids.contains(&"reg_orphaned_hklm_lower_case_gone"),
-            "{ids:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_repair_leaves_an_entry_on_a_mapped_drive_alone() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "reg.exe query",
-            CmdOutput::ok(run_key_plus(&[(
-                "Mapped Tool",
-                r#""Z:\WinMedic-no-such-dir\tool.exe" --tray"#,
-            )])),
-        );
-        mock.add_response("reg.exe delete", CmdOutput::ok(""));
-        let _ = module(&mock)
-            .fix("reg_orphaned_hklm_mapped_tool", None)
-            .await;
-        assert!(
-            !mock.executed().iter().any(|c| c.contains("delete")),
-            "{:?}",
-            mock.executed()
-        );
-    }
-
-    #[tokio::test]
-    async fn the_repair_deletes_the_value_by_its_real_name() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("My_Old Tool")));
-        mock.add_response("reg.exe delete", CmdOutput::ok(""));
-        mock.add_response_after(
-            "reg.exe delete",
-            "reg.exe query",
-            CmdOutput::ok(real_run_key()),
-        );
-
-        let msg = module(&mock)
-            .fix("reg_orphaned_hklm_my_old_tool", None)
-            .await
-            .unwrap();
-        assert!(msg.contains("'My_Old Tool'"), "{msg}");
-        assert!(mock.executed().contains(
-            &r"reg.exe delete HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v My_Old Tool /f"
-                .to_string()
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_refused_delete_is_a_failure() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("Tool")));
-        mock.add_response(
-            "reg.exe delete",
-            CmdOutput::with_output(1, "", "Zugriff verweigert"),
-        );
-        let err = module(&mock)
-            .fix("reg_orphaned_hklm_tool", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("Zugriff verweigert"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn a_value_that_stays_is_a_failure() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("reg.exe query", CmdOutput::ok(run_key_with("Tool")));
-        mock.add_response("reg.exe delete", CmdOutput::ok(""));
-        let err = module(&mock)
-            .fix("reg_orphaned_hklm_tool", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("still in"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn an_entry_that_is_gone_already_is_not_deleted_again() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("reg.exe query", CmdOutput::ok(real_run_key()));
-        let msg = module(&mock)
-            .fix("reg_orphaned_hklm_tool", None)
-            .await
-            .unwrap();
-        assert!(msg.contains("already gone"), "{msg}");
-        assert!(!mock.executed().iter().any(|c| c.contains("delete")));
-    }
-
-    #[test]
-    fn the_default_value_is_never_judged() {
-        for name in ["(Standard)", ""] {
-            let value = RegValue {
-                name: name.to_string(),
-                kind: "REG_SZ".to_string(),
-                data: r"C:\WinMedic-no-such-dir\tool.exe".to_string(),
-            };
-            assert_eq!(missing_target(&value, &drives), None);
-        }
-    }
-
-    /// A runner that has the registry, as the real one does: the Run key
-    /// under HKLM holds `values`, the one under HKCU nothing.
-    struct WithRegistry {
-        commands: MockCommandRunner,
-        values: Vec<RegValue>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for WithRegistry {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            timeout: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.commands.run(program, args, timeout).await
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            log_tx: Option<Sender<String>>,
-            timeout: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.commands
-                .run_streaming(program, args, log_tx, timeout)
-                .await
-        }
-
-        fn registry_string_values(&self, key: &str) -> Option<Result<Vec<RegValue>, String>> {
-            Some(Ok(if key.starts_with("HKLM") {
-                self.values.clone()
-            } else {
-                Vec::new()
-            }))
-        }
-    }
-
-    /// A program under a folder whose name the console code page lacks is
-    /// there, and its entry stays. `reg query` printed the path as
-    /// `...Lukasz_?...` on a PC with code page 850: a file that does not
-    /// exist, and the entry was deleted.
-    #[tokio::test]
-    async fn an_entry_under_a_folder_the_code_page_lacks_is_not_orphaned() {
-        let dir = std::env::temp_dir().join(format!(
-            "winmedic_run_\u{141}ukasz_\u{20ac}_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("tool.exe");
-        std::fs::write(&program, b"").unwrap();
-        let on_c = program.to_string_lossy().starts_with(['C', 'c']);
-
-        let commands = MockCommandRunner::new();
-        let runner = WithRegistry {
-            commands: commands.clone(),
-            values: vec![RegValue {
-                name: "Tool".to_string(),
-                kind: "REG_SZ".to_string(),
-                data: format!("\"{}\" --tray", program.display()),
-            }],
-        };
-        let config = ModuleConfig {
-            auto_backup_registry: false,
-            ..ModuleConfig::default()
-        };
-        let module = RegistryStartupModule::with_runner(config, Arc::new(runner))
-            .with_drive_type(Arc::new(drives));
-        let issues = module.scan(None).await.unwrap();
-        assert!(issues.is_empty(), "{:?}", issues[0].title);
-        assert!(commands.executed().is_empty(), "{:?}", commands.executed());
-
-        // What `reg query` made of the same path, a look-alike letter for
-        // one that the code page lacks, is a file that is not there.
-        let with = |from: char, to: &str| RegValue {
-            name: "Tool".to_string(),
-            kind: "REG_SZ".to_string(),
-            data: format!("\"{}\" --tray", program.display()).replace(from, to),
-        };
-        assert_eq!(
-            missing_target(&with('\u{141}', "L"), &drives).is_some(),
-            on_c
-        );
-        // #268. Its `?` for a character without a look-alike is no name a
-        // file can have: Windows answers with an error, not with "not
-        // found", as it does for a volume that is locked or damaged. A
-        // program that cannot be looked at is not a deleted one.
-        assert_eq!(missing_target(&with('\u{20ac}', "?"), &drives), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // Some letters change their length in UTF-8 when lowercased: U+0130 grows
-    // from 2 bytes to 3, U+212B and U+212A shrink from 3 to 2 and 1.
-    #[test]
-    fn an_unquoted_path_with_a_dotted_capital_i_stops_at_its_extension() {
-        assert_eq!(
-            RegistryStartupModule::extract_exe_path("C:\\Users\\\u{130}lkay\\tool.exe /background"),
-            Some(PathBuf::from("C:\\Users\\\u{130}lkay\\tool.exe"))
-        );
-    }
-
-    /// Three shapes of a working entry that came out as a file that is not
-    /// there, and were ticked for deletion.
-    #[test]
-    fn an_unquoted_command_is_cut_where_windows_cuts_it() {
-        let named = |command: &str| RegistryStartupModule::extract_exe_path(command);
-        assert_eq!(
-            named(r"C:\Tools\start.bat C:\Tools\app.exe"),
-            Some(PathBuf::from(r"C:\Tools\start.bat"))
-        );
-        assert_eq!(
-            named(r"C:\Users\john.exeter\AppData\app.exe --min"),
-            Some(PathBuf::from(r"C:\Users\john.exeter\AppData\app.exe"))
-        );
-        assert_eq!(
-            named(r"C:\Program Files\App\app.exe --tray"),
-            Some(PathBuf::from(r"C:\Program Files\App\app.exe"))
-        );
-        // No extension and several words: where the name ends is not known.
-        assert_eq!(named(r"C:\Program Files\App\launcher --tray"), None);
-        assert_eq!(
-            named(r"C:\Tools\launcher"),
-            Some(PathBuf::from(r"C:\Tools\launcher"))
-        );
-
-        // A program named without its extension is there when the .exe is.
-        let fixed = |_: char| DRIVE_FIXED;
-        let value = |data: String| RegValue {
-            name: "Entry".to_string(),
-            kind: "REG_SZ".to_string(),
-            data,
-        };
-        let system32 = std::env::var("SystemRoot").unwrap() + r"\System32";
-        for working in [
-            format!(r"{system32}\cmd /c rem"),
-            format!(r"{system32}\cmd"),
-            format!("\"{system32}\\cmd\" /c rem"),
-            format!(r"{system32}\cmd.exe /c rem"),
-        ] {
-            assert_eq!(
-                missing_target(&value(working.clone()), &fixed),
-                None,
-                "{working}"
-            );
-        }
-        for gone in [
-            format!(r"{system32}\winmedic-no-such-tool.exe /x"),
-            format!(r"{system32}\winmedic-no-such-tool"),
-            format!("\"{system32}\\winmedic no such tool.exe\" /x"),
-        ] {
-            assert!(
-                missing_target(&value(gone.clone()), &fixed).is_some(),
-                "{gone}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unquoted_path_with_a_dotted_capital_i_and_no_arguments_does_not_panic() {
-        assert_eq!(
-            RegistryStartupModule::extract_exe_path("C:\\Users\\\u{130}lkay\\tool.exe"),
-            Some(PathBuf::from("C:\\Users\\\u{130}lkay\\tool.exe"))
-        );
-    }
-
-    #[test]
-    fn an_unquoted_path_with_angstrom_and_kelvin_signs_stops_at_its_extension() {
-        assert_eq!(
-            RegistryStartupModule::extract_exe_path(
-                "C:\\Program Files\\\u{212B}\u{212A}\\tool.exe --min"
-            ),
-            Some(PathBuf::from(
-                "C:\\Program Files\\\u{212B}\u{212A}\\tool.exe"
-            ))
-        );
-    }
-}
+#[path = "registry_startup_tests.rs"]
+mod tests;
