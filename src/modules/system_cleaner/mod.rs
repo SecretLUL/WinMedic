@@ -25,7 +25,7 @@ pub use winsxs::{
 use crate::engine::issue::{Issue, RepairPace, RiskScore, Severity};
 use crate::modules::{
     DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, Repaired, SERVICING_TIMEOUT,
-    console_lines, dism_finished, dism_restart_note, send_progress,
+    console_lines, dism_finished, dism_restart_note, send_fix_step, send_progress,
 };
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
@@ -34,10 +34,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 use winsxs::{
     ANALYSIS_EXPECTED_DEFAULT, ANALYSIS_STARTS_AT, DISM_ANALYZE_ARGS, DISM_ANALYZE_TIMEOUT,
-    DISM_CLEANUP_ARGS, WINSXS_UNPARSEABLE_NOT_CHECKED, analysis_percent, minutes_and_seconds,
-    store_not_checked,
+    DISM_CLEANUP_ARGS, DISM_VERIFY_TIMEOUT, WINSXS_UNPARSEABLE_NOT_CHECKED, analysis_percent,
+    minutes_and_seconds, store_not_checked,
 };
 
 pub struct SystemCleanerModule {
@@ -52,6 +53,9 @@ pub struct SystemCleanerModule {
     analysis_tick: Duration,
     /// [`DISM_ANALYZE_TIMEOUT`], or a test's own limit.
     analysis_timeout: Duration,
+    /// [`DISM_VERIFY_TIMEOUT`], or a test's own limit for package recounting
+    /// during a repair.
+    verify_timeout: Duration,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
@@ -89,6 +93,7 @@ impl SystemCleanerModule {
             scan_count_max_age: SCAN_COUNT_MAX_AGE,
             analysis_tick: Duration::from_secs(1),
             analysis_timeout: DISM_ANALYZE_TIMEOUT,
+            verify_timeout: DISM_VERIFY_TIMEOUT,
             not_checked: Default::default(),
         }
     }
@@ -104,6 +109,12 @@ impl SystemCleanerModule {
     /// into a short limit on purpose (#339); nothing else can make it late.
     pub fn with_analysis_timeout(mut self, limit: Duration) -> Self {
         self.analysis_timeout = limit;
+        self
+    }
+
+    /// For tests: how long the repair gives a WinSxS package recount.
+    pub fn with_verify_timeout(mut self, limit: Duration) -> Self {
+        self.verify_timeout = limit;
         self
     }
 
@@ -199,13 +210,25 @@ impl SystemCleanerModule {
     }
 
     /// How many reclaimable packages DISM counts, or `None` when the store
-    /// could not be read or DISM's output was unparseable.
-    async fn count_reclaimable_packages(&self, dbg: &DebugTrace) -> Option<u32> {
-        dbg.run(
+    /// could not be read, timed out, or DISM's output was unparseable.
+    ///
+    /// Streamed and announced as its own repair sub-step so DISM's progress
+    /// bar reaches the window instead of leaving the repair frozen at 100%
+    /// after `StartComponentCleanup`.
+    async fn count_reclaimable_packages(
+        &self,
+        issue_id: &str,
+        progress_tx: &Option<Sender<FixProgress>>,
+        dbg: &DebugTrace,
+        step: &str,
+    ) -> Option<u32> {
+        send_fix_step(progress_tx, issue_id, step).await;
+        dbg.run_streaming(
             &self.runner,
             "dism.exe",
             DISM_ANALYZE_ARGS,
-            DISM_ANALYZE_TIMEOUT,
+            console_lines(issue_id, progress_tx.as_ref()),
+            self.verify_timeout,
         )
         .await
         .ok()
@@ -221,6 +244,21 @@ impl SystemCleanerModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<Repaired, String> {
+        self.clean_component_store_cancellable(issue_id, progress_tx, CancellationToken::new())
+            .await
+            .unwrap_or_else(|| Err("Cancelled by the user.".to_string()))
+    }
+
+    /// Cancellable [`Self::clean_component_store`]: cancelling before or during
+    /// `StartComponentCleanup` cancels the repair (`None`), while cancelling
+    /// during the post-cleanup recount stops DISM and keeps the finished
+    /// cleanup (`Some(Ok(...))`).
+    async fn clean_component_store_cancellable(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+        cancel: CancellationToken,
+    ) -> Option<Result<Repaired, String>> {
         let dbg = DebugTrace::fix(issue_id, progress_tx.clone(), self.config.verbose_logging);
         dbg.section("WinSxS component store cleanup").await;
         dbg.hint("DISM refuses to touch the component store without Administrator rights")
@@ -233,27 +271,64 @@ impl SystemCleanerModule {
                 .await;
                 Some(count)
             }
-            None => self.count_reclaimable_packages(&dbg).await,
+            None => {
+                let count = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    count = self.count_reclaimable_packages(
+                        issue_id,
+                        &progress_tx,
+                        &dbg,
+                        "Counting reclaimable WinSxS packages (DISM)...",
+                    ) => count,
+                };
+                send_fix_step(
+                    &progress_tx,
+                    issue_id,
+                    "Cleaning the WinSxS component store (DISM)...",
+                )
+                .await;
+                count
+            }
         };
         // Streamed for its progress bar: the cleanup takes minutes.
-        let out = dbg
-            .run_streaming(
+        let out = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            res = dbg.run_streaming(
                 &self.runner,
                 "dism.exe",
                 DISM_CLEANUP_ARGS,
                 console_lines(issue_id, progress_tx.as_ref()),
                 SERVICING_TIMEOUT,
-            )
-            .await?;
+            ) => match res {
+                Ok(out) => out,
+                Err(err) => return Some(Err(err)),
+            },
+        };
         if dism_finished(&out) {
-            let left = self.count_reclaimable_packages(&dbg).await;
+            let restart = dism_restart_note(&out);
+            let verified = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                left = self.count_reclaimable_packages(
+                    issue_id,
+                    &progress_tx,
+                    &dbg,
+                    "Verifying WinSxS component store after cleanup (DISM)...",
+                ) => Some(left),
+            };
+            let Some(left) = verified else {
+                return Some(Ok(Repaired::Changed(format!(
+                    "WinSxS component store cleaned successfully (StartComponentCleanup finished). Package verification was skipped after cancellation.{restart}"
+                ))));
+            };
             if let Some(left) = left {
                 self.paths
                     .remember_packages_left(Some(left).filter(|&n| n > 0));
             }
-            let restart = dism_restart_note(&out);
-            Ok(match (before, left) {
-                // A failed or unparseable verification must never turn a
+            Some(Ok(match (before, left) {
+                // A failed, timed-out or unparseable verification must never turn a
                 // finished cleanup into a failed repair, nor claim 0 packages.
                 (_, None) => Repaired::Changed(format!(
                     "WinSxS component store cleaned successfully (StartComponentCleanup finished).{restart}"
@@ -267,14 +342,17 @@ impl SystemCleanerModule {
                 (_, Some(left)) => Repaired::Changed(format!(
                     "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s), which the cleanup leaves in place; this is raised again only when DISM reports a different number."
                 )),
-            })
+            }))
         } else {
             let err = if out.stderr.trim().is_empty() {
                 out.stdout
             } else {
                 out.stderr
             };
-            Err(format!("DISM error during StartComponentCleanup: {}", err))
+            Some(Err(format!(
+                "DISM error during StartComponentCleanup: {}",
+                err
+            )))
         }
     }
 }
@@ -953,6 +1031,27 @@ impl DiagnosticModule for SystemCleanerModule {
         match issue_id {
             "sys_clean_winsxs" => self.clean_component_store(issue_id, progress_tx).await,
             _ => self.fix(issue_id, progress_tx).await.map(Repaired::Changed),
+        }
+    }
+
+    async fn repair_cancellable(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+        cancel: CancellationToken,
+    ) -> Option<Result<Repaired, String>> {
+        match issue_id {
+            "sys_clean_winsxs" => {
+                self.clean_component_store_cancellable(issue_id, progress_tx, cancel)
+                    .await
+            }
+            _ => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    res = self.repair(issue_id, progress_tx) => Some(res),
+                }
+            }
         }
     }
 }

@@ -256,6 +256,9 @@ pub struct FixProgress {
 
 /// A channel for a repair command's output that hands every line on to the
 /// repair's progress channel, which puts it in the repair log.
+///
+/// Leaves `step_description` empty so plain command output never replaces the
+/// current repair step's title or resets its timer and percentage.
 pub fn console_lines(
     issue_id: &str,
     progress_tx: Option<&Sender<FixProgress>>,
@@ -268,7 +271,7 @@ pub fn console_lines(
             let _ = progress_tx
                 .send(FixProgress {
                     issue_id: issue_id.clone(),
-                    step_description: "Repair in progress...".to_string(),
+                    step_description: String::new(),
                     is_success: true,
                     error: None,
                     console_line: Some(line),
@@ -277,6 +280,22 @@ pub fn console_lines(
         }
     });
     Some(tx)
+}
+
+/// Announce a new sub-step of a multi-phase repair so the window updates the
+/// step title, resets the percentage bar and logs the transition.
+pub async fn send_fix_step(progress_tx: &Option<Sender<FixProgress>>, issue_id: &str, step: &str) {
+    if let Some(tx) = progress_tx {
+        let _ = tx
+            .send(FixProgress {
+                issue_id: issue_id.to_string(),
+                step_description: step.to_string(),
+                is_success: true,
+                error: None,
+                console_line: Some(step.to_string()),
+            })
+            .await;
+    }
 }
 
 /// What a repair that did not fail came to.
@@ -337,14 +356,35 @@ pub trait DiagnosticModule: Send + Sync {
 
     /// [`Self::fix`], told apart from a repair that found nothing to remove.
     ///
-    /// The engine calls this. A module whose repair can come up empty
-    /// overrides it; any other repair that succeeded changed something.
+    /// The engine calls this (through [`Self::repair_cancellable`]). A module
+    /// whose repair can come up empty overrides it; any other repair that
+    /// succeeded changed something.
     async fn repair(
         &self,
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<Repaired, String> {
         self.fix(issue_id, progress_tx).await.map(Repaired::Changed)
+    }
+
+    /// [`Self::repair`], run with the repair run's cancellation token.
+    ///
+    /// Returns `None` when the repair was cancelled before finishing. A module
+    /// whose repair has a non-essential verification step after the real work
+    /// already succeeded (such as WinSxS recounting packages after
+    /// `StartComponentCleanup`) overrides this so cancelling during
+    /// verification keeps the completed repair instead of marking it failed.
+    async fn repair_cancellable(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<Result<Repaired, String>> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = self.repair(issue_id, progress_tx) => Some(res),
+        }
     }
 }
 
