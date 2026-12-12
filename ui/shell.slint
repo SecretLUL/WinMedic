@@ -1,0 +1,514 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { BannerState } from "types.slint";
+import { FluentButton, FluentBanner, FluentProgressBar } from "components/mod.slint";
+
+// Individual tab trigger inside TopNavigation. The shared Petrol/Teal sliding
+// accent bar lives in the tab strip below so switching tabs glides smoothly
+// without any rotate()/scale() transforms.
+component NavTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <string> shortcut;
+
+    callback clicked();
+
+    height: 36px;
+    border-radius: Theme.radius-md;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    background: root.selected
+        ? Theme.selected
+        : (touch.has-hover ? Theme.hover : Colors.transparent);
+
+    animate background { duration: Theme.anim-fast; }
+
+    focus := FocusScope {
+        enabled: !Theme.modal-open;
+        accessible-role: tab;
+        accessible-label: root.shortcut != "" ? (root.label + " (" + root.shortcut + ")") : root.label;
+        accessible-item-selectable: true;
+        accessible-item-selected: root.selected;
+        accessible-action-default => { root.clicked(); }
+
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: !Theme.modal-open;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-family: Theme.font-family;
+            font-size: Theme.font-body;
+            font-weight: root.selected ? 600 : 400;
+            color: root.selected ? Theme.text : Theme.muted;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component TopNavigation inherits Rectangle {
+    in property <int> active-tab: 0;
+    in property <bool> advanced-mode: false;
+    in property <bool> is-busy: false;
+
+    callback select-tab(int);
+    callback toggle-advanced-mode();
+    callback export-report();
+    callback open-help();
+
+    // Fixed tab geometry so the Petrol/Teal active bar glides smoothly between
+    // tabs (pure x + width animation, respecting Theme.reduced-motion).
+    private property <length> tab0-width: 130px;
+    private property <length> tab1-width: 96px;
+    private property <length> tab-gap: 4px;
+    private property <length> indicator-width: root.active-tab == 1 ? 48px : 72px;
+    private property <length> indicator-x: root.active-tab == 1
+        ? (root.tab0-width + root.tab-gap + (root.tab1-width - root.indicator-width) / 2)
+        : ((root.tab0-width - root.indicator-width) / 2);
+
+    height: 52px;
+    background: Theme.chrome;
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 8px;
+            padding-bottom: 7px;
+            spacing: 12px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                // Brand mark
+                HorizontalLayout {
+                    spacing: 8px;
+                    padding-right: 6px;
+                    alignment: center;
+
+                    Image {
+                        source: @image-url("../assets/logo.png");
+                        width: 24px;
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        image-fit: contain;
+                        accessible-role: image;
+                        accessible-label: "WinMedic logo";
+                    }
+
+                    Text {
+                        text: "WinMedic";
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body-lg;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Subtle vertical chrome separator
+                Rectangle {
+                    width: 1px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    background: Theme.border;
+                }
+
+                // Navigation tab strip with shared sliding Petrol/Teal accent bar
+                Rectangle {
+                    width: root.tab0-width + root.tab-gap + root.tab1-width;
+                    height: 36px;
+                    background: Colors.transparent;
+                    accessible-role: tab-list;
+                    accessible-label: "Primary navigation";
+
+                    NavTab {
+                        x: 0px;
+                        y: 0px;
+                        width: root.tab0-width;
+                        label: "Scan & Repair";
+                        shortcut: "1";
+                        selected: root.active-tab == 0;
+                        clicked => { root.select-tab(0); }
+                    }
+
+                    NavTab {
+                        x: root.tab0-width + root.tab-gap;
+                        y: 0px;
+                        width: root.tab1-width;
+                        label: "Settings";
+                        shortcut: "2";
+                        selected: root.active-tab == 1;
+                        clicked => { root.select-tab(1); }
+                    }
+
+                    // Smooth sliding Petrol/Teal accent bar (x + width only)
+                    Rectangle {
+                        x: root.indicator-x;
+                        y: parent.height - 3px;
+                        width: root.indicator-width;
+                        height: 3px;
+                        border-radius: 1.5px;
+                        background: Theme.accent;
+
+                        animate x { duration: Theme.anim-normal; easing: ease-out; }
+                        animate width { duration: Theme.anim-normal; easing: ease-out; }
+                    }
+                }
+            }
+
+            // Right utility actions
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                FluentButton {
+                    text: root.advanced-mode ? "Easy mode" : "Advanced mode";
+                    shortcut: "F7";
+                    variant: "secondary";
+                    accessible-label-override: root.advanced-mode
+                        ? "Switch to Easy mode (F7)"
+                        : "Switch to Advanced mode (F7)";
+                    clicked => { root.toggle-advanced-mode(); }
+                }
+
+                FluentButton {
+                    text: "Export report";
+                    shortcut: "E";
+                    variant: "secondary";
+                    enabled: !root.is-busy;
+                    accessible-label-override: "Export HTML diagnostic report (E)";
+                    clicked => { root.export-report(); }
+                }
+
+                FluentButton {
+                    text: "Help";
+                    shortcut: "?";
+                    variant: "subtle";
+                    accessible-label-override: "Open keyboard shortcuts and help (?)";
+                    clicked => { root.open-help(); }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}
+
+export component BannerStack inherits Rectangle {
+    in property <BannerState> state;
+    in property <length> max-banner-height: 220px;
+
+    callback restart-now();
+    callback toggle-not-checked-details();
+    callback update-now();
+    callback open-crash-report();
+    callback dismiss-crash-offer();
+
+    private property <bool> any-visible: root.state.show-restart
+        || root.state.show-not-checked
+        || root.state.show-update
+        || root.state.show-crash;
+
+    vertical-stretch: 0;
+    height: root.any-visible ? Math.min(banners-col.preferred-height, root.max-banner-height) : 0px;
+    clip: true;
+    background: Colors.transparent;
+
+    ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: self.visible-width;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: banners-col.preferred-height > root.max-banner-height
+            ? ScrollBarPolicy.as-needed
+            : ScrollBarPolicy.always-off;
+
+        banners-col := VerticalLayout {
+            width: 100%;
+            spacing: 0px;
+
+            // 1. Restart pending banner
+            if root.state.show-restart : FluentBanner {
+                tone: "caution";
+                title: root.state.restart-text;
+                detail: root.state.can-restart ? "" : "Available once the current operation finishes.";
+                primary-label: "Restart now";
+                primary-enabled: root.state.can-restart;
+                primary-clicked => { root.restart-now(); }
+            }
+
+            // 2. Partly not checked banner with scrollable collapsible module details
+            if root.state.show-not-checked : FluentBanner {
+                tone: "caution";
+                title: root.state.not-checked-summary;
+                primary-label: root.state.not-checked-single
+                    ? ""
+                    : (root.state.not-checked-expanded ? "Hide details" : "Show details");
+                primary-expandable: !root.state.not-checked-single;
+                primary-expanded: root.state.not-checked-expanded;
+                primary-clicked => { root.toggle-not-checked-details(); }
+
+                if root.state.not-checked-expanded && !root.state.not-checked-single : Rectangle {
+                    height: Math.min(details-content.preferred-height + 14px, 116px);
+                    background: Theme.caution-bg;
+                    clip: true;
+
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 8px;
+                        spacing: 0px;
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.caution-border;
+                            opacity: 0.6;
+                        }
+
+                        ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.visible-width;
+                            horizontal-scrollbar-policy: always-off;
+
+                            details-content := VerticalLayout {
+                                width: 100%;
+                                padding-top: 6px;
+                                padding-bottom: 4px;
+                                spacing: 5px;
+
+                                for group in root.state.not-checked-groups : Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.card;
+                                    border-width: 1px;
+                                    border-color: Theme.caution-border;
+
+                                    HorizontalLayout {
+                                        spacing: 0px;
+
+                                        Rectangle {
+                                            width: 3px;
+                                            border-radius: 1.5px;
+                                            background: Theme.amber;
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 5px;
+                                            padding-bottom: 5px;
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: group.module-name;
+                                                font-family: Theme.font-family;
+                                                font-size: Theme.font-caption;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                            }
+
+                                            Text {
+                                                text: group.notes-text;
+                                                font-family: Theme.font-family;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.muted;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Update available / downloading banner with rotating quote & Fluent progress
+            if root.state.show-update : FluentBanner {
+                tone: "info";
+                title: root.state.update-quote;
+                detail: root.state.update-line;
+                primary-label: root.state.is-updating ? "" : "Update now";
+                primary-shortcut: root.state.update-show-shortcut ? "U" : "";
+                primary-clicked => { root.update-now(); }
+
+                if root.state.is-updating : HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+                    alignment: stretch;
+
+                    FluentProgressBar {
+                        horizontal-stretch: 1;
+                        progress: root.state.update-fraction;
+                        indeterminate: !root.state.update-has-fraction;
+                        bar-height: 6px;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    if root.state.update-has-fraction : Text {
+                        text: Math.round(Math.clamp(root.state.update-fraction, 0.0, 1.0) * 100) + "%";
+                        font-family: Theme.mono-family;
+                        font-size: Theme.font-caption;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        min-width: 34px;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+
+            // 4. Previous crash detected banner
+            if root.state.show-crash : FluentBanner {
+                tone: "subtle";
+                title: "WinMedic ran into an error of its own last time.";
+                detail: "Review the sanitized report before deciding whether to share it.";
+                primary-label: "Review & send";
+                secondary-label: "Dismiss";
+                primary-clicked => { root.open-crash-report(); }
+                secondary-clicked => { root.dismiss-crash-offer(); }
+            }
+        }
+    }
+}
+
+export component StatusBar inherits Rectangle {
+    in property <string> message: "Ready";
+    in property <string> version-text: "WinMedic 0.19.0";
+    in property <bool> is-busy: false;
+    // Optional mode label (e.g. "Easy mode" / "Advanced mode"); hidden when empty
+    // so existing callers remain backwards-compatible until wired.
+    in property <string> mode-text: "";
+
+    height: 31px;
+    vertical-stretch: 0;
+    background: Theme.chrome;
+
+    // Top 1px chrome divider
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        x: 0px;
+        y: 1px;
+        width: 100%;
+        height: root.height - 1px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 8px;
+            horizontal-stretch: 1;
+
+            // Subtle activity dot when idle, or compact Fluent progress sweep when busy
+            if !root.is-busy : VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+            }
+
+            if root.is-busy : VerticalLayout {
+                alignment: center;
+
+                FluentProgressBar {
+                    width: 64px;
+                    bar-height: 4px;
+                    indeterminate: true;
+                }
+            }
+
+            Text {
+                text: root.message;
+                font-family: Theme.font-family;
+                font-size: Theme.font-caption;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: text;
+                accessible-label: "Status: " + root.message;
+                accessible-live-region: polite;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+
+            if root.mode-text != "" : VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    height: 20px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.subtle;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        alignment: center;
+
+                        Text {
+                            text: root.mode-text;
+                            font-family: Theme.font-family;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Text {
+                text: root.version-text;
+                font-family: Theme.font-family;
+                font-size: Theme.font-caption;
+                color: Theme.muted;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: root.version-text;
+            }
+        }
+    }
+}

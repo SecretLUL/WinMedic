@@ -3,7 +3,7 @@
 ![WinMedic: healing Windows at 1 HP. Fast. Reliable. Easy.](assets/banner.svg)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/SecretLUL/WinMedic/ci.yml?branch=main&label=CI)](https://github.com/SecretLUL/WinMedic/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/github/v/release/SecretLUL/WinMedic?label=Version&color=0F7B0F)](https://github.com/SecretLUL/WinMedic/releases/latest)
+[![Version](https://img.shields.io/github/v/release/SecretLUL/WinMedic?label=Version&color=0B7285)](https://github.com/SecretLUL/WinMedic/releases/latest)
 [![Windows 10 / 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6)](https://www.microsoft.com/windows)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
 
@@ -12,10 +12,13 @@
 **Windows acting up?** Updates that fail, no internet, a slow or crashing PC:
 WinMedic finds out why and repairs it, so you do not have to reinstall Windows.
 
-It is a single program. Nothing to install, nothing else to download. It only
-looks until you click **Repair**, and it creates a restore point first, so you
-can go back. If Windows will not create one, WinMedic asks before it repairs
-without it.
+It is a single portable executable. Nothing to install, no extra runtimes or
+GPU drivers to download (no OpenGL, Vulkan, Direct3D 12, or Visual C++
+redistributable DLLs required — it renders purely on the CPU, so it opens even
+in Safe Mode, with broken graphics drivers, Microsoft Basic Display Adapter,
+RDP sessions, or VMs). It only looks until you click **Repair**, and it creates
+a restore point first, so you can go back. If Windows will not create one,
+WinMedic asks before it repairs without it.
 
 ![WinMedic after a scan: the problems it found, what Repair does, and the Repair button](assets/screenshot.png)
 
@@ -52,15 +55,19 @@ time: click *More info*, then *Run anyway*.
 3. **Click Repair.** WinMedic fixes what it can and tells you if Windows needs
    a restart.
 
-The first start shows a short introduction to these two buttons; *Skip* leaves
-it at once.
+WinMedic opens straight into **Easy mode** in a compact, fixed-size
+(`960 × 640`) Windows 11 Fluent window: how your PC is doing, what Repair will
+do (for example "Frees about 8.4 GB of disk space"), about how long that takes,
+and two big buttons. On the very first start (no settings file and no saved
+scan), a compact modal asks once whether you want to share anonymous usage data
+before you begin.
 
-WinMedic opens in **Easy mode**: how your PC is doing, what Repair will do (for
-example "Frees about 8.4 GB of disk space"), about how long that takes, and two
-big buttons. Press **F7**,
-or click *Advanced mode* top right, for **Advanced mode**:
-every detail, filters, the logs, and a simulation that shows what a repair would
-do without doing it.
+Press **F7**, or click *Advanced mode* top right, for **Advanced mode**: a
+resizable Master-Detail workspace with every finding, live severity filter
+counts, search, collapsible scan and repair logs (`[L]`), and a simulation
+switch that shows what a repair would do without doing it. WinMedic follows
+your Windows light or dark theme by default, and **Settings → General** lets
+you choose *System*, *Light*, or *Dark* directly.
 
 ## What it checks
 
@@ -115,23 +122,27 @@ only for this:
   report. It shows the report first, with your user name, computer name and
   user folder replaced, and only *Open on GitHub* opens GitHub's bug report
   form with it in your browser, where you post it or not.
-- **Anonymous usage data, only if you agree:** after the introduction of a
-  first start WinMedic asks once whether to share it. It is off until you
-  click *Yes, share*, and **Settings → General** switches it on or off at any
-  time. With it on, the window sends a short report after each scan and each
-  repair: the WinMedic version, the Windows build number, Easy or Advanced
+- **Anonymous usage data, only after you confirm:** on the very first start
+  (no settings file and no saved scan), WinMedic opens Easy mode with a compact
+  *Help improve WinMedic* modal asking whether to share anonymous usage data.
+  The checkbox in that modal starts ticked, **while sharing remains strictly
+  off (`share_usage_data = false`) until you click *Continue***. Unticking the
+  box before *Continue* — or pressing **Esc** to close the modal — declines and
+  keeps sharing off. You can change the switch under **Settings → General** at
+  any time. With it on, the window sends a short report after each scan and
+  each repair: the WinMedic version, the Windows build number, Easy or Advanced
   mode, how long the scan or repair took, the health score, which check took
   longest, and for each check only counts (found, unchecked, repaired, failed,
   cancelled) plus built-in repair and error categories, with the time and a
-  random number that is new at every start. Never names of devices, files or folders, your user
-  or computer name, the text of a finding, or a number that stays the same
-  from one start to the next. *Show what is sent* shows a report before
-  anything goes out, and every report that was sent is also written to
-  `usage-data.log` in the log folder. The reports go to the developer's own
-  server in Germany, by way of Cloudflare; like every server, both see your
-  IP address. The developer's server does not write it down and does not
-  pass it on to the statistics. `--scan`, `--auto-fix` and the background
-  scan send nothing.
+  random session number that is new at every start. Never names of devices,
+  files or folders, your user or computer name, the text of a finding, or an
+  identifier that stays the same from one start to the next. *Show exactly what
+  is sent* previews a real report before anything goes out, and every report
+  that was sent is also written to `usage-data.log` in the log folder. The
+  reports go to the developer's own server in Germany, by way of Cloudflare;
+  like every server, both see your IP address. The developer's server does not
+  write it down and does not pass it on to the statistics. `--scan`,
+  `--auto-fix` and the background scan send nothing.
 
 ## For IT admins
 
@@ -165,8 +176,9 @@ For scripts, `winmedic --uninstall` removes only the background scan and
 
 ## For developers
 
-WinMedic is written in Rust. You need Windows 10 or 11, Rust 1.95 or newer and
-the MSVC build tools:
+WinMedic is written in Rust with a [Slint](https://slint.dev/) (`=1.19.1`,
+GPL-3.0-only) pure-CPU software-rendered desktop UI. You need Windows 10 or 11,
+Rust 1.95 or newer and the MSVC build tools:
 
 ```powershell
 git clone https://github.com/SecretLUL/WinMedic.git

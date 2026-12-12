@@ -1,0 +1,84 @@
+// Windows 11 Fluent Petrol/Teal design tokens for WinMedic.
+//
+// Pure-CPU software renderer rules:
+// - NEVER use `rotate()` or `scale()` transforms (No-Ops in renderer-software).
+// - All transitions and animations must respect `Theme.reduced-motion`.
+
+export global Theme {
+    // Active color mode (resolved from ThemePreference + Windows system theme).
+    in-out property <bool> dark-mode: true;
+    // Mirrors Windows SPI_GETCLIENTAREAANIMATION (true when animations are off).
+    in-out property <bool> reduced-motion: false;
+    // True while any modal overlay is active; gates background FocusScopes and
+    // TextInputs so Tab / Shift+Tab stay trapped inside the open modal.
+    in-out property <bool> modal-open: false;
+
+    // Typography (defaults to Segoe UI / Consolas; switches automatically to
+    // Microsoft YaHei UI / Microsoft JhengHei UI on Chinese Windows locales or
+    // when visible diagnostic data contains CJK ideographs).
+    in-out property <string> font-family: "Segoe UI";
+    in-out property <string> mono-family: "Consolas";
+
+    out property <length> font-caption: 12px;
+    out property <length> font-body: 14px;
+    out property <length> font-body-lg: 15px;
+    out property <length> font-subtitle: 16px;
+    out property <length> font-title: 20px;
+    out property <length> font-display: 26px;
+
+    // Radii
+    out property <length> radius-sm: 4px;
+    out property <length> radius-md: 6px;
+    out property <length> radius-lg: 8px;
+
+    // Spacing scale
+    out property <length> space-xs: 4px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 12px;
+    out property <length> space-lg: 16px;
+    out property <length> space-xl: 24px;
+
+    // Motion durations (Windows 11 Fluent cadence, 0ms when reduced-motion is on)
+    out property <duration> anim-fast: reduced-motion ? 0ms : 83ms;
+    out property <duration> anim-normal: reduced-motion ? 0ms : 167ms;
+    out property <duration> anim-slow: reduced-motion ? 0ms : 250ms;
+
+    // Core Surfaces
+    out property <color> canvas: dark-mode ? #1c2023 : #f3f6f8;
+    out property <color> chrome: dark-mode ? #16191c : #e9eff2;
+    out property <color> card: dark-mode ? #24292d : #ffffff;
+    out property <color> hover: dark-mode ? #2b3136 : #f5f9fa;
+    out property <color> selected: dark-mode ? #1b3136 : #e3f4f6;
+    out property <color> border: dark-mode ? #333a40 : #d5dfe4;
+    out property <color> subtle: dark-mode ? #2b3136 : #e5ecef;
+    out property <color> log-bg: dark-mode ? #141719 : #f8fafb;
+
+    // Foreground / Text
+    out property <color> text: dark-mode ? #eef2f5 : #161d21;
+    out property <color> muted: dark-mode ? #9aa6b2 : #5a6872;
+
+    // Brand Petrol/Teal Accent
+    out property <color> accent: dark-mode ? #22b8cf : #0b7285;
+    out property <color> accent-hover: dark-mode ? #3bc9db : #0c8599;
+    out property <color> on-accent: dark-mode ? #0b1417 : #ffffff;
+
+    // Semantic Status Colors
+    out property <color> red: dark-mode ? #f06e6e : #c42b1c;
+    out property <color> amber: dark-mode ? #e6af3c : #9d5d00;
+    out property <color> green: dark-mode ? #64c378 : #0f7b0f;
+    out property <color> blue: dark-mode ? #64aaf0 : #005fb8;
+    out property <color> danger: #c42b1c;
+    out property <color> danger-hover: #a82316;
+    out property <color> on-danger: #ffffff;
+
+    // Semantic Tinted Surfaces (banners, badges, scrim)
+    out property <color> caution-bg: dark-mode ? #332a18 : #fff4ce;
+    out property <color> caution-border: dark-mode ? #665122 : #e0c36e;
+    out property <color> info-bg: dark-mode ? #192d38 : #e3f4f6;
+    out property <color> info-border: dark-mode ? #295263 : #9cd4de;
+    out property <color> danger-bg: dark-mode ? #3a1f21 : #fde7e9;
+    out property <color> danger-border: dark-mode ? #733438 : #e6a8ad;
+    out property <color> success-bg: dark-mode ? #1c3123 : #dff6dd;
+    out property <color> success-border: dark-mode ? #2f6140 : #9fd89c;
+    out property <color> scrim: dark-mode ? #000000aa : #00000078;
+}

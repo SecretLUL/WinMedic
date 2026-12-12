@@ -6,8 +6,8 @@
 //! moved somewhere it can be exercised.
 //!
 //! Dispatch is layered, and the order matters: a pending confirmation swallows
-//! everything, then the introduction, then the help overlay, and only then
-//! the normal bindings.
+//! everything, then the crash report, usage preview/consent, numeric setting
+//! input, help overlay, and only then the normal bindings.
 //!
 //! Text entry is deliberately absent from that list. It used to be a layer of
 //! its own, because a terminal has no text fields and the search box and the
@@ -103,18 +103,6 @@ pub fn handle_key(app: &mut App, code: Key) {
         return;
     }
 
-    // The introduction takes the whole window, so every key that drives what
-    // it covers is inert: a stray `s` would start a scan behind it.
-    if app.overlays.welcome.is_some() {
-        match code {
-            Key::Enter | Key::Right => app.welcome_next(),
-            Key::Left | Key::Backspace => app.welcome_back(),
-            Key::Esc => app.close_welcome(),
-            _ => {}
-        }
-        return;
-    }
-
     // The crash report on screen swallows keys too: sending takes a click.
     if app.overlays.crash_report.is_some() {
         if code == Key::Esc {
@@ -131,8 +119,9 @@ pub fn handle_key(app: &mut App, code: Key) {
         return;
     }
 
-    // The question about usage data takes the whole window too. Esc leaves
-    // it unanswered, which is a no; a yes takes a click on Yes.
+    // The compact usage-consent modal swallows keys: Esc closes with false
+    // (leaving `share_usage_data = false`), and only clicking `Continue`
+    // persists the checkbox state.
     if app.usage.question {
         if code == Key::Esc {
             app.answer_usage_question(false);
@@ -287,7 +276,7 @@ pub fn handle_key(app: &mut App, code: Key) {
         }
 
         Key::Left | Key::Char('h') => app.prev_tab(),
-        Key::Right | Key::Char('l') => app.next_tab(),
+        Key::Right => app.next_tab(),
 
         Key::Char('+') | Key::Char('=') | Key::Char(']')
             if app.active_tab == TAB_SETTINGS && !app.backups_focused() =>

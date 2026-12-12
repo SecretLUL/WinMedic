@@ -1,0 +1,73 @@
+import { Theme } from "../theme.slint";
+
+// Windows 11 Fluent progress bar — determinate & indeterminate.
+//
+// CRITICAL SOFTWARE-RENDERER RULE:
+// Never uses `rotate()` or `scale()` transforms (No-Ops in Slint 1.19.1
+// `renderer-software`). Indeterminate motion animates only `x`, `width`,
+// and `opacity`, and stops completely when `Theme.reduced-motion` is true
+// or `indeterminate` is false (zero idle CPU repaints).
+export component FluentProgressBar inherits Rectangle {
+    // 0.0 ..= 1.0 when determinate.
+    in property <float> progress: 0.0;
+    in property <bool> indeterminate: false;
+    // 0 = accent, 1 = green, 2 = amber, 3 = red
+    in property <int> tone: 0;
+    in property <length> bar-height: 6px;
+
+    private property <float> clamped: Math.clamp(root.progress, 0.0, 1.0);
+    // Smoothly tracks determinate progress (resets to 0 while indeterminate
+    // so transitioning from indeterminate -> determinate glides smoothly from
+    // 0% instead of snapping, and window resizes never lag).
+    private property <float> display-progress: root.indeterminate ? 0.0 : root.clamped;
+    animate display-progress {
+        duration: Theme.reduced-motion ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
+    private property <color> fill-color: {
+        if (root.tone == 1) { Theme.green }
+        else if (root.tone == 2) { Theme.amber }
+        else if (root.tone == 3) { Theme.red }
+        else { Theme.accent }
+    };
+
+    height: root.bar-height;
+    border-radius: root.bar-height / 2;
+    background: Theme.subtle;
+    clip: true;
+
+    accessible-role: progress-indicator;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value: root.indeterminate ? "In progress" : Math.round(root.clamped * 100) + "%";
+
+    // Determinate fill (always mounted so indeterminate -> determinate glides smoothly from 0)
+    Rectangle {
+        visible: !root.indeterminate && root.display-progress > 0.001;
+        x: 0px;
+        y: 0px;
+        height: parent.height;
+        width: parent.width * root.display-progress;
+        border-radius: parent.border-radius;
+        background: root.fill-color;
+
+        animate background { duration: Theme.anim-normal; }
+    }
+
+    // Indeterminate Win11 Fluent sweep (evaluated only while indeterminate)
+    if root.indeterminate : Rectangle {
+        private property <float> phase: Theme.reduced-motion ? 0.5 : (Math.mod(animation-tick() / 1ms, 1600) / 1600.0);
+        // Width gently breathes between 24% and 38% across the sweep.
+        private property <float> bar-share: Theme.reduced-motion ? 0.35 : (0.24 + 0.14 * Math.sin(self.phase * 180deg));
+        private property <float> start-share: Theme.reduced-motion ? 0.325 : (-self.bar-share + self.phase * (1.0 + self.bar-share));
+
+        x: parent.width * self.start-share;
+        y: 0px;
+        width: parent.width * self.bar-share;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: root.fill-color;
+        opacity: Theme.reduced-motion ? 0.85 : 1.0;
+    }
+}

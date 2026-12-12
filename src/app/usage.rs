@@ -1,9 +1,10 @@
 //! Anonymous usage data: asking for it, showing it and handing it to the
 //! sender ([`crate::utils::usage_data`]).
 //!
-//! It is asked for once, after a first start's introduction, and off unless
-//! the answer is yes. Only the window reports: `--scan`, `--auto-fix` and the
-//! background scan never do.
+//! It is asked for once in a compact consent modal on first start, and stays
+//! off until the user explicitly confirms `Continue` with the checkbox ticked.
+//! Only the window reports: `--scan`, `--auto-fix` and the background scan
+//! never do.
 
 use super::state::App;
 use crate::config::AppConfig;
@@ -44,8 +45,36 @@ impl App {
         self.usage.receiver.is_some()
     }
 
-    /// Answer the question after the introduction. Only a yes switches the
-    /// reports on; leaving the page any other way is a no.
+    /// Open the compact `UsageConsent` modal when this build has a receiver.
+    ///
+    /// The modal checkbox starts checked (`true`), while
+    /// `config.share_usage_data` MUST remain `false` until the user explicitly
+    /// confirms `Continue`.
+    pub fn open_usage_question(&mut self) {
+        if self.offers_usage_data() {
+            self.usage.question = true;
+            self.usage.consent_checked = true;
+        }
+    }
+
+    /// Update the checkbox inside the open `UsageConsent` modal without
+    /// changing `config.share_usage_data` yet.
+    pub fn set_usage_consent_checked(&mut self, checked: bool) {
+        if self.usage.question {
+            self.usage.consent_checked = checked;
+        }
+    }
+
+    /// Confirm the `UsageConsent` modal (`Continue`), persisting the current
+    /// checkbox state to `config.share_usage_data`.
+    pub fn confirm_usage_question(&mut self) {
+        let share = self.usage.consent_checked;
+        self.answer_usage_question(share);
+    }
+
+    /// Answer the usage-consent modal. Only an explicit confirmation with
+    /// `share == true` switches reports on; dismissing with `Esc` passes
+    /// `false` and leaves `config.share_usage_data = false`.
     pub fn answer_usage_question(&mut self, share: bool) {
         if !std::mem::take(&mut self.usage.question) {
             return;
@@ -211,8 +240,84 @@ pub(crate) mod tests {
     fn asked() -> App {
         let mut app = App::new();
         app.usage.receiver = Some(RECEIVER);
-        app.usage.question = true;
+        app.open_usage_question();
         app
+    }
+
+    #[test]
+    fn first_start_opens_easy_mode_with_usage_consent_modal_and_keeps_sharing_off() {
+        use crate::app::ScanState;
+        use crate::config::ConfigStatus;
+
+        let app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        assert!(!app.config.advanced_mode, "first start opens in Easy mode");
+        assert!(
+            !app.config.share_usage_data,
+            "privacy invariant: share_usage_data must remain false before Continue"
+        );
+        if app.offers_usage_data() {
+            assert!(app.usage.question);
+            assert!(
+                app.usage.consent_checked,
+                "consent checkbox starts checked in the modal"
+            );
+        }
+
+        // Not a first start when a saved scan exists or config is loaded/corrupt.
+        let scan = ScanState::new(0, Vec::new(), Vec::new(), None);
+        for (status, saved) in [
+            (ConfigStatus::Missing, Some(scan.clone())),
+            (ConfigStatus::Loaded, None),
+            (ConfigStatus::Loaded, Some(scan)),
+            (
+                ConfigStatus::Corrupt {
+                    error: "malformed".to_string(),
+                    quarantined: None,
+                },
+                None,
+            ),
+            (
+                ConfigStatus::LeftInPlace {
+                    error: "malformed".to_string(),
+                },
+                None,
+            ),
+        ] {
+            let app = App::opening(AppConfig::default(), status, saved, false);
+            assert!(!app.usage.question);
+            assert!(!app.config.share_usage_data);
+        }
+    }
+
+    #[test]
+    fn usage_consent_continue_saves_checkbox_state_and_esc_leaves_sharing_off() {
+        // Default checkbox is checked; before Continue, share_usage_data is still false.
+        let mut app = asked();
+        assert!(app.usage.question);
+        assert!(app.usage.consent_checked);
+        assert!(!app.config.share_usage_data);
+
+        // Unchecking and clicking Continue saves false.
+        app.set_usage_consent_checked(false);
+        assert!(!app.usage.consent_checked);
+        assert!(!app.config.share_usage_data);
+        app.confirm_usage_question();
+        assert!(!app.usage.question);
+        assert!(!app.config.share_usage_data);
+
+        // Leaving checked and clicking Continue saves true.
+        let mut app = asked();
+        assert!(app.usage.consent_checked);
+        app.confirm_usage_question();
+        assert!(!app.usage.question);
+        assert!(app.config.share_usage_data);
+
+        // Esc closes with false even when the checkbox is checked.
+        let mut app = asked();
+        assert!(app.usage.consent_checked);
+        crate::app::handle_key(&mut app, crate::app::Key::Esc);
+        assert!(!app.usage.question);
+        assert!(!app.config.share_usage_data);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use winmedic::{cli, engine, gui, safety, utils};
 
 use clap::Parser;
+use std::ffi::OsString;
 use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 
@@ -12,8 +13,24 @@ use cli::{CliArgs, crash_mode, run_headless, run_uninstall};
 use engine::exit_code;
 use utils::admin::is_admin;
 
+/// Slint/wgpu environment variables explicitly scrubbed at startup in addition
+/// to the case-insensitive `SLINT_*` and `WGPU_*` prefix sweep.
+const EXPLICIT_SCRUBBED_ENV_VARS: &[&str] = &[
+    "SLINT_DEFAULT_FONT",
+    "SLINT_FONT_PATH",
+    "SLINT_BACKEND",
+    "SLINT_STYLE",
+    "SLINT_SCALE_FACTOR",
+    "SLINT_FULLSCREEN",
+    "SLINT_DEBUG_PERFORMANCE",
+    "SLINT_WGPU_CPU",
+    "SLINT_SOFTWARE_RENDERER_PARLEY_DISABLED",
+];
+
 fn main() -> ExitCode {
     load_dlls_from_system32_only();
+    scrub_ui_env_vars();
+
     // clap ends a command line it does not understand with its own 2, which
     // here means "open critical issues": a typo in a script opened a ticket.
     let args = match CliArgs::try_parse() {
@@ -38,6 +55,40 @@ fn main() -> ExitCode {
             ExitCode::from(exit_code::INTERNAL_ERROR)
         }
         Err(_) => ExitCode::from(exit_code::INTERNAL_ERROR),
+    }
+}
+
+/// Remove every `SLINT_*` and `WGPU_*` environment variable before anything
+/// spawns threads or initialises Slint.
+///
+/// WinMedic runs elevated (Administrator), so an unelevated caller or parent
+/// shell must not be able to redirect font loading (`SLINT_DEFAULT_FONT`,
+/// `SLINT_FONT_PATH`), backend/renderer selection (`SLINT_BACKEND`,
+/// `SLINT_WGPU_CPU`, `SLINT_SOFTWARE_RENDERER_PARLEY_DISABLED`), or display
+/// behavior (`SLINT_STYLE`, `SLINT_SCALE_FACTOR`, `SLINT_FULLSCREEN`,
+/// `SLINT_DEBUG_PERFORMANCE`) via inherited environment variables.
+fn scrub_ui_env_vars() {
+    let mut to_remove: Vec<OsString> = std::env::vars_os()
+        .filter_map(|(key, _)| {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("SLINT_") || upper.starts_with("WGPU_") {
+                Some(key)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for name in EXPLICIT_SCRUBBED_ENV_VARS {
+        to_remove.push(OsString::from(name));
+    }
+
+    // SAFETY: Called synchronously at the very start of `main()` while the
+    // process is strictly single-threaded — before any tokio runtime, Slint
+    // backend, or worker thread exists — so no concurrent `std::env::var` or
+    // C `getenv` calls can race with `remove_var` (Rust 2024 requirement).
+    for key in to_remove {
+        unsafe { std::env::remove_var(key) };
     }
 }
 
@@ -117,54 +168,16 @@ fn run_gui() -> Result<u8, Box<dyn std::error::Error>> {
     // The window has no use for the console that came with it.
     utils::console::release_console_if_owned();
 
-    // The engine is spawned onto tokio from inside the draw loop —
+    // The engine is spawned onto tokio from inside the GUI event loop —
     // `App::start_scan` calls `tokio::spawn` directly — so a runtime has to be
-    // current on the thread eframe draws from.
+    // current on the thread Slint runs on.
     let runtime = tokio::runtime::Runtime::new()?;
-
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("WinMedic")
-        .with_inner_size([1280.0, 820.0])
-        .with_min_inner_size(gui::window::MIN_SIZE);
-
-    // The same mark the executable carries in its PE resources, so the title
-    // bar and the taskbar agree with Explorer. A window with no icon still
-    // works, which is why a decode failure is not worth refusing to start over.
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png")) {
-        viewport = viewport.with_icon(icon);
-    }
-
-    // Listing the adapters runs the graphics driver's code, and wgpu unwraps
-    // what the driver answers (GetDesc2, CheckFeatureSupport). A driver that
-    // fails one of them panics here, before the window and outside the catch
-    // below: WinMedic was simply gone, with a crash log and exit code 5 and
-    // nothing on screen, the console having been released already.
-    let Ok(wgpu_options) = std::panic::catch_unwind(gui::renderer::wgpu_configuration) else {
-        runtime.shutdown_background();
-        could_not_open_window(
-            "The graphics driver failed while WinMedic asked it which graphics cards there are.",
-            "That usually means a damaged or outdated graphics driver.",
-        );
-        return Ok(exit_code::INTERNAL_ERROR);
-    };
-
-    let options = eframe::NativeOptions {
-        viewport,
-        wgpu_options,
-        ..Default::default()
-    };
 
     // A panic in the window itself ends it. Caught here, and not in `main`, so
     // that the runtime is still shut down below rather than dropped.
     let result = {
         let _guard = runtime.enter();
-        std::panic::catch_unwind(AssertUnwindSafe(|| {
-            eframe::run_native(
-                "WinMedic",
-                options,
-                Box::new(move |cc| Ok(Box::new(gui::WinMedicApp::new(cc)))),
-            )
-        }))
+        std::panic::catch_unwind(AssertUnwindSafe(gui::run_native))
     };
 
     // A repair the window cancelled to close may have left services stopped;
@@ -190,23 +203,21 @@ fn run_gui() -> Result<u8, Box<dyn std::error::Error>> {
 
     if let Err(err) = result {
         // The console is gone by now, so the error `main` prints would reach
-        // nobody. A missing or failing graphics driver no longer gets here:
-        // the window then draws with Windows' software renderer
-        // (`gui::renderer`). What is left is Direct3D 12 failing there too,
-        // which usually means damaged system files - and those the command
-        // line can repair.
+        // nobody. Slint uses the pure-CPU software renderer, so a failure here
+        // usually means the Windows windowing subsystem could not create a
+        // surface — and the command line can still run every check and repair.
         could_not_open_window(
             &err.to_string(),
-            "Direct3D 12 could not draw it, neither through the graphics card nor with \
-             Windows' own software renderer. That usually means that Windows system files \
+            "Windows could not create the application window or its software rendering \
+             surface. That usually means the desktop session or Windows system files \
              are damaged.",
         );
         return Err(err.into());
     }
 
     // "Remove WinMedic from this PC", confirmed in the window. Done here and
-    // not there: eframe has written the window's position by now, into the
-    // folder that goes, and the services above are running again.
+    // not there: the window has already closed and persisted its geometry, and
+    // the services above are running again.
     if utils::self_remove::requested()
         && let Err(problem) = utils::self_remove::remove_this_installation()
     {

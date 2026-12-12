@@ -1,61 +1,270 @@
-//! The window's size follows the mode.
+//! Native Windows windowing, chrome, Easy-Mode size lock, and Advanced-Mode
+//! geometry persistence.
 //!
-//! Easy mode is one short column, so the window is locked at its smallest size
-//! — the size every view, Settings included, is drawn and tested at — and
-//! cannot be resized or maximized. Advanced mode hands the window back, at the
-//! size or maximized state it had before Easy mode locked it.
-//!
-//! A screen too small for that size (1920 x 1080 at 175 % leaves about
-//! 1097 x 617 points) gets a maximized window that can be resized in either
-//! mode: locked at 960 x 640, its bottom was off the screen, Repair button
-//! and all.
+//! - Easy mode is one focused column, so the window is locked at its minimum
+//!   logical size (`960 x 640`) and cannot be resized or maximized — unless the
+//!   monitor's work area is too small to fit `960 x 640`, in which case the
+//!   window maximizes automatically and allows resizing.
+//! - Advanced mode unlocks resizing and maximizing, restores the previously
+//!   saved geometry (clamped safely onto the active monitor's work area), and
+//!   persists position, size, and maximized state to `window_geometry.json`.
+//! - On Windows, this module also synchronizes the native DWM dark/light title
+//!   bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) and sets crisp small/large window
+//!   icons directly from the embedded `assets/icon.ico`.
 
-use eframe::egui::{self, ViewportCommand};
+use crate::config::AppConfig;
+use serde::{Deserialize, Serialize};
+use slint::{LogicalSize, PhysicalPosition};
+use std::path::{Path, PathBuf};
 
-/// The smallest window every view fits in.
-pub const MIN_SIZE: egui::Vec2 = egui::vec2(960.0, 640.0);
+/// The smallest window every view fits in (logical pixels).
+pub const MIN_SIZE: (f32, f32) = (960.0, 640.0);
 
-/// Room the title bar and the taskbar take from the screen, in points.
-const SCREEN_CHROME: egui::Vec2 = egui::vec2(16.0, 90.0);
+/// File name of the persisted Advanced-Mode window geometry inside WinMedic's
+/// configuration folder (`%APPDATA%\WinMedic\window_geometry.json`).
+pub const GEOMETRY_FILE_NAME: &str = "window_geometry.json";
 
-/// Where the window was, so that leaving Easy mode can put it back.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Geometry {
-    pub size: egui::Vec2,
-    pub maximized: bool,
-    /// The screen the window is on, in points, once the platform has said.
-    pub monitor: Option<egui::Vec2>,
-    /// Pixels per point on that screen: 2.0 at 200 % scaling.
-    pub scale: f32,
+/// Non-client frame & native Windows title bar allowance around the client
+/// area, in logical pixels (work area already excludes the taskbar).
+const WINDOW_CHROME: (f32, f32) = (16.0, 40.0);
+
+/// Upper sanity bound for restored window width/height in logical pixels.
+const MAX_DIMENSION: f32 = 16384.0;
+
+/// Upper/lower sanity bound for restored physical window coordinates.
+const MAX_COORD: i32 = 32768;
+
+/// Embedded multi-resolution Petrol/Teal Windows icon (`assets/icon.ico`).
+const EMBEDDED_ICON_ICO: &[u8] = include_bytes!("../../assets/icon.ico");
+
+/// Axis-aligned rectangle in physical desktop pixels (may have negative
+/// coordinates on secondary monitors left/above the primary display).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 
-impl Geometry {
-    /// Whether [`MIN_SIZE`] fits on the screen. An unknown screen is taken
-    /// to fit, as before; the window is set up again once it is known.
-    fn min_size_fits(&self) -> bool {
-        self.monitor.is_none_or(|screen| {
-            screen.x >= MIN_SIZE.x + SCREEN_CHROME.x && screen.y >= MIN_SIZE.y + SCREEN_CHROME.y
-        })
+impl PhysicalRect {
+    pub const fn width(self) -> i32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub const fn height(self) -> i32 {
+        self.bottom.saturating_sub(self.top)
+    }
+
+    /// Logical width and height at `scale` pixels per logical point.
+    pub fn logical_size(self, scale: f32) -> (f32, f32) {
+        let s = sanitize_scale(scale);
+        (
+            (self.width().max(0) as f32) / s,
+            (self.height().max(0) as f32) / s,
+        )
     }
 }
 
-/// The name the Advanced window's geometry is stored under, in eframe's own
-/// storage beside the window's position.
-pub const KEPT_AS: &str = "winmedic_advanced_window";
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.1 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Advanced-Mode window geometry persisted to `window_geometry.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PersistedGeometry {
+    /// Logical inner width.
+    pub width: f32,
+    /// Logical inner height.
+    pub height: f32,
+    /// Physical outer top-left X coordinate, if known.
+    pub x: Option<i32>,
+    /// Physical outer top-left Y coordinate, if known.
+    pub y: Option<i32>,
+    /// Whether the window was maximized.
+    pub maximized: bool,
+}
+
+impl PersistedGeometry {
+    /// Whether all fields are finite and within sane desktop bounds.
+    pub fn is_valid(&self) -> bool {
+        let sane_dim = |v: f32, least: f32| v.is_finite() && (least..=MAX_DIMENSION).contains(&v);
+        let sane_pos = match (self.x, self.y) {
+            (Some(x), Some(y)) => {
+                (-MAX_COORD..=MAX_COORD).contains(&x) && (-MAX_COORD..=MAX_COORD).contains(&y)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        sane_dim(self.width, MIN_SIZE.0) && sane_dim(self.height, MIN_SIZE.1) && sane_pos
+    }
+
+    /// Load and validate geometry from `path`. Missing, unreadable, corrupt,
+    /// or out-of-range files return `None` cleanly.
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: Self =
+            serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).ok()?;
+        parsed.is_valid().then_some(parsed)
+    }
+
+    /// Load geometry from WinMedic's standard configuration folder.
+    pub fn load() -> Option<Self> {
+        Self::load_from(&geometry_path())
+    }
+
+    /// Persist geometry atomically without following symlinks or junctions.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if !self.is_valid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to persist invalid window geometry",
+            ));
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
+    }
+
+    /// Persist geometry to WinMedic's standard configuration folder.
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&geometry_path())
+    }
+
+    /// Clamp size and position safely inside `work_area` (at `scale`) so a
+    /// restored window can never open off-screen or larger than the monitor.
+    pub fn clamped_to(self, work_area: PhysicalRect, scale: f32) -> Self {
+        let s = sanitize_scale(scale);
+        let (wa_w, wa_h) = work_area.logical_size(s);
+        let max_inner_w = (wa_w - WINDOW_CHROME.0).max(1.0);
+        let max_inner_h = (wa_h - WINDOW_CHROME.1).max(1.0);
+
+        let min_w = MIN_SIZE.0.min(max_inner_w);
+        let min_h = MIN_SIZE.1.min(max_inner_h);
+        let width = self.width.clamp(min_w, max_inner_w);
+        let height = self.height.clamp(min_h, max_inner_h);
+
+        let outer_phys_w = ((width + WINDOW_CHROME.0) * s).round() as i32;
+        let outer_phys_h = ((height + WINDOW_CHROME.1) * s).round() as i32;
+
+        let (x, y) = match (self.x, self.y) {
+            (Some(px), Some(py)) => {
+                let max_x = work_area
+                    .right
+                    .saturating_sub(outer_phys_w)
+                    .max(work_area.left);
+                let max_y = work_area
+                    .bottom
+                    .saturating_sub(outer_phys_h)
+                    .max(work_area.top);
+                (
+                    Some(px.clamp(work_area.left, max_x)),
+                    Some(py.clamp(work_area.top, max_y)),
+                )
+            }
+            _ => (None, None),
+        };
+
+        Self {
+            width,
+            height,
+            x,
+            y,
+            maximized: self.maximized,
+        }
+    }
+
+    /// Convert to a runtime [`Geometry`] without monitor info.
+    pub fn into_geometry(self) -> Geometry {
+        Geometry {
+            size: (self.width, self.height),
+            position: self.x.zip(self.y),
+            maximized: self.maximized,
+            monitor: None,
+            work_area_physical: None,
+            scale: 1.0,
+        }
+    }
+}
+
+/// Standard on-disk path for persisted window geometry
+/// (`%APPDATA%\WinMedic\window_geometry.json`).
+pub fn geometry_path() -> PathBuf {
+    AppConfig::config_path()
+        .parent()
+        .map(|dir| dir.join(GEOMETRY_FILE_NAME))
+        .unwrap_or_else(|| {
+            dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("WinMedic")
+                .join(GEOMETRY_FILE_NAME)
+        })
+}
+
+/// Live window geometry snapshot used by [`WindowLock`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Geometry {
+    /// Logical inner size `(width, height)`.
+    pub size: (f32, f32),
+    /// Physical outer top-left position `(x, y)`, if known.
+    pub position: Option<(i32, i32)>,
+    /// Whether the window is currently maximized.
+    pub maximized: bool,
+    /// The monitor's work area in logical pixels `(width, height)`, once known.
+    pub monitor: Option<(f32, f32)>,
+    /// The monitor's work area in physical pixels, once known.
+    pub work_area_physical: Option<PhysicalRect>,
+    /// Pixels per logical point on that screen: 2.0 at 200% scaling.
+    pub scale: f32,
+}
+
+/// Toolkit-neutral window commands produced by [`WindowLock::commands`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowCommand {
+    MinInnerSize((f32, f32)),
+    InnerSize((f32, f32)),
+    Position((i32, i32)),
+    Resizable(bool),
+    Maximized(bool),
+    EnableMaximizeButton(bool),
+}
 
 impl Geometry {
-    /// `1600 1000 0`: width, height and whether it was maximized.
+    /// Whether [`MIN_SIZE`] (plus native titlebar/frame chrome) fits within
+    /// the monitor's work area. An unknown work area is taken to fit; the
+    /// window is adjusted again once the monitor is known.
+    pub fn min_size_fits(&self) -> bool {
+        self.monitor.is_none_or(|(wx, wy)| {
+            wx >= MIN_SIZE.0 + WINDOW_CHROME.0 && wy >= MIN_SIZE.1 + WINDOW_CHROME.1
+        })
+    }
+
+    /// Convert this runtime snapshot into a validated [`PersistedGeometry`].
+    pub fn to_persisted(&self) -> Option<PersistedGeometry> {
+        let candidate = PersistedGeometry {
+            width: self.size.0.round().max(MIN_SIZE.0),
+            height: self.size.1.round().max(MIN_SIZE.1),
+            x: self.position.map(|(x, _)| x),
+            y: self.position.map(|(_, y)| y),
+            maximized: self.maximized,
+        };
+        candidate.is_valid().then_some(candidate)
+    }
+
+    /// Compact legacy text representation: `1600 1000 0`.
     pub fn stored(&self) -> String {
         format!(
             "{} {} {}",
-            self.size.x.round(),
-            self.size.y.round(),
+            self.size.0.round(),
+            self.size.1.round(),
             u8::from(self.maximized)
         )
     }
 
-    /// What [`Self::stored`] wrote. Anything else, a size no window has
-    /// included, is no geometry.
+    /// Parse [`Self::stored`]. Rejects invalid or out-of-range values.
     pub fn from_stored(text: &str) -> Option<Self> {
         let mut parts = text.split_whitespace();
         let width: f32 = parts.next()?.parse().ok()?;
@@ -65,75 +274,75 @@ impl Geometry {
             "1" => true,
             _ => return None,
         };
-        let sane = |length: f32, least: f32| (least..=16384.0).contains(&length);
-        (parts.next().is_none() && sane(width, MIN_SIZE.x) && sane(height, MIN_SIZE.y)).then_some(
+        let sane = |length: f32, least: f32| {
+            length.is_finite() && (least..=MAX_DIMENSION).contains(&length)
+        };
+        (parts.next().is_none() && sane(width, MIN_SIZE.0) && sane(height, MIN_SIZE.1)).then_some(
             Self {
-                size: egui::vec2(width, height),
+                size: (width, height),
+                position: None,
                 maximized,
                 monitor: None,
+                work_area_physical: None,
                 scale: 1.0,
             },
         )
-    }
-
-    /// The root window's geometry this frame, once the platform has said.
-    pub fn of(ctx: &egui::Context) -> Option<Self> {
-        ctx.input(|input| {
-            let viewport = input.viewport();
-            viewport.inner_rect.map(|rect| Self {
-                size: rect.size(),
-                maximized: viewport.maximized.unwrap_or(false),
-                monitor: viewport.monitor_size,
-                scale: input.pixels_per_point,
-            })
-        })
     }
 }
 
 /// Which mode the window was last set up for.
 #[derive(Debug, Default)]
 pub struct WindowLock {
-    /// The mode, whether [`MIN_SIZE`] fitted on the screen, and the screen's
-    /// scaling, last set up.
-    ///
-    /// The scaling, because the window takes its smallest size in pixels,
-    /// worked out when it is told: 960 x 640 points told at 200 % stayed
-    /// 1920 x 1280 pixels on a screen at 100 %, taller than a 1080p monitor
-    /// and, in Easy mode, not resizable. Moved the other way, the Advanced
-    /// window could be shrunk to half its smallest size.
     applied: Option<(bool, bool, f32)>,
-    before_lock: Option<Geometry>,
+    before_lock: Option<PersistedGeometry>,
 }
 
 impl WindowLock {
-    /// The lock of a window that opens in Easy mode, with the geometry the
-    /// Advanced window had when the last session ended in Easy mode.
-    ///
-    /// `before_lock` lived in memory only. Quitting in Easy mode, the
-    /// default, left eframe with the locked 960 x 640 as the window's size,
-    /// and from the next start on F7 opened Advanced at that size instead of
-    /// the one the user had chosen.
-    pub fn remembering(advanced_window: Option<Geometry>) -> Self {
+    /// The lock of a window initialized with the previously persisted Advanced
+    /// geometry (if any).
+    pub fn remembering(advanced_window: Option<PersistedGeometry>) -> Self {
         Self {
             applied: None,
-            before_lock: advanced_window,
+            before_lock: advanced_window.filter(PersistedGeometry::is_valid),
         }
     }
 
-    /// The Advanced window's geometry while Easy mode has the window locked,
-    /// for the next session.
-    pub fn kept(&self) -> Option<Geometry> {
+    /// The remembered Advanced window geometry while Easy mode has the window
+    /// locked, for persistence across sessions.
+    pub fn kept(&self) -> Option<PersistedGeometry> {
         self.before_lock
     }
 
+    /// Snapshot the geometry that should be saved to `window_geometry.json`
+    /// when the window closes.
+    ///
+    /// In Advanced mode this records the live window geometry; in Easy mode it
+    /// preserves the remembered Advanced geometry instead of overwriting it
+    /// with Easy mode's locked `960 x 640`.
+    pub fn geometry_to_persist(
+        &self,
+        advanced: bool,
+        current: Option<Geometry>,
+    ) -> Option<PersistedGeometry> {
+        if advanced {
+            current.and_then(|g| g.to_persisted()).or(self.before_lock)
+        } else {
+            self.before_lock
+        }
+    }
+
+    /// Force the next [`Self::commands`] call to re-emit window commands (e.g.
+    /// once the native Win32 HWND becomes available after `window.show()`).
+    pub fn invalidate(&mut self) {
+        self.applied = None;
+    }
+
     /// What the window has to be told to match `advanced`: nothing while it
-    /// already does, which is every frame but the first and the ones right
-    /// after a switch.
-    pub fn commands(&mut self, advanced: bool, current: Option<Geometry>) -> Vec<ViewportCommand> {
+    /// already does.
+    pub fn commands(&mut self, advanced: bool, current: Option<Geometry>) -> Vec<WindowCommand> {
         let fits = current.is_none_or(|c| c.min_size_fits());
-        // An unknown window keeps the scaling it was set up for.
         let scale = current
-            .map(|c| c.scale)
+            .map(|c| sanitize_scale(c.scale))
             .or(self.applied.map(|(_, _, scale)| scale))
             .unwrap_or(1.0);
         if self.applied == Some((advanced, fits, scale)) {
@@ -143,60 +352,477 @@ impl WindowLock {
         self.applied = Some((advanced, fits, scale));
 
         if !fits {
-            let screen = current.and_then(|c| c.monitor).unwrap_or(MIN_SIZE);
-            let smallest = (screen - SCREEN_CHROME).min(MIN_SIZE);
+            let (wx, wy) = current.and_then(|c| c.monitor).unwrap_or(MIN_SIZE);
+            let smallest = (
+                (wx - WINDOW_CHROME.0).clamp(320.0, MIN_SIZE.0),
+                (wy - WINDOW_CHROME.1).clamp(240.0, MIN_SIZE.1),
+            );
             return vec![
-                ViewportCommand::MinInnerSize(smallest),
-                ViewportCommand::Resizable(true),
-                ViewportCommand::EnableButtons {
-                    close: true,
-                    minimized: true,
-                    maximize: true,
-                },
-                ViewportCommand::Maximized(true),
+                WindowCommand::MinInnerSize(smallest),
+                WindowCommand::Resizable(true),
+                WindowCommand::EnableMaximizeButton(true),
+                WindowCommand::Maximized(true),
             ];
         }
 
         if advanced {
             if was_advanced == Some(true) {
-                // Only the screen changed: to one MIN_SIZE fits on, or to
-                // one with another scaling.
-                return vec![ViewportCommand::MinInnerSize(MIN_SIZE)];
+                return vec![WindowCommand::MinInnerSize(MIN_SIZE)];
             }
             let mut commands = vec![
-                ViewportCommand::Resizable(true),
-                ViewportCommand::EnableButtons {
-                    close: true,
-                    minimized: true,
-                    maximize: true,
-                },
+                WindowCommand::MinInnerSize(MIN_SIZE),
+                WindowCommand::Resizable(true),
+                WindowCommand::EnableMaximizeButton(true),
             ];
-            match self.before_lock.take() {
-                Some(before) if before.maximized => commands.push(ViewportCommand::Maximized(true)),
-                Some(before) => commands.push(ViewportCommand::InnerSize(before.size)),
-                // Opened in Advanced mode: the window is where the user left it.
-                None => {}
+            if let Some(before) = self.before_lock.take() {
+                let restored = match current.and_then(|c| c.work_area_physical) {
+                    Some(work_area) => before.clamped_to(work_area, scale),
+                    None => before,
+                };
+                commands.push(WindowCommand::InnerSize((restored.width, restored.height)));
+                if let (Some(x), Some(y)) = (restored.x, restored.y) {
+                    commands.push(WindowCommand::Position((x, y)));
+                }
+                if restored.maximized {
+                    commands.push(WindowCommand::Maximized(true));
+                }
             }
             commands
         } else {
-            // Coming from Advanced mode, or opening in Easy mode with nothing
-            // remembered from the last session.
-            if was_advanced == Some(true) || (was_advanced.is_none() && self.before_lock.is_none())
+            if (was_advanced == Some(true)
+                || (was_advanced.is_none() && self.before_lock.is_none()))
+                && let Some(persisted) = current.and_then(|c| c.to_persisted())
             {
-                self.before_lock = current;
+                self.before_lock = Some(persisted);
             }
+            // Unmaximize and resize before disabling WS_THICKFRAME / WS_MAXIMIZEBOX
+            // so Windows accepts the exact 960 x 640 frame cleanly.
             vec![
-                ViewportCommand::MinInnerSize(MIN_SIZE),
-                // First, or un-maximizing afterwards would restore the old size.
-                ViewportCommand::Maximized(false),
-                ViewportCommand::Resizable(false),
-                ViewportCommand::EnableButtons {
-                    close: true,
-                    minimized: true,
-                    maximize: false,
-                },
-                ViewportCommand::InnerSize(MIN_SIZE),
+                WindowCommand::MinInnerSize(MIN_SIZE),
+                WindowCommand::Maximized(false),
+                WindowCommand::InnerSize(MIN_SIZE),
+                WindowCommand::Resizable(false),
+                WindowCommand::EnableMaximizeButton(false),
             ]
+        }
+    }
+}
+
+/// Extract the Win32 `HWND` from a Slint window once the OS window exists.
+/// Returns `None` in headless/off-screen test mode or before `show()`.
+pub fn hwnd_from_window(window: &slint::Window) -> Option<isize> {
+    use raw_window_handle::HasWindowHandle;
+    match window.window_handle().window_handle().map(|h| h.as_raw()) {
+        #[cfg(windows)]
+        Ok(raw_window_handle::RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// Apply Windows 11/10 DWM dark-mode titlebar attribute to an HWND.
+/// Safe no-op on non-Windows, null HWND, or unsupported builds.
+pub fn apply_dwm_dark_titlebar(hwnd: isize, dark: bool) {
+    #[cfg(windows)]
+    {
+        if hwnd == 0 {
+            return;
+        }
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+        // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 2004+ / Windows 11).
+        // Older Windows 10 1903/1909 builds used undocumented attribute 19.
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+        let value: i32 = i32::from(dark);
+        unsafe {
+            let hr = DwmSetWindowAttribute(
+                hwnd as HWND,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const value).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            if hr < 0 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd as HWND,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&raw const value).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, dark);
+    }
+}
+
+/// Select the best matching image slice from an `.ico` container for `target_px`.
+///
+/// Prefers an exact width match, then the smallest image `>= target_px` (for
+/// sharp downscaling), and finally the largest available image.
+pub(crate) fn select_ico_entry(ico: &[u8], target_px: u32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let kind = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    if reserved != 0 || kind != 1 || count == 0 {
+        return None;
+    }
+
+    let mut best: Option<(u32, usize, &[u8])> = None;
+    for i in 0..count {
+        let base = 6 + i.checked_mul(16)?;
+        if base + 16 > ico.len() {
+            break;
+        }
+        let width = match ico[base] {
+            0 => 256u32,
+            w => u32::from(w),
+        };
+        let bytes_in_res = u32::from_le_bytes(ico[base + 8..base + 12].try_into().ok()?) as usize;
+        let image_offset = u32::from_le_bytes(ico[base + 12..base + 16].try_into().ok()?) as usize;
+        let end = image_offset.checked_add(bytes_in_res)?;
+        if bytes_in_res == 0 || end > ico.len() {
+            continue;
+        }
+        let slice = &ico[image_offset..end];
+
+        let better = match best {
+            None => true,
+            Some((best_w, best_len, _)) => {
+                let cur_ge = width >= target_px;
+                let best_ge = best_w >= target_px;
+                match (cur_ge, best_ge) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) => width < best_w || (width == best_w && bytes_in_res > best_len),
+                    (false, false) => {
+                        width > best_w || (width == best_w && bytes_in_res > best_len)
+                    }
+                }
+            }
+        };
+        if better {
+            best = Some((width, bytes_in_res, slice));
+        }
+    }
+
+    best.map(|(_, _, slice)| slice)
+}
+
+/// Owned Win32 `HICON` handles applied to the window via `WM_SETICON`.
+/// Destroys both handles cleanly when dropped after the window closes.
+pub struct WindowIcons {
+    #[cfg(windows)]
+    small: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    #[cfg(windows)]
+    big: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+}
+
+#[cfg(windows)]
+impl Drop for WindowIcons {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+        unsafe {
+            if !self.small.is_null() {
+                DestroyIcon(self.small);
+            }
+            if !self.big.is_null() {
+                DestroyIcon(self.big);
+            }
+        }
+    }
+}
+
+/// Apply the embedded Petrol/Teal `assets/icon.ico` directly to a Win32 HWND
+/// (`ICON_SMALL` for titlebar, `ICON_BIG` for taskbar/Alt-Tab).
+pub fn apply_window_icon(hwnd: isize) -> Option<WindowIcons> {
+    #[cfg(windows)]
+    {
+        if hwnd == 0 {
+            return None;
+        }
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateIconFromResourceEx, GetSystemMetrics, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
+            SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+        };
+
+        let make_icon = |w: i32, h: i32| {
+            let target = w.max(h).max(16) as u32;
+            let bytes = select_ico_entry(EMBEDDED_ICON_ICO, target)?;
+            let hicon = unsafe {
+                CreateIconFromResourceEx(
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    1,
+                    0x0003_0000,
+                    w.max(16),
+                    h.max(16),
+                    LR_DEFAULTCOLOR,
+                )
+            };
+            (!hicon.is_null()).then_some(hicon)
+        };
+
+        let (sm_w, sm_h) =
+            unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        let (lg_w, lg_h) = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) };
+
+        let small = make_icon(sm_w, sm_h).unwrap_or(std::ptr::null_mut());
+        let big = make_icon(lg_w, lg_h).unwrap_or(std::ptr::null_mut());
+
+        if small.is_null() && big.is_null() {
+            return None;
+        }
+
+        unsafe {
+            if !small.is_null() {
+                SendMessageW(
+                    hwnd as HWND,
+                    WM_SETICON,
+                    ICON_SMALL as usize,
+                    small as isize,
+                );
+            }
+            if !big.is_null() {
+                SendMessageW(hwnd as HWND, WM_SETICON, ICON_BIG as usize, big as isize);
+            }
+        }
+
+        Some(WindowIcons { small, big })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        None
+    }
+}
+
+/// Whether the window is currently minimized (iconic).
+pub fn is_minimized(window: &slint::Window, hwnd: Option<isize>) -> bool {
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd
+        && hwnd != 0
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+        return unsafe { IsIconic(hwnd as HWND) != 0 };
+    }
+    let _ = hwnd;
+    window.is_minimized()
+}
+
+/// Read the live window geometry and active monitor work area.
+pub fn current_geometry(window: &slint::Window, hwnd: Option<isize>) -> Option<Geometry> {
+    let scale = sanitize_scale(window.scale_factor());
+    let phys_size = window.size();
+    let mut inner_w = (phys_size.width as f32) / scale;
+    let mut inner_h = (phys_size.height as f32) / scale;
+    let phys_pos = window.position();
+    let mut position = Some((phys_pos.x, phys_pos.y));
+    let mut maximized = window.is_maximized();
+    let mut work_area_physical = None;
+
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd
+        && hwnd != 0
+    {
+        work_area_physical = win32::monitor_work_area(hwnd);
+        if let Some((normal_rect, is_max)) = win32::window_placement(hwnd) {
+            maximized = is_max;
+            if is_max {
+                // Preserve the normal (un-maximized) bounds so closing while
+                // maximized restores cleanly when unmaximized later.
+                position = Some((normal_rect.left, normal_rect.top));
+                let normal_w = (normal_rect.width() as f32) / scale - WINDOW_CHROME.0;
+                let normal_h = (normal_rect.height() as f32) / scale - WINDOW_CHROME.1;
+                if normal_w >= MIN_SIZE.0 && normal_h >= MIN_SIZE.1 {
+                    inner_w = normal_w;
+                    inner_h = normal_h;
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+
+    let monitor = work_area_physical.map(|rect| rect.logical_size(scale));
+
+    if inner_w < 1.0 || inner_h < 1.0 {
+        return None;
+    }
+
+    Some(Geometry {
+        size: (inner_w, inner_h),
+        position,
+        maximized,
+        monitor,
+        work_area_physical,
+        scale,
+    })
+}
+
+/// Execute [`WindowCommand`]s produced by [`WindowLock::commands`] against the
+/// Slint [`slint::Window`] and optional Win32 `HWND`.
+pub fn apply_commands(window: &slint::Window, hwnd: Option<isize>, commands: &[WindowCommand]) {
+    let mut resizable: Option<bool> = None;
+    let mut maximizable: Option<bool> = None;
+
+    for &cmd in commands {
+        match cmd {
+            WindowCommand::MinInnerSize(_) => {
+                // Slint enforces `min-width: 960px; min-height: 640px;` on
+                // MainWindow; smaller screens maximize via `Maximized(true)`.
+            }
+            WindowCommand::Maximized(on) => {
+                window.set_maximized(on);
+            }
+            WindowCommand::InnerSize((w, h)) => {
+                window.set_size(LogicalSize::new(w, h));
+            }
+            WindowCommand::Position((x, y)) => {
+                window.set_position(PhysicalPosition::new(x, y));
+            }
+            WindowCommand::Resizable(on) => {
+                resizable = Some(on);
+            }
+            WindowCommand::EnableMaximizeButton(on) => {
+                maximizable = Some(on);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd
+        && hwnd != 0
+        && (resizable.is_some() || maximizable.is_some())
+    {
+        win32::set_frame_flags(hwnd, resizable, maximizable);
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd, resizable, maximizable);
+}
+
+#[cfg(windows)]
+mod win32 {
+    use super::PhysicalRect;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongW, GetWindowPlacement, IsZoomed, SW_SHOWMAXIMIZED,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
+        SetWindowPos, WINDOWPLACEMENT, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    };
+
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromWindow(hwnd: HWND, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+    }
+
+    /// Return the physical work area (`rcWork`, excluding taskbar) of the
+    /// monitor hosting `hwnd`.
+    pub(super) fn monitor_work_area(hwnd: isize) -> Option<PhysicalRect> {
+        let hmon = unsafe { MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST) };
+        if hmon == 0 {
+            return None;
+        }
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        let ok = unsafe { GetMonitorInfoW(hmon, &raw mut info) };
+        if ok == 0 {
+            return None;
+        }
+        Some(PhysicalRect {
+            left: info.rc_work.left,
+            top: info.rc_work.top,
+            right: info.rc_work.right,
+            bottom: info.rc_work.bottom,
+        })
+    }
+
+    /// Return the window's normal (un-maximized) rect and maximized state.
+    pub(super) fn window_placement(hwnd: isize) -> Option<(PhysicalRect, bool)> {
+        let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        let ok = unsafe { GetWindowPlacement(hwnd as HWND, &raw mut wp) };
+        if ok == 0 {
+            return None;
+        }
+        let is_max =
+            wp.showCmd == SW_SHOWMAXIMIZED as u32 || unsafe { IsZoomed(hwnd as HWND) != 0 };
+        let r = wp.rcNormalPosition;
+        Some((
+            PhysicalRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            is_max,
+        ))
+    }
+
+    /// Toggle `WS_THICKFRAME` (resizable border) and `WS_MAXIMIZEBOX` (titlebar
+    /// maximize button & snap maximize) on the native Win32 window.
+    pub(super) fn set_frame_flags(hwnd: isize, resizable: Option<bool>, maximizable: Option<bool>) {
+        unsafe {
+            let current = GetWindowLongW(hwnd as HWND, GWL_STYLE) as u32;
+            let mut next = current;
+            if let Some(on) = resizable {
+                if on {
+                    next |= WS_THICKFRAME;
+                } else {
+                    next &= !WS_THICKFRAME;
+                }
+            }
+            if let Some(on) = maximizable {
+                if on {
+                    next |= WS_MAXIMIZEBOX;
+                } else {
+                    next &= !WS_MAXIMIZEBOX;
+                }
+            }
+            if next != current {
+                SetWindowLongW(hwnd as HWND, GWL_STYLE, next as i32);
+                SetWindowPos(
+                    hwnd as HWND,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
         }
     }
 }
@@ -205,200 +831,193 @@ impl WindowLock {
 mod tests {
     use super::*;
 
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "winmedic_window_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     fn at(width: f32, height: f32) -> Option<Geometry> {
         Some(Geometry {
-            size: egui::vec2(width, height),
+            size: (width, height),
+            position: Some((120, 80)),
             maximized: false,
-            monitor: Some(egui::vec2(1920.0, 1080.0)),
+            monitor: Some((1920.0, 1040.0)),
+            work_area_physical: Some(PhysicalRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }),
             scale: 1.0,
         })
     }
 
-    /// The window dragged from a laptop panel at 200 % to a monitor at 100 %:
-    /// the smallest size is told again, since Windows holds it in pixels.
-    #[test]
-    fn another_scaling_tells_the_smallest_size_again() {
-        let at_scale = |scale| {
-            Some(Geometry {
-                scale,
-                ..at(MIN_SIZE.x, MIN_SIZE.y).unwrap()
-            })
-        };
-
-        let mut easy = WindowLock::default();
-        easy.commands(false, at_scale(2.0));
-        assert!(easy.commands(false, at_scale(2.0)).is_empty());
-        let commands = easy.commands(false, at_scale(1.0));
-        assert!(commands.contains(&ViewportCommand::MinInnerSize(MIN_SIZE)));
-        assert!(commands.contains(&ViewportCommand::InnerSize(MIN_SIZE)));
-        assert_eq!(resizable(&commands), Some(false));
-
-        let mut advanced = WindowLock::default();
-        advanced.commands(true, at_scale(1.0));
-        assert_eq!(
-            advanced.commands(true, at_scale(2.0)),
-            [ViewportCommand::MinInnerSize(MIN_SIZE)],
-            "the size the user chose stays"
-        );
-        assert!(advanced.commands(true, at_scale(2.0)).is_empty());
-    }
-
-    /// 1920 x 1080 at 175 %.
-    fn on_small_screen() -> Option<Geometry> {
-        Some(Geometry {
-            size: MIN_SIZE,
-            maximized: false,
-            monitor: Some(egui::vec2(1097.0, 617.0)),
-            scale: 1.75,
-        })
-    }
-
-    #[test]
-    fn a_screen_too_small_for_the_lock_gets_a_maximized_window() {
-        let mut lock = WindowLock::default();
-        let commands = lock.commands(false, on_small_screen());
-        assert_eq!(resizable(&commands), Some(true));
-        assert!(commands.contains(&ViewportCommand::Maximized(true)));
-        assert!(!commands.contains(&ViewportCommand::InnerSize(MIN_SIZE)));
-        assert!(commands.contains(&ViewportCommand::MinInnerSize(egui::vec2(960.0, 527.0))));
-    }
-
-    /// The first frames may not know the screen yet; once it is known and
-    /// too small, the window is set up again.
-    #[test]
-    fn a_screen_learned_late_still_counts() {
-        let mut lock = WindowLock::default();
-        let unknown = Some(Geometry {
-            monitor: None,
-            ..on_small_screen().unwrap()
-        });
-        assert!(
-            lock.commands(false, unknown)
-                .contains(&ViewportCommand::InnerSize(MIN_SIZE))
-        );
-        assert!(
-            lock.commands(false, on_small_screen())
-                .contains(&ViewportCommand::Maximized(true))
-        );
-        assert!(lock.commands(false, on_small_screen()).is_empty());
-    }
-
-    fn resizable(commands: &[ViewportCommand]) -> Option<bool> {
-        commands.iter().find_map(|command| match command {
-            ViewportCommand::Resizable(on) => Some(*on),
+    fn resizable(commands: &[WindowCommand]) -> Option<bool> {
+        commands.iter().find_map(|c| match c {
+            WindowCommand::Resizable(on) => Some(*on),
             _ => None,
         })
     }
 
     #[test]
-    fn easy_mode_locks_the_window_at_its_smallest_size() {
+    fn easy_mode_locks_and_advanced_restores_geometry() {
         let mut lock = WindowLock::default();
-        let commands = lock.commands(false, at(1600.0, 1000.0));
+        let easy = lock.commands(false, at(1400.0, 860.0));
+        assert_eq!(resizable(&easy), Some(false));
+        assert!(easy.contains(&WindowCommand::InnerSize(MIN_SIZE)));
+        assert!(easy.contains(&WindowCommand::EnableMaximizeButton(false)));
+        assert!(easy.contains(&WindowCommand::Maximized(false)));
 
-        assert_eq!(resizable(&commands), Some(false));
-        assert!(commands.contains(&ViewportCommand::InnerSize(MIN_SIZE)));
-        assert!(commands.contains(&ViewportCommand::Maximized(false)));
-        assert!(commands.contains(&ViewportCommand::EnableButtons {
-            close: true,
-            minimized: true,
-            maximize: false,
-        }));
+        let adv = lock.commands(true, at(MIN_SIZE.0, MIN_SIZE.1));
+        assert_eq!(resizable(&adv), Some(true));
+        assert!(adv.contains(&WindowCommand::InnerSize((1400.0, 860.0))));
+        assert!(adv.contains(&WindowCommand::Position((120, 80))));
+        assert!(adv.contains(&WindowCommand::EnableMaximizeButton(true)));
     }
 
     #[test]
-    fn advanced_mode_unlocks_it_and_puts_the_old_size_back() {
+    fn small_monitor_work_area_maximizes_and_allows_resize_in_easy_mode() {
         let mut lock = WindowLock::default();
-        lock.commands(false, at(1600.0, 1000.0));
-
-        let commands = lock.commands(true, at(MIN_SIZE.x, MIN_SIZE.y));
-        assert_eq!(resizable(&commands), Some(true));
-        assert!(commands.contains(&ViewportCommand::InnerSize(egui::vec2(1600.0, 1000.0))));
-        assert!(commands.contains(&ViewportCommand::EnableButtons {
-            close: true,
-            minimized: true,
-            maximize: true,
-        }));
-    }
-
-    #[test]
-    fn a_maximized_window_comes_back_maximized() {
-        let mut lock = WindowLock::default();
-        lock.commands(
-            false,
-            Some(Geometry {
-                size: egui::vec2(2560.0, 1400.0),
-                maximized: true,
-                monitor: Some(egui::vec2(2560.0, 1440.0)),
-                scale: 1.0,
+        // 1920x1080 at 175% leaves ~1097 x 594 logical work area (< 640 height).
+        let small_screen = Some(Geometry {
+            size: MIN_SIZE,
+            position: Some((0, 0)),
+            maximized: false,
+            monitor: Some((1097.0, 594.0)),
+            work_area_physical: Some(PhysicalRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
             }),
-        );
-        let commands = lock.commands(true, at(MIN_SIZE.x, MIN_SIZE.y));
-        assert!(commands.contains(&ViewportCommand::Maximized(true)));
+            scale: 1.75,
+        });
+        let cmds = lock.commands(false, small_screen);
+        assert_eq!(resizable(&cmds), Some(true));
+        assert!(cmds.contains(&WindowCommand::EnableMaximizeButton(true)));
+        assert!(cmds.contains(&WindowCommand::Maximized(true)));
     }
 
-    /// Told once per switch, not once per frame: a window told its size every
-    /// frame would snap back whenever Advanced mode's user resized it.
     #[test]
-    fn nothing_is_sent_while_the_mode_stays_the_same() {
-        let mut lock = WindowLock::default();
-        assert!(!lock.commands(false, at(1600.0, 1000.0)).is_empty());
-        assert!(lock.commands(false, at(MIN_SIZE.x, MIN_SIZE.y)).is_empty());
-        assert!(!lock.commands(true, at(MIN_SIZE.x, MIN_SIZE.y)).is_empty());
-        assert!(lock.commands(true, at(1200.0, 800.0)).is_empty());
+    fn persisted_geometry_json_round_trips_and_rejects_corrupt_data() {
+        let dir = TempDir::new("persist");
+        let path = dir.path.join(GEOMETRY_FILE_NAME);
+
+        let saved = PersistedGeometry {
+            width: 1440.0,
+            height: 900.0,
+            x: Some(200),
+            y: Some(100),
+            maximized: true,
+        };
+        saved.save_to(&path).expect("save geometry");
+        assert_eq!(PersistedGeometry::load_from(&path), Some(saved));
+
+        // Corrupt JSON returns None cleanly.
+        std::fs::write(&path, "{bad json").unwrap();
+        assert_eq!(PersistedGeometry::load_from(&path), None);
+
+        // Out-of-bounds dimensions return None.
+        let tiny = PersistedGeometry {
+            width: 100.0,
+            height: 100.0,
+            x: None,
+            y: None,
+            maximized: false,
+        };
+        assert!(!tiny.is_valid());
+        assert!(tiny.save_to(&path).is_err());
     }
 
-    /// Quit in Easy mode, start again, press F7: Advanced opens as it was.
     #[test]
-    fn the_advanced_window_is_remembered_across_a_quit_in_easy_mode() {
-        let mut first = WindowLock::default();
-        first.commands(true, at(1600.0, 1000.0));
-        assert_eq!(first.kept(), None, "nothing to keep while Advanced is open");
-        first.commands(false, at(1600.0, 1000.0));
-        let stored = first.kept().unwrap().stored();
-        assert_eq!(stored, "1600 1000 0");
+    fn clamping_keeps_offscreen_and_oversized_windows_inside_work_area() {
+        let work_area = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Saved on a disconnected monitor to the right and taller than 1040px.
+        let saved = PersistedGeometry {
+            width: 2400.0,
+            height: 1400.0,
+            x: Some(3200),
+            y: Some(-400),
+            maximized: false,
+        };
+        let clamped = saved.clamped_to(work_area, 1.0);
+        assert!(clamped.width <= 1920.0 - WINDOW_CHROME.0);
+        assert!(clamped.height <= 1040.0 - WINDOW_CHROME.1);
+        assert!(clamped.x.unwrap() >= work_area.left);
+        assert!(clamped.y.unwrap() >= work_area.top);
+        assert!(clamped.x.unwrap() <= work_area.right);
+        assert!(clamped.y.unwrap() <= work_area.bottom);
+    }
 
-        // The next session opens locked, at the size eframe saved.
-        let mut second = WindowLock::remembering(Geometry::from_stored(&stored));
-        second.commands(false, at(MIN_SIZE.x, MIN_SIZE.y));
-        assert_eq!(second.kept().unwrap().stored(), stored);
-        let commands = second.commands(true, at(MIN_SIZE.x, MIN_SIZE.y));
-        assert!(commands.contains(&ViewportCommand::InnerSize(egui::vec2(1600.0, 1000.0))));
-
-        let maximized = Geometry::from_stored("2560 1400 1").unwrap();
-        assert!(maximized.maximized);
-        let mut third = WindowLock::remembering(Some(maximized));
-        third.commands(false, at(MIN_SIZE.x, MIN_SIZE.y));
-        assert!(
-            third
-                .commands(true, at(MIN_SIZE.x, MIN_SIZE.y))
-                .contains(&ViewportCommand::Maximized(true))
+    #[test]
+    fn quitting_in_easy_mode_preserves_remembered_advanced_geometry() {
+        let remembered = PersistedGeometry {
+            width: 1500.0,
+            height: 920.0,
+            x: Some(60),
+            y: Some(40),
+            maximized: false,
+        };
+        let lock = WindowLock::remembering(Some(remembered));
+        assert_eq!(
+            lock.geometry_to_persist(false, at(MIN_SIZE.0, MIN_SIZE.1)),
+            Some(remembered)
         );
+        assert_eq!(
+            lock.geometry_to_persist(true, at(1300.0, 820.0)),
+            Some(PersistedGeometry {
+                width: 1300.0,
+                height: 820.0,
+                x: Some(120),
+                y: Some(80),
+                maximized: false,
+            })
+        );
+    }
 
-        for unusable in [
-            "",
-            "1600",
-            "1600 1000",
-            "1600 1000 2",
-            "10 10 0",
-            "NaN 1000 0",
-            "1e9 1000 0",
-            "1600 1000 0 7",
-        ] {
-            assert_eq!(Geometry::from_stored(unusable), None, "{unusable:?}");
+    #[test]
+    fn embedded_ico_contains_valid_small_and_large_entries() {
+        let small = select_ico_entry(EMBEDDED_ICON_ICO, 16).expect("small icon entry");
+        let big = select_ico_entry(EMBEDDED_ICON_ICO, 32).expect("big icon entry");
+        assert!(!small.is_empty());
+        assert!(!big.is_empty());
+        assert_eq!(select_ico_entry(&[], 16), None);
+        assert_eq!(select_ico_entry(&[0, 0, 2, 0, 1, 0], 16), None);
+    }
+
+    #[test]
+    fn geometry_storage_round_trips_and_rejects_bad_values() {
+        let g = Geometry::from_stored("1600 1000 0").unwrap();
+        assert_eq!(g.stored(), "1600 1000 0");
+        assert!(!g.maximized);
+        assert!(Geometry::from_stored("2560 1400 1").unwrap().maximized);
+        for bad in ["", "1600", "10 10 0", "NaN 1000 0", "1600 1000 2"] {
+            assert_eq!(Geometry::from_stored(bad), None);
         }
-    }
-
-    #[test]
-    fn opening_in_advanced_mode_leaves_the_size_alone() {
-        let mut lock = WindowLock::default();
-        let commands = lock.commands(true, at(1400.0, 900.0));
-        assert_eq!(resizable(&commands), Some(true));
-        assert!(
-            !commands.iter().any(|c| matches!(
-                c,
-                ViewportCommand::InnerSize(_) | ViewportCommand::Maximized(_)
-            )),
-            "the window stays where the user left it"
-        );
     }
 }

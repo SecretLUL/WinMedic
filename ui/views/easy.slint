@@ -1,0 +1,1045 @@
+import { Theme } from "../theme.slint";
+import { EasyState } from "../types.slint";
+import {
+    FluentButton,
+    FluentCard,
+    FluentDivider,
+    FluentProgressBar,
+    StatusPill,
+} from "../components/mod.slint";
+
+// Delegates directly to FluentButton, which now owns its own FocusScope,
+// accessible role/label, 2px Fluent focus ring, and modal focus-trap gating.
+component FocusableButton inherits FluentButton {}
+
+// Pure-vector Fluent status icon badge (zero rotate/scale transforms).
+// kind:
+//   0 = Unscanned (shield + cross)
+//   1 = Scanning (magnifying glass)
+//   2 = Repairing (healing shield)
+//   3 = Healthy / Fixed (checkmark)
+//   4 = Warning (triangle + exclamation)
+//   5 = Critical (alert circle + exclamation)
+//   6 = Info (info circle + i)
+//   7 = Restart (refresh arc + arrow)
+component StatusBadgeIcon inherits Rectangle {
+    in property <int> kind: 0;
+    in property <string> label: "";
+
+    private property <color> badge-bg: {
+        if (root.kind == 3) { Theme.success-bg }
+        else if (root.kind == 4 || root.kind == 7) { Theme.caution-bg }
+        else if (root.kind == 5) { Theme.danger-bg }
+        else { Theme.info-bg }
+    };
+
+    private property <color> badge-border: {
+        if (root.kind == 3) { Theme.success-border }
+        else if (root.kind == 4 || root.kind == 7) { Theme.caution-border }
+        else if (root.kind == 5) { Theme.danger-border }
+        else { Theme.info-border }
+    };
+
+    private property <color> glyph-color: {
+        if (root.kind == 3) { Theme.green }
+        else if (root.kind == 4 || root.kind == 7) { Theme.amber }
+        else if (root.kind == 5) { Theme.red }
+        else if (root.kind == 6) { Theme.blue }
+        else { Theme.accent }
+    };
+
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    border-width: 1px;
+    background: root.badge-bg;
+    border-color: root.badge-border;
+
+    animate background { duration: Theme.anim-normal; }
+    animate border-color { duration: Theme.anim-normal; }
+
+    accessible-role: image;
+    accessible-label: root.label;
+
+    // 0: Unscanned — Fluent shield with medical cross
+    if root.kind == 0 : Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Path {
+            x: 12px;
+            y: 12px;
+            width: 24px;
+            height: 24px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: root.glyph-color;
+            stroke-width: 1.8px;
+            stroke-line-join: round;
+
+            MoveTo { x: 12; y: 2.5; }
+            LineTo { x: 20; y: 5.8; }
+            LineTo { x: 20; y: 11.4; }
+            CubicTo { control-1-x: 20; control-1-y: 16.6; control-2-x: 16.4; control-2-y: 20.3; x: 12; y: 21.8; }
+            CubicTo { control-1-x: 7.6; control-1-y: 20.3; control-2-x: 4; control-2-y: 16.6; x: 4; y: 11.4; }
+            LineTo { x: 4; y: 5.8; }
+            Close {}
+        }
+
+        Rectangle {
+            x: 23px;
+            y: 19px;
+            width: 2px;
+            height: 10px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+
+        Rectangle {
+            x: 19px;
+            y: 23px;
+            width: 10px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+    }
+
+    // 1: Scanning — Crisp static magnifying glass (no spinner)
+    if root.kind == 1 : Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Rectangle {
+            x: 14px;
+            y: 14px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            border-width: 2px;
+            border-color: root.glyph-color;
+            background: Colors.transparent;
+        }
+
+        Path {
+            x: 12px;
+            y: 12px;
+            width: 24px;
+            height: 24px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: root.glyph-color;
+            stroke-width: 2.2px;
+            stroke-line-cap: round;
+
+            MoveTo { x: 15.8; y: 15.8; }
+            LineTo { x: 20.5; y: 20.5; }
+        }
+    }
+
+    // 2: Repairing — Shield with horizontal healing bars
+    if root.kind == 2 : Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Path {
+            x: 12px;
+            y: 12px;
+            width: 24px;
+            height: 24px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: root.glyph-color;
+            stroke-width: 1.8px;
+            stroke-line-join: round;
+
+            MoveTo { x: 12; y: 2.5; }
+            LineTo { x: 20; y: 5.8; }
+            LineTo { x: 20; y: 11.4; }
+            CubicTo { control-1-x: 20; control-1-y: 16.6; control-2-x: 16.4; control-2-y: 20.3; x: 12; y: 21.8; }
+            CubicTo { control-1-x: 7.6; control-1-y: 20.3; control-2-x: 4; control-2-y: 16.6; x: 4; y: 11.4; }
+            LineTo { x: 4; y: 5.8; }
+            Close {}
+        }
+
+        Path {
+            x: 12px;
+            y: 12px;
+            width: 24px;
+            height: 24px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: root.glyph-color;
+            stroke-width: 2px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+
+            MoveTo { x: 8.5; y: 12.2; }
+            LineTo { x: 11.0; y: 14.8; }
+            LineTo { x: 15.8; y: 9.6; }
+        }
+    }
+
+    // 3: Healthy / All problems fixed — Checkmark
+    if root.kind == 3 : Path {
+        x: 12px;
+        y: 12px;
+        width: 24px;
+        height: 24px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.glyph-color;
+        stroke-width: 2.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+
+        MoveTo { x: 5.0; y: 12.6; }
+        LineTo { x: 9.8; y: 17.4; }
+        LineTo { x: 19.0; y: 7.2; }
+    }
+
+    // 4: Warning — Triangle + exclamation
+    if root.kind == 4 : Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Path {
+            x: 12px;
+            y: 12px;
+            width: 24px;
+            height: 24px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            stroke: root.glyph-color;
+            stroke-width: 1.9px;
+            stroke-line-join: round;
+
+            MoveTo { x: 12; y: 3.5; }
+            LineTo { x: 21; y: 19.5; }
+            LineTo { x: 3; y: 19.5; }
+            Close {}
+        }
+
+        Rectangle {
+            x: 23px;
+            y: 20px;
+            width: 2px;
+            height: 6px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+
+        Rectangle {
+            x: 23px;
+            y: 28px;
+            width: 2px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+    }
+
+    // 5: Critical — Alert circle + exclamation
+    if root.kind == 5 : Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Rectangle {
+            x: 13px;
+            y: 13px;
+            width: 22px;
+            height: 22px;
+            border-radius: 11px;
+            border-width: 2px;
+            border-color: root.glyph-color;
+            background: Colors.transparent;
+        }
+
+        Rectangle {
+            x: 23px;
+            y: 18px;
+            width: 2px;
+            height: 7px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+
+        Rectangle {
+            x: 23px;
+            y: 27px;
+            width: 2px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+    }
+
+    // 6: Info — Circle + i
+    if root.kind == 6 : Rectangle {
+        width: 100%;
+        height: 100%;
+
+        Rectangle {
+            x: 13px;
+            y: 13px;
+            width: 22px;
+            height: 22px;
+            border-radius: 11px;
+            border-width: 2px;
+            border-color: root.glyph-color;
+            background: Colors.transparent;
+        }
+
+        Rectangle {
+            x: 23px;
+            y: 18px;
+            width: 2px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+
+        Rectangle {
+            x: 23px;
+            y: 22px;
+            width: 2px;
+            height: 7px;
+            border-radius: 1px;
+            background: root.glyph-color;
+        }
+    }
+
+    // 7: Restart required — Centered circular refresh arc + arrowhead
+    if root.kind == 7 : Path {
+        x: 12px;
+        y: 12px;
+        width: 24px;
+        height: 24px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.glyph-color;
+        stroke-width: 2.1px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+
+        MoveTo { x: 19.2; y: 13.2; }
+        ArcTo {
+            radius-x: 7.4;
+            radius-y: 7.4;
+            x: 17.8;
+            y: 7.0;
+            large-arc: true;
+            sweep: true;
+        }
+        MoveTo { x: 13.8; y: 7.2; }
+        LineTo { x: 18.2; y: 7.2; }
+        LineTo { x: 18.2; y: 2.8; }
+    }
+}
+
+// Subtle inline shield icon for read-only / restore-point reassurance notes.
+component InlineShieldIcon inherits Rectangle {
+    in property <color> tint: Theme.muted;
+
+    width: 16px;
+    height: 16px;
+    background: Colors.transparent;
+
+    Path {
+        x: 1px;
+        y: 1px;
+        width: 14px;
+        height: 14px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        stroke-line-join: round;
+
+        MoveTo { x: 8; y: 1.5; }
+        LineTo { x: 13.5; y: 3.8; }
+        LineTo { x: 13.5; y: 7.8; }
+        CubicTo { control-1-x: 13.5; control-1-y: 11.4; control-2-x: 11.0; control-2-y: 13.8; x: 8; y: 14.8; }
+        CubicTo { control-1-x: 5.0; control-1-y: 13.8; control-2-x: 2.5; control-2-y: 11.4; x: 2.5; y: 7.8; }
+        LineTo { x: 2.5; y: 3.8; }
+        Close {}
+    }
+}
+
+// Inline checkmark icon for "What Repair does" items.
+component InlineCheckIcon inherits Rectangle {
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    background: Theme.info-bg;
+
+    Path {
+        x: 3px;
+        y: 3px;
+        width: 10px;
+        height: 10px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Theme.accent;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+
+        MoveTo { x: 2.0; y: 6.2; }
+        LineTo { x: 4.8; y: 9.0; }
+        LineTo { x: 10.2; y: 3.2; }
+    }
+}
+
+// Windows 11 Fluent Petrol/Teal Easy Mode view.
+// Centered 620px column with smooth overflow scrolling at 960x640 and 1280x820.
+export component EasyView inherits Rectangle {
+    in property <EasyState> state;
+
+    callback start-scan();
+    callback start-repairs();
+    callback cancel-operation();
+    callback restart-now();
+    callback turn-off-dry-run();
+    callback switch-to-advanced();
+
+    background: Theme.canvas;
+
+    accessible-role: groupbox;
+    accessible-label: "Easy Mode Scan and Repair";
+
+    private property <color> headline-color: {
+        if (root.state.headline-tone == 1) { Theme.green }
+        else if (root.state.headline-tone == 2) { Theme.amber }
+        else if (root.state.headline-tone == 3) { Theme.red }
+        else if (root.state.headline-tone == 4) { Theme.blue }
+        else { Theme.text }
+    };
+
+    private property <int> icon-kind: {
+        if (root.state.stage == 0) { 0 }
+        else if (root.state.stage == 1) { 1 }
+        else if (root.state.stage == 2) { 2 }
+        else if (root.state.stage == 4) { 7 }
+        else if (root.state.headline-tone == 1) { 3 }
+        else if (root.state.headline-tone == 2) { 4 }
+        else if (root.state.headline-tone == 3) { 5 }
+        else { 6 }
+    };
+
+    private property <string> icon-label: {
+        if (root.state.stage == 0) { "Ready to scan" }
+        else if (root.state.stage == 1) { "Scanning in progress" }
+        else if (root.state.stage == 2) { "Repairing in progress" }
+        else if (root.state.stage == 4) { "Restart required" }
+        else if (root.state.headline-tone == 1) { "PC healthy" }
+        else if (root.state.headline-tone == 2) { "Warnings found" }
+        else if (root.state.headline-tone == 3) { "Critical problems found" }
+        else { "Information" }
+    };
+
+    // Color-coded Health Score tone: >=80 green, 50..79 amber, <50 red.
+    private property <int> health-tone: {
+        if (root.state.health-score >= 80) { 1 }
+        else if (root.state.health-score >= 50) { 2 }
+        else { 3 }
+    };
+
+    private property <string> health-rating: {
+        if (root.state.health-score >= 80) { "Good" }
+        else if (root.state.health-score >= 50) { "Fair" }
+        else { "Needs attention" }
+    };
+
+    private property <bool> has-notices: root.state.failed-repairs-text != ""
+        || root.state.left-alone-text != ""
+        || root.state.failed-checks-text != "";
+
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-width: self.width;
+        content-height: Math.max(self.height, column-wrap.preferred-height);
+
+        column-wrap := VerticalLayout {
+            width: flick.width;
+            y: self.preferred-height < flick.height
+                ? Math.round((flick.height - self.preferred-height) / 2px) * 1px
+                : 0px;
+            padding-top: root.state.stage == 3 ? 14px : 24px;
+            padding-bottom: root.state.stage == 3 ? 14px : 24px;
+            padding-left: 24px;
+            padding-right: 24px;
+            alignment: start;
+
+            HorizontalLayout {
+                alignment: center;
+
+                VerticalLayout {
+                    width: Math.min(parent.width, 620px);
+                    spacing: root.state.stage == 3 ? 8px : 12px;
+
+                    // Primary Windows 11 Fluent Hero Card
+                    FluentCard {
+                        card-padding: root.state.stage == 3 ? 16px : 24px;
+
+                        // Header: Pure-vector Status Icon + Headline + Subtitle
+                        HorizontalLayout {
+                            spacing: 16px;
+                            alignment: start;
+
+                            StatusBadgeIcon {
+                                kind: root.icon-kind;
+                                label: root.icon-label;
+                                y: 2px;
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                alignment: center;
+
+                                accessible-role: text;
+                                accessible-label: root.state.headline
+                                    + (root.state.subtitle != "" ? ". " + root.state.subtitle : "");
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: root.state.headline;
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-display;
+                                        font-weight: 700;
+                                        color: root.headline-color;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    if root.state.stage == 4 : StatusPill {
+                                        text: "Restart pending";
+                                        tone: 2;
+                                        y: 6px;
+                                    }
+
+                                    if root.state.dry-run && (root.state.stage == 2 || root.state.stage == 3) : StatusPill {
+                                        text: "Simulation";
+                                        tone: 4;
+                                        y: 6px;
+                                    }
+                                }
+
+                                if root.state.subtitle != "" : Text {
+                                    text: root.state.subtitle;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-body-lg;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Stage 3 (Result): Color-coded Health Score bar & badge
+                        if root.state.stage == 3 && root.state.has-health : Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+
+                            accessible-role: text;
+                            accessible-label: "PC Health Score " + root.state.health-score + " out of 100, " + root.health-rating;
+
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 8px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "PC Health Score";
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-caption;
+                                        font-weight: 600;
+                                        color: Theme.muted;
+                                        vertical-alignment: center;
+                                    }
+
+                                    StatusPill {
+                                        text: root.state.health-score + " / 100 · " + root.health-rating;
+                                        tone: root.health-tone;
+                                    }
+                                }
+
+                                FluentProgressBar {
+                                    progress: root.state.health-score / 100.0;
+                                    indeterminate: false;
+                                    tone: root.health-tone;
+                                    bar-height: 8px;
+                                }
+                            }
+                        }
+
+                        // Stage 1 (Scanning) & Stage 2 (Repairing): Live progress block
+                        if root.state.stage == 1 || root.state.stage == 2 : Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 12px;
+                                padding-bottom: 12px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 12px;
+
+                                    Text {
+                                        text: root.state.progress-note != "" ? root.state.progress-note : "Working...";
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-body;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        accessible-role: text;
+                                        accessible-label: self.text;
+                                    }
+
+                                    if root.state.progress-status != "" : Text {
+                                        text: root.state.progress-status;
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-caption;
+                                        font-weight: 600;
+                                        color: Theme.muted;
+                                        vertical-alignment: center;
+                                        accessible-role: text;
+                                        accessible-label: self.text;
+                                    }
+                                }
+
+                                FluentProgressBar {
+                                    progress: root.state.progress-fraction;
+                                    indeterminate: root.state.progress-indeterminate;
+                                    tone: 0;
+                                    bar-height: 8px;
+                                }
+                            }
+                        }
+
+                        // Stage 3 (Result): Elevated Fluent Preview Card ("What Repair does")
+                        if root.state.stage == 3 && root.state.show-forecast : Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.hover;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            clip: true;
+
+                            accessible-role: groupbox;
+                            accessible-label: "What Repair does";
+
+                            // Subtle Petrol/Teal left accent strip
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: 3px;
+                                height: parent.height;
+                                background: Theme.accent;
+                            }
+
+                            VerticalLayout {
+                                padding-left: 17px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "What Repair does";
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-body-lg;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    accessible-role: text;
+                                    accessible-label: self.text;
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+
+                                    for line in root.state.forecast-lines : HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        InlineCheckIcon {
+                                            y: 2px;
+                                        }
+
+                                        Text {
+                                            text: line;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-body;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            accessible-role: text;
+                                            accessible-label: line;
+                                        }
+                                    }
+                                }
+
+                                if root.state.pace-text != "" : VerticalLayout {
+                                    spacing: 8px;
+
+                                    FluentDivider {}
+
+                                    Text {
+                                        text: root.state.pace-text;
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-caption;
+                                        font-weight: 600;
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                        accessible-role: text;
+                                        accessible-label: self.text;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Primary & Secondary Action Bar
+                        HorizontalLayout {
+                            padding-top: 4px;
+                            spacing: 10px;
+                            alignment: start;
+
+                            // Stage 0: Unscanned CTA
+                            if root.state.stage == 0 : FocusableButton {
+                                text: "Scan my PC";
+                                shortcut: "S";
+                                variant: "primary";
+                                large: true;
+                                enabled: !root.state.is-busy;
+                                accessible-label-override: "Scan my PC, shortcut S";
+                                clicked => { root.start-scan(); }
+                            }
+
+                            // Stage 1 & 2: Cancel active operation
+                            if root.state.stage == 1 || root.state.stage == 2 : FocusableButton {
+                                text: "Cancel";
+                                shortcut: "Esc";
+                                variant: "secondary";
+                                accessible-label-override: "Cancel current operation, shortcut Escape";
+                                clicked => { root.cancel-operation(); }
+                            }
+
+                            // Stage 4: Restart now CTA
+                            if root.state.stage == 4 : FocusableButton {
+                                text: "Restart now";
+                                variant: "primary";
+                                large: true;
+                                enabled: root.state.can-restart;
+                                accessible-label-override: "Restart Windows now";
+                                clicked => { root.restart-now(); }
+                            }
+
+                            // Stage 3: Repair issues primary CTA
+                            if root.state.stage == 3 && root.state.can-repair : FocusableButton {
+                                text: root.state.repair-label;
+                                shortcut: "F";
+                                variant: "primary";
+                                large: true;
+                                enabled: !root.state.is-busy;
+                                accessible-label-override: root.state.repair-label + ", shortcut F";
+                                clicked => { root.start-repairs(); }
+                            }
+
+                            // Stage 3 & 4: Scan again CTA (primary when healthy / nothing auto-repairable)
+                            if root.state.stage == 3 || root.state.stage == 4 : FocusableButton {
+                                text: "Scan again";
+                                shortcut: "S";
+                                variant: root.state.scan-is-primary ? "primary" : "secondary";
+                                large: true;
+                                enabled: !root.state.is-busy;
+                                accessible-label-override: "Scan again, shortcut S";
+                                clicked => { root.start-scan(); }
+                            }
+
+                            // Stage 3 when nothing is auto-repairable: prominent Advanced mode button
+                            if root.state.stage == 3 && !root.state.can-repair && root.state.show-advanced-link : FocusableButton {
+                                text: "Review details in Advanced mode";
+                                shortcut: "F7";
+                                variant: "secondary";
+                                large: true;
+                                accessible-label-override: "Review details in Advanced mode, shortcut F7";
+                                clicked => { root.switch-to-advanced(); }
+                            }
+                        }
+
+                        // Stage 0: Secondary helpful context (what WinMedic checks & read-only guarantee)
+                        if root.state.stage == 0 : VerticalLayout {
+                            padding-top: 4px;
+                            spacing: 10px;
+
+                            FluentDivider {}
+
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.canvas;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "What WinMedic checks";
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                        }
+
+                                        Text {
+                                            text: "System files, Windows Update, network, drivers, disk health, and startup basics.";
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.canvas;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "Read-only scan guarantee";
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                        }
+
+                                        Text {
+                                            text: "Scanning never alters files or settings. Repairs only run if you confirm them.";
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.muted;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Safety & restore-point reassurance line (Repairing, Result, Restart)
+                        if root.state.stage != 0 && root.state.safety-note != "" : HorizontalLayout {
+                            padding-top: 2px;
+                            spacing: 8px;
+                            alignment: start;
+
+                            InlineShieldIcon {
+                                tint: Theme.muted;
+                                y: 1px;
+                            }
+
+                            Text {
+                                text: root.state.safety-note;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-caption;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+                        }
+
+                        // Secondary utility links (dry-run toggle, Advanced mode review when Repair button is shown)
+                        if root.state.dry-run || (root.state.show-advanced-link && (root.state.can-repair || root.state.stage != 3)) : HorizontalLayout {
+                            spacing: 16px;
+                            alignment: start;
+
+                            if root.state.dry-run : FocusableButton {
+                                text: "Turn off simulation";
+                                variant: "link";
+                                accessible-label-override: "Turn off simulation mode";
+                                clicked => { root.turn-off-dry-run(); }
+                            }
+
+                            if root.state.show-advanced-link && (root.state.can-repair || root.state.stage != 3) : FocusableButton {
+                                text: "Review details in Advanced mode (F7)";
+                                variant: "link";
+                                accessible-label-override: "Review details in Advanced mode, shortcut F7";
+                                clicked => { root.switch-to-advanced(); }
+                            }
+                        }
+                    }
+
+                    // Patience Card (Scanning & Repairing) — placed below the main card
+                    // so the Cancel button never shifts underneath the user's pointer.
+                    if (root.state.stage == 1 || root.state.stage == 2) && root.state.show-reassurance : Rectangle {
+                        border-radius: Theme.radius-lg;
+                        background: Theme.info-bg;
+                        border-width: 1px;
+                        border-color: Theme.info-border;
+
+                        accessible-role: text;
+                        accessible-label: root.state.reassurance-title
+                            + (root.state.reassurance-detail != "" ? " " + root.state.reassurance-detail : "");
+
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            alignment: start;
+
+                            // Info circle badge
+                            Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 11px;
+                                border-width: 1.5px;
+                                border-color: Theme.accent;
+                                background: Colors.transparent;
+
+                                Rectangle {
+                                    x: 10px;
+                                    y: 5px;
+                                    width: 2px;
+                                    height: 2px;
+                                    border-radius: 1px;
+                                    background: Theme.accent;
+                                }
+
+                                Rectangle {
+                                    x: 10px;
+                                    y: 9px;
+                                    width: 2px;
+                                    height: 7px;
+                                    border-radius: 1px;
+                                    background: Theme.accent;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+
+                                Text {
+                                    text: root.state.reassurance-title;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-body;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.state.reassurance-detail != "" : Text {
+                                    text: root.state.reassurance-detail;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.muted;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    // Notices card (failed repairs, findings needing decision, failed checks)
+                    if root.has-notices : Rectangle {
+                        border-radius: Theme.radius-lg;
+                        background: Theme.card;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 12px;
+                            padding-bottom: 12px;
+                            spacing: 4px;
+
+                            if root.state.failed-repairs-text != "" : Text {
+                                text: root.state.failed-repairs-text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                color: Theme.red;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+
+                            if root.state.left-alone-text != "" : Text {
+                                text: root.state.left-alone-text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-body;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+
+                            if root.state.failed-checks-text != "" : Text {
+                                text: root.state.failed-checks-text;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-body;
+                                color: Theme.red;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Subtle Fluent scrollbar thumb when content exceeds viewport height
+    if flick.content-height > flick.height : Rectangle {
+        x: parent.width - 8px;
+        y: 6px;
+        width: 4px;
+        height: parent.height - 12px;
+        background: Colors.transparent;
+
+        Rectangle {
+            private property <length> thumb-h: Math.max(28px, (flick.height / flick.content-height) * parent.height);
+            private property <float> ratio: (-flick.content-y) / Math.max(1px, flick.content-height - flick.height);
+
+            x: 0px;
+            y: Math.clamp(self.ratio, 0.0, 1.0) * (parent.height - self.thumb-h);
+            width: parent.width;
+            height: self.thumb-h;
+            border-radius: 2px;
+            background: Theme.border;
+            opacity: 0.8;
+        }
+    }
+}

@@ -1,129 +1,78 @@
-//! Easy mode: the Scan & Repair page for someone who has never had to fix
-//! Windows before.
-//!
-//! One column, one big button. The page says how the PC is doing, what the
-//! repair will do — the disk space it frees and what works again, as the scan
-//! measured it ([`crate::app::preview`]) — and offers Repair and Scan again.
-//! No list of findings, no ticks, filters, logs or technical detail: Advanced
-//! mode (F7) has all of that, and the Repair button repairs exactly what is
-//! ticked there, which out of the box is what the checks recommend.
+//! Easy mode view-model builder: projects [`crate::app::App`] into [`EasyState`]
+//! for the centered Windows 11 Fluent Easy Mode experience.
 
 use super::home::{
-    deletes_ticked_files, followed, format_duration, has_scanned, plural, repair_label,
-    selected_for_repair,
+    deletes_ticked_files, format_duration, has_scanned, plural, repair_label, selected_for_repair,
 };
 use crate::app::App;
-use crate::app::preview::RepairPreview;
-use crate::app::state::waits_for_restart;
+use crate::app::state::{ModuleScanProgress, waits_for_restart};
 use crate::engine::issue::Severity;
-use crate::gui::theme;
+use crate::gui::EasyState;
 use crate::modules::ModuleStatus;
-use eframe::egui::{self, RichText};
+use slint::{ModelRc, SharedString, VecModel};
+use std::rc::Rc;
 use std::time::Duration;
 
-/// Wide enough for the forecast's longest line, narrow enough to read at a
-/// glance on a wide window.
-const COLUMN: f32 = 620.0;
+/// How long a scan or a single repair step runs before showing a Patience Card.
+const PATIENCE: Duration = Duration::from_secs(30);
 
-pub fn show(ui: &mut egui::Ui, app: &mut App) {
-    egui::ScrollArea::vertical()
-        .id_salt("easy_page")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let width = ui.available_width().min(COLUMN);
-            ui.add_space(28.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    let mut more = false;
-                    if app.scan.is_scanning {
-                        scanning(ui, app);
-                    } else if app.repair.is_fixing {
-                        repairing(ui, app);
-                    } else if !has_scanned(app) {
-                        unscanned(ui, app);
-                    } else {
-                        more = result(ui, app);
-                    }
-                    notices(ui, app, more);
-                });
-            });
-        });
+/// When the repair Patience Card starts estimating remaining or elapsed minutes.
+const TIMED: Duration = Duration::from_secs(2 * 60);
+
+/// Whether Easy mode's page is the restart prompt itself: after a scan or a
+/// repair, with a restart all that is left, for repairs or for Windows' own
+/// updates. The top restart banner stays hidden then so the window does not
+/// ask twice.
+pub(crate) fn asks_for_restart(app: &App) -> bool {
+    !app.config.advanced_mode
+        && !app.scan.is_scanning
+        && !app.repair.is_fixing
+        && has_scanned(app)
+        && app.restart_pending()
+        && app
+            .issues
+            .iter()
+            .all(|i| i.is_fixed || waits_for_restart(i))
 }
 
-fn headline(ui: &mut egui::Ui, text: &str, color: Option<egui::Color32>) {
-    let mut text = theme::heading(ui, text, 26.0);
-    if let Some(color) = color {
-        text = text.color(color);
-    }
-    ui.label(text);
-}
+/// Live current-module label while a scan is running.
+fn active_scan_label(app: &App) -> String {
+    let total = app.scan.module_progress_list.len();
+    let running: Vec<&ModuleScanProgress> = app
+        .scan
+        .module_progress_list
+        .iter()
+        .filter(|module| !module.is_done)
+        .collect();
+    let done = total.saturating_sub(running.len());
 
-fn line(ui: &mut egui::Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).size(15.0));
-}
-
-fn note(ui: &mut egui::Ui, text: impl Into<String>) {
-    ui.label(theme::muted(text));
-}
-
-fn progress(ui: &mut egui::Ui, fraction: f32) {
-    let fill = theme::palette(ui).accent;
-    ui.add(
-        egui::ProgressBar::new(followed(ui, fraction))
-            .desired_height(16.0)
-            .corner_radius(3)
-            .fill(fill),
-    );
-}
-
-fn unscanned(ui: &mut egui::Ui, app: &mut App) {
-    headline(ui, "This PC has not been checked yet", None);
-    ui.add_space(4.0);
-    line(
-        ui,
-        "A scan finds common Windows problems. It changes nothing.",
-    );
-    ui.add_space(20.0);
-    if theme::big_button(ui, "Scan now", Some("S"), true, true).clicked() {
-        app.start_scan();
+    match running.as_slice() {
+        [] if total > 0 => "Finishing checks...".to_string(),
+        [] => "Starting diagnostic checks...".to_string(),
+        [only] if !only.step.is_empty() => {
+            if only.step.starts_with("Checking ") {
+                format!("{} — {}", only.name, only.step)
+            } else {
+                format!("Checking {} — {}", only.name, only.step)
+            }
+        }
+        [only] => format!("Checking {}...", only.name),
+        [first, second] => format!(
+            "Checking {} and {} ({done} of {total} done)",
+            first.name, second.name
+        ),
+        many => {
+            let active = many
+                .iter()
+                .find(|module| !module.step.is_empty() || module.percent > 0)
+                .copied()
+                .unwrap_or(many[0]);
+            format!("Checking {} ({done} of {total} done)", active.name)
+        }
     }
 }
 
-fn scanning(ui: &mut egui::Ui, app: &mut App) {
-    headline(ui, "Checking your PC...", None);
-    ui.add_space(10.0);
-    progress(ui, app.scan.overall_progress as f32 / 100.0);
-    let mut status = format!("{}%", app.scan.overall_progress);
-    if let Some(elapsed) = app.scan_elapsed() {
-        status.push_str(&format!(" · {}", format_duration(elapsed)));
-    }
-    note(ui, status);
-    ui.add_space(6.0);
-    line(ui, "This takes a minute or two. Nothing is changed.");
-    ui.add_space(16.0);
-    if ui.add(theme::keyed(ui, "Cancel", "Esc")).clicked() {
-        app.cancel_current_operation();
-    }
-    // Below the button, as on the repair page. The bar reaches 99 % within
-    // seconds and then waits for the slowest check, the component store's,
-    // for a minute or more: that is where it looks stuck.
-    if app
-        .scan_elapsed()
-        .is_some_and(|elapsed| app.scan.is_scanning && elapsed >= PATIENCE)
-    {
-        ui.add_space(16.0);
-        reassurance(
-            ui,
-            "All good, WinMedic is still checking. The last checks take the longest.",
-            still_checking(app),
-        );
-    }
-}
-
-/// Which checks the scan is still waiting for: their names while there are
-/// one or two, so the page says what takes so long, and their number else.
+/// Which checks the scan is still waiting for, shown inside the Patience Card.
 fn still_checking(app: &App) -> Option<String> {
     let running: Vec<&str> = app
         .scan
@@ -140,52 +89,27 @@ fn still_checking(app: &App) -> Option<String> {
     }
 }
 
-fn repairing(ui: &mut egui::Ui, app: &mut App) {
-    headline(
-        ui,
-        if app.dry_run {
-            "Simulating the repair..."
+/// Live current-step label while repairs (or a simulation) are running.
+fn active_repair_label(app: &App) -> String {
+    if !app.repair.current_fix_title.is_empty() {
+        if let Some(percent) = app.repair.step_percent {
+            format!("Now: {} ({percent:.0}%)", app.repair.current_fix_title)
         } else {
-            "Repairing..."
-        },
-        None,
-    );
-    ui.add_space(10.0);
-    let done = app.repair.fixed_count + app.repair.failed_count;
-    progress(ui, app.repair_fraction());
-    note(ui, format!("{done} of {} done", app.repair.total_to_fix));
-    ui.add_space(16.0);
-    if ui.add(theme::keyed(ui, "Cancel", "Esc")).clicked() {
-        app.cancel_current_operation();
-    }
-    // Below the button, so it does not move away from the pointer when this
-    // appears.
-    if let Some(elapsed) = app.repair_step_elapsed().filter(|e| *e >= PATIENCE) {
-        ui.add_space(16.0);
-        reassurance(
-            ui,
-            "Don't worry, everything is fine. WinMedic needs some time to heal.",
-            patience_time(app, elapsed),
-        );
+            format!("Now: {}", app.repair.current_fix_title)
+        }
+    } else if app.dry_run {
+        "Preparing simulation...".to_string()
+    } else if app.config.create_vss_before_repair
+        && app.repair.fixed_count == 0
+        && app.repair.failed_count == 0
+    {
+        "Creating a Windows restore point...".to_string()
+    } else {
+        "Preparing next repair step...".to_string()
     }
 }
 
-/// How long a scan, or one repair, runs before the page says that this is
-/// normal. Nearly
-/// every repair is done within seconds, so one still running after half a
-/// minute is most likely one of the servicing tools: DISM, which ran for 13
-/// minutes on one PC, with a bar that hardly moves. Half a minute of that is
-/// where someone who has never seen it starts to wonder whether the window
-/// hangs.
-const PATIENCE: Duration = Duration::from_secs(30);
-
-/// From when the reassurance also says how long. Earlier there are no whole
-/// minutes to count, and DISM's first percent say little about its pace: the
-/// estimate from them would be the number that frightens.
-const TIMED: Duration = Duration::from_secs(2 * 60);
-
-/// How long the running step still takes, or has taken; nothing before
-/// [`TIMED`].
+/// How long the running repair step still takes, or has taken; nothing before [`TIMED`].
 fn patience_time(app: &App, elapsed: Duration) -> Option<String> {
     if elapsed < TIMED {
         return None;
@@ -198,7 +122,6 @@ fn patience_time(app: &App, elapsed: Duration) -> Option<String> {
             1 => "About a minute left for this step.".to_string(),
             minutes => format!("About {minutes} minutes left for this step."),
         },
-        // The tool reports no progress, so there is nothing to go on.
         None => format!(
             "Running for {}.",
             plural(elapsed.as_secs() as usize / 60, "minute")
@@ -206,265 +129,705 @@ fn patience_time(app: &App, elapsed: Duration) -> Option<String> {
     })
 }
 
-/// Nothing is wrong, in the words of the page it is on, and under them what
-/// the page knows about the wait: how long it still takes, or what it is
-/// waiting for.
-fn reassurance(ui: &mut egui::Ui, text: &str, detail: Option<String>) {
-    egui::Frame::NONE
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(6)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                theme::severity_mark(ui, Severity::Info, 18.0);
-                ui.vertical(|ui| {
-                    line(ui, text);
-                    if let Some(detail) = detail {
-                        note(ui, detail);
-                    }
-                });
-            });
-        });
-}
+pub fn build_state(app: &App) -> EasyState {
+    let mut state = EasyState {
+        stage: 0,
+        headline: "This PC has not been checked yet".into(),
+        headline_tone: 0,
+        subtitle:
+            "Run a quick check to find common Windows, update, network, and storage problems."
+                .into(),
+        health_score: i32::from(app.scan.health_score),
+        has_health: false,
+        progress_fraction: 0.0,
+        progress_indeterminate: false,
+        progress_status: SharedString::new(),
+        progress_note: SharedString::new(),
+        show_reassurance: false,
+        reassurance_title: SharedString::new(),
+        reassurance_detail: SharedString::new(),
+        show_forecast: false,
+        forecast_lines: ModelRc::default(),
+        pace_text: SharedString::new(),
+        can_repair: false,
+        repair_label: SharedString::new(),
+        scan_is_primary: true,
+        is_busy: app.is_busy(),
+        can_restart: !app.is_busy() && !app.is_updating,
+        dry_run: app.dry_run,
+        safety_note: "Read-only scan — nothing is changed or deleted until you choose to repair."
+            .into(),
+        failed_repairs_text: SharedString::new(),
+        left_alone_text: SharedString::new(),
+        failed_checks_text: SharedString::new(),
+        show_advanced_link: false,
+    };
 
-/// Whether the page is the restart prompt itself: after a scan or a repair,
-/// with a restart all that is left, for repairs or for Windows' own updates.
-/// The restart banner stays away then, or the window would ask twice.
-pub(crate) fn asks_for_restart(app: &App) -> bool {
-    !app.config.advanced_mode
-        && !app.scan.is_scanning
-        && !app.repair.is_fixing
-        && has_scanned(app)
-        && app.restart_pending()
-        && app
-            .issues
-            .iter()
-            .all(|i| i.is_fixed || waits_for_restart(i))
-}
+    let mut more = false;
 
-/// After a scan or a repair: how the PC is doing, and the next step.
-///
-/// Returns whether it said something only Advanced mode shows in full, so
-/// that [`notices`] points there once for the whole page.
-fn result(ui: &mut egui::Ui, app: &mut App) -> bool {
-    let palette = theme::palette(ui);
-    let open: Vec<Severity> = app
-        .issues
-        .iter()
-        .filter(|i| !i.is_fixed && !i.is_reboot_pending)
-        .map(|i| i.severity)
-        .collect();
-    let problems = open.len();
-    let to_repair = selected_for_repair(app);
+    if app.scan.is_scanning {
+        state.stage = 1;
+        state.headline = "Checking your PC...".into();
+        state.subtitle =
+            "This takes a minute or two. Scanning only reads and changes nothing.".into();
+        state.safety_note = SharedString::new();
+        state.progress_fraction = f32::from(app.scan.overall_progress) / 100.0;
+        state.progress_indeterminate = app.scan.overall_progress == 0;
+        state.progress_note = active_scan_label(app).into();
 
-    if asks_for_restart(app) {
-        headline(ui, "Almost done", Some(palette.amber));
-        ui.add_space(4.0);
-        line(
-            ui,
-            if app.repairs_waiting_for_restart() > 0 {
-                "Restart Windows to finish the repair."
-            } else {
-                "Windows is waiting for a restart to finish its updates."
-            },
-        );
-        ui.add_space(20.0);
-        ui.horizontal(|ui| {
-            let can_restart = !app.is_busy() && !app.is_updating;
-            if theme::big_button(ui, "Restart now", None, true, can_restart).clicked() {
-                app.show_reboot_notice();
-            }
-            scan_again(ui, app, false);
-        });
-        return false;
-    }
-
-    if problems == 0 {
-        // A repair that found nothing to remove fixed nothing.
-        let repaired = app
-            .issues
-            .iter()
-            .any(|i| i.is_fixed && i.nothing_to_remove.is_none());
-        headline(
-            ui,
-            if repaired {
-                "All problems are fixed"
-            } else {
-                "Your PC is in good shape"
-            },
-            Some(palette.green),
-        );
-        ui.add_space(4.0);
-        line(ui, format!("Health {} / 100", app.scan.health_score));
-        ui.add_space(20.0);
-        scan_again(ui, app, true);
-        return false;
-    }
-
-    let worst = [Severity::Critical, Severity::Warning, Severity::Info]
-        .into_iter()
-        .find(|s| open.contains(s))
-        .unwrap_or(Severity::Info);
-    headline(
-        ui,
-        &format!("{} found", plural(problems, "problem")),
-        Some(theme::severity_color(ui, worst)),
-    );
-    ui.add_space(4.0);
-    line(ui, format!("Health {} / 100", app.scan.health_score));
-    ui.add_space(16.0);
-
-    let preview = (to_repair > 0).then(|| app.repair_preview());
-    if let Some(ref preview) = preview {
-        forecast(ui, app, preview);
-        // A simulation runs no repair, so it is over in a moment.
-        if !app.dry_run {
-            ui.add_space(10.0);
-            line(ui, preview.pace.text());
-        }
-        ui.add_space(16.0);
-    } else {
-        line(ui, "None of them is repaired automatically.");
-        ui.add_space(16.0);
-    }
-
-    ui.horizontal(|ui| {
-        if to_repair > 0 {
-            let label = repair_label(app.dry_run, to_repair, "problem");
-            if theme::big_button(ui, &label, Some("F"), true, !app.is_busy()).clicked() {
-                app.start_repairs();
-            }
-        }
-        scan_again(ui, app, to_repair == 0);
-    });
-
-    ui.add_space(10.0);
-    if let Some(ref preview) = preview {
-        let mut text = Vec::new();
-        if app.dry_run {
-            // Nothing is changed, so nothing needs a restore point or a
-            // restart.
-            text.push("A simulation changes nothing and creates no restore point.");
-        } else {
-            if app.config.create_vss_before_repair {
-                text.push(
-                    "A restore point is created first. \
-                     It can undo changes to system files, settings and programs.",
-                );
-                if deletes_ticked_files(app) {
-                    text.push("Deleted files do not come back.");
+        let mut status = format!("{}%", app.scan.overall_progress);
+        if let Some(elapsed) = app.scan_elapsed() {
+            status.push_str(&format!(" · {}", format_duration(elapsed)));
+            if elapsed >= PATIENCE {
+                state.show_reassurance = true;
+                state.reassurance_title =
+                    "All good, WinMedic is still checking. Windows tools like DISM and SFC take the longest."
+                        .into();
+                if let Some(detail) = still_checking(app) {
+                    state.reassurance_detail = detail.into();
                 }
+            }
+        }
+        state.progress_status = status.into();
+    } else if app.repair.is_fixing {
+        state.stage = 2;
+        state.headline = if app.dry_run {
+            "Simulating the repair...".into()
+        } else {
+            "Repairing your PC...".into()
+        };
+        state.subtitle = if app.dry_run {
+            "Simulation mode — checking what would run without changing your PC.".into()
+        } else {
+            "Please keep WinMedic open until repairs finish.".into()
+        };
+        let done = app.repair.fixed_count + app.repair.failed_count;
+        state.progress_fraction = app.repair_fraction();
+        state.progress_indeterminate = state.progress_fraction <= 0.0;
+        state.progress_note = active_repair_label(app).into();
+
+        let mut status = format!("{done} of {} done", app.repair.total_to_fix);
+        if let Some(elapsed) = app.repair_step_elapsed() {
+            if elapsed >= Duration::from_secs(3) {
+                status.push_str(&format!(" · {}", format_duration(elapsed)));
+            }
+            if elapsed >= PATIENCE {
+                state.show_reassurance = true;
+                state.reassurance_title =
+                    "Don't worry, everything is fine. Windows repair tools like DISM and SFC can take several minutes."
+                        .into();
+                if let Some(detail) = patience_time(app, elapsed) {
+                    state.reassurance_detail = detail.into();
+                }
+            }
+        }
+        state.progress_status = status.into();
+
+        state.safety_note = if app.dry_run {
+            "Simulation mode: no files, settings, or restore points are modified.".into()
+        } else if app.config.create_vss_before_repair {
+            "Protected: a Windows restore point and automatic registry backups let you undo system changes."
+                .into()
+        } else {
+            "Automatic registry backups are saved before changes. Restore points are turned off in Settings."
+                .into()
+        };
+    } else if asks_for_restart(app) {
+        state.stage = 4;
+        state.headline = "Almost done".into();
+        state.headline_tone = 2;
+        let waiting = app.repairs_waiting_for_restart();
+        state.subtitle = if waiting > 0 {
+            format!(
+                "Restart Windows to finish {} and apply changes cleanly.",
+                plural(waiting, "repair")
+            )
+            .into()
+        } else {
+            "Windows is waiting for a restart to finish its updates.".into()
+        };
+        state.safety_note =
+            "Save any open work first. WinMedic asks for confirmation before restarting Windows."
+                .into();
+        state.scan_is_primary = false;
+    } else if has_scanned(app) {
+        state.stage = 3;
+        state.has_health = true;
+        state.safety_note = SharedString::new();
+
+        let open: Vec<Severity> = app
+            .issues
+            .iter()
+            .filter(|i| !i.is_fixed && !i.is_reboot_pending)
+            .map(|i| i.severity)
+            .collect();
+        let problems = open.len();
+        let to_repair = selected_for_repair(app);
+
+        if problems == 0 {
+            let repaired_issues = app
+                .issues
+                .iter()
+                .filter(|i| i.is_fixed && i.nothing_to_remove.is_none())
+                .count();
+            let session_repaired = app.repair.last_repair.map_or(0, |(r, _)| r);
+            let total_repaired = repaired_issues.max(session_repaired);
+
+            state.headline_tone = 1;
+            state.scan_is_primary = true;
+
+            if total_repaired > 0 {
+                state.headline = "All problems are fixed".into();
+                state.subtitle = format!(
+                    "{} repaired successfully. Your PC is in good shape.",
+                    plural(total_repaired, "problem")
+                )
+                .into();
+                state.safety_note = if !app.dry_run && app.config.create_vss_before_repair {
+                    "Need to undo a change later? Open Settings → Undo changes to restore backups or restore points."
+                        .into()
+                } else {
+                    "Registry backups are available in Settings → Undo changes if you ever need to roll back."
+                        .into()
+                };
             } else {
-                text.push("Restore points are switched off in Settings.");
+                state.headline = "Your PC is in good shape".into();
+                state.subtitle = match app.scan.duration {
+                    Some(dur) => format!(
+                        "No problems were found in the latest scan ({}).",
+                        format_duration(dur)
+                    )
+                    .into(),
+                    None => "No problems were found across your Windows checks.".into(),
+                };
+                state.safety_note =
+                    "Everything checked out cleanly. You can run a fresh scan anytime.".into();
             }
-            if preview.needs_restart {
-                text.push("Windows needs a restart afterwards.");
+        } else {
+            let worst = [Severity::Critical, Severity::Warning, Severity::Info]
+                .into_iter()
+                .find(|s| open.contains(s))
+                .unwrap_or(Severity::Info);
+            state.headline = format!("{} found", plural(problems, "problem")).into();
+            state.headline_tone = match worst {
+                Severity::Critical => 3,
+                Severity::Warning => 2,
+                Severity::Info => 4,
+            };
+            state.subtitle =
+                if let Some((repaired, _)) = app.repair.last_repair.filter(|(r, _)| *r > 0) {
+                    format!(
+                        "{} repaired earlier · {} still open.",
+                        plural(repaired, "problem"),
+                        plural(problems, "problem")
+                    )
+                    .into()
+                } else if to_repair > 0 {
+                    if app.dry_run {
+                        "Simulation mode is on. Review what would run below.".into()
+                    } else {
+                        "WinMedic can fix the recommended issues automatically.".into()
+                    }
+                } else {
+                    "None of these are repaired automatically.".into()
+                };
+            state.can_repair = to_repair > 0;
+            state.scan_is_primary = to_repair == 0;
+            more = true;
+
+            if to_repair > 0 {
+                state.repair_label = repair_label(app.dry_run, to_repair, "problem").into();
+                let preview = app.repair_preview();
+                let mut lines: Vec<SharedString> = Vec::new();
+                if let Some(space) = preview.space_line() {
+                    lines.push(space.into());
+                }
+                for benefit in &preview.benefits {
+                    lines.push(benefit.text().into());
+                }
+                if preview.health_after > app.scan.health_score {
+                    lines.push(
+                        format!("Health goes up to about {} / 100", preview.health_after).into(),
+                    );
+                }
+                state.show_forecast = !lines.is_empty();
+                state.forecast_lines = ModelRc::from(Rc::new(VecModel::from(lines)));
+                if !app.dry_run {
+                    state.pace_text = preview.pace.text().into();
+                }
+
+                let mut note = Vec::new();
+                if app.dry_run {
+                    note.push("A simulation changes nothing and creates no restore point.");
+                } else {
+                    if app.config.create_vss_before_repair {
+                        note.push(
+                            "A restore point is created first. It can undo changes to system files, settings and programs.",
+                        );
+                        if deletes_ticked_files(app) {
+                            note.push("Deleted files do not come back.");
+                        }
+                    } else {
+                        note.push("Restore points are switched off in Settings.");
+                    }
+                    if preview.needs_restart {
+                        note.push("Windows needs a restart afterwards.");
+                    }
+                }
+                state.safety_note = note.join(" ").into();
+            } else {
+                state.safety_note =
+                    "Review details in Advanced mode to inspect each finding and choose what to do."
+                        .into();
+            }
+
+            let failed = app
+                .issues
+                .iter()
+                .filter(|i| !i.is_fixed && i.fix_error.is_some())
+                .count();
+            if failed > 0 {
+                state.failed_repairs_text =
+                    format!("{} did not work.", plural(failed, "repair")).into();
+            }
+            let left_alone = problems - to_repair;
+            if left_alone > 0 {
+                state.left_alone_text = format!(
+                    "{left_alone} more {} your decision.",
+                    if left_alone == 1 { "needs" } else { "need" }
+                )
+                .into();
             }
         }
-        note(ui, text.join(" "));
-        if app.dry_run && ui.link("Turn off simulation").clicked() {
-            app.toggle_dry_run();
-        }
-    } else if app.dry_run && ui.link("Turn off simulation").clicked() {
-        app.toggle_dry_run();
     }
-
-    let failed = app
-        .issues
-        .iter()
-        .filter(|i| !i.is_fixed && i.fix_error.is_some())
-        .count();
-    if failed > 0 {
-        ui.colored_label(
-            palette.red,
-            format!("{} did not work.", plural(failed, "repair")),
-        );
-    }
-
-    let left_alone = problems - to_repair;
-    if left_alone > 0 {
-        ui.label(theme::muted(format!(
-            "{} more {} your decision.",
-            left_alone,
-            if left_alone == 1 { "needs" } else { "need" }
-        )));
-    }
-    failed > 0 || left_alone > 0
-}
-
-/// What the Repair button will do, in a few short lines.
-fn forecast(ui: &mut egui::Ui, app: &App, preview: &RepairPreview) {
-    let mut lines: Vec<String> = Vec::new();
-    lines.extend(preview.space_line());
-    lines.extend(preview.benefits.iter().map(|b| b.text().to_string()));
-    if preview.health_after > app.scan.health_score {
-        lines.push(format!(
-            "Health goes up to about {} / 100",
-            preview.health_after
-        ));
-    }
-    if lines.is_empty() {
-        return;
-    }
-
-    egui::Frame::NONE
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .corner_radius(6)
-        .inner_margin(14)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(theme::heading(ui, "What Repair does", 15.0));
-            ui.add_space(6.0);
-            for text in lines {
-                ui.horizontal(|ui| {
-                    theme::check_mark(ui, 16.0);
-                    line(ui, text);
-                });
-            }
-        });
-}
-
-fn scan_again(ui: &mut egui::Ui, app: &mut App, primary: bool) {
-    if theme::big_button(ui, "Scan again", Some("S"), primary, !app.is_busy()).clicked() {
-        app.start_scan();
-    }
-}
-
-/// Modules that could not be checked, in one line, and below everything the
-/// page left to Advanced mode, the one link that goes there. `more` is
-/// whether the page above already said something of that kind.
-///
-/// Each of those lines named Advanced mode itself, and a page with a failed
-/// repair and a finding left alone pointed there three times.
-fn notices(ui: &mut egui::Ui, app: &mut App, mut more: bool) {
-    let palette = theme::palette(ui);
 
     if !app.scan.is_scanning {
-        // A command's error text says nothing to someone who has never opened
-        // a terminal, so the module is named and the reason left to Advanced.
-        let failed: Vec<&str> = app
+        let failed_checks: Vec<&str> = app
             .module_statuses
             .iter()
             .filter(|(.., status)| matches!(status, ModuleStatus::Failed(_)))
             .map(|(_, name, ..)| name.as_str())
             .collect();
-        if !failed.is_empty() {
-            ui.add_space(6.0);
-            ui.colored_label(
-                palette.red,
-                format!("Could not check {}.", failed.join(", ")),
-            );
+        if !failed_checks.is_empty() {
+            state.failed_checks_text =
+                format!("Could not check {}.", failed_checks.join(", ")).into();
             more = true;
         }
     }
+    state.show_advanced_link = more;
 
-    if more {
-        ui.add_space(2.0);
-        if ui.link("Show details in Advanced mode (F7)").clicked() {
-            app.toggle_advanced_mode();
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore};
+    use slint::Model;
+    use std::time::Instant;
+
+    fn sample_issue(id: &str, severity: Severity) -> Issue {
+        Issue::new(
+            id,
+            "system_files",
+            id,
+            "System Files",
+            severity,
+            RiskScore::Low,
+            "description",
+            "details",
+            "fix",
+            vec![],
+        )
+    }
+
+    #[test]
+    fn unscanned_stage_has_calm_read_only_copy() {
+        let app = App::new();
+        let state = build_state(&app);
+        assert_eq!(state.stage, 0);
+        assert!(!state.has_health);
+        assert!(state.scan_is_primary);
+        assert!(!state.can_repair);
+        assert!(state.safety_note.contains("Read-only"));
+        assert!(!state.show_advanced_link);
+    }
+
+    #[test]
+    fn scanning_stage_tracks_active_module_and_patience_card() {
+        let mut app = App::new();
+        app.scan.is_scanning = true;
+        app.scan.overall_progress = 64;
+        app.scan.started_at = Some(Instant::now() - Duration::from_secs(45));
+        for module in &mut app.scan.module_progress_list {
+            module.is_done = true;
         }
+        if let Some(first) = app.scan.module_progress_list.first_mut() {
+            first.is_done = false;
+            first.step = "Scanning component store".to_string();
+        }
+
+        let state = build_state(&app);
+        assert_eq!(state.stage, 1);
+        assert!(!state.progress_indeterminate);
+        assert!((state.progress_fraction - 0.64).abs() < 0.01);
+        assert!(state.progress_status.starts_with("64%"));
+        assert!(state.progress_note.contains("Scanning component store"));
+        assert!(state.show_reassurance);
+        assert!(state.reassurance_title.contains("DISM"));
+        assert!(state.reassurance_detail.starts_with("Still running:"));
+    }
+
+    #[test]
+    fn repairing_stage_shows_step_safety_and_patience_estimate() {
+        let mut app = App::new();
+        app.repair.is_fixing = true;
+        app.repair.total_to_fix = 3;
+        app.repair.fixed_count = 1;
+        app.repair.current_fix_title = "Repair Windows component store".to_string();
+        app.repair.step_percent = Some(50.0);
+        app.repair.step_since = Some(Instant::now() - Duration::from_secs(180));
+
+        let state = build_state(&app);
+        assert_eq!(state.stage, 2);
+        assert!(
+            state
+                .progress_note
+                .contains("Repair Windows component store")
+        );
+        assert!(state.progress_note.contains("50%"));
+        assert!(state.progress_status.starts_with("1 of 3 done"));
+        assert!(state.safety_note.contains("restore point"));
+        assert!(state.show_reassurance);
+        assert!(state.reassurance_detail.contains("minutes left"));
+    }
+
+    #[test]
+    fn result_healthy_and_post_repair_states_are_distinct() {
+        let mut healthy = App::new();
+        healthy.scan.duration = Some(Duration::from_secs(42));
+        healthy.scan.health_score = 100;
+        let state = build_state(&healthy);
+        assert_eq!(state.stage, 3);
+        assert!(state.has_health);
+        assert_eq!(state.health_score, 100);
+        assert_eq!(state.headline_tone, 1);
+        assert_eq!(state.headline.as_str(), "Your PC is in good shape");
+        assert!(state.subtitle.contains("42s"));
+        assert!(state.scan_is_primary);
+
+        let mut repaired = App::new();
+        repaired.scan.duration = Some(Duration::from_secs(30));
+        repaired.scan.health_score = 100;
+        let mut fixed = sample_issue("storage_temp_bloat", Severity::Warning);
+        fixed.is_fixed = true;
+        repaired.issues.push(fixed);
+        repaired.repair.last_repair = Some((1, 0));
+        let state = build_state(&repaired);
+        assert_eq!(state.stage, 3);
+        assert_eq!(state.headline_tone, 1);
+        assert_eq!(state.headline.as_str(), "All problems are fixed");
+        assert!(state.subtitle.contains("1 problem repaired"));
+        assert!(state.safety_note.contains("Undo changes"));
+    }
+
+    #[test]
+    fn result_with_issues_populates_forecast_pace_and_notices() {
+        let mut app = App::new();
+        app.scan.duration = Some(Duration::from_secs(20));
+        app.scan.health_score = 65;
+
+        let mut repairable = sample_issue("sys_dism_corrupt", Severity::Critical)
+            .with_benefit(RepairBenefit::SystemFiles)
+            .with_pace(RepairPace::Long)
+            .with_reclaimable_bytes(2 * 1024 * 1024 * 1024)
+            .with_requires_reboot(true);
+        repairable.is_selected = true;
+
+        let mut manual = sample_issue("manual_issue", Severity::Warning);
+        manual.is_selected = false;
+
+        let mut failed = sample_issue("failed_issue", Severity::Warning);
+        failed.fix_error = Some("Access denied".to_string());
+        failed.is_selected = false;
+
+        app.issues = vec![repairable, manual, failed];
+
+        let state = build_state(&app);
+        assert_eq!(state.stage, 3);
+        assert_eq!(state.headline_tone, 3);
+        assert_eq!(state.headline.as_str(), "3 problems found");
+        assert!(state.can_repair);
+        assert!(!state.scan_is_primary);
+        assert!(state.show_forecast);
+        assert!(state.forecast_lines.row_count() >= 2);
+        assert!(state.pace_text.contains("15 minutes"));
+        assert!(state.safety_note.contains("restore point"));
+        assert!(state.safety_note.contains("restart"));
+        assert_eq!(state.failed_repairs_text.as_str(), "1 repair did not work.");
+        assert_eq!(state.left_alone_text.as_str(), "2 more need your decision.");
+        assert!(state.show_advanced_link);
+    }
+
+    #[test]
+    fn restart_stage_takes_precedence_when_only_reboot_remains() {
+        let mut app = App::new();
+        app.scan.duration = Some(Duration::from_secs(15));
+        let mut reboot_issue =
+            sample_issue("sys_dism_corrupt", Severity::Critical).with_requires_reboot(true);
+        reboot_issue.is_fixed = true;
+        reboot_issue.is_reboot_pending = true;
+        app.issues = vec![reboot_issue];
+
+        assert!(asks_for_restart(&app));
+        let state = build_state(&app);
+        assert_eq!(state.stage, 4);
+        assert_eq!(state.headline.as_str(), "Almost done");
+        assert_eq!(state.headline_tone, 2);
+        assert!(state.can_restart);
+        assert!(!state.scan_is_primary);
+        assert!(state.subtitle.contains("Restart Windows"));
+    }
+
+    #[test]
+    fn result_manual_only_and_dry_run_states_project_cleanly() {
+        let mut app = App::new();
+        app.scan.duration = Some(Duration::from_secs(12));
+        app.scan.health_score = 75;
+        let advice = sample_issue("storage_smart_warning", Severity::Warning).with_advice_only();
+        app.issues = vec![advice];
+
+        let state = build_state(&app);
+        assert_eq!(state.stage, 3);
+        assert_eq!(state.headline_tone, 2);
+        assert!(!state.can_repair);
+        assert!(state.scan_is_primary);
+        assert!(state.show_advanced_link);
+        assert!(!state.show_forecast);
+        assert_eq!(
+            state.left_alone_text.as_str(),
+            "1 more needs your decision."
+        );
+
+        let mut sim = App::new();
+        sim.dry_run = true;
+        sim.scan.duration = Some(Duration::from_secs(10));
+        sim.scan.health_score = 85;
+        sim.issues = vec![sample_issue("storage_temp_bloat", Severity::Warning)];
+        let sim_state = build_state(&sim);
+        assert!(sim_state.dry_run);
+        assert!(sim_state.can_repair);
+        assert!(sim_state.repair_label.starts_with("Simulate"));
+        assert!(sim_state.pace_text.is_empty());
+        assert!(sim_state.safety_note.contains("simulation"));
+    }
+
+    /// Off-screen visual verification helper (run manually with
+    /// `cargo test --locked --lib gui::views::easy::tests::dump_easy_mode_screenshots -- --ignored --test-threads=1`).
+    /// Writes Dark & Light mode PNGs at 960x640 and 1280x820 into
+    /// `WINMEDIC_SCREENSHOT_DIR` (or a temp directory) without opening a window.
+    #[test]
+    #[ignore = "manual off-screen screenshot generator for visual inspection"]
+    fn dump_easy_mode_screenshots() {
+        use crate::config::ThemePreference;
+        use crate::gui::{MainWindow, bridge};
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, PlatformError, WindowAdapter};
+        use slint::{PhysicalSize, Rgb8Pixel};
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+
+        thread_local! {
+            static CAPTURED: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        }
+
+        struct ShotPlatform {
+            started: Instant,
+        }
+
+        impl Platform for ShotPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                let win = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+                CAPTURED.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&win)));
+                Ok(win)
+            }
+
+            fn duration_since_start(&self) -> Duration {
+                self.started.elapsed()
+            }
+        }
+
+        let _ = slint::platform::set_platform(Box::new(ShotPlatform {
+            started: Instant::now(),
+        }));
+
+        let out_dir = std::env::var_os("WINMEDIC_SCREENSHOT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("winmedic_easy_shots"));
+        std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+        let save_shot = |name: &str, mut app: App, width: u32, height: u32| {
+            CAPTURED.with(|slot| *slot.borrow_mut() = None);
+            let window = MainWindow::new().expect("instantiate MainWindow offscreen");
+            let sw = CAPTURED
+                .with(|slot| slot.borrow().clone())
+                .expect("capture MinimalSoftwareWindow");
+            sw.set_size(PhysicalSize::new(width, height));
+            let mut ui = bridge::UiState::default();
+            bridge::sync_to_window(&window, &mut app, &mut ui);
+            slint::platform::update_timers_and_animations();
+            sw.request_redraw();
+
+            let mut pixels = vec![Rgb8Pixel::new(0, 0, 0); (width * height) as usize];
+            let drawn = sw.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width as usize);
+            });
+            assert!(drawn, "frame must draw for {name}");
+
+            let mut raw = Vec::with_capacity(pixels.len() * 3);
+            for p in pixels {
+                raw.push(p.r);
+                raw.push(p.g);
+                raw.push(p.b);
+            }
+
+            let path = out_dir.join(format!("{name}.png"));
+            let file = std::fs::File::create(&path).expect("create png");
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(&raw).expect("png data");
+        };
+
+        let make_scanning = |theme: ThemePreference| {
+            let mut app = App::new();
+            app.config.theme = theme;
+            app.scan.is_scanning = true;
+            app.scan.overall_progress = 72;
+            app.scan.started_at = Some(Instant::now() - Duration::from_secs(48));
+            for m in &mut app.scan.module_progress_list {
+                m.is_done = true;
+            }
+            if let Some(m) = app.scan.module_progress_list.first_mut() {
+                m.is_done = false;
+                m.step = "Checking Windows component store (DISM)".to_string();
+            }
+            app
+        };
+
+        let make_repairing = |theme: ThemePreference| {
+            let mut app = App::new();
+            app.config.theme = theme;
+            app.repair.is_fixing = true;
+            app.repair.total_to_fix = 3;
+            app.repair.fixed_count = 1;
+            app.repair.current_fix_title = "Repair Windows component store".to_string();
+            app.repair.step_percent = Some(45.0);
+            app.repair.step_since = Some(Instant::now() - Duration::from_secs(185));
+            app
+        };
+
+        let make_result_issues = |theme: ThemePreference| {
+            let mut app = App::new();
+            app.config.theme = theme;
+            app.scan.duration = Some(Duration::from_secs(38));
+            app.scan.health_score = 62;
+            let mut dism = sample_issue("sys_dism_corrupt", Severity::Critical)
+                .with_benefit(RepairBenefit::SystemFiles)
+                .with_pace(RepairPace::Long)
+                .with_reclaimable_bytes(3 * 1024 * 1024 * 1024)
+                .with_requires_reboot(true);
+            dism.is_selected = true;
+            let net = sample_issue("net_dns_failure", Severity::Warning)
+                .with_benefit(RepairBenefit::Internet);
+            let mut manual = sample_issue("manual_only", Severity::Warning);
+            manual.is_selected = false;
+            app.issues = vec![dism, net, manual];
+            app
+        };
+
+        let make_result_healthy = |theme: ThemePreference| {
+            let mut app = App::new();
+            app.config.theme = theme;
+            app.scan.duration = Some(Duration::from_secs(24));
+            app.scan.health_score = 100;
+            app
+        };
+
+        let make_result_repaired = |theme: ThemePreference| {
+            let mut app = App::new();
+            app.config.theme = theme;
+            app.scan.duration = Some(Duration::from_secs(24));
+            app.scan.health_score = 100;
+            let mut fixed = sample_issue("storage_temp_bloat", Severity::Warning);
+            fixed.is_fixed = true;
+            app.issues = vec![fixed];
+            app.repair.last_repair = Some((2, 0));
+            app
+        };
+
+        let make_restart = |theme: ThemePreference| {
+            let mut app = App::new();
+            app.config.theme = theme;
+            app.scan.duration = Some(Duration::from_secs(20));
+            let mut reboot_issue =
+                sample_issue("sys_dism_corrupt", Severity::Critical).with_requires_reboot(true);
+            reboot_issue.is_fixed = true;
+            reboot_issue.is_reboot_pending = true;
+            app.issues = vec![reboot_issue];
+            app
+        };
+
+        for (tag, theme) in [
+            ("dark", ThemePreference::Dark),
+            ("light", ThemePreference::Light),
+        ] {
+            let mut unscanned = App::new();
+            unscanned.config.theme = theme;
+            save_shot(&format!("01_unscanned_{tag}_960x640"), unscanned, 960, 640);
+            save_shot(
+                &format!("02_scanning_{tag}_960x640"),
+                make_scanning(theme),
+                960,
+                640,
+            );
+            save_shot(
+                &format!("03_repairing_{tag}_960x640"),
+                make_repairing(theme),
+                960,
+                640,
+            );
+            save_shot(
+                &format!("04_result_issues_{tag}_960x640"),
+                make_result_issues(theme),
+                960,
+                640,
+            );
+            save_shot(
+                &format!("05_result_healthy_{tag}_960x640"),
+                make_result_healthy(theme),
+                960,
+                640,
+            );
+            save_shot(
+                &format!("06_result_repaired_{tag}_960x640"),
+                make_result_repaired(theme),
+                960,
+                640,
+            );
+            save_shot(
+                &format!("07_restart_{tag}_960x640"),
+                make_restart(theme),
+                960,
+                640,
+            );
+        }
+        save_shot(
+            "08_result_issues_dark_1280x820",
+            make_result_issues(ThemePreference::Dark),
+            1280,
+            820,
+        );
     }
 }
