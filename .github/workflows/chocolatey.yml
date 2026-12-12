@@ -95,7 +95,7 @@ jobs:
           # Red rather than skipped, as in winget.yml: a release that quietly
           # did not reach Chocolatey is the failure worth noticing.
           if (-not $env:CHOCOLATEY_API_KEY) {
-            Write-Host "::error::No CHOCOLATEY_API_KEY secret is set, so $env:TAG cannot be pushed to Chocolatey. See .github/RELEASING.md."
+            Write-Host "::error::No CHOCOLATEY_API_KEY secret is set, so $env:TAG cannot be pushed to Chocolatey. See docs/RELEASING.md."
             Add-Summary @(
               "### ``$env:TAG`` was not pushed to Chocolatey"
               ''
