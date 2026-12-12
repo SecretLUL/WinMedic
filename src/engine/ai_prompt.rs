@@ -465,7 +465,8 @@ mod tests {
         )
         .with_advice_only();
 
-        let curr = ScanSnapshot::from_issues_at(&[tdr.clone()], 85, "2026-12-12 10:00:00");
+        let curr =
+            ScanSnapshot::from_issues_at(std::slice::from_ref(&tdr), 85, "2026-12-12 10:00:00");
         let diff = prev.diff_against(&curr);
 
         let prompt = build_ai_prompt(
