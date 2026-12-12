@@ -14,8 +14,9 @@
         ./scripts/release-notes.ps1 -Tag v0.18.1 -OutFile notes.md
         ./scripts/release-notes.ps1 -Tag v0.18.1 -ShowRequest   # calls nothing, costs nothing
 
-    A release counts from the release before it, a pre-release from the tag
-    before it, whichever kind that is.
+    A release counts from the release before it, a pre-release from an earlier
+    pre-release of the same version if one exists, otherwise from the latest
+    stable release before it.
 
     It authenticates with GEMINI_API_KEY against the Gemini Interactions API
     (v1) using the x-goog-api-key header.
@@ -95,8 +96,11 @@ if (-not $target) { throw "Not a release tag: '$Tag' (expected v0.18.1 or v0.18.
 $known = @(git -C $root tag --list 'v*' | ForEach-Object { ConvertTo-ReleaseVersion $_.Trim() } | Where-Object { $_ })
 if ($LASTEXITCODE) { throw 'Could not read the tags.' }
 
+# Ignore pre-releases of other versions (e.g. an abandoned v0.20.0-pre.* series
+# when cutting v1.0.0-pre.1): a pre-release builds on earlier previews of its
+# own version, or on the latest stable release before it.
 $previous = $known |
-    Where-Object { $_.Name -ne $Tag -and ($target.IsPre -or -not $_.IsPre) } |
+    Where-Object { $_.Name -ne $Tag -and (-not $_.IsPre -or ($target.IsPre -and $_.Version -eq $target.Version)) } |
     Where-Object { $_.Version -lt $target.Version -or ($_.Version -eq $target.Version -and $_.Rank -lt $target.Rank) } |
     Sort-Object Version, Rank |
     Select-Object -Last 1
