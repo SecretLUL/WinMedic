@@ -12,28 +12,55 @@
 //! start unticked. Only the services whose loss breaks something basic — no
 //! network, no sound, no updates — are ticked by default.
 
+mod bcd;
 mod defender;
 mod devices;
 mod hosts;
 mod policies;
+mod profiles;
 /// Why a service cannot start, down to the device, for the tweaks check.
 pub mod service_chain;
 mod services;
+mod shell_tools;
+mod tls;
 
+#[cfg(test)]
+mod security_tests;
 #[cfg(test)]
 mod tests;
 
 pub use crate::utils::registry::{WU_POLICY_KEY, drivers_excluded_from_updates};
+pub use bcd::{
+    BCD_NO_INTEGRITY_CHECKS_ID, BCD_NUMPROC_ID, BCD_REMOVE_MEMORY_ID, BCD_SAFE_BOOT_ID,
+    BCD_TEST_SIGNING_ID, BCD_TRUNCATE_MEMORY_ID, BCD_TYPE_NO_INTEGRITY_CHECKS, BCD_TYPE_NUMPROC,
+    BCD_TYPE_REMOVE_MEMORY, BCD_TYPE_SAFE_BOOT, BCD_TYPE_TEST_SIGNING, BCD_TYPE_TRUNCATE_MEMORY,
+    BCD_TYPE_USE_PLATFORM_CLOCK, BCD_USE_PLATFORM_CLOCK_ID, BcdHit, BcdState, CpuCountSource,
+    bcd_hits, parse_bcd_wmi_json, parse_bcdedit_enum, real_cpu_count,
+};
 pub use defender::{
-    DEFENDER_OFF, DEFENDER_POLICY_KEY, DefenderStatus, defender_policy_hit, parse_defender_status,
-    parse_entra_joined,
+    BroadDefenderExclusions, DEFENDER_BROAD_EXCLUSIONS_ID, DEFENDER_OFF, DEFENDER_POLICY_KEY,
+    DefenderExclusions, DefenderStatus, broad_defender_exclusions, defender_policy_hit,
+    is_broad_exclusion_extension, is_broad_exclusion_path, parse_defender_exclusions_json,
+    parse_defender_status, parse_entra_joined, policy_defender_exclusions,
 };
 pub(crate) use devices::device_name;
 pub use devices::{SPLIT_THRESHOLD_ID, keeps_services_grouped};
 pub use hosts::{HostsBlock, hosts_blocks, is_needed_endpoint, unblock_hosts};
 pub use policies::{PolicyHit, WU_CHECK_HIDDEN, policy_hits, store_policies_apply};
+pub use profiles::{TEMP_PROFILE_ID, TempProfileFinding, find_temp_profile, is_temp_profile_path};
+pub use services::{WirelessHardware, parse_wireless_hardware};
+pub use shell_tools::{
+    IFEO_ID_PREFIX, POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
+    POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, WINLOGON_SHELL_ID, ifeo_issue_id,
+    ifeo_key, is_default_winlogon_shell, orphaned_debugger_target, tool_and_privacy_policy_hits,
+};
+pub use tls::{
+    POLICY_DISABLE_ROOT_AUTO_UPDATE_ID, TLS12_DISABLED_ID, Tls12DisabledState,
+    auth_root_policy_hit, tls12_client_state,
+};
 
-use defender::{DEFENDER_STATUS_SCRIPT, POLICY_REFRESH_ARGS};
+use bcd::{BCD_ID_PREFIX, BCD_WMI_SCRIPT, bcd_element_for_issue, bcd_element_still_active};
+use defender::{DEFENDER_EXCLUSIONS_SCRIPT, DEFENDER_STATUS_SCRIPT, POLICY_REFRESH_ARGS};
 use devices::{
     CHAIN_ID_PREFIX, CONTROL_KEY, DEFAULT_SPLIT_THRESHOLD_KB, DEVICE_DISABLED, DEVICE_ID_PREFIX,
     ENUM_KEY, NEEDS_RESTART, SPLIT_THRESHOLD, chain_details, chain_issue_id, core_device,
@@ -41,9 +68,17 @@ use devices::{
 };
 use hosts::replace_file;
 use policies::{CURRENT_VERSION_KEY, STORE_POLICY_KEY, is_value_set_in_preg, policy_benefit};
+use profiles::PROFILE_LIST_KEY;
 use services::{
-    CORE_SERVICES, CoreService, StartMode, service_benefit, service_issue_id, service_key,
+    CONDITIONAL_SERVICES, CORE_SERVICES, CoreService, HardwareRequirement, StartMode,
+    WIRELESS_HARDWARE_SCRIPT, service_benefit, service_for_issue, service_issue_id, service_key,
 };
+use shell_tools::{
+    APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
+    HKLM_SYSTEM_POLICY_KEY, HKLM_WINDOWS_SYSTEM_POLICY_KEY, IFEO_CORE_TOOLS, WINLOGON_KEY,
+    ifeo_tool_for_issue, is_winlogon_shell_missing_target,
+};
+use tls::{AUTH_ROOT_POLICY_KEY, TLS12_CLIENT_KEY};
 
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
@@ -52,7 +87,7 @@ use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::pnp::{PnpDevice, Remedy, meaning, remedy};
 use crate::utils::registry;
 use crate::utils::service::{self, SERVICE_DISABLED};
-use crate::utils::system_info::{RamSource, real_ram};
+use crate::utils::system_info::{DriveTypeSource, RamSource, real_drive_type, real_ram};
 use service_chain::{Chain, DriverOff};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -69,6 +104,9 @@ pub struct TweaksModule {
     /// is gone, before each of three looks.
     defender_wait: Duration,
     ram: RamSource,
+    drive_type: DriveTypeSource,
+    cpu_count: CpuCountSource,
+    windows_root: PathBuf,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
@@ -79,6 +117,7 @@ pub struct TweaksModule {
 // to Entra ID are not here: that is a verdict, not a gap.
 const CORE_SERVICES_NOT_CHECKED: &str =
     "Some core Windows services were not checked: their start types could not be read.";
+const CONDITIONAL_SERVICES_NOT_CHECKED: &str = "Wireless and Bluetooth services were not checked: physical adapter hardware could not be queried.";
 const SYSTEM_DEVICES_NOT_CHECKED: &str =
     "Windows' system devices were not checked: Windows did not list the devices.";
 const SERVICE_CHAINS_NOT_CHECKED: &str = "Services that stopped with an error were not followed to their devices: Windows did not list the services.";
@@ -88,6 +127,14 @@ const POLICIES_NOT_CHECKED: &str =
     "Windows Update, Store and Defender policies were not checked: they could not be read.";
 const MEMBERSHIP_NOT_KNOWN: &str = "Windows Update, Store and Defender policies were not checked: Windows did not say whether this PC belongs to an organisation.";
 const DEFENDER_POLICY_NOT_CHECKED: &str = "A policy that switches Defender off was not judged: neither Defender nor Windows Security answered.";
+const DEFENDER_EXCLUSIONS_NOT_CHECKED: &str =
+    "Windows Defender exclusions were not checked: Defender preferences could not be read.";
+const BCD_NOT_CHECKED: &str = "Boot configuration (BCD / msconfig) settings were not checked: neither WMI BcdStore nor bcdedit answered.";
+const PROFILES_NOT_CHECKED: &str =
+    "User profile status was not checked: ProfileList could not be read.";
+const SHELL_TOOLS_NOT_CHECKED: &str = "Shell and tool locks (IFEO / Winlogon) were not checked: their registry keys could not be read.";
+const TLS_NOT_CHECKED: &str =
+    "TLS 1.2 client settings were not checked: SCHANNEL registry keys could not be read.";
 const HOSTS_NOT_CHECKED: &str = "The hosts file was not checked: it could not be read.";
 
 impl TweaksModule {
@@ -123,6 +170,9 @@ impl TweaksModule {
             backup_dir,
             defender_wait: Duration::from_secs(5),
             ram: real_ram(),
+            drive_type: real_drive_type(),
+            cpu_count: real_cpu_count(),
+            windows_root: crate::utils::cmd::windows_root(),
             not_checked: Default::default(),
         }
     }
@@ -136,6 +186,24 @@ impl TweaksModule {
     /// For tests: a PC with this much memory.
     pub fn with_ram(mut self, ram: RamSource) -> Self {
         self.ram = ram;
+        self
+    }
+
+    /// For tests: drive types (`GetDriveTypeW`) for IFEO/Winlogon path checks.
+    pub fn with_drive_type(mut self, drive_type: DriveTypeSource) -> Self {
+        self.drive_type = drive_type;
+        self
+    }
+
+    /// For tests: logical CPU count fallback for `bcdedit /enum` parsing.
+    pub fn with_cpu_count(mut self, cpu_count: CpuCountSource) -> Self {
+        self.cpu_count = cpu_count;
+        self
+    }
+
+    /// For tests: custom Windows root folder for `%SystemRoot%`/`explorer.exe`.
+    pub fn with_windows_root(mut self, windows_root: PathBuf) -> Self {
+        self.windows_root = windows_root;
         self
     }
 
@@ -217,6 +285,24 @@ impl TweaksModule {
         let defender = registry::query(&*self.runner, DEFENDER_POLICY_KEY, true)
             .await?
             .unwrap_or_default();
+        let hkcu_sys = registry::query(&*self.runner, HKCU_SYSTEM_POLICY_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let hklm_sys = registry::query(&*self.runner, HKLM_SYSTEM_POLICY_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let hkcu_win_sys = registry::query(&*self.runner, HKCU_WINDOWS_SYSTEM_POLICY_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let hklm_win_sys = registry::query(&*self.runner, HKLM_WINDOWS_SYSTEM_POLICY_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let app_privacy = registry::query(&*self.runner, APP_PRIVACY_POLICY_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let auth_root = registry::query(&*self.runner, AUTH_ROOT_POLICY_KEY, false)
+            .await?
+            .unwrap_or_default();
         // Only asked when there is a Store policy to judge. Not read, it is
         // `None`, which judges none.
         let edition = if store.is_empty() {
@@ -230,12 +316,20 @@ impl TweaksModule {
         };
         let mut hits = policy_hits(&wu, &store, edition.as_deref());
         hits.extend(defender_policy_hit(&defender));
+        hits.extend(tool_and_privacy_policy_hits(
+            &hkcu_sys,
+            &hklm_sys,
+            &hkcu_win_sys,
+            &hklm_win_sys,
+            &app_privacy,
+        ));
+        hits.extend(auth_root_policy_hit(&auth_root));
         Ok(hits)
     }
 
     /// Whether a `(key, value)` pair is actively set in the local Group Policy
-    /// `Registry.pol` file, which re-applies it on the next policy refresh
-    /// however often it is deleted from the registry.
+    /// `Machine\Registry.pol` file, which re-applies HKLM policies on the next
+    /// policy refresh however often they are deleted from the registry.
     async fn first_local_policy_value<'a>(&self, values: &[(&'a str, &'a str)]) -> Option<&'a str> {
         let path = self.local_policy_path.clone();
         let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
@@ -244,6 +338,10 @@ impl TweaksModule {
             .ok()?;
         values
             .iter()
+            .filter(|(key, _)| {
+                let upper = key.to_ascii_uppercase();
+                upper.starts_with(r"HKLM\") || upper.starts_with(r"HKEY_LOCAL_MACHINE\")
+            })
             .find(|(key, name)| is_value_set_in_preg(&bytes, key, name))
             .map(|(_, name)| *name)
     }
@@ -1014,6 +1112,584 @@ impl TweaksModule {
         }
     }
 
+    /// Read `{current}` BCD settings language-independently via WMI
+    /// `ROOT\WMI` `BcdStore`, falling back to `bcdedit.exe /enum {current}`
+    /// when WMI is unavailable.
+    async fn read_bcd_state(&self) -> Result<BcdState, String> {
+        let wmi_err = match self
+            .runner
+            .query_powershell(BCD_WMI_SCRIPT, Duration::from_secs(20))
+            .await
+        {
+            Ok(out) if out.success => match parse_bcd_wmi_json(&out.stdout) {
+                Ok(state) => return Ok(state),
+                Err(e) => e,
+            },
+            Ok(out) => format!(
+                "BcdStore WMI failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ),
+            Err(e) => e,
+        };
+
+        let out = self
+            .runner
+            .run(
+                "bcdedit.exe",
+                &["/enum", "{current}"],
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| format!("{wmi_err}; bcdedit fallback failed: {e}"))?;
+        if !out.success {
+            return Err(format!(
+                "{wmi_err}; bcdedit /enum {{current}} failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        parse_bcdedit_enum(&out.stdout, (self.cpu_count)())
+            .map_err(|e| format!("{wmi_err}; bcdedit fallback failed: {e}"))
+    }
+
+    fn bcd_issue(&self, hit: &BcdHit) -> Issue {
+        let severity = if hit.id == BCD_TEST_SIGNING_ID {
+            Severity::Info
+        } else {
+            Severity::Warning
+        };
+        let mut issue = Issue::new(
+            hit.id,
+            self.id(),
+            hit.title.clone(),
+            "Tweaks & Policies",
+            severity,
+            RiskScore::High,
+            hit.description.clone(),
+            hit.details.clone(),
+            hit.recommendation.clone(),
+            vec![
+                format!("bcdedit /deletevalue {{current}} {}", hit.element),
+                format!(
+                    "Read {{current}} back and confirm '{}' is cleared",
+                    hit.element
+                ),
+                "Restart Windows for the boot configuration change to take effect".to_string(),
+            ],
+        )
+        .with_requires_reboot(true);
+        let benefit = match hit.id {
+            BCD_TRUNCATE_MEMORY_ID | BCD_REMOVE_MEMORY_ID => Some(RepairBenefit::Memory),
+            BCD_SAFE_BOOT_ID => Some(RepairBenefit::FreshStart),
+            BCD_NUMPROC_ID | BCD_USE_PLATFORM_CLOCK_ID => Some(RepairBenefit::WindowsParts),
+            _ => None,
+        };
+        if let Some(b) = benefit {
+            issue = issue.with_benefit(b);
+        }
+        issue.is_selected = false;
+        issue
+    }
+
+    async fn fix_bcd(&self, issue_id: &str) -> Result<String, String> {
+        let element = bcd_element_for_issue(issue_id)
+            .ok_or_else(|| format!("Unknown BCD issue id: {issue_id}"))?;
+        let before = self.read_bcd_state().await?;
+        if !bcd_element_still_active(&before, issue_id) {
+            return Ok(format!(
+                "'{element}' is no longer active in {{current}} - nothing to change."
+            ));
+        }
+        let out = self
+            .runner
+            .run(
+                "bcdedit.exe",
+                &["/deletevalue", "{current}", element],
+                Duration::from_secs(15),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "bcdedit /deletevalue {{current}} {element} failed (exit code {:?}): {}",
+                out.exit_code,
+                [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
+            ));
+        }
+        let after = self.read_bcd_state().await?;
+        if bcd_element_still_active(&after, issue_id) {
+            return Err(format!(
+                "bcdedit accepted the delete, but '{element}' is still active in {{current}}."
+            ));
+        }
+        Ok(format!(
+            "Removed '{element}' from the current boot entry ({{current}}). Restart Windows for the change to take effect."
+        ))
+    }
+
+    fn temp_profile_issue(&self, finding: &TempProfileFinding) -> Issue {
+        let originals = finding.original_folders();
+        let files_note = if originals.is_empty() {
+            "Your personal files are still intact in your original user folder under C:\\Users\\ — they have NOT been deleted.".to_string()
+        } else {
+            format!(
+                "Your personal files are still intact in {} — they have NOT been deleted.",
+                originals.join(", ")
+            )
+        };
+        let mut details = Vec::new();
+        for (subkey, path) in &finding.bak_entries {
+            details.push(format!(
+                "{PROFILE_LIST_KEY}\\{subkey} -> {}",
+                path.as_deref().unwrap_or("(no ProfileImagePath)")
+            ));
+        }
+        for (subkey, path, state) in &finding.temp_entries {
+            details.push(format!(
+                "{PROFILE_LIST_KEY}\\{subkey} -> {} (State: {})",
+                path.as_deref().unwrap_or("(no ProfileImagePath)"),
+                state.map_or("unknown".to_string(), |s| format!("0x{s:x}"))
+            ));
+        }
+        Issue::new(
+            TEMP_PROFILE_ID,
+            self.id(),
+            "Windows signed in with a temporary user profile",
+            "Tweaks & Policies",
+            Severity::Critical,
+            RiskScore::Low,
+            format!(
+                "Windows detected a temporary user profile or a '.bak' backup entry in ProfileList. {files_note} Do NOT save important new files onto the temporary Desktop or Documents folder, because Windows deletes temporary profiles on sign-out. WinMedic never modifies profile keys automatically so your data stays completely safe."
+            ),
+            details.join("\n"),
+            "Restart Windows first, verify your files in C:\\Users, and back them up before making any ProfileList registry changes",
+            vec![
+                "By hand: Save any newly created files onto an external drive or a folder outside the temporary profile, then restart Windows normally (a transient profile lock often clears on reboot).".to_string(),
+                format!(
+                    "By hand: Open File Explorer and verify your personal files are still in {}.",
+                    if originals.is_empty() {
+                        r"C:\Users\<YourUsername>".to_string()
+                    } else {
+                        originals.join(", ")
+                    }
+                ),
+                "By hand: If Windows still signs into a temporary profile after restarting, sign in with another administrator account (or Safe Mode), export HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList as a backup, remove the temporary SID key, rename the .bak key back to the SID, set State = 0 and RefCount = 0, then restart.".to_string(),
+            ],
+        )
+        .with_advice_only()
+    }
+
+    /// Read one string value with full Unicode fidelity on Windows (falling
+    /// back to `reg query` under `MockCommandRunner`).
+    async fn read_string_value(
+        &self,
+        key: &str,
+        name: &str,
+    ) -> Result<Option<registry::RegValue>, String> {
+        if let Some(res) = self.runner.registry_string_values(key) {
+            let values = res?;
+            return Ok(values
+                .into_iter()
+                .find(|v| v.name.eq_ignore_ascii_case(name)));
+        }
+        registry::query_value(&*self.runner, key, name).await
+    }
+
+    fn ifeo_issue(&self, tool: &str, raw_value: &str, missing_path: &std::path::Path) -> Issue {
+        let key = ifeo_key(tool);
+        let severity = if tool.eq_ignore_ascii_case("explorer.exe") {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        };
+        let mut steps = Vec::new();
+        if self.config.auto_backup_registry {
+            steps.push(format!("Back up Debugger of {key} to the registry backups"));
+        }
+        steps.push(format!("reg delete \"{key}\" /v Debugger /f"));
+        steps.push("Read Debugger back and confirm it is gone".to_string());
+        Issue::new(
+            ifeo_issue_id(tool),
+            self.id(),
+            format!("Orphaned IFEO debugger blocks '{tool}'"),
+            "Tweaks & Policies",
+            severity,
+            RiskScore::Medium,
+            format!(
+                "Image File Execution Options redirects '{tool}' to '{}', which no longer exists on this PC. Whenever you try to launch '{tool}', Windows fails to start it. Leftover tool replacements or malware leave this behind.",
+                missing_path.display()
+            ),
+            format!("{key}\\Debugger = {raw_value}\nMissing target: {}", missing_path.display()),
+            format!("Back up and remove the orphaned Debugger value for '{tool}'"),
+            steps,
+        )
+        .with_benefit(RepairBenefit::WindowsParts)
+    }
+
+    async fn fix_ifeo(&self, issue_id: &str) -> Result<String, String> {
+        let tool = ifeo_tool_for_issue(issue_id)
+            .ok_or_else(|| format!("Unknown IFEO issue id: {issue_id}"))?;
+        let key = ifeo_key(tool);
+        let Some(current) = self.read_string_value(&key, "Debugger").await? else {
+            return Ok(format!(
+                "The IFEO Debugger value for '{tool}' is already gone - nothing to change."
+            ));
+        };
+        if orphaned_debugger_target(&current.data, &self.windows_root, &*self.drive_type).is_none()
+        {
+            return Err(format!(
+                "The IFEO Debugger for '{tool}' ('{}') now points to an existing or non-local target. Nothing was changed.",
+                current.data
+            ));
+        }
+
+        if self.config.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_value_with(
+                    &*self.runner,
+                    &key,
+                    "Debugger",
+                    &format!("Before removing orphaned IFEO Debugger for '{tool}'"),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of {key}\\Debugger failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+
+        let out = self
+            .runner
+            .run(
+                "reg.exe",
+                &["delete", &key, "/v", "Debugger", "/f"],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "Could not delete {key}\\Debugger: {}",
+                out.stderr.trim()
+            ));
+        }
+
+        if self.read_string_value(&key, "Debugger").await?.is_some() {
+            return Err(format!(
+                "{key}\\Debugger was deleted but is still present - something re-applies it."
+            ));
+        }
+        Ok(format!(
+            "Removed orphaned IFEO Debugger value for '{tool}'.{}",
+            if self.config.auto_backup_registry {
+                " A registry backup was taken first."
+            } else {
+                ""
+            }
+        ))
+    }
+
+    fn winlogon_shell_issue(&self, raw_value: &str) -> Issue {
+        let target_missing =
+            is_winlogon_shell_missing_target(raw_value, &self.windows_root, &*self.drive_type);
+        let severity = if target_missing {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        };
+        let mut steps = Vec::new();
+        if self.config.auto_backup_registry {
+            steps.push(format!(
+                "Back up Shell of {WINLOGON_KEY} to the registry backups"
+            ));
+        }
+        steps.push(format!(
+            "reg add \"{WINLOGON_KEY}\" /v Shell /t REG_SZ /d explorer.exe /f"
+        ));
+        steps.push("Read Winlogon\\Shell back and confirm it is explorer.exe".to_string());
+        steps.push("Sign out or restart Windows".to_string());
+        let mut issue = Issue::new(
+            WINLOGON_SHELL_ID,
+            self.id(),
+            "Windows desktop shell (Winlogon\\Shell) is modified",
+            "Tweaks & Policies",
+            severity,
+            RiskScore::High,
+            if target_missing {
+                format!(
+                    "Winlogon\\Shell is set to '{}' instead of 'explorer.exe', and that target is missing or empty. Without explorer.exe, signing in leaves a blank screen with no taskbar or desktop.",
+                    raw_value.trim()
+                )
+            } else {
+                format!(
+                    "Winlogon\\Shell is set to '{}' instead of Windows' default 'explorer.exe'. Shell hijackers and broken tweaks change this key; leave unticked if you intentionally run a custom desktop shell.",
+                    raw_value.trim()
+                )
+            },
+            format!("{WINLOGON_KEY}\\Shell = {raw_value}"),
+            "Restore Winlogon\\Shell to explorer.exe after backing up the current value and restart Windows",
+            steps,
+        )
+        .with_requires_reboot(true)
+        .with_benefit(RepairBenefit::WindowsParts);
+        issue.is_selected = false;
+        issue
+    }
+
+    async fn fix_winlogon_shell(&self) -> Result<String, String> {
+        let Some(current) = self.read_string_value(WINLOGON_KEY, "Shell").await? else {
+            return Ok(
+                "Winlogon\\Shell is not overridden (Windows defaults to explorer.exe) - nothing to change."
+                    .to_string(),
+            );
+        };
+        if is_default_winlogon_shell(&current.data, &self.windows_root) {
+            return Ok(
+                "Winlogon\\Shell already points to explorer.exe - nothing to change.".to_string(),
+            );
+        }
+
+        if self.config.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_value_with(
+                    &*self.runner,
+                    WINLOGON_KEY,
+                    "Shell",
+                    "Before restoring Winlogon\\Shell to explorer.exe",
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of {WINLOGON_KEY}\\Shell failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+
+        let out = self
+            .runner
+            .run(
+                "reg.exe",
+                &[
+                    "add",
+                    WINLOGON_KEY,
+                    "/v",
+                    "Shell",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    "explorer.exe",
+                    "/f",
+                ],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "Could not restore {WINLOGON_KEY}\\Shell (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+
+        match self.read_string_value(WINLOGON_KEY, "Shell").await? {
+            Some(after) if is_default_winlogon_shell(&after.data, &self.windows_root) => {
+                Ok(format!(
+                    "Restored Winlogon\\Shell to explorer.exe. Restart Windows for the change to take effect.{}",
+                    if self.config.auto_backup_registry {
+                        " Its old value is in the registry backups."
+                    } else {
+                        ""
+                    }
+                ))
+            }
+            other => Err(format!(
+                "{WINLOGON_KEY}\\Shell was set to explorer.exe but reads {}.",
+                other.map_or("nothing".to_string(), |v| format!("'{}'", v.data))
+            )),
+        }
+    }
+
+    fn tls12_disabled_issue(&self, state: &Tls12DisabledState) -> Issue {
+        let mut steps = Vec::new();
+        if self.config.auto_backup_registry {
+            steps.push(format!(
+                "Back up {TLS12_CLIENT_KEY} to the registry backups"
+            ));
+        }
+        if state.enabled_zero {
+            steps.push(format!(
+                "reg add \"{TLS12_CLIENT_KEY}\" /v Enabled /t REG_DWORD /d 1 /f"
+            ));
+        }
+        if state.disabled_by_default {
+            steps.push(format!(
+                "reg add \"{TLS12_CLIENT_KEY}\" /v DisabledByDefault /t REG_DWORD /d 0 /f"
+            ));
+        }
+        steps.push("Read SCHANNEL TLS 1.2 Client values back".to_string());
+        steps.push("Restart Windows".to_string());
+
+        let mut issue = Issue::new(
+            TLS12_DISABLED_ID,
+            self.id(),
+            "TLS 1.2 client protocol is disabled in SCHANNEL",
+            "Tweaks & Policies",
+            Severity::Critical,
+            RiskScore::High,
+            "Windows SCHANNEL disables outgoing TLS 1.2 connections. Modern HTTPS websites, Windows Update, Microsoft Store, and app updaters require TLS 1.2 and fail with connection or handshake errors when it is switched off.",
+            state.evidence_lines().join("\n"),
+            "Back up the SCHANNEL TLS 1.2 Client key, re-enable TLS 1.2, and restart Windows",
+            steps,
+        )
+        .with_requires_reboot(true)
+        .with_benefit(RepairBenefit::Internet);
+        issue.is_selected = false;
+        issue
+    }
+
+    async fn fix_tls12_client(&self) -> Result<String, String> {
+        let before_keys = registry::query(&*self.runner, TLS12_CLIENT_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let state = tls12_client_state(&before_keys);
+        if !state.is_disabled() {
+            return Ok("TLS 1.2 client is already enabled - nothing to change.".to_string());
+        }
+
+        if self.config.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_key_with(
+                    &*self.runner,
+                    TLS12_CLIENT_KEY,
+                    "Before re-enabling SCHANNEL TLS 1.2 Client",
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of '{TLS12_CLIENT_KEY}' failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+
+        if state.enabled_zero {
+            let out = self
+                .runner
+                .run(
+                    "reg.exe",
+                    &[
+                        "add",
+                        TLS12_CLIENT_KEY,
+                        "/v",
+                        "Enabled",
+                        "/t",
+                        "REG_DWORD",
+                        "/d",
+                        "1",
+                        "/f",
+                    ],
+                    Duration::from_secs(10),
+                )
+                .await?;
+            if !out.success {
+                return Err(format!(
+                    "Could not set {TLS12_CLIENT_KEY}\\Enabled to 1: {}",
+                    out.stderr.trim()
+                ));
+            }
+        }
+        if state.disabled_by_default {
+            let out = self
+                .runner
+                .run(
+                    "reg.exe",
+                    &[
+                        "add",
+                        TLS12_CLIENT_KEY,
+                        "/v",
+                        "DisabledByDefault",
+                        "/t",
+                        "REG_DWORD",
+                        "/d",
+                        "0",
+                        "/f",
+                    ],
+                    Duration::from_secs(10),
+                )
+                .await?;
+            if !out.success {
+                return Err(format!(
+                    "Could not set {TLS12_CLIENT_KEY}\\DisabledByDefault to 0: {}",
+                    out.stderr.trim()
+                ));
+            }
+        }
+
+        let after_keys = registry::query(&*self.runner, TLS12_CLIENT_KEY, false)
+            .await?
+            .unwrap_or_default();
+        let after = tls12_client_state(&after_keys);
+        if after.is_disabled() {
+            return Err(format!(
+                "TLS 1.2 client settings were updated but are still disabled: {}",
+                after.evidence_lines().join(", ")
+            ));
+        }
+
+        Ok(format!(
+            "Re-enabled TLS 1.2 client in SCHANNEL. Restart Windows for the change to take effect.{}",
+            if self.config.auto_backup_registry {
+                " A registry backup was taken first."
+            } else {
+                ""
+            }
+        ))
+    }
+
+    fn broad_defender_exclusions_issue(&self, broad: &BroadDefenderExclusions) -> Issue {
+        let mut details = Vec::new();
+        if !broad.paths.is_empty() {
+            details.push(format!("Excluded paths: {}", broad.paths.join(", ")));
+        }
+        if !broad.extensions.is_empty() {
+            details.push(format!(
+                "Excluded extensions: {}",
+                broad.extensions.join(", ")
+            ));
+        }
+        Issue::new(
+            DEFENDER_BROAD_EXCLUSIONS_ID,
+            self.id(),
+            "Microsoft Defender has overly broad exclusions",
+            "Tweaks & Policies",
+            Severity::Warning,
+            RiskScore::Low,
+            "Microsoft Defender is configured to skip scanning entire drives, core Windows folders, or high-risk executable/script file types. Malware and unsafe tweak tools add broad exclusions to hide from antivirus protection. Review these entries carefully and remove any you did not intentionally add.",
+            details.join("\n"),
+            "Review and remove overly broad exclusions in Windows Security -> Virus & threat protection -> Manage settings -> Exclusions",
+            vec![
+                "By hand: Open Windows Security -> Virus & threat protection -> Manage settings -> Exclusions -> Add or remove exclusions.".to_string(),
+                "By hand: Remove whole-drive, system-folder (Windows/Users/ProgramData), or global executable extension exclusions unless strictly required.".to_string(),
+                "By hand: Run a Microsoft Defender Full Scan if you did not add these exclusions yourself.".to_string(),
+            ],
+        )
+        .with_advice_only()
+    }
+
+    async fn query_wireless_hardware(&self) -> Result<WirelessHardware, String> {
+        let out = self
+            .runner
+            .query_powershell(WIRELESS_HARDWARE_SCRIPT, Duration::from_secs(20))
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "Wireless hardware query failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        parse_wireless_hardware(&out.stdout)
+    }
+
     /// Backs the hosts file up, then replaces it with the unblocked bytes. The
     /// result is read back and checked; if the check fails, the bytes read at
     /// the start are written back. The copy in the backup folder is for the
@@ -1135,6 +1811,49 @@ impl DiagnosticModule for TweaksModule {
                 Ok(_) => {}
                 Err(_) => {
                     unreadable_services += 1;
+                }
+            }
+        }
+        let mut disabled_conditional = Vec::new();
+        for cond in CONDITIONAL_SERVICES {
+            match service::start_type(&*self.runner, cond.service.name).await {
+                Ok(Some(SERVICE_DISABLED)) => disabled_conditional.push(cond),
+                Ok(_) => {}
+                Err(_) => {
+                    unreadable_services += 1;
+                }
+            }
+        }
+        if !disabled_conditional.is_empty() {
+            match self.query_wireless_hardware().await {
+                Ok(hw) => {
+                    let mut hw_gap = false;
+                    for cond in disabled_conditional {
+                        match cond.hardware {
+                            HardwareRequirement::PhysicalWlan => {
+                                if !hw.wlan_ok {
+                                    hw_gap = true;
+                                } else if hw.has_wlan {
+                                    disabled += 1;
+                                    issues.push(self.service_issue(&cond.service));
+                                }
+                            }
+                            HardwareRequirement::PhysicalBluetooth => {
+                                if !hw.bt_ok {
+                                    hw_gap = true;
+                                } else if hw.has_bluetooth {
+                                    disabled += 1;
+                                    issues.push(self.service_issue(&cond.service));
+                                }
+                            }
+                        }
+                    }
+                    if hw_gap {
+                        self.not_checked.push(CONDITIONAL_SERVICES_NOT_CHECKED);
+                    }
+                }
+                Err(_) => {
+                    self.not_checked.push(CONDITIONAL_SERVICES_NOT_CHECKED);
                 }
             }
         }
@@ -1426,11 +2145,186 @@ impl DiagnosticModule for TweaksModule {
             }
         }
 
-        // 4. hosts
+        // 4. Broad Microsoft Defender exclusions (advice-only warning)
         send_progress(
             &progress_tx,
             self.id(),
-            80,
+            74,
+            "Checking Microsoft Defender exclusions...",
+            Some("Inspecting Defender exclusions for whole-drive or executable-wide rules"),
+        )
+        .await;
+        let mut combined_exclusions = DefenderExclusions::default();
+        let mp_exclusions = match self
+            .runner
+            .query_powershell(DEFENDER_EXCLUSIONS_SCRIPT, Duration::from_secs(20))
+            .await
+        {
+            Ok(out) if out.success => parse_defender_exclusions_json(&out.stdout),
+            Ok(out) => Err(format!(
+                "Defender exclusions query failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            )),
+            Err(e) => Err(e),
+        };
+        if let Ok(mp) = &mp_exclusions {
+            combined_exclusions.paths.extend(mp.paths.iter().cloned());
+            combined_exclusions
+                .extensions
+                .extend(mp.extensions.iter().cloned());
+        }
+        if let Ok(Some(pol_excl)) = registry::query(
+            &*self.runner,
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
+            true,
+        )
+        .await
+        {
+            let pol = policy_defender_exclusions(&pol_excl);
+            combined_exclusions.paths.extend(pol.paths);
+            combined_exclusions.extensions.extend(pol.extensions);
+        }
+        let broad_exclusions = broad_defender_exclusions(&combined_exclusions);
+        if !broad_exclusions.is_empty() {
+            issues.push(self.broad_defender_exclusions_issue(&broad_exclusions));
+        } else if mp_exclusions.is_err() {
+            self.not_checked.push(DEFENDER_EXCLUSIONS_NOT_CHECKED);
+        }
+
+        // 5. BCD / msconfig boot traps
+        send_progress(
+            &progress_tx,
+            self.id(),
+            78,
+            "Checking boot configuration (BCD / msconfig)...",
+            Some("Reading {current} boot elements via WMI BcdStore"),
+        )
+        .await;
+        match self.read_bcd_state().await {
+            Ok(bcd) => {
+                for hit in bcd_hits(&bcd) {
+                    issues.push(self.bcd_issue(&hit));
+                }
+            }
+            Err(e) => {
+                self.not_checked.push(BCD_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    79,
+                    "Boot configuration not checked",
+                    Some(&e),
+                )
+                .await;
+            }
+        }
+
+        // 6. Temporary user profile (.bak bug)
+        send_progress(
+            &progress_tx,
+            self.id(),
+            82,
+            "Checking user profiles (ProfileList)...",
+            Some("Checking for temporary profiles or .bak profile keys"),
+        )
+        .await;
+        match registry::query(&*self.runner, PROFILE_LIST_KEY, true).await {
+            Ok(Some(keys)) => {
+                if let Some(finding) = find_temp_profile(&keys) {
+                    issues.push(self.temp_profile_issue(&finding));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.not_checked.push(PROFILES_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    83,
+                    "User profiles not checked",
+                    Some(&e),
+                )
+                .await;
+            }
+        }
+
+        // 7. Orphaned IFEO debuggers & broken Winlogon\Shell
+        send_progress(
+            &progress_tx,
+            self.id(),
+            86,
+            "Checking shell and core tool locks (IFEO / Winlogon)...",
+            Some("Checking Image File Execution Options and Winlogon\\Shell"),
+        )
+        .await;
+        let mut shell_tools_error = false;
+        for tool in IFEO_CORE_TOOLS {
+            let key = ifeo_key(tool);
+            match self.read_string_value(&key, "Debugger").await {
+                Ok(Some(val)) => {
+                    if let Some(missing) =
+                        orphaned_debugger_target(&val.data, &self.windows_root, &*self.drive_type)
+                    {
+                        issues.push(self.ifeo_issue(tool, &val.data, &missing));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    shell_tools_error = true;
+                }
+            }
+        }
+        match self.read_string_value(WINLOGON_KEY, "Shell").await {
+            Ok(Some(val)) => {
+                if !is_default_winlogon_shell(&val.data, &self.windows_root) {
+                    issues.push(self.winlogon_shell_issue(&val.data));
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                shell_tools_error = true;
+            }
+        }
+        if shell_tools_error {
+            self.not_checked.push(SHELL_TOOLS_NOT_CHECKED);
+        }
+
+        // 8. TLS 1.2 Client disabled in SCHANNEL
+        send_progress(
+            &progress_tx,
+            self.id(),
+            90,
+            "Checking SCHANNEL TLS 1.2 client settings...",
+            Some("Reading SCHANNEL\\Protocols\\TLS 1.2\\Client"),
+        )
+        .await;
+        match registry::query(&*self.runner, TLS12_CLIENT_KEY, false).await {
+            Ok(Some(keys)) => {
+                let state = tls12_client_state(&keys);
+                if state.is_disabled() {
+                    issues.push(self.tls12_disabled_issue(&state));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.not_checked.push(TLS_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    91,
+                    "TLS 1.2 settings not checked",
+                    Some(&e),
+                )
+                .await;
+            }
+        }
+
+        // 9. hosts
+        send_progress(
+            &progress_tx,
+            self.id(),
+            94,
             "Checking the hosts file...",
             Some(&format!("Reading {}...", self.hosts_path.display())),
         )
@@ -1496,14 +2390,23 @@ impl DiagnosticModule for TweaksModule {
         issue_id: &str,
         _progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
-        if let Some(svc) = CORE_SERVICES
-            .iter()
-            .find(|svc| service_issue_id(svc.name) == issue_id)
-        {
+        if let Some(svc) = service_for_issue(issue_id) {
             return self.fix_service(svc).await;
         }
         if issue_id.starts_with("tweak_policy_") {
             return self.fix_policy(issue_id).await;
+        }
+        if issue_id.starts_with(BCD_ID_PREFIX) {
+            return self.fix_bcd(issue_id).await;
+        }
+        if issue_id.starts_with(IFEO_ID_PREFIX) {
+            return self.fix_ifeo(issue_id).await;
+        }
+        if issue_id == WINLOGON_SHELL_ID {
+            return self.fix_winlogon_shell().await;
+        }
+        if issue_id == TLS12_DISABLED_ID {
+            return self.fix_tls12_client().await;
         }
         if issue_id.starts_with(DEVICE_ID_PREFIX) || issue_id.starts_with(CHAIN_ID_PREFIX) {
             return self.fix_device(issue_id).await;
