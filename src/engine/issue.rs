@@ -120,6 +120,150 @@ impl RepairPace {
     }
 }
 
+/// Dependency phase in which a repair runs during
+/// [`crate::engine::runner::DiagnosticEngine::run_repairs`].
+///
+/// Repairs execute in ascending phase order (preserving original scan order
+/// within each phase) so prerequisites — system time, network access,
+/// policies, unlocked tools, core services, and disk space — are restored
+/// before servicing tools (`DISM`, `SFC`) and reboot-requiring fixes run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RepairPhase {
+    /// Phase 1: System clock & network connectivity (adapters, DHCP, DNS,
+    /// NRPT, Proxy/PAC/WinHTTP, hosts file, NCSI).
+    NetworkAndTime,
+    /// Phase 2: Policies, unlocked tools/Shell/IFEO, BCD traps, TLS/cert
+    /// fixes, disabled core/update/VSS/WLAN/BT services, devices, startup,
+    /// and scheduled tasks.
+    PoliciesAndServices,
+    /// Phase 3: Storage & cache cleanup (`system_cleaner`, `storage` SSD
+    /// TRIM/cleanup, `page_file`, Windows Update cache).
+    StorageAndCleanup,
+    /// Phase 4: Component store repair (`DISM /RestoreHealth`).
+    ComponentStore,
+    /// Phase 5: Protected system file repair (`SFC /scannow`).
+    SystemFiles,
+    /// Phase 6: Reboot-requiring fixes (unless an earlier phase is explicitly
+    /// needed) and remaining repairs.
+    RebootAndRemaining,
+}
+
+impl RepairPhase {
+    /// Human-readable phase label for logs and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NetworkAndTime => "Phase 1: System Time & Network",
+            Self::PoliciesAndServices => "Phase 2: Policies & Services",
+            Self::StorageAndCleanup => "Phase 3: Storage & Cleanup",
+            Self::ComponentStore => "Phase 4: Component Store (DISM)",
+            Self::SystemFiles => "Phase 5: System Files (SFC)",
+            Self::RebootAndRemaining => "Phase 6: Reboot-Requiring & Remaining",
+        }
+    }
+
+    /// Determine the execution phase of `issue`.
+    ///
+    /// An explicit [`Issue::repair_phase`] always takes precedence. Otherwise
+    /// classification uses `issue.id`, `issue.module_id`, and
+    /// `issue.requires_reboot` so both existing and future module findings land
+    /// in the right dependency phase.
+    pub fn classify(issue: &Issue) -> Self {
+        if let Some(explicit) = issue.repair_phase {
+            return explicit;
+        }
+
+        let id = issue.id.to_ascii_lowercase();
+        let module = issue.module_id.as_str();
+
+        // Phase 4 & Phase 5: DISM must always precede SFC.
+        if id == "sys_dism_corrupt"
+            || id == "offline_dism_corrupt"
+            || (matches!(module, "system_integrity" | "offline") && id.contains("dism"))
+        {
+            return Self::ComponentStore;
+        }
+        if id == "sys_sfc_corrupt"
+            || id == "offline_sfc_corrupt"
+            || (matches!(module, "system_integrity" | "offline") && id.contains("sfc"))
+        {
+            return Self::SystemFiles;
+        }
+
+        // Phase 1: Hosts file blocks, clock offset, and non-rebooting network fixes
+        // (adapters, DHCP, DNS, NRPT, Proxy/PAC/WinHTTP, NCSI).
+        if id.starts_with("tweak_hosts") || id == "clock_offset" {
+            return Self::NetworkAndTime;
+        }
+        if module == "network" && !issue.requires_reboot {
+            return Self::NetworkAndTime;
+        }
+        if !issue.requires_reboot
+            && (id.starts_with("net_")
+                || id.contains("nrpt")
+                || id.contains("autoconfig")
+                || id.contains("pac_proxy")
+                || id.contains("ncsi"))
+        {
+            return Self::NetworkAndTime;
+        }
+
+        // Phase 2 explicit overrides (even when requires_reboot = true):
+        // BCD traps, IFEO/Winlogon\Shell/tool unlocks, TLS/Cert/AuthRoot,
+        // policies, and disabled core/update/VSS/WLAN/BT services.
+        if id == "sys_vss_disabled"
+            || id.starts_with("wu_svc_")
+            || id.starts_with("tweak_svc_")
+            || id.starts_with("tweak_policy")
+            || id.starts_with("tweak_bcd")
+            || id.starts_with("tweak_ifeo")
+            || id.starts_with("tweak_tls")
+            || id.starts_with("tweak_authroot")
+            || id.starts_with("tweak_winlogon")
+            || id.starts_with("tweak_shell")
+            || id.contains("_bcd_")
+            || id.contains("ifeo")
+            || id.contains("winlogon")
+            || id.contains("authroot")
+            || id.contains("tls_")
+            || id.contains("_tls")
+            || id.contains("wlansvc")
+            || id.contains("bthserv")
+            || id.contains("policy")
+        {
+            return Self::PoliciesAndServices;
+        }
+
+        // Phase 3 explicit overrides (cache cleanup inside windows_updates,
+        // stale crash dumps).
+        if id == "wu_cache_bloat" || id == "crash_stale_dumps" {
+            return Self::StorageAndCleanup;
+        }
+
+        // Phase 6: Reboot-requiring fixes that do not need an earlier phase
+        // (e.g. chkdsk dirty bit, Fast Startup, Winsock reset, svchost split
+        // threshold, pagefile reboot changes, OpenGL driver).
+        if issue.requires_reboot {
+            return Self::RebootAndRemaining;
+        }
+
+        // Remaining non-rebooting issues classified by module / topic.
+        match module {
+            "clock_restart" | "network" => Self::NetworkAndTime,
+            "tweaks" | "devices" | "windows_updates" | "registry_startup" | "scheduled_tasks"
+            | "system_integrity" => Self::PoliciesAndServices,
+            "system_cleaner" | "storage" | "page_file" => Self::StorageAndCleanup,
+            "crash_analysis" => {
+                if id.contains("throttle") || id.contains("cpu") || id.contains("power") {
+                    Self::PoliciesAndServices
+                } else {
+                    Self::RebootAndRemaining
+                }
+            }
+            _ => Self::RebootAndRemaining,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
     pub id: String,
@@ -169,6 +313,9 @@ pub struct Issue {
     /// Whether this repair deletes files (which a System Restore point cannot recover).
     #[serde(default)]
     pub deletes_files: bool,
+    /// Optional explicit dependency phase overriding automatic phase classification.
+    #[serde(default)]
+    pub repair_phase: Option<RepairPhase>,
 }
 
 impl Issue {
@@ -213,6 +360,7 @@ impl Issue {
             pace: None,
             frees_unmeasured: false,
             deletes_files: false,
+            repair_phase: None,
         }
     }
 
@@ -294,6 +442,17 @@ impl Issue {
         self.deletes_files = deletes_files;
         self
     }
+
+    /// Pin this finding to a specific [`RepairPhase`] during repair runs.
+    pub fn with_repair_phase(mut self, phase: RepairPhase) -> Self {
+        self.repair_phase = Some(phase);
+        self
+    }
+
+    /// The dependency phase this finding executes in during a repair run.
+    pub fn effective_repair_phase(&self) -> RepairPhase {
+        RepairPhase::classify(self)
+    }
 }
 
 #[cfg(test)]
@@ -370,5 +529,152 @@ mod tests {
             "The repair can take 15 minutes or longer."
         );
         assert_eq!(RepairBenefit::Updates.text(), "Windows Update works again");
+    }
+
+    #[test]
+    fn repair_phase_ordering_and_classification_cover_all_phases() {
+        assert!(RepairPhase::NetworkAndTime < RepairPhase::PoliciesAndServices);
+        assert!(RepairPhase::PoliciesAndServices < RepairPhase::StorageAndCleanup);
+        assert!(RepairPhase::StorageAndCleanup < RepairPhase::ComponentStore);
+        assert!(RepairPhase::ComponentStore < RepairPhase::SystemFiles);
+        assert!(RepairPhase::SystemFiles < RepairPhase::RebootAndRemaining);
+
+        let mk = |id: &str, module: &str, reboot: bool| {
+            Issue::new(
+                id,
+                module,
+                id,
+                "Cat",
+                Severity::Warning,
+                RiskScore::Low,
+                "d",
+                "t",
+                "f",
+                vec![],
+            )
+            .with_requires_reboot(reboot)
+        };
+
+        // Phase 1: System time & network (including new NRPT/PAC/NCSI + hosts)
+        assert_eq!(
+            mk("clock_offset", "clock_restart", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+        assert_eq!(
+            mk("net_dns_failure", "network", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+        assert_eq!(
+            mk("net_nrpt_dead_vpn_killswitch", "network", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+        assert_eq!(
+            mk("net_autoconfig_url", "network", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+        assert_eq!(
+            mk("net_ncsi_probing_disabled", "network", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+        assert_eq!(
+            mk("tweak_hosts_blocks_windows", "tweaks", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+
+        // Phase 2: Policies, unlocked tools/Shell/IFEO, BCD, TLS/AuthRoot, services
+        assert_eq!(
+            mk("tweak_bcd_numproc", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_ifeo_taskmgr", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_winlogon_shell", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_tls12_disabled", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_authroot_disabled", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_svc_disabled_wlansvc", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_svc_disabled_bthserv", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("wu_svc_disabled_wuauserv", "windows_updates", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("sys_vss_disabled", "system_integrity", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("cpu_ac_throttle_capped", "crash_analysis", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+
+        // Phase 3: Storage & cache cleanup
+        assert_eq!(
+            mk("sys_clean_system_temp", "system_cleaner", false).effective_repair_phase(),
+            RepairPhase::StorageAndCleanup
+        );
+        assert_eq!(
+            mk("storage_ssd_trim_disabled", "storage", false).effective_repair_phase(),
+            RepairPhase::StorageAndCleanup
+        );
+        assert_eq!(
+            mk("wu_cache_bloat", "windows_updates", false).effective_repair_phase(),
+            RepairPhase::StorageAndCleanup
+        );
+        assert_eq!(
+            mk("pagefile_low_space", "page_file", false).effective_repair_phase(),
+            RepairPhase::StorageAndCleanup
+        );
+
+        // Phase 4 & 5: DISM before SFC
+        assert_eq!(
+            mk("sys_dism_corrupt", "system_integrity", false).effective_repair_phase(),
+            RepairPhase::ComponentStore
+        );
+        assert_eq!(
+            mk("sys_sfc_corrupt", "system_integrity", false).effective_repair_phase(),
+            RepairPhase::SystemFiles
+        );
+
+        // Phase 6: Reboot-requiring & remaining
+        assert_eq!(
+            mk("storage_dirty_bit", "storage", true).effective_repair_phase(),
+            RepairPhase::RebootAndRemaining
+        );
+        assert_eq!(
+            mk("net_winsock_corrupt", "network", true).effective_repair_phase(),
+            RepairPhase::RebootAndRemaining
+        );
+        assert_eq!(
+            mk("restart_overdue", "clock_restart", true).effective_repair_phase(),
+            RepairPhase::RebootAndRemaining
+        );
+        assert_eq!(
+            mk("pagefile_disabled", "page_file", true).effective_repair_phase(),
+            RepairPhase::RebootAndRemaining
+        );
+
+        // Explicit RepairPhase overrides classification.
+        let pinned =
+            mk("custom_item", "unknown_mod", true).with_repair_phase(RepairPhase::NetworkAndTime);
+        assert_eq!(pinned.effective_repair_phase(), RepairPhase::NetworkAndTime);
+        let json = serde_json::to_string(&pinned).unwrap();
+        let restored: Issue = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.repair_phase, Some(RepairPhase::NetworkAndTime));
     }
 }
