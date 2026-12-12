@@ -7,7 +7,7 @@ import { Theme } from "../theme.slint";
 export component FluentButton inherits Rectangle {
     in property <string> text;
     in property <string> shortcut: "";
-    // "secondary" | "primary" | "subtle" | "danger" | "link"
+    // "secondary" | "primary" | "subtle" | "danger" | "link" | "success"
     in property <string> variant: "secondary";
     in property <bool> enabled: true;
     in property <bool> large: false;
@@ -25,6 +25,7 @@ export component FluentButton inherits Rectangle {
     private property <bool> is-danger: root.variant == "danger";
     private property <bool> is-subtle: root.variant == "subtle";
     private property <bool> is-link: root.variant == "link";
+    private property <bool> is-success: root.variant == "success";
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
     min-height: root.is-link ? 24px : (root.large ? 40px : 32px);
@@ -35,7 +36,9 @@ export component FluentButton inherits Rectangle {
         : ((root.is-primary || root.is-danger || root.is-subtle || root.is-link) ? 0px : 1px);
     border-color: focus.has-focus && root.interactive
         ? Theme.accent
-        : (touch.has-hover && root.interactive ? Theme.accent : Theme.border);
+        : (root.is-success
+            ? Theme.success-border
+            : (touch.has-hover && root.interactive ? Theme.accent : Theme.border));
     opacity: root.enabled ? 1.0 : 0.45;
 
     background: {
@@ -45,6 +48,8 @@ export component FluentButton inherits Rectangle {
             touch.pressed && root.interactive ? Theme.accent : (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
         } else if (root.is-danger) {
             touch.pressed && root.interactive ? Theme.danger : (touch.has-hover && root.interactive ? Theme.danger-hover : Theme.danger)
+        } else if (root.is-success) {
+            Theme.success-bg
         } else if (root.is-subtle) {
             touch.has-hover && root.interactive ? Theme.hover : Colors.transparent
         } else {
@@ -106,6 +111,8 @@ export component FluentButton inherits Rectangle {
                     Theme.on-accent
                 } else if (root.is-danger) {
                     Theme.on-danger
+                } else if (root.is-success) {
+                    Theme.green
                 } else if (root.is-link) {
                     touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent
                 } else {

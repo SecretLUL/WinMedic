@@ -75,6 +75,16 @@ export struct EasyState {
     left-alone-text: string,
     failed-checks-text: string,
     show-advanced-link: bool,
+
+    // Before/after scan diff (after a re-scan)
+    diff-summary: string,
+    diff-badge: string,
+    // 0 = neutral, 1 = green, 2 = amber, 3 = red
+    diff-tone: int,
+
+    // Copy for AI action (shown when open/advice issues remain)
+    show-copy-for-ai: bool,
+    ai-copied: bool,
 }
 
 export struct ModuleCheckItem {
@@ -123,6 +133,15 @@ export struct HomeState {
     dry-run: bool,
     is-busy: bool,
     failed-notices: [string],
+
+    // Before/after scan diff (after a re-scan)
+    diff-summary: string,
+    diff-badge: string,
+    // 0 = neutral, 1 = green, 2 = amber, 3 = red
+    diff-tone: int,
+
+    // Copy for AI feedback state
+    ai-copied: bool,
 
     // Checks list vs Findings view
     show-checks: bool,

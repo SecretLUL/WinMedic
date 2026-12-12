@@ -6,9 +6,11 @@ use super::{
     BackgroundEvent, DropGuard, ScanState, TAB_COUNT, TAB_HOME, TAB_SETTINGS, push_bounded_log,
 };
 use crate::config::{AppConfig, ConfigStatus, SettingId};
+use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::reporter::DiagnosticReporter;
 use crate::engine::runner::{DiagnosticEngine, RepairEvent, ScanEvent};
+use crate::engine::scan_diff::{ScanDiff, ScanSnapshotStore};
 use crate::modules::clock_restart::RESTART_OVERDUE;
 use crate::modules::windows_updates::REBOOT_PENDING;
 use crate::modules::{ModuleStatus, NotChecked};
@@ -137,12 +139,17 @@ pub struct SettingInput {
 /// read "Your PC is in good shape" over the checks that never ran, and
 /// saved, it replaced the last complete scan. A cancelled scan puts this
 /// back instead.
+/// How long the calm "Copied for AI" feedback state stays visible before
+/// returning to "Copy for AI".
+pub const AI_COPIED_FEEDBACK_DURATION: Duration = Duration::from_secs(4);
+
 pub(super) struct BeforeScan {
     pub issues: Vec<Issue>,
     pub archived_issues: Vec<Issue>,
     pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
     pub not_checked: Vec<NotChecked>,
     pub health_score: u8,
+    pub last_diff: Option<ScanDiff>,
 }
 
 /// Live scan state, findings archive, and background-poll cache.
@@ -171,6 +178,11 @@ pub struct ScanSession {
     /// cancelled; see [`BeforeScan`].
     pub(super) before_scan: Option<BeforeScan>,
     pub health_score: u8,
+    /// Delta between the previous completed scan snapshot and the latest scan.
+    pub last_diff: Option<ScanDiff>,
+    /// Inert-by-default persistence seam for `last_scan_snapshot.json`; wired
+    /// to [`ScanSnapshotStore::real`] only in [`App::enable_real_system_actions`].
+    pub snapshot_store: ScanSnapshotStore,
     /// Cached `(modified, len)` of `last_scan.json` so background polling does
     /// not re-read/parse unchanged JSON on every tick.
     pub(super) external_file_stamp: Option<(std::time::SystemTime, u64)>,
@@ -294,6 +306,9 @@ pub struct UiOverlays {
     /// Precomputed body lines for [`ConfirmRequest::Remove`] so the modal does
     /// not run Win32/FS calls on every GUI frame.
     pub(super) cached_remove_body: Option<Vec<String>>,
+    /// Timestamp when "Copy for AI" last succeeded, used for calm temporary
+    /// "Copied for AI" UI feedback.
+    pub ai_copied_at: Option<Instant>,
 }
 
 pub struct App {
@@ -508,6 +523,8 @@ impl App {
                 last_findings: Vec::new(),
                 before_scan: None,
                 health_score: saved_health,
+                last_diff: None,
+                snapshot_store: ScanSnapshotStore::inert(),
                 external_file_stamp: None,
                 external_poll_in_flight: false,
                 event_rx: None,
@@ -585,6 +602,7 @@ impl App {
     /// time.
     pub fn enable_real_system_actions(&mut self) {
         self.system_actions = SystemActions::real();
+        self.scan.snapshot_store = ScanSnapshotStore::real();
         self.safety.audit_logger = AuditLogger::real();
         self.safety.backup_records = (self.system_actions.list_backups)();
         self.clamp_backup_selection();
@@ -914,16 +932,88 @@ impl App {
             .iter()
             .map(|n| n.note.clone())
             .collect();
-        DiagnosticReporter::save_report(
+        DiagnosticReporter::save_report_with_diff(
             &path,
             &self.issues,
             health,
             &entries,
             self.scan.archived_issues.len(),
             &notes,
+            self.scan.last_diff.as_ref(),
         )
         .map(|_| path)
         .map_err(|e| format!("Export failed: {}", e))
+    }
+
+    /// Whether the calm "Copied for AI" feedback badge is currently active.
+    pub fn is_ai_copied(&self) -> bool {
+        self.overlays
+            .ai_copied_at
+            .is_some_and(|at| at.elapsed() < AI_COPIED_FEEDBACK_DURATION)
+    }
+
+    /// Clear any active "Copied for AI" feedback (called on state changes).
+    pub fn clear_ai_copied_feedback(&mut self) {
+        self.overlays.ai_copied_at = None;
+    }
+
+    /// Copy a privacy-redacted, AI-ready diagnostic summary of the current
+    /// scan to the clipboard via [`SystemActions::copy_to_clipboard`].
+    pub fn copy_for_ai(&mut self) -> Result<(), String> {
+        let ctx = AiPromptContext::for_this_pc();
+        self.copy_for_ai_with(&ctx).map(|_| ())
+    }
+
+    /// Testable variant of [`Self::copy_for_ai`] with an explicitly injected
+    /// [`AiPromptContext`], returning the exact redacted prompt that was
+    /// passed to the clipboard seam.
+    pub fn copy_for_ai_with(&mut self, ctx: &AiPromptContext) -> Result<String, String> {
+        if self.is_busy() {
+            let msg = "Copy for AI is not available while an operation is running.".to_string();
+            self.status_message = Some(msg.clone());
+            return Err(msg);
+        }
+        let has_scanned = self.scan.duration.is_some()
+            || self.scan.last_timestamp.is_some()
+            || !self.issues.is_empty();
+        if !has_scanned {
+            let msg = "Run a scan first before copying a summary for AI.".to_string();
+            self.status_message = Some(msg.clone());
+            return Err(msg);
+        }
+
+        let health = DiagnosticEngine::calculate_health_score(&self.issues);
+        let notes: Vec<String> = self
+            .scan
+            .not_checked
+            .iter()
+            .map(|n| n.note.clone())
+            .collect();
+        let prompt = build_ai_prompt(
+            &AiPromptInput {
+                issues: &self.issues,
+                health_score: health,
+                scan_diff: self.scan.last_diff.as_ref(),
+                not_checked: &notes,
+                archived_count: self.scan.archived_issues.len(),
+            },
+            ctx,
+        );
+
+        match self.system_actions.copy_to_clipboard(&prompt) {
+            Ok(()) => {
+                self.overlays.ai_copied_at = Some(Instant::now());
+                self.status_message =
+                    Some("Copied redacted diagnostic summary for AI to clipboard.".to_string());
+                Ok(prompt)
+            }
+            Err(err) => {
+                self.overlays.ai_copied_at = None;
+                let msg = format!("Could not copy for AI: {err}");
+                self.status_message = Some(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     /// Persist the latest scan results, health score, and module statuses to disk.
@@ -1033,6 +1123,7 @@ impl App {
             saved.timestamp, self.scan.health_score
         );
         self.scan.last_timestamp = Some(saved.timestamp);
+        self.clear_ai_copied_feedback();
         self.push_scan_log(message.clone());
         self.status_message = Some(message);
     }
