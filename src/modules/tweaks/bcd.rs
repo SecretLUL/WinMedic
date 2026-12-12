@@ -248,12 +248,14 @@ fn parse_bcdedit_bool(value: &str) -> Option<bool> {
 
 /// Fallback parser for `bcdedit.exe /enum {current}`.
 ///
-/// BCD element identifiers in the left column (`numproc`, `truncatememory`,
-/// `useplatformclock`, `safeboot`, `testsigning`, `nointegritychecks`) are
-/// language-neutral ASCII across Windows display languages. Must observe
-/// `{current}` (or at least one standard boot loader element like `identifier`,
-/// `device`, `path`) to ensure the output is actually a BCD dump and not an
-/// error message.
+/// BCD tweak element names (`numproc`, `truncatememory`, `useplatformclock`,
+/// `safeboot`, `testsigning`, `nointegritychecks`) are language-neutral ASCII
+/// across Windows display languages, whereas standard row labels like
+/// `identifier` / `device` / `path` are localized (`Bezeichner` / `Gerät` /
+/// `Pfad` on German Windows). To recognize a healthy `{current}` dump in any
+/// display language, `saw_bcd_entry` checks language-independent values such as
+/// `{current}`, `{fa926493-6f1c-4193-a414-58f0b2456d1e}`, `partition=`, `vhd=`,
+/// and `\winload.` in addition to ASCII element names.
 pub fn parse_bcdedit_enum(stdout: &str, logical_cpus: u64) -> Result<BcdState, String> {
     let mut state = BcdState {
         logical_cpus,
@@ -273,6 +275,15 @@ pub fn parse_bcdedit_enum(stdout: &str, logical_cpus: u64) -> Result<BcdState, S
         let rest = line[name.len()..].trim();
         if rest.is_empty() {
             continue;
+        }
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower == "{current}"
+            || rest_lower == "{fa926493-6f1c-4193-a414-58f0b2456d1e}"
+            || rest_lower.starts_with("partition=")
+            || rest_lower.starts_with("vhd=")
+            || rest_lower.contains(r"\winload.")
+        {
+            saw_bcd_entry = true;
         }
         match name.to_ascii_lowercase().as_str() {
             "identifier" | "device" | "path" | "osdevice" | "systemroot" => {

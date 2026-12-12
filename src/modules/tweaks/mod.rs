@@ -1801,6 +1801,7 @@ impl DiagnosticModule for TweaksModule {
         )
         .await;
         let mut disabled = 0usize;
+        let mut total_services = CORE_SERVICES.len();
         let mut unreadable_services = 0usize;
         for svc in CORE_SERVICES {
             match service::start_type(&*self.runner, svc.name).await {
@@ -1834,6 +1835,7 @@ impl DiagnosticModule for TweaksModule {
                                 if !hw.wlan_ok {
                                     hw_gap = true;
                                 } else if hw.has_wlan {
+                                    total_services += 1;
                                     disabled += 1;
                                     issues.push(self.service_issue(&cond.service));
                                 }
@@ -1842,6 +1844,7 @@ impl DiagnosticModule for TweaksModule {
                                 if !hw.bt_ok {
                                     hw_gap = true;
                                 } else if hw.has_bluetooth {
+                                    total_services += 1;
                                     disabled += 1;
                                     issues.push(self.service_issue(&cond.service));
                                 }
@@ -1863,16 +1866,10 @@ impl DiagnosticModule for TweaksModule {
         let services_summary = if unreadable_services > 0 {
             format!(
                 "{} of {} core services disabled ({} could not be checked).",
-                disabled,
-                CORE_SERVICES.len(),
-                unreadable_services
+                disabled, total_services, unreadable_services
             )
         } else {
-            format!(
-                "{} of {} core services disabled.",
-                disabled,
-                CORE_SERVICES.len()
-            )
+            format!("{} of {} core services disabled.", disabled, total_services)
         };
         send_progress(
             &progress_tx,
