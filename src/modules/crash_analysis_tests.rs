@@ -4,8 +4,28 @@ use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::{CodePage, decode_output_in};
 use crate::utils::test_tmp::TempDir;
 
+/// Real German Windows 11 `powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX`
+/// output formatted with the given AC and DC hex percentages.
+fn powercfg_de(ac_pct: u32, dc_pct: u32) -> String {
+    format!(
+        "GUID des Energieschemas: 381b4222-f694-41f0-9685-ff5bb260df2e  (Ausbalanciert)\r\n\
+           GUID-Alias: SCHEME_BALANCED\r\n\
+           GUID der Untergruppe: 54533251-82be-4824-96c1-47b60b740d00  (Prozessorenergieverwaltung)\r\n\
+             GUID-Alias: SUB_PROCESSOR\r\n\
+             GUID der Energieeinstellung: bc5038f7-23e0-4960-96da-33abaf5935ec  (Maximaler Leistungszustand des Prozessors)\r\n\
+               GUID-Alias: PROCTHROTTLEMAX\r\n\
+               Minimum der möglichen Einstellung: 0x00000000\r\n\
+               Maximum der möglichen Einstellung: 0x00000064\r\n\
+               Schrittweise Erhöhung der möglichen Einstellungen: 0x00000001\r\n\
+               Einheiten der möglichen Einstellungen: %\r\n\
+             Index der aktuellen Wechselstromeinstellung: 0x{ac_pct:08x}\r\n\
+             Index der aktuellen Gleichstromeinstellung: 0x{dc_pct:08x}\r\n"
+    )
+}
+
 fn empty_event_response(mock: &MockCommandRunner) {
     mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response("powercfg.exe", CmdOutput::ok(powercfg_de(100, 100)));
 }
 
 // Captured on a German Windows 11 whose crashes began on 26 July; see
@@ -1085,6 +1105,8 @@ async fn advice_findings_have_no_repair_that_could_claim_success() {
         "crash_unexpected_shutdown",
         "crash_bugcheck_history",
         "crash_video_tdr",
+        "crash_gpu_tdr_resets",
+        "crash_cpu_firmware_throttling",
     ] {
         assert!(module.fix(id, None).await.is_err(), "{id}");
     }
@@ -1139,4 +1161,455 @@ async fn the_stale_dump_script_parses() {
     assert!(script.contains("Minidump"), "{script}");
     assert!(!script.contains("CrashDumps"), "{script}");
     assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
+}
+
+// ============================================================================
+// GPU TDR Resets without BSOD (Display 4101) & CPU Throttling (Event 37 / AC)
+// ============================================================================
+
+fn timed_event_xml(
+    provider: &str,
+    id: u32,
+    level: u8,
+    time_utc: &str,
+    data: &[(&str, &str)],
+) -> String {
+    let data: String = data
+        .iter()
+        .map(|(name, value)| {
+            if name.is_empty() {
+                format!("<Data>{value}</Data>")
+            } else {
+                format!("<Data Name='{name}'>{value}</Data>")
+            }
+        })
+        .collect();
+    format!(
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='{provider}'/><EventID>{id}</EventID><Level>{level}</Level><TimeCreated SystemTime='{time_utc}'/></System><EventData>{data}</EventData></Event>"
+    )
+}
+
+#[tokio::test]
+async fn single_gpu_tdr_4101_event_is_below_threshold() {
+    let dir = TempDir::new("tdr_single");
+    let mock = MockCommandRunner::new();
+    let one = timed_event_xml(
+        "Display",
+        4101,
+        3,
+        "2026-08-20T10:15:30.0000000Z",
+        &[("", "nvlddmkm"), ("", "")],
+    );
+    mock.add_response("EventID=4101", CmdOutput::ok(one));
+    empty_event_response(&mock);
+
+    let issues = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    )
+    .scan(None)
+    .await
+    .unwrap();
+    assert!(!issues.iter().any(|i| i.id == "crash_gpu_tdr_resets"));
+}
+
+#[tokio::test]
+async fn recurring_gpu_tdr_resets_without_bsod_correlate_with_7_day_timeline() {
+    let dir = TempDir::new("tdr_recurring_timeline");
+    let ansi = |bytes| CmdOutput::ok(decode_output_in(bytes, CodePage::Ansi));
+    let mock = MockCommandRunner::new();
+    let tdr_events = format!(
+        "{}{}",
+        timed_event_xml(
+            "Display",
+            4101,
+            3,
+            "2026-07-27T18:10:00.0000000Z",
+            &[("", "nvlddmkm"), ("", "")],
+        ),
+        timed_event_xml(
+            "Display",
+            4101,
+            3,
+            "2026-07-26T20:02:00.0000000Z",
+            &[("", "nvlddmkm"), ("", "")],
+        ),
+    );
+    mock.add_response("EventID=4101", CmdOutput::ok(tdr_events));
+    mock.add_response("EventID=19 and", ansi(JULY_UPDATES));
+    mock.add_response("EventID=7045", ansi(JULY_SERVICES));
+    mock.add_response("EventID=1033", ansi(JULY_PROGRAMS));
+    mock.add_response("/rd:false", ansi(OLDEST_EVENT));
+    // Zero BSODs / zero KP41 events — TDR resets must still be reported!
+    empty_event_response(&mock);
+
+    let issues = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    )
+    .scan(None)
+    .await
+    .unwrap();
+
+    let tdr = issues
+        .iter()
+        .find(|i| i.id == "crash_gpu_tdr_resets")
+        .expect("recurring Display 4101 must be reported without a BSOD");
+    assert!(tdr.advice_only);
+    assert!(!tdr.is_selected);
+    assert!(!tdr.requires_reboot);
+    assert_eq!(tdr.severity, Severity::Warning);
+    assert!(tdr.title.contains("2 times"), "{}", tdr.title);
+    assert!(
+        tdr.technical_details
+            .contains("Driver(s) reported: nvlddmkm"),
+        "{}",
+        tdr.technical_details
+    );
+    assert!(
+        tdr.technical_details
+            .contains("Changes in the 7 days before the first TDR reset"),
+        "{}",
+        tdr.technical_details
+    );
+    assert!(
+        tdr.technical_details.contains("New driver: BEDaisy ("),
+        "{}",
+        tdr.technical_details
+    );
+    assert!(
+        tdr.description.contains("7 days before the first reset"),
+        "{}",
+        tdr.description
+    );
+}
+
+#[tokio::test]
+async fn gpu_tdr_query_failure_is_recorded_as_not_checked() {
+    let dir = TempDir::new("tdr_failed");
+    let mock = MockCommandRunner::new();
+    mock.add_response("EventID=4101", CmdOutput::failed(5, "Access is denied."));
+    empty_event_response(&mock);
+
+    let module = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    );
+    let issues = module.scan(None).await.unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(module.not_checked(), [GPU_TDR_NOT_CHECKED]);
+}
+
+#[tokio::test]
+async fn single_multicore_event_37_boot_burst_is_one_episode_and_not_flagged() {
+    let dir = TempDir::new("cpu_37_single_burst");
+    let mock = MockCommandRunner::new();
+    // 8 logical processors all logging Event 37 within 1 second = 1 boot episode.
+    let mut burst = String::new();
+    for core in 0..8 {
+        burst.push_str(&timed_event_xml(
+            CPU_THROTTLE_PROVIDER,
+            37,
+            3,
+            "2026-08-20T08:00:01.0000000Z",
+            &[("Group", "0"), ("Number", &core.to_string())],
+        ));
+    }
+    mock.add_response("EventID=37", CmdOutput::ok(burst));
+    empty_event_response(&mock);
+
+    let issues = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    )
+    .scan(None)
+    .await
+    .unwrap();
+    assert!(
+        !issues
+            .iter()
+            .any(|i| i.id == "crash_cpu_firmware_throttling")
+    );
+}
+
+#[tokio::test]
+async fn recurring_cpu_firmware_throttling_event_37_emits_advice_only_finding() {
+    let dir = TempDir::new("cpu_37_recurring");
+    let mock = MockCommandRunner::new();
+    // Three distinct episodes spaced hours apart (each with multiple cores).
+    let xml = format!(
+        "{}{}{}{}",
+        timed_event_xml(
+            CPU_THROTTLE_PROVIDER,
+            37,
+            3,
+            "2026-08-20T14:00:00.0000000Z",
+            &[("Group", "0"), ("Number", "0")],
+        ),
+        timed_event_xml(
+            CPU_THROTTLE_PROVIDER,
+            37,
+            3,
+            "2026-08-20T14:00:01.0000000Z",
+            &[("Group", "0"), ("Number", "1")],
+        ),
+        timed_event_xml(
+            CPU_THROTTLE_PROVIDER,
+            37,
+            3,
+            "2026-08-19T19:30:00.0000000Z",
+            &[("Group", "0"), ("Number", "0")],
+        ),
+        timed_event_xml(
+            CPU_THROTTLE_PROVIDER,
+            37,
+            3,
+            "2026-08-18T11:15:00.0000000Z",
+            &[("Group", "0"), ("Number", "0")],
+        ),
+    );
+    mock.add_response("EventID=37", CmdOutput::ok(xml));
+    empty_event_response(&mock);
+
+    let issues = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    )
+    .scan(None)
+    .await
+    .unwrap();
+    let throttle = issues
+        .iter()
+        .find(|i| i.id == "crash_cpu_firmware_throttling")
+        .expect("recurring Event 37 must emit finding without BSODs");
+    assert!(throttle.advice_only);
+    assert!(!throttle.is_selected);
+    assert!(!throttle.requires_reboot);
+    assert_eq!(throttle.severity, Severity::Warning);
+    assert!(throttle.title.contains("3 episodes"), "{}", throttle.title);
+    assert!(
+        throttle
+            .description
+            .contains("Reinstalling Windows will not solve"),
+        "{}",
+        throttle.description
+    );
+    assert!(
+        throttle
+            .fix_steps
+            .iter()
+            .any(|s| s.contains("BIOS/UEFI") || s.contains("cooling"))
+    );
+}
+
+#[tokio::test]
+async fn cpu_event_37_query_failure_is_recorded_as_not_checked() {
+    let dir = TempDir::new("cpu_37_failed");
+    let mock = MockCommandRunner::new();
+    mock.add_response("EventID=37", CmdOutput::failed(5, "Access is denied."));
+    empty_event_response(&mock);
+
+    let module = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    );
+    let issues = module.scan(None).await.unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(module.not_checked(), [CPU_THROTTLE_NOT_CHECKED]);
+}
+
+#[test]
+fn parse_proc_throttle_max_distinguishes_ac_from_dc_in_any_language() {
+    // Real German Windows 11 layout with AC=80%, DC=50%.
+    let de = powercfg_de(80, 50);
+    assert_eq!(
+        parse_proc_throttle_max(&de),
+        Some(ProcThrottleMax {
+            ac_percent: 80,
+            dc_percent: 50,
+        })
+    );
+
+    // English layout with AC=100%, DC=60%.
+    let en = "\
+Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n\
+  GUID Alias: SCHEME_BALANCED\r\n\
+  Subgroup GUID: 54533251-82be-4824-96c1-47b60b740d00  (Processor power management)\r\n\
+    GUID Alias: SUB_PROCESSOR\r\n\
+    Power Setting GUID: bc5038f7-23e0-4960-96da-33abaf5935ec  (Maximum processor state)\r\n\
+      GUID Alias: PROCTHROTTLEMAX\r\n\
+      Minimum Possible Setting: 0x00000000\r\n\
+      Maximum Possible Setting: 0x00000064\r\n\
+      Possible Settings increment: 0x00000001\r\n\
+      Possible Settings units: %\r\n\
+    Current AC Power Setting Index: 0x00000064\r\n\
+    Current DC Power Setting Index: 0x0000003c\r\n";
+    assert_eq!(
+        parse_proc_throttle_max(en),
+        Some(ProcThrottleMax {
+            ac_percent: 100,
+            dc_percent: 60,
+        })
+    );
+
+    // Rejects garbage, missing setting GUID, or out-of-range percentage (>100).
+    assert_eq!(parse_proc_throttle_max(""), None);
+    assert_eq!(parse_proc_throttle_max("Invalid Parameters"), None);
+    assert_eq!(parse_proc_throttle_max(&powercfg_de(101, 100)), None);
+}
+
+#[tokio::test]
+async fn dc_below_100_with_ac_at_100_must_not_trigger_a_finding() {
+    let dir = TempDir::new("cpu_dc_only_capped");
+    let mock = MockCommandRunner::new();
+    mock.add_response("powercfg.exe", CmdOutput::ok(powercfg_de(100, 50)));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+
+    let module = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    );
+    let issues = module.scan(None).await.unwrap();
+    assert!(
+        !issues.iter().any(|i| i.id == "crash_cpu_ac_throttle_limit"),
+        "battery (DC) cap must never trigger an AC throttle finding: {issues:?}"
+    );
+    assert!(module.not_checked().is_empty());
+}
+
+#[tokio::test]
+async fn ac_procthrottlemax_below_100_emits_unselected_medium_risk_finding() {
+    let dir = TempDir::new("cpu_ac_capped");
+    let mock = MockCommandRunner::new();
+    mock.add_response("powercfg.exe", CmdOutput::ok(powercfg_de(80, 100)));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+
+    let issues = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    )
+    .scan(None)
+    .await
+    .unwrap();
+
+    let cap = issues
+        .iter()
+        .find(|i| i.id == "crash_cpu_ac_throttle_limit")
+        .expect("AC cap < 100% must emit finding");
+    assert_eq!(cap.severity, Severity::Warning);
+    assert_eq!(cap.risk_score, RiskScore::Medium);
+    assert!(
+        !cap.is_selected,
+        "manual laptop thermal caps may be intentional"
+    );
+    assert!(!cap.advice_only);
+    assert!(!cap.requires_reboot);
+    assert!(cap.title.contains("80%"), "{}", cap.title);
+    assert!(cap.technical_details.contains("Current AC limit: 80%"));
+}
+
+#[tokio::test]
+async fn powercfg_failure_is_recorded_as_not_checked() {
+    let dir = TempDir::new("cpu_powercfg_failed");
+    let mock = MockCommandRunner::new();
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "powercfg.exe",
+        CmdOutput::failed(1, "Unable to perform operation."),
+    );
+
+    let module = CrashAnalysisModule::with_runner_and_dump_dir(
+        ModuleConfig::default(),
+        Arc::new(mock),
+        dir.path(),
+    );
+    let issues = module.scan(None).await.unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(module.not_checked(), [CPU_POWER_LIMIT_NOT_CHECKED]);
+}
+
+#[tokio::test]
+async fn cpu_ac_throttle_limit_repair_sets_activates_and_verifies_read_back() {
+    // Happy path: pre-read 80%, set 100, activate, read-back 100%.
+    let mock = MockCommandRunner::new();
+    mock.add_response("/query SCHEME_CURRENT", CmdOutput::ok(powercfg_de(80, 60)));
+    mock.add_response("/setacvalueindex SCHEME_CURRENT", CmdOutput::ok(""));
+    mock.add_response("/setactive SCHEME_CURRENT", CmdOutput::ok(""));
+    mock.add_response_after(
+        "/setactive SCHEME_CURRENT",
+        "/query SCHEME_CURRENT",
+        CmdOutput::ok(powercfg_de(100, 60)),
+    );
+    let module = CrashAnalysisModule::with_runner(ModuleConfig::default(), Arc::new(mock.clone()));
+    let msg = module
+        .fix("crash_cpu_ac_throttle_limit", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("from 80% to 100%"), "{msg}");
+    assert!(msg.contains("verified"), "{msg}");
+    let cmds = mock.executed();
+    assert!(
+        cmds.iter().any(|c| c
+            == "powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100"),
+        "{cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|c| c == "powercfg.exe /setactive SCHEME_CURRENT"),
+        "{cmds:?}"
+    );
+
+    // Read-back still shows 80% -> Err.
+    let mock = MockCommandRunner::new();
+    mock.add_response("/query SCHEME_CURRENT", CmdOutput::ok(powercfg_de(80, 60)));
+    mock.add_response("/setacvalueindex SCHEME_CURRENT", CmdOutput::ok(""));
+    mock.add_response("/setactive SCHEME_CURRENT", CmdOutput::ok(""));
+    let module = CrashAnalysisModule::with_runner(ModuleConfig::default(), Arc::new(mock));
+    let err = module
+        .fix("crash_cpu_ac_throttle_limit", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("still reads back as 80%"), "{err}");
+
+    // Read-back fails -> Err.
+    let mock = MockCommandRunner::new();
+    mock.add_response("/setacvalueindex SCHEME_CURRENT", CmdOutput::ok(""));
+    mock.add_response("/setactive SCHEME_CURRENT", CmdOutput::ok(""));
+    mock.add_response(
+        "/query SCHEME_CURRENT",
+        CmdOutput::failed(1, "Access denied"),
+    );
+    let module = CrashAnalysisModule::with_runner(ModuleConfig::default(), Arc::new(mock));
+    let err = module
+        .fix("crash_cpu_ac_throttle_limit", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be verified"), "{err}");
+
+    // /setacvalueindex fails -> Err, does not call /setactive.
+    let mock = MockCommandRunner::new();
+    mock.add_response("/query SCHEME_CURRENT", CmdOutput::ok(powercfg_de(80, 60)));
+    mock.add_response(
+        "/setacvalueindex SCHEME_CURRENT",
+        CmdOutput::failed(5, "Access denied"),
+    );
+    let module = CrashAnalysisModule::with_runner(ModuleConfig::default(), Arc::new(mock.clone()));
+    let err = module
+        .fix("crash_cpu_ac_throttle_limit", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("/setacvalueindex failed"), "{err}");
+    assert!(
+        !mock.executed().iter().any(|c| c.contains("/setactive")),
+        "{:?}",
+        mock.executed()
+    );
 }
