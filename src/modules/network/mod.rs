@@ -1,5 +1,7 @@
 mod adapters;
 mod dns;
+mod ncsi;
+mod nrpt;
 mod proxy;
 mod winsock;
 
@@ -8,7 +10,12 @@ mod tests;
 
 pub use adapters::{AdapterIpv4, PhysicalAdapter, parse_adapters, parse_physical_adapters};
 pub use dns::{dns_probe_resolved, server_timed_out, static_dns_servers};
-pub use proxy::{ProxyProbe, WinHttpProxy, proxy_endpoints, proxy_is_on_this_pc, winhttp_proxy};
+pub use ncsi::ncsi_probing_disabled;
+pub use nrpt::{NrptRule, NrptServersKind, parse_nrpt_rules};
+pub use proxy::{
+    ProxyProbe, WinHttpProxy, pac_url_endpoint, pac_url_is_on_this_pc, proxy_endpoints,
+    proxy_is_on_this_pc, winhttp_proxy,
+};
 pub use winsock::{WinsockProvider, provider_is_missing, winsock_catalog_providers};
 
 use adapters::{
@@ -19,7 +26,12 @@ use dns::{
     DNS_PROBE_NAMES, DnsProbe, TCPIP_INTERFACES_KEY, dns_probe_failure, dns_probe_said_no,
     dns_probe_script, reset_dns_script, server_probe_script,
 };
-use proxy::{INTERNET_SETTINGS_KEY, WINHTTP_KEY, real_proxy_probe};
+use ncsi::{NCSI_ACTIVE_PROBING_VALUE, NCSI_INTERNET_KEY};
+use nrpt::{NRPT_KEY, find_nrpt_rule_for_issue, is_safe_subkey_name, nrpt_issue_id};
+use proxy::{
+    INTERNET_SETTINGS_KEY, UserInternetSettings, WINHTTP_KEY, parse_user_internet_settings,
+    real_proxy_probe,
+};
 use winsock::WINSOCK_CATALOG;
 
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
@@ -53,11 +65,15 @@ const ADAPTERS_NOT_CHECKED: &str =
     "The network adapters were not checked: Windows did not list them.";
 const DNS_SERVERS_NOT_CHECKED: &str =
     "The adapters' DNS servers were not checked: their settings could not be read.";
+const NRPT_NOT_CHECKED: &str =
+    "DNS policy rules (NRPT) were not checked: their settings could not be read.";
 const RESOLVER_NOT_CHECKED: &str =
     "Whether names resolve (DNS) was not checked: the test could not be started.";
 const PROXY_NOT_CHECKED: &str = "The proxy was not checked: its settings could not be read.";
 const WINHTTP_NOT_CHECKED: &str =
     "The system proxy (WinHTTP) was not checked: its settings could not be read.";
+const NCSI_NOT_CHECKED: &str =
+    "Windows internet connectivity probing (NCSI) was not checked: its setting could not be read.";
 const WINSOCK_NOT_CHECKED: &str = "The Winsock catalog was not checked: it could not be read.";
 
 impl Default for NetworkModule {
@@ -109,19 +125,264 @@ impl NetworkModule {
         )
     }
 
-    /// The proxy this user's connections go through (Settings > Network &
-    /// internet > Proxy), or `None` when it is switched off.
-    async fn configured_user_proxy(&self) -> Result<Option<String>, String> {
+    /// Both manual proxy (`ProxyEnable`/`ProxyServer`) and automatic setup
+    /// script (`AutoConfigURL`) read from [`INTERNET_SETTINGS_KEY`] in one query.
+    async fn configured_internet_settings(&self) -> Result<UserInternetSettings, String> {
         let keys = crate::utils::registry::query(&*self.runner, INTERNET_SETTINGS_KEY, false)
             .await?
             .unwrap_or_default();
-        let enabled = crate::utils::registry::find(&keys, INTERNET_SETTINGS_KEY, "ProxyEnable")
-            .and_then(|v| v.number())
-            == Some(1);
-        let server = crate::utils::registry::find(&keys, INTERNET_SETTINGS_KEY, "ProxyServer")
-            .map(|v| v.data.trim().to_string())
-            .filter(|s| !s.is_empty());
-        Ok(server.filter(|_| enabled))
+        Ok(parse_user_internet_settings(&keys))
+    }
+
+    /// The proxy this user's connections go through (Settings > Network &
+    /// internet > Proxy), or `None` when it is switched off.
+    async fn configured_user_proxy(&self) -> Result<Option<String>, String> {
+        Ok(self.configured_internet_settings().await?.proxy_server)
+    }
+
+    /// The automatic proxy configuration script (`AutoConfigURL`), or `None`
+    /// when unset or empty.
+    async fn configured_autoconfig_url(&self) -> Result<Option<String>, String> {
+        Ok(self.configured_internet_settings().await?.auto_config_url)
+    }
+
+    /// Probe one `host:port` endpoint via `self.proxy_probe`.
+    async fn probe_endpoint(&self, endpoint: &str) -> Result<(), String> {
+        let probe = self.proxy_probe.clone();
+        let target = endpoint.to_string();
+        tokio::task::spawn_blocking(move || probe(&target))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    }
+
+    /// Remove `AutoConfigURL` after backing up [`INTERNET_SETTINGS_KEY`], then
+    /// read it back to confirm it stayed removed. Leaves `ProxyEnable` and
+    /// `ProxyServer` untouched.
+    async fn fix_autoconfig_url(&self) -> Result<String, String> {
+        let Some(url) = self.configured_autoconfig_url().await? else {
+            return Ok("No automatic proxy script (AutoConfigURL) is configured.".to_string());
+        };
+        if self.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_key_with(
+                    &*self.runner,
+                    INTERNET_SETTINGS_KEY,
+                    &format!("Before removing the automatic proxy script '{url}'"),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of '{INTERNET_SETTINGS_KEY}' failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+        let out = self
+            .runner
+            .run(
+                "reg.exe",
+                &["delete", INTERNET_SETTINGS_KEY, "/v", "AutoConfigURL", "/f"],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "AutoConfigURL could not be removed (reg delete exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        match self.configured_autoconfig_url().await? {
+            None => Ok(format!(
+                "The automatic proxy script (AutoConfigURL) '{url}' was removed. To restore it, re-enter it under Settings > Network & internet > Proxy > Use setup script."
+            )),
+            Some(still) => Err(format!(
+                "AutoConfigURL is still set to '{still}' after removal. A group policy or the program that set it is putting it back."
+            )),
+        }
+    }
+
+    /// All local NRPT rules under [`NRPT_KEY`]; empty when the key is absent.
+    async fn nrpt_rules(&self) -> Result<Vec<NrptRule>, String> {
+        let keys = registry::query(&*self.runner, NRPT_KEY, true)
+            .await?
+            .unwrap_or_default();
+        Ok(parse_nrpt_rules(&keys))
+    }
+
+    /// Probe every DNS server listed by an NRPT rule; returns `Some(log)` only
+    /// when every server timed out (`ERROR_TIMEOUT`).
+    async fn nrpt_servers_all_dead(&self, servers: &[String]) -> Option<Vec<String>> {
+        if servers.is_empty() {
+            return None;
+        }
+        let mut log = Vec::new();
+        for server in servers {
+            match self
+                .runner
+                .run_powershell(&server_probe_script(server), Duration::from_secs(20))
+                .await
+            {
+                Ok(out) if server_timed_out(&out) => {
+                    log.push(format!("{server}: {}", dns_probe_failure(&out)))
+                }
+                _ => return None,
+            }
+        }
+        Some(log)
+    }
+
+    /// Remove a blocking/orphaned catch-all NRPT rule subkey after backing it
+    /// up, flush the DNS cache, and read back [`NRPT_KEY`] to verify removal.
+    async fn fix_nrpt_rule(&self, issue_id: &str) -> Result<String, String> {
+        let rules = self.nrpt_rules().await?;
+        let Some(rule) = find_nrpt_rule_for_issue(rules, issue_id) else {
+            return Ok("The DNS policy (NRPT) rule is already removed.".to_string());
+        };
+        let Some(kind) = rule.catch_all_generic_dns() else {
+            return Ok(format!(
+                "The NRPT rule '{}' is no longer a catch-all generic DNS rule - nothing was changed.",
+                rule.subkey_name
+            ));
+        };
+        // If the rule names concrete DNS servers (not an explicit blackhole)
+        // and the resolver now works (e.g. the user reconnected their VPN
+        // between scan and repair), leave the working configuration alone.
+        if !matches!(kind, NrptServersKind::Blackhole) && self.resolver_works().await.0 {
+            return Ok(format!(
+                "Names resolve with the NRPT rule '{}' ({}) - nothing was changed.",
+                rule.subkey_name,
+                rule.generic_dns_servers.join(", ")
+            ));
+        }
+        if !is_safe_subkey_name(&rule.subkey_name) {
+            return Err(format!(
+                "Refusing to remove NRPT rule with unsafe subkey name '{}'.",
+                rule.subkey_name
+            ));
+        }
+        let key = rule.registry_path();
+        if self.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_key_with(
+                    &*self.runner,
+                    &key,
+                    &format!(
+                        "Before removing the blocking NRPT DNS policy rule '{}'",
+                        rule.subkey_name
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+        let out = self
+            .runner
+            .run("reg.exe", &["delete", &key, "/f"], Duration::from_secs(10))
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "The NRPT rule '{}' could not be removed (reg delete exit code {:?}): {}",
+                rule.subkey_name,
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        // Best-effort DNS cache flush so Dnscache drops cached negative lookups.
+        let _ = self
+            .runner
+            .run("ipconfig.exe", &["/flushdns"], Duration::from_secs(8))
+            .await;
+
+        let after = self.nrpt_rules().await?;
+        if after
+            .iter()
+            .any(|r| r.subkey_name.eq_ignore_ascii_case(&rule.subkey_name))
+        {
+            return Err(format!(
+                "The NRPT rule '{}' is still present after removal. A VPN client or group policy is putting it back.",
+                rule.subkey_name
+            ));
+        }
+        let backup_note = if self.auto_backup_registry {
+            " A registry backup was saved beforehand."
+        } else {
+            ""
+        };
+        Ok(format!(
+            "Removed the blocking NRPT DNS policy rule '{}' and flushed the DNS cache.{backup_note}",
+            rule.subkey_name
+        ))
+    }
+
+    /// Read `EnableActiveProbing` under [`NCSI_INTERNET_KEY`].
+    async fn configured_ncsi_probing(&self) -> Result<Option<registry::RegValue>, String> {
+        registry::query_value(&*self.runner, NCSI_INTERNET_KEY, NCSI_ACTIVE_PROBING_VALUE).await
+    }
+
+    /// Re-enable NCSI active internet probing (`EnableActiveProbing = 1`)
+    /// after backing up the value, then read it back.
+    async fn fix_ncsi_probing(&self) -> Result<String, String> {
+        let current = self.configured_ncsi_probing().await?;
+        if !ncsi_probing_disabled(current.as_ref()) {
+            return Ok(
+                "Windows internet connectivity probing (NCSI) is already enabled.".to_string(),
+            );
+        }
+        if self.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_value_with(
+                    &*self.runner,
+                    NCSI_INTERNET_KEY,
+                    NCSI_ACTIVE_PROBING_VALUE,
+                    "Before re-enabling NCSI active internet probing (EnableActiveProbing = 1)",
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of '{NCSI_INTERNET_KEY}\\{NCSI_ACTIVE_PROBING_VALUE}' failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
+        let out = self
+            .runner
+            .run(
+                "reg.exe",
+                &[
+                    "add",
+                    NCSI_INTERNET_KEY,
+                    "/v",
+                    NCSI_ACTIVE_PROBING_VALUE,
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "1",
+                    "/f",
+                ],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "EnableActiveProbing could not be set to 1 (reg add exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        let after = self.configured_ncsi_probing().await?;
+        if after.as_ref().and_then(|v| v.number()) == Some(1) {
+            Ok(
+                "Windows internet connectivity probing (NCSI) is enabled again (EnableActiveProbing = 1). The taskbar status and Store, Office, or OneDrive connectivity update on the next network check or after reconnecting."
+                    .to_string(),
+            )
+        } else {
+            Err(
+                "EnableActiveProbing did not stay set to 1 after the change. A group policy or privacy tool is reverting it."
+                    .to_string(),
+            )
+        }
     }
 
     /// Switch the user's proxy off, then read the setting back. The proxy's
@@ -185,12 +446,7 @@ impl NetworkModule {
     async fn proxy_answers(&self, server: &str) -> Result<(), Vec<String>> {
         let mut log = Vec::new();
         for endpoint in proxy_endpoints(server) {
-            let probe = self.proxy_probe.clone();
-            let target = endpoint.clone();
-            let result = tokio::task::spawn_blocking(move || probe(&target))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            match result {
+            match self.probe_endpoint(&endpoint).await {
                 Ok(()) => return Ok(()),
                 Err(why) => log.push(format!("{endpoint}: {why}")),
             }
@@ -554,7 +810,7 @@ impl DiagnosticModule for NetworkModule {
     }
 
     fn description(&self) -> &'static str {
-        "Checks DHCP addresses, DNS resolution, the Winsock catalog, the TCP/IP stack and broken proxy configurations"
+        "Checks DHCP addresses, DNS resolution, NRPT rules, NCSI probing, the Winsock catalog, the TCP/IP stack and broken proxy/PAC configurations"
     }
 
     fn icon(&self) -> &'static str {
@@ -795,6 +1051,176 @@ impl DiagnosticModule for NetworkModule {
             }
         }
 
+        // NRPT (Name Resolution Policy Table) rules under Dnscache.
+        // Orphaned VPN killswitch rules leave a catch-all `.` rule whose
+        // GenericDNSServers are empty, unspecified (0.0.0.0 / ::), dead
+        // loopback, or unreachable tunnel IPs.
+        //
+        // To avoid false positives on corporate split-DNS, DirectAccess, or
+        // active VPNs:
+        // - Domain-specific rules (anything other than catch-all `.`),
+        //   DirectAccess rules (`ConfigOptions & 0x2`), and rules without
+        //   `GenericDNSServers` enabled (`ConfigOptions & 0x8`) are ignored.
+        // - Loopback / remote servers are never flagged while names resolve.
+        // - Remote (non-loopback) servers are only judged when `ip_reachable`
+        //   is true and every server times out.
+        // - `is_selected` is `true` ONLY when DNS is actively failing while IP
+        //   traffic works (`ip_reachable == Some(true)`), which rules out an
+        //   active full-lockdown VPN killswitch (WFP also blocks IP). When IP
+        //   is unreachable or DNS still works, findings start unselected
+        //   (`is_selected = false`) so an intentional VPN lockdown or custom
+        //   setup is never silently removed.
+        let mut dead_nrpt = false;
+        send_progress(
+            &progress_tx,
+            self.id(),
+            30,
+            "Checking DNS policy rules (NRPT)...",
+            Some("reg query of Dnscache\\Parameters\\DnsPolicyConfig..."),
+        )
+        .await;
+        match self.nrpt_rules().await {
+            Ok(rules) => {
+                for rule in rules {
+                    let Some(kind) = rule.catch_all_generic_dns() else {
+                        continue;
+                    };
+                    let (reason, probe_lines, active_blockade) = match &kind {
+                        NrptServersKind::Blackhole => {
+                            let detail = match rule.raw_generic_dns_servers.as_deref() {
+                                None | Some("") => {
+                                    "GenericDNSServers is empty while ConfigOptions enables generic DNS redirection."
+                                        .to_string()
+                                }
+                                Some(raw) => format!(
+                                    "GenericDNSServers ('{raw}') contains no routable DNS server address."
+                                ),
+                            };
+                            let active = resolver == Some(false) && ip_reachable == Some(true);
+                            (detail, Vec::new(), active)
+                        }
+                        NrptServersKind::Loopback(servers) => {
+                            if resolver != Some(false) {
+                                continue;
+                            }
+                            let Some(log) = self.nrpt_servers_all_dead(servers).await else {
+                                continue;
+                            };
+                            let active = ip_reachable == Some(true);
+                            (
+                                format!(
+                                    "All loopback DNS servers on this rule timed out ({}).",
+                                    servers.join(", ")
+                                ),
+                                log,
+                                active,
+                            )
+                        }
+                        NrptServersKind::Remote(servers) => {
+                            if resolver != Some(false) || ip_reachable != Some(true) {
+                                continue;
+                            }
+                            let Some(log) = self.nrpt_servers_all_dead(servers).await else {
+                                continue;
+                            };
+                            (
+                                format!(
+                                    "All DNS servers on this rule timed out while IP connectivity works ({}).",
+                                    servers.join(", ")
+                                ),
+                                log,
+                                true,
+                            )
+                        }
+                    };
+
+                    if active_blockade {
+                        dead_nrpt = true;
+                    }
+                    let (severity, is_selected) = if active_blockade {
+                        (Severity::Critical, true)
+                    } else {
+                        (Severity::Warning, false)
+                    };
+                    let key_path = rule.registry_path();
+                    let label = rule
+                        .comment
+                        .as_deref()
+                        .map(|c| format!("{} ({c})", rule.subkey_name))
+                        .unwrap_or_else(|| rule.subkey_name.clone());
+                    let servers_display = rule
+                        .raw_generic_dns_servers
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("(empty)");
+                    let mut details = vec![
+                        key_path.clone(),
+                        format!("Name: {}", rule.namespaces.join(", ")),
+                        format!("ConfigOptions: 0x{:x}", rule.config_options),
+                        format!("GenericDNSServers: {servers_display}"),
+                    ];
+                    if let Some(comment) = &rule.comment {
+                        details.push(format!("Comment: {comment}"));
+                    }
+                    details.push(reason.clone());
+                    details.extend(probe_lines);
+                    if ip_reachable == Some(true) {
+                        details.push("ping 1.1.1.1 succeeded".to_string());
+                    }
+
+                    let recommended_fix = if self.auto_backup_registry {
+                        "Remove the orphaned NRPT DNS policy rule (after a registry backup) and flush the DNS cache"
+                    } else {
+                        "Remove the orphaned NRPT DNS policy rule and flush the DNS cache"
+                    };
+                    let mut steps = Vec::new();
+                    if self.auto_backup_registry {
+                        steps.push(format!("Back up {key_path}"));
+                    }
+                    steps.push(format!("Delete {key_path}"));
+                    steps.push("Run ipconfig /flushdns".to_string());
+                    steps.push("Check that the NRPT rule is removed".to_string());
+
+                    let description = if active_blockade {
+                        format!(
+                            "A catch-all Windows DNS policy rule (NRPT) intercepts every domain lookup and sends it to a dead or blackhole DNS address, blocking websites even though IP connectivity works. {reason} Uninstalled or crashed VPN clients often leave such killswitch rules behind. If you intentionally use a corporate or VPN DNS policy, review before removing."
+                        )
+                    } else {
+                        format!(
+                            "A catch-all Windows DNS policy rule (NRPT) points all domain lookups at a blackhole or unresponsive local DNS address. {reason} This is commonly left behind by a VPN killswitch, or may belong to an intentional VPN lockdown mode — left unselected so you can confirm before removing."
+                        )
+                    };
+
+                    let mut issue = Issue::new(
+                        nrpt_issue_id(&rule),
+                        self.id(),
+                        format!("Blocking DNS policy rule (NRPT): {label}"),
+                        "Network & DNS",
+                        severity,
+                        RiskScore::Medium,
+                        description,
+                        details.join("\n"),
+                        recommended_fix,
+                        steps,
+                    )
+                    .with_benefit(RepairBenefit::Internet);
+                    issue.is_selected = is_selected;
+                    issues.push(issue);
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(NRPT_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    35,
+                    "DNS policy rules (NRPT) could not be read",
+                    Some(&err),
+                )
+                .await;
+            }
+        }
+
         if resolver.is_none() {
             // Nobody asked the resolver, so there is no verdict on it.
             self.not_checked.push(RESOLVER_NOT_CHECKED);
@@ -810,9 +1236,10 @@ impl DiagnosticModule for NetworkModule {
             let ip_reachable = ip_reachable == Some(true);
             let evidence = probe_log.join("\n");
 
-            if ip_reachable && dead_static_dns {
-                // Flushing the cache cannot bring a dead server back; the
-                // finding above names it and its repair.
+            if ip_reachable && (dead_static_dns || dead_nrpt) {
+                // Flushing the cache cannot bring a dead server back or remove
+                // a blocking NRPT rule; the finding above names the real fault
+                // and its repair.
             } else if ip_reachable {
                 issues.push(
                     Issue::new(
@@ -872,14 +1299,15 @@ impl DiagnosticModule for NetworkModule {
             .await;
         }
 
-        // 3. The proxy set for this user. A company or school proxy that
-        // answers is how that network works, so only a dead one is a finding.
+        // 3. The proxy and automatic setup script (PAC / AutoConfigURL) set for
+        // this user. A company or school proxy that answers is how that network
+        // works, so only a dead one is a finding.
         send_progress(
             &progress_tx,
             self.id(),
             65,
             "Checking the proxy settings...",
-            Some("Internet Settings: ProxyEnable / ProxyServer..."),
+            Some("Internet Settings: ProxyEnable / ProxyServer / AutoConfigURL..."),
         )
         .await;
 
@@ -891,64 +1319,119 @@ impl DiagnosticModule for NetworkModule {
         let offline = resolver == Some(false) && ip_reachable == Some(false);
         let not_judged = |server: &str| offline && !proxy_is_on_this_pc(server);
 
-        match self.configured_user_proxy().await {
-            Ok(Some(server)) => {
-                if not_judged(&server) {
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        70,
-                        "Proxy not judged",
-                        Some(&format!(
-                            "This PC reaches nothing at all, so whether the proxy {server} answers says nothing."
-                        )),
-                    )
-                    .await;
-                } else if let Err(log) = self.proxy_answers(&server).await {
-                    let recommended_fix = if self.auto_backup_registry {
-                        "Switch the proxy off (the address is kept, after a registry backup)"
-                    } else {
-                        "Switch the proxy off (the address is kept)"
-                    };
-                    let mut steps = Vec::new();
-                    if self.auto_backup_registry {
-                        steps.push(format!("Back up {INTERNET_SETTINGS_KEY}"));
+        match self.configured_internet_settings().await {
+            Ok(settings) => {
+                match settings.proxy_server {
+                    Some(server) => {
+                        if not_judged(&server) {
+                            send_progress(
+                                &progress_tx,
+                                self.id(),
+                                70,
+                                "Proxy not judged",
+                                Some(&format!(
+                                    "This PC reaches nothing at all, so whether the proxy {server} answers says nothing."
+                                )),
+                            )
+                            .await;
+                        } else if let Err(log) = self.proxy_answers(&server).await {
+                            let recommended_fix = if self.auto_backup_registry {
+                                "Switch the proxy off (the address is kept, after a registry backup)"
+                            } else {
+                                "Switch the proxy off (the address is kept)"
+                            };
+                            let mut steps = Vec::new();
+                            if self.auto_backup_registry {
+                                steps.push(format!("Back up {INTERNET_SETTINGS_KEY}"));
+                            }
+                            steps.push(format!(
+                                "Set ProxyEnable to 0 under {INTERNET_SETTINGS_KEY}"
+                            ));
+                            steps.push("Check that the proxy is switched off".to_string());
+                            issues.push(
+                                Issue::new(
+                                    "net_proxy_active",
+                                    self.id(),
+                                    format!("The proxy set for this user does not answer: {server}"),
+                                    "Network & DNS",
+                                    Severity::Warning,
+                                    RiskScore::Low,
+                                    format!(
+                                        "Browsers and most programs connect through the proxy {server}, and nothing answers there, so their connections fail. VPN clients and debugging tools leave such a setting behind. If this PC is managed by a company or school, ask its IT first."
+                                    ),
+                                    format!(
+                                        "{INTERNET_SETTINGS_KEY}\nProxyEnable: 1\nProxyServer: {server}\n{}",
+                                        log.join("\n")
+                                    ),
+                                    recommended_fix,
+                                    steps,
+                                )
+                                .with_benefit(RepairBenefit::Internet),
+                            );
+                        }
                     }
-                    steps.push(format!(
-                        "Set ProxyEnable to 0 under {INTERNET_SETTINGS_KEY}"
-                    ));
-                    steps.push("Check that the proxy is switched off".to_string());
-                    issues.push(
-                        Issue::new(
-                            "net_proxy_active",
+                    None if settings.auto_config_url.is_none() => {
+                        send_progress(
+                            &progress_tx,
                             self.id(),
-                            format!("The proxy set for this user does not answer: {server}"),
-                            "Network & DNS",
-                            Severity::Warning,
-                            RiskScore::Low,
-                            format!(
-                                "Browsers and most programs connect through the proxy {server}, and nothing answers there, so their connections fail. VPN clients and debugging tools leave such a setting behind. If this PC is managed by a company or school, ask its IT first."
-                            ),
-                            format!(
-                                "{INTERNET_SETTINGS_KEY}\nProxyEnable: 1\nProxyServer: {server}\n{}",
-                                log.join("\n")
-                            ),
-                            recommended_fix,
-                            steps,
+                            70,
+                            "No proxy set",
+                            Some("Connections go out directly."),
                         )
-                        .with_benefit(RepairBenefit::Internet),
-                    );
+                        .await;
+                    }
+                    None => {}
                 }
-            }
-            Ok(None) => {
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    70,
-                    "No proxy set",
-                    Some("Connections go out directly."),
-                )
-                .await;
+
+                if let Some(url) = settings.auto_config_url
+                    && let Some(endpoint) = pac_url_endpoint(&url)
+                {
+                    if offline && !pac_url_is_on_this_pc(&url) {
+                        send_progress(
+                            &progress_tx,
+                            self.id(),
+                            72,
+                            "PAC proxy not judged",
+                            Some(&format!(
+                                "This PC reaches nothing at all, so whether the PAC script server {url} answers says nothing."
+                            )),
+                        )
+                        .await;
+                    } else if let Err(why) = self.probe_endpoint(&endpoint).await {
+                        let recommended_fix = if self.auto_backup_registry {
+                            "Remove the unreachable AutoConfigURL (PAC) setting (after a registry backup)"
+                        } else {
+                            "Remove the unreachable AutoConfigURL (PAC) setting"
+                        };
+                        let mut steps = Vec::new();
+                        if self.auto_backup_registry {
+                            steps.push(format!("Back up {INTERNET_SETTINGS_KEY}"));
+                        }
+                        steps.push(format!(
+                            "Delete AutoConfigURL under {INTERNET_SETTINGS_KEY}"
+                        ));
+                        steps.push("Check that AutoConfigURL is removed".to_string());
+                        issues.push(
+                            Issue::new(
+                                "net_autoconfig_url",
+                                self.id(),
+                                format!("The automatic proxy script (PAC) does not answer: {url}"),
+                                "Network & DNS",
+                                Severity::Warning,
+                                RiskScore::Low,
+                                format!(
+                                    "Windows and browsers try to fetch proxy rules from {url}, and nothing answers at {endpoint}, causing slow or failing connections. VPN clients, proxy tools, and former corporate networks often leave AutoConfigURL behind. If this PC is managed by a company or school, ask its IT first."
+                                ),
+                                format!(
+                                    "{INTERNET_SETTINGS_KEY}\nAutoConfigURL: {url}\n{endpoint}: {why}"
+                                ),
+                                recommended_fix,
+                                steps,
+                            )
+                            .with_benefit(RepairBenefit::Internet),
+                        );
+                    }
+                }
             }
             Err(err) => {
                 self.not_checked.push(PROXY_NOT_CHECKED);
@@ -1026,7 +1509,68 @@ impl DiagnosticModule for NetworkModule {
             }
         }
 
-        // 5. Winsock Catalog
+        // 5. NCSI active internet connectivity probing (`EnableActiveProbing`).
+        // Windows defaults to active (1) when the value is absent; only an
+        // explicit `0` disables probing and causes false "No internet" status
+        // in the taskbar, Microsoft Store, Office, and OneDrive.
+        send_progress(
+            &progress_tx,
+            self.id(),
+            80,
+            "Checking Windows connectivity status probing (NCSI)...",
+            Some("NlaSvc\\Parameters\\Internet\\EnableActiveProbing..."),
+        )
+        .await;
+        match self.configured_ncsi_probing().await {
+            Ok(value) if ncsi_probing_disabled(value.as_ref()) => {
+                let recommended_fix = if self.auto_backup_registry {
+                    "Re-enable NCSI active internet probing (after a registry backup)"
+                } else {
+                    "Re-enable NCSI active internet probing"
+                };
+                let mut steps = Vec::new();
+                if self.auto_backup_registry {
+                    steps.push(format!(
+                        "Back up {NCSI_INTERNET_KEY}\\{NCSI_ACTIVE_PROBING_VALUE}"
+                    ));
+                }
+                steps.push(format!(
+                    "Set {NCSI_ACTIVE_PROBING_VALUE} to 1 under {NCSI_INTERNET_KEY}"
+                ));
+                steps.push("Check that EnableActiveProbing reads back as 1".to_string());
+                issues.push(
+                    Issue::new(
+                        "net_ncsi_probing_disabled",
+                        self.id(),
+                        "Windows internet connectivity check (NCSI) is disabled",
+                        "Network & DNS",
+                        Severity::Warning,
+                        RiskScore::Low,
+                        "EnableActiveProbing is set to 0, which prevents Windows' Network Connectivity Status Indicator (NCSI) from verifying internet access. Even when websites work normally, the taskbar can show 'No internet' and apps such as Microsoft Store, Office, and OneDrive may refuse to connect.",
+                        format!(
+                            "{NCSI_INTERNET_KEY}\\{NCSI_ACTIVE_PROBING_VALUE} = 0 (REG_DWORD; Windows default is 1)"
+                        ),
+                        recommended_fix,
+                        steps,
+                    )
+                    .with_benefit(RepairBenefit::Internet),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.not_checked.push(NCSI_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    82,
+                    "NCSI connectivity probing not checked",
+                    Some(&err),
+                )
+                .await;
+            }
+        }
+
+        // 6. Winsock Catalog
         send_progress(
             &progress_tx,
             self.id(),
@@ -1133,6 +1677,9 @@ impl DiagnosticModule for NetworkModule {
             id if id.starts_with("net_no_dhcp_") => self.fix_no_dhcp(id).await,
             id if id.starts_with("net_adapter_disabled_") => self.fix_adapter_off(id).await,
             id if id.starts_with("net_static_dns_dead_") => self.fix_dead_dns(id).await,
+            id if id.starts_with("net_nrpt_dead_") => self.fix_nrpt_rule(id).await,
+            "net_autoconfig_url" => self.fix_autoconfig_url().await,
+            "net_ncsi_probing_disabled" => self.fix_ncsi_probing().await,
             "net_winhttp_proxy_dead" => self.fix_winhttp_proxy().await,
             "net_dns_failure" => {
                 let _ = self
