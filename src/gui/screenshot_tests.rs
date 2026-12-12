@@ -19,6 +19,7 @@ fn rich_easy_result_app(theme: ThemePreference) -> App {
     app.config.theme = theme;
     app.scan.duration = Some(Duration::from_secs(38));
     app.scan.health_score = 62;
+    app.status_message = Some("Scan finished: 3 issues found (health: 62/100)".into());
 
     let mut dism = Issue::new(
         "sys_dism_corrupt",
