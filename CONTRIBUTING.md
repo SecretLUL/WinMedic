@@ -74,4 +74,4 @@ Set `--label documentation` **at PR creation** (adding it later will not stop
 running CI); it skips build/test jobs and fails if non-doc files changed.
 
 - **AI agents:** See [AGENTS.md](AGENTS.md).
-- **Releases:** See [.github/RELEASING.md](.github/RELEASING.md).
+- **Releases:** See [docs/RELEASING.md](docs/RELEASING.md).

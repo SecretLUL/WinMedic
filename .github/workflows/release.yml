@@ -53,9 +53,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # A release without docs/release-notes/<tag>.md used to go out with GitHub's
-  # commit list. Gemini writes the notes instead, from the commits and pull
-  # requests since the tag before (scripts/release-notes.ps1).
+  # Gemini writes the release notes from commits, merged pull requests since
+  # the previous tag, and earlier published GitHub releases as style examples
+  # (scripts/release-notes.ps1).
   #
   # Kept in a job of its own so the build below — with its write access and
   # every dependency's build script — never sees GEMINI_API_KEY.
@@ -99,12 +99,8 @@ jobs:
               $env:GITHUB_REF_NAME
             }
 
-            if (Test-Path "docs/release-notes/$tag.md") {
-              Write-Host "docs/release-notes/$tag.md exists, so nothing is written."
-              exit 0
-            }
             if (-not $env:GEMINI_API_KEY) {
-              Write-Host "::notice::No GEMINI_API_KEY secret, so Gemini writes no release notes. .github/RELEASING.md says how to set it up."
+              Write-Host "::notice::No GEMINI_API_KEY secret, so Gemini writes no release notes. docs/RELEASING.md says how to set it up."
               exit 0
             }
 
@@ -487,29 +483,22 @@ jobs:
           name: release-notes
           path: generated-notes
 
-      # Hand-written notes live at docs/release-notes/<tag>.md and always win.
-      # Without one, the notes are the ones the `notes` job had Gemini write,
-      # and when that did not work out, GitHub's generated commit list rather
-      # than a release with an empty body.
+      # Use the notes written by Gemini in the `notes` job; if unavailable or
+      # mismatched, fall back to GitHub's auto-generated commit list.
       - name: Resolve Release Notes
         id: notes
         shell: pwsh
         env:
           TAG: ${{ needs.build.outputs.tag }}
         run: |
-          $path = "docs/release-notes/$env:TAG.md"
           $written = 'generated-notes/release-notes.md'
-          if (Test-Path $path) {
-            Write-Host "Using release notes from $path"
-            "body_path=$path"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "generate=false"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } elseif ((Test-Path $written) -and (Select-String -Path $written -Pattern "^# WinMedic $([regex]::Escape($env:TAG))$" -Quiet)) {
+          if ((Test-Path $written) -and (Select-String -Path $written -Pattern "^# WinMedic $([regex]::Escape($env:TAG))$" -Quiet)) {
             # The title is the check that these notes are for this version.
             Write-Host "Using the release notes Gemini wrote"
             "body_path=$written" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "generate=false"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
-            Write-Host "No manual release notes found at $path, generating from commits"
+            Write-Host "No Gemini release notes available, generating from commits"
             "body_path="       | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "generate=true"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
@@ -563,7 +552,7 @@ jobs:
       # `main` is protected (pull requests only, five strict status checks), and
       # GITHUB_TOKEN is not allowed past that. RELEASE_TOKEN is: a fine-grained
       # PAT for this repository with Contents read and write, owned by the admin
-      # the ruleset lets bypass (.github/RELEASING.md). With it the bump lands on
+      # the ruleset lets bypass (docs/RELEASING.md). With it the bump lands on
       # the branch directly, so a release is one click. The build above has
       # already proved the bump — `cargo build --locked` fails on a Cargo.lock
       # that disagrees — and CI runs on the pushed commit like on any other.
@@ -693,7 +682,7 @@ jobs:
             $summary += ""
             $summary += "Until that is merged, a build from ``$env:BRANCH`` reports the previous version through CARGO_PKG_VERSION — the header, ``--version``, the HTML report and the update check all read it, so the tool will offer its own release as an available update."
             $summary += ""
-            $summary += "This run stays red once it is merged, as the record that the branch was not updated automatically; re-running it will not help, because ``Resolve version`` refuses a tag that already exists. **To avoid this next time,** set or renew the ``RELEASE_TOKEN`` secret; see ``.github/RELEASING.md``."
+            $summary += "This run stays red once it is merged, as the record that the branch was not updated automatically; re-running it will not help, because ``Resolve version`` refuses a tag that already exists. **To avoid this next time,** set or renew the ``RELEASE_TOKEN`` secret; see ``docs/RELEASING.md``."
           } else {
             Write-Host "::error::$env:BRANCH was not brought up to $env:TAG and no pull request carries the bump."
             $summary += "### The branch was not brought up to ``$env:TAG``"
@@ -706,7 +695,7 @@ jobs:
             $summary += ""
             $summary += "**To recover this release:** open a pull request from ``$head`` (it was pushed and still holds the bump), or run ``./scripts/set-version.ps1 $($env:TAG.TrimStart('v', 'V'))`` on a branch and merge that."
             $summary += ""
-            $summary += "**To stop it happening again:** set or renew the ``RELEASE_TOKEN`` secret; see ``.github/RELEASING.md``."
+            $summary += "**To stop it happening again:** set or renew the ``RELEASE_TOKEN`` secret; see ``docs/RELEASING.md``."
           }
 
           if ($env:GITHUB_STEP_SUMMARY) {
@@ -786,7 +775,7 @@ jobs:
           TAG: ${{ needs.release.outputs.tag }}
         run: |
           if (-not $env:VIRUSTOTAL_API_KEY) {
-            Write-Host "::notice::No VIRUSTOTAL_API_KEY secret, so this release was not scanned. .github/RELEASING.md says how to add one."
+            Write-Host "::notice::No VIRUSTOTAL_API_KEY secret, so this release was not scanned. docs/RELEASING.md says how to add one."
             exit 0
           }
           $name = "winmedic-$env:TAG.exe"
