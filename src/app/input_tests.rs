@@ -190,8 +190,12 @@ fn arrow_keys_and_hl_navigate_tabs_bios_style() {
     handle_key(&mut app, Key::Char('h'));
     assert_eq!(app.active_tab, 0);
 
-    // 'l' advances tab
+    // 'l' does NOT switch tabs (reserved for toggling the live log drawer).
     handle_key(&mut app, Key::Char('l'));
+    assert_eq!(app.active_tab, 0);
+
+    // Right arrow advances tab
+    handle_key(&mut app, Key::Right);
     assert_eq!(app.active_tab, 1);
 
     // Left arrow goes back

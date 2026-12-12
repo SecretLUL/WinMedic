@@ -382,6 +382,101 @@ component FluentScrollbar inherits Rectangle {
     }
 }
 
+// Non-interactive circular status glyph for findings that cannot be ticked for
+// automatic repair (Fixed, Restart needed, Manual / Advice only, Done). Uses
+// pure vector shapes (zero rotate/scale transforms) and occupies the same 26px
+// leading column as FluentCheckbox so finding titles stay vertically aligned.
+component FindingStateGlyph inherits Rectangle {
+    // 1 = Fixed, 2 = Restart, 3 = Manual / Advice only, 4 = Done
+    in property <int> row-mode: 3;
+
+    width: 26px;
+    background: Colors.transparent;
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: 1px;
+        background: root.row-mode == 1 || root.row-mode == 4
+            ? Theme.success-bg
+            : (root.row-mode == 2 ? Theme.caution-bg : Theme.subtle);
+        border-color: root.row-mode == 1 || root.row-mode == 4
+            ? Theme.success-border
+            : (root.row-mode == 2 ? Theme.caution-border : Theme.border);
+
+        // Fixed / Done: crisp green checkmark
+        if root.row-mode == 1 || root.row-mode == 4 : Path {
+            x: 4px;
+            y: 4px;
+            width: 10px;
+            height: 10px;
+            viewbox-width: 12;
+            viewbox-height: 12;
+            stroke: Theme.green;
+            stroke-width: 2px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            MoveTo { x: 2.0; y: 6.2; }
+            LineTo { x: 4.8; y: 9.0; }
+            LineTo { x: 10.2; y: 3.2; }
+        }
+
+        // Restart needed: compact amber refresh arc + arrowhead
+        if root.row-mode == 2 : Path {
+            x: 3px;
+            y: 3px;
+            width: 12px;
+            height: 12px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            stroke: Theme.amber;
+            stroke-width: 1.6px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            MoveTo { x: 12.8; y: 8.8; }
+            ArcTo {
+                radius-x: 4.8;
+                radius-y: 4.8;
+                x: 11.8;
+                y: 4.6;
+                large-arc: true;
+                sweep: true;
+            }
+            MoveTo { x: 9.0; y: 4.8; }
+            LineTo { x: 12.0; y: 4.8; }
+            LineTo { x: 12.0; y: 1.8; }
+        }
+
+        // Manual / Advice only: calm informational "i" glyph
+        if root.row-mode == 3 : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Colors.transparent;
+
+            Rectangle {
+                x: 8px;
+                y: 4px;
+                width: 2px;
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.muted;
+            }
+
+            Rectangle {
+                x: 8px;
+                y: 7.5px;
+                width: 2px;
+                height: 6px;
+                border-radius: 1px;
+                background: Theme.muted;
+            }
+        }
+    }
+}
+
 // Advanced mode Findings Master-Detail view (Windows 11 Fluent Petrol/Teal).
 export component FindingsView inherits Rectangle {
     in property <FindingsState> state;
@@ -770,6 +865,7 @@ export component FindingsView inherits Rectangle {
                                 accessible-action-default => { root.select-row(pos); }
 
                                 row-touch := TouchArea {
+                                    enabled: !Theme.modal-open;
                                     mouse-cursor: pointer;
                                     clicked => { root.select-row(pos); }
                                 }
@@ -792,20 +888,22 @@ export component FindingsView inherits Rectangle {
                                     padding-bottom: 6px;
                                     spacing: 10px;
 
-                                    // Selection checkbox (disabled/informative for non-fixable findings)
-                                    FluentCheckbox {
-                                        width: 20px;
+                                    // Interactive selection checkbox for auto-repairable findings,
+                                    // or a distinct circular status glyph for non-selectable rows.
+                                    if item.row-mode == 0 : FluentCheckbox {
+                                        width: 26px;
                                         horizontal-stretch: 0;
-                                        checked: item.row-mode == 0 ? item.is-selected : item.is-fixed;
-                                        enabled: item.row-mode == 0 && !root.state.selection-locked;
-                                        accessible-name: item.row-mode == 0
-                                            ? ("Select " + item.title + " for repair")
-                                            : (item.title + " cannot be toggled, " + item.status-badge);
+                                        checked: item.is-selected;
+                                        enabled: !root.state.selection-locked;
+                                        accessible-name: "Select " + item.title + " for repair";
                                         toggled(_) => {
-                                            if (item.row-mode == 0) {
-                                                root.toggle-issue(pos, item.issue-index);
-                                            }
+                                            root.toggle-issue(pos, item.issue-index);
                                         }
+                                    }
+
+                                    if item.row-mode != 0 : FindingStateGlyph {
+                                        horizontal-stretch: 0;
+                                        row-mode: item.row-mode;
                                     }
 
                                     // Title + subtle module/category metadata
@@ -1194,22 +1292,12 @@ export component FindingsView inherits Rectangle {
                                     alignment: start;
 
                                     FluentCheckbox {
-                                        width: 20px;
-                                        horizontal-stretch: 0;
+                                        horizontal-stretch: 1;
                                         checked: item.is-selected;
                                         enabled: !root.state.selection-locked;
+                                        label: item.is-selected ? "Selected for repair" : "Not selected for repair";
                                         accessible-name: "Toggle repair selection for " + item.title;
                                         toggled(_) => { root.toggle-issue(pos, item.issue-index); }
-                                    }
-
-                                    Text {
-                                        text: item.is-selected ? "Selected for repair" : "Not selected for repair";
-                                        font-family: Theme.font-family;
-                                        font-size: Theme.font-body;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        horizontal-stretch: 1;
                                     }
                                 }
 

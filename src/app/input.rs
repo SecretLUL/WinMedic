@@ -276,7 +276,7 @@ pub fn handle_key(app: &mut App, code: Key) {
         }
 
         Key::Left | Key::Char('h') => app.prev_tab(),
-        Key::Right | Key::Char('l') => app.next_tab(),
+        Key::Right => app.next_tab(),
 
         Key::Char('+') | Key::Char('=') | Key::Char(']')
             if app.active_tab == TAB_SETTINGS && !app.backups_focused() =>

@@ -5,17 +5,97 @@ use crate::app::{App, Key, SafetyFocus, TAB_HOME, TAB_SETTINGS, handle_key};
 use crate::config::{SettingId, ThemePreference};
 use crate::engine::issue::Severity;
 use crate::gui::{
-    BannerState, MainWindow, NotCheckedGroup, Theme, WinMedicRuntime, keys, modals, motion,
-    resolve_dark_mode, views,
+    ArchivedRow, AuditRow, BackupRow, BannerState, FindingItem, LogLine, MainWindow,
+    ModuleCheckItem, NotCheckedGroup, SettingRow, ShortcutRow, Theme, WinMedicRuntime, keys,
+    modals, motion, resolve_dark_mode, views,
 };
 use crate::utils::fs_stats::format_bytes;
 use crate::utils::updater::UpdateInfo;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
+
+/// Persistent Slint `VecModel`s reused across `sync_to_window` calls so
+/// `Repeater`s update rows in-place instead of tearing down and recreating
+/// widgets on every 40 ms / 1 s poll tick (preserving smooth progress bar
+/// animations and preventing mid-click `TouchArea` resets).
+pub struct UiModels {
+    pub not_checked_groups: Rc<VecModel<NotCheckedGroup>>,
+    pub forecast_lines: Rc<VecModel<SharedString>>,
+    pub failed_notices: Rc<VecModel<SharedString>>,
+    pub checks: Rc<VecModel<ModuleCheckItem>>,
+    pub log_lines: Rc<VecModel<LogLine>>,
+    pub module_filter_labels: Rc<VecModel<SharedString>>,
+    pub findings_items: Rc<VecModel<FindingItem>>,
+    pub fix_steps: Rc<VecModel<SharedString>>,
+    pub settings: Rc<VecModel<SettingRow>>,
+    pub backups: Rc<VecModel<BackupRow>>,
+    pub restore_points: Rc<VecModel<SharedString>>,
+    pub archived: Rc<VecModel<ArchivedRow>>,
+    pub audit_entries: Rc<VecModel<AuditRow>>,
+    pub help_shortcuts: Rc<VecModel<ShortcutRow>>,
+}
+
+impl Default for UiModels {
+    fn default() -> Self {
+        Self {
+            not_checked_groups: Rc::new(VecModel::default()),
+            forecast_lines: Rc::new(VecModel::default()),
+            failed_notices: Rc::new(VecModel::default()),
+            checks: Rc::new(VecModel::default()),
+            log_lines: Rc::new(VecModel::default()),
+            module_filter_labels: Rc::new(VecModel::default()),
+            findings_items: Rc::new(VecModel::default()),
+            fix_steps: Rc::new(VecModel::default()),
+            settings: Rc::new(VecModel::default()),
+            backups: Rc::new(VecModel::default()),
+            restore_points: Rc::new(VecModel::default()),
+            archived: Rc::new(VecModel::default()),
+            audit_entries: Rc::new(VecModel::default()),
+            help_shortcuts: Rc::new(VecModel::default()),
+        }
+    }
+}
+
+impl fmt::Debug for UiModels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UiModels").finish_non_exhaustive()
+    }
+}
+
+/// Update `model` in-place so only changed rows notify Slint's `Repeater`.
+pub(crate) fn sync_vec_model<T: PartialEq + Clone + 'static>(model: &VecModel<T>, next: &[T]) {
+    let old_len = model.row_count();
+    let new_len = next.len();
+    let common = old_len.min(new_len);
+    for (i, item) in next.iter().take(common).enumerate() {
+        if model.row_data(i).as_ref() != Some(item) {
+            model.set_row_data(i, item.clone());
+        }
+    }
+    if new_len > old_len {
+        for item in &next[old_len..] {
+            model.push(item.clone());
+        }
+    } else if old_len > new_len {
+        for i in (new_len..old_len).rev() {
+            model.remove(i);
+        }
+    }
+}
+
+fn sync_model_rc<T: PartialEq + Clone + 'static>(
+    persistent: &Rc<VecModel<T>>,
+    fresh: &ModelRc<T>,
+) -> ModelRc<T> {
+    let next: Vec<T> = fresh.iter().collect();
+    sync_vec_model(persistent, &next);
+    ModelRc::from(Rc::clone(persistent))
+}
 
 /// Which log the Advanced log drawer shows; UI-only ephemeral state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +115,7 @@ pub struct UiState {
     pub prev_advanced: Option<bool>,
     pub prev_easy_stage: Option<i32>,
     pub prev_modal: i32,
+    pub models: UiModels,
 }
 
 impl UiState {
@@ -167,32 +248,106 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     }
 
     let dark = resolve_dark_mode(app.config.theme);
+    let reduced = motion::reduced_motion();
     let (ui_font, mono_font) = effective_ui_fonts(app);
+    let modal_open = app.dialog_open();
     let theme = window.global::<Theme>();
-    theme.set_dark_mode(dark);
-    theme.set_reduced_motion(motion::reduced_motion());
-    theme.set_font_family(ui_font.into());
-    theme.set_mono_family(mono_font.into());
-    theme.set_modal_open(app.dialog_open());
+    if theme.get_dark_mode() != dark {
+        theme.set_dark_mode(dark);
+    }
+    if theme.get_reduced_motion() != reduced {
+        theme.set_reduced_motion(reduced);
+    }
+    if theme.get_font_family().as_str() != ui_font {
+        theme.set_font_family(ui_font.into());
+    }
+    if theme.get_mono_family().as_str() != mono_font {
+        theme.set_mono_family(mono_font.into());
+    }
+    if theme.get_modal_open() != modal_open {
+        theme.set_modal_open(modal_open);
+    }
 
-    let easy_state = views::easy::build_state(app);
-    let modal_state = modals::build_state(app);
+    let mut banners_state = build_banners(app, ui);
+    banners_state.not_checked_groups = sync_model_rc(
+        &ui.models.not_checked_groups,
+        &banners_state.not_checked_groups,
+    );
+
+    let mut easy_state = views::easy::build_state(app);
+    easy_state.forecast_lines =
+        sync_model_rc(&ui.models.forecast_lines, &easy_state.forecast_lines);
+
+    let log_kind = ui.effective_log_kind(app);
+    let mut home_state = views::home::build_state(app, ui.log_open, log_kind);
+    home_state.failed_notices =
+        sync_model_rc(&ui.models.failed_notices, &home_state.failed_notices);
+    home_state.checks = sync_model_rc(&ui.models.checks, &home_state.checks);
+    home_state.log_lines = sync_model_rc(&ui.models.log_lines, &home_state.log_lines);
+
+    let mut findings_state = views::findings::build_state(app, ui.focus_search_tick);
+    findings_state.module_filter_labels = sync_model_rc(
+        &ui.models.module_filter_labels,
+        &findings_state.module_filter_labels,
+    );
+    findings_state.items = sync_model_rc(&ui.models.findings_items, &findings_state.items);
+    findings_state.detail.fix_steps =
+        sync_model_rc(&ui.models.fix_steps, &findings_state.detail.fix_steps);
+
+    let mut settings_state = views::settings::build_state(app);
+    settings_state.settings = sync_model_rc(&ui.models.settings, &settings_state.settings);
+    settings_state.backups = sync_model_rc(&ui.models.backups, &settings_state.backups);
+    settings_state.restore_points =
+        sync_model_rc(&ui.models.restore_points, &settings_state.restore_points);
+    settings_state.archived = sync_model_rc(&ui.models.archived, &settings_state.archived);
+    settings_state.audit_entries =
+        sync_model_rc(&ui.models.audit_entries, &settings_state.audit_entries);
+
+    let mut modal_state = modals::build_state(app);
+    modal_state.help_shortcuts =
+        sync_model_rc(&ui.models.help_shortcuts, &modal_state.help_shortcuts);
+
     let active_modal = modal_state.active_modal;
     let easy_stage = easy_state.stage;
 
-    window.set_active_tab(app.active_tab as i32);
-    window.set_advanced_mode(app.config.advanced_mode);
-    window.set_is_busy(app.is_busy());
-    window.set_status_message(effective_status_message(app).into());
-    window.set_version_text(format!("WinMedic {}", env!("CARGO_PKG_VERSION")).into());
+    let active_tab = app.active_tab as i32;
+    if window.get_active_tab() != active_tab {
+        window.set_active_tab(active_tab);
+    }
+    if window.get_advanced_mode() != app.config.advanced_mode {
+        window.set_advanced_mode(app.config.advanced_mode);
+    }
+    let is_busy = app.is_busy();
+    if window.get_is_busy() != is_busy {
+        window.set_is_busy(is_busy);
+    }
+    let status_message: SharedString = effective_status_message(app).into();
+    if window.get_status_message() != status_message {
+        window.set_status_message(status_message);
+    }
+    let version_text: SharedString = format!("WinMedic {}", env!("CARGO_PKG_VERSION")).into();
+    if window.get_version_text() != version_text {
+        window.set_version_text(version_text);
+    }
 
-    window.set_banners(build_banners(app, ui));
-    window.set_easy(easy_state);
-    let log_kind = ui.effective_log_kind(app);
-    window.set_home(views::home::build_state(app, ui.log_open, log_kind));
-    window.set_findings(views::findings::build_state(app, ui.focus_search_tick));
-    window.set_settings(views::settings::build_state(app));
-    window.set_modals(modal_state);
+    if window.get_banners() != banners_state {
+        window.set_banners(banners_state);
+    }
+    if window.get_easy() != easy_state {
+        window.set_easy(easy_state);
+    }
+    if window.get_home() != home_state {
+        window.set_home(home_state);
+    }
+    if window.get_findings() != findings_state {
+        window.set_findings(findings_state);
+    }
+    if window.get_settings() != settings_state {
+        window.set_settings(settings_state);
+    }
+    if window.get_modals() != modal_state {
+        window.set_modals(modal_state);
+    }
 
     // Recover keyboard focus whenever a modal opens/closes or a view/stage
     // transition tears down a previously focused `if`-gated widget.
@@ -299,9 +454,9 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             ) else {
                 return slint::private_unstable_api::re_exports::EventResult::Reject;
             };
-            // `[L]` toggles the collapsible Advanced log panel without colliding
-            // with lowercase `l` (`next_tab` in `crate::app::input`).
-            if key == Key::Char('L')
+            // `[L]` / `[l]` toggles the collapsible Advanced log panel on Home
+            // without ever switching tabs.
+            if matches!(key, Key::Char('l' | 'L'))
                 && !typing
                 && !dialog_open
                 && rt.app.config.advanced_mode

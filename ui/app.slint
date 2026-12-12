@@ -63,6 +63,8 @@ export component MainWindow inherits Window {
     in property <string> status-message: "Ready";
     in property <string> version-text: "WinMedic 0.19.0";
     in-out property <bool> text-input-focused: false;
+    in-out property <length> scan-log-scroll-y: 0px;
+    in-out property <length> repair-log-scroll-y: 0px;
 
     // Domain view states
     in property <BannerState> banners;
@@ -212,6 +214,8 @@ export component MainWindow inherits Window {
                     height: 100%;
                     state: root.home;
                     findings: root.findings;
+                    scan-log-scroll-y <=> root.scan-log-scroll-y;
+                    repair-log-scroll-y <=> root.repair-log-scroll-y;
                     start-scan => { root.start-scan(); }
                     start-repairs => { root.start-repairs(); }
                     cancel-operation => { root.cancel-operation(); }

@@ -66,6 +66,8 @@ component HomeScrollbar inherits Rectangle {
 export component HomeView inherits Rectangle {
     in property <HomeState> state;
     in property <FindingsState> findings;
+    in-out property <length> scan-log-scroll-y: 0px;
+    in-out property <length> repair-log-scroll-y: 0px;
 
     callback start-scan();
     callback start-repairs();
@@ -570,9 +572,39 @@ export component HomeView inherits Rectangle {
                         }
                     }
 
-                    if root.state.log-lines.length > 0 : Rectangle {
+                    if root.state.log-lines.length > 0 : log-viewport := Rectangle {
                         width: 100%;
                         height: 100%;
+
+                        private property <int> active-log-kind: root.state.log-kind;
+                        private property <bool> restoring-scroll: false;
+                        private property <bool> layout-ready: log-flick.content-height > log-flick.height;
+
+                        changed active-log-kind => {
+                            self.restoring-scroll = true;
+                            let saved = self.active-log-kind == 1
+                                ? root.repair-log-scroll-y
+                                : root.scan-log-scroll-y;
+                            log-flick.content-y = self.layout-ready
+                                ? Math.clamp(saved, Math.min(0px, log-flick.height - log-flick.content-height), 0px)
+                                : saved;
+                            self.restoring-scroll = false;
+                        }
+
+                        changed layout-ready => {
+                            if (self.layout-ready) {
+                                self.restoring-scroll = true;
+                                let saved = root.state.log-kind == 1
+                                    ? root.repair-log-scroll-y
+                                    : root.scan-log-scroll-y;
+                                log-flick.content-y = Math.clamp(
+                                    saved,
+                                    Math.min(0px, log-flick.height - log-flick.content-height),
+                                    0px
+                                );
+                                self.restoring-scroll = false;
+                            }
+                        }
 
                         log-flick := Flickable {
                             x: 10px;
@@ -581,6 +613,27 @@ export component HomeView inherits Rectangle {
                             height: parent.height - 12px;
                             content-height: log-list.preferred-height;
                             interactive: false;
+
+                            init => {
+                                log-viewport.restoring-scroll = true;
+                                let saved = root.state.log-kind == 1
+                                    ? root.repair-log-scroll-y
+                                    : root.scan-log-scroll-y;
+                                self.content-y = log-viewport.layout-ready
+                                    ? Math.clamp(saved, Math.min(0px, self.height - self.content-height), 0px)
+                                    : saved;
+                                log-viewport.restoring-scroll = false;
+                            }
+
+                            changed content-y => {
+                                if (!log-viewport.restoring-scroll && log-viewport.layout-ready) {
+                                    if (root.state.log-kind == 1) {
+                                        root.repair-log-scroll-y = self.content-y;
+                                    } else {
+                                        root.scan-log-scroll-y = self.content-y;
+                                    }
+                                }
+                            }
 
                             log-list := VerticalLayout {
                                 spacing: 2px;
