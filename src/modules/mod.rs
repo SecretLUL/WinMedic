@@ -18,6 +18,8 @@ pub mod windows_updates;
 // reachable at `crate::modules::<name>` for callers and tests).
 /// What changed before the crashes began, for [`crash_analysis`].
 pub mod crash_timeline;
+/// Offline / WinRE diagnostic and repair module (`--offline <WindowsDir>`).
+pub mod offline;
 /// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
 pub mod opengl_driver;
 /// Explorer crashing in a program's add-on, for [`crash_analysis`].
