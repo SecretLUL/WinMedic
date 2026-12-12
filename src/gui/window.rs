@@ -389,11 +389,11 @@ impl WindowLock {
             }
             commands
         } else {
-            if was_advanced == Some(true) || (was_advanced.is_none() && self.before_lock.is_none())
+            if (was_advanced == Some(true)
+                || (was_advanced.is_none() && self.before_lock.is_none()))
+                && let Some(persisted) = current.and_then(|c| c.to_persisted())
             {
-                if let Some(persisted) = current.and_then(|c| c.to_persisted()) {
-                    self.before_lock = Some(persisted);
-                }
+                self.before_lock = Some(persisted);
             }
             // Unmaximize and resize before disabling WS_THICKFRAME / WS_MAXIMIZEBOX
             // so Windows accepts the exact 960 x 640 frame cleanly.

@@ -35,13 +35,12 @@ pub struct UiState {
 
 impl UiState {
     pub fn effective_log_kind(&self, app: &App) -> LogKind {
-        self.log_kind.unwrap_or_else(|| {
-            if app.repair.is_fixing || app.repair.total_to_fix > 0 {
-                LogKind::Repair
-            } else {
-                LogKind::Scan
-            }
-        })
+        let default_kind = if app.repair.is_fixing || app.repair.total_to_fix > 0 {
+            LogKind::Repair
+        } else {
+            LogKind::Scan
+        };
+        self.log_kind.unwrap_or(default_kind)
     }
 }
 
@@ -59,6 +58,7 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     let theme = window.global::<Theme>();
     theme.set_dark_mode(dark);
     theme.set_reduced_motion(motion::reduced_motion());
+    theme.set_font_family(motion::preferred_ui_font().into());
 
     window.set_active_tab(app.active_tab as i32);
     window.set_advanced_mode(app.config.advanced_mode);

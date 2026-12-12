@@ -51,6 +51,20 @@ pub const SHORTCUTS: &[(&str, &str, bool)] = &[
     ("Q", "Quit", false),
 ];
 
+/// Insert a zero-width space (`U+200B`) after path separators (`\`, `/`) so
+/// long Windows file paths wrap cleanly across lines inside narrow modal
+/// scroll views instead of overflowing horizontally.
+fn make_paths_breakable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        out.push(ch);
+        if matches!(ch, '\\' | '/') {
+            out.push('\u{200b}');
+        }
+    }
+    out
+}
+
 /// Project the active modal (if any) from [`App`] into Slint's [`ModalState`].
 pub fn build_state(app: &mut App) -> ModalState {
     let active_modal = if app.pending_confirm.is_some() {
@@ -99,7 +113,7 @@ pub fn build_state(app: &mut App) -> ModalState {
                 state.confirm_is_danger = matches!(req, ConfirmRequest::Remove);
             }
             if let Some(body) = app.confirm_body() {
-                state.confirm_body = body.join("\n").into();
+                state.confirm_body = make_paths_breakable(&body.join("\n")).into();
             }
         }
         MODAL_CRASH_REPORT => {
@@ -433,5 +447,15 @@ mod tests {
             &[r#"{"event":"scan"}"#.to_string()]
         );
         assert_eq!(app.status_message.as_deref(), Some("Copied JSON."));
+    }
+
+    #[test]
+    fn make_paths_breakable_inserts_zero_width_space_after_separators() {
+        let wrapped = make_paths_breakable(r"C:\Users\AMMAR-PC\AppData\Roaming\WinMedic");
+        assert!(wrapped.contains("\\\u{200b}Users\\\u{200b}AMMAR-PC"));
+        assert_eq!(
+            wrapped.replace('\u{200b}', ""),
+            r"C:\Users\AMMAR-PC\AppData\Roaming\WinMedic"
+        );
     }
 }

@@ -966,7 +966,7 @@ export component EasyView inherits Rectangle {
                             Rectangle {
                                 width: 22px;
                                 height: 22px;
-                                y: 1px;
+                                y: (parent.height - self.height) / 2;
                                 border-radius: 11px;
                                 border-width: 1.5px;
                                 border-color: Theme.accent;

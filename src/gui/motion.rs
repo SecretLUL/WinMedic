@@ -107,6 +107,50 @@ pub fn system_prefers_dark() -> bool {
     }
 }
 
+/// Pick the UI font family for a Windows BCP-47 locale tag.
+///
+/// Defaults to `Segoe UI` for Latin/European locales, and switches to Windows'
+/// native Chinese UI font on `zh-*` locales so Simplified/Traditional Han
+/// glyphs render without fallback gaps in Slint's software renderer.
+pub fn preferred_ui_font_for_locale(locale: &str) -> &'static str {
+    let lower = locale.to_ascii_lowercase();
+    if lower.starts_with("zh-hant")
+        || lower.starts_with("zh-tw")
+        || lower.starts_with("zh-hk")
+        || lower.starts_with("zh-mo")
+    {
+        "Microsoft JhengHei UI"
+    } else if lower.starts_with("zh") {
+        "Microsoft YaHei UI"
+    } else {
+        "Segoe UI"
+    }
+}
+
+/// Cached UI font family for the current Windows user locale.
+pub fn preferred_ui_font() -> &'static str {
+    use std::sync::OnceLock;
+    static FONT: OnceLock<&'static str> = OnceLock::new();
+    FONT.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+            // LOCALE_NAME_MAX_LENGTH = 85
+            let mut buf = [0u16; 85];
+            let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+            if len > 1 {
+                let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+                return preferred_ui_font_for_locale(&locale);
+            }
+            "Segoe UI"
+        }
+        #[cfg(not(windows))]
+        {
+            "Segoe UI"
+        }
+    })
+}
+
 /// Resolve [`ThemePreference`] using an explicit `system_dark` value.
 pub const fn resolve_dark_mode_with(pref: ThemePreference, system_dark: bool) -> bool {
     match pref {
@@ -307,5 +351,24 @@ mod tests {
         );
         assert!(s3.dark_mode);
         assert_eq!(watcher.take_dark_mode_change(s3.dark_mode), Some(true));
+    }
+
+    #[test]
+    fn preferred_ui_font_selects_chinese_ui_fonts_for_zh_locales() {
+        assert_eq!(preferred_ui_font_for_locale("en-US"), "Segoe UI");
+        assert_eq!(preferred_ui_font_for_locale("de-DE"), "Segoe UI");
+        assert_eq!(preferred_ui_font_for_locale("zh-CN"), "Microsoft YaHei UI");
+        assert_eq!(
+            preferred_ui_font_for_locale("zh-Hans-SG"),
+            "Microsoft YaHei UI"
+        );
+        assert_eq!(
+            preferred_ui_font_for_locale("zh-TW"),
+            "Microsoft JhengHei UI"
+        );
+        assert_eq!(
+            preferred_ui_font_for_locale("zh-Hant-HK"),
+            "Microsoft JhengHei UI"
+        );
     }
 }
