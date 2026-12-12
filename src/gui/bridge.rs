@@ -31,6 +31,10 @@ pub struct UiState {
     pub log_open: bool,
     pub log_kind: Option<LogKind>,
     pub focus_search_tick: i32,
+    pub prev_tab: Option<usize>,
+    pub prev_advanced: Option<bool>,
+    pub prev_easy_stage: Option<i32>,
+    pub prev_modal: i32,
 }
 
 impl UiState {
@@ -44,6 +48,114 @@ impl UiState {
     }
 }
 
+/// Returns `true` when any visible user-facing string in `app` contains CJK
+/// Unified Ideographs that require `Microsoft YaHei UI` on non-Chinese locales.
+pub(crate) fn app_contains_cjk(app: &App) -> bool {
+    if app
+        .status_message
+        .as_deref()
+        .is_some_and(motion::contains_cjk_ideographs)
+        || motion::contains_cjk_ideographs(&app.search_query)
+    {
+        return true;
+    }
+    if app.issues.iter().any(|issue| {
+        motion::contains_cjk_ideographs(&issue.title)
+            || motion::contains_cjk_ideographs(&issue.description)
+            || motion::contains_cjk_ideographs(&issue.category)
+            || motion::contains_cjk_ideographs(&issue.technical_details)
+    }) {
+        return true;
+    }
+    if app
+        .scan
+        .not_checked
+        .iter()
+        .any(|u| motion::contains_cjk_ideographs(&u.note))
+    {
+        return true;
+    }
+    if app.scan.module_progress_list.iter().any(|m| {
+        motion::contains_cjk_ideographs(&m.name) || motion::contains_cjk_ideographs(&m.step)
+    }) {
+        return true;
+    }
+    if app
+        .scan
+        .log_messages
+        .iter()
+        .chain(app.repair.console_lines.iter())
+        .any(|line| motion::contains_cjk_ideographs(line))
+    {
+        return true;
+    }
+    false
+}
+
+/// Resolve the effective UI and monospace font families for the current app state.
+pub(crate) fn effective_ui_fonts(app: &App) -> (&'static str, &'static str) {
+    let base = motion::preferred_ui_font();
+    let has_cjk = app_contains_cjk(app);
+    let ui_font = if base == "Segoe UI" && has_cjk {
+        "Microsoft YaHei UI"
+    } else {
+        base
+    };
+    let mono_font = if has_cjk || base != "Segoe UI" {
+        if base == "Microsoft JhengHei UI" {
+            "Microsoft JhengHei UI"
+        } else {
+            "Microsoft YaHei UI"
+        }
+    } else {
+        "Consolas"
+    };
+    (ui_font, mono_font)
+}
+
+/// Derive a truthful status-bar string that reflects active scan/repair/update
+/// operations instead of showing a stale `"Ready"` while busy.
+pub(crate) fn effective_status_message(app: &App) -> String {
+    let is_active = app.is_busy() || app.is_updating;
+    if let Some(msg) = app.status_message.as_deref()
+        && !(is_active && msg == "Ready")
+    {
+        return msg.to_string();
+    }
+    if app.scan.is_scanning {
+        let pct = app.scan.overall_progress.min(100);
+        if pct > 0 {
+            return format!("Scanning... {pct}%");
+        }
+        return "Scanning...".to_string();
+    }
+    if app.repair.is_fixing {
+        if app.dry_run {
+            return "Simulating repairs...".to_string();
+        }
+        if app.repair.total_to_fix > 0 {
+            let done = app.repair.fixed_count + app.repair.failed_count;
+            return format!(
+                "Repairing... {} of {} done",
+                done.min(app.repair.total_to_fix),
+                app.repair.total_to_fix
+            );
+        }
+        return "Repairing...".to_string();
+    }
+    if app.safety.is_restoring {
+        return "Restoring registry backup...".to_string();
+    }
+    if app.is_updating {
+        return app
+            .update
+            .step
+            .clone()
+            .unwrap_or_else(|| "Updating WinMedic...".to_string());
+    }
+    "Ready".to_string()
+}
+
 /// Push all relevant [`App`] and [`UiState`] fields into Slint's [`MainWindow`].
 pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     if app.scan.is_scanning {
@@ -55,24 +167,61 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     }
 
     let dark = resolve_dark_mode(app.config.theme);
+    let (ui_font, mono_font) = effective_ui_fonts(app);
     let theme = window.global::<Theme>();
     theme.set_dark_mode(dark);
     theme.set_reduced_motion(motion::reduced_motion());
-    theme.set_font_family(motion::preferred_ui_font().into());
+    theme.set_font_family(ui_font.into());
+    theme.set_mono_family(mono_font.into());
+    theme.set_modal_open(app.dialog_open());
+
+    let easy_state = views::easy::build_state(app);
+    let modal_state = modals::build_state(app);
+    let active_modal = modal_state.active_modal;
+    let easy_stage = easy_state.stage;
 
     window.set_active_tab(app.active_tab as i32);
     window.set_advanced_mode(app.config.advanced_mode);
     window.set_is_busy(app.is_busy());
-    window.set_status_message(app.status_message.as_deref().unwrap_or("Ready").into());
+    window.set_status_message(effective_status_message(app).into());
     window.set_version_text(format!("WinMedic {}", env!("CARGO_PKG_VERSION")).into());
 
     window.set_banners(build_banners(app, ui));
-    window.set_easy(views::easy::build_state(app));
+    window.set_easy(easy_state);
     let log_kind = ui.effective_log_kind(app);
     window.set_home(views::home::build_state(app, ui.log_open, log_kind));
     window.set_findings(views::findings::build_state(app, ui.focus_search_tick));
     window.set_settings(views::settings::build_state(app));
-    window.set_modals(modals::build_state(app));
+    window.set_modals(modal_state);
+
+    // Recover keyboard focus whenever a modal opens/closes or a view/stage
+    // transition tears down a previously focused `if`-gated widget.
+    let modal_changed = ui.prev_modal != active_modal;
+    let tab_changed = ui.prev_tab != Some(app.active_tab);
+    let mode_changed = ui.prev_advanced != Some(app.config.advanced_mode);
+    let easy_stage_changed = !app.config.advanced_mode
+        && app.active_tab == TAB_HOME
+        && ui.prev_easy_stage != Some(easy_stage);
+
+    ui.prev_modal = active_modal;
+    ui.prev_tab = Some(app.active_tab);
+    ui.prev_advanced = Some(app.config.advanced_mode);
+    ui.prev_easy_stage = Some(easy_stage);
+
+    if modal_changed {
+        if active_modal == modals::MODAL_NONE {
+            window.set_text_input_focused(false);
+            window.invoke_focus_root();
+        } else {
+            window.set_text_input_focused(false);
+            window.invoke_focus_modal();
+        }
+    } else if active_modal == modals::MODAL_NONE
+        && (tab_changed || mode_changed || easy_stage_changed)
+    {
+        window.set_text_input_focused(false);
+        window.invoke_focus_root();
+    }
 }
 
 /// Wire every Slint callback on [`MainWindow`] to [`WinMedicRuntime`].
@@ -102,6 +251,27 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
                     sync_to_window(&$win, app, ui);
                     $rt.sync_platform_state(&$win);
                 }
+            });
+        }};
+    }
+
+    // Background/non-modal callbacks are ignored while any modal dialog is open
+    // as defense-in-depth alongside Slint's `!Theme.modal-open` FocusScope gate.
+    macro_rules! on_bg {
+        ($method:ident, |$rt:ident, $win:ident| $body:block) => {{
+            on!($method, |$rt, $win| {
+                if $rt.app.dialog_open() {
+                    return;
+                }
+                $body
+            });
+        }};
+        ($method:ident, |$rt:ident, $win:ident, $($arg:ident),+| $body:block) => {{
+            on!($method, |$rt, $win, $($arg),+| {
+                if $rt.app.dialog_open() {
+                    return;
+                }
+                $body
             });
         }};
     }
@@ -149,56 +319,56 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     }
 
     // Navigation & Shell
-    on!(on_select_tab, |rt, _win, tab| {
+    on_bg!(on_select_tab, |rt, _win, tab| {
         if let Ok(index) = usize::try_from(tab) {
             rt.app.goto_tab(index);
         }
     });
-    on!(on_toggle_advanced_mode, |rt, _win| {
+    on_bg!(on_toggle_advanced_mode, |rt, _win| {
         rt.app.toggle_advanced_mode();
     });
-    on!(on_export_report, |rt, _win| {
+    on_bg!(on_export_report, |rt, _win| {
         rt.app.status_message = Some(match rt.app.export_report() {
             Ok(path) => format!("Report exported: {}", path.display()),
             Err(err) => err,
         });
     });
-    on!(on_open_help, |rt, _win| {
+    on_bg!(on_open_help, |rt, _win| {
         rt.app.overlays.show_help = true;
     });
-    on!(on_restart_now, |rt, _win| {
+    on_bg!(on_restart_now, |rt, _win| {
         rt.app.show_reboot_notice();
     });
-    on!(on_toggle_not_checked_details, |rt, _win| {
+    on_bg!(on_toggle_not_checked_details, |rt, _win| {
         rt.ui.not_checked_expanded = !rt.ui.not_checked_expanded;
     });
-    on!(on_update_now, |rt, _win| {
+    on_bg!(on_update_now, |rt, _win| {
         rt.app.show_update_notice();
     });
-    on!(on_open_crash_report, |rt, _win| {
+    on_bg!(on_open_crash_report, |rt, _win| {
         rt.app.open_crash_report();
     });
-    on!(on_dismiss_crash_offer, |rt, _win| {
+    on_bg!(on_dismiss_crash_offer, |rt, _win| {
         rt.app.dismiss_crash_offer();
     });
 
     // Scan / Repair / Log
-    on!(on_start_scan, |rt, _win| {
+    on_bg!(on_start_scan, |rt, _win| {
         rt.app.start_scan();
     });
-    on!(on_start_repairs, |rt, _win| {
+    on_bg!(on_start_repairs, |rt, _win| {
         rt.app.start_repairs();
     });
-    on!(on_cancel_operation, |rt, _win| {
+    on_bg!(on_cancel_operation, |rt, _win| {
         rt.app.cancel_current_operation();
     });
-    on!(on_toggle_dry_run, |rt, _win| {
+    on_bg!(on_toggle_dry_run, |rt, _win| {
         rt.app.toggle_dry_run();
     });
-    on!(on_toggle_log_open, |rt, _win| {
+    on_bg!(on_toggle_log_open, |rt, _win| {
         rt.ui.log_open = !rt.ui.log_open;
     });
-    on!(on_select_log_kind, |rt, _win, kind| {
+    on_bg!(on_select_log_kind, |rt, _win, kind| {
         rt.ui.log_kind = Some(if kind == 1 {
             LogKind::Repair
         } else {
@@ -207,11 +377,11 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     });
 
     // Findings
-    on!(on_search_changed, |rt, _win, query| {
+    on_bg!(on_search_changed, |rt, _win, query| {
         rt.app.search_query = query.to_string();
         rt.app.clamp_filtered_selection();
     });
-    on!(on_toggle_severity_filter, |rt, _win, sev| {
+    on_bg!(on_toggle_severity_filter, |rt, _win, sev| {
         let severity = match sev {
             2 => Severity::Critical,
             1 => Severity::Warning,
@@ -219,7 +389,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         };
         rt.app.toggle_severity_filter(severity);
     });
-    on!(on_select_module_filter, |rt, _win, idx| {
+    on_bg!(on_select_module_filter, |rt, _win, idx| {
         rt.app.module_filter = usize::try_from(idx)
             .ok()
             .and_then(|i| i.checked_sub(1))
@@ -227,22 +397,22 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             .map(|(id, ..)| id.clone());
         rt.app.clamp_filtered_selection();
     });
-    on!(on_clear_filters, |rt, _win| {
+    on_bg!(on_clear_filters, |rt, _win| {
         rt.app.clear_filters();
     });
-    on!(on_select_all, |rt, _win| {
+    on_bg!(on_select_all, |rt, _win| {
         rt.app.select_all_issues();
     });
-    on!(on_select_none, |rt, _win| {
+    on_bg!(on_select_none, |rt, _win| {
         rt.app.deselect_all_issues();
     });
-    on!(on_select_row, |rt, _win, pos| {
+    on_bg!(on_select_row, |rt, _win, pos| {
         if let Ok(position) = usize::try_from(pos) {
             rt.app.selected_filtered_index = position;
             rt.app.clamp_filtered_selection();
         }
     });
-    on!(on_toggle_issue, |rt, _win, pos, issue_index| {
+    on_bg!(on_toggle_issue, |rt, _win, pos, issue_index| {
         if !rt.app.selection_locked()
             && let (Ok(position), Ok(idx)) = (usize::try_from(pos), usize::try_from(issue_index))
             && let Some(issue) = rt.app.issues.get_mut(idx)
@@ -255,26 +425,26 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             rt.app.save_scan_state();
         }
     });
-    on!(on_archive_issue, |rt, _win, issue_index| {
+    on_bg!(on_archive_issue, |rt, _win, issue_index| {
         if let Ok(idx) = usize::try_from(issue_index) {
             rt.app.archive_issue(idx);
         }
     });
 
     // Settings
-    on!(on_select_settings_page, |rt, _win, idx| {
+    on_bg!(on_select_settings_page, |rt, _win, idx| {
         if let Some(page) = views::settings::page_from_index(idx) {
             rt.app.open_settings_page(page);
         }
     });
-    on!(on_set_theme, |rt, _win, idx| {
+    on_bg!(on_set_theme, |rt, _win, idx| {
         if let Ok(i) = usize::try_from(idx)
             && let Some(pref) = ThemePreference::from_index(i)
         {
             rt.app.set_theme_preference(pref);
         }
     });
-    on!(on_toggle_setting, |rt, _win, id_index| {
+    on_bg!(on_toggle_setting, |rt, _win, id_index| {
         if let Ok(idx) = usize::try_from(id_index)
             && let Some(id) = SettingId::from_index(idx)
         {
@@ -283,7 +453,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             rt.app.toggle_current_setting();
         }
     });
-    on!(on_edit_setting, |rt, _win, id_index| {
+    on_bg!(on_edit_setting, |rt, _win, id_index| {
         if let Ok(idx) = usize::try_from(id_index)
             && let Some(id) = SettingId::from_index(idx)
         {
@@ -293,27 +463,30 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         }
     });
     on!(on_open_usage_preview, |rt, _win| {
+        if rt.app.dialog_open() && !rt.app.usage.question {
+            return;
+        }
         rt.app.open_usage_preview();
     });
-    on!(on_select_backup, |rt, _win, pos| {
+    on_bg!(on_select_backup, |rt, _win, pos| {
         if let Ok(position) = usize::try_from(pos) {
             rt.app.safety.focus = SafetyFocus::Backups;
             rt.app.safety.selected_backup_index = position;
         }
     });
-    on!(on_restore_backup, |rt, _win| {
+    on_bg!(on_restore_backup, |rt, _win| {
         rt.app.request_rollback();
     });
-    on!(on_refresh_restore_points, |rt, _win| {
+    on_bg!(on_refresh_restore_points, |rt, _win| {
         rt.app.refresh_restore_points();
     });
-    on!(on_show_archived_again, |rt, _win, id| {
+    on_bg!(on_show_archived_again, |rt, _win, id| {
         rt.app.show_archived_again(id.as_str());
     });
-    on!(on_request_remove, |rt, _win| {
+    on_bg!(on_request_remove, |rt, _win| {
         rt.app.request_remove();
     });
-    on!(on_open_log_folder, |rt, _win| {
+    on_bg!(on_open_log_folder, |rt, _win| {
         let opener: &dyn views::settings::FolderOpener = if rt.app.system_actions.persist_config {
             &views::settings::SystemFolderOpener
         } else {
@@ -398,7 +571,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
 
 // ----------------------------------------------------------------- Banners
 
-const UPDATE_QUOTES: [&str; 6] = [
+pub(crate) const UPDATE_QUOTES: [&str; 6] = [
     "Even medics need their booster shot.",
     "Physician, heal thyself.",
     "An update a day keeps the bluescreen away.",
@@ -416,7 +589,7 @@ fn update_quote() -> &'static str {
     UPDATE_QUOTES[order[turn as usize % order.len()]]
 }
 
-fn shuffled(seed: &RandomState) -> [usize; UPDATE_QUOTES.len()] {
+pub(crate) fn shuffled(seed: &RandomState) -> [usize; UPDATE_QUOTES.len()] {
     let mut order = std::array::from_fn(|i| i);
     order.sort_by_key(|&i| seed.hash_one(i));
     order

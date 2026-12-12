@@ -49,7 +49,13 @@ fn active_scan_label(app: &App) -> String {
     match running.as_slice() {
         [] if total > 0 => "Finishing checks...".to_string(),
         [] => "Starting diagnostic checks...".to_string(),
-        [only] if !only.step.is_empty() => format!("Checking {} — {}", only.name, only.step),
+        [only] if !only.step.is_empty() => {
+            if only.step.starts_with("Checking ") {
+                format!("{} — {}", only.name, only.step)
+            } else {
+                format!("Checking {} — {}", only.name, only.step)
+            }
+        }
         [only] => format!("Checking {}...", only.name),
         [first, second] => format!(
             "Checking {} and {} ({done} of {total} done)",

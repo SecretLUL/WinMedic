@@ -10,16 +10,23 @@ export component FluentBanner inherits Rectangle {
     in property <string> primary-label: "";
     in property <string> primary-shortcut: "";
     in property <bool> primary-enabled: true;
+    in property <bool> primary-expandable: false;
+    in property <bool> primary-expanded: false;
     in property <string> secondary-label: "";
 
     callback primary-clicked();
     callback secondary-clicked();
 
     vertical-stretch: 0;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    accessible-description: root.detail;
+    accessible-live-region: polite;
+
     background: {
         if (root.tone == "caution") { Theme.caution-bg }
         else if (root.tone == "danger") { Theme.danger-bg }
-        else if (root.tone == "subtle") { Theme.chrome }
+        else if (root.tone == "subtle") { Theme.card }
         else { Theme.info-bg }
     };
     border-width: 0px;
@@ -29,8 +36,8 @@ export component FluentBanner inherits Rectangle {
             vertical-stretch: 0;
             padding-left: 16px;
             padding-right: 16px;
-            padding-top: 8px;
-            padding-bottom: 8px;
+            padding-top: 7px;
+            padding-bottom: 7px;
             spacing: 12px;
             alignment: space-between;
 
@@ -70,13 +77,15 @@ export component FluentBanner inherits Rectangle {
                         shortcut: root.primary-shortcut;
                         variant: "secondary";
                         enabled: root.primary-enabled;
+                        expandable: root.primary-expandable;
+                        expanded: root.primary-expanded;
                         clicked => { root.primary-clicked(); }
                     }
 
                     if root.secondary-label != "" : FluentButton {
                         height: 32px;
                         text: root.secondary-label;
-                        variant: "subtle";
+                        variant: "secondary";
                         clicked => { root.secondary-clicked(); }
                     }
                 }

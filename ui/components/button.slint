@@ -1,7 +1,9 @@
 import { Theme } from "../theme.slint";
 
 // Reusable Windows 11 Fluent button supporting primary, secondary, subtle,
-// danger, and link appearances with optional keyboard shortcut cap.
+// danger, and link appearances with optional keyboard shortcut cap, full
+// keyboard focusability (Tab + Enter/Space), crisp 2px accent focus ring, and
+// modal focus-trap awareness.
 export component FluentButton inherits Rectangle {
     in property <string> text;
     in property <string> shortcut: "";
@@ -10,6 +12,12 @@ export component FluentButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> large: false;
     in property <string> accessible-label-override: "";
+    // Set true for buttons inside ModalOverlay so they stay focusable when
+    // Theme.modal-open disables background controls.
+    in property <bool> in-modal: false;
+    // Optional disclosure state (e.g. "Logs", "Show/Hide details").
+    in property <bool> expandable: false;
+    in property <bool> expanded: false;
 
     callback clicked();
 
@@ -17,51 +25,72 @@ export component FluentButton inherits Rectangle {
     private property <bool> is-danger: root.variant == "danger";
     private property <bool> is-subtle: root.variant == "subtle";
     private property <bool> is-link: root.variant == "link";
+    private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
     min-height: root.is-link ? 24px : (root.large ? 40px : 32px);
     min-width: root.is-link ? 0px : (root.large ? 120px : 72px);
     border-radius: root.large ? Theme.radius-lg : Theme.radius-md;
-    border-width: (root.is-primary || root.is-danger || root.is-subtle || root.is-link) ? 0px : 1px;
-    border-color: touch.has-hover && root.enabled ? Theme.accent : Theme.border;
+    border-width: focus.has-focus && root.interactive
+        ? 2px
+        : ((root.is-primary || root.is-danger || root.is-subtle || root.is-link) ? 0px : 1px);
+    border-color: focus.has-focus && root.interactive
+        ? Theme.accent
+        : (touch.has-hover && root.interactive ? Theme.accent : Theme.border);
     opacity: root.enabled ? 1.0 : 0.45;
 
     background: {
         if (root.is-link) {
             Colors.transparent
         } else if (root.is-primary) {
-            touch.pressed && root.enabled ? Theme.accent : (touch.has-hover && root.enabled ? Theme.accent-hover : Theme.accent)
+            touch.pressed && root.interactive ? Theme.accent : (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
         } else if (root.is-danger) {
-            touch.pressed && root.enabled ? Theme.danger : (touch.has-hover && root.enabled ? Theme.danger-hover : Theme.danger)
+            touch.pressed && root.interactive ? Theme.danger : (touch.has-hover && root.interactive ? Theme.danger-hover : Theme.danger)
         } else if (root.is-subtle) {
-            touch.has-hover && root.enabled ? Theme.hover : Colors.transparent
+            touch.has-hover && root.interactive ? Theme.hover : Colors.transparent
         } else {
-            touch.pressed && root.enabled ? Theme.subtle : (touch.has-hover && root.enabled ? Theme.hover : Theme.card)
+            touch.pressed && root.interactive ? Theme.subtle : (touch.has-hover && root.interactive ? Theme.hover : Theme.card)
         }
     };
 
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
-    accessible-role: button;
-    accessible-label: root.accessible-label-override != "" ? root.accessible-label-override : root.text;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if (root.enabled) {
-            root.clicked();
+    focus := FocusScope {
+        enabled: root.interactive;
+
+        accessible-role: button;
+        accessible-label: root.accessible-label-override != "" ? root.accessible-label-override : root.text;
+        accessible-enabled: root.enabled;
+        accessible-expandable: root.expandable;
+        accessible-expanded: root.expanded;
+        accessible-action-default => {
+            if (root.interactive) {
+                root.clicked();
+            }
+        }
+
+        key-pressed(event) => {
+            if (root.interactive && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            // Reject all other keys so global shortcuts (S, F, ?, F7, Esc)
+            // bubble cleanly up to root-focus while a button holds Tab focus.
+            return reject;
         }
     }
 
     touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
         clicked => {
             root.clicked();
         }
     }
 
     HorizontalLayout {
-        padding-left: root.is-link ? 2px : (root.large ? 20px : 12px);
-        padding-right: root.is-link ? 2px : (root.large ? 20px : 12px);
+        padding-left: root.is-link ? 4px : (root.large ? 20px : 12px);
+        padding-right: root.is-link ? 4px : (root.large ? 20px : 12px);
         padding-top: root.is-link ? 2px : (root.large ? 8px : 5px);
         padding-bottom: root.is-link ? 2px : (root.large ? 8px : 5px);
         spacing: 8px;
@@ -78,7 +107,7 @@ export component FluentButton inherits Rectangle {
                 } else if (root.is-danger) {
                     Theme.on-danger
                 } else if (root.is-link) {
-                    touch.has-hover && root.enabled ? Theme.accent-hover : Theme.accent
+                    touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent
                 } else {
                     Theme.text
                 }
@@ -90,6 +119,7 @@ export component FluentButton inherits Rectangle {
         if root.shortcut != "" && !root.is-link : Rectangle {
             height: 20px;
             min-width: 20px;
+            y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-sm;
             background: root.is-primary ? #00000024 : Theme.subtle;
             border-width: root.is-primary ? 0px : 1px;

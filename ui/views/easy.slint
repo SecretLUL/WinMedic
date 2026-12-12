@@ -8,54 +8,9 @@ import {
     StatusPill,
 } from "../components/mod.slint";
 
-// Keyboard-focusable wrapper around FluentButton with a crisp Fluent focus ring
-// and Enter/Space activation. Unhandled keys bubble up to MainWindow shortcuts.
-component FocusableButton inherits Rectangle {
-    in property <string> text;
-    in property <string> shortcut: "";
-    in property <string> variant: "secondary";
-    in property <bool> enabled: true;
-    in property <bool> large: false;
-    in property <string> accessible-label-override: "";
-
-    callback clicked();
-
-    private property <bool> is-link: root.variant == "link";
-
-    background: Colors.transparent;
-    border-radius: (root.large ? Theme.radius-lg : Theme.radius-md) + 2px;
-    border-width: focus.has-focus && root.enabled ? 2px : 0px;
-    border-color: Theme.accent;
-
-    focus := FocusScope {
-        enabled: root.enabled;
-
-        key-pressed(event) => {
-            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-
-    HorizontalLayout {
-        padding: root.is-link ? 0px : 2px;
-
-        FluentButton {
-            text: root.text;
-            shortcut: root.shortcut;
-            variant: root.variant;
-            enabled: root.enabled;
-            large: root.large;
-            accessible-label-override: root.accessible-label-override;
-            clicked => {
-                focus.focus();
-                root.clicked();
-            }
-        }
-    }
-}
+// Delegates directly to FluentButton, which now owns its own FocusScope,
+// accessible role/label, 2px Fluent focus ring, and modal focus-trap gating.
+component FocusableButton inherits FluentButton {}
 
 // Pure-vector Fluent status icon badge (zero rotate/scale transforms).
 // kind:

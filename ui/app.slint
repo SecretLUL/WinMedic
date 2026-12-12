@@ -134,7 +134,21 @@ export component MainWindow inherits Window {
     callback setting-input-cancel();
     callback help-close();
 
-    // Root keyboard scope
+    // Imperative focus helpers called by bridge.rs whenever view/stage/modal
+    // transitions destroy or hide a previously focused widget.
+    public function focus-root() {
+        root.text-input-focused = false;
+        root-focus.focus();
+    }
+
+    public function focus-modal() {
+        root.text-input-focused = false;
+        modal-overlay.focus-modal();
+    }
+
+    // Root keyboard scope wrapping BOTH main content and ModalOverlay so keys
+    // pressed inside modals (including Esc while SettingInput TextInput has
+    // focus) always bubble up to root.key-pressed.
     root-focus := FocusScope {
         width: 100%;
         height: 100%;
@@ -148,6 +162,8 @@ export component MainWindow inherits Window {
         }
 
         VerticalLayout {
+            x: 0px;
+            y: 0px;
             width: 100%;
             height: 100%;
             spacing: 0px;
@@ -165,6 +181,7 @@ export component MainWindow inherits Window {
 
             BannerStack {
                 vertical-stretch: 0;
+                max-banner-height: Math.clamp(root.height * 0.30, 140px, 220px);
                 state: root.banners;
                 restart-now => { root.restart-now(); }
                 toggle-not-checked-details => { root.toggle-not-checked-details(); }
@@ -203,6 +220,7 @@ export component MainWindow inherits Window {
                     select-log-kind(k) => { root.select-log-kind(k); }
                     search-changed(v) => { root.search-changed(v); }
                     search-focus-changed(f) => { root.text-input-focused = f; }
+                    blur-search => { root.focus-root(); }
                     toggle-severity-filter(s) => { root.toggle-severity-filter(s); }
                     select-module-filter(i) => { root.select-module-filter(i); }
                     clear-filters => { root.clear-filters(); }
@@ -238,28 +256,29 @@ export component MainWindow inherits Window {
                 mode-text: root.advanced-mode ? "Advanced mode" : "Easy mode";
             }
         }
-    }
 
-    // Stacked modal overlays above everything
-    ModalOverlay {
-        width: 100%;
-        height: 100%;
-        state: root.modals;
-        confirm-accept => { root.confirm-accept(); }
-        confirm-dismiss => { root.confirm-dismiss(); }
-        crash-send => { root.crash-send(); }
-        crash-save => { root.crash-save(); }
-        crash-close => { root.crash-close(); }
-        crash-copy => { root.crash-copy(); }
-        usage-preview-open => { root.open-usage-preview(); }
-        usage-preview-close => { root.usage-preview-close(); }
-        usage-preview-copy => { root.usage-preview-copy(); }
-        usage-consent-toggled(c) => { root.usage-consent-toggled(c); }
-        usage-consent-continue => { root.usage-consent-continue(); }
-        setting-input-changed(v) => { root.setting-input-changed(v); }
-        setting-input-submit => { root.setting-input-submit(); }
-        setting-input-cancel => { root.setting-input-cancel(); }
-        setting-input-focus-changed(f) => { root.text-input-focused = f; }
-        help-close => { root.help-close(); }
+        // Stacked modal overlays above everything, inside root-focus so Esc
+        // and shortcut keys bubble reliably from any focused modal control.
+        modal-overlay := ModalOverlay {
+            width: 100%;
+            height: 100%;
+            state: root.modals;
+            confirm-accept => { root.confirm-accept(); }
+            confirm-dismiss => { root.confirm-dismiss(); }
+            crash-send => { root.crash-send(); }
+            crash-save => { root.crash-save(); }
+            crash-close => { root.crash-close(); }
+            crash-copy => { root.crash-copy(); }
+            usage-preview-open => { root.open-usage-preview(); }
+            usage-preview-close => { root.usage-preview-close(); }
+            usage-preview-copy => { root.usage-preview-copy(); }
+            usage-consent-toggled(c) => { root.usage-consent-toggled(c); }
+            usage-consent-continue => { root.usage-consent-continue(); }
+            setting-input-changed(v) => { root.setting-input-changed(v); }
+            setting-input-submit => { root.setting-input-submit(); }
+            setting-input-cancel => { root.setting-input-cancel(); }
+            setting-input-focus-changed(f) => { root.text-input-focused = f; }
+            help-close => { root.help-close(); }
+        }
     }
 }

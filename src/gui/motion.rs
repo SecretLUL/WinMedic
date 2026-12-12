@@ -107,6 +107,16 @@ pub fn system_prefers_dark() -> bool {
     }
 }
 
+/// Returns `true` when `text` contains any CJK Unified Ideographs (including
+/// Extension A), used to switch the Windows UI font from `Segoe UI` to
+/// `Microsoft YaHei UI` on non-Chinese locales so Simplified/Traditional Han
+/// user data (file paths, finding titles, status text) renders without missing
+/// glyphs in Slint's software renderer.
+pub fn contains_cjk_ideographs(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'))
+}
+
 /// Pick the UI font family for a Windows BCP-47 locale tag.
 ///
 /// Defaults to `Segoe UI` for Latin/European locales, and switches to Windows'

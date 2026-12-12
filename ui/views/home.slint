@@ -77,6 +77,7 @@ export component HomeView inherits Rectangle {
     // Findings callbacks forwarded cleanly
     callback search-changed(string);
     callback search-focus-changed(bool);
+    callback blur-search();
     callback toggle-severity-filter(int);
     callback select-module-filter(int);
     callback clear-filters();
@@ -272,6 +273,8 @@ export component HomeView inherits Rectangle {
                     text: "Logs (" + root.state.log-lines.length + ")";
                     shortcut: "L";
                     variant: root.state.log-open ? "primary" : "secondary";
+                    expandable: true;
+                    expanded: root.state.log-open;
                     accessible-label-override: (root.state.log-open ? "Hide" : "Show")
                         + " live logs, " + root.state.log-lines.length + " entries";
                     clicked => { root.toggle-log-open(); }
@@ -356,15 +359,11 @@ export component HomeView inherits Rectangle {
                             for item in root.state.checks : Rectangle {
                                 min-height: 44px;
                                 border-radius: Theme.radius-md;
-                                background: chk-touch.has-hover ? Theme.hover : Colors.transparent;
-
-                                animate background { duration: Theme.anim-fast; }
+                                background: Colors.transparent;
 
                                 accessible-role: list-item;
                                 accessible-label: item.name + ", " + item.status-text
                                     + (item.step-text != "" ? (", " + item.step-text) : "");
-
-                                chk-touch := TouchArea {}
 
                                 HorizontalLayout {
                                     padding-left: 10px;
@@ -467,6 +466,7 @@ export component HomeView inherits Rectangle {
             info-count: root.findings.info-count;
             search-changed(v) => { root.search-changed(v); }
             search-focus-changed(f) => { root.search-focus-changed(f); }
+            blur-search => { root.blur-search(); }
             toggle-severity-filter(s) => { root.toggle-severity-filter(s); }
             select-module-filter(i) => { root.select-module-filter(i); }
             clear-filters => { root.clear-filters(); }

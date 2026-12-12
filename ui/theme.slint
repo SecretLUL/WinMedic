@@ -9,11 +9,15 @@ export global Theme {
     in-out property <bool> dark-mode: true;
     // Mirrors Windows SPI_GETCLIENTAREAANIMATION (true when animations are off).
     in-out property <bool> reduced-motion: false;
+    // True while any modal overlay is active; gates background FocusScopes and
+    // TextInputs so Tab / Shift+Tab stay trapped inside the open modal.
+    in-out property <bool> modal-open: false;
 
-    // Typography (defaults to Segoe UI; switches to Microsoft YaHei UI /
-    // Microsoft JhengHei UI automatically on Chinese Windows locales).
+    // Typography (defaults to Segoe UI / Consolas; switches automatically to
+    // Microsoft YaHei UI / Microsoft JhengHei UI on Chinese Windows locales or
+    // when visible diagnostic data contains CJK ideographs).
     in-out property <string> font-family: "Segoe UI";
-    out property <string> mono-family: "Consolas";
+    in-out property <string> mono-family: "Consolas";
 
     out property <length> font-caption: 12px;
     out property <length> font-body: 14px;
@@ -76,5 +80,5 @@ export global Theme {
     out property <color> danger-border: dark-mode ? #733438 : #e6a8ad;
     out property <color> success-bg: dark-mode ? #1c3123 : #dff6dd;
     out property <color> success-border: dark-mode ? #2f6140 : #9fd89c;
-    out property <color> scrim: dark-mode ? #000000aa : #00000066;
+    out property <color> scrim: dark-mode ? #000000aa : #00000078;
 }

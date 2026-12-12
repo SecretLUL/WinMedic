@@ -41,19 +41,35 @@ component SeverityPill inherits Rectangle {
 
     height: 32px;
     border-radius: Theme.radius-md;
-    border-width: root.active ? 1.5px : 1px;
-    border-color: root.active ? root.active-border : (touch.has-hover ? Theme.accent : Theme.border);
+    border-width: focus.has-focus ? 2px : (root.active ? 1.5px : 1px);
+    border-color: focus.has-focus
+        ? Theme.accent
+        : (root.active ? root.active-border : (touch.has-hover ? Theme.accent : Theme.border));
     background: root.active ? root.active-bg : (touch.has-hover ? Theme.hover : Theme.card);
 
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
-    accessible-role: button;
-    accessible-label: "Filter by " + root.display-text;
-    accessible-checked: root.active;
-    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        enabled: !Theme.modal-open;
+        accessible-role: button;
+        accessible-label: "Filter by " + root.display-text;
+        accessible-checkable: true;
+        accessible-checked: root.active;
+        accessible-action-default => { root.clicked(); }
+
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
 
     touch := TouchArea {
+        enabled: !Theme.modal-open;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -126,31 +142,53 @@ component ModuleDropdown inherits Rectangle {
         }
     };
     private property <bool> is-filtered: root.selected-index > 0;
+    private property <int> highlighted-index: root.selected-index;
 
     height: 32px;
     min-width: 156px;
     max-width: 220px;
     border-radius: Theme.radius-md;
-    border-width: root.is-filtered ? 1.5px : 1px;
-    border-color: root.is-filtered ? Theme.accent : (trigger-touch.has-hover ? Theme.accent : Theme.border);
+    border-width: focus.has-focus ? 2px : (root.is-filtered ? 1.5px : 1px);
+    border-color: focus.has-focus
+        ? Theme.accent
+        : (root.is-filtered ? Theme.accent : (trigger-touch.has-hover ? Theme.accent : Theme.border));
     background: root.is-filtered ? Theme.selected : (trigger-touch.has-hover ? Theme.hover : Theme.card);
 
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
-    accessible-role: combobox;
-    accessible-label: "Filter by module, current: " + root.current-label;
-    accessible-value: root.current-label;
-    accessible-action-default => {
-        if (root.options.length > 0) {
-            menu-popup.show();
+    focus := FocusScope {
+        enabled: !Theme.modal-open;
+        accessible-role: combobox;
+        accessible-label: "Filter by module, current: " + root.current-label;
+        accessible-value: root.current-label;
+        accessible-expandable: true;
+        accessible-action-default => {
+            if (root.options.length > 0) {
+                root.highlighted-index = Math.clamp(root.selected-index, 0, root.options.length - 1);
+                menu-popup.show();
+            }
+        }
+
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " " || event.text == Key.DownArrow) {
+                if (root.options.length > 0) {
+                    root.highlighted-index = Math.clamp(root.selected-index, 0, root.options.length - 1);
+                    menu-popup.show();
+                }
+                accept
+            } else {
+                reject
+            }
         }
     }
 
     trigger-touch := TouchArea {
+        enabled: !Theme.modal-open;
         mouse-cursor: pointer;
         clicked => {
             if (root.options.length > 0) {
+                root.highlighted-index = Math.clamp(root.selected-index, 0, root.options.length - 1);
                 menu-popup.show();
             }
         }
@@ -203,6 +241,32 @@ component ModuleDropdown inherits Rectangle {
             border-radius: Theme.radius-lg;
             clip: true;
 
+            popup-focus := FocusScope {
+                init => {
+                    self.focus();
+                }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        menu-popup.close();
+                        focus.focus();
+                        accept
+                    } else if (event.text == Key.DownArrow && root.options.length > 0) {
+                        root.highlighted-index = Math.min(root.highlighted-index + 1, root.options.length - 1);
+                        accept
+                    } else if (event.text == Key.UpArrow && root.options.length > 0) {
+                        root.highlighted-index = Math.max(root.highlighted-index - 1, 0);
+                        accept
+                    } else if ((event.text == Key.Return || event.text == " ") && root.options.length > 0) {
+                        root.selected(root.highlighted-index);
+                        menu-popup.close();
+                        focus.focus();
+                        accept
+                    } else {
+                        reject
+                    }
+                }
+            }
+
             Flickable {
                 x: 4px;
                 y: 4px;
@@ -216,9 +280,12 @@ component ModuleDropdown inherits Rectangle {
 
                     for label[idx] in root.options : Rectangle {
                         private property <bool> is-active: idx == root.selected-index;
+                        private property <bool> is-highlighted: idx == root.highlighted-index;
                         height: 30px;
                         border-radius: Theme.radius-sm;
-                        background: self.is-active ? Theme.selected : (opt-touch.has-hover ? Theme.hover : Colors.transparent);
+                        background: self.is-active
+                            ? Theme.selected
+                            : ((opt-touch.has-hover || self.is-highlighted) ? Theme.hover : Colors.transparent);
 
                         accessible-role: list-item;
                         accessible-label: label;
@@ -327,6 +394,7 @@ export component FindingsView inherits Rectangle {
 
     callback search-changed(string);
     callback search-focus-changed(bool);
+    callback blur-search();
     callback toggle-severity-filter(int);
     callback select-module-filter(int);
     callback clear-filters();
@@ -341,8 +409,17 @@ export component FindingsView inherits Rectangle {
     // Watch `/` focus-request tick from Rust bridge.
     private property <int> focus-tick: root.state.focus-search-tick;
     changed focus-tick => {
-        if (self.focus-tick > 0) {
+        if (self.focus-tick > 0 && !Theme.modal-open) {
             search-input.focus();
+        }
+    }
+
+    // Keep the TextInput synchronized when Rust clears or replaces `search-query`
+    // (one-way `text:` bindings detach once the user edits the TextInput).
+    private property <string> synced-search: root.state.search-query;
+    changed synced-search => {
+        if (search-input.text != self.synced-search) {
+            search-input.text = self.synced-search;
         }
     }
 
@@ -391,26 +468,41 @@ export component FindingsView inherits Rectangle {
                             height: parent.height;
                         }
 
-                        search-input := TextInput {
-                            text: root.state.search-query;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-body;
-                            color: Theme.text;
-                            selection-background-color: Theme.accent;
-                            selection-foreground-color: Theme.on-accent;
-                            vertical-alignment: center;
-                            single-line: true;
+                        search-scope := FocusScope {
                             width: parent.width;
                             height: parent.height;
-
-                            accessible-role: text-input;
-                            accessible-label: "Search findings, press slash to focus";
-
-                            edited => {
-                                root.search-changed(self.text);
+                            enabled: !Theme.modal-open;
+                            key-pressed(event) => {
+                                if (search-input.has-focus && event.text == Key.Escape) {
+                                    root.blur-search();
+                                    accept
+                                } else {
+                                    reject
+                                }
                             }
-                            changed has-focus => {
-                                root.search-focus-changed(self.has-focus);
+
+                            search-input := TextInput {
+                                enabled: !Theme.modal-open;
+                                text: root.state.search-query;
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-body;
+                                color: Theme.text;
+                                selection-background-color: Theme.accent;
+                                selection-foreground-color: Theme.on-accent;
+                                vertical-alignment: center;
+                                single-line: true;
+                                width: parent.width;
+                                height: parent.height;
+
+                                accessible-role: text-input;
+                                accessible-label: "Search findings, press slash to focus";
+
+                                edited => {
+                                    root.search-changed(self.text);
+                                }
+                                changed has-focus => {
+                                    root.search-focus-changed(self.has-focus);
+                                }
                             }
                         }
                     }
@@ -421,26 +513,47 @@ export component FindingsView inherits Rectangle {
                     }
 
                     if root.state.search-query != "" : Rectangle {
-                        width: 22px;
-                        height: 22px;
+                        width: 24px;
+                        height: 24px;
                         y: (parent.height - self.height) / 2;
                         border-radius: Theme.radius-sm;
+                        border-width: clear-search-focus.has-focus ? 2px : 0px;
+                        border-color: Theme.accent;
                         background: clear-search-touch.has-hover ? Theme.hover : Colors.transparent;
 
-                        accessible-role: button;
-                        accessible-label: "Clear search query";
-                        accessible-action-default => { root.search-changed(""); }
+                        clear-search-focus := FocusScope {
+                            enabled: !Theme.modal-open;
+                            accessible-role: button;
+                            accessible-label: "Clear search query";
+                            accessible-action-default => {
+                                search-input.text = "";
+                                root.search-changed("");
+                            }
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    search-input.text = "";
+                                    root.search-changed("");
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
+                        }
 
                         clear-search-touch := TouchArea {
+                            enabled: !Theme.modal-open;
                             mouse-cursor: pointer;
-                            clicked => { root.search-changed(""); }
+                            clicked => {
+                                search-input.text = "";
+                                root.search-changed("");
+                            }
                         }
 
                         Path {
                             width: 10px;
                             height: 10px;
-                            x: 6px;
-                            y: 6px;
+                            x: 7px;
+                            y: 7px;
                             viewbox-width: 10;
                             viewbox-height: 10;
                             stroke: Theme.muted;
@@ -754,7 +867,14 @@ export component FindingsView inherits Rectangle {
                 accessible-label: "Resize findings list and detail panes";
                 accessible-value-minimum: 25;
                 accessible-value-maximum: 75;
+                accessible-value-step: 5;
                 accessible-value: Math.round(root.split-ratio * 100) + "%";
+                accessible-action-increment => {
+                    root.split-ratio = Math.clamp(root.split-ratio + 0.05, 0.25, 0.75);
+                }
+                accessible-action-decrement => {
+                    root.split-ratio = Math.clamp(root.split-ratio - 0.05, 0.25, 0.75);
+                }
 
                 splitter-touch := TouchArea {
                     mouse-cursor: col-resize;
