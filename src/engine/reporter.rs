@@ -1,4 +1,5 @@
 use crate::engine::issue::{Issue, Severity};
+use crate::engine::scan_diff::ScanDiff;
 use crate::safety::audit::AuditEntry;
 use colored::*;
 use std::path::Path;
@@ -222,6 +223,18 @@ impl DiagnosticReporter {
         audit_entries: &[AuditEntry],
         not_checked: &[String],
     ) -> String {
+        Self::to_json_with_diff(issues, health_score, audit_entries, not_checked, None)
+    }
+
+    /// Generate JSON representation, optionally including the before/after
+    /// [`ScanDiff`] when a previous scan snapshot existed.
+    pub fn to_json_with_diff(
+        issues: &[Issue],
+        health_score: u8,
+        audit_entries: &[AuditEntry],
+        not_checked: &[String],
+        scan_diff: Option<&ScanDiff>,
+    ) -> String {
         #[derive(serde::Serialize)]
         struct Report<'a> {
             version: &'static str,
@@ -231,6 +244,8 @@ impl DiagnosticReporter {
             issues_count: usize,
             issues: &'a [Issue],
             not_checked: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scan_diff: Option<&'a ScanDiff>,
             audit_entries: &'a [AuditEntry],
         }
 
@@ -246,6 +261,7 @@ impl DiagnosticReporter {
             issues_count: issues.len(),
             issues,
             not_checked,
+            scan_diff,
             audit_entries,
         };
 
@@ -263,6 +279,26 @@ impl DiagnosticReporter {
         audit_entries: &[AuditEntry],
         archived: usize,
         not_checked: &[String],
+    ) -> String {
+        Self::to_markdown_with_diff(
+            issues,
+            health_score,
+            audit_entries,
+            archived,
+            not_checked,
+            None,
+        )
+    }
+
+    /// Export report as Markdown, optionally including a before/after
+    /// [`ScanDiff`] section.
+    pub fn to_markdown_with_diff(
+        issues: &[Issue],
+        health_score: u8,
+        audit_entries: &[AuditEntry],
+        archived: usize,
+        not_checked: &[String],
+        scan_diff: Option<&ScanDiff>,
     ) -> String {
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let hostname = std::env::var("COMPUTERNAME")
@@ -311,6 +347,32 @@ impl DiagnosticReporter {
         }
         for note in not_checked {
             md.push_str(&format!("**{}**\n\n", escape_md(note)));
+        }
+        if let Some(diff) = scan_diff {
+            md.push_str("---\n\n## Changes Since Last Scan\n\n");
+            md.push_str(&format!("{}\n\n", escape_md(&diff.summary_line())));
+            if !diff.resolved.is_empty() {
+                md.push_str("**Resolved:**\n");
+                for item in &diff.resolved {
+                    md.push_str(&format!(
+                        "- {} (`{}`)\n",
+                        escape_md(&item.title),
+                        escape_md(&item.id)
+                    ));
+                }
+                md.push('\n');
+            }
+            if !diff.new.is_empty() {
+                md.push_str("**New findings:**\n");
+                for item in &diff.new {
+                    md.push_str(&format!(
+                        "- {} (`{}`)\n",
+                        escape_md(&item.title),
+                        escape_md(&item.id)
+                    ));
+                }
+                md.push('\n');
+            }
         }
         md.push_str("---\n\n## Findings\n\n");
 
@@ -392,7 +454,34 @@ impl DiagnosticReporter {
         archived: usize,
         not_checked: &[String],
     ) -> String {
-        super::reporter_html::render(issues, health_score, audit_entries, archived, not_checked)
+        Self::to_html_with_diff(
+            issues,
+            health_score,
+            audit_entries,
+            archived,
+            not_checked,
+            None,
+        )
+    }
+
+    /// Export report as a self-contained, responsive HTML file, optionally
+    /// including the before/after [`ScanDiff`] section.
+    pub fn to_html_with_diff(
+        issues: &[Issue],
+        health_score: u8,
+        audit_entries: &[AuditEntry],
+        archived: usize,
+        not_checked: &[String],
+        scan_diff: Option<&ScanDiff>,
+    ) -> String {
+        super::reporter_html::render(
+            issues,
+            health_score,
+            audit_entries,
+            archived,
+            not_checked,
+            scan_diff,
+        )
     }
 
     /// The audit entries logged at or after `since` (`%Y-%m-%d %H:%M:%S`, the
@@ -431,6 +520,28 @@ impl DiagnosticReporter {
         archived: usize,
         not_checked: &[String],
     ) -> std::io::Result<()> {
+        Self::save_report_with_diff(
+            path,
+            issues,
+            health_score,
+            audit_entries,
+            archived,
+            not_checked,
+            None,
+        )
+    }
+
+    /// Save report to `path` detecting format by extension (`.html`, `.md`,
+    /// `.json`), optionally including a before/after [`ScanDiff`].
+    pub fn save_report_with_diff(
+        path: &Path,
+        issues: &[Issue],
+        health_score: u8,
+        audit_entries: &[AuditEntry],
+        archived: usize,
+        not_checked: &[String],
+        scan_diff: Option<&ScanDiff>,
+    ) -> std::io::Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -444,11 +555,25 @@ impl DiagnosticReporter {
             .to_lowercase();
 
         let content = match extension.as_str() {
-            "json" => Self::to_json(issues, health_score, audit_entries, not_checked),
-            "md" | "markdown" => {
-                Self::to_markdown(issues, health_score, audit_entries, archived, not_checked)
+            "json" => {
+                Self::to_json_with_diff(issues, health_score, audit_entries, not_checked, scan_diff)
             }
-            _ => Self::to_html(issues, health_score, audit_entries, archived, not_checked),
+            "md" | "markdown" => Self::to_markdown_with_diff(
+                issues,
+                health_score,
+                audit_entries,
+                archived,
+                not_checked,
+                scan_diff,
+            ),
+            _ => Self::to_html_with_diff(
+                issues,
+                health_score,
+                audit_entries,
+                archived,
+                not_checked,
+                scan_diff,
+            ),
         };
 
         crate::utils::fs_stats::write_atomic_no_follow(path, content.as_bytes())
@@ -925,5 +1050,71 @@ mod tests {
         assert_eq!(run.len(), 2);
         assert_eq!(run[0].timestamp, "2026-10-25 02:58:00");
         assert_eq!(run[1].timestamp, "2026-10-25 02:05:00");
+    }
+
+    #[test]
+    fn reports_render_scan_diff_when_present_and_omit_when_absent() {
+        use crate::engine::scan_diff::ScanSnapshot;
+
+        let mut dns = finding("Broken <DNS>", "dns");
+        dns.id = "dns_id".to_string();
+        let mut still = finding("Still open", "open");
+        still.id = "still_id".to_string();
+        let mut new_issue = finding("New issue", "new");
+        new_issue.id = "new_id".to_string();
+
+        let prev = ScanSnapshot::from_issues_at(&[dns, still.clone()], 60, "2026-12-12 08:00:00");
+        let curr = ScanSnapshot::from_issues_at(
+            &[still.clone(), new_issue.clone()],
+            80,
+            "2026-12-12 09:00:00",
+        );
+        let diff = prev.diff_against(&curr);
+
+        // JSON includes `scan_diff` only when provided.
+        let json_none: serde_json::Value =
+            serde_json::from_str(&DiagnosticReporter::to_json(&[still.clone()], 80, &[], &[]))
+                .unwrap();
+        assert!(json_none.get("scan_diff").is_none());
+
+        let json_some: serde_json::Value = serde_json::from_str(
+            &DiagnosticReporter::to_json_with_diff(&[still.clone()], 80, &[], &[], Some(&diff)),
+        )
+        .unwrap();
+        assert_eq!(json_some["scan_diff"]["resolved"][0]["id"], "dns_id");
+        assert_eq!(json_some["scan_diff"]["new"][0]["id"], "new_id");
+
+        // Markdown escapes diff titles and includes section.
+        let md = DiagnosticReporter::to_markdown_with_diff(
+            &[still.clone(), new_issue.clone()],
+            80,
+            &[],
+            0,
+            &[],
+            Some(&diff),
+        );
+        assert!(md.contains("## Changes Since Last Scan"), "{md}");
+        assert!(md.contains(r"Broken \<DNS\>"), "{md}");
+        assert!(md.contains("New issue"), "{md}");
+        assert!(
+            !DiagnosticReporter::to_markdown(&[still.clone()], 80, &[], 0, &[])
+                .contains("## Changes Since Last Scan")
+        );
+
+        // HTML escapes diff titles and renders health delta badge.
+        let html = DiagnosticReporter::to_html_with_diff(
+            &[still, new_issue],
+            80,
+            &[],
+            0,
+            &[],
+            Some(&diff),
+        );
+        assert!(html.contains("Changes Since Last Scan"), "{html}");
+        assert!(html.contains("+20 health"), "{html}");
+        assert!(html.contains("Broken &lt;DNS&gt;"), "{html}");
+        assert!(
+            !DiagnosticReporter::to_html(&[], 100, &[], 0, &[]).contains("Changes Since Last Scan")
+        );
     }
 }

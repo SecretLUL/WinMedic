@@ -110,6 +110,10 @@ impl Removal {
             crate::gui::window::geometry_path()
                 .parent()
                 .map(Path::to_path_buf),
+            crate::engine::scan_diff::ScanSnapshotStore::real()
+                .path()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
             dirs::data_dir().map(|dir| dir.join(OWN_FOLDER)),
             reg_backup::default_backup_dir()
                 .parent()
@@ -764,6 +768,10 @@ mod tests {
             r"Roaming\WinMedic\{}",
             crate::gui::window::GEOMETRY_FILE_NAME
         ));
+        let snapshot_json = dir.file(&format!(
+            r"Roaming\WinMedic\{}",
+            crate::engine::scan_diff::SCAN_SNAPSHOT_FILE_NAME
+        ));
         let config_json = dir.file(r"Roaming\WinMedic\config.json");
         let bystander = dir.file(r"Roaming\keep.txt");
         let roaming = dir.path.join(r"Roaming\WinMedic");
@@ -771,6 +779,7 @@ mod tests {
         assert!(legacy_data_ron.exists());
         assert!(legacy_root_ron.exists());
         assert!(geometry_json.exists());
+        assert!(snapshot_json.exists());
 
         let removal = Removal::of(&exe, vec![roaming.clone()], 1, None).unwrap();
         removal.delete_folders().unwrap();
@@ -783,6 +792,10 @@ mod tests {
         assert!(
             !geometry_json.exists(),
             "new window_geometry.json was left behind"
+        );
+        assert!(
+            !snapshot_json.exists(),
+            "last_scan_snapshot.json was left behind"
         );
         assert!(!config_json.exists());
         assert!(!roaming.exists());

@@ -171,6 +171,123 @@ impl Identity {
         text = replace_ignoring_case(&text, &self.computer, "<computer>", true);
         replace_ignoring_case(&text, &self.user, "<user>", true)
     }
+
+    /// Strict privacy redaction for sharing scan summaries with external AI
+    /// assistants: applies [`Self::scrub`] plus forward-slash profile variants
+    /// and generic `<Drive>:\Users\<account>` paths (while preserving built-in
+    /// folders like `Public` / `Default` and suffixes such as `.bak`).
+    pub fn scrub_for_sharing(&self, text: &str) -> String {
+        let mut out = self.scrub(text);
+        if self.profile.contains('\\') {
+            let forward = self.profile.replace('\\', "/");
+            out = replace_ignoring_case(&out, &forward, "%USERPROFILE%", false);
+        }
+        scrub_generic_user_paths(&out)
+    }
+}
+
+/// Built-in Windows profile folder names under `<Drive>:\Users\` that do not
+/// identify a person and are safe to keep readable.
+const BUILTIN_USER_FOLDERS: &[&str] = &[
+    "public",
+    "default",
+    "default user",
+    "all users",
+    "<user>",
+    "%userprofile%",
+];
+
+/// Replace remaining `<Drive>:\Users\<account>` and `<Drive>:/Users/<account>`
+/// path segments with `<user>` (preserving `.bak` / `.000` temp-profile
+/// suffixes so profile-corruption diagnostics stay actionable).
+pub fn scrub_generic_user_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Match `<ASCII drive letter>:\Users\` or `<ASCII drive letter>:/Users/`
+        // (case-insensitive, not preceded by another alphanumeric character).
+        if i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && text[i + 3..].len() >= 6
+            && text.is_char_boundary(i + 3)
+            && text.is_char_boundary(i + 9)
+            && text[i + 3..i + 8].eq_ignore_ascii_case("users")
+            && matches!(bytes[i + 8], b'\\' | b'/')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let prefix_end = i + 9;
+            // Read the account folder segment until separator or path delimiter.
+            let rest = &text[prefix_end..];
+            let seg_len = rest
+                .char_indices()
+                .find(|&(_, ch)| {
+                    matches!(
+                        ch,
+                        '\\' | '/'
+                            | '"'
+                            | '\''
+                            | '`'
+                            | '\n'
+                            | '\r'
+                            | '\t'
+                            | ','
+                            | ';'
+                            | ')'
+                            | ']'
+                            | '}'
+                            | '>'
+                    )
+                })
+                .map_or(rest.len(), |(idx, _)| idx);
+
+            let raw_seg = &rest[..seg_len];
+            // Trim trailing spaces/punctuation only if no further path follows;
+            // if a slash immediately follows `raw_seg`, spaces inside the folder
+            // name (e.g. `Default User` or `John Doe`) belong to the folder.
+            let next_is_sep = rest
+                .as_bytes()
+                .get(seg_len)
+                .is_some_and(|b| matches!(b, b'\\' | b'/'));
+            let seg = if next_is_sep {
+                raw_seg
+            } else {
+                raw_seg
+                    .split_once(char::is_whitespace)
+                    .map_or(raw_seg, |(head, _)| head)
+                    .trim_end_matches(['.', ':', '!'])
+            };
+
+            if !seg.is_empty() {
+                let seg_lower = seg.to_ascii_lowercase();
+                let is_builtin = BUILTIN_USER_FOLDERS.iter().any(|&b| seg_lower == b);
+                if !is_builtin {
+                    out.push_str(&text[i..prefix_end]);
+                    // Preserve `.bak` suffix for temp-profile diagnostics.
+                    if let Some(dot_idx) = seg.rfind('.')
+                        && seg[dot_idx..].eq_ignore_ascii_case(".bak")
+                    {
+                        out.push_str("<user>");
+                        out.push_str(&seg[dot_idx..]);
+                    } else {
+                        out.push_str("<user>");
+                    }
+                    i = prefix_end + seg.len();
+                    continue;
+                }
+            }
+        }
+
+        // Advance one UTF-8 char.
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 /// `text` with every `needle` replaced by `with`, whatever its letters' case.
@@ -181,7 +298,12 @@ impl Identity {
 /// one such letter anywhere in a crash log, as in Turkish tool output or an
 /// account called İbrahim, left the profile path, the user name and the
 /// computer name in the report (#270).
-fn replace_ignoring_case(text: &str, needle: &str, with: &str, whole_word: bool) -> String {
+pub(crate) fn replace_ignoring_case(
+    text: &str,
+    needle: &str,
+    with: &str,
+    whole_word: bool,
+) -> String {
     let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
     if needle.is_empty() {
         return text.to_string();
