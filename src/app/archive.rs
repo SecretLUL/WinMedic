@@ -83,6 +83,7 @@ impl App {
     /// the scan and the archive are saved. Returns a sentence to append when
     /// the archive could not be saved.
     fn archive_changed(&mut self) -> String {
+        self.clear_ai_copied_feedback();
         self.scan.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
         self.recount_module_statuses();
         self.clamp_filtered_selection();

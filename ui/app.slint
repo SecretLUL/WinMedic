@@ -81,6 +81,7 @@ export component MainWindow inherits Window {
     callback select-tab(int);
     callback toggle-advanced-mode();
     callback export-report();
+    callback copy-for-ai();
     callback open-help();
     callback restart-now();
     callback toggle-not-checked-details();
@@ -207,6 +208,7 @@ export component MainWindow inherits Window {
                     restart-now => { root.restart-now(); }
                     turn-off-dry-run => { root.toggle-dry-run(); }
                     switch-to-advanced => { root.toggle-advanced-mode(); }
+                    copy-for-ai => { root.copy-for-ai(); }
                 }
 
                 if root.active-tab == 0 && root.advanced-mode : HomeView {
@@ -222,6 +224,7 @@ export component MainWindow inherits Window {
                     toggle-dry-run => { root.toggle-dry-run(); }
                     toggle-log-open => { root.toggle-log-open(); }
                     select-log-kind(k) => { root.select-log-kind(k); }
+                    copy-for-ai => { root.copy-for-ai(); }
                     search-changed(v) => { root.search-changed(v); }
                     search-focus-changed(f) => { root.text-input-focused = f; }
                     blur-search => { root.focus-root(); }

@@ -75,6 +75,7 @@ export component HomeView inherits Rectangle {
     callback toggle-dry-run();
     callback toggle-log-open();
     callback select-log-kind(int);
+    callback copy-for-ai();
 
     // Findings callbacks forwarded cleanly
     callback search-changed(string);
@@ -179,6 +180,43 @@ export component HomeView inherits Rectangle {
                 wrap: word-wrap;
             }
 
+            // Compact before/after Scan Diff strip (after a re-scan)
+            if root.state.stage == 3 && root.state.diff-summary != "" : Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.canvas;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                accessible-role: text;
+                accessible-label: root.state.diff-summary
+                    + (root.state.diff-badge != "" ? (", " + root.state.diff-badge) : "");
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        text: root.state.diff-summary;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-caption;
+                        font-weight: 500;
+                        color: Theme.text;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+
+                    if root.state.diff-badge != "" : StatusPill {
+                        text: root.state.diff-badge;
+                        tone: root.state.diff-tone;
+                    }
+                }
+            }
+
             // Active scan or repair progress bar
             if root.state.stage == 1 || root.state.stage == 2 : VerticalLayout {
                 spacing: 6px;
@@ -271,15 +309,31 @@ export component HomeView inherits Rectangle {
                     }
                 }
 
-                FluentButton {
-                    text: "Logs (" + root.state.log-lines.length + ")";
-                    shortcut: "L";
-                    variant: root.state.log-open ? "primary" : "secondary";
-                    expandable: true;
-                    expanded: root.state.log-open;
-                    accessible-label-override: (root.state.log-open ? "Hide" : "Show")
-                        + " live logs, " + root.state.log-lines.length + " entries";
-                    clicked => { root.toggle-log-open(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    if root.state.stage == 3 : FluentButton {
+                        text: root.state.ai-copied ? "Copied for AI" : "Copy for AI";
+                        shortcut: root.state.ai-copied ? "" : "P";
+                        variant: root.state.ai-copied ? "success" : "secondary";
+                        enabled: !root.state.is-busy;
+                        accessible-label-override: root.state.ai-copied
+                            ? "Diagnostic summary copied for AI"
+                            : "Copy redacted diagnostic summary for AI, shortcut P";
+                        clicked => { root.copy-for-ai(); }
+                    }
+
+                    FluentButton {
+                        text: "Logs (" + root.state.log-lines.length + ")";
+                        shortcut: "L";
+                        variant: root.state.log-open ? "primary" : "secondary";
+                        expandable: true;
+                        expanded: root.state.log-open;
+                        accessible-label-override: (root.state.log-open ? "Hide" : "Show")
+                            + " live logs, " + root.state.log-lines.length + " entries";
+                        clicked => { root.toggle-log-open(); }
+                    }
                 }
             }
         }

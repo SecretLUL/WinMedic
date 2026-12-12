@@ -402,6 +402,7 @@ export component EasyView inherits Rectangle {
     callback restart-now();
     callback turn-off-dry-run();
     callback switch-to-advanced();
+    callback copy-for-ai();
 
     background: Theme.canvas;
 
@@ -581,6 +582,43 @@ export component EasyView inherits Rectangle {
                                     indeterminate: false;
                                     tone: root.health-tone;
                                     bar-height: 8px;
+                                }
+                            }
+                        }
+
+                        // Stage 3 (Result): Compact before/after Scan Diff strip
+                        if root.state.stage == 3 && root.state.diff-summary != "" : Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+
+                            accessible-role: text;
+                            accessible-label: root.state.diff-summary
+                                + (root.state.diff-badge != "" ? (", " + root.state.diff-badge) : "");
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                Text {
+                                    text: root.state.diff-summary;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-caption;
+                                    font-weight: 500;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+
+                                if root.state.diff-badge != "" : StatusPill {
+                                    text: root.state.diff-badge;
+                                    tone: root.state.diff-tone;
                                 }
                             }
                         }
@@ -775,8 +813,21 @@ export component EasyView inherits Rectangle {
                                 clicked => { root.start-scan(); }
                             }
 
-                            // Stage 3 when nothing is auto-repairable: prominent Advanced mode button
-                            if root.state.stage == 3 && !root.state.can-repair && root.state.show-advanced-link : FocusableButton {
+                            // Stage 3 when open/advice problems remain: Copy for AI CTA
+                            if root.state.stage == 3 && root.state.show-copy-for-ai : FocusableButton {
+                                text: root.state.ai-copied ? "Copied for AI" : "Copy for AI";
+                                shortcut: root.state.ai-copied ? "" : "P";
+                                variant: root.state.ai-copied ? "success" : "secondary";
+                                large: true;
+                                enabled: !root.state.is-busy;
+                                accessible-label-override: root.state.ai-copied
+                                    ? "Diagnostic summary copied for AI"
+                                    : "Copy redacted diagnostic summary for AI, shortcut P";
+                                clicked => { root.copy-for-ai(); }
+                            }
+
+                            // Stage 3 when nothing is auto-repairable and no Copy for AI button: prominent Advanced mode button
+                            if root.state.stage == 3 && !root.state.can-repair && !root.state.show-copy-for-ai && root.state.show-advanced-link : FocusableButton {
                                 text: "Review details in Advanced mode";
                                 shortcut: "F7";
                                 variant: "secondary";
@@ -879,8 +930,8 @@ export component EasyView inherits Rectangle {
                             }
                         }
 
-                        // Secondary utility links (dry-run toggle, Advanced mode review when Repair button is shown)
-                        if root.state.dry-run || (root.state.show-advanced-link && (root.state.can-repair || root.state.stage != 3)) : HorizontalLayout {
+                        // Secondary utility links (dry-run toggle, Advanced mode review)
+                        if root.state.dry-run || (root.state.show-advanced-link && (root.state.can-repair || root.state.show-copy-for-ai || root.state.stage != 3)) : HorizontalLayout {
                             spacing: 16px;
                             alignment: start;
 
@@ -891,7 +942,7 @@ export component EasyView inherits Rectangle {
                                 clicked => { root.turn-off-dry-run(); }
                             }
 
-                            if root.state.show-advanced-link && (root.state.can-repair || root.state.stage != 3) : FocusableButton {
+                            if root.state.show-advanced-link && (root.state.can-repair || root.state.show-copy-for-ai || root.state.stage != 3) : FocusableButton {
                                 text: "Review details in Advanced mode (F7)";
                                 variant: "link";
                                 accessible-label-override: "Review details in Advanced mode, shortcut F7";

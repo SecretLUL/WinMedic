@@ -488,6 +488,9 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             Err(err) => err,
         });
     });
+    on_bg!(on_copy_for_ai, |rt, _win| {
+        let _ = rt.app.copy_for_ai();
+    });
     on_bg!(on_open_help, |rt, _win| {
         rt.app.overlays.show_help = true;
     });

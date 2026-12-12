@@ -96,6 +96,10 @@ pub struct SystemActions {
     /// folder ([`crate::utils::usage_data::send_in_background`]). Inert by
     /// default: no test and no off-screen render sends anything anywhere.
     pub send_usage_data: fn(crate::utils::usage_data::Receiver, String),
+    /// Write UTF-8 text to the OS clipboard. Inert by default so tests never
+    /// touch the maintainer's desktop clipboard; wired to Win32
+    /// `CF_UNICODETEXT` only in [`SystemActions::real`].
+    pub copy_to_clipboard_fn: fn(&str) -> Result<(), String>,
 }
 
 fn real_restore_registry(file_path: &str) -> Result<String, String> {
@@ -157,9 +161,68 @@ fn real_restart_system() -> Result<(), String> {
     }
 }
 
+/// Write UTF-8 text to the native Windows clipboard (`CF_UNICODETEXT`) using
+/// pure `windows-sys` bindings. Intended strictly for live desktop runs via
+/// [`SystemActions::real`] and `gui::modals::SystemClipboard`.
+pub(crate) fn write_win32_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+
+        // CF_UNICODETEXT = 13
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err("Windows clipboard is currently busy.".to_string());
+            }
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return Err("Could not allocate clipboard memory.".to_string());
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err("Could not lock clipboard memory.".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(hmem);
+            let placed = SetClipboardData(CF_UNICODETEXT, hmem);
+            if placed.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err("Could not place text on the clipboard.".to_string());
+            }
+            let _ = CloseClipboard();
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("Clipboard is only supported on Windows.".to_string())
+    }
+}
+
 impl SystemActions {
+    /// Copy UTF-8 text to the clipboard through this seam.
+    pub fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        (self.copy_to_clipboard_fn)(text)
+    }
+
     /// The real thing: opens a browser window, runs `Checkpoint-Computer`,
-    /// reboots the system.
+    /// reboots the system, writes to the OS clipboard.
     pub fn real() -> Self {
         Self {
             open_release_page: updater::launch_browser,
@@ -178,6 +241,7 @@ impl SystemActions {
             reconcile_background: crate::utils::background_task::reconcile,
             request_removal: crate::utils::self_remove::request,
             send_usage_data: crate::utils::usage_data::send_in_background,
+            copy_to_clipboard_fn: write_win32_clipboard,
         }
     }
 
@@ -200,6 +264,7 @@ impl SystemActions {
             reconcile_background: |_, _| Ok(()),
             request_removal: || {},
             send_usage_data: |_, _| {},
+            copy_to_clipboard_fn: |_| Ok(()),
         }
     }
 }
@@ -504,6 +569,7 @@ impl App {
         // about to be deleted, and no update is started on the way out.
         self.system_actions.persist_config = false;
         self.system_actions.persist_scan_state = false;
+        self.scan.snapshot_store = crate::engine::scan_diff::ScanSnapshotStore::inert();
         self.update.restart_into = None;
 
         (self.system_actions.request_removal)();

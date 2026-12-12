@@ -1712,3 +1712,90 @@ async fn a_scan_usage_report_includes_slowest_check_and_not_checked() {
     assert_eq!(props["slowest_check"], "system_cleaner");
     assert!(props.get("slowest_seconds").is_some());
 }
+
+#[tokio::test]
+async fn completed_scan_computes_diff_and_persists_snapshot_while_cancelled_preserves_it() {
+    use crate::engine::scan_diff::{SCAN_SNAPSHOT_FILE_NAME, ScanSnapshotStore};
+    use crate::utils::test_tmp::TempDir;
+
+    let dir = TempDir::new("app_scan_diff");
+    let store = ScanSnapshotStore::at_path(dir.join(SCAN_SNAPSHOT_FILE_NAME));
+
+    // Scan 1: two open findings -> saves baseline snapshot, no diff yet.
+    let mut app = App::new();
+    app.scan.snapshot_store = store.clone();
+    let (mut app, tx1) = scanning_again(app);
+    finish(
+        &mut app,
+        &tx1,
+        vec![(
+            "page_file",
+            vec![page_file_issue("issue_a"), page_file_issue("issue_b")],
+        )],
+    )
+    .await;
+    assert_eq!(app.scan.last_diff, None);
+    let snap1 = store.load().expect("first completed scan saves baseline");
+    assert_eq!(snap1.issues.len(), 2);
+
+    // Scan 2: issue_a resolved, issue_b persists, issue_c is new -> computes diff & updates baseline.
+    let (mut app, tx2) = scanning_again(app);
+    finish(
+        &mut app,
+        &tx2,
+        vec![(
+            "page_file",
+            vec![page_file_issue("issue_b"), page_file_issue("issue_c")],
+        )],
+    )
+    .await;
+    let diff2 = app
+        .scan
+        .last_diff
+        .clone()
+        .expect("re-scan should compute ScanDiff");
+    assert_eq!(diff2.resolved.len(), 1);
+    assert_eq!(diff2.resolved[0].id, "issue_a");
+    assert_eq!(diff2.persisting.len(), 1);
+    assert_eq!(diff2.persisting[0].id, "issue_b");
+    assert_eq!(diff2.new.len(), 1);
+    assert_eq!(diff2.new[0].id, "issue_c");
+    let snap2 = store
+        .load()
+        .expect("second completed scan updates baseline");
+    assert_eq!(snap2.issues.len(), 2);
+    assert_eq!(snap2.issues[1].id, "issue_c");
+
+    // Scan 3 (cancelled): restores previous diff and does NOT overwrite baseline.
+    let (mut app, tx3) = scanning_again(app);
+    tx3.send(ScanEvent::ScanCancelled {
+        completed_modules: 0,
+        total_modules: 1,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(app.scan.last_diff, Some(diff2));
+    assert_eq!(store.load(), Some(snap2.clone()));
+
+    // Scan 4 (with a failed module): computes diff against snap2 but does NOT overwrite baseline.
+    let (mut app, tx4) = scanning_again(app);
+    tx4.send(ScanEvent::ModuleFailed {
+        module_id: "network".to_string(),
+        error: "timeout".to_string(),
+    })
+    .await
+    .unwrap();
+    tx4.send(ScanEvent::ScanCompleted {
+        total_issues: 0,
+        health_score: 100,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(
+        store.load(),
+        Some(snap2),
+        "failed-module scan must not overwrite persisted snapshot"
+    );
+}
