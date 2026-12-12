@@ -10,8 +10,9 @@ export global Theme {
     // Mirrors Windows SPI_GETCLIENTAREAANIMATION (true when animations are off).
     in-out property <bool> reduced-motion: false;
 
-    // Typography
-    out property <string> font-family: "Segoe UI";
+    // Typography (defaults to Segoe UI; switches to Microsoft YaHei UI /
+    // Microsoft JhengHei UI automatically on Chinese Windows locales).
+    in-out property <string> font-family: "Segoe UI";
     out property <string> mono-family: "Consolas";
 
     out property <length> font-caption: 12px;

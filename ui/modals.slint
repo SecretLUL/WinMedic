@@ -179,9 +179,12 @@ export component ModalOverlay inherits Rectangle {
 
                         ScrollView {
                             height: Math.min(confirm-body-text.preferred-height + 8px, 280px);
+                            content-width: self.visible-width;
+                            horizontal-scrollbar-policy: always-off;
 
                             VerticalLayout {
-                                padding-right: 4px;
+                                width: 100%;
+                                padding-right: 6px;
 
                                 confirm-body-text := Text {
                                     text: root.state.confirm-body;
@@ -271,8 +274,11 @@ export component ModalOverlay inherits Rectangle {
                     ScrollView {
                         width: 100%;
                         height: 100%;
+                        content-width: self.visible-width;
+                        horizontal-scrollbar-policy: always-off;
 
                         VerticalLayout {
+                            width: 100%;
                             padding: 10px;
 
                             Text {
@@ -280,7 +286,7 @@ export component ModalOverlay inherits Rectangle {
                                 font-family: Theme.mono-family;
                                 font-size: Theme.font-caption;
                                 color: Theme.text;
-                                wrap: word-wrap;
+                                wrap: char-wrap;
                                 accessible-role: text;
                                 accessible-label: "Crash report preview";
                             }
@@ -360,8 +366,11 @@ export component ModalOverlay inherits Rectangle {
                     ScrollView {
                         width: 100%;
                         height: 100%;
+                        content-width: self.visible-width;
+                        horizontal-scrollbar-policy: always-off;
 
                         VerticalLayout {
+                            width: 100%;
                             padding: 10px;
 
                             Text {
@@ -369,7 +378,7 @@ export component ModalOverlay inherits Rectangle {
                                 font-family: Theme.mono-family;
                                 font-size: Theme.font-caption;
                                 color: Theme.text;
-                                wrap: word-wrap;
+                                wrap: char-wrap;
                                 accessible-role: text;
                                 accessible-label: "Usage report JSON payload";
                             }
@@ -602,8 +611,11 @@ export component ModalOverlay inherits Rectangle {
                     ScrollView {
                         width: 100%;
                         height: 100%;
+                        content-width: self.visible-width;
+                        horizontal-scrollbar-policy: always-off;
 
                         help-list := VerticalLayout {
+                            width: 100%;
                             padding: 6px;
                             spacing: 2px;
 
