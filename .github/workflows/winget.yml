@@ -100,7 +100,7 @@ jobs:
           # is finished and correct by the time this workflow runs, so nothing
           # is lost by saying so loudly.
           if (-not $env:WINGET_TOKEN) {
-            Write-Host "::error::No WINGET_TOKEN secret is set, so $env:TAG cannot be submitted to WinGet. See .github/RELEASING.md."
+            Write-Host "::error::No WINGET_TOKEN secret is set, so $env:TAG cannot be submitted to WinGet. See docs/RELEASING.md."
             Add-Summary @(
               "### ``$env:TAG`` was not submitted to WinGet"
               ''
@@ -110,7 +110,7 @@ jobs:
               '2. Create a **classic** personal access token with the `public_repo` and `workflow` scopes.'
               '3. Save it as the repository secret `WINGET_TOKEN`.'
               ''
-              'Then re-run this workflow from the Actions tab with the tag `' + $env:TAG + '`. `.github/RELEASING.md` has the rest.'
+              'Then re-run this workflow from the Actions tab with the tag `' + $env:TAG + '`. `docs/RELEASING.md` has the rest.'
             )
             exit 1
           }
