@@ -346,18 +346,21 @@ impl MountedHiveGuard {
     }
 
     /// Explicitly unload the temporary hive now.
+    ///
+    /// Keeps `self.loaded = true` and preserves live hive registration across
+    /// the `.await` point so an abort mid-unload (e.g. `Ctrl+C` /
+    /// `JoinSet::shutdown`) still runs [`Drop`] cleanup and leaves the key
+    /// visible to [`unload_all_live_hives_sync`].
     pub async fn unload(mut self) -> Result<(), String> {
         if !self.loaded {
             return Ok(());
         }
-        self.loaded = false;
-        if self.allow_sync_fallback {
-            unregister_live_hive(&self.mount_key);
-        }
-        let out = self
+        let result = self
             .runner
             .run("reg.exe", &["unload", &self.mount_key], REG_HIVE_TIMEOUT)
-            .await?;
+            .await;
+        self.loaded = false;
+        let out = result?;
         if !out.success {
             let detail = out.stderr.trim();
             return Err(format!(
@@ -371,6 +374,9 @@ impl MountedHiveGuard {
                 }
             ));
         }
+        if self.allow_sync_fallback {
+            unregister_live_hive(&self.mount_key);
+        }
         Ok(())
     }
 }
@@ -382,22 +388,26 @@ impl Drop for MountedHiveGuard {
         }
         self.loaded = false;
         let mount_key = self.mount_key.clone();
-        if self.allow_sync_fallback {
-            unregister_live_hive(&mount_key);
-        }
+        let allow_sync_fallback = self.allow_sync_fallback;
         let runner = self.runner.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let task = handle.spawn(async move {
-                let _ = runner
+                if let Ok(out) = runner
                     .run("reg.exe", &["unload", &mount_key], REG_HIVE_TIMEOUT)
-                    .await;
+                    .await
+                    && out.success
+                    && allow_sync_fallback
+                {
+                    unregister_live_hive(&mount_key);
+                }
             });
             if let Ok(mut pending) = PENDING_HIVE_UNLOADS.lock() {
                 pending.retain(|t| !t.is_finished());
                 pending.push(task);
             }
-        } else if self.allow_sync_fallback {
+        } else if allow_sync_fallback {
             unload_live_key_sync(&mount_key);
+            unregister_live_hive(&mount_key);
         }
     }
 }
@@ -1664,5 +1674,75 @@ mod tests {
         let issues = cancelled_mod.scan(None).await.unwrap();
         assert!(issues.is_empty());
         assert!(mock2.executed().is_empty());
+    }
+
+    /// Runner whose first `reg unload` stalls indefinitely (simulating Ctrl+C
+    /// aborting `MountedHiveGuard::unload().await` mid-flight) and whose second
+    /// `reg unload` succeeds immediately via the `Drop` guard.
+    struct StallFirstUnloadRunner {
+        unload_attempts: std::sync::atomic::AtomicUsize,
+        unloaded_keys: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for StallFirstUnloadRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            if program == "reg.exe" && args.first() == Some(&"unload") {
+                let attempt = self.unload_attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(key) = args.get(1) {
+                    self.unloaded_keys.lock().unwrap().push((*key).to_string());
+                }
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_mid_unload_still_runs_drop_fallback_unload() {
+        let runner = Arc::new(StallFirstUnloadRunner {
+            unload_attempts: std::sync::atomic::AtomicUsize::new(0),
+            unloaded_keys: Mutex::new(Vec::new()),
+        });
+        let guard = MountedHiveGuard::load(
+            runner.clone(),
+            "MID_UNLOAD",
+            Path::new(r"D:\Windows\System32\config\SYSTEM"),
+            false,
+        )
+        .await
+        .expect("load succeeds");
+        let mount_key = guard.mount_key().to_string();
+
+        let task = tokio::spawn(async move {
+            let _ = guard.unload().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+        flush_pending_unloads(Duration::from_secs(5)).await;
+
+        assert_eq!(
+            *runner.unloaded_keys.lock().unwrap(),
+            vec![mount_key],
+            "Drop guard must still unload when explicit unload().await is cancelled mid-flight"
+        );
     }
 }

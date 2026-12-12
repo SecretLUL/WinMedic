@@ -2149,14 +2149,22 @@ mod tests {
         let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
         let engine = DiagnosticEngine::with_runner(&AppConfig::default(), mock);
         let (tx, mut rx) = channel::<ScanEvent>(200);
+        let drain = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Some(evt) = rx.recv().await {
+                events.push(evt);
+            }
+            events
+        });
 
         let _issues = engine.run_scan(tx, CancellationToken::new()).await;
+        let events = drain.await.expect("event collector task should complete");
 
         let mut started_modules = Vec::new();
         let mut finished_or_failed = 0;
         let mut saw_completed = false;
 
-        while let Ok(evt) = rx.try_recv() {
+        for evt in events {
             match evt {
                 ScanEvent::ModuleStarted(id) => started_modules.push(id),
                 ScanEvent::ModuleFinished { .. } | ScanEvent::ModuleFailed { .. } => {
@@ -2226,9 +2234,11 @@ mod tests {
             .with_downloads(None),
         ));
         let engine = DiagnosticEngine::with_modules(modules);
-        let (tx, _rx) = channel::<ScanEvent>(200);
+        let (tx, mut rx) = channel::<ScanEvent>(200);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
         let issues = engine.run_scan(tx, CancellationToken::new()).await;
+        let _ = drain.await;
 
         // Should detect DISM corruption and disabled WU / VSS services
         assert!(issues.iter().any(|i| i.id == "sys_dism_corrupt"));
@@ -2247,17 +2257,21 @@ mod tests {
         assert!(engine.verbose_logging);
 
         let (tx, mut rx) = channel::<ScanEvent>(200);
+        let drain = tokio::spawn(async move {
+            let mut saw_debug_log = false;
+            while let Some(evt) = rx.recv().await {
+                if let ScanEvent::ModuleProgressUpdate(prog) = evt
+                    && let Some(log) = prog.log_message
+                    && parse_debug_line(&log).is_some()
+                {
+                    saw_debug_log = true;
+                }
+            }
+            saw_debug_log
+        });
         let _issues = engine.run_scan(tx, CancellationToken::new()).await;
 
-        let mut saw_debug_log = false;
-        while let Ok(evt) = rx.try_recv() {
-            if let ScanEvent::ModuleProgressUpdate(prog) = evt
-                && let Some(log) = prog.log_message
-                && parse_debug_line(&log).is_some()
-            {
-                saw_debug_log = true;
-            }
-        }
+        let saw_debug_log = drain.await.expect("event collector task should complete");
         assert!(
             saw_debug_log,
             "verbose scan should emit lines the UI recognises as traces"

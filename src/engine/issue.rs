@@ -587,7 +587,35 @@ mod tests {
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
-            mk("tweak_ifeo_taskmgr", "tweaks", false).effective_repair_phase(),
+            mk("tweak_bcd_truncatememory", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_bcd_removememory", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_bcd_useplatformclock", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_bcd_safeboot", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_bcd_testsigning", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_bcd_nointegritychecks", "tweaks", true).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_ifeo_taskmgr_exe", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_ifeo_explorer_exe", "tweaks", false).effective_repair_phase(),
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
@@ -599,15 +627,35 @@ mod tests {
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
-            mk("tweak_authroot_disabled", "tweaks", false).effective_repair_phase(),
+            mk("tweak_policy_disable_root_auto_update", "tweaks", false).effective_repair_phase(),
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
-            mk("tweak_svc_disabled_wlansvc", "tweaks", false).effective_repair_phase(),
+            mk("tweak_policy_disable_taskmgr", "tweaks", false).effective_repair_phase(),
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
-            mk("tweak_svc_disabled_bthserv", "tweaks", false).effective_repair_phase(),
+            mk("tweak_policy_disable_regedit", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_policy_disable_cmd", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_policy_app_privacy_mic", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_policy_app_privacy_camera", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_svc_wlansvc", "tweaks", false).effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert_eq!(
+            mk("tweak_svc_bthserv", "tweaks", false).effective_repair_phase(),
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
@@ -619,7 +667,7 @@ mod tests {
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
-            mk("cpu_ac_throttle_capped", "crash_analysis", false).effective_repair_phase(),
+            mk("crash_cpu_ac_throttle_limit", "crash_analysis", false).effective_repair_phase(),
             RepairPhase::PoliciesAndServices
         );
 
