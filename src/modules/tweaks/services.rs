@@ -283,9 +283,103 @@ pub(super) fn service_issue_id(name: &str) -> String {
 pub(super) fn service_benefit(name: &str) -> RepairBenefit {
     match name.to_ascii_lowercase().as_str() {
         "usosvc" | "trustedinstaller" => RepairBenefit::Updates,
-        "dhcp" | "dnscache" | "nsi" | "wcmsvc" => RepairBenefit::Internet,
+        "dhcp" | "dnscache" | "nsi" | "wcmsvc" | "wlansvc" => RepairBenefit::Internet,
+        "bthserv" => RepairBenefit::Devices,
         _ => RepairBenefit::WindowsParts,
     }
+}
+
+/// Hardware-conditional services checked only when matching physical hardware
+/// is present (zero false positives on desktop PCs without Wi-Fi or Bluetooth).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HardwareRequirement {
+    PhysicalWlan,
+    PhysicalBluetooth,
+}
+
+pub(super) struct ConditionalService {
+    pub(super) service: CoreService,
+    pub(super) hardware: HardwareRequirement,
+}
+
+pub(super) const CONDITIONAL_SERVICES: &[ConditionalService] = &[
+    ConditionalService {
+        service: CoreService {
+            name: "WlanSvc",
+            display: "WLAN AutoConfig",
+            restore: StartMode::Auto,
+            breaks: "Wi-Fi disappears from Settings and the taskbar, and this PC cannot see or join wireless networks.",
+            severity: Severity::Warning,
+            often_deliberate: false,
+            start_in_registry: false,
+        },
+        hardware: HardwareRequirement::PhysicalWlan,
+    },
+    ConditionalService {
+        service: CoreService {
+            name: "bthserv",
+            display: "Bluetooth Support Service",
+            restore: StartMode::Demand,
+            breaks: "Bluetooth devices cannot be paired, connected or discovered.",
+            severity: Severity::Warning,
+            often_deliberate: false,
+            start_in_registry: false,
+        },
+        hardware: HardwareRequirement::PhysicalBluetooth,
+    },
+];
+
+/// Look up any tweak-managed service (core or hardware-conditional) by its
+/// finding ID (`tweak_svc_*`).
+pub(super) fn service_for_issue(issue_id: &str) -> Option<&'static CoreService> {
+    CORE_SERVICES
+        .iter()
+        .chain(CONDITIONAL_SERVICES.iter().map(|c| &c.service))
+        .find(|svc| service_issue_id(svc.name) == issue_id)
+}
+
+/// Language-independent physical WLAN and Bluetooth hardware check via CIM.
+///
+/// - WLAN: `MSFT_NetAdapter` with `HardwareInterface = true` (excludes virtual,
+///   VPN, Hyper-V, and Wi-Fi Direct miniports) and `NdisPhysicalMedium` in
+///   `{1 (WirelessLan), 9 (Native802_11)}` or `InterfaceType = 71 (IEEE80211)`.
+/// - Bluetooth: `Win32_PnPEntity` in `GUID_DEVCLASS_BLUETOOTH`
+///   (`{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}`) on a physical hardware bus
+///   (`USB\`, `PCI\`, `ACPI\`, `SD\`, `UART\`).
+pub(super) const WIRELESS_HARDWARE_SCRIPT: &str = r#"$wlanOk = $false; $hasWlan = $false; $btOk = $false; $hasBt = $false
+try {
+  $adapters = @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapter -ErrorAction Stop)
+  $wlanOk = $true
+  $hasWlan = @($adapters | Where-Object { $_.HardwareInterface -eq $true -and ($_.NdisPhysicalMedium -in @(1, 9) -or $_.InterfaceType -eq 71) }).Count -gt 0
+} catch {}
+try {
+  $bt = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "ClassGuid='{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}'" -ErrorAction Stop)
+  $btOk = $true
+  $hasBt = @($bt | Where-Object { $_.PNPDeviceID -match '^(USB|PCI|ACPI|SD|UART)\\' }).Count -gt 0
+} catch {}
+[PSCustomObject]@{ wlan_ok = $wlanOk; has_wlan = $hasWlan; bt_ok = $btOk; has_bluetooth = $hasBt } | ConvertTo-Json -Compress"#;
+
+/// Parsed result of [`WIRELESS_HARDWARE_SCRIPT`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct WirelessHardware {
+    #[serde(default)]
+    pub wlan_ok: bool,
+    #[serde(default)]
+    pub has_wlan: bool,
+    #[serde(default)]
+    pub bt_ok: bool,
+    #[serde(default)]
+    pub has_bluetooth: bool,
+}
+
+/// Parse the JSON emitted by [`WIRELESS_HARDWARE_SCRIPT`].
+pub fn parse_wireless_hardware(stdout: &str) -> Result<WirelessHardware, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("Wireless hardware CIM query returned empty output".to_string());
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|e| format!("Could not parse wireless hardware JSON: {e}"))
 }
 
 /// Where each service's settings are, `Start` among them.

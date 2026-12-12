@@ -45,9 +45,17 @@ fn module(mock: MockCommandRunner, dir: &Path, hosts: &[u8]) -> TweaksModule {
     )
 }
 
-/// Every service enabled, no policy, not in a domain.
+/// Every service enabled, no policy, not in a domain, clean BCD and Defender exclusions.
 fn healthy(mock: &MockCommandRunner) {
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "BcdStore",
+        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
+    );
+    mock.add_response(
+        "Get-MpPreference",
+        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
+    );
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 }
@@ -271,7 +279,7 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     let refused = || CmdOutput::failed(5, "Access is denied.");
 
     // No list of services, a registry that refuses, and WMI silent
-    // about the domain.
+    // about the domain, BCD, and Defender exclusions.
     let mock = MockCommandRunner::new();
     mock.add_response("query type=", refused());
     mock.add_response("reg.exe", refused());
@@ -281,19 +289,38 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
         [
             SERVICE_CHAINS_NOT_CHECKED,
             SERVICE_GROUPING_NOT_CHECKED,
-            MEMBERSHIP_NOT_KNOWN
+            MEMBERSHIP_NOT_KNOWN,
+            DEFENDER_EXCLUSIONS_NOT_CHECKED,
+            BCD_NOT_CHECKED,
+            PROFILES_NOT_CHECKED,
+            SHELL_TOOLS_NOT_CHECKED,
+            TLS_NOT_CHECKED,
         ]
     );
 
-    // A standalone PC whose policies cannot be read.
+    // A standalone PC whose policies and registry keys cannot be read.
     let mock = MockCommandRunner::new();
     services_listed(&mock);
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "BcdStore",
+        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
+    );
+    mock.add_response(
+        "Get-MpPreference",
+        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
+    );
     mock.add_response("reg.exe", refused());
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     assert_eq!(
         notes_after("policies_unread", mock).await,
-        [SERVICE_GROUPING_NOT_CHECKED, POLICIES_NOT_CHECKED]
+        [
+            SERVICE_GROUPING_NOT_CHECKED,
+            POLICIES_NOT_CHECKED,
+            PROFILES_NOT_CHECKED,
+            SHELL_TOOLS_NOT_CHECKED,
+            TLS_NOT_CHECKED,
+        ]
     );
 
     // Defender switched off by policy, and nobody says whether the PC
@@ -301,6 +328,14 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     let mock = MockCommandRunner::new();
     services_listed(&mock);
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "BcdStore",
+        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
+    );
+    mock.add_response(
+        "Get-MpPreference",
+        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
+    );
     mock.add_response(
         format!("query {DEFENDER_POLICY_KEY}"),
         CmdOutput::ok(defender_switched_off()),
