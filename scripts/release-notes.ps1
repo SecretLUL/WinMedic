@@ -5,11 +5,11 @@
     the version before.
 
 .DESCRIPTION
-    The release workflow runs this when no hand-written
-    docs/release-notes/<tag>.md exists. Gemini gets the commit messages and the
-    merged pull requests since the previous tag, and two notes that were
-    written by hand as the style to follow. The title and the changelog link
-    are added here, not by Gemini: both are facts this script knows.
+    The release workflow runs this to generate release notes with Gemini.
+    Gemini gets the commit messages and merged pull requests since the
+    previous tag, plus recent published release notes from GitHub Releases as
+    the style to follow. The title and the changelog link are added here, not
+    by Gemini: both are facts this script knows.
 
         ./scripts/release-notes.ps1 -Tag v0.18.1 -OutFile notes.md
         ./scripts/release-notes.ps1 -Tag v0.18.1 -ShowRequest   # calls nothing, costs nothing
@@ -73,7 +73,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot -Parent
-$notesDir = Join-Path $root 'docs/release-notes'
 
 # v0.18.1 or v0.18.1-pre.2. A release sorts after the pre-releases of its
 # version, which is what Rank is for.
@@ -136,27 +135,44 @@ foreach ($number in $numbers) {
 
 if (-not $commits -and -not $pulls) { throw "Nothing changed between $($previous.Name) and $Head." }
 
-# --- The style to follow -----------------------------------------------------
+# --- The style to follow (from published GitHub Releases) --------------------
 
 # Without the title and the changelog link, which Gemini is not asked for.
-function Get-NotesBody([string] $Path) {
-    $text = (Get-Content -Raw -LiteralPath $Path) -replace "`r`n", "`n"
+function Format-NotesBody([string] $Body) {
+    $text = $Body -replace "`r`n", "`n"
     $text = $text -replace '\A# [^\n]*\n', ''
     $text = $text -replace '(?s)\n---\s*\n+\*\*Full changelog\*\*[^\n]*\s*\z', ''
     $text.Trim()
 }
 
-$written = @(Get-ChildItem -LiteralPath $notesDir -Filter 'v*.md' |
-        ForEach-Object {
-            $version = ConvertTo-ReleaseVersion $_.BaseName
-            if ($version -and $version.Name -ne $Tag) { $version | Add-Member -NotePropertyName Path -NotePropertyValue $_.FullName -PassThru }
-        } | Sort-Object Version, Rank)
+$published = @()
+$releasesJson = gh api "repos/$Repository/releases?per_page=30" 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $releasesJson) {
+    Write-Host '::warning::Could not read earlier GitHub releases; writing notes without style examples.'
+} else {
+    $published = @($releasesJson | ConvertFrom-Json |
+            Where-Object { -not $_.draft -and $_.body -and $_.tag_name -and $_.tag_name -ne $Tag } |
+            ForEach-Object {
+                $version = ConvertTo-ReleaseVersion $_.tag_name
+                if ($version) {
+                    $cleanBody = Format-NotesBody $_.body
+                    if ($cleanBody) {
+                        $version | Add-Member -NotePropertyName Body -NotePropertyValue $cleanBody -PassThru
+                    }
+                }
+            } | Sort-Object Version, Rank)
+}
 
-$exampleRelease = $written | Where-Object { -not $_.IsPre } | Select-Object -Last 1
-$examplePre = $written | Where-Object { $_.IsPre } | Select-Object -Last 1
-# What the previews of this very version already told their testers. Read and
-# approved by a person, so worth more than the commits it was written from.
-$previews = @($written | Where-Object { $_.IsPre -and $_.Version -eq $target.Version })
+function Select-StyleExample($Items) {
+    $curated = $Items | Where-Object { $_.Body -notmatch "(?m)^## What's Changed\b" } | Select-Object -Last 1
+    if ($curated) { return $curated }
+    return ($Items | Select-Object -Last 1)
+}
+
+$exampleRelease = Select-StyleExample ($published | Where-Object { -not $_.IsPre })
+$examplePre = Select-StyleExample ($published | Where-Object { $_.IsPre })
+# Earlier published previews of this very version, if still present on GitHub Releases.
+$previews = @($published | Where-Object { $_.IsPre -and $_.Version -eq $target.Version })
 
 # --- The request -------------------------------------------------------------
 
@@ -171,7 +187,7 @@ You write the release notes of WinMedic, a free Windows tool that finds and repa
 
 This version, $Tag, is $kind.
 
-You are given the commit messages and pull requests since $($previous.Name), and notes that were written by hand for earlier versions. Follow those notes in structure, tone, length and Markdown: a short opening paragraph that says what this version is about, a horizontal rule, the list of changes with a bold lead-in per item, and '## Good to know' for limits, unchanged behaviour and anything a user could otherwise be surprised by. Wrap lines at about 76 characters, as they do.
+You are given the commit messages and pull requests since $($previous.Name), and notes from earlier published releases on GitHub. Follow those notes in structure, tone, length and Markdown: a short opening paragraph that says what this version is about, a horizontal rule, the list of changes with a bold lead-in per item, and '## Good to know' for limits, unchanged behaviour and anything a user could otherwise be surprised by. Wrap lines at about 76 characters, as they do.
 
 What matters most is that every sentence is true. The notes are published the moment you finish, and nobody reads them first. State only what the material supports. Where the material leaves a detail open (a number, a wording in the window, where a setting is found, what is sent or stored), leave the detail out; do not fill it in from what would be usual. This holds most of all for anything about privacy, data that leaves the PC, and what a repair changes on the system.
 
@@ -188,17 +204,17 @@ function Format-Block([string] $Name, [string] $Text, [string] $Attributes = '')
 
 $parts = @()
 if ($exampleRelease) {
-    $parts += Format-Block 'example_release_notes' (Get-NotesBody $exampleRelease.Path) " version=`"$($exampleRelease.Name)`""
+    $parts += Format-Block 'example_release_notes' $exampleRelease.Body " version=`"$($exampleRelease.Name)`""
 }
 if ($examplePre) {
-    $parts += Format-Block 'example_prerelease_notes' (Get-NotesBody $examplePre.Path) " version=`"$($examplePre.Name)`""
+    $parts += Format-Block 'example_prerelease_notes' $examplePre.Body " version=`"$($examplePre.Name)`""
 }
 foreach ($preview in $previews) {
     if ($examplePre -and $preview.Name -eq $examplePre.Name) { continue }
-    $parts += Format-Block 'earlier_preview_notes' (Get-NotesBody $preview.Path) " version=`"$($preview.Name)`""
+    $parts += Format-Block 'earlier_preview_notes' $preview.Body " version=`"$($preview.Name)`""
 }
 if ($previews) {
-    $parts += "The notes of $(@($previews.Name) -join ', ') describe previews of this same version. A person read and approved them, so where they and a commit message differ, they are right."
+    $parts += "The notes of $(@($previews.Name) -join ', ') describe earlier published previews of this same version."
 }
 foreach ($pull in $pulls) {
     $parts += Format-Block 'pull_request' "$($pull.title)`n`n$($pull.body)" " number=`"$($pull.number)`""
