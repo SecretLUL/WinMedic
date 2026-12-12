@@ -406,71 +406,86 @@ export component StatusBar inherits Rectangle {
     // so existing callers remain backwards-compatible until wired.
     in property <string> mode-text: "";
 
-    height: 30px;
+    height: 31px;
     vertical-stretch: 0;
     background: Theme.chrome;
 
-    VerticalLayout {
-        Rectangle {
-            height: 1px;
-            background: Theme.border;
-        }
+    // Top 1px chrome divider
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 1px;
+        background: Theme.border;
+    }
+
+    HorizontalLayout {
+        x: 0px;
+        y: 1px;
+        width: 100%;
+        height: root.height - 1px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        alignment: space-between;
 
         HorizontalLayout {
-            padding-left: 16px;
-            padding-right: 16px;
-            spacing: 12px;
-            alignment: space-between;
+            spacing: 8px;
+            horizontal-stretch: 1;
 
-            HorizontalLayout {
-                spacing: 8px;
-                horizontal-stretch: 1;
+            // Subtle activity dot when idle, or compact Fluent progress sweep when busy
+            if !root.is-busy : VerticalLayout {
+                alignment: center;
 
-                // Subtle activity dot when idle, or compact Fluent progress sweep when busy
-                if !root.is-busy : Rectangle {
+                Rectangle {
                     width: 6px;
                     height: 6px;
                     border-radius: 3px;
-                    y: (parent.height - self.height) / 2;
                     background: Theme.accent;
-                }
-
-                if root.is-busy : FluentProgressBar {
-                    width: 64px;
-                    bar-height: 4px;
-                    indeterminate: true;
-                    y: (parent.height - self.height) / 2;
-                }
-
-                Text {
-                    text: root.message;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                    accessible-role: text;
-                    accessible-label: "Status: " + root.message;
-                    accessible-live-region: polite;
                 }
             }
 
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: end;
+            if root.is-busy : VerticalLayout {
+                alignment: center;
 
-                if root.mode-text != "" : Rectangle {
-                    height: 18px;
-                    y: (parent.height - self.height) / 2;
+                FluentProgressBar {
+                    width: 64px;
+                    bar-height: 4px;
+                    indeterminate: true;
+                }
+            }
+
+            Text {
+                text: root.message;
+                font-family: Theme.font-family;
+                font-size: Theme.font-caption;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: text;
+                accessible-label: "Status: " + root.message;
+                accessible-live-region: polite;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+
+            if root.mode-text != "" : VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    height: 20px;
                     border-radius: Theme.radius-sm;
                     background: Theme.subtle;
                     border-width: 1px;
                     border-color: Theme.border;
 
                     HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
+                        padding-left: 7px;
+                        padding-right: 7px;
                         alignment: center;
 
                         Text {
@@ -483,16 +498,16 @@ export component StatusBar inherits Rectangle {
                         }
                     }
                 }
+            }
 
-                Text {
-                    text: root.version-text;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                    accessible-role: text;
-                    accessible-label: root.version-text;
-                }
+            Text {
+                text: root.version-text;
+                font-family: Theme.font-family;
+                font-size: Theme.font-caption;
+                color: Theme.muted;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: root.version-text;
             }
         }
     }

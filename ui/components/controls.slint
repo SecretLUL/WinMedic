@@ -11,6 +11,7 @@ export component FluentCheckbox inherits Rectangle {
 
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
+    min-width: 26px;
     min-height: 26px;
     border-radius: Theme.radius-sm;
     border-width: focus.has-focus && root.interactive ? 2px : 0px;
@@ -27,15 +28,13 @@ export component FluentCheckbox inherits Rectangle {
         accessible-enabled: root.enabled;
         accessible-action-default => {
             if (root.interactive) {
-                root.checked = !root.checked;
-                root.toggled(root.checked);
+                root.toggled(!root.checked);
             }
         }
 
         key-pressed(event) => {
             if (root.interactive && (event.text == " " || event.text == Key.Return)) {
-                root.checked = !root.checked;
-                root.toggled(root.checked);
+                root.toggled(!root.checked);
                 return accept;
             }
             return reject;
@@ -46,8 +45,7 @@ export component FluentCheckbox inherits Rectangle {
         enabled: root.interactive;
         mouse-cursor: root.interactive ? pointer : default;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            root.toggled(!root.checked);
         }
     }
 
@@ -55,7 +53,7 @@ export component FluentCheckbox inherits Rectangle {
         padding-left: 2px;
         padding-right: 2px;
         spacing: root.label != "" ? 8px : 0px;
-        alignment: start;
+        alignment: root.label != "" ? start : center;
 
         box := Rectangle {
             width: 18px;
@@ -130,15 +128,13 @@ export component FluentSwitch inherits Rectangle {
         accessible-enabled: root.enabled;
         accessible-action-default => {
             if (root.interactive) {
-                root.checked = !root.checked;
-                root.toggled(root.checked);
+                root.toggled(!root.checked);
             }
         }
 
         key-pressed(event) => {
             if (root.interactive && (event.text == " " || event.text == Key.Return)) {
-                root.checked = !root.checked;
-                root.toggled(root.checked);
+                root.toggled(!root.checked);
                 return accept;
             }
             return reject;
@@ -149,8 +145,7 @@ export component FluentSwitch inherits Rectangle {
         enabled: root.interactive;
         mouse-cursor: root.interactive ? pointer : default;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            root.toggled(!root.checked);
         }
     }
 
@@ -210,14 +205,12 @@ export component FluentSegmentedControl inherits Rectangle {
                 accessible-enabled: root.enabled;
                 accessible-action-default => {
                     if (root.interactive) {
-                        root.selected-index = idx;
                         root.selected(idx);
                     }
                 }
 
                 key-pressed(event) => {
                     if (root.interactive && (event.text == " " || event.text == Key.Return)) {
-                        root.selected-index = idx;
                         root.selected(idx);
                         return accept;
                     }
@@ -229,7 +222,6 @@ export component FluentSegmentedControl inherits Rectangle {
                 enabled: root.interactive;
                 mouse-cursor: root.interactive ? pointer : default;
                 clicked => {
-                    root.selected-index = idx;
                     root.selected(idx);
                 }
             }

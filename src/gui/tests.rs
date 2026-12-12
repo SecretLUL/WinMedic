@@ -1946,31 +1946,34 @@ fn advanced_collapsible_logs_toggle_via_button_and_uppercase_l_shortcut() {
             .any(|l| l.contains("Module 'network' finished."))
     );
 
-    // Uppercase `L` toggles log drawer on TAB_HOME in Advanced mode.
+    // Both uppercase `L` and lowercase `l` toggle log drawer on TAB_HOME in
+    // Advanced mode without ever switching tabs.
     assert_eq!(
         h.press_key_mods("L", false, false, false, true, false),
         EventResult::Accept
     );
     assert!(!h.window.get_home().log_open);
-    assert_eq!(
-        h.press_key_mods("L", false, false, false, true, false),
-        EventResult::Accept
-    );
-    assert!(h.window.get_home().log_open);
+    assert_eq!(h.app().active_tab, TAB_HOME);
 
-    // While typing, `L` is rejected and leaves log state untouched.
+    assert_eq!(h.press_key("l"), EventResult::Accept);
+    assert!(h.window.get_home().log_open);
+    assert_eq!(h.app().active_tab, TAB_HOME);
+
+    // While typing, both `l` and `L` are rejected and leave log/tab state untouched.
     h.window.set_text_input_focused(true);
     assert_eq!(
         h.press_key_mods("L", false, false, false, true, false),
         EventResult::Reject
     );
+    assert_eq!(h.press_key("l"), EventResult::Reject);
     assert!(h.window.get_home().log_open);
+    assert_eq!(h.app().active_tab, TAB_HOME);
     h.window.set_text_input_focused(false);
 
-    // Lowercase `l` does NOT toggle logs; it navigates tabs.
-    h.press_key("l");
-    assert_eq!(h.app().active_tab, TAB_SETTINGS);
-    assert!(h.ui().log_open);
+    // Lowercase `l` toggles logs off and stays on TAB_HOME (never switches tabs).
+    assert_eq!(h.press_key("l"), EventResult::Accept);
+    assert!(!h.window.get_home().log_open);
+    assert_eq!(h.app().active_tab, TAB_HOME);
 }
 
 #[test]
@@ -2914,4 +2917,290 @@ fn minimized_window_closes_when_should_quit_is_set_in_logic() {
     rt.tick_logic();
     assert!(rt.app.should_quit);
     assert_eq!(rt.handle_close_request(), CloseRequestResponse::HideWindow);
+}
+
+#[test]
+fn persistent_models_preserve_identity_and_smooth_scan_bar_animation() {
+    let mut app = fresh_app();
+    app.scan.is_scanning = true;
+    app.scan.overall_progress = 10;
+    if let Some(m) = app.scan.module_progress_list.get_mut(0) {
+        m.percent = 10;
+        m.step = "Inspecting system files".into();
+    }
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.window.global::<Theme>().set_reduced_motion(false);
+    let checks_model_before = h.window.get_home().checks;
+    let frame_start = h.render();
+
+    // Update overall and per-module progress; persistent ModelRc identity must stay identical
+    // so Slint's Repeater updates rows in-place instead of destroying FluentProgressBar.
+    {
+        let mut app = h.app_mut();
+        app.scan.overall_progress = 90;
+        if let Some(m) = app.scan.module_progress_list.get_mut(0) {
+            m.percent = 90;
+        }
+    }
+    h.sync();
+    h.window.global::<Theme>().set_reduced_motion(false);
+    let checks_model_after = h.window.get_home().checks;
+    assert_eq!(
+        checks_model_before, checks_model_after,
+        "checks ModelRc must keep Rc pointer identity across sync_to_window ticks"
+    );
+
+    // Mid-animation frame (~60ms into the 320ms glide) must differ from both start and settled.
+    std::thread::sleep(Duration::from_millis(60));
+    let frame_mid = h.render();
+    std::thread::sleep(Duration::from_millis(340));
+    let frame_end = h.render();
+
+    assert_ne!(
+        frame_start, frame_mid,
+        "progress bar must begin animating smoothly after update"
+    );
+    assert_ne!(
+        frame_mid, frame_end,
+        "mid-transition frame must differ from settled 90% frame (smooth glide, not instant snap)"
+    );
+}
+
+#[test]
+fn l_key_toggles_logs_only_and_never_switches_tabs_via_dispatch_event() {
+    let mut app = fresh_app();
+    app.scan.duration = Some(Duration::from_secs(10));
+    app.issues = vec![issue("a", "Sample finding", Severity::Warning)];
+    app.scan
+        .log_messages
+        .push_back("[OK] Scan completed".into());
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+
+    assert_eq!(h.app().active_tab, TAB_HOME);
+    assert!(!h.window.get_home().log_open);
+
+    // Lowercase `l` opens logs and stays on Home.
+    h.dispatch_text("l");
+    assert!(h.window.get_home().log_open);
+    assert!(h.ui().log_open);
+    assert_eq!(h.app().active_tab, TAB_HOME);
+
+    // Uppercase `L` closes logs and stays on Home.
+    h.dispatch_text("L");
+    assert!(!h.window.get_home().log_open);
+    assert_eq!(h.app().active_tab, TAB_HOME);
+
+    // On Settings tab, neither `l` nor `L` switches tabs.
+    h.dispatch_text("2");
+    assert_eq!(h.app().active_tab, TAB_SETTINGS);
+    h.dispatch_text("l");
+    assert_eq!(h.app().active_tab, TAB_SETTINGS);
+    h.dispatch_text("L");
+    assert_eq!(h.app().active_tab, TAB_SETTINGS);
+
+    // In Easy mode on Home, `l` does not switch tabs either.
+    h.dispatch_text("1");
+    h.window.invoke_toggle_advanced_mode();
+    h.render();
+    assert!(!h.app().config.advanced_mode);
+    h.dispatch_text("l");
+    assert_eq!(h.app().active_tab, TAB_HOME);
+}
+
+#[test]
+fn log_drawer_remembers_scroll_position_across_close_reopen_and_switches() {
+    let mut app = fresh_app();
+    app.scan.duration = Some(Duration::from_secs(10));
+    app.issues = vec![issue("a", "Sample finding", Severity::Warning)];
+    app.scan.log_messages.clear();
+    for i in 0..80 {
+        app.scan
+            .log_messages
+            .push_back(format!("[OK] Scan log line {i:03} — diagnostic trace"));
+    }
+    for i in 0..80 {
+        app.repair
+            .console_lines
+            .push_back(format!("[OK] Repair output line {i:03} — command trace"));
+    }
+
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.dispatch_text("l");
+    assert!(h.window.get_home().log_open);
+    assert_eq!(h.window.get_scan_log_scroll_y(), 0.0);
+
+    // Scroll down inside the open log drawer (near the bottom of the 960x640 window).
+    let log_pos = slint::LogicalPosition::new(320.0, 560.0);
+    for _ in 0..4 {
+        h.window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: log_pos,
+                delta_x: 0.0,
+                delta_y: -80.0,
+            });
+        h.render();
+    }
+    let scrolled_y = h.window.get_scan_log_scroll_y();
+    assert!(
+        scrolled_y < -20.0,
+        "expected scan log to scroll down, got scan_log_scroll_y={scrolled_y}"
+    );
+
+    // Close and reopen via `l`: scroll offset must be restored.
+    h.dispatch_text("l");
+    assert!(!h.window.get_home().log_open);
+    h.dispatch_text("l");
+    assert!(h.window.get_home().log_open);
+    h.render();
+    assert!(
+        (h.window.get_scan_log_scroll_y() - scrolled_y).abs() < 1.0,
+        "expected scan_log_scroll_y ~{scrolled_y} after reopen, got {}",
+        h.window.get_scan_log_scroll_y()
+    );
+
+    // Switch to Settings tab and back: scroll offset must still be preserved.
+    h.dispatch_text("2");
+    assert_eq!(h.app().active_tab, TAB_SETTINGS);
+    h.dispatch_text("1");
+    assert_eq!(h.app().active_tab, TAB_HOME);
+    h.render();
+    assert!(
+        (h.window.get_scan_log_scroll_y() - scrolled_y).abs() < 1.0,
+        "scan_log_scroll_y must survive tab switches"
+    );
+
+    // Switch to Repair output, scroll it independently, then return to Scan log.
+    h.window.invoke_select_log_kind(1);
+    h.render();
+    assert_eq!(h.window.get_repair_log_scroll_y(), 0.0);
+    h.window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: log_pos,
+            delta_x: 0.0,
+            delta_y: -120.0,
+        });
+    h.render();
+    let repair_scrolled_y = h.window.get_repair_log_scroll_y();
+    assert!(repair_scrolled_y < -20.0);
+
+    h.window.invoke_select_log_kind(0);
+    h.render();
+    assert!(
+        (h.window.get_scan_log_scroll_y() - scrolled_y).abs() < 1.0,
+        "scan log scroll must stay independent of repair log scroll"
+    );
+    assert!(
+        (h.window.get_repair_log_scroll_y() - repair_scrolled_y).abs() < 1.0,
+        "repair log scroll must stay preserved when switching back to scan log"
+    );
+}
+
+#[test]
+fn checkbox_and_finding_row_clicks_succeed_on_first_click_across_sync_ticks() {
+    let mut app = fresh_app();
+    app.scan.duration = Some(Duration::from_secs(10));
+    app.scan.health_score = 70;
+    let mut fixable_a = issue("fix_a", "First fixable finding", Severity::Critical);
+    fixable_a.is_selected = true;
+    let mut fixable_b = issue("fix_b", "Second fixable finding", Severity::Warning);
+    fixable_b.is_selected = true;
+    let mut manual = issue("manual_c", "Manual advice finding", Severity::Info).with_advice_only();
+    manual.is_selected = false;
+    let mut fixed = issue("fixed_d", "Already fixed finding", Severity::Info);
+    fixed.is_fixed = true;
+    fixed.is_selected = false;
+    app.issues = vec![fixable_a, fixable_b, manual, fixed];
+
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+
+    // Persistent ModelRc identity across sync ticks prevents repeater tear-down mid-click.
+    let items_before = h.window.get_findings().items;
+    h.sync();
+    assert_eq!(
+        items_before,
+        h.window.get_findings().items,
+        "findings.items ModelRc must remain pointer-identical across sync_to_window ticks"
+    );
+
+    // Helper: click at (x, y) while injecting a sync_to_window tick between
+    // PointerPressed and PointerReleased (simulating the 1s idle poll timer).
+    let click_with_mid_sync = |x: f32, y: f32| {
+        let pos = slint::LogicalPosition::new(x, y);
+        h.window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        h.window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        // Simulate the 1-second idle poll firing while the mouse button is held down.
+        h.sync();
+        h.render();
+        h.window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: slint::platform::PointerEventButton::Left,
+            });
+        h.render();
+    };
+
+    // Locate row 0's checkbox horizontally (~36px from left edge) and vertically
+    // by scanning inside the master list area (y in 230..330) for the first hit.
+    // Row 0 starts right below header + filter bar + summary bar.
+    let mut row0_y = None;
+    for candidate_y in (235..=320).step_by(5) {
+        let before = h.app().issues[0].is_selected;
+        click_with_mid_sync(42.0, candidate_y as f32);
+        if h.app().issues[0].is_selected != before {
+            row0_y = Some(candidate_y as f32);
+            break;
+        }
+    }
+    let row0_y =
+        row0_y.expect("clicking row 0 checkbox with mid-click sync must toggle on first click");
+    assert!(
+        !h.app().issues[0].is_selected,
+        "row 0 should now be unticked after single click"
+    );
+
+    // Verify one-way binding was NOT broken by clicking: Select All re-ticks row 0,
+    // and a single click unticks it again immediately.
+    h.window.invoke_select_all();
+    h.render();
+    assert!(h.app().issues[0].is_selected);
+    click_with_mid_sync(42.0, row0_y);
+    assert!(
+        !h.app().issues[0].is_selected,
+        "checkbox must untick on first click again after select_all"
+    );
+
+    // Clicking row 1 body (55px below row 0, x=200) with mid-click sync selects row 1 on first click.
+    let row1_y = row0_y + 55.0;
+    click_with_mid_sync(200.0, row1_y);
+    assert_eq!(
+        h.app().selected_filtered_index,
+        1,
+        "row 1 must select on first click even when sync_to_window fires mid-click"
+    );
+
+    // Clicking row 2's (Manual / Advice only) leading circular status glyph (x=42)
+    // selects row 2 cleanly and never toggles is_selected.
+    let row2_y = row0_y + 110.0;
+    click_with_mid_sync(42.0, row2_y);
+    assert_eq!(
+        h.app().selected_filtered_index,
+        2,
+        "clicking a Manual / Advice only finding's leading icon must select the row"
+    );
+    assert!(
+        !h.app().issues[2].is_selected,
+        "Manual / Advice only finding must never become selected for repair"
+    );
 }

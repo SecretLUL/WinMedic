@@ -16,6 +16,15 @@ export component FluentProgressBar inherits Rectangle {
     in property <length> bar-height: 6px;
 
     private property <float> clamped: Math.clamp(root.progress, 0.0, 1.0);
+    // Smoothly tracks determinate progress (resets to 0 while indeterminate
+    // so transitioning from indeterminate -> determinate glides smoothly from
+    // 0% instead of snapping, and window resizes never lag).
+    private property <float> display-progress: root.indeterminate ? 0.0 : root.clamped;
+    animate display-progress {
+        duration: Theme.reduced-motion ? 0ms : 320ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+
     private property <color> fill-color: {
         if (root.tone == 1) { Theme.green }
         else if (root.tone == 2) { Theme.amber }
@@ -33,16 +42,17 @@ export component FluentProgressBar inherits Rectangle {
     accessible-value-maximum: 100;
     accessible-value: root.indeterminate ? "In progress" : Math.round(root.clamped * 100) + "%";
 
-    // Determinate fill
-    if !root.indeterminate : Rectangle {
+    // Determinate fill (always mounted so indeterminate -> determinate glides smoothly from 0)
+    Rectangle {
+        visible: !root.indeterminate && root.display-progress > 0.001;
         x: 0px;
         y: 0px;
         height: parent.height;
-        width: parent.width * root.clamped;
+        width: parent.width * root.display-progress;
         border-radius: parent.border-radius;
         background: root.fill-color;
 
-        animate width { duration: Theme.anim-normal; easing: ease-out; }
+        animate background { duration: Theme.anim-normal; }
     }
 
     // Indeterminate Win11 Fluent sweep (evaluated only while indeterminate)
