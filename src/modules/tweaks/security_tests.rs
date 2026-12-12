@@ -123,10 +123,25 @@ fn bcd_wmi_parser_maps_official_element_types_and_avoids_numproc_false_positives
 
 #[test]
 fn bcdedit_fallback_parses_multilingual_output_and_fails_safe() {
+    // Healthy German Windows `bcdedit /enum {current}` uses localized row
+    // labels (`Bezeichner`, `Gerät`, `Pfad`, `Systemstamm`) with no traps —
+    // must succeed as healthy rather than triggering `BCD_NOT_CHECKED`.
+    let healthy_german = "\r\nWindows-Startladeprogramm\r\n-------------------------\r\n\
+Bezeichner              {current}\r\n\
+Gerät                   partition=C:\r\n\
+Pfad                    \\WINDOWS\\system32\\winload.efi\r\n\
+Beschreibung            Windows 11\r\n\
+Gebietsschema           de-DE\r\n\
+Betriebssystemgerät     partition=C:\r\n\
+Systemstamm             \\WINDOWS\r\n";
+    let healthy_state = parse_bcdedit_enum(healthy_german, 16).unwrap();
+    assert!(bcd_hits(&healthy_state).is_empty(), "{healthy_state:?}");
+
+    // Localized German labels alongside ASCII BCD tweak keys.
     let german = "\r\nWindows-Startladeprogramm\r\n-------------------------\r\n\
-identifier              {current}\r\n\
-device                  partition=C:\r\n\
-path                    \\WINDOWS\\system32\\winload.efi\r\n\
+Bezeichner              {current}\r\n\
+Gerät                   partition=C:\r\n\
+Pfad                    \\WINDOWS\\system32\\winload.efi\r\n\
 numproc                 4\r\n\
 truncatememory          0x100000000\r\n\
 useplatformclock        Ja\r\n\
@@ -143,10 +158,13 @@ nointegritychecks       Ja\r\n";
     assert_eq!(state.nointegritychecks, Some(true));
 
     // Unknown localized boolean token fails safe (None -> no invented finding).
-    let unknown_bool = "identifier {current}\r\nuseplatformclock MaybeLocalizedToken\r\n";
+    let unknown_bool = "Bezeichner {current}\r\nuseplatformclock MaybeLocalizedToken\r\n";
     let safe_state = parse_bcdedit_enum(unknown_bool, 8).unwrap();
     assert_eq!(safe_state.useplatformclock, None);
     assert!(bcd_hits(&safe_state).is_empty());
+
+    // Error text without any BCD markers must still return Err.
+    assert!(parse_bcdedit_enum("Zugriff verweigert.", 8).is_err());
 }
 
 #[tokio::test]
