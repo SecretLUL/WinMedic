@@ -95,6 +95,18 @@ fn rich_easy_scanning_app(theme: ThemePreference) -> App {
     app
 }
 
+fn rich_easy_repairing_app(theme: ThemePreference) -> App {
+    let mut app = rich_easy_result_app(theme);
+    app.repair.is_fixing = true;
+    app.repair.total_to_fix = 2;
+    app.repair.fixed_count = 1;
+    app.repair.failed_count = 0;
+    app.repair.step_since = Instant::now().checked_sub(Duration::from_secs(75));
+    app.repair.step_percent = Some(48.0);
+    app.repair.current_fix_title = "Windows component store has repairable corruption".into();
+    app
+}
+
 fn rich_easy_restart_app(theme: ThemePreference) -> App {
     let mut app = easy_fresh_app();
     app.config.theme = theme;
@@ -222,6 +234,12 @@ fn rich_settings_undo_app(theme: ThemePreference) -> App {
 
 fn rich_banners_all_app(theme: ThemePreference) -> App {
     let mut app = crashed(with_update(rich_advanced_findings_app(theme)));
+    if let Some(update) = app.available_update.as_mut() {
+        update.current_version = env!("CARGO_PKG_VERSION").to_string();
+        update.latest_version = "v0.20.0".to_string();
+        update.release_url =
+            "https://github.com/SecretLUL/WinMedic/releases/tag/v0.20.0".to_string();
+    }
     app.issues[0].is_reboot_pending = true;
     app.scan.not_checked = crate::modules::NotChecked::of(
         "network",
@@ -333,6 +351,15 @@ fn capture_all_visual_screenshots() {
             noop,
         );
 
+        // 2b. easy_repairing_{dark,light}_960x640.png
+        capture(
+            &format!("easy_repairing_{tag}_960x640"),
+            rich_easy_repairing_app(theme),
+            960,
+            640,
+            noop,
+        );
+
         // 3. easy_result_{dark,light}_{960x640,1280x820}.png
         for (w, h_px, sz) in both_sizes {
             capture(
@@ -408,18 +435,20 @@ fn capture_all_visual_screenshots() {
             );
         }
 
-        // 10. advanced_logs_{dark,light}_1280x820.png
-        capture(
-            &format!("advanced_logs_{tag}_1280x820"),
-            rich_advanced_findings_app(theme),
-            1280,
-            820,
-            |h| {
-                h.ui_mut().log_open = true;
-                h.ui_mut().log_kind = Some(bridge::LogKind::Scan);
-                h.sync();
-            },
-        );
+        // 10. advanced_logs_{dark,light}_{960x640,1280x820}.png
+        for (w, h_px, sz) in both_sizes {
+            capture(
+                &format!("advanced_logs_{tag}_{sz}"),
+                rich_advanced_findings_app(theme),
+                w,
+                h_px,
+                |h| {
+                    h.ui_mut().log_open = true;
+                    h.ui_mut().log_kind = Some(bridge::LogKind::Scan);
+                    h.sync();
+                },
+            );
+        }
 
         // 11. settings_general_{dark,light}_{960x640,1280x820}.png
         for (w, h_px, sz) in both_sizes {
@@ -445,17 +474,19 @@ fn capture_all_visual_screenshots() {
             noop,
         );
 
-        // 13. banners_all_{dark,light}_1280x820.png
-        capture(
-            &format!("banners_all_{tag}_1280x820"),
-            rich_banners_all_app(theme),
-            1280,
-            820,
-            |h| {
-                h.ui_mut().not_checked_expanded = true;
-                h.sync();
-            },
-        );
+        // 13. banners_all_{dark,light}_{960x640,1280x820}.png
+        for (w, h_px, sz) in both_sizes {
+            capture(
+                &format!("banners_all_{tag}_{sz}"),
+                rich_banners_all_app(theme),
+                w,
+                h_px,
+                |h| {
+                    h.ui_mut().not_checked_expanded = true;
+                    h.sync();
+                },
+            );
+        }
 
         // 14. unicode_cjk_{dark,light}_960x640.png
         capture(
@@ -467,5 +498,5 @@ fn capture_all_visual_screenshots() {
         );
     }
 
-    assert_eq!(saved, 36, "expected 36 visual screenshots");
+    assert_eq!(saved, 42, "expected 42 visual screenshots");
 }
