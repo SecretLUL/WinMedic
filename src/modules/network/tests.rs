@@ -3,6 +3,8 @@ use super::adapters::{
     no_dhcp_issue_id,
 };
 use super::dns::{dns_probe_failure, dns_probe_script, reset_dns_script, server_probe_script};
+use super::ncsi::{NCSI_ACTIVE_PROBING_VALUE, NCSI_INTERNET_KEY};
+use super::nrpt::{NRPT_KEY, nrpt_issue_id};
 use super::proxy::{WINHTTP_KEY, real_proxy_probe};
 use super::winsock::provider_is_missing_where;
 use super::*;
@@ -1550,9 +1552,11 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
         notes_after(mock).await,
         [
             ADAPTERS_NOT_CHECKED,
+            NRPT_NOT_CHECKED,
             RESOLVER_NOT_CHECKED,
             PROXY_NOT_CHECKED,
             WINHTTP_NOT_CHECKED,
+            NCSI_NOT_CHECKED,
             WINSOCK_NOT_CHECKED
         ]
     );
@@ -1865,4 +1869,1141 @@ async fn the_adapter_scripts_parse() {
 async fn the_resolver_probe_parses() {
     let script = dns_probe_script("dns.google");
     assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// NRPT (VPN killswitch leftovers under DnsPolicyConfig)
+// ---------------------------------------------------------------------------
+
+const NRPT_RULE_GUID: &str = "{A1B2C3D4-1111-2222-3333-444444444444}";
+const NRPT_CORP_GUID: &str = "{B2C3D4E5-1111-2222-3333-444444444444}";
+const NRPT_DA_GUID: &str = "{C3D4E5F6-1111-2222-3333-444444444444}";
+const NRPT_QUERY: &str = "DnsPolicyConfig";
+
+fn nrpt_subkey_block(
+    subkey: &str,
+    name_multi_sz: &str,
+    config_options: u32,
+    generic_dns: Option<&str>,
+    comment: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        format!(
+            r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig\{subkey}"
+        ),
+        "    Version    REG_DWORD    0x2".to_string(),
+        format!("    Name    REG_MULTI_SZ    {name_multi_sz}"),
+        format!("    ConfigOptions    REG_DWORD    0x{config_options:x}"),
+    ];
+    if let Some(servers) = generic_dns {
+        lines.push(format!("    GenericDNSServers    REG_SZ    {servers}"));
+    }
+    if let Some(comment) = comment {
+        lines.push(format!("    Comment    REG_SZ    {comment}"));
+    }
+    lines.join("\r\n")
+}
+
+fn nrpt_query_output(blocks: &[String]) -> String {
+    let mut out = String::from(
+        "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters\\DnsPolicyConfig\r\n",
+    );
+    for block in blocks {
+        out.push_str("\r\n");
+        out.push_str(block);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn nrpt_issue_id_for(subkey: &str) -> String {
+    format!("net_nrpt_dead_{}", guid_slug(subkey))
+}
+
+#[test]
+fn nrpt_rules_parse_and_classify_accurately() {
+    let output = nrpt_query_output(&[
+        nrpt_subkey_block(
+            NRPT_RULE_GUID,
+            r".\0",
+            0x8,
+            Some("0.0.0.0"),
+            Some("Killswitch"),
+        ),
+        nrpt_subkey_block(
+            NRPT_CORP_GUID,
+            r".corp.local\0",
+            0x8,
+            Some("10.50.0.10"),
+            None,
+        ),
+        nrpt_subkey_block(NRPT_DA_GUID, r".\0", 0x2, None, Some("DirectAccess")),
+        nrpt_subkey_block("EmptyCatchAll", r".\0", 0x8, Some(""), None),
+        nrpt_subkey_block("LoopbackCatchAll", r".\0", 0x8, Some("127.0.0.1;::1"), None),
+        nrpt_subkey_block(
+            "RemoteCatchAll",
+            r".\0",
+            0x8,
+            Some("10.64.0.1;10.64.0.2"),
+            None,
+        ),
+        nrpt_subkey_block("DnssecOnly", r".\0", 0x1, None, None),
+        nrpt_subkey_block("DisabledRule", r".\0", 0x0, Some("10.64.0.1"), None),
+        nrpt_subkey_block("MalformedCatchAll", r".\0", 0x8, Some("not-an-ip"), None),
+        nrpt_subkey_block("Ipv6Blackhole", r".\0", 0x8, Some("::"), None),
+    ]);
+    let rules = parse_nrpt_rules(&registry::parse_reg_query(&output));
+    let by_name = |name: &str| rules.iter().find(|r| r.subkey_name == name).unwrap();
+
+    assert_eq!(
+        by_name(NRPT_RULE_GUID).catch_all_generic_dns(),
+        Some(NrptServersKind::Blackhole)
+    );
+    assert_eq!(
+        by_name(NRPT_RULE_GUID).comment.as_deref(),
+        Some("Killswitch")
+    );
+    assert_eq!(
+        nrpt_issue_id(by_name(NRPT_RULE_GUID)),
+        nrpt_issue_id_for(NRPT_RULE_GUID)
+    );
+    assert_eq!(by_name(NRPT_CORP_GUID).catch_all_generic_dns(), None);
+    assert_eq!(by_name(NRPT_DA_GUID).catch_all_generic_dns(), None);
+    assert_eq!(
+        by_name("EmptyCatchAll").catch_all_generic_dns(),
+        Some(NrptServersKind::Blackhole)
+    );
+    assert_eq!(
+        by_name("LoopbackCatchAll").catch_all_generic_dns(),
+        Some(NrptServersKind::Loopback(vec![
+            "127.0.0.1".to_string(),
+            "::1".to_string()
+        ]))
+    );
+    assert_eq!(
+        by_name("RemoteCatchAll").catch_all_generic_dns(),
+        Some(NrptServersKind::Remote(vec![
+            "10.64.0.1".to_string(),
+            "10.64.0.2".to_string()
+        ]))
+    );
+    assert_eq!(by_name("DnssecOnly").catch_all_generic_dns(), None);
+    assert_eq!(by_name("DisabledRule").catch_all_generic_dns(), None);
+    assert_eq!(
+        by_name("MalformedCatchAll").catch_all_generic_dns(),
+        Some(NrptServersKind::Blackhole)
+    );
+    assert_eq!(
+        by_name("Ipv6Blackhole").catch_all_generic_dns(),
+        Some(NrptServersKind::Blackhole)
+    );
+}
+
+fn nrpt_scan_mock(
+    nrpt: CmdOutput,
+    resolver: CmdOutput,
+    ping: CmdOutput,
+    server_probe: Option<CmdOutput>,
+) -> MockCommandRunner {
+    let mock = MockCommandRunner::new();
+    mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
+    mock.add_response(NRPT_QUERY, nrpt);
+    mock.add_response(
+        r"Tcpip\Parameters\Interfaces",
+        CmdOutput::ok(real_tcpip_interfaces()),
+    );
+    mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    if let Some(probe) = server_probe {
+        mock.add_response(SERVER_PROBE, probe);
+    }
+    mock.add_response(PROBE, resolver);
+    mock.add_response("ping.exe", ping);
+    mock
+}
+
+#[tokio::test]
+async fn nrpt_blackhole_while_ip_reachable_is_selected_and_suppresses_dns_failure() {
+    for raw_servers in [Some(""), Some("0.0.0.0"), None] {
+        let nrpt = nrpt_query_output(&[nrpt_subkey_block(
+            NRPT_RULE_GUID,
+            r".\0",
+            0x8,
+            raw_servers,
+            Some("VPN Killswitch"),
+        )]);
+        let mock = nrpt_scan_mock(CmdOutput::ok(nrpt), not_resolved(), ping_answers(), None);
+        let issues = NetworkModule::with_runner(Arc::new(mock))
+            .scan(None)
+            .await
+            .unwrap();
+        let issue = issues
+            .iter()
+            .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+            .expect("blackhole catch-all NRPT rule must be reported");
+        assert_eq!(issue.severity, Severity::Critical);
+        assert_eq!(issue.risk_score, RiskScore::Medium);
+        assert!(
+            issue.is_selected,
+            "active DNS blockade while IP works should be selected"
+        );
+        assert!(!issue.requires_reboot);
+        assert_eq!(issue.benefit, Some(RepairBenefit::Internet));
+        assert!(issue.technical_details.contains(NRPT_RULE_GUID));
+        assert!(issue.fix_steps.iter().any(|s| s.contains("Back up")));
+        assert!(
+            !issues.iter().any(|i| i.id == "net_dns_failure"),
+            "generic flushdns finding should be suppressed when NRPT explains the outage: {issues:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nrpt_blackhole_while_offline_or_dns_healthy_starts_unselected() {
+    let nrpt = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("0.0.0.0"),
+        Some("Mullvad Lockdown"),
+    )]);
+
+    // Offline (ping fails too): could be an intentional full-lockdown VPN killswitch.
+    let offline = nrpt_scan_mock(
+        CmdOutput::ok(nrpt.clone()),
+        not_resolved(),
+        CmdOutput::failed(1, ""),
+        None,
+    );
+    let issues = NetworkModule::with_runner(Arc::new(offline))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+        .expect("blackhole rule reported");
+    assert_eq!(issue.severity, Severity::Warning);
+    assert!(!issue.is_selected, "must start unselected while offline");
+
+    // DNS currently works: stale/dormant blackhole must also start unselected.
+    let healthy_dns = nrpt_scan_mock(CmdOutput::ok(nrpt), resolved(), ping_answers(), None);
+    let issues = NetworkModule::with_runner(Arc::new(healthy_dns))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+        .expect("dormant blackhole rule reported");
+    assert_eq!(issue.severity, Severity::Warning);
+    assert!(!issue.is_selected);
+}
+
+#[tokio::test]
+async fn nrpt_loopback_rule_distinguishes_working_vs_dead_and_offline() {
+    let nrpt = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("127.0.0.1"),
+        Some("Local Stub"),
+    )]);
+
+    // Working local DNS stub (resolver succeeds): never flagged and never probed.
+    let working = nrpt_scan_mock(
+        CmdOutput::ok(nrpt.clone()),
+        resolved(),
+        ping_answers(),
+        Some(server_timeout()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(working.clone()))
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(!issues.iter().any(|i| i.id.starts_with("net_nrpt_dead_")));
+    assert!(
+        !working.executed().iter().any(|c| c.contains(SERVER_PROBE)),
+        "healthy resolver must not probe NRPT servers"
+    );
+
+    // Dead loopback + IP reachable -> selected Critical, suppresses net_dns_failure.
+    let dead_online = nrpt_scan_mock(
+        CmdOutput::ok(nrpt.clone()),
+        not_resolved(),
+        ping_answers(),
+        Some(server_timeout()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(dead_online))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+        .expect("dead loopback NRPT rule");
+    assert_eq!(issue.severity, Severity::Critical);
+    assert!(issue.is_selected);
+    assert!(!issues.iter().any(|i| i.id == "net_dns_failure"));
+
+    // Dead loopback + offline -> unselected Warning.
+    let dead_offline = nrpt_scan_mock(
+        CmdOutput::ok(nrpt),
+        not_resolved(),
+        CmdOutput::failed(1, ""),
+        Some(server_timeout()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(dead_offline))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+        .expect("dead loopback NRPT rule while offline");
+    assert_eq!(issue.severity, Severity::Warning);
+    assert!(!issue.is_selected);
+}
+
+#[tokio::test]
+async fn nrpt_remote_vpn_rule_only_flagged_when_ip_reachable_and_servers_timeout() {
+    let nrpt = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("10.64.0.1"),
+        Some("WireGuard"),
+    )]);
+
+    // Active VPN (DNS resolves): never flagged.
+    let active = nrpt_scan_mock(
+        CmdOutput::ok(nrpt.clone()),
+        resolved(),
+        ping_answers(),
+        Some(server_timeout()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(active))
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(!issues.iter().any(|i| i.id.starts_with("net_nrpt_dead_")));
+
+    // Router off (ping fails): remote VPN DNS cannot be judged.
+    let offline = nrpt_scan_mock(
+        CmdOutput::ok(nrpt.clone()),
+        not_resolved(),
+        CmdOutput::failed(1, ""),
+        Some(server_timeout()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(offline))
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(!issues.iter().any(|i| i.id.starts_with("net_nrpt_dead_")));
+
+    // Server answers (even if general DNS probe failed): never flagged.
+    let answers = nrpt_scan_mock(
+        CmdOutput::ok(nrpt.clone()),
+        not_resolved(),
+        ping_answers(),
+        Some(server_answers()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(answers))
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(!issues.iter().any(|i| i.id.starts_with("net_nrpt_dead_")));
+
+    // Orphaned VPN tunnel IP: DNS dead, IP reachable, 10.64.0.1 times out -> flagged & selected.
+    let orphaned = nrpt_scan_mock(
+        CmdOutput::ok(nrpt),
+        not_resolved(),
+        ping_answers(),
+        Some(server_timeout()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(orphaned))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+        .expect("orphaned VPN NRPT rule");
+    assert_eq!(issue.severity, Severity::Critical);
+    assert!(issue.is_selected);
+    assert!(issue.technical_details.contains("10.64.0.1"));
+    assert!(!issues.iter().any(|i| i.id == "net_dns_failure"));
+}
+
+#[tokio::test]
+async fn nrpt_corporate_split_dns_directaccess_and_missing_key_are_not_findings() {
+    let legit = nrpt_query_output(&[
+        nrpt_subkey_block(
+            NRPT_CORP_GUID,
+            r".corp.local\0",
+            0x8,
+            Some("10.50.0.10"),
+            None,
+        ),
+        nrpt_subkey_block(NRPT_DA_GUID, r".\0", 0xa, Some(""), Some("DirectAccess")),
+        nrpt_subkey_block("DnssecRule", r".\0", 0x1, None, None),
+    ]);
+    let mock = nrpt_scan_mock(
+        CmdOutput::ok(legit),
+        not_resolved(),
+        ping_answers(),
+        Some(server_timeout()),
+    );
+    let module = NetworkModule::with_runner(Arc::new(mock));
+    let issues = module.scan(None).await.unwrap();
+    assert!(!issues.iter().any(|i| i.id.starts_with("net_nrpt_dead_")));
+    assert!(!module.not_checked().iter().any(|n| n == NRPT_NOT_CHECKED));
+
+    // Missing DnsPolicyConfig key is healthy, not an error.
+    let missing = nrpt_scan_mock(
+        CmdOutput::with_output(
+            1,
+            "",
+            "ERROR: The system was unable to find the specified registry key or value.",
+        ),
+        resolved(),
+        ping_answers(),
+        None,
+    );
+    let module = NetworkModule::with_runner(Arc::new(missing));
+    let issues = module.scan(None).await.unwrap();
+    assert!(!issues.iter().any(|i| i.id.starts_with("net_nrpt_dead_")));
+    assert!(!module.not_checked().iter().any(|n| n == NRPT_NOT_CHECKED));
+}
+
+#[tokio::test]
+async fn nrpt_query_failure_reports_not_checked() {
+    let mock = nrpt_scan_mock(
+        CmdOutput::failed(5, "Access is denied."),
+        resolved(),
+        ping_answers(),
+        None,
+    );
+    let module = NetworkModule::with_runner(Arc::new(mock));
+    let issues = module.scan(None).await.unwrap();
+    assert!(!issues.iter().any(|i| i.id.starts_with("net_nrpt_dead_")));
+    assert!(module.not_checked().iter().any(|n| n == NRPT_NOT_CHECKED));
+}
+
+fn nrpt_repair_mock(
+    before: String,
+    export: CmdOutput,
+    delete: CmdOutput,
+    after: String,
+    resolver: CmdOutput,
+) -> MockCommandRunner {
+    let mock = MockCommandRunner::new();
+    mock.add_response("reg.exe query", CmdOutput::ok(before));
+    if export.success {
+        mock.add_written_file("reg.exe export", 2, "(what reg export wrote)");
+    }
+    mock.add_response("reg.exe export", export);
+    mock.add_response("reg.exe delete", delete);
+    mock.add_response("ipconfig.exe", CmdOutput::ok(""));
+    mock.add_response(PROBE, resolver);
+    mock.add_response_after("reg.exe delete", "reg.exe query", CmdOutput::ok(after));
+    mock
+}
+
+#[tokio::test]
+async fn nrpt_repair_backs_up_deletes_flushes_and_reads_back() {
+    let backups = TempDir::new("net_nrpt_ok");
+    let before = nrpt_query_output(&[
+        nrpt_subkey_block(
+            NRPT_RULE_GUID,
+            r".\0",
+            0x8,
+            Some("0.0.0.0"),
+            Some("Killswitch"),
+        ),
+        nrpt_subkey_block(
+            NRPT_CORP_GUID,
+            r".corp.local\0",
+            0x8,
+            Some("10.50.0.10"),
+            None,
+        ),
+    ]);
+    let after = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_CORP_GUID,
+        r".corp.local\0",
+        0x8,
+        Some("10.50.0.10"),
+        None,
+    )]);
+    let mock = nrpt_repair_mock(
+        before,
+        CmdOutput::ok(""),
+        CmdOutput::ok(""),
+        after,
+        not_resolved(),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix(&nrpt_issue_id_for(NRPT_RULE_GUID), None)
+        .await
+        .unwrap();
+    assert!(msg.contains(NRPT_RULE_GUID), "{msg}");
+    let executed = mock.executed();
+    let export_pos = executed
+        .iter()
+        .position(|c| c.starts_with("reg.exe export") && c.contains(NRPT_RULE_GUID))
+        .expect("registry backup of exact NRPT subkey must run before delete");
+    let delete_pos = executed
+        .iter()
+        .position(|c| c == &format!(r"reg.exe delete {NRPT_KEY}\{NRPT_RULE_GUID} /f"))
+        .expect("exact NRPT subkey must be deleted");
+    let flush_pos = executed
+        .iter()
+        .position(|c| c == "ipconfig.exe /flushdns")
+        .expect("DNS cache should be flushed after removing NRPT rule");
+    assert!(
+        export_pos < delete_pos && delete_pos < flush_pos,
+        "{executed:?}"
+    );
+    assert_eq!(
+        RegBackupManager::with_dir(backups.path().to_path_buf())
+            .list_backups()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn nrpt_repair_backup_failure_aborts_without_deleting() {
+    let backups = TempDir::new("net_nrpt_backup_fail");
+    let before = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("0.0.0.0"),
+        None,
+    )]);
+    let mock = nrpt_repair_mock(
+        before,
+        CmdOutput::with_output(1, "", "FEHLER"),
+        CmdOutput::ok(""),
+        nrpt_query_output(&[]),
+        not_resolved(),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix(&nrpt_issue_id_for(NRPT_RULE_GUID), None)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Aborted"), "{err}");
+    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe delete")));
+}
+
+#[tokio::test]
+async fn nrpt_repair_skips_backup_when_disabled() {
+    let backups = TempDir::new("net_nrpt_no_backup");
+    let before = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("0.0.0.0"),
+        None,
+    )]);
+    let mock = nrpt_repair_mock(
+        before,
+        CmdOutput::with_output(1, "", "must not run"),
+        CmdOutput::ok(""),
+        nrpt_query_output(&[]),
+        not_resolved(),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .backing_up_registry(false)
+        .fix(&nrpt_issue_id_for(NRPT_RULE_GUID), None)
+        .await
+        .unwrap();
+    assert!(msg.contains("Removed"), "{msg}");
+    assert!(
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.starts_with("reg.exe export"))
+    );
+}
+
+#[tokio::test]
+async fn nrpt_repair_readback_failure_reports_error() {
+    let backups = TempDir::new("net_nrpt_stays");
+    let rule = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("0.0.0.0"),
+        None,
+    )]);
+    let mock = nrpt_repair_mock(
+        rule.clone(),
+        CmdOutput::ok(""),
+        CmdOutput::ok(""),
+        rule,
+        not_resolved(),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix(&nrpt_issue_id_for(NRPT_RULE_GUID), None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("still present"), "{err}");
+}
+
+#[tokio::test]
+async fn nrpt_repair_refused_delete_reports_error() {
+    let backups = TempDir::new("net_nrpt_refused");
+    let rule = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("0.0.0.0"),
+        None,
+    )]);
+    let mock = nrpt_repair_mock(
+        rule,
+        CmdOutput::ok(""),
+        CmdOutput::with_output(1, "", "Access is denied."),
+        nrpt_query_output(&[]),
+        not_resolved(),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix(&nrpt_issue_id_for(NRPT_RULE_GUID), None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be removed"), "{err}");
+}
+
+#[tokio::test]
+async fn nrpt_repair_leaves_working_remote_rule_alone_when_names_resolve() {
+    let backups = TempDir::new("net_nrpt_resolves");
+    let rule = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("10.64.0.1"),
+        None,
+    )]);
+    let mock = nrpt_repair_mock(
+        rule,
+        CmdOutput::ok(""),
+        CmdOutput::ok(""),
+        nrpt_query_output(&[]),
+        resolved(),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix(&nrpt_issue_id_for(NRPT_RULE_GUID), None)
+        .await
+        .unwrap();
+    assert!(msg.contains("nothing was changed"), "{msg}");
+    assert!(
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.contains("reg.exe export") || c.contains("reg.exe delete")),
+        "{:?}",
+        mock.executed()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// AutoConfigURL (PAC proxy)
+// ---------------------------------------------------------------------------
+
+fn internet_settings_with_pac(url: &str) -> String {
+    real_internet_settings().replace(
+        "    ProxyEnable    REG_DWORD    0x0\r\n",
+        &format!("    ProxyEnable    REG_DWORD    0x0\r\n    AutoConfigURL    REG_SZ    {url}\r\n"),
+    )
+}
+
+fn internet_settings_with_proxy_and_pac(server: &str, url: &str) -> String {
+    internet_settings_with_proxy(server).replace(
+        "    ProxyEnable    REG_DWORD    0x1\r\n",
+        &format!("    ProxyEnable    REG_DWORD    0x1\r\n    AutoConfigURL    REG_SZ    {url}\r\n"),
+    )
+}
+
+#[test]
+fn pac_url_endpoints_and_loopback_detection() {
+    assert_eq!(
+        pac_url_endpoint("http://127.0.0.1:8888/proxy.pac").as_deref(),
+        Some("127.0.0.1:8888")
+    );
+    assert_eq!(
+        pac_url_endpoint("http://localhost/wpad.dat").as_deref(),
+        Some("localhost:80")
+    );
+    assert_eq!(
+        pac_url_endpoint("https://pac.corp.example/proxy.pac").as_deref(),
+        Some("pac.corp.example:443")
+    );
+    assert_eq!(
+        pac_url_endpoint("HTTPS://pac.corp.example:8443/proxy.pac?v=1").as_deref(),
+        Some("pac.corp.example:8443")
+    );
+    assert_eq!(
+        pac_url_endpoint("http://[::1]:8080/pac").as_deref(),
+        Some("[::1]:8080")
+    );
+    assert_eq!(
+        pac_url_endpoint("https://[::1]/pac").as_deref(),
+        Some("[::1]:443")
+    );
+    assert_eq!(
+        pac_url_endpoint("http://user:pass@proxy.corp:3128/pac").as_deref(),
+        Some("proxy.corp:3128")
+    );
+    assert_eq!(pac_url_endpoint("file:///C:/proxy.pac"), None);
+    assert_eq!(pac_url_endpoint(""), None);
+
+    assert!(pac_url_is_on_this_pc("http://127.0.0.1:8888/proxy.pac"));
+    assert!(pac_url_is_on_this_pc("http://localhost/wpad.dat"));
+    assert!(pac_url_is_on_this_pc("https://[::1]/proxy.pac"));
+    assert!(!pac_url_is_on_this_pc("https://pac.corp.example/proxy.pac"));
+    assert!(!pac_url_is_on_this_pc("file:///C:/proxy.pac"));
+}
+
+#[tokio::test]
+async fn pac_proxy_that_answers_is_left_alone() {
+    for url in [
+        "https://pac.corp.example/proxy.pac",
+        "http://127.0.0.1:8888/proxy.pac",
+    ] {
+        let issues = scan_user_proxy(internet_settings_with_pac(url), Ok(())).await;
+        assert!(
+            !issues.iter().any(|i| i.id == "net_autoconfig_url"),
+            "{url}: {issues:?}"
+        );
+        assert!(!issues.iter().any(|i| i.id == "net_proxy_active"));
+    }
+}
+
+#[tokio::test]
+async fn pac_proxy_that_does_not_answer_is_a_finding() {
+    let url = "http://127.0.0.1:8888/proxy.pac";
+    let issues = scan_user_proxy(
+        internet_settings_with_pac(url),
+        Err("connection refused".to_string()),
+    )
+    .await;
+    let issue = issues
+        .iter()
+        .find(|i| i.id == "net_autoconfig_url")
+        .expect("unreachable AutoConfigURL must be flagged");
+    assert_eq!(issue.severity, Severity::Warning);
+    assert_eq!(issue.risk_score, RiskScore::Low);
+    assert!(issue.is_selected);
+    assert!(!issue.requires_reboot);
+    assert_eq!(issue.benefit, Some(RepairBenefit::Internet));
+    assert!(issue.title.contains(url));
+    assert!(
+        issue
+            .technical_details
+            .contains("127.0.0.1:8888: connection refused")
+    );
+    assert!(issue.fix_steps.iter().any(|s| s.contains("Back up")));
+    assert!(!issues.iter().any(|i| i.id == "net_proxy_active"));
+}
+
+#[tokio::test]
+async fn pac_proxy_offline_skips_remote_but_judges_localhost() {
+    let offline_pac = |url: &str| {
+        let mock = MockCommandRunner::new();
+        mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
+        mock.add_response("reg.exe", CmdOutput::ok(internet_settings_with_pac(url)));
+        mock.add_response(PROBE, not_resolved());
+        mock.add_response("ping.exe", CmdOutput::failed(1, ""));
+        mock
+    };
+
+    let (issues, steps) = scan_with_steps(offline_pac("https://pac.corp.example/proxy.pac")).await;
+    assert!(!issues.iter().any(|i| i.id == "net_autoconfig_url"));
+    assert!(
+        steps.iter().any(|s| s == "PAC proxy not judged"),
+        "{steps:?}"
+    );
+
+    let (issues, _) = scan_with_steps(offline_pac("http://127.0.0.1:8888/proxy.pac")).await;
+    assert!(issues.iter().any(|i| i.id == "net_autoconfig_url"));
+}
+
+#[tokio::test]
+async fn pac_file_url_is_not_flagged_or_probed() {
+    let issues = scan_user_proxy(
+        internet_settings_with_pac("file:///C:/proxy.pac"),
+        Err("should not probe".to_string()),
+    )
+    .await;
+    assert!(!issues.iter().any(|i| i.id == "net_autoconfig_url"));
+}
+
+#[tokio::test]
+async fn pac_and_manual_proxy_coexist_cleanly() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
+    mock.add_response(
+        "reg.exe",
+        CmdOutput::ok(internet_settings_with_proxy_and_pac(
+            "127.0.0.1:8888",
+            "http://127.0.0.1:9999/proxy.pac",
+        )),
+    );
+    mock.add_response(PROBE, resolved());
+
+    // Manual proxy alive (8888), PAC dead (9999) -> only net_autoconfig_url.
+    let issues = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_proxy_probe(Arc::new(|endpoint: &str| {
+            if endpoint == "127.0.0.1:8888" {
+                Ok(())
+            } else {
+                Err("connection refused".to_string())
+            }
+        }))
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(!issues.iter().any(|i| i.id == "net_proxy_active"));
+    assert!(issues.iter().any(|i| i.id == "net_autoconfig_url"));
+
+    // Both dead -> both findings raised, and Internet Settings queried only once per scan.
+    let mock2 = MockCommandRunner::new();
+    mock2.add_response(CATALOG, CmdOutput::ok(real_catalog()));
+    mock2.add_response(
+        "reg.exe",
+        CmdOutput::ok(internet_settings_with_proxy_and_pac(
+            "127.0.0.1:8888",
+            "http://127.0.0.1:9999/proxy.pac",
+        )),
+    );
+    mock2.add_response(PROBE, resolved());
+    let issues = NetworkModule::with_runner(Arc::new(mock2.clone()))
+        .with_proxy_probe(Arc::new(|_: &str| Err("connection refused".to_string())))
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(issues.iter().any(|i| i.id == "net_proxy_active"));
+    assert!(issues.iter().any(|i| i.id == "net_autoconfig_url"));
+    let inet_queries = mock2
+        .executed()
+        .iter()
+        .filter(|c| c.contains(INTERNET_SETTINGS_KEY))
+        .count();
+    assert_eq!(inet_queries, 1, "{:?}", mock2.executed());
+}
+
+fn pac_repair_mock(export: CmdOutput, delete: CmdOutput, after: String) -> MockCommandRunner {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "reg.exe query",
+        CmdOutput::ok(internet_settings_with_pac(
+            "http://127.0.0.1:8888/proxy.pac",
+        )),
+    );
+    if export.success {
+        mock.add_written_file("reg.exe export", 2, "(what reg export wrote)");
+    }
+    mock.add_response("reg.exe export", export);
+    mock.add_response("reg.exe delete", delete);
+    mock.add_response_after("reg.exe delete", "reg.exe query", CmdOutput::ok(after));
+    mock
+}
+
+#[tokio::test]
+async fn pac_repair_backs_up_deletes_and_reads_back() {
+    let backups = TempDir::new("net_pac_ok");
+    let mock = pac_repair_mock(
+        CmdOutput::ok(""),
+        CmdOutput::ok(""),
+        real_internet_settings(),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_autoconfig_url", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("http://127.0.0.1:8888/proxy.pac"), "{msg}");
+    let executed = mock.executed();
+    let export_pos = executed
+        .iter()
+        .position(|c| c.starts_with("reg.exe export"))
+        .expect("registry backup must run before deleting AutoConfigURL");
+    let delete_pos = executed
+        .iter()
+        .position(|c| {
+            c == r"reg.exe delete HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings /v AutoConfigURL /f"
+        })
+        .expect("AutoConfigURL value must be deleted");
+    assert!(export_pos < delete_pos, "{executed:?}");
+    assert_eq!(
+        RegBackupManager::with_dir(backups.path().to_path_buf())
+            .list_backups()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pac_repair_backup_failure_aborts_without_modifying_registry() {
+    let backups = TempDir::new("net_pac_backup_fail");
+    let mock = pac_repair_mock(
+        CmdOutput::with_output(1, "", "FEHLER"),
+        CmdOutput::ok(""),
+        real_internet_settings(),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_autoconfig_url", None)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Aborted"), "{err}");
+    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe delete")));
+}
+
+#[tokio::test]
+async fn pac_repair_skips_backup_when_disabled() {
+    let backups = TempDir::new("net_pac_no_backup");
+    let mock = pac_repair_mock(
+        CmdOutput::with_output(1, "", "must not run"),
+        CmdOutput::ok(""),
+        real_internet_settings(),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .backing_up_registry(false)
+        .fix("net_autoconfig_url", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("removed"), "{msg}");
+    assert!(
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.starts_with("reg.exe export"))
+    );
+}
+
+#[tokio::test]
+async fn pac_repair_readback_failure_and_refused_delete() {
+    let backups = TempDir::new("net_pac_stays");
+    let mock = pac_repair_mock(
+        CmdOutput::ok(""),
+        CmdOutput::ok(""),
+        internet_settings_with_pac("http://127.0.0.1:8888/proxy.pac"),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_autoconfig_url", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("still set"), "{err}");
+
+    let backups = TempDir::new("net_pac_refused");
+    let mock = pac_repair_mock(
+        CmdOutput::ok(""),
+        CmdOutput::with_output(1, "", "Access is denied."),
+        real_internet_settings(),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_autoconfig_url", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be removed"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// NCSI EnableActiveProbing = 0
+// ---------------------------------------------------------------------------
+
+fn ncsi_reg_output(value: u32) -> String {
+    format!(
+        "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\NlaSvc\\Parameters\\Internet\r\n    {NCSI_ACTIVE_PROBING_VALUE}    REG_DWORD    0x{value:x}\r\n"
+    )
+}
+
+async fn scan_ncsi(ncsi_response: CmdOutput) -> (Vec<Issue>, Vec<String>) {
+    let mock = MockCommandRunner::new();
+    mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
+    mock.add_response(NCSI_ACTIVE_PROBING_VALUE, ncsi_response);
+    mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    mock.add_response(PROBE, resolved());
+    let module = NetworkModule::with_runner(Arc::new(mock));
+    let issues = module.scan(None).await.unwrap();
+    (issues, module.not_checked())
+}
+
+#[tokio::test]
+async fn ncsi_probing_zero_is_a_finding() {
+    let (issues, notes) = scan_ncsi(CmdOutput::ok(ncsi_reg_output(0))).await;
+    assert!(notes.is_empty(), "{notes:?}");
+    let issue = issues
+        .iter()
+        .find(|i| i.id == "net_ncsi_probing_disabled")
+        .expect("EnableActiveProbing = 0 must be reported");
+    assert_eq!(issue.severity, Severity::Warning);
+    assert_eq!(issue.risk_score, RiskScore::Low);
+    assert!(issue.is_selected);
+    assert!(!issue.requires_reboot);
+    assert_eq!(issue.benefit, Some(RepairBenefit::Internet));
+    assert!(issue.description.contains("OneDrive"));
+    assert!(issue.technical_details.contains(NCSI_INTERNET_KEY));
+    assert!(issue.fix_steps.iter().any(|s| s.contains("Back up")));
+}
+
+#[tokio::test]
+async fn ncsi_probing_one_or_missing_is_not_a_finding() {
+    let (issues, notes) = scan_ncsi(CmdOutput::ok(ncsi_reg_output(1))).await;
+    assert!(!issues.iter().any(|i| i.id == "net_ncsi_probing_disabled"));
+    assert!(notes.is_empty(), "{notes:?}");
+
+    let (issues, notes) = scan_ncsi(CmdOutput::with_output(
+        1,
+        "",
+        "ERROR: The system was unable to find the specified registry key or value.",
+    ))
+    .await;
+    assert!(!issues.iter().any(|i| i.id == "net_ncsi_probing_disabled"));
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[tokio::test]
+async fn ncsi_query_failure_reports_not_checked() {
+    let (issues, notes) = scan_ncsi(CmdOutput::failed(5, "Access is denied.")).await;
+    assert!(!issues.iter().any(|i| i.id == "net_ncsi_probing_disabled"));
+    assert!(notes.iter().any(|n| n == NCSI_NOT_CHECKED), "{notes:?}");
+}
+
+fn ncsi_repair_mock(before: CmdOutput, add: CmdOutput, after: CmdOutput) -> MockCommandRunner {
+    let mock = MockCommandRunner::new();
+    mock.add_response("reg.exe query", before);
+    mock.add_response("reg.exe add", add);
+    mock.add_response_after("reg.exe add", "reg.exe query", after);
+    mock
+}
+
+#[tokio::test]
+async fn ncsi_repair_backs_up_sets_one_and_reads_back() {
+    let backups = TempDir::new("net_ncsi_ok");
+    let mock = ncsi_repair_mock(
+        CmdOutput::ok(ncsi_reg_output(0)),
+        CmdOutput::ok(""),
+        CmdOutput::ok(ncsi_reg_output(1)),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_ncsi_probing_disabled", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("EnableActiveProbing = 1"), "{msg}");
+    let executed = mock.executed();
+    assert!(executed.contains(&format!(
+        "reg.exe add {NCSI_INTERNET_KEY} /v {NCSI_ACTIVE_PROBING_VALUE} /t REG_DWORD /d 1 /f"
+    )));
+    let records = RegBackupManager::with_dir(backups.path().to_path_buf()).list_backups();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key_path, NCSI_INTERNET_KEY);
+}
+
+#[tokio::test]
+async fn ncsi_repair_backup_failure_aborts_without_modifying_registry() {
+    let dir = TempDir::new("net_ncsi_backup_fail");
+    // Point backup_dir at a regular file so backup folder creation fails.
+    let blocking_file = dir.path().join("not_a_dir");
+    std::fs::write(&blocking_file, b"x").unwrap();
+
+    let mock = ncsi_repair_mock(
+        CmdOutput::ok(ncsi_reg_output(0)),
+        CmdOutput::ok(""),
+        CmdOutput::ok(ncsi_reg_output(1)),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(blocking_file)
+        .fix("net_ncsi_probing_disabled", None)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Aborted"), "{err}");
+    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe add")));
+}
+
+#[tokio::test]
+async fn ncsi_repair_skips_backup_when_disabled() {
+    let backups = TempDir::new("net_ncsi_no_backup");
+    let mock = ncsi_repair_mock(
+        CmdOutput::ok(ncsi_reg_output(0)),
+        CmdOutput::ok(""),
+        CmdOutput::ok(ncsi_reg_output(1)),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .backing_up_registry(false)
+        .fix("net_ncsi_probing_disabled", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("EnableActiveProbing = 1"), "{msg}");
+    assert!(
+        RegBackupManager::with_dir(backups.path().to_path_buf())
+            .list_backups()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn ncsi_repair_readback_failure_refused_write_and_already_enabled() {
+    // Reverted to 0 after write -> failure.
+    let backups = TempDir::new("net_ncsi_stays");
+    let mock = ncsi_repair_mock(
+        CmdOutput::ok(ncsi_reg_output(0)),
+        CmdOutput::ok(""),
+        CmdOutput::ok(ncsi_reg_output(0)),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_ncsi_probing_disabled", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("did not stay set to 1"), "{err}");
+
+    // Refused reg add -> failure.
+    let backups = TempDir::new("net_ncsi_refused");
+    let mock = ncsi_repair_mock(
+        CmdOutput::ok(ncsi_reg_output(0)),
+        CmdOutput::with_output(1, "", "Access is denied."),
+        CmdOutput::ok(ncsi_reg_output(1)),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_ncsi_probing_disabled", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be set to 1"), "{err}");
+
+    // Already enabled (missing value) -> no-op.
+    let backups = TempDir::new("net_ncsi_noop");
+    let mock = ncsi_repair_mock(
+        CmdOutput::with_output(
+            1,
+            "",
+            "ERROR: The system was unable to find the specified registry key or value.",
+        ),
+        CmdOutput::ok(""),
+        CmdOutput::ok(ncsi_reg_output(1)),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_ncsi_probing_disabled", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("already enabled"), "{msg}");
+    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe add")));
 }

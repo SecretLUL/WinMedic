@@ -22,6 +22,7 @@ impl App {
         self.scan.is_scanning = true;
         self.scan.overall_progress = 0;
         self.scan.started_at = Some(Instant::now());
+        self.clear_ai_copied_feedback();
         self.repair.total_to_fix = 0;
         self.active_tab = TAB_HOME;
         self.set_findings_aside();
@@ -59,6 +60,7 @@ impl App {
             module_statuses: self.module_statuses.clone(),
             not_checked: std::mem::take(&mut self.scan.not_checked),
             health_score: self.scan.health_score,
+            last_diff: self.scan.last_diff.clone(),
         });
         // What was decided against the findings on screen carries over to
         // the new scan's, see `carry_over`. A repair that waits for the
@@ -134,6 +136,7 @@ impl App {
         };
 
         self.repair.is_fixing = true;
+        self.clear_ai_copied_feedback();
         self.active_tab = TAB_HOME;
         self.repair.fixed_count = 0;
         self.repair.failed_count = 0;

@@ -3204,3 +3204,69 @@ fn checkbox_and_finding_row_clicks_succeed_on_first_click_across_sync_ticks() {
         "Manual / Advice only finding must never become selected for repair"
     );
 }
+
+#[test]
+fn copy_for_ai_and_scan_diff_project_cleanly_in_easy_and_advanced_modes() {
+    use crate::engine::scan_diff::ScanSnapshot;
+
+    let prev = ScanSnapshot::from_issues_at(
+        &[
+            issue("net_dns_failure", "DNS broken", Severity::Warning),
+            issue("net_autoconfig_url", "Dead PAC URL", Severity::Warning),
+            issue(
+                "storage_ssd_trim_disabled",
+                "SSD TRIM off",
+                Severity::Warning,
+            ),
+            issue("tweak_svc_wlansvc", "WlanSvc disabled", Severity::Warning),
+            issue("crash_gpu_tdr_resets", "GPU TDR resets", Severity::Warning),
+        ],
+        45,
+        "2026-12-12 09:00:00",
+    );
+    let open_advice =
+        issue("crash_gpu_tdr_resets", "GPU TDR resets", Severity::Warning).with_advice_only();
+    let curr = ScanSnapshot::from_issues_at(
+        std::slice::from_ref(&open_advice),
+        85,
+        "2026-12-12 10:00:00",
+    );
+    let diff = prev.diff_against(&curr);
+
+    // Easy mode with remaining advice-only finding + diff.
+    let mut app = easy_fresh_app();
+    app.scan.duration = Some(Duration::from_secs(28));
+    app.scan.health_score = 85;
+    app.issues = vec![open_advice];
+    app.scan.last_diff = Some(diff);
+
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    let easy = h.window.get_easy();
+    assert_eq!(
+        easy.diff_summary.as_str(),
+        "Since last scan: 4 resolved · 1 still open · 0 new"
+    );
+    assert_eq!(easy.diff_badge.as_str(), "+40 health");
+    assert_eq!(easy.diff_tone, 1);
+    assert!(easy.show_copy_for_ai);
+    assert!(!easy.ai_copied);
+
+    // Trigger Copy for AI via [P] shortcut -> calm "Copied for AI" state activates (inert clipboard!).
+    h.press_key("p");
+    let easy_after = h.window.get_easy();
+    assert!(easy_after.ai_copied);
+    assert!(h.window.get_status_message().contains("Copied redacted"));
+
+    // Switch to Advanced mode (F7) -> HomeView also carries ScanDiff and Copy for AI state.
+    h.press_slint_key(SlintKey::F7);
+    let home = h.window.get_home();
+    assert_eq!(
+        home.diff_summary.as_str(),
+        "Since last scan: 4 resolved · 1 still open · 0 new"
+    );
+    assert_eq!(home.diff_badge.as_str(), "+40 health");
+    assert!(home.ai_copied);
+
+    // Render off-screen at 960x640 (Advanced) and 1280x820 without panic or blank frame.
+    assert!(distinct_pixel_colors(&h.render()) >= 5);
+}

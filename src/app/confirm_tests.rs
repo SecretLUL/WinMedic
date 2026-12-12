@@ -48,6 +48,16 @@ fn a_default_app_cannot_reach_the_desktop() {
         "App::new was allowed to write config.json: changing a setting in \
          a test would overwrite the developer's own settings"
     );
+    assert!(
+        actions
+            .copy_to_clipboard("never-touches-os-clipboard")
+            .is_ok(),
+        "App::new must keep clipboard inert"
+    );
+    assert!(
+        !App::new().scan.snapshot_store.is_live(),
+        "App::new must keep ScanSnapshotStore inert"
+    );
 }
 
 /// And the front end that does opt in gets all of it, persistence
@@ -61,6 +71,7 @@ fn the_desktop_front_end_gets_the_real_machine() {
     assert!(app.system_actions.self_update.is_live());
     assert!(app.system_actions.persist_scan_state);
     assert!(app.system_actions.persist_config);
+    assert!(app.scan.snapshot_store.is_live());
     assert!(app.safety.audit_logger.is_live());
     assert!(app.engine.records_audit_log());
 }
@@ -467,4 +478,82 @@ fn remove_body_reports_winget_package_and_caches_in_request_remove() {
 
     app.dismiss_confirm();
     assert!(app.overlays.cached_remove_body.is_none());
+}
+
+#[test]
+fn copy_for_ai_uses_clipboard_seam_redacts_identity_and_resets_feedback() {
+    use crate::engine::ai_prompt::AiPromptContext;
+    use crate::engine::issue::{Issue, RiskScore, Severity};
+    use crate::utils::crash_report::Identity;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn spy_clipboard(text: &str) -> Result<(), String> {
+        COPIED.with(|buf| buf.borrow_mut().push(text.to_string()));
+        Ok(())
+    }
+    fn failing_clipboard(_text: &str) -> Result<(), String> {
+        Err("clipboard busy".to_string())
+    }
+
+    COPIED.with(|buf| buf.borrow_mut().clear());
+
+    let ctx = AiPromptContext {
+        winmedic_version: "0.19.0".to_string(),
+        windows_build: "Windows 11 Pro 25H2, build 26200.9550".to_string(),
+        architecture: "x64 (x86_64)".to_string(),
+        identity: Identity {
+            profile: r"C:\Users\SecretUser".to_string(),
+            user: "SecretUser".to_string(),
+            computer: "SECRET-BOX".to_string(),
+        },
+    };
+
+    // Unscanned app refuses cleanly without touching clipboard.
+    let mut app = App::new();
+    app.system_actions.copy_to_clipboard_fn = spy_clipboard;
+    assert!(app.copy_for_ai_with(&ctx).is_err());
+    assert!(!app.is_ai_copied());
+    assert!(COPIED.with(|buf| buf.borrow().is_empty()));
+
+    // Scanned app writes redacted prompt via seam and sets calm feedback.
+    app.scan.duration = Some(std::time::Duration::from_secs(12));
+    app.issues = vec![
+        Issue::new(
+            "crash_gpu_tdr_resets",
+            "crash_analysis",
+            "Graphics driver reset on SECRET-BOX",
+            "Hardware & Stability",
+            Severity::Warning,
+            RiskScore::Low,
+            "Display Event 4101 occurred for SecretUser.",
+            r"Log path: C:\Users\SecretUser\Desktop\dump.txt",
+            "Update GPU driver.",
+            vec!["By hand: Clean-install graphics driver.".to_string()],
+        )
+        .with_advice_only(),
+    ];
+
+    let prompt = app
+        .copy_for_ai_with(&ctx)
+        .expect("copy_for_ai_with should succeed");
+    assert!(app.is_ai_copied());
+    assert!(!prompt.contains("SecretUser"));
+    assert!(!prompt.contains("SECRET-BOX"));
+    assert!(prompt.contains("%USERPROFILE%"));
+    assert!(prompt.contains("<computer>"));
+    assert_eq!(COPIED.with(|buf| buf.borrow().len()), 1);
+    assert_eq!(COPIED.with(|buf| buf.borrow()[0].clone()), prompt);
+
+    // State change clears feedback cleanly.
+    app.clear_ai_copied_feedback();
+    assert!(!app.is_ai_copied());
+
+    // Clipboard failure surfaces error and leaves feedback off.
+    app.system_actions.copy_to_clipboard_fn = failing_clipboard;
+    let err = app.copy_for_ai_with(&ctx).unwrap_err();
+    assert!(err.contains("clipboard busy"), "{err}");
+    assert!(!app.is_ai_copied());
 }

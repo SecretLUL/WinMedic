@@ -24,6 +24,33 @@ fn isolated(mock: &MockCommandRunner) -> StorageModule {
     )
 }
 
+/// Healthy baseline answers for the system-drive space, special-partition, and
+/// SSD-media checks so tests focused on one check get a clean scan elsewhere.
+fn add_healthy_storage_extras(mock: &MockCommandRunner) {
+    mock.add_response(
+        "Win32_LogicalDisk",
+        CmdOutput::ok("C:|245482201088|1799247360000\r\n"),
+    );
+    mock.add_response(
+        "MSFT_Partition",
+        CmdOutput::ok(
+            "0|1|{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|104857600|64254976|100663296\r\n\
+             0|4|{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|1048576000|419430400|1048571904\r\n",
+        ),
+    );
+    mock.add_response(
+        "MSFT_PhysicalDisk",
+        CmdOutput::ok("4|17|Samsung SSD 980 PRO 2TB\r\n"),
+    );
+    mock.add_response(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::ok(
+            "NTFS DisableDeleteNotify = 0  (TRIM-Vorgänge dürfen an Speichergeräte gesendet werden)\r\n\
+             ReFS DisableDeleteNotify = 0  (TRIM-Vorgänge dürfen an Speichergeräte gesendet werden)\r\n",
+        ),
+    );
+}
+
 /// A scan whose disk query answers `disks`, with the progress lines.
 async fn scan_disks(disks: Result<CmdOutput, ()>) -> (Vec<Issue>, Vec<String>) {
     let mock = MockCommandRunner::new();
@@ -32,6 +59,7 @@ async fn scan_disks(disks: Result<CmdOutput, ()>) -> (Vec<Issue>, Vec<String>) {
         mock.add_response("Get-PhysicalDisk", disks);
     }
     mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    add_healthy_storage_extras(&mock);
     let module = isolated(&mock);
     let (tx, mut rx) = tokio::sync::mpsc::channel(100);
     let issues = module.scan(Some(tx)).await.unwrap();
@@ -122,6 +150,7 @@ async fn notes_after(disks: CmdOutput, events: CmdOutput) -> Vec<String> {
     mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
     mock.add_response("Get-PhysicalDisk", disks);
     mock.add_response("wevtutil.exe", events);
+    add_healthy_storage_extras(&mock);
     let module = isolated(&mock);
     module.not_checked.push("From the scan before.");
     module.scan(None).await.unwrap();
@@ -889,4 +918,483 @@ async fn a_check_that_ran_reads_the_flag_again() {
     let module = isolated(&mock);
     let msg = module.fix("storage_dirty_bit", None).await.unwrap();
     assert!(msg.contains("The flag is cleared"), "{msg}");
+}
+
+// ============================================================================
+// System Drive Free Space, Special Partitions (ESP / WinRE), and SSD TRIM
+// ============================================================================
+
+#[test]
+fn parse_system_drive_space_handles_real_output_and_rejects_bad_input() {
+    let space = parse_system_drive_space("C:|245482201088|1799247360000\r\n").unwrap();
+    assert_eq!(
+        space,
+        SystemDriveSpace {
+            drive: "C:".to_string(),
+            free_bytes: 245_482_201_088,
+            total_bytes: 1_799_247_360_000,
+        }
+    );
+    assert_eq!(
+        parse_system_drive_space("D:|1024|2048").unwrap().drive,
+        "D:"
+    );
+    assert_eq!(parse_system_drive_space("C:|1024|0"), None);
+    assert_eq!(parse_system_drive_space(""), None);
+    assert_eq!(parse_system_drive_space("Access denied"), None);
+}
+
+#[tokio::test]
+async fn system_drive_low_space_distinguishes_healthy_warning_and_critical() {
+    let gb = 1024 * 1024 * 1024u64;
+
+    // Healthy (>= 10 GB free): no finding.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "Win32_LogicalDisk",
+        CmdOutput::ok(format!("C:|{}|{}\r\n", 10 * gb, 500 * gb)),
+    );
+    add_healthy_storage_extras(&mock);
+    let issues = isolated(&mock).scan(None).await.unwrap();
+    assert!(
+        !issues
+            .iter()
+            .any(|i| i.id == "storage_system_drive_low_space")
+    );
+
+    // Warning (< 10 GB, >= 3 GB): advice-only warning mentioning WinMedic cleanup.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "Win32_LogicalDisk",
+        CmdOutput::ok(format!("C:|{}|{}\r\n", 6 * gb, 500 * gb)),
+    );
+    add_healthy_storage_extras(&mock);
+    let issues = isolated(&mock).scan(None).await.unwrap();
+    let warn = issues
+        .iter()
+        .find(|i| i.id == "storage_system_drive_low_space")
+        .expect("low space warning");
+    assert_eq!(warn.severity, Severity::Warning);
+    assert!(warn.advice_only);
+    assert!(!warn.is_selected);
+    assert!(!warn.requires_reboot);
+    assert!(warn.description.contains("WinMedic's cleanup repairs"));
+
+    // Critical (< 3 GB) on non-C: system drive D:.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DriveLetter='D:'", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "DeviceID='D:'",
+        CmdOutput::ok(format!("D:|{}|{}\r\n", 2 * gb, 250 * gb)),
+    );
+    add_healthy_storage_extras(&mock);
+    let issues = isolated(&mock)
+        .with_system_drive("D:")
+        .scan(None)
+        .await
+        .unwrap();
+    let crit = issues
+        .iter()
+        .find(|i| i.id == "storage_system_drive_low_space")
+        .expect("critical space finding on D:");
+    assert_eq!(crit.severity, Severity::Critical);
+    assert!(crit.advice_only && !crit.is_selected);
+    assert!(crit.title.contains("D:"), "{}", crit.title);
+    assert!(crit.technical_details.contains("Drive: D:"));
+}
+
+#[tokio::test]
+async fn system_drive_space_failure_is_not_checked() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response("Win32_LogicalDisk", CmdOutput::failed(1, "WMI unavailable"));
+    add_healthy_storage_extras(&mock);
+    let module = isolated(&mock);
+    let issues = module.scan(None).await.unwrap();
+    assert!(
+        !issues
+            .iter()
+            .any(|i| i.id == "storage_system_drive_low_space")
+    );
+    assert_eq!(module.not_checked(), [SYSTEM_DRIVE_SPACE_NOT_CHECKED]);
+}
+
+#[test]
+fn special_partitions_parse_guid_case_insensitively_and_ignore_other_gpt_types() {
+    let out = "\
+        0|1|{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}|104857600|64254976|100663296\r\n\
+        0|2|{e3c9e316-0b5c-4db8-817d-f92df00215ae}|16777216||\r\n\
+        0|4|{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|987758592|60461056|987754496\r\n";
+    let parsed = parse_special_partitions(out);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].kind, SpecialPartitionKind::Esp);
+    assert_eq!(parsed[0].free_bytes, Some(64_254_976));
+    assert_eq!(parsed[1].kind, SpecialPartitionKind::WinRe);
+    assert_eq!(parsed[1].free_bytes, Some(60_461_056));
+}
+
+#[tokio::test]
+async fn esp_and_winre_findings_detect_full_partitions_and_stay_quiet_on_legacy_bios() {
+    let mb = 1024 * 1024u64;
+
+    // Legacy BIOS / MBR: query succeeds with empty output -> no finding and no not_checked.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response("MSFT_Partition", CmdOutput::ok(""));
+    add_healthy_storage_extras(&mock);
+    let module = isolated(&mock);
+    let issues = module.scan(None).await.unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert!(
+        module.not_checked().is_empty(),
+        "{:?}",
+        module.not_checked()
+    );
+
+    // Healthy 100 MB Windows 11 ESP (61 MB free) + WinRE with 60 MB free (real capture shape):
+    // ONLY WinRE fires, ESP must NOT false-positive.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "MSFT_Partition",
+        CmdOutput::ok(
+            "0|1|{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|104857600|64254976|100663296\r\n\
+             0|4|{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|987758592|60461056|987754496\r\n",
+        ),
+    );
+    add_healthy_storage_extras(&mock);
+    let issues = isolated(&mock).scan(None).await.unwrap();
+    assert!(!issues.iter().any(|i| i.id == "storage_esp_low_space"));
+    let winre = issues
+        .iter()
+        .find(|i| i.id == "storage_winre_low_space")
+        .expect("WinRE < 250 MB free");
+    assert_eq!(winre.severity, Severity::Warning);
+    assert!(winre.advice_only && !winre.is_selected && !winre.requires_reboot);
+    assert!(winre.description.contains("0x80070643"));
+    assert!(winre.description.contains("0xc1900104"));
+    assert!(winre.description.contains("0x800f0922"));
+
+    // Nearly full ESP (< 5 MB free -> Critical) + ESP warning (< 15 MB free -> Warning).
+    let esp_crit = special_partition_findings(
+        "storage",
+        &[SpecialPartition {
+            disk_number: 0,
+            partition_number: 1,
+            kind: SpecialPartitionKind::Esp,
+            partition_bytes: 100 * mb,
+            free_bytes: Some(3 * mb),
+            volume_bytes: Some(96 * mb),
+        }],
+    );
+    assert_eq!(esp_crit.len(), 1);
+    assert_eq!(esp_crit[0].id, "storage_esp_low_space");
+    assert_eq!(esp_crit[0].severity, Severity::Critical);
+    assert!(esp_crit[0].advice_only && !esp_crit[0].is_selected);
+
+    let esp_warn = special_partition_findings(
+        "storage",
+        &[SpecialPartition {
+            disk_number: 0,
+            partition_number: 1,
+            kind: SpecialPartitionKind::Esp,
+            partition_bytes: 100 * mb,
+            free_bytes: Some(10 * mb),
+            volume_bytes: Some(96 * mb),
+        }],
+    );
+    assert_eq!(esp_warn.len(), 1);
+    assert_eq!(esp_warn[0].severity, Severity::Warning);
+
+    // Unreadable volume free space: ESP stays silent, undersized WinRE (< 250 MB total) still warns.
+    let unknown_free = special_partition_findings(
+        "storage",
+        &[
+            SpecialPartition {
+                disk_number: 0,
+                partition_number: 1,
+                kind: SpecialPartitionKind::Esp,
+                partition_bytes: 100 * mb,
+                free_bytes: None,
+                volume_bytes: None,
+            },
+            SpecialPartition {
+                disk_number: 0,
+                partition_number: 4,
+                kind: SpecialPartitionKind::WinRe,
+                partition_bytes: 200 * mb,
+                free_bytes: None,
+                volume_bytes: None,
+            },
+        ],
+    );
+    assert_eq!(unknown_free.len(), 1);
+    assert_eq!(unknown_free[0].id, "storage_winre_low_space");
+}
+
+#[tokio::test]
+async fn special_partitions_query_failure_marks_not_checked() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response("MSFT_Partition", CmdOutput::failed(1, "Access denied"));
+    add_healthy_storage_extras(&mock);
+    let module = isolated(&mock);
+    let issues = module.scan(None).await.unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(module.not_checked(), [SPECIAL_PARTITIONS_NOT_CHECKED]);
+}
+
+#[test]
+fn disk_media_and_trim_parsers_are_language_independent() {
+    let media = parse_disk_media(
+        "3|11|WDC WD20EZRZ\r\n\
+         0|7|Generic USB Disk\r\n\
+         4|17|Samsung SSD 980 PRO 2TB\r\n\
+         0|17|Virtual NVMe Disk\r\n\
+         SSD|SATA|Crucial MX500\r\n",
+    );
+    assert!(!media[0].is_ssd(), "HDD must never be classified as SSD");
+    assert!(!media[1].is_ssd(), "Unspecified USB must not be SSD");
+    assert!(media[2].is_ssd(), "CIM MediaType=4 is SSD");
+    assert!(media[3].is_ssd(), "CIM BusType=17 (NVMe) is SSD");
+    assert!(media[4].is_ssd(), "Enum string SSD is SSD");
+
+    // Modern German output (NTFS enabled, ReFS disabled -> NTFS is enabled = false).
+    assert_eq!(
+        parse_fsutil_trim_disabled(
+            "NTFS DisableDeleteNotify = 0  (TRIM-Vorgänge dürfen an Speichergeräte gesendet werden)\r\n\
+             ReFS DisableDeleteNotify = 1  (Deaktiviert)\r\n"
+        ),
+        Some(false)
+    );
+    // Modern English output (NTFS disabled = true).
+    assert_eq!(
+        parse_fsutil_trim_disabled(
+            "NTFS DisableDeleteNotify = 1  (Disabled)\r\n\
+             ReFS DisableDeleteNotify = 0  (Enabled)\r\n"
+        ),
+        Some(true)
+    );
+    // Legacy single-line output.
+    assert_eq!(
+        parse_fsutil_trim_disabled("DisableDeleteNotify = 1\r\n"),
+        Some(true)
+    );
+    // ReFS-only or error text gives no NTFS verdict.
+    assert_eq!(
+        parse_fsutil_trim_disabled("ReFS DisableDeleteNotify = 1"),
+        None
+    );
+    assert_eq!(
+        parse_fsutil_trim_disabled("Fehler: Zugriff verweigert"),
+        None
+    );
+
+    assert_eq!(parse_registry_trim_disabled("0\r\n"), Some(false));
+    assert_eq!(parse_registry_trim_disabled("1\r\n"), Some(true));
+    assert_eq!(parse_registry_trim_disabled(""), None);
+}
+
+#[tokio::test]
+async fn hdd_only_system_never_checks_or_flags_ssd_trim() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response("MSFT_PhysicalDisk", CmdOutput::ok("3|11|WDC WD20EZRZ\r\n"));
+    // Even if TRIM were disabled on the host, an HDD-only machine must not query or warn.
+    mock.add_response(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::ok("NTFS DisableDeleteNotify = 1  (Disabled)\r\n"),
+    );
+    add_healthy_storage_extras(&mock);
+
+    let module = isolated(&mock);
+    let issues = module.scan(None).await.unwrap();
+    assert!(!issues.iter().any(|i| i.id == "storage_ssd_trim_disabled"));
+    assert!(
+        module.not_checked().is_empty(),
+        "{:?}",
+        module.not_checked()
+    );
+    assert!(
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.contains("DisableDeleteNotify")),
+        "HDD-only system must skip TRIM query: {:?}",
+        mock.executed()
+    );
+}
+
+#[tokio::test]
+async fn ssd_with_disabled_trim_is_flagged_and_falls_back_to_registry() {
+    // Primary path: fsutil reports NTFS DisableDeleteNotify = 1.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::ok("NTFS DisableDeleteNotify = 1  (Deaktiviert)\r\n"),
+    );
+    add_healthy_storage_extras(&mock);
+    let issues = isolated(&mock).scan(None).await.unwrap();
+    let trim = issues
+        .iter()
+        .find(|i| i.id == "storage_ssd_trim_disabled")
+        .expect("SSD TRIM disabled finding");
+    assert_eq!(trim.severity, Severity::Warning);
+    assert_eq!(trim.risk_score, RiskScore::Low);
+    assert!(trim.is_selected);
+    assert!(!trim.advice_only);
+    assert!(!trim.requires_reboot);
+    assert!(trim.technical_details.contains("Samsung SSD 980 PRO 2TB"));
+
+    // Fallback path: fsutil fails, registry reports NtfsDisableDeleteNotify = 1.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::failed(1, "Access denied"),
+    );
+    mock.add_response("NtfsDisableDeleteNotify", CmdOutput::ok("1\r\n"));
+    add_healthy_storage_extras(&mock);
+    let issues = isolated(&mock).scan(None).await.unwrap();
+    let trim = issues
+        .iter()
+        .find(|i| i.id == "storage_ssd_trim_disabled")
+        .expect("SSD TRIM disabled via registry fallback");
+    assert!(
+        trim.technical_details
+            .contains("NtfsDisableDeleteNotify = 1")
+    );
+
+    // Both fsutil and registry fail -> not_checked, no finding.
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::failed(1, "Access denied"),
+    );
+    mock.add_response(
+        "NtfsDisableDeleteNotify",
+        CmdOutput::failed(1, "Access denied"),
+    );
+    add_healthy_storage_extras(&mock);
+    let module = isolated(&mock);
+    let issues = module.scan(None).await.unwrap();
+    assert!(!issues.iter().any(|i| i.id == "storage_ssd_trim_disabled"));
+    assert_eq!(module.not_checked(), [SSD_TRIM_NOT_CHECKED]);
+}
+
+#[tokio::test]
+async fn ssd_trim_repair_requires_read_back_verification() {
+    // Success + read-back confirms 0 -> Ok.
+    let mock = MockCommandRunner::new();
+    mock.add_response("behavior set DisableDeleteNotify 0", CmdOutput::ok(""));
+    mock.add_response_after(
+        "behavior set DisableDeleteNotify 0",
+        "behavior query DisableDeleteNotify",
+        CmdOutput::ok("NTFS DisableDeleteNotify = 0  (Enabled)\r\n"),
+    );
+    let module = isolated(&mock);
+    let msg = module.fix("storage_ssd_trim_disabled", None).await.unwrap();
+    assert!(msg.contains("verified"), "{msg}");
+    assert!(
+        mock.executed()
+            .iter()
+            .any(|c| c == "fsutil.exe behavior set DisableDeleteNotify 0"),
+        "{:?}",
+        mock.executed()
+    );
+
+    // Command succeeds, but read-back still shows 1 -> Err.
+    let mock = MockCommandRunner::new();
+    mock.add_response("behavior set DisableDeleteNotify 0", CmdOutput::ok(""));
+    mock.add_response(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::ok("NTFS DisableDeleteNotify = 1  (Disabled)\r\n"),
+    );
+    let err = isolated(&mock)
+        .fix("storage_ssd_trim_disabled", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("still reads back as disabled"), "{err}");
+
+    // Command succeeds, but read-back cannot be read -> Err.
+    let mock = MockCommandRunner::new();
+    mock.add_response("behavior set DisableDeleteNotify 0", CmdOutput::ok(""));
+    mock.add_response(
+        "behavior query DisableDeleteNotify",
+        CmdOutput::failed(1, "Access denied"),
+    );
+    mock.add_response(
+        "NtfsDisableDeleteNotify",
+        CmdOutput::failed(1, "Access denied"),
+    );
+    let err = isolated(&mock)
+        .fix("storage_ssd_trim_disabled", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be verified"), "{err}");
+
+    // Command itself fails -> Err.
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "behavior set DisableDeleteNotify 0",
+        CmdOutput::failed(5, "Access is denied."),
+    );
+    let err = isolated(&mock)
+        .fix("storage_ssd_trim_disabled", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("Access is denied."), "{err}");
+
+    // Advice-only storage findings have no repair.
+    let mock = MockCommandRunner::new();
+    let module = isolated(&mock);
+    for id in [
+        "storage_system_drive_low_space",
+        "storage_esp_low_space",
+        "storage_winre_low_space",
+    ] {
+        assert!(module.fix(id, None).await.is_err(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn new_storage_powershell_scripts_parse_cleanly() {
+    for script in [
+        system_drive_space_script("C:"),
+        SPECIAL_PARTITIONS_SCRIPT.to_string(),
+        DISK_MEDIA_SCRIPT.to_string(),
+        TRIM_REGISTRY_SCRIPT.to_string(),
+    ] {
+        assert_eq!(
+            crate::utils::cmd::powershell_parse_errors(&script).await,
+            0,
+            "PowerShell parse error in: {script}"
+        );
+    }
 }

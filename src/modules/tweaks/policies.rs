@@ -1,4 +1,9 @@
 use super::defender::DEFENDER_OFF;
+use super::shell_tools::{
+    POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
+    POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID,
+};
+use super::tls::POLICY_DISABLE_ROOT_AUTO_UPDATE_ID;
 use crate::engine::issue::{RepairBenefit, Severity};
 use crate::utils::registry::{self, RegKeyValues, WU_POLICY_KEY};
 
@@ -55,7 +60,14 @@ pub(super) fn policy_benefit(issue_id: &str) -> Option<RepairBenefit> {
         "tweak_policy_wsus" | "tweak_policy_wu_blocked" | "tweak_policy_no_auto_update" => {
             Some(RepairBenefit::Updates)
         }
-        "tweak_policy_store_off" | DEFENDER_OFF => Some(RepairBenefit::WindowsParts),
+        POLICY_DISABLE_ROOT_AUTO_UPDATE_ID => Some(RepairBenefit::Internet),
+        "tweak_policy_store_off"
+        | DEFENDER_OFF
+        | POLICY_DISABLE_TASKMGR_ID
+        | POLICY_DISABLE_REGEDIT_ID
+        | POLICY_DISABLE_CMD_ID
+        | POLICY_APP_PRIVACY_MIC_ID
+        | POLICY_APP_PRIVACY_CAMERA_ID => Some(RepairBenefit::WindowsParts),
         _ => None,
     }
 }

@@ -2,7 +2,8 @@
 //! for the centered Windows 11 Fluent Easy Mode experience.
 
 use super::home::{
-    deletes_ticked_files, format_duration, has_scanned, plural, repair_label, selected_for_repair,
+    deletes_ticked_files, format_duration, format_scan_diff, has_scanned, plural, repair_label,
+    selected_for_repair,
 };
 use crate::app::App;
 use crate::app::state::{ModuleScanProgress, waits_for_restart};
@@ -161,6 +162,11 @@ pub fn build_state(app: &App) -> EasyState {
         left_alone_text: SharedString::new(),
         failed_checks_text: SharedString::new(),
         show_advanced_link: false,
+        diff_summary: SharedString::new(),
+        diff_badge: SharedString::new(),
+        diff_tone: 0,
+        show_copy_for_ai: false,
+        ai_copied: app.is_ai_copied(),
     };
 
     let mut more = false;
@@ -254,6 +260,12 @@ pub fn build_state(app: &App) -> EasyState {
         state.stage = 3;
         state.has_health = true;
         state.safety_note = SharedString::new();
+        if let Some(ref diff) = app.scan.last_diff {
+            let (summary, badge, tone) = format_scan_diff(diff);
+            state.diff_summary = summary.into();
+            state.diff_badge = badge.into();
+            state.diff_tone = tone;
+        }
 
         let open: Vec<Severity> = app
             .issues
@@ -333,6 +345,7 @@ pub fn build_state(app: &App) -> EasyState {
                 };
             state.can_repair = to_repair > 0;
             state.scan_is_primary = to_repair == 0;
+            state.show_copy_for_ai = true;
             more = true;
 
             if to_repair > 0 {

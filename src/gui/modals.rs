@@ -40,6 +40,7 @@ pub const SHORTCUTS: &[(&str, &str, bool)] = &[
     ("L", "Show or hide live scan and repair logs", true),
     ("1 / 2", "Scan & Repair, Settings", false),
     ("E", "Export an HTML report", false),
+    ("P", "Copy a redacted diagnostic summary for AI", false),
     ("U", "Roll back a registry backup (Settings)", false),
     ("PgUp / PgDn", "Settings: the page before, the next", false),
     ("B", "Settings: to the registry backups and back", false),
@@ -208,7 +209,7 @@ pub struct SystemClipboard;
 
 impl ClipboardWriter for SystemClipboard {
     fn write_text(&self, text: &str) -> Result<(), String> {
-        write_win32_clipboard(text)
+        crate::app::confirm::write_win32_clipboard(text)
     }
 }
 
@@ -253,57 +254,6 @@ pub fn copy_to_clipboard_for_app(
         Ok(()) => success_message.to_string(),
         Err(err) => format!("Could not copy to clipboard: {err}"),
     });
-}
-
-fn write_win32_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::GlobalFree;
-        use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-        };
-        use windows_sys::Win32::System::Memory::{
-            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
-        };
-
-        // CF_UNICODETEXT = 13
-        const CF_UNICODETEXT: u32 = 13;
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = wide.len() * std::mem::size_of::<u16>();
-
-        unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err("Windows clipboard is currently busy.".to_string());
-            }
-            let _ = EmptyClipboard();
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if hmem.is_null() {
-                let _ = CloseClipboard();
-                return Err("Could not allocate clipboard memory.".to_string());
-            }
-            let dst = GlobalLock(hmem) as *mut u16;
-            if dst.is_null() {
-                let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
-                return Err("Could not lock clipboard memory.".to_string());
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hmem);
-            let placed = SetClipboardData(CF_UNICODETEXT, hmem);
-            if placed.is_null() {
-                let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
-                return Err("Could not place text on the clipboard.".to_string());
-            }
-            let _ = CloseClipboard();
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = text;
-        Err("Clipboard is only supported on Windows.".to_string())
-    }
 }
 
 #[cfg(test)]

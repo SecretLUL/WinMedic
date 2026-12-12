@@ -214,6 +214,10 @@ pub fn handle_key(app: &mut App, code: Key) {
             }
         },
 
+        Key::Char('p') | Key::Char('P') => {
+            let _ = app.copy_for_ai();
+        }
+
         // Enter and Space edit settings, so they stay inert while the backup
         // list holds focus — there is nothing on that side to toggle, and
         // silently editing the hidden selection would be worse than doing

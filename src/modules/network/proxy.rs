@@ -4,9 +4,41 @@ use std::time::Duration;
 pub(super) const WINHTTP_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
 
-/// Where the user's own proxy is set: `ProxyEnable` and `ProxyServer`.
+/// Where the user's own proxy is set: `ProxyEnable`, `ProxyServer`, and `AutoConfigURL`.
 pub(super) const INTERNET_SETTINGS_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+/// Manual proxy and PAC script (`AutoConfigURL`) read from
+/// [`INTERNET_SETTINGS_KEY`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct UserInternetSettings {
+    /// Manual `ProxyServer` when `ProxyEnable == 1`.
+    pub(super) proxy_server: Option<String>,
+    /// Non-empty `AutoConfigURL` (independent of `ProxyEnable`).
+    pub(super) auto_config_url: Option<String>,
+}
+
+/// Extract manual proxy and PAC script settings from a `reg query` of
+/// [`INTERNET_SETTINGS_KEY`].
+pub(super) fn parse_user_internet_settings(
+    keys: &[crate::utils::registry::RegKeyValues],
+) -> UserInternetSettings {
+    let enabled = crate::utils::registry::find(keys, INTERNET_SETTINGS_KEY, "ProxyEnable")
+        .and_then(|v| v.number())
+        == Some(1);
+    let proxy_server = crate::utils::registry::find(keys, INTERNET_SETTINGS_KEY, "ProxyServer")
+        .map(|v| v.data.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .filter(|_| enabled);
+    let auto_config_url =
+        crate::utils::registry::find(keys, INTERNET_SETTINGS_KEY, "AutoConfigURL")
+            .map(|v| v.data.trim().to_string())
+            .filter(|s| !s.is_empty());
+    UserInternetSettings {
+        proxy_server,
+        auto_config_url,
+    }
+}
 
 /// `PROXY_TYPE_PROXY` flag in the `WinHttpSettings` access-type DWORD (offset 8..12).
 const PROXY_TYPE_PROXY: u32 = 0x02;
@@ -108,22 +140,73 @@ pub fn proxy_endpoints(server: &str) -> Vec<String> {
     endpoints
 }
 
+/// Whether a single `host:port` endpoint points at this PC (`localhost`,
+/// `127.0.0.0/8`, or `[::1]`).
+fn endpoint_is_loopback(endpoint: &str) -> bool {
+    let host = endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 /// Whether every endpoint of a proxy list is on this PC (`127.0.0.1`,
 /// `localhost`, `[::1]`): such a proxy answers or not whatever the network
 /// does.
 pub fn proxy_is_on_this_pc(server: &str) -> bool {
     let endpoints = proxy_endpoints(server);
-    !endpoints.is_empty()
-        && endpoints.iter().all(|endpoint| {
-            let host = endpoint
-                .rsplit_once(':')
-                .map_or(endpoint.as_str(), |(host, _)| host);
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        })
+    !endpoints.is_empty() && endpoints.iter().all(|e| endpoint_is_loopback(e))
+}
+
+/// Extract the `host:port` TCP endpoint from a PAC `AutoConfigURL`, or `None`
+/// for non-network schemes (such as `file://`) or unparseable URLs.
+pub fn pac_url_endpoint(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (rest, default_port) = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://")
+    {
+        (&trimmed[7..], 80u16)
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        (&trimmed[8..], 443u16)
+    } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("ftp://") {
+        (&trimmed[6..], 21u16)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port.starts_with('[') {
+        let close = host_port.find(']')?;
+        let host = &host_port[..=close];
+        let after = &host_port[close + 1..];
+        if after.is_empty() {
+            Some(format!("{host}:{default_port}"))
+        } else if let Some(port) = after.strip_prefix(':') {
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                Some(format!("{host}:{port}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(format!("{host}:{port}"))
+    } else {
+        Some(format!("{host_port}:{default_port}"))
+    }
+}
+
+/// Whether a PAC `AutoConfigURL` points at this PC (`127.0.0.1`, `localhost`,
+/// `[::1]`): such a script server answers or not whatever the network does.
+pub fn pac_url_is_on_this_pc(url: &str) -> bool {
+    pac_url_endpoint(url).is_some_and(|endpoint| endpoint_is_loopback(&endpoint))
 }
 
 /// Whether something accepts a TCP connection at `host:port`, and if not,

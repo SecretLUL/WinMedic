@@ -2,6 +2,7 @@
 
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::reporter::{Status, archived_note, status_counts};
+use crate::engine::scan_diff::ScanDiff;
 use crate::safety::audit::AuditEntry;
 
 /// The app icon's source, drawn in the HTML report's header.
@@ -21,6 +22,7 @@ pub(super) fn render(
     audit_entries: &[AuditEntry],
     archived: usize,
     not_checked: &[String],
+    scan_diff: Option<&ScanDiff>,
 ) -> String {
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let hostname = std::env::var("COMPUTERNAME")
@@ -145,6 +147,62 @@ pub(super) fn render(
             ));
         }
     }
+
+    let diff_html = if let Some(diff) = scan_diff {
+        let delta = diff.health_score_delta();
+        let (delta_class, delta_text) = if delta > 0 {
+            ("badge-success", format!("+{delta} health"))
+        } else if delta < 0 {
+            ("badge-crit", format!("{delta} health"))
+        } else {
+            ("badge-cat", "No score change".to_string())
+        };
+        let mut lists = String::new();
+        if !diff.resolved.is_empty() {
+            lists.push_str("<div class=\"steps-title\">Resolved since last scan:</div><ul class=\"steps-list\">");
+            for item in &diff.resolved {
+                lists.push_str(&format!(
+                    "<li>{} <code>{}</code></li>",
+                    escape_html(&item.title),
+                    escape_html(&item.id)
+                ));
+            }
+            lists.push_str("</ul>");
+        }
+        if !diff.new.is_empty() {
+            lists.push_str(
+                "<div class=\"steps-title\">New since last scan:</div><ul class=\"steps-list\">",
+            );
+            for item in &diff.new {
+                lists.push_str(&format!(
+                    "<li>{} <code>{}</code></li>",
+                    escape_html(&item.title),
+                    escape_html(&item.id)
+                ));
+            }
+            lists.push_str("</ul>");
+        }
+        format!(
+            r#"
+    <section class="section">
+        <div class="card">
+            <div class="issue-header" style="margin-bottom: 8px;">
+                <h2 class="section-heading" style="margin-bottom: 0;">Changes Since Last Scan</h2>
+                <span class="badge {delta_class}">{delta_text}</span>
+            </div>
+            <p class="meta-text">{summary}</p>
+            {lists}
+        </div>
+    </section>
+            "#,
+            delta_class = delta_class,
+            delta_text = escape_html(&delta_text),
+            summary = escape_html(&diff.summary_line()),
+            lists = lists,
+        )
+    } else {
+        String::new()
+    };
 
     let mut audit_html = String::new();
     if !audit_entries.is_empty() {
@@ -522,6 +580,8 @@ pub(super) fn render(
         </div>
     </div>
 
+    {diff_html}
+
     <section class="section">
         <h2 class="section-heading">Diagnostic Findings &amp; Analysis</h2>
         {archived_html}
@@ -561,6 +621,7 @@ pub(super) fn render(
             ))
             .collect::<String>(),
         issues_html = issues_html,
+        diff_html = diff_html,
         audit_html = audit_html,
         version = env!("CARGO_PKG_VERSION"),
     )

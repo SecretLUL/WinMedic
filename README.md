@@ -64,10 +64,12 @@ before you begin.
 
 Press **F7**, or click *Advanced mode* top right, for **Advanced mode**: a
 resizable Master-Detail workspace with every finding, live severity filter
-counts, search, collapsible scan and repair logs (`[L]`), and a simulation
-switch that shows what a repair would do without doing it. WinMedic follows
-your Windows light or dark theme by default, and **Settings → General** lets
-you choose *System*, *Light*, or *Dark* directly.
+counts, search, collapsible scan and repair logs (`[L]`), a before/after
+**Scan Diff** summary after re-scans, **Copy for AI** (`[P]`) for a
+privacy-redacted troubleshooting prompt, and a simulation switch that shows
+what a repair would do without doing it. WinMedic follows your Windows light or
+dark theme by default, and **Settings → General** lets you choose *System*,
+*Light*, or *Dark* directly.
 
 ## What it checks
 
@@ -75,14 +77,14 @@ you choose *System*, *Light*, or *Dark* directly.
 | :--- | :--- |
 | **System files** | Damaged Windows files, the recovery environment, WMI, Start, Settings or the Store not opening, Windows features whose installation was rolled back |
 | **Windows Update** | Stuck update services and download caches, updates that keep failing and why |
-| **Internet** | A switched-off adapter, no IP address from the router (DHCP), name resolution (DNS), dead DNS servers, Winsock, broken proxies |
-| **Crashes** | Blue screens, what changed in the week before they began, the last memory test, program add-ons that crash Explorer |
-| **Hardware** | Processor, memory and PCIe errors Windows has logged |
-| **Disk** | File system errors, drive health, disk and controller errors Windows logged, temporary files |
+| **Internet** | A switched-off adapter, no IP address from the router (DHCP), name resolution (DNS), dead DNS servers, leftover VPN NRPT rules, Winsock, broken user/PAC/WinHTTP proxies, disabled NCSI internet probing |
+| **Crashes & Stability** | Blue screens, recurring GPU driver resets (TDR 4101), CPU firmware/thermal throttling (Event 37) and capped AC CPU power limits, what changed in the week before crashes began, the last memory test, program add-ons that crash Explorer |
+| **Hardware** | Processor, memory and PCIe errors Windows has logged (WHEA) |
+| **Disk** | File system errors, drive health (SMART), disk and controller errors Windows logged, low free space on the system drive / EFI / WinRE recovery partitions, disabled SSD TRIM, temporary files |
 | **Startup** | Autostart entries and scheduled tasks that point at deleted programs or keep failing |
 | **Cleanup** | Caches and leftovers that take up space |
 | **Memory** | A switched-off or too small page file |
-| **Tweaks** | Services, Windows system devices, policies and Defender that "tweak" and debloat tools switched off, and which device keeps a service from starting |
+| **Tweaks & Security** | Disabled core, Wi-Fi, or Bluetooth services, disabled Windows system devices, BCD/`msconfig` boot traps, temporary `.bak` user profiles, dead IFEO debugger entries, altered `Winlogon\Shell`, locked tools/mic/camera/AuthRoot policies, disabled TLS 1.2, overbroad Defender exclusions, and which device keeps a service from starting |
 | **Clock and restart** | A wrong clock, a PC that has not been restarted for weeks |
 | **Devices** | Devices that stopped working or have no driver, a graphics card whose OpenGL driver Windows cannot find, a stuck print queue |
 
@@ -92,10 +94,11 @@ Exactly what each check looks at and runs is in
 ## Is it safe?
 
 - Scanning only reads. Nothing changes until you click **Repair**.
-- Before a repair, WinMedic creates a Windows restore point and backs up the
+- Before a repair, WinMedic creates a Windows restore point (repairing a disabled VSS service first when selected) and backs up the
   registry keys it deletes from or rewrites; those can be rolled back under
-  **Settings**. Emptying the Recycle Bin or a cache cannot be undone, which is
+  **Settings**. Multiple selected repairs execute in deterministic dependency phases (network/time → policies/services → storage/cleanup → DISM → SFC → reboot-requiring fixes). Emptying the Recycle Bin or a cache cannot be undone, which is
   why WinMedic asks you first.
+- After a re-scan, WinMedic shows a compact **before/after scan diff** (`resolved · still open · new`) so you can verify what changed. For manual or hardware issues, **Copy for AI** (`[P]`) copies a privacy-redacted summary (with username, computer name, and profile paths removed) ready to paste into ChatGPT, Claude, or Gemini.
 - Repairs that delete something you may want to keep, or need a restart, are
   never picked for you. You decide on those in Advanced mode.
 - WinMedic is open source. Its checks are tested against output captured from
@@ -150,10 +153,12 @@ WinMedic also runs without its window, for scripts and remote support, from a
 console started as Administrator:
 
 ```powershell
-winmedic --scan                        # check and print the findings
-winmedic --scan --output report.html   # ... and save a report (.html, .md or .json)
-winmedic --auto-fix                    # check and repair what is safe to repair
-winmedic --dry-run                     # show each repair and its steps, run nothing
+winmedic --scan                             # check and print findings (+ diff since last scan)
+winmedic --scan --output report.html        # ... and save a report (.html, .md or .json)
+winmedic --scan --output-ai ai_prompt.md    # ... or export a redacted prompt for AI assistants
+winmedic --auto-fix                         # check and repair what is safe to repair
+winmedic --dry-run                          # show each repair and its steps, run nothing
+winmedic --offline D:\Windows --scan        # diagnose (or --auto-fix) an offline Windows in WinRE
 ```
 
 The exit code tells a script how it went: `0` fine, `1` warnings, `2` critical
