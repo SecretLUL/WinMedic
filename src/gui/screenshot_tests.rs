@@ -501,3 +501,99 @@ fn capture_all_visual_screenshots() {
 
     assert_eq!(saved, 42, "expected 42 visual screenshots");
 }
+
+#[test]
+#[ignore = "off-screen screenshot harness for ScanDiff & Copy for AI; run with WINMEDIC_SCREENSHOT_DIR=<dir> cargo test --locked --lib gui::tests::screenshot_tests::capture_copy_ai_and_diff_screenshots -- --ignored --test-threads=1"]
+fn capture_copy_ai_and_diff_screenshots() {
+    use crate::engine::scan_diff::ScanSnapshot;
+
+    let out_dir = std::env::var_os("WINMEDIC_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("winmedic_copy_ai_screenshots"));
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+    let make_diff = |curr_issues: &[Issue], curr_health: u8| {
+        let prev_issues = vec![
+            issue(
+                "net_dns_failure",
+                "DNS resolution failed",
+                Severity::Warning,
+            ),
+            issue("net_autoconfig_url", "Dead PAC URL", Severity::Warning),
+            issue(
+                "storage_ssd_trim_disabled",
+                "SSD TRIM disabled",
+                Severity::Warning,
+            ),
+            issue("tweak_svc_wlansvc", "WlanSvc disabled", Severity::Warning),
+            curr_issues
+                .first()
+                .cloned()
+                .unwrap_or_else(|| issue("still_open", "Still open", Severity::Warning)),
+        ];
+        let prev = ScanSnapshot::from_issues_at(&prev_issues, 42, "2026-12-12 09:00:00");
+        let curr = ScanSnapshot::from_issues_at(curr_issues, curr_health, "2026-12-12 10:15:00");
+        prev.diff_against(&curr)
+    };
+
+    for (tag, theme) in [
+        ("dark", ThemePreference::Dark),
+        ("light", ThemePreference::Light),
+    ] {
+        // Easy Mode (960x640): ScanDiff + Copy for AI button visible with open advice & fixable issues.
+        let mut easy_app = rich_easy_result_app(theme);
+        let easy_diff = make_diff(&easy_app.issues, easy_app.scan.health_score);
+        easy_app.scan.last_diff = Some(easy_diff);
+        let h_easy = GuiHarness::sized(easy_app, 960, 640);
+        let buf = h_easy.save_png(&out_dir.join(format!("easy_diff_copy_ai_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // Easy Mode (960x640): Advice-only remaining + "Copied for AI" confirmation state.
+        let mut easy_advice = easy_fresh_app();
+        easy_advice.config.theme = theme;
+        easy_advice.scan.duration = Some(Duration::from_secs(31));
+        easy_advice.scan.health_score = 82;
+        let tdr = Issue::new(
+            "crash_gpu_tdr_resets",
+            "crash_analysis",
+            "Graphics driver reset (TDR) occurred 4 times",
+            "Hardware & Stability",
+            Severity::Warning,
+            RiskScore::Low,
+            "Windows reset the display driver without crashing to a blue screen.",
+            "Display Event 4101: 4 resets in 30 days (nvlddmkm)",
+            "Clean-install the latest graphics driver.",
+            vec!["By hand: Reinstall graphics driver from vendor".into()],
+        )
+        .with_advice_only();
+        easy_advice.issues = vec![tdr];
+        easy_advice.scan.last_diff = Some(make_diff(&easy_advice.issues, 82));
+        easy_advice.overlays.ai_copied_at = Some(Instant::now());
+        easy_advice.status_message =
+            Some("Copied redacted diagnostic summary for AI to clipboard.".into());
+        let h_advice = GuiHarness::sized(easy_advice, 960, 640);
+        let buf = h_advice.save_png(&out_dir.join(format!("easy_advice_copied_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // Advanced Mode (1280x820): ScanDiff strip + Copy for AI button + Findings master-detail.
+        let mut adv_app = rich_advanced_findings_app(theme);
+        let adv_diff = make_diff(&adv_app.issues, adv_app.scan.health_score);
+        adv_app.scan.last_diff = Some(adv_diff);
+        let h_adv = GuiHarness::sized(adv_app, 1280, 820);
+        let buf =
+            h_adv.save_png(&out_dir.join(format!("advanced_diff_copy_ai_{tag}_1280x820.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // Advanced Mode (960x640 min width): Verify zero clipping/overflow with ScanDiff + Copied for AI.
+        let mut adv_min = rich_advanced_findings_app(theme);
+        let adv_min_diff = make_diff(&adv_min.issues, adv_min.scan.health_score);
+        adv_min.scan.last_diff = Some(adv_min_diff);
+        adv_min.overlays.ai_copied_at = Some(Instant::now());
+        adv_min.status_message =
+            Some("Copied redacted diagnostic summary for AI to clipboard.".into());
+        let h_adv_min = GuiHarness::sized(adv_min, 960, 640);
+        let buf =
+            h_adv_min.save_png(&out_dir.join(format!("advanced_diff_copied_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+    }
+}

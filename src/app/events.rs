@@ -6,10 +6,11 @@
 //! until empty, never awaiting, so a slow producer cannot stall rendering.
 
 use super::archive::split as split_archived;
-use super::state::{App, ModuleScanProgress, carry_over};
+use super::state::{AI_COPIED_FEEDBACK_DURATION, App, ModuleScanProgress, carry_over};
 use super::{BackgroundEvent, ConfirmRequest, push_bounded_log};
 use crate::engine::issue::Issue;
 use crate::engine::runner::{DiagnosticEngine, RepairEvent, ScanEvent};
+use crate::engine::scan_diff::{ScanDiff, ScanSnapshot};
 use crate::modules::ModuleStatus;
 use crate::utils::progress::percent;
 use std::time::Instant;
@@ -17,6 +18,13 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 impl App {
     pub fn process_background_events(&mut self) {
+        if self
+            .overlays
+            .ai_copied_at
+            .is_some_and(|at| at.elapsed() >= AI_COPIED_FEEDBACK_DURATION)
+        {
+            self.overlays.ai_copied_at = None;
+        }
         self.process_scan_events();
         self.process_repair_events();
         self.process_bg_events();
@@ -184,6 +192,7 @@ impl App {
                         self.module_statuses = before.module_statuses;
                         self.scan.not_checked = before.not_checked;
                         self.scan.health_score = before.health_score;
+                        self.scan.last_diff = before.last_diff;
                     }
                     for item in &mut self.module_statuses {
                         if item.3 == ModuleStatus::Scanning {
@@ -235,6 +244,7 @@ impl App {
                 self.module_statuses = before.module_statuses;
                 self.scan.not_checked = before.not_checked;
                 self.scan.health_score = before.health_score;
+                self.scan.last_diff = before.last_diff;
             }
             for item in &mut self.module_statuses {
                 if item.3 == ModuleStatus::Scanning {
@@ -259,8 +269,29 @@ impl App {
                 // Freeze the clock. Left running, "DIAGNOSTICS COMPLETE"
                 // would go on counting up for as long as the app stayed open.
                 self.scan.duration = self.scan.started_at.map(|start| start.elapsed());
-                self.scan.last_timestamp =
-                    Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+                let completed_ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                self.scan.last_timestamp = Some(completed_ts.clone());
+
+                // Compute before/after diff against the previously persisted
+                // scan snapshot, and update the baseline only when every module
+                // completed without failing.
+                let snapshot = ScanSnapshot::from_issues_at(
+                    &self.issues,
+                    self.scan.health_score,
+                    completed_ts,
+                );
+                self.scan.last_diff = self
+                    .scan
+                    .snapshot_store
+                    .load()
+                    .map(|previous| ScanDiff::compute(&previous, &snapshot));
+                let any_failed = self
+                    .module_statuses
+                    .iter()
+                    .any(|(.., status)| matches!(status, ModuleStatus::Failed(_)));
+                if !any_failed {
+                    let _ = self.scan.snapshot_store.save(&snapshot);
+                }
             }
             self.scan.started_at = None;
             self.scan.last_findings.clear();

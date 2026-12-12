@@ -136,6 +136,61 @@ pub struct CrashAnalysisModule {
 // (#338). Until then it was a line of the verbose trace only.
 const EXPLORER_NOT_CHECKED: &str =
     "Explorer's crashes were not checked: the event log could not be read.";
+const GPU_TDR_NOT_CHECKED: &str =
+    "GPU driver resets (Display Event 4101) were not checked: the event log could not be read.";
+const CPU_THROTTLE_NOT_CHECKED: &str =
+    "Firmware/thermal CPU throttling (Event 37) was not checked: the event log could not be read.";
+const CPU_POWER_LIMIT_NOT_CHECKED: &str = "The active power plan's CPU performance limit (PROCTHROTTLEMAX) was not checked: powercfg did not report it.";
+
+// Hardware & Stability placement note:
+// GPU TDR resets without BSOD (Display Event 4101) and CPU throttling checks
+// (Kernel-Processor-Power Event 37 + active AC power plan PROCTHROTTLEMAX) are
+// placed in CrashAnalysisModule because all of them diagnose hardware/driver
+// and thermal/power instability under the "Hardware & Stability" category,
+// sharing the same event-log XML and 7-day change-timeline infrastructure
+// without requiring a separate module registration in `src/modules/mod.rs`.
+
+const GPU_TDR_PROVIDER: &str = "Display";
+const GPU_TDR_EVENT_ID: u32 = 4101;
+const GPU_TDR_DAYS: u64 = crash_timeline::SERIES_DAYS as u64;
+const GPU_TDR_LIMIT: usize = 50;
+/// Minimum Display Event 4101 count in 30 days to report recurring GPU resets
+/// (a single isolated reset after a driver install is ignored).
+const GPU_TDR_MIN_EVENTS: usize = 2;
+
+const CPU_THROTTLE_PROVIDER: &str = "Microsoft-Windows-Kernel-Processor-Power";
+const CPU_THROTTLE_EVENT_ID: u32 = 37;
+const CPU_THROTTLE_DAYS: u64 = 14;
+const CPU_THROTTLE_LIMIT: usize = 200;
+/// Minimum distinct throttling episodes in 14 days to filter out one-time boot
+/// or plug/unplug artifacts.
+const CPU_THROTTLE_MIN_EPISODES: usize = 3;
+/// Event 37 records logged within this window across multiple logical cores
+/// belong to one throttling episode.
+const CPU_THROTTLE_EPISODE_GAP_SECS: i64 = 60;
+
+/// Invariant power setting GUID for `PROCTHROTTLEMAX` (Maximum processor state).
+const PROCTHROTTLEMAX_GUID: &str = "bc5038f7-23e0-4960-96da-33abaf5935ec";
+
+/// System log query for Display Event 4101 (GPU driver TDR reset without BSOD)
+/// over the last [`GPU_TDR_DAYS`] days, newest first.
+pub fn gpu_tdr_events_query() -> Vec<String> {
+    system_log_query(
+        &format!("Provider[@Name='{GPU_TDR_PROVIDER}'] and EventID={GPU_TDR_EVENT_ID}"),
+        GPU_TDR_DAYS * 86_400_000,
+        GPU_TDR_LIMIT,
+    )
+}
+
+/// System log query for Kernel-Processor-Power Event 37 (firmware/thermal CPU
+/// speed cap) over the last [`CPU_THROTTLE_DAYS`] days, newest first.
+pub fn cpu_throttle_events_query() -> Vec<String> {
+    system_log_query(
+        &format!("Provider[@Name='{CPU_THROTTLE_PROVIDER}'] and EventID={CPU_THROTTLE_EVENT_ID}"),
+        CPU_THROTTLE_DAYS * 86_400_000,
+        CPU_THROTTLE_LIMIT,
+    )
+}
 
 /// Dump files older than [`DUMP_EVIDENCE_DAYS`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -296,23 +351,15 @@ impl CrashAnalysisModule {
         }
     }
 
-    /// The first crash of the last [`crash_timeline::SERIES_DAYS`] days, what
-    /// changed in the week before it and the restore point from before it;
-    /// `None` when the logs show no change and there is no such point.
-    async fn what_changed(
+    /// What changed in the 7 days before `anchor` (updates, new kernel drivers,
+    /// new programs) and the newest restore point from before `anchor`.
+    async fn changes_before(
         &self,
         dbg: &DebugTrace,
-    ) -> Option<(DateTime<Utc>, Vec<Change>, Option<RestorePoint>)> {
-        let series_ms = crash_timeline::SERIES_DAYS as u64 * 86_400_000;
-        let first = crash_timeline::first_of_series(
-            self.events(dbg, system_log_query(&crash_filter(), series_ms, 500))
-                .await?
-                .iter()
-                .filter_map(logged_at)
-                .collect(),
-        )?;
-        let from = crash_timeline::week_before(first);
-        let to = xpath_time(first);
+        anchor: DateTime<Utc>,
+    ) -> (Vec<Change>, Option<RestorePoint>) {
+        let from = crash_timeline::week_before(anchor);
+        let to = xpath_time(anchor);
         let week = format!(
             "TimeCreated[@SystemTime>='{}' and @SystemTime<='{to}']",
             xpath_time(from)
@@ -353,9 +400,55 @@ impl CrashAnalysisModule {
             changes.extend(crash_timeline::new_programs(&events));
         }
 
-        let changes = crash_timeline::before(first, changes);
-        let point = crash_timeline::point_before(first, self.restore_points(dbg).await, &changes);
+        let changes = crash_timeline::before(anchor, changes);
+        let point = crash_timeline::point_before(anchor, self.restore_points(dbg).await, &changes);
+        (changes, point)
+    }
+
+    /// The first crash of the last [`crash_timeline::SERIES_DAYS`] days, what
+    /// changed in the week before it and the restore point from before it;
+    /// `None` when the logs show no change and there is no such point.
+    async fn what_changed(
+        &self,
+        dbg: &DebugTrace,
+    ) -> Option<(DateTime<Utc>, Vec<Change>, Option<RestorePoint>)> {
+        let series_ms = crash_timeline::SERIES_DAYS as u64 * 86_400_000;
+        let first = crash_timeline::first_of_series(
+            self.events(dbg, system_log_query(&crash_filter(), series_ms, 500))
+                .await?
+                .iter()
+                .filter_map(logged_at)
+                .collect(),
+        )?;
+        let (changes, point) = self.changes_before(dbg, first).await;
         (!changes.is_empty() || point.is_some()).then_some((first, changes, point))
+    }
+
+    /// Reads the active power scheme's `PROCTHROTTLEMAX` AC and DC percentages.
+    async fn query_proc_throttle_max(&self, dbg: &DebugTrace) -> Result<ProcThrottleMax, String> {
+        let out = dbg
+            .run(
+                &self.runner,
+                "powercfg.exe",
+                &[
+                    "/query",
+                    "SCHEME_CURRENT",
+                    "SUB_PROCESSOR",
+                    "PROCTHROTTLEMAX",
+                ],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "powercfg /query failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.lines().next().unwrap_or("").trim()
+            ));
+        }
+        parse_proc_throttle_max(&out.stdout).ok_or_else(|| {
+            "powercfg output did not contain AC/DC PROCTHROTTLEMAX values".to_string()
+        })
     }
 
     /// Deletes the kernel minidumps older than [`DUMP_EVIDENCE_DAYS`] and
@@ -386,7 +479,7 @@ impl DiagnosticModule for CrashAnalysisModule {
     }
 
     fn description(&self) -> &'static str {
-        "Parses kernel minidumps and BugCheck events to identify stop codes and crash frequency, and finds program add-ons that crash Explorer"
+        "Parses kernel minidumps, BugCheck events, GPU TDR resets, CPU throttling and Explorer add-on crashes"
     }
 
     fn icon(&self) -> &'static str {
@@ -421,6 +514,108 @@ impl DiagnosticModule for CrashAnalysisModule {
                 self.not_checked.push(EXPLORER_NOT_CHECKED);
                 dbg.warn(format!("Explorer's crashes were not checked: {err}"))
                     .await
+            }
+        }
+
+        // Non-BSOD stability checks: these happen without a blue screen, so
+        // they run before the early return for crash-free systems.
+        //
+        // A. Recurring GPU TDR resets without BSOD (Display Event 4101)
+        let tdr_query = gpu_tdr_events_query();
+        let tdr_args: Vec<&str> = tdr_query.iter().map(String::as_str).collect();
+        match read_events(
+            dbg.run(
+                &self.runner,
+                "wevtutil.exe",
+                &tdr_args,
+                Duration::from_secs(15),
+            )
+            .await,
+        ) {
+            Ok(events) => {
+                let tdr_events: Vec<EventRecord> = events
+                    .into_iter()
+                    .filter(|e| e.provider == GPU_TDR_PROVIDER && e.event_id == GPU_TDR_EVENT_ID)
+                    .collect();
+                dbg.kv("gpu_tdr_4101_events", tdr_events.len().to_string())
+                    .await;
+                if tdr_events.len() >= GPU_TDR_MIN_EVENTS {
+                    let first_tdr = tdr_events.iter().filter_map(logged_at).min();
+                    let (changes, point) = match first_tdr {
+                        Some(first) => self.changes_before(&dbg, first).await,
+                        None => (Vec::new(), None),
+                    };
+                    if let Some(issue) = gpu_tdr_resets_finding(
+                        self.id(),
+                        &tdr_events,
+                        first_tdr,
+                        &changes,
+                        point.as_ref(),
+                    ) {
+                        issues.push(issue);
+                    }
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(GPU_TDR_NOT_CHECKED);
+                dbg.warn(format!("GPU TDR events (4101) could not be read: {err}"))
+                    .await;
+            }
+        }
+
+        // B. Firmware / thermal CPU throttling (Kernel-Processor-Power Event 37)
+        let throttle_query = cpu_throttle_events_query();
+        let throttle_args: Vec<&str> = throttle_query.iter().map(String::as_str).collect();
+        match read_events(
+            dbg.run(
+                &self.runner,
+                "wevtutil.exe",
+                &throttle_args,
+                Duration::from_secs(15),
+            )
+            .await,
+        ) {
+            Ok(events) => {
+                let throttle_events: Vec<EventRecord> = events
+                    .into_iter()
+                    .filter(|e| {
+                        e.provider == CPU_THROTTLE_PROVIDER && e.event_id == CPU_THROTTLE_EVENT_ID
+                    })
+                    .collect();
+                dbg.kv(
+                    "cpu_firmware_throttle_events",
+                    throttle_events.len().to_string(),
+                )
+                .await;
+                if let Some(issue) = cpu_firmware_throttling_finding(self.id(), &throttle_events) {
+                    issues.push(issue);
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(CPU_THROTTLE_NOT_CHECKED);
+                dbg.warn(format!(
+                    "CPU firmware throttling events (37) could not be read: {err}"
+                ))
+                .await;
+            }
+        }
+
+        // C. Active AC power plan PROCTHROTTLEMAX < 100%
+        match self.query_proc_throttle_max(&dbg).await {
+            Ok(limit) => {
+                dbg.kv(
+                    "procthrottlemax",
+                    format!("AC={}%, DC={}%", limit.ac_percent, limit.dc_percent),
+                )
+                .await;
+                if let Some(issue) = cpu_ac_throttle_limit_finding(self.id(), limit) {
+                    issues.push(issue);
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(CPU_POWER_LIMIT_NOT_CHECKED);
+                dbg.warn(format!("PROCTHROTTLEMAX could not be read: {err}"))
+                    .await;
             }
         }
 
@@ -811,6 +1006,78 @@ impl DiagnosticModule for CrashAnalysisModule {
                         "The crash dumps could not be deleted (exit code {:?}): {}",
                         out.exit_code,
                         out.stderr.trim()
+                    )),
+                }
+            }
+            "crash_cpu_ac_throttle_limit" => {
+                let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
+                dbg.section("raising active AC PROCTHROTTLEMAX to 100%")
+                    .await;
+                let before = self.query_proc_throttle_max(&dbg).await.ok();
+                let set_out = dbg
+                    .run(
+                        &self.runner,
+                        "powercfg.exe",
+                        &[
+                            "/setacvalueindex",
+                            "SCHEME_CURRENT",
+                            "SUB_PROCESSOR",
+                            "PROCTHROTTLEMAX",
+                            "100",
+                        ],
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|err| format!("powercfg could not be started: {err}"))?;
+                if !set_out.success {
+                    let detail = if set_out.stderr.trim().is_empty() {
+                        set_out.stdout.trim()
+                    } else {
+                        set_out.stderr.trim()
+                    };
+                    return Err(format!(
+                        "powercfg /setacvalueindex failed (exit code {:?}): {}",
+                        set_out.exit_code, detail
+                    ));
+                }
+                let active_out = dbg
+                    .run(
+                        &self.runner,
+                        "powercfg.exe",
+                        &["/setactive", "SCHEME_CURRENT"],
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|err| format!("powercfg /setactive could not be started: {err}"))?;
+                if !active_out.success {
+                    let detail = if active_out.stderr.trim().is_empty() {
+                        active_out.stdout.trim()
+                    } else {
+                        active_out.stderr.trim()
+                    };
+                    return Err(format!(
+                        "powercfg /setactive failed (exit code {:?}): {}",
+                        active_out.exit_code, detail
+                    ));
+                }
+                // Mandatory read-back verification: a repaired finding must stay repaired.
+                match self.query_proc_throttle_max(&dbg).await {
+                    Ok(after) if after.ac_percent == 100 => {
+                        match before {
+                            Some(prev) if prev.ac_percent < 100 => Ok(format!(
+                                "Raised active AC maximum processor state from {}% to 100% (verified).",
+                                prev.ac_percent
+                            )),
+                            _ => Ok("Set active AC maximum processor state to 100% (verified)."
+                                .to_string()),
+                        }
+                    }
+                    Ok(after) => Err(format!(
+                        "powercfg reported success, but active AC maximum processor state still reads back as {}% instead of 100%.",
+                        after.ac_percent
+                    )),
+                    Err(err) => Err(format!(
+                        "powercfg reported success, but the updated AC maximum processor state could not be verified: {err}"
                     )),
                 }
             }
@@ -1234,6 +1501,299 @@ fn extract_hex_code(line: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// Advice-only finding for recurring GPU driver Timeout Detection and Recovery
+/// (TDR) resets without a BSOD (`Display` Event 4101), optionally correlated
+/// with changes from the 7 days before the first reset.
+pub fn gpu_tdr_resets_finding(
+    module_id: &str,
+    events: &[EventRecord],
+    first_tdr: Option<DateTime<Utc>>,
+    changes: &[Change],
+    point: Option<&RestorePoint>,
+) -> Option<Issue> {
+    if events.len() < GPU_TDR_MIN_EVENTS {
+        return None;
+    }
+    let count_label = if events.len() >= GPU_TDR_LIMIT {
+        format!("{} or more", events.len())
+    } else {
+        events.len().to_string()
+    };
+
+    // Display Event 4101 puts the driver module name (e.g. `nvlddmkm`,
+    // `amdwddmg`, `igfx`) in the first `<Data>` element.
+    let mut drivers: Vec<String> = Vec::new();
+    for event in events {
+        if let Some((_, value)) = event.data.first() {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && !drivers.iter().any(|d| d.eq_ignore_ascii_case(trimmed)) {
+                drivers.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut description = "Windows detected that the graphics driver stopped responding and recovered it without a blue screen (Display Event 4101, Timeout Detection and Recovery). This typically shows up as a brief black screen, freeze, or game/app crash caused by an unstable GPU driver, overclock, overheating, or unstable power delivery.".to_string();
+    if !changes.is_empty() {
+        description.push_str(&format!(
+            " {} driver, update, or program change(s) were installed in the 7 days before the first reset; rolling back a recent driver or update is the quickest test.",
+            changes.len()
+        ));
+    }
+
+    let mut details = vec![format!(
+        "Display Event 4101 count (last {GPU_TDR_DAYS} days): {count_label}"
+    )];
+    if !drivers.is_empty() {
+        details.push(format!("Driver(s) reported: {}", drivers.join(", ")));
+    }
+    details.push("Recent events:".to_string());
+    for event in events.iter().take(6) {
+        let driver = event
+            .data
+            .first()
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("");
+        details.push(
+            format!("  {}  {driver}", event.summary())
+                .trim_end()
+                .to_string(),
+        );
+    }
+
+    let mut steps = vec![
+        "Clean-reinstall the GPU driver (DDU in Safe Mode, then the latest stable vendor package)"
+            .to_string(),
+        "Check GPU temperatures under load, case airflow, and PCIe power cables".to_string(),
+    ];
+    if !changes.is_empty() || point.is_some() {
+        if let Some(first) = first_tdr {
+            let first_local = first.with_timezone(&Local).format("%d %b %Y, %H:%M");
+            details.push(format!(
+                "Changes in the 7 days before the first TDR reset ({first_local}):"
+            ));
+        } else {
+            details.push("Changes in the 7 days before the first TDR reset:".to_string());
+        }
+        if let Some(rp) = point {
+            let when = rp.time_in(&Local);
+            details.push(format!(
+                "  Restore point before it: {when}  {}",
+                rp.description
+            ));
+            steps.push(format!(
+                "Consider System Restore (rstrui.exe) to {when}, \"{}\"",
+                rp.description
+            ));
+        }
+        for change in changes {
+            details.push(format!("  {}", change.line()));
+        }
+        let mut kinds: Vec<crash_timeline::ChangeKind> = changes.iter().map(|c| c.kind).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        for kind in kinds {
+            steps.push(kind.undo().to_string());
+        }
+    }
+
+    let recommended_fix = if !changes.is_empty() {
+        "Review the recent driver/update changes before the resets, clean-reinstall the GPU driver, and check GPU thermals"
+    } else {
+        "Clean-reinstall the GPU driver and check GPU temperatures and power delivery"
+    };
+
+    Some(
+        Issue::new(
+            "crash_gpu_tdr_resets",
+            module_id,
+            format!(
+                "GPU driver reset without a BSOD ({count_label} times in the last {GPU_TDR_DAYS} days)"
+            ),
+            "Hardware & Stability",
+            Severity::Warning,
+            RiskScore::Low,
+            description,
+            details.join("\n"),
+            recommended_fix,
+            steps,
+        )
+        .with_advice_only(),
+    )
+}
+
+/// Groups Kernel-Processor-Power Event 37 records into distinct throttling
+/// episodes.
+///
+/// On multi-core CPUs, a single firmware speed cap logs one Event 37 per
+/// logical processor within the same second. Clustering timestamps within
+/// [`CPU_THROTTLE_EPISODE_GAP_SECS`] keeps a single boot or power-adapter
+/// artifact from counting as 8–32 separate incidents.
+pub fn cpu_throttle_episode_times(events: &[EventRecord]) -> Vec<Option<DateTime<Utc>>> {
+    let mut timed: Vec<DateTime<Utc>> = events.iter().filter_map(logged_at).collect();
+    timed.sort_unstable();
+    let mut episodes: Vec<Option<DateTime<Utc>>> = Vec::new();
+    for ts in timed {
+        let same_episode = episodes.last().and_then(|last| *last).is_some_and(|prev| {
+            ts - prev <= chrono::TimeDelta::seconds(CPU_THROTTLE_EPISODE_GAP_SECS)
+        });
+        if !same_episode {
+            episodes.push(Some(ts));
+        }
+    }
+    let untimed = events.iter().filter(|e| logged_at(e).is_none()).count();
+    episodes.extend(std::iter::repeat_n(None, untimed));
+    episodes
+}
+
+/// Advice-only finding when firmware/thermal CPU throttling (Event 37) has
+/// recurred in [`CPU_THROTTLE_MIN_EPISODES`] or more distinct episodes over
+/// the last [`CPU_THROTTLE_DAYS`] days.
+pub fn cpu_firmware_throttling_finding(module_id: &str, events: &[EventRecord]) -> Option<Issue> {
+    let episodes = cpu_throttle_episode_times(events);
+    if episodes.len() < CPU_THROTTLE_MIN_EPISODES {
+        return None;
+    }
+    let episode_count = episodes.len();
+    let total_label = if events.len() >= CPU_THROTTLE_LIMIT {
+        format!("{} or more", events.len())
+    } else {
+        events.len().to_string()
+    };
+
+    let mut details = vec![
+        format!(
+            "Kernel-Processor-Power Event 37 episodes (last {CPU_THROTTLE_DAYS} days): {episode_count} ({total_label} per-core log entries)"
+        ),
+        "Recent throttling episodes:".to_string(),
+    ];
+    for ts in episodes.iter().rev().take(6) {
+        let when = ts
+            .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "unknown time".to_string());
+        details.push(format!("  {when}"));
+    }
+
+    Some(
+        Issue::new(
+            "crash_cpu_firmware_throttling",
+            module_id,
+            format!(
+                "CPU speed was repeatedly limited by firmware ({episode_count} episodes in the last {CPU_THROTTLE_DAYS} days)"
+            ),
+            "Hardware & Stability",
+            Severity::Warning,
+            RiskScore::Low,
+            "Windows logged recurring Kernel-Processor-Power Event 37 warnings: system firmware capped processor speed due to high temperatures, power-adapter or PSU limits, or BIOS power management. Reinstalling Windows will not solve firmware or thermal throttling; inspect cooling, dust, power delivery, and BIOS/UEFI firmware first.",
+            details.join("\n"),
+            "Check CPU cooling, fans/dust, power adapter or PSU, and BIOS/UEFI firmware updates",
+            vec![
+                "Monitor CPU temperatures under load and clean dust from fans, heatsinks, and vents".to_string(),
+                "Check the laptop charger wattage and connector, or verify desktop PSU and motherboard VRM cooling".to_string(),
+                "Update BIOS/UEFI and chipset firmware from the system or motherboard vendor".to_string(),
+                "Inspect cooler mounting and thermal paste if temperatures remain high".to_string(),
+            ],
+        )
+        .with_advice_only(),
+    )
+}
+
+/// Active power scheme `PROCTHROTTLEMAX` percentages on AC (plugged in) and
+/// DC (battery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcThrottleMax {
+    pub ac_percent: u32,
+    pub dc_percent: u32,
+}
+
+/// Parses `powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX`
+/// language-independently.
+///
+/// `powercfg` localizes all descriptive text, while the setting GUID
+/// (`bc5038f7-23e0-4960-96da-33abaf5935ec` / alias `PROCTHROTTLEMAX`) and the
+/// hex setting indices (`0x000000xx`) stay invariant. Within the setting block
+/// the range metadata (`Minimum`, `Maximum`, `Increment`, `%`) precede the two
+/// index lines, with AC always second-to-last and DC always last.
+pub fn parse_proc_throttle_max(output: &str) -> Option<ProcThrottleMax> {
+    let lower = output.to_ascii_lowercase();
+    let anchor = lower
+        .find(PROCTHROTTLEMAX_GUID)
+        .or_else(|| lower.find("procthrottlemax"))?;
+    let block = &output[anchor..];
+    let hex_values: Vec<u32> = block
+        .lines()
+        .filter_map(|line| {
+            let (_, rhs) = line.rsplit_once(':')?;
+            let token = rhs.trim();
+            let digits = token
+                .strip_prefix("0x")
+                .or_else(|| token.strip_prefix("0X"))?;
+            if digits.is_empty()
+                || digits.len() > 8
+                || !digits.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            u32::from_str_radix(digits, 16).ok()
+        })
+        .collect();
+    if hex_values.len() < 2 {
+        return None;
+    }
+    let ac_percent = hex_values[hex_values.len() - 2];
+    let dc_percent = hex_values[hex_values.len() - 1];
+    if ac_percent > 100 || dc_percent > 100 {
+        return None;
+    }
+    Some(ProcThrottleMax {
+        ac_percent,
+        dc_percent,
+    })
+}
+
+/// Finding when the active AC power plan limits `PROCTHROTTLEMAX` below 100%.
+///
+/// Starts unselected (`is_selected = false`) with `RiskScore::Medium` because
+/// laptop users sometimes configure a manual AC processor cap on purpose to
+/// reduce heat or fan noise.
+pub fn cpu_ac_throttle_limit_finding(module_id: &str, limit: ProcThrottleMax) -> Option<Issue> {
+    if limit.ac_percent >= 100 {
+        return None;
+    }
+    let mut issue = Issue::new(
+        "crash_cpu_ac_throttle_limit",
+        module_id,
+        format!(
+            "Active AC power plan limits maximum CPU state to {}%",
+            limit.ac_percent
+        ),
+        "Hardware & Stability",
+        Severity::Warning,
+        RiskScore::Medium,
+        format!(
+            "The active Windows power plan caps maximum processor state (PROCTHROTTLEMAX) on AC power to {}% instead of 100%, which reduces CPU speed and disables turbo boost while plugged in. This repair starts unticked because some laptop users set a lower cap intentionally to reduce temperatures or fan noise.",
+            limit.ac_percent
+        ),
+        format!(
+            "Setting: SUB_PROCESSOR / PROCTHROTTLEMAX ({PROCTHROTTLEMAX_GUID})\nCurrent AC limit: {}% (0x{:08X})\nCurrent DC (battery) limit: {}% (0x{:08X})\nExpected AC limit: 100% (0x00000064)",
+            limit.ac_percent, limit.ac_percent, limit.dc_percent, limit.dc_percent
+        ),
+        format!(
+            "Raise the active AC power plan's maximum processor state from {}% back to 100%",
+            limit.ac_percent
+        ),
+        vec![
+            "Run 'powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 100'"
+                .to_string(),
+            "Activate the updated plan with 'powercfg /setactive SCHEME_CURRENT'".to_string(),
+            "Verify that the AC maximum processor state reads back as 100%".to_string(),
+        ],
+    )
+    .with_pace(RepairPace::Quick);
+    issue.is_selected = false;
+    Some(issue)
 }
 
 #[cfg(test)]

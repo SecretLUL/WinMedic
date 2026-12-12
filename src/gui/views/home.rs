@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::engine::issue::{Issue, Severity};
+use crate::engine::scan_diff::ScanDiff;
 use crate::gui::bridge::LogKind;
 use crate::gui::{HomeState, LogLine, ModuleCheckItem};
 use crate::modules::ModuleStatus;
@@ -103,6 +104,31 @@ fn classify_log_tone(line: &str) -> i32 {
     }
 }
 
+/// Format a compact, calm single-line before/after scan diff plus a semantic
+/// badge (`0 = neutral, 1 = green, 2 = amber, 3 = red`) for Easy & Advanced
+/// mode headers.
+pub(crate) fn format_scan_diff(diff: &ScanDiff) -> (String, String, i32) {
+    let summary = format!(
+        "Since last scan: {} resolved · {} still open · {} new",
+        diff.resolved.len(),
+        diff.persisting.len(),
+        diff.new.len()
+    );
+    let delta = diff.health_score_delta();
+    let (badge, tone) = if delta > 0 {
+        (format!("+{delta} health"), 1)
+    } else if delta < 0 {
+        (format!("{delta} health"), 3)
+    } else if !diff.resolved.is_empty() && diff.new.is_empty() {
+        ("Improved".to_string(), 1)
+    } else if !diff.new.is_empty() {
+        ("New findings".to_string(), 2)
+    } else {
+        ("Unchanged".to_string(), 0)
+    };
+    (summary, badge, tone)
+}
+
 pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
     let open = app.issues.iter().filter(|i| !i.is_fixed).count();
     let selected = selected_for_repair(app);
@@ -133,6 +159,10 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         dry_run: app.dry_run,
         is_busy: app.is_busy(),
         failed_notices: ModelRc::default(),
+        diff_summary: SharedString::new(),
+        diff_badge: SharedString::new(),
+        diff_tone: 0,
+        ai_copied: app.is_ai_copied(),
         show_checks: app.scan.is_scanning || app.issues.is_empty(),
         checks_heading: if app.scan.is_scanning {
             format!(
@@ -257,6 +287,12 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         }
         if let Some(planned) = app.repair.last_simulation.filter(|_| app.dry_run) {
             state.last_simulation_text = format!("Last simulation: {planned} planned").into();
+        }
+        if let Some(ref diff) = app.scan.last_diff {
+            let (summary, badge, tone) = format_scan_diff(diff);
+            state.diff_summary = summary.into();
+            state.diff_badge = badge.into();
+            state.diff_tone = tone;
         }
     }
 

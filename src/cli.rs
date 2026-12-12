@@ -7,21 +7,28 @@
 
 use crate::app;
 use crate::config::{AppConfig, ConfigStatus};
+use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
 use crate::engine::exit_code;
 use crate::engine::issue::Issue;
 use crate::engine::reporter::DiagnosticReporter;
 use crate::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions, ScanEvent};
+use crate::engine::scan_diff::{ScanDiff, ScanSnapshot, ScanSnapshotStore};
 use crate::modules;
+use crate::modules::offline::{
+    OfflineModule, OfflineTarget, flush_pending_unloads, unload_all_live_hives_sync,
+};
 use crate::safety::audit::AuditLogger;
 use crate::safety::reg_backup;
 use crate::safety::restore_point::RestorePointService;
 use crate::utils;
+use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::self_remove::is_own_folder;
 
 use clap::Parser;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::channel;
 use tokio_util::sync::CancellationToken;
 
@@ -68,6 +75,10 @@ pub struct CliArgs {
     #[arg(short, long, value_name = "FILE")]
     pub output: Option<PathBuf>,
 
+    /// Save a privacy-redacted, AI-ready diagnostic summary to a file
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["helper", "uninstall"])]
+    pub output_ai: Option<PathBuf>,
+
     /// Skip creating a Windows System Restore point before repairs. Without it, repairs stop before the first one when Windows creates no restore point
     #[arg(long)]
     pub no_vss: bool,
@@ -83,6 +94,10 @@ pub struct CliArgs {
     /// With --uninstall: also delete %APPDATA%\WinMedic (settings, logs, reports), %ProgramData%\WinMedic and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
     #[arg(long, requires = "uninstall")]
     pub purge: bool,
+
+    /// Diagnose (and with --auto-fix or --dry-run, repair) an offline Windows installation (e.g. D:\Windows from WinRE or a recovery USB stick)
+    #[arg(long, value_name = "WINDOWS_DIR", conflicts_with_all = ["helper", "uninstall"])]
+    pub offline: Option<PathBuf>,
 }
 
 impl CliArgs {
@@ -93,7 +108,9 @@ impl CliArgs {
             || self.json
             || self.dry_run
             || self.output.is_some()
+            || self.output_ai.is_some()
             || self.helper
+            || self.offline.is_some()
     }
 
     /// Whether a repair pass (real or simulated) should follow the scan.
@@ -104,7 +121,9 @@ impl CliArgs {
 
 /// How this run was started, as a crash log says it.
 pub fn crash_mode(args: &CliArgs) -> &'static str {
-    if args.helper {
+    if args.offline.is_some() {
+        "--offline"
+    } else if args.helper {
         "helper"
     } else if args.uninstall {
         "--uninstall"
@@ -276,6 +295,18 @@ pub struct HeadlessEnv {
     pub load_scan_state: Box<dyn Fn() -> Option<app::ScanState> + Send + Sync>,
     pub save_scan_state: SaveScanStateFn,
     pub restart_stopped_services: bool,
+    /// Where the compact before/after scan snapshot is persisted. Inert in
+    /// tests; wired to [`ScanSnapshotStore::real`] in [`run_headless`].
+    pub snapshot_store: ScanSnapshotStore,
+    /// Command runner used by `--offline <WindowsDir>` (live OS runner in
+    /// [`run_headless`], mock runner in tests).
+    pub offline_runner: Arc<dyn CommandRunner>,
+    /// Whether `--offline` targets the real OS (allowing synchronous Drop hive
+    /// unload fallback when no Tokio runtime is available). Always `false` in tests.
+    pub offline_live: bool,
+    /// System context and redaction identity used when `--output-ai` renders
+    /// an AI diagnostic prompt (injected in tests so host env/registry are never read).
+    pub ai_prompt_context: AiPromptContext,
 }
 
 /// Run a headless CLI/helper invocation against the real machine.
@@ -284,7 +315,8 @@ pub async fn run_headless(args: CliArgs) -> Result<u8, Box<dyn std::error::Error
     // one place that can show the user what happened to their settings.
     let (config, config_status) = AppConfig::read_reporting();
 
-    // Ctrl+C cancels the run instead of leaving orphaned DISM/chkdsk children.
+    // Ctrl+C cancels the run instead of leaving orphaned DISM/chkdsk children
+    // or mounted offline registry hives.
     let cancel = CancellationToken::new();
     let ctrlc_token = cancel.clone();
     tokio::spawn(async move {
@@ -315,6 +347,10 @@ pub async fn run_headless(args: CliArgs) -> Result<u8, Box<dyn std::error::Error
         load_scan_state: Box::new(app::ScanState::load),
         save_scan_state: Box::new(|state| state.save().map_err(|e| e.to_string())),
         restart_stopped_services: true,
+        snapshot_store: ScanSnapshotStore::real(),
+        offline_runner: Arc::new(SystemCommandRunner::new()),
+        offline_live: true,
+        ai_prompt_context: AiPromptContext::for_this_pc(),
     };
 
     run_headless_with(args, env).await
@@ -358,6 +394,28 @@ pub async fn run_headless_with(
         return Ok(exit_code::OK);
     }
     let quiet = args.json || args.helper;
+    let is_offline = args.offline.is_some();
+
+    let active_engine = if let Some(ref offline_dir) = args.offline {
+        let target = match OfflineTarget::from_windows_dir(offline_dir) {
+            Ok(target) => target,
+            Err(err) => {
+                eprintln!("WinMedic: {err}");
+                return Ok(exit_code::USAGE);
+            }
+        };
+        let offline_mod = if env.offline_live {
+            OfflineModule::real(target, env.cancel.clone())
+        } else {
+            OfflineModule::with_runner(target, env.offline_runner.clone(), env.cancel.clone())
+        };
+        let mut engine = DiagnosticEngine::with_modules(vec![Arc::new(offline_mod)])
+            .with_audit_log(env.audit_logger.clone());
+        engine.verbose_logging = env.config.verbose_logging;
+        Arc::new(engine)
+    } else {
+        env.engine.clone()
+    };
 
     // A report covers what this run did, not the whole audit history.
     let run_started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -369,14 +427,21 @@ pub async fn run_headless_with(
 
     if !quiet {
         DiagnosticReporter::print_banner();
-        println!("Starting the WinMedic diagnostic engine...\n");
+        if let Some(ref offline_dir) = args.offline {
+            println!(
+                "Starting offline WinMedic diagnostics for {}...\n",
+                offline_dir.display()
+            );
+        } else {
+            println!("Starting the WinMedic diagnostic engine...\n");
+        }
         if args.dry_run {
             println!("[!] SIMULATION MODE: nothing will be changed.\n");
         }
     }
 
     let scan_cancel = env.cancel.clone();
-    let engine_for_scan = env.engine.clone();
+    let engine_for_scan = active_engine.clone();
     let scan_started = std::time::Instant::now();
     let engine_handle =
         tokio::spawn(async move { engine_for_scan.run_scan(tx, scan_cancel).await });
@@ -441,10 +506,40 @@ pub async fn run_headless_with(
 
     // Archived findings are left out of everything below, as in the window:
     // the score, the reports, the repairs and the exit code.
-    let (mut issues, archived) =
-        app::archive::split(engine_handle.await?, &env.config.archived_findings);
+    let raw_issues = engine_handle.await?;
+    if is_offline {
+        // Ensure any Drop-triggered hive unload completes before exiting or
+        // starting offline DISM/SFC repairs.
+        flush_pending_unloads(Duration::from_secs(10)).await;
+        if env.offline_live {
+            unload_all_live_hives_sync();
+        }
+    }
+    let (mut issues, archived) = if is_offline {
+        (raw_issues, Vec::new())
+    } else {
+        app::archive::split(raw_issues, &env.config.archived_findings)
+    };
 
     let health_score = DiagnosticEngine::calculate_health_score(&issues);
+
+    // Before/after scan diff against the previous completed online scan.
+    // Incomplete (cancelled or failed-module) runs never overwrite the baseline.
+    let scan_diff: Option<ScanDiff> = if !is_offline && !scan_cancelled {
+        let current_snapshot = ScanSnapshot::from_issues(&issues, health_score);
+        let diff = env
+            .snapshot_store
+            .load()
+            .map(|previous| ScanDiff::compute(&previous, &current_snapshot));
+        if failed_modules.is_empty()
+            && let Err(err) = env.snapshot_store.save(&current_snapshot)
+        {
+            eprintln!("WinMedic: could not save scan snapshot: {err}");
+        }
+        diff
+    } else {
+        None
+    };
 
     if args.helper && scan_cancelled {
         // A partial scan would replace a complete one with modules that never ran.
@@ -511,10 +606,19 @@ pub async fn run_headless_with(
     let defer_json = args.json && args.runs_repairs() && !scan_cancelled;
     if !args.json && !args.helper {
         DiagnosticReporter::print_cli_report(&issues, health_score, archived.len(), &notes);
+        if let Some(ref diff) = scan_diff {
+            print_cli_scan_diff(diff);
+        }
     } else if !defer_json && !args.helper {
         println!(
             "{}",
-            DiagnosticReporter::to_json(&issues, health_score, &this_run(), &notes)
+            DiagnosticReporter::to_json_with_diff(
+                &issues,
+                health_score,
+                &this_run(),
+                &notes,
+                scan_diff.as_ref(),
+            )
         );
     }
 
@@ -535,13 +639,13 @@ pub async fn run_headless_with(
 
         let (fix_tx, mut fix_rx) = channel(100);
         let options = RepairOptions {
-            create_vss: !args.no_vss && env.config.create_vss_before_repair,
+            create_vss: !is_offline && !args.no_vss && env.config.create_vss_before_repair,
             dry_run: args.dry_run,
             verbose_logging: env.config.verbose_logging,
         };
 
         let fix_cancel = env.cancel.clone();
-        let engine_for_fix = env.engine.clone();
+        let engine_for_fix = active_engine.clone();
         let mut issues_for_fix = std::mem::take(&mut issues);
         let fix_handle = tokio::spawn(async move {
             let result = engine_for_fix
@@ -597,7 +701,7 @@ pub async fn run_headless_with(
         let (fixed_issues, (fixed, failed)) = fix_handle.await?;
         issues = fixed_issues;
         failed_fixes = failed;
-        if env.restart_stopped_services {
+        if !is_offline && env.restart_stopped_services {
             utils::service::started_again(utils::service::START_AGAIN_LIMIT).await;
         }
 
@@ -619,11 +723,12 @@ pub async fn run_headless_with(
     if defer_json {
         println!(
             "{}",
-            DiagnosticReporter::to_json(
+            DiagnosticReporter::to_json_with_diff(
                 &issues,
                 DiagnosticEngine::calculate_health_score(&issues),
                 &this_run(),
-                &notes
+                &notes,
+                scan_diff.as_ref(),
             )
         );
     }
@@ -639,13 +744,14 @@ pub async fn run_headless_with(
     } else if let Some(ref out_path) = args.output {
         let health = DiagnosticEngine::calculate_health_score(&issues);
         let audit_entries = this_run();
-        match DiagnosticReporter::save_report(
+        match DiagnosticReporter::save_report_with_diff(
             out_path,
             &issues,
             health,
             &audit_entries,
             archived.len(),
             &notes,
+            scan_diff.as_ref(),
         ) {
             Ok(()) => {
                 if !quiet {
@@ -657,6 +763,50 @@ pub async fn run_headless_with(
                 eprintln!(
                     "Could not save the report to '{}': {}",
                     out_path.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    if let Some(ref ai_path) = args.output_ai
+        && scan_cancelled
+    {
+        eprintln!(
+            "The AI summary was not written to '{}': the scan was cancelled.",
+            ai_path.display()
+        );
+    } else if let Some(ref ai_path) = args.output_ai {
+        let health = DiagnosticEngine::calculate_health_score(&issues);
+        let prompt = build_ai_prompt(
+            &AiPromptInput {
+                issues: &issues,
+                health_score: health,
+                scan_diff: scan_diff.as_ref(),
+                not_checked: &notes,
+                archived_count: archived.len(),
+            },
+            &env.ai_prompt_context,
+        );
+        let write_result = (|| -> std::io::Result<()> {
+            if let Some(parent) = ai_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::utils::fs_stats::write_atomic_no_follow(ai_path, prompt.as_bytes())
+        })();
+        match write_result {
+            Ok(()) => {
+                if !quiet {
+                    println!("AI summary saved: {}", ai_path.display());
+                }
+            }
+            Err(e) => {
+                report_missing = true;
+                eprintln!(
+                    "Could not save the AI summary to '{}': {}",
+                    ai_path.display(),
                     e
                 );
             }
@@ -677,6 +827,16 @@ pub async fn run_headless_with(
     }
 
     Ok(code)
+}
+
+fn print_cli_scan_diff(diff: &ScanDiff) {
+    println!("\n{}", diff.summary_line());
+    for item in &diff.resolved {
+        println!("  [-] Resolved: {} ({})", item.title, item.id);
+    }
+    for item in &diff.new {
+        println!("  [+] New:      {} ({})", item.title, item.id);
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +897,29 @@ mod tests {
             exit_code::from_command_line(help.use_stderr()),
             exit_code::OK
         );
+
+        let offline = parse(&["--offline", r"D:\Windows", "--auto-fix"]).unwrap();
+        assert!(offline.is_headless());
+        assert!(offline.runs_repairs());
+        assert_eq!(offline.offline, Some(PathBuf::from(r"D:\Windows")));
+        assert_eq!(crash_mode(&offline), "--offline");
+
+        let offline_scan = parse(&["--offline", r"D:\Windows"]).unwrap();
+        assert!(offline_scan.is_headless());
+        assert!(!offline_scan.runs_repairs());
+
+        // `--offline` conflicts with `--helper` and `--uninstall`.
+        assert!(parse(&["--offline", r"D:\Windows", "--helper"]).is_err());
+        assert!(parse(&["--offline", r"D:\Windows", "--uninstall"]).is_err());
+
+        // `--output-ai` runs headless and conflicts with `--helper` / `--uninstall`.
+        let ai_out = parse(&["--output-ai", "ai_prompt.md"]).unwrap();
+        assert!(ai_out.is_headless());
+        assert!(!ai_out.runs_repairs());
+        assert_eq!(ai_out.output_ai, Some(PathBuf::from("ai_prompt.md")));
+        assert_eq!(crash_mode(&ai_out), "--scan");
+        assert!(parse(&["--output-ai", "ai.md", "--helper"]).is_err());
+        assert!(parse(&["--output-ai", "ai.md", "--uninstall"]).is_err());
     }
 
     #[test]
@@ -775,6 +958,12 @@ mod tests {
         let appdata = dir.create_dir(r"Roaming\WinMedic");
         let config_path = appdata.join("config.json");
         std::fs::write(&config_path, "{}").unwrap();
+        let snapshot_path = appdata.join(crate::engine::scan_diff::SCAN_SNAPSHOT_FILE_NAME);
+        std::fs::write(
+            &snapshot_path,
+            r#"{"format":1,"timestamp":"2026-12-12 00:00:00","health_score":100,"issues":[]}"#,
+        )
+        .unwrap();
         let shared = dir.create_dir(r"ProgramData\WinMedic");
         let backup_dir = shared.join("backups");
         std::fs::create_dir_all(&backup_dir).unwrap();
@@ -788,6 +977,7 @@ mod tests {
         };
 
         assert_eq!(run_uninstall_with(true, &env), exit_code::OK);
+        assert!(!snapshot_path.exists());
         assert!(!appdata.exists());
         assert!(!shared.exists());
 
@@ -885,10 +1075,26 @@ mod tests {
         config: AppConfig,
         cancel: CancellationToken,
     ) -> HeadlessEnv {
+        test_headless_env_with_mock(
+            dir,
+            config,
+            cancel,
+            Arc::new(MockCommandRunner::with_default_success()),
+            ScanSnapshotStore::inert(),
+        )
+    }
+
+    fn test_headless_env_with_mock(
+        dir: &TempDir,
+        config: AppConfig,
+        cancel: CancellationToken,
+        mock: Arc<MockCommandRunner>,
+        snapshot_store: ScanSnapshotStore,
+    ) -> HeadlessEnv {
         let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-        let mock = Arc::new(MockCommandRunner::with_default_success());
         let engine = Arc::new(
-            DiagnosticEngine::with_runner(&config, mock).with_audit_log(audit_logger.clone()),
+            DiagnosticEngine::with_runner(&config, mock.clone())
+                .with_audit_log(audit_logger.clone()),
         );
         HeadlessEnv {
             config,
@@ -901,6 +1107,19 @@ mod tests {
             load_scan_state: Box::new(|| None),
             save_scan_state: Box::new(|_| Ok(())),
             restart_stopped_services: false,
+            snapshot_store,
+            offline_runner: mock,
+            offline_live: false,
+            ai_prompt_context: AiPromptContext {
+                winmedic_version: "0.19.0".to_string(),
+                windows_build: "Windows 11 Pro 25H2, build 26200.9550".to_string(),
+                architecture: "x64 (x86_64)".to_string(),
+                identity: crate::utils::crash_report::Identity {
+                    profile: r"C:\Users\TestUser".to_string(),
+                    user: "TestUser".to_string(),
+                    computer: "TEST-PC".to_string(),
+                },
+            },
         }
     }
 
@@ -947,5 +1166,224 @@ mod tests {
         let raw = std::fs::read_to_string(&out_path).expect("JSON report should be written");
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON report");
         assert!(parsed.get("health_score").is_some());
+    }
+
+    #[tokio::test]
+    async fn headless_scan_persists_snapshot_and_cancelled_scan_preserves_baseline() {
+        let dir = TempDir::new("cli_scan_diff");
+        let snap_path = dir.join("last_scan_snapshot.json");
+        let store = ScanSnapshotStore::at_path(&snap_path);
+
+        // Run 1: completes and persists snapshot.
+        let mock1 = Arc::new(MockCommandRunner::with_default_success());
+        let env1 = test_headless_env_with_mock(
+            &dir,
+            AppConfig::default(),
+            CancellationToken::new(),
+            mock1,
+            store.clone(),
+        );
+        let args = parse(&["--scan", "--json"]).unwrap();
+        let _ = run_headless_with(args.clone(), env1).await.unwrap();
+        let first = store
+            .load()
+            .expect("completed scan should save snapshot to configured store");
+
+        // Run 2 (cancelled): must NOT overwrite the saved baseline.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let mock2 = Arc::new(MockCommandRunner::with_default_success());
+        let env2 = test_headless_env_with_mock(
+            &dir,
+            AppConfig::default(),
+            cancelled,
+            mock2,
+            store.clone(),
+        );
+        let code = run_headless_with(args, env2).await.unwrap();
+        assert_eq!(code, exit_code::CANCELLED);
+        assert_eq!(store.load(), Some(first));
+    }
+
+    fn make_fake_offline_dir(dir: &TempDir) -> PathBuf {
+        let win = dir.create_dir("Windows");
+        let cfg = dir.create_dir(r"Windows\System32\config");
+        std::fs::write(cfg.join("SYSTEM"), b"hive").unwrap();
+        std::fs::write(cfg.join("SOFTWARE"), b"hive").unwrap();
+        let logs = dir.create_dir(r"Windows\Logs\CBS");
+        std::fs::write(logs.join("CBS.log"), b"healthy\n").unwrap();
+        win
+    }
+
+    #[tokio::test]
+    async fn headless_offline_rejects_invalid_target_with_usage_exit_code() {
+        let dir = TempDir::new("cli_offline_invalid");
+        let mock = Arc::new(MockCommandRunner::new());
+        let env = test_headless_env_with_mock(
+            &dir,
+            AppConfig::default(),
+            CancellationToken::new(),
+            mock.clone(),
+            ScanSnapshotStore::inert(),
+        );
+        let args = parse(&["--offline", dir.join("MissingWin").to_str().unwrap()]).unwrap();
+        let code = run_headless_with(args, env).await.unwrap();
+        assert_eq!(code, exit_code::USAGE);
+        assert!(
+            mock.executed().is_empty(),
+            "no commands may run for invalid offline directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_offline_autofix_runs_dism_before_sfc_and_unloads_hives() {
+        use crate::utils::cmd::CmdOutput;
+
+        let dir = TempDir::new("cli_offline_autofix");
+        let win = make_fake_offline_dir(&dir);
+        let out_path = dir.join("offline_report.json");
+        let snap_path = dir.join("should_not_exist.json");
+
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("The component store is repairable."),
+        );
+        mock.add_response(
+            "/RestoreHealth",
+            CmdOutput::ok("The restore operation completed successfully."),
+        );
+        mock.add_response(
+            "/SCANNOW",
+            CmdOutput::ok("Windows Resource Protection repaired corrupt files."),
+        );
+        mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock.add_response(
+            "Winlogon /v Shell",
+            CmdOutput::ok(
+                "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    explorer.exe\r\n",
+            ),
+        );
+        mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+
+        let env = test_headless_env_with_mock(
+            &dir,
+            AppConfig::default(),
+            CancellationToken::new(),
+            mock.clone(),
+            ScanSnapshotStore::at_path(&snap_path),
+        );
+        let args = parse(&[
+            "--offline",
+            win.to_str().unwrap(),
+            "--auto-fix",
+            "--json",
+            "--output",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let code = run_headless_with(args, env).await.unwrap();
+        assert_eq!(
+            code,
+            exit_code::OK,
+            "DISM and SFC repairs both succeeded so exit code must be OK"
+        );
+
+        // Offline scans must never overwrite the live machine's scan snapshot.
+        assert!(!snap_path.exists());
+        assert!(out_path.exists());
+
+        // Verify DISM /RestoreHealth executed before SFC /SCANNOW (Phase 4 -> Phase 5).
+        let executed = mock.executed();
+        let dism_pos = executed
+            .iter()
+            .position(|c| c.contains("/RestoreHealth"))
+            .expect("DISM /RestoreHealth must run");
+        let sfc_pos = executed
+            .iter()
+            .position(|c| c.contains("/SCANNOW"))
+            .expect("SFC /SCANNOW must run");
+        assert!(
+            dism_pos < sfc_pos,
+            "DISM must precede SFC in offline auto-fix: {executed:?}"
+        );
+
+        // Verify every reg load was matched by reg unload.
+        let load_count = executed
+            .iter()
+            .filter(|c| c.starts_with("reg.exe load "))
+            .count();
+        let unload_count = executed
+            .iter()
+            .filter(|c| c.starts_with("reg.exe unload "))
+            .count();
+        assert_eq!(load_count, 2);
+        assert_eq!(unload_count, 2);
+    }
+
+    #[tokio::test]
+    async fn headless_output_ai_writes_redacted_prompt_with_diff_and_respects_cancel() {
+        let dir = TempDir::new("cli_output_ai");
+        let snap_path = dir.join(crate::engine::scan_diff::SCAN_SNAPSHOT_FILE_NAME);
+        let store = ScanSnapshotStore::at_path(&snap_path);
+        let prev = ScanSnapshot::from_issues_at(
+            &[Issue::new(
+                "net_dns_failure",
+                "network",
+                "DNS broken on TEST-PC",
+                "Network",
+                Severity::Warning,
+                RiskScore::Low,
+                "desc",
+                "details",
+                "fix",
+                vec![],
+            )],
+            75,
+            "2026-12-12 08:00:00",
+        );
+        store.save(&prev).unwrap();
+
+        let ai_path = dir.join("ai_summary.md");
+        let env = test_headless_env_with_mock(
+            &dir,
+            AppConfig::default(),
+            CancellationToken::new(),
+            Arc::new(MockCommandRunner::with_default_success()),
+            store.clone(),
+        );
+        let args = parse(&["--scan", "--output-ai", ai_path.to_str().unwrap()]).unwrap();
+        let _code = run_headless_with(args, env).await.unwrap();
+
+        let prompt = std::fs::read_to_string(&ai_path).expect("AI prompt should be written");
+        assert!(prompt.starts_with("Help me diagnose and fix this Windows PC"));
+        assert!(prompt.contains("Windows 11 Pro 25H2, build 26200.9550"));
+        assert!(prompt.contains("## Changes Since Last Scan"));
+        assert!(
+            !prompt.contains("TEST-PC"),
+            "computer name must be redacted"
+        );
+        assert!(prompt.contains("<computer>"), "{prompt}");
+
+        // Cancelled scan must not overwrite the existing AI summary file.
+        let preserved = dir.write_file("preserved_ai.md", "previous ai prompt");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let env_cancel = test_headless_env(&dir, AppConfig::default(), cancelled);
+        let args_cancel = parse(&["--scan", "--output-ai", preserved.to_str().unwrap()]).unwrap();
+        let code = run_headless_with(args_cancel, env_cancel).await.unwrap();
+        assert_eq!(code, exit_code::CANCELLED);
+        assert_eq!(
+            std::fs::read_to_string(&preserved).unwrap(),
+            "previous ai prompt"
+        );
     }
 }

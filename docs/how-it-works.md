@@ -90,23 +90,12 @@ line.
   - A ping to 1.1.1.1 by address (no name lookup), asked only when names do not
     resolve or none of the DNS servers typed in on an adapter answers.
   - Winsock catalog entries whose DLL is gone.
-  - A proxy set for the user that nothing answers at, and a WinHTTP proxy (the
-    one Windows Update and the Store use) that nothing answers at (neither is
-    judged while the PC reaches nothing at all, unless the proxy is on the PC
-    itself).
+  - A proxy set for the user that nothing answers at, a broken Proxy Auto-Configuration (`AutoConfigURL`) script URL, and a WinHTTP proxy (the one Windows Update and the Store use) that nothing answers at (none are judged while the PC reaches nothing at all, unless the proxy is on the PC itself; `file://` PAC URLs are ignored).
+  - Dead catch-all (`.`) NRPT (Name Resolution Policy Table) rules left behind by uninstalled or broken VPN clients (corporate split-DNS namespaces, DirectAccess, DNSSEC-only rules, and working VPN or localhost resolvers are never flagged; when offline or DNS still works, the finding starts unticked so an intentional VPN killswitch is never removed silently).
+  - Windows NCSI active internet connectivity probing explicitly disabled in the registry (`EnableActiveProbing = 0` under `NlaSvc\Parameters\Internet`), which causes the "No internet" globe icon and Store/Office offline errors even when browsing works.
 - **What it fixes:**
-  - `Enable-NetAdapter` for a switched-off adapter (ticked only when no other
-    adapter is connected), `ipconfig /renew <adapter>`, automatic DNS again for
-    an adapter whose servers are dead (the adapter's TCP/IP key is backed up
-    first, `Set-DnsClientServerAddress -ResetServerAddresses`, the old servers
-    are named), `ipconfig /flushdns`, `ipconfig /registerdns`,
-    `netsh winsock reset` (needs a restart, starts unticked), switching the dead
-    user proxy off (its address is kept), `netsh winhttp reset proxy`.
-  - Each repair reads the result back (the adapter's `AdminStatus`, the address,
-    the DNS servers, the resolver, the proxy switch, the WinHTTP value) and
-    fails honestly if nothing changed. The one exception is the Winsock reset:
-    it takes effect only after a restart, so nothing is read back, and the next
-    scan after the restart checks the catalog again.
+  - `Enable-NetAdapter` for a switched-off adapter (ticked only when no other adapter is connected), `ipconfig /renew <adapter>`, automatic DNS again for an adapter whose servers are dead (the adapter's TCP/IP key is backed up first, `Set-DnsClientServerAddress -ResetServerAddresses`, the old servers are named), `ipconfig /flushdns`, `ipconfig /registerdns`, `netsh winsock reset` (needs a restart, starts unticked), switching the dead user proxy off (its address is kept), removing a dead `AutoConfigURL` (after backing up the key, leaving `ProxyEnable`/`ProxyServer` untouched), `netsh winhttp reset proxy`, removing a dead catch-all NRPT subkey (HKLM-anchored backup first, followed by `ipconfig /flushdns`, and skipped if DNS started resolving again in between), and re-enabling NCSI `EnableActiveProbing = 1` (single-value backup first).
+  - Each repair reads the result back (the adapter's `AdminStatus`, the address, the DNS servers, the resolver, the proxy switch, `AutoConfigURL`, the WinHTTP value, the NRPT subkey, `EnableActiveProbing`) and fails honestly if nothing changed. The one exception is the Winsock reset: it takes effect only after a restart, so nothing is read back, and the next scan after the restart checks the catalog again.
   - Being offline altogether is advice: the router, the cable or the Wi-Fi, not
     Windows.
 
@@ -145,13 +134,15 @@ line.
     longer registered (its crashes stay in the log for 30 days, but Explorer no
     longer loads it), or the program was updated since: only crashes in the
     version of the file that is there now count.
+  - Recurring graphics driver resets (GPU TDR, `Display` Event 4101 occurring at least twice in 30 days even without a blue screen), correlated with the same 7-day timeline of recent updates, drivers, programs, and restore points.
+  - CPU firmware/thermal power throttling (`Microsoft-Windows-Kernel-Processor-Power` Event 37 occurring in at least 3 distinct episodes over 14 days; multi-core bursts within 60 seconds are grouped into one episode to avoid one-off boot noise), and an artificially capped AC maximum processor state (`powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX` < 100 % on AC power only; battery DC caps never trigger a finding).
 - **What it fixes:**
   - Schedules the Windows Memory Diagnostic for the next start
     (`bcdedit /bootsequence {memdiag}`, needs a restart, starts unticked) for
     memory-class crashes.
   - Deletes crash dumps older than 30 days and reports how many were deleted.
-  - GPU crashes, the crash history and the changes and restore point before the
-    crashes are advice: the dumps of the last 30 days are the evidence and stay.
+  - Restores an artificially capped AC `PROCTHROTTLEMAX` power setting back to 100 % (`powercfg /setacvalueindex ... 100` + `/setactive SCHEME_CURRENT`, starts unticked), reads it back, and reports the old percentage.
+  - GPU crashes, GPU TDR resets, CPU firmware throttling, the crash history and the changes and restore point before the crashes are advice: the dumps of the last 30 days are the evidence and stay, and firmware throttling points to cooling, dust, power supply, or BIOS rather than reinstalling Windows.
   - An Explorer add-on that keeps crashing it can be blocked (starts unticked;
     updating or uninstalling the program is the better fix): the CLSIDs the DLL
     is registered under (`reg query ... \CLSID /s /d /f`, HKLM and HKCU) are
@@ -169,17 +160,19 @@ line.
     stornvme and storahci 129, warnings and errors only, the newest 20; at 20,
     bad blocks, paging errors and file system damage are read again on their
     own, so a burst of resets cannot hide them).
+  - Low free space on the Windows system drive (`%SystemDrive%`, independent of page file checks: warning under 10 GiB, critical under 3 GiB), on the UEFI EFI System Partition (matched by GPT GUID `{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}`: warning under 15 MiB, critical under 5 MiB; standard 100 MB ESPs with ~60 MB free are never flagged), and on the WinRE recovery partition (GPT GUID `{de94bba4-06d1-4d40-a16a-bfd50179d6ac}`: warning when under 250 MiB free or total size, explaining Windows Update errors `0x80070643`, `0xc1900104`, and `0x800f0922`). Legacy BIOS installs without ESP/WinRE partitions produce no false positives.
+  - Disabled NTFS SSD TRIM (`fsutil behavior query DisableDeleteNotify` with `NtfsDisableDeleteNotify` registry fallback), checked only when at least one SSD or NVMe drive is present via `MSFT_PhysicalDisk` (`MediaType` 4/5 or `BusType` 17 — never raised on HDD-only systems).
   - Temporary files in `%TEMP%` and `%SystemRoot%\Temp` (counted in bytes), and
     an icon cache (`Explorer\iconcache_*.db`) above 256 MB.
 - **What it fixes:**
   - Runs `chkdsk /scan` on that drive and reads its exit code and the dirty bit
     back (Windows checks the drive at the next start and clears the bit).
+  - Re-enables SSD TRIM (`fsutil behavior set DisableDeleteNotify 0`) and reads the setting back to verify.
   - Cleans the temp folders of what was written more than a day ago and says
     what it freed.
   - Rebuilds the icon cache by stopping Explorer, deleting it and starting
     Explorer again (starts unticked).
-  - Storage errors are advice: back up first, then the cable and the maker's
-    test tool.
+  - Storage errors and low system/ESP/WinRE partition space are advice: back up first, free space (or run WinMedic's cleanup repairs for `%SystemDrive%`), or resize recovery partitions intentionally.
 
 ### Registry & Autostart
 
@@ -319,16 +312,24 @@ line.
     `DisableRealtimeMonitoring` and the like) while `Get-MpComputerStatus`
     reports real-time protection off and Windows Security knows no other
     antivirus switched on.
+  - Hardware-conditional services disabled while matching physical hardware is installed: `WlanSvc` (only when a physical Wi-Fi adapter is present via `MSFT_NetAdapter`) and `bthserv` (only when a physical Bluetooth adapter is present via `GUID_DEVCLASS_BLUETOOTH` on a hardware bus).
+  - Boot Configuration Data (`BCD` / `msconfig`) traps queried via WMI `BcdStore` (with `bcdedit /enum {current}` fallback): `numproc` limiting logical CPU cores, `truncatememory` / `removememory` capping RAM, `useplatformclock`, stuck `safeboot`, `testsigning`, and `nointegritychecks` — all `RiskScore::High`, starting unticked and requiring a restart.
+  - Temporary Windows user profile (`.bak` bug in `ProfileList`): reported as critical advice naming the original profile path from the `.bak` key so you know your files are still on disk; WinMedic never modifies or deletes user profiles automatically.
+  - Broken Image File Execution Options (`IFEO`) debugger leftovers for `taskmgr.exe`, `cmd.exe`, `regedit.exe`, `msconfig.exe`, `powershell.exe`, and `explorer.exe` whose debugger executable on a fixed drive is gone (legitimate existing debuggers like Process Explorer are left untouched), plus an empty or modified `Winlogon\Shell` (starts unticked, requires restart).
+  - Non-domain / non-Entra policies locking built-in tools or app privacy (`DisableTaskMgr`, `DisableRegistryTools`, `DisableCMD`, `LetAppsAccessMicrophone`, `LetAppsAccessCamera`) and `AuthRoot\DisableRootAutoUpdate = 1` (all start unticked; local Group Policy `Registry.pol` entries are respected).
+  - TLS 1.2 client protocol explicitly disabled (`SCHANNEL\Protocols\TLS 1.2\Client` `Enabled = 0` or `DisabledByDefault = 1`; starts unticked, requires restart), and overbroad Windows Defender exclusions (`Get-MpPreference` / policy exclusions covering whole drives, `*`, `Windows`/`Users`/`ProgramData`, or global executable extensions such as `.exe`, `.dll`, `.ps1`, `.bat`, `.cmd`, `.vbs`, `.scr` — normal project/user folders are ignored; advice-only).
   - Hosts entries that block update, Store, activation, sign-in or
     certificate-revocation endpoints (telemetry blocks are left alone).
 - **What it fixes:**
-  - Sets the service back to Automatic or Manual and reads the start type back.
+  - Sets disabled core or hardware-conditional services back to Automatic or Manual (`WlanSvc` -> Automatic + start, `bthserv` -> Manual) and reads the start type back.
     Windows does not let Administrators change six of them with `sc config` (DNS
     Client, Base Filtering Engine, Windows Defender Firewall, Windows Installer,
     AppX Deployment Service, Client License Service): for those it backs up
     `Start` under `HKLM\SYSTEM\CurrentControlSet\Services\<service>`, writes it
     and reads it back from the registry; Windows applies it at the next restart,
     so that repair starts unticked and waits for the restart.
+  - Removes `BCD` boot traps with `bcdedit /deletevalue {current} <element>` and reads the BCD state back (requires restart).
+  - Removes dead IFEO `Debugger` values (single-value backup + `reg delete` + read-back), restores `Winlogon\Shell` to `explorer.exe` (single-value backup + read-back, requires restart), removes non-domain tool/privacy/`AuthRoot` policy values (backup + `reg delete` + read-back), and re-enables TLS 1.2 client (`export_key_with` backup + restore + read-back, requires restart).
   - Enables a disabled system device with `Enable-PnpDevice` (once, however many
     services wait for it) after backing up its `ConfigFlags`, and reads its
     problem code back; any other disabled device the same way, but only after
@@ -412,7 +413,20 @@ The tools WinMedic asks — DISM, `sc`, `wevtutil`, `netsh`, `fsutil` — answer
 Where Windows offers nothing but a translated sentence, only the English and German wordings are known, and any other language yields a missed finding rather than an invented one. The parsers are tested against output captured from real Windows installations ([tests/fixtures](../tests/fixtures/README.md)), and CI runs a real scan on every change.
 
 
-## Safety & Backup Architecture
+## Safety, Repair Ordering & Backup Architecture
+
+### Deterministic Repair Phases
+
+When multiple repairs are selected in one run, WinMedic executes them in six deterministic dependency phases instead of scan-discovery order so earlier fixes unblock later ones:
+
+1. **Phase 1 — Network & Time:** adapters, DHCP, DNS, NRPT, proxies (`AutoConfigURL`/WinHTTP), NCSI probing, and Windows clock sync (so Windows Update and DISM can reach Microsoft servers).
+2. **Phase 2 — Policies, Services & Security:** disabled services (including `WlanSvc`/`bthserv`), Defender/tool/privacy/`AuthRoot` policies, dead IFEO debuggers, TLS 1.2, `Winlogon\Shell`, BCD boot traps, and AC CPU throttle limits.
+3. **Phase 3 — Storage & Cleanup:** SSD TRIM, temp files, caches, and Recycle Bin (freeing disk space before servicing).
+4. **Phase 4 — Component Store:** `DISM /RestoreHealth` (repairs the WinSxS source before SFC checks system files).
+5. **Phase 5 — System Files:** `sfc /scannow` (repairs protected files from the healthy component store).
+6. **Phase 6 — Reboot-Requiring & Remaining:** remaining fixes that require a restart (Winsock reset, page file changes, `chkdsk`, memory diagnostic scheduling, etc.).
+
+**VSS pre-repair before Restore Point:** if the Volume Shadow Copy service (`sys_vss_disabled`) is itself broken and selected in the same repair run while restore point creation is enabled, WinMedic repairs VSS *first*, before attempting to create the pre-repair System Restore point. If enabling VSS or creating the restore point still fails, WinMedic stops before running the remaining repairs and reports the reason rather than silently bypassing protection.
 
 Before WinMedic touches your system:
 1. **Windows System Restore Point (VSS)**: A checkpoint named `"WinMedic Auto-Restore Point (before repairs)"` is created through PowerShell before the first repair. Windows creates at most one restore point a day and silently skips the rest, so WinMedic sets `SystemRestorePointCreationFrequency` to 0 for its own checkpoint, as Microsoft documents, and puts the old value back right after, also when the checkpoint ran out of time; if WinMedic itself was ended meanwhile, its next start puts it back. If System Protection is off for the system drive (`%SystemDrive%`, not always `C:`), `Enable-ComputerRestore` switches it on. WinMedic then **verifies** that a new restore point actually appeared instead of trusting the exit status. If none did, nothing is repaired: the window asks whether to repair without one, and the command line stops with exit code `3` unless it was started with `--no-vss`.
@@ -420,7 +434,8 @@ Before WinMedic touches your system:
 3. **One-Key Rollback**: Any stored snapshot can be restored directly from the **`[2]` Settings** view — `[B]` opens its *Undo changes* page with the arrow keys on the snapshot list, `[U]` restores the highlighted one after an explicit confirmation prompt. `reg import` writes what the file says with Administrator rights, so a file is imported only when its anchor is there and nobody but Administrators and SYSTEM can change it, when the file hashes to the SHA-256 its anchor recorded, and when it holds nothing but the anchored key and the keys below it, the way `reg export` wrote it: no other key, and no `[-...]` line, which deletes a key. WinMedic holds the file open from reading it until `reg import` is done, so nobody can change, rename or delete it, or rename a folder above it, in between. Otherwise nothing is imported, and the message says which check failed. Who can change the folders above the backup folder does not matter: they decide whether a backup is still there, not whether it is genuine. Older versions kept the backups in `%APPDATA%\WinMedic\backups`, which every program the user runs can change; nothing anchors those, so WinMedic neither lists nor imports them. Look at one before importing it by hand with `reg import`.
 4. **Dry-Run First**: the simulation switch in the window or `--dry-run` on the CLI lists every repair a run would make, by its description and its steps, without running any of it.
 5. **High-Performance Audit Logging**: Every scan, fix, simulation, rollback, and cancellation is appended in $O(1)$ to `%APPDATA%\WinMedic\logs\history.jsonl` (with automatic 5 MB log rotation) and formatted human-readable `%APPDATA%\WinMedic\logs\audit.log`. When WinMedic itself panics, it writes a `crash-*.log` there too, and keeps the newest five: the version and the Windows build, how it was started, the check or repair that ran and its last step, the message, and the stack as offsets into the modules. A check or repair that panics is reported as failed, and the run goes on. At its next start the window offers the newest crash once, a crash log or a crash Windows logged as Application Error 1000, and shows the report before it opens GitHub's bug report form with it.
-6. **Self-Contained Report Export**: Complete diagnostic findings can be exported at any time with `[E]` or `--output <file>` as responsive, standalone HTML, Markdown, or JSON reports. A report carries the audit entries of its own scan and repairs, not the whole history.
+6. **Self-Contained Report Export & Before/After Scan Diff**: Complete diagnostic findings can be exported at any time with `[E]` or `--output <file>` as responsive, standalone HTML, Markdown, or JSON reports. A report carries the audit entries of its own scan and repairs, not the whole history. After every completed online scan, WinMedic saves a compact snapshot to `%APPDATA%\WinMedic\last_scan_snapshot.json` (kept separate from `last_scan.json`, and never overwritten by cancelled, failed-module, or offline scans) and computes a before/after **Scan Diff** (resolved, still open, and new findings plus health score delta). The diff is shown as a calm summary strip in both Easy and Advanced mode, printed in headless CLI runs, and included in HTML, Markdown, and JSON reports.
+7. **Copy for AI (Privacy-Redacted Troubleshooting Prompt)**: Press `[P]` or click **Copy for AI** in Advanced mode (or in Easy mode whenever open/manual problems remain), or run `--output-ai <file>` on the CLI, to produce a compact, token-efficient Markdown summary tailored for AI assistants (ChatGPT, Claude, Gemini, etc.). It includes your Windows build and architecture, the before/after scan diff (when available), and prioritized open findings with focus on advice-only issues, BSOD stop codes, WHEA errors, SMART/storage health, GPU TDR resets, CPU throttling, and the 7-day crash timeline. Before anything reaches the clipboard or file, WinMedic strictly redacts your username, computer name, and user profile paths (`%USERPROFILE%`, `<user>`, `<computer>`, preserving `.bak` suffixes and built-in `Public`/`Default` folders).
 
 
 ## Configuration
@@ -514,6 +529,7 @@ Every shortcut is also a button in the window; `[?]` lists them. Easy mode draws
 | **`[D]`** | Toggle dry-run mode — repairs are shown, not executed |
 | **`[L]`** | On Scan & Repair (Advanced mode): toggle the collapsible scan / repair log drawer |
 | **`[E]`** | Export diagnostic & repair report as self-contained HTML |
+| **`[P]`** | Copy a privacy-redacted diagnostic summary for AI to the clipboard |
 | **`[B]`** | Settings: to the *Undo changes* page, with `[↑]`/`[↓]` on the registry snapshot list, and back |
 | **`[U]`** | Settings: restore the selected registry snapshot — elsewhere: open the pending "update available" notice, which can download, verify and install the new version |
 | **`[PgUp]` / `[PgDn]` / `[Home]` / `[End]`** | Move the findings selection by a page, or to the first / last finding (the logs scroll with the mouse wheel and their own scrollbars). On Settings, `[PgUp]` and `[PgDn]` turn its pages |
@@ -557,6 +573,14 @@ winmedic.exe --json
 # Without it, a run stops before the first repair when Windows creates none.
 winmedic.exe --auto-fix --no-vss
 
+# Export a privacy-redacted, AI-ready troubleshooting prompt to a file
+winmedic.exe --scan --output-ai ai_prompt.md
+
+# Diagnose or repair an offline Windows installation (e.g. from WinRE or a recovery USB)
+winmedic.exe --offline D:\Windows --scan
+winmedic.exe --offline D:\Windows --dry-run
+winmedic.exe --offline D:\Windows --auto-fix
+
 # Before deleting winmedic.exe: remove the background scan task
 winmedic.exe --uninstall
 
@@ -567,6 +591,16 @@ winmedic.exe --uninstall --purge
 Findings archived in the window stay out here as well: the health score, the exit code, the console report, `--json` and `--auto-fix` count only the others. The HTML and Markdown reports say how many they leave out.
 
 A running headless job can be aborted with `Ctrl+C`; WinMedic terminates the child process it is currently waiting on instead of leaving an orphaned `DISM` or `chkdsk` behind. A scan aborted that way writes no `--output` report, so the report of the last complete run stays.
+
+### Offline / WinRE Mode (`--offline <WindowsDir>`)
+
+When Windows no longer boots, WinMedic can run headless from Windows Recovery Environment (WinRE) or a recovery USB stick against an offline Windows folder (for example `winmedic.exe --offline D:\Windows --scan` or `--auto-fix`):
+
+- Validates the target path (`System32\config\SYSTEM` and `SOFTWARE` must exist) and refuses to target the live running Windows directory (`exit code 8`).
+- Runs offline `DISM /Image:<root> /Cleanup-Image /CheckHealth` (and `/RestoreHealth` under `--auto-fix`) and offline `sfc /SCANNOW /OFFBOOTDIR=<boot> /OFFWINDIR=<windir>`, strictly ordered Phase 4 before Phase 5.
+- Mounts the offline `SYSTEM` and `SOFTWARE` registry hives read-only under unique temporary keys (`HKLM\WinMedicOffline_<pid>_<seq>_<label>`) with a drop guard and `Ctrl+C` cleanup so every mounted hive is guaranteed to be unloaded via `reg unload`.
+- Checks the active offline `ControlSet` for disabled critical services (`Start = 4`), harmful policies, `.bak`/temporary `ProfileList` profiles, and modified `Winlogon\Shell`.
+- Offline runs never overwrite the host machine's `last_scan_snapshot.json`, and `--offline` cannot be combined with `--helper` or `--uninstall`.
 
 ### Exit Codes
 
@@ -615,7 +649,7 @@ The checksum is generated by the release workflow from the exact binary it publi
 WinMedic is one file with no installer, and it stays that way: it runs from a USB stick on a PC that is already in trouble, and it does not depend on the Windows Installer service, which can be broken too. So it removes itself: *Settings → General → Remove WinMedic from this PC* asks once, closes the window and deletes
 
 - the background scan task, when you turned it on,
-- `%APPDATA%\WinMedic` (settings, saved window geometry `window_geometry.json`, legacy `app.ron` if present, logs, saved reports),
+- `%APPDATA%\WinMedic` (settings, saved window geometry `window_geometry.json`, legacy `app.ron` if present, scan state and `last_scan_snapshot.json`, logs, saved reports),
 - `%ProgramData%\WinMedic` and `HKLM\SOFTWARE\WinMedic` (the registry backups a rollback needs),
 - WinGet's or Chocolatey's entry, when one of them installed it,
 - and `winmedic.exe` itself, with what an update left beside it, and its folder when that is one named `WinMedic` (such as `C:\Program Files\WinMedic`) with nothing else in it.

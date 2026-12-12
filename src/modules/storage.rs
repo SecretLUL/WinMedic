@@ -33,10 +33,56 @@ pub struct StorageModule {
 // (#338). Until then each was only a step text, gone when the check finished.
 const DIRTY_BIT_NOT_CHECKED: &str =
     "The file system dirty bit was not checked: Windows did not report it.";
+const SYSTEM_DRIVE_SPACE_NOT_CHECKED: &str =
+    "Free space on the system drive was not checked: Windows did not report it.";
+const SPECIAL_PARTITIONS_NOT_CHECKED: &str =
+    "EFI and WinRE recovery partition free space was not checked: Windows did not report it.";
 const SMART_NOT_CHECKED: &str =
     "The drives' health (SMART) was not checked: Windows did not report it.";
+const SSD_TRIM_NOT_CHECKED: &str =
+    "SSD TRIM status (DisableDeleteNotify) was not checked: Windows did not report it.";
 const STORAGE_ERRORS_NOT_CHECKED: &str =
     "The storage errors Windows logged were not checked: the event log could not be read.";
+
+/// Thresholds for `%SystemDrive%` free space warnings and critical alerts.
+const SYSTEM_DRIVE_WARNING_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const SYSTEM_DRIVE_CRITICAL_FREE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+/// Microsoft requires at least 15 MB free on the EFI System Partition (ESP)
+/// for Windows boot and Secure Boot updates (a standard Windows ESP is 100 MB
+/// total with ~60 MB free).
+const ESP_WARNING_FREE_BYTES: u64 = 15 * 1024 * 1024;
+const ESP_CRITICAL_FREE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Microsoft requires at least 250 MB free on the WinRE recovery partition for
+/// WinRE security updates (otherwise Windows Update fails with 0x80070643,
+/// 0xc1900104, or 0x800f0922).
+const WINRE_MIN_FREE_BYTES: u64 = 250 * 1024 * 1024;
+
+/// Standard GPT partition type GUID for an EFI System Partition (ESP).
+const ESP_GPT_TYPE: &str = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}";
+/// Standard GPT partition type GUID for a Windows Recovery Environment (WinRE)
+/// partition.
+const WINRE_GPT_TYPE: &str = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}";
+
+/// Queries GPT ESP and WinRE partitions by their language-independent GPT
+/// partition type GUIDs and joins them against `Win32_Volume` by volume device
+/// path (`\\?\Volume{...}\`), which reports free space for unmounted system
+/// partitions including FAT32 ESPs even without a drive letter.
+///
+/// Output format per line:
+/// `disk_number|partition_number|gpt_type|partition_size|free_space|volume_capacity`
+const SPECIAL_PARTITIONS_SCRIPT: &str = "$vols = @{}; Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop | ForEach-Object { if ($_.DeviceID) { $vols[$_.DeviceID.TrimEnd('\\').ToLowerInvariant()] = $_ } }; Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Partition -ErrorAction Stop | Where-Object { $_.GptType -in @('{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}','{de94bba4-06d1-4d40-a16a-bfd50179d6ac}') } | ForEach-Object { $v = $null; foreach ($p in @($_.AccessPaths)) { if ($p) { $k = $p.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.DiskNumber, $_.PartitionNumber, $_.GptType, $_.Size, $(if ($v -and $null -ne $v.FreeSpace) { $v.FreeSpace } else { '' }), $(if ($v -and $null -ne $v.Capacity) { $v.Capacity } else { '' }) }";
+
+/// Queries physical disk media and bus types via CIM numeric enums (`MediaType`
+/// 3=HDD, 4=SSD, 5=SCM; `BusType` 17=NVMe) so SSD detection never depends on
+/// display language or product-name heuristics.
+const DISK_MEDIA_SCRIPT: &str = "Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_PhysicalDisk -ErrorAction Stop | ForEach-Object { '{0}|{1}|{2}' -f $_.MediaType, $_.BusType, $_.FriendlyName }";
+
+/// Reads `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsDisableDeleteNotify`
+/// as a language-independent fallback when `fsutil` does not answer. Missing
+/// value means Windows default (`0`, TRIM enabled); an unreadable key fails.
+const TRIM_REGISTRY_SCRIPT: &str = "$k = Get-Item -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' -ErrorAction Stop; $v = $k.GetValue('NtfsDisableDeleteNotify'); if ($null -eq $v) { '0' } else { $v }";
 
 /// The icon cache files Explorer keeps: `iconcache_16.db`,
 /// `iconcache_256.db`, ... A few dozen MB is normal.
@@ -404,7 +450,7 @@ impl DiagnosticModule for StorageModule {
     }
 
     fn description(&self) -> &'static str {
-        "Checks SMART drive health, disk and controller errors Windows logged, file system errors (dirty bit), junk/temp files and the icon cache"
+        "Checks system drive and special partition free space, SSD TRIM status, SMART drive health, disk and controller errors, file system dirty bit, junk/temp files and the icon cache"
     }
 
     fn icon(&self) -> &'static str {
@@ -509,6 +555,60 @@ impl DiagnosticModule for StorageModule {
             .await;
         }
 
+        // 1b. System Drive Free Space (independent of pagefile drive)
+        send_progress(
+            &progress_tx,
+            self.id(),
+            28,
+            &format!(
+                "Checking free space on system drive {}...",
+                self.system_drive
+            ),
+            Some(&format!(
+                "Reading free space on {} via Win32_LogicalDisk...",
+                self.system_drive
+            )),
+        )
+        .await;
+
+        match self.system_drive_space(&dbg).await {
+            Ok(space) => {
+                dbg.kv("system_drive_free", format_bytes(space.free_bytes))
+                    .await;
+                if let Some(issue) = system_drive_space_finding(self.id(), &space) {
+                    issues.push(issue);
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(SYSTEM_DRIVE_SPACE_NOT_CHECKED);
+                dbg.warn(format!("System drive free space could not be read: {err}"))
+                    .await;
+            }
+        }
+
+        // 1c. EFI System Partition (ESP) & WinRE Recovery Partition Free Space
+        send_progress(
+            &progress_tx,
+            self.id(),
+            36,
+            "Checking EFI and WinRE recovery partitions...",
+            Some("Querying GPT ESP and WinRE partitions via CIM..."),
+        )
+        .await;
+
+        match self.special_partitions(&dbg).await {
+            Ok(partitions) => {
+                dbg.kv("special_partitions", partitions.len().to_string())
+                    .await;
+                issues.extend(special_partition_findings(self.id(), &partitions));
+            }
+            Err(err) => {
+                self.not_checked.push(SPECIAL_PARTITIONS_NOT_CHECKED);
+                dbg.warn(format!("Special partitions could not be read: {err}"))
+                    .await;
+            }
+        }
+
         // 2. Physical Disk SMART Health
         send_progress(
             &progress_tx,
@@ -561,6 +661,45 @@ impl DiagnosticModule for StorageModule {
                     "SMART status not checked",
                     Some(&format!("The drives' health could not be read: {err}")),
                 )
+                .await;
+            }
+        }
+
+        // 2b. SSD TRIM Status (checked only when at least one SSD/NVMe is present)
+        send_progress(
+            &progress_tx,
+            self.id(),
+            64,
+            "Checking SSD TRIM status...",
+            Some("Checking disk media types and NTFS DisableDeleteNotify..."),
+        )
+        .await;
+
+        match self.disk_media(&dbg).await {
+            Ok(media) => {
+                let ssds: Vec<&DiskMedia> = media.iter().filter(|d| d.is_ssd()).collect();
+                dbg.kv("ssds_detected", ssds.len().to_string()).await;
+                if !ssds.is_empty() {
+                    match self.ntfs_trim_disabled(&dbg).await {
+                        Some((true, evidence)) => {
+                            issues.push(ssd_trim_disabled_finding(self.id(), &ssds, &evidence));
+                        }
+                        Some((false, _)) => {
+                            dbg.kv("ntfs_trim", "enabled").await;
+                        }
+                        None => {
+                            self.not_checked.push(SSD_TRIM_NOT_CHECKED);
+                            dbg.warn("NTFS DisableDeleteNotify could not be read via fsutil or the registry")
+                                .await;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(SSD_TRIM_NOT_CHECKED);
+                dbg.warn(format!(
+                    "Physical disk media types could not be read: {err}"
+                ))
                 .await;
             }
         }
@@ -850,6 +989,43 @@ impl DiagnosticModule for StorageModule {
                     )),
                 }
             }
+            "storage_ssd_trim_disabled" => {
+                dbg.section("enabling NTFS TRIM (DisableDeleteNotify = 0)")
+                    .await;
+                let out = dbg
+                    .run(
+                        &self.runner,
+                        "fsutil.exe",
+                        &["behavior", "set", "DisableDeleteNotify", "0"],
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|err| format!("fsutil could not be started to enable TRIM: {err}"))?;
+                if !out.success {
+                    let detail = if out.stderr.trim().is_empty() {
+                        out.stdout.trim()
+                    } else {
+                        out.stderr.trim()
+                    };
+                    return Err(format!(
+                        "fsutil failed to enable NTFS TRIM (exit code {:?}): {}",
+                        out.exit_code, detail
+                    ));
+                }
+                // Mandatory read-back verification: a repaired finding must stay repaired.
+                match self.ntfs_trim_disabled(&dbg).await {
+                    Some((false, _)) => {
+                        Ok("NTFS TRIM re-enabled (DisableDeleteNotify = 0 verified).".to_string())
+                    }
+                    Some((true, evidence)) => Err(format!(
+                        "fsutil reported success, but NTFS TRIM still reads back as disabled ({evidence})."
+                    )),
+                    None => Err(
+                        "fsutil reported success, but the updated TRIM state could not be verified."
+                            .to_string(),
+                    ),
+                }
+            }
             // A SMART warning is hardware wear and advice only: only a drive
             // replacement clears it, so a repair run never asks.
             _ => Err(format!("Unknown issue ID: {}", issue_id)),
@@ -916,6 +1092,497 @@ impl StorageModule {
             },
         }
     }
+
+    async fn system_drive_space(&self, _dbg: &DebugTrace) -> Result<SystemDriveSpace, String> {
+        let out = self
+            .runner
+            .query_powershell(
+                &system_drive_space_script(&self.system_drive),
+                Duration::from_secs(15),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "Win32_LogicalDisk failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.lines().next().unwrap_or("").trim()
+            ));
+        }
+        parse_system_drive_space(&out.stdout)
+            .ok_or_else(|| "Win32_LogicalDisk returned no drive space data".to_string())
+    }
+
+    async fn special_partitions(&self, _dbg: &DebugTrace) -> Result<Vec<SpecialPartition>, String> {
+        let out = self
+            .runner
+            .query_powershell(SPECIAL_PARTITIONS_SCRIPT, Duration::from_secs(20))
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "MSFT_Partition / Win32_Volume query failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.lines().next().unwrap_or("").trim()
+            ));
+        }
+        Ok(parse_special_partitions(&out.stdout))
+    }
+
+    async fn disk_media(&self, _dbg: &DebugTrace) -> Result<Vec<DiskMedia>, String> {
+        let out = self
+            .runner
+            .query_powershell(DISK_MEDIA_SCRIPT, Duration::from_secs(20))
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "MSFT_PhysicalDisk failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.lines().next().unwrap_or("").trim()
+            ));
+        }
+        Ok(parse_disk_media(&out.stdout))
+    }
+
+    /// Whether NTFS TRIM (`DisableDeleteNotify`) is disabled (`1`) or enabled
+    /// (`0`), and what said so. `None` when neither `fsutil` nor the registry
+    /// returned a parseable verdict.
+    async fn ntfs_trim_disabled(&self, dbg: &DebugTrace) -> Option<(bool, String)> {
+        let fsutil = dbg
+            .run(
+                &self.runner,
+                "fsutil.exe",
+                &["behavior", "query", "DisableDeleteNotify"],
+                Duration::from_secs(6),
+            )
+            .await
+            .ok()
+            .filter(|out| out.success)
+            .and_then(|out| parse_fsutil_trim_disabled(&out.stdout));
+        if let Some(disabled) = fsutil {
+            return Some((
+                disabled,
+                format!("fsutil NTFS DisableDeleteNotify = {}", u8::from(disabled)),
+            ));
+        }
+        let reg = dbg
+            .run_powershell(&self.runner, TRIM_REGISTRY_SCRIPT, Duration::from_secs(10))
+            .await
+            .ok()
+            .filter(|out| out.success)
+            .and_then(|out| parse_registry_trim_disabled(&out.stdout));
+        reg.map(|disabled| {
+            (
+                disabled,
+                format!(
+                    r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsDisableDeleteNotify = {}",
+                    u8::from(disabled)
+                ),
+            )
+        })
+    }
+}
+
+/// Asks WMI for the free and total bytes of `drive` (e.g. `C:`), independent
+/// of where the pagefile lives.
+fn system_drive_space_script(drive: &str) -> String {
+    format!(
+        "Get-CimInstance -ClassName Win32_LogicalDisk -Filter \"DeviceID='{drive}'\" -ErrorAction Stop | ForEach-Object {{ '{{0}}|{{1}}|{{2}}' -f $_.DeviceID, $_.FreeSpace, $_.Size }}"
+    )
+}
+
+/// Free and total space reported for the Windows system drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemDriveSpace {
+    pub drive: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Parses `C:|free_bytes|total_bytes` from [`system_drive_space_script`].
+pub fn parse_system_drive_space(output: &str) -> Option<SystemDriveSpace> {
+    output.lines().find_map(|line| {
+        let mut fields = line.trim().splitn(3, '|').map(str::trim);
+        let drive = drive_of(fields.next()?)?;
+        let free_bytes = fields.next()?.parse::<u64>().ok()?;
+        let total_bytes = fields.next()?.parse::<u64>().ok().filter(|&s| s > 0)?;
+        Some(SystemDriveSpace {
+            drive,
+            free_bytes,
+            total_bytes,
+        })
+    })
+}
+
+/// Advice-only finding when `%SystemDrive%` is low (< 10 GB) or critically low
+/// (< 3 GB) on free space.
+pub fn system_drive_space_finding(module_id: &str, space: &SystemDriveSpace) -> Option<Issue> {
+    if space.free_bytes >= SYSTEM_DRIVE_WARNING_FREE_BYTES {
+        return None;
+    }
+    let critical = space.free_bytes < SYSTEM_DRIVE_CRITICAL_FREE_BYTES;
+    let severity = if critical {
+        Severity::Critical
+    } else {
+        Severity::Warning
+    };
+    let free = format_bytes(space.free_bytes);
+    let total = format_bytes(space.total_bytes);
+    let free_pct = (space.free_bytes as f64 / space.total_bytes as f64) * 100.0;
+    let title = if critical {
+        format!(
+            "System drive {} is critically low on free space ({free} free)",
+            space.drive
+        )
+    } else {
+        format!(
+            "System drive {} is low on free space ({free} free)",
+            space.drive
+        )
+    };
+    Some(
+        Issue::new(
+            "storage_system_drive_low_space",
+            module_id,
+            title,
+            "Storage & File System",
+            severity,
+            RiskScore::Low,
+            format!(
+                "Windows needs free space on {} for updates, servicing, crash dumps, and temporary files. Running out of space causes failed Windows Updates, slowdowns, and application errors. You can reclaim space safely with WinMedic's cleanup repairs (temporary files, Windows Update cache, Recycle Bin, and Component Store cleanup).",
+                space.drive
+            ),
+            format!(
+                "Drive: {}\nFree space: {free} ({free_pct:.1}%)\nTotal size: {total}\nThresholds: warning < {}, critical < {}",
+                space.drive,
+                format_bytes(SYSTEM_DRIVE_WARNING_FREE_BYTES),
+                format_bytes(SYSTEM_DRIVE_CRITICAL_FREE_BYTES),
+            ),
+            "Free up space on the system drive using WinMedic's cleanup repairs or by removing large unused files",
+            vec![
+                "Run WinMedic's cleanup repairs (Temporary Files, Windows Update Cache, Recycle Bin, Component Store Cleanup)".to_string(),
+                "Move large personal files (videos, games, archives) to another drive or external storage".to_string(),
+                "Open Settings -> System -> Storage to identify the largest folders".to_string(),
+            ],
+        )
+        .with_advice_only(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialPartitionKind {
+    Esp,
+    WinRe,
+}
+
+/// One GPT ESP or WinRE recovery partition from [`SPECIAL_PARTITIONS_SCRIPT`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecialPartition {
+    pub disk_number: u32,
+    pub partition_number: u32,
+    pub kind: SpecialPartitionKind,
+    pub partition_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub volume_bytes: Option<u64>,
+}
+
+/// Parses `disk|partition|gpt_type|partition_size|free_bytes|volume_capacity`.
+pub fn parse_special_partitions(output: &str) -> Vec<SpecialPartition> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.trim().splitn(6, '|').map(str::trim);
+            let disk_number = fields.next()?.parse::<u32>().ok()?;
+            let partition_number = fields.next()?.parse::<u32>().ok()?;
+            let gpt_type = fields.next()?;
+            let kind = if gpt_type.eq_ignore_ascii_case(ESP_GPT_TYPE) {
+                SpecialPartitionKind::Esp
+            } else if gpt_type.eq_ignore_ascii_case(WINRE_GPT_TYPE) {
+                SpecialPartitionKind::WinRe
+            } else {
+                return None;
+            };
+            let partition_bytes = fields.next()?.parse::<u64>().ok()?;
+            let free_bytes = fields
+                .next()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok());
+            let volume_bytes = fields
+                .next()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok());
+            Some(SpecialPartition {
+                disk_number,
+                partition_number,
+                kind,
+                partition_bytes,
+                free_bytes,
+                volume_bytes,
+            })
+        })
+        .collect()
+}
+
+/// Advice-only findings for full EFI System Partitions (< 15 MB free) and
+/// full or undersized WinRE recovery partitions (< 250 MB free).
+pub fn special_partition_findings(module_id: &str, partitions: &[SpecialPartition]) -> Vec<Issue> {
+    let mut issues = Vec::new();
+
+    let low_esp: Vec<(&SpecialPartition, u64)> = partitions
+        .iter()
+        .filter(|p| p.kind == SpecialPartitionKind::Esp)
+        .filter_map(|p| {
+            p.free_bytes
+                .filter(|&f| f < ESP_WARNING_FREE_BYTES)
+                .map(|f| (p, f))
+        })
+        .collect();
+    if let Some(min_free) = low_esp.iter().map(|(_, f)| *f).min() {
+        let severity = if min_free < ESP_CRITICAL_FREE_BYTES {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        };
+        let details = low_esp
+            .iter()
+            .map(|(p, free)| {
+                let total = p.volume_bytes.unwrap_or(p.partition_bytes);
+                format!(
+                    "Disk {} Partition {} (ESP {}): {} free of {}",
+                    p.disk_number,
+                    p.partition_number,
+                    ESP_GPT_TYPE,
+                    format_bytes(*free),
+                    format_bytes(total),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        issues.push(
+            Issue::new(
+                "storage_esp_low_space",
+                module_id,
+                format!(
+                    "EFI System Partition is low on free space ({} free)",
+                    format_bytes(min_free)
+                ),
+                "Storage & File System",
+                severity,
+                RiskScore::Low,
+                "The UEFI EFI System Partition (ESP) stores Windows boot files and firmware updates. When less than 15 MB remains free, Windows boot updates, Secure Boot updates, and feature upgrades can fail (for example with error 0xc1900104 or \"We couldn't update the system reserved partition\").",
+                format!(
+                    "{details}\nThreshold: warning < {}, critical < {}",
+                    format_bytes(ESP_WARNING_FREE_BYTES),
+                    format_bytes(ESP_CRITICAL_FREE_BYTES),
+                ),
+                "Free unused firmware or third-party boot files from the EFI System Partition, or back up and resize it",
+                vec![
+                    "Back up important data before making any changes to boot partitions".to_string(),
+                    "Inspect the EFI System Partition (mountvol S: /S) for leftover OEM BIOS capsules or unused OS bootloaders; do not delete \\EFI\\Microsoft\\Boot".to_string(),
+                    "If the partition is genuinely too small, resize it with a trusted partition tool after a full backup".to_string(),
+                ],
+            )
+            .with_advice_only(),
+        );
+    }
+
+    let low_winre: Vec<&SpecialPartition> = partitions
+        .iter()
+        .filter(|p| p.kind == SpecialPartitionKind::WinRe)
+        .filter(|p| match p.free_bytes {
+            Some(free) => free < WINRE_MIN_FREE_BYTES,
+            None => p.partition_bytes > 0 && p.partition_bytes < WINRE_MIN_FREE_BYTES,
+        })
+        .collect();
+    if !low_winre.is_empty() {
+        let min_free = low_winre.iter().filter_map(|p| p.free_bytes).min();
+        let title = match min_free {
+            Some(free) => format!(
+                "WinRE recovery partition has less than 250 MB free ({} free)",
+                format_bytes(free)
+            ),
+            None => {
+                let min_size = low_winre
+                    .iter()
+                    .map(|p| p.partition_bytes)
+                    .min()
+                    .unwrap_or(0);
+                format!(
+                    "WinRE recovery partition is smaller than 250 MB ({})",
+                    format_bytes(min_size)
+                )
+            }
+        };
+        let details = low_winre
+            .iter()
+            .map(|p| {
+                let total = p.volume_bytes.unwrap_or(p.partition_bytes);
+                match p.free_bytes {
+                    Some(free) => format!(
+                        "Disk {} Partition {} (WinRE {}): {} free of {}",
+                        p.disk_number,
+                        p.partition_number,
+                        WINRE_GPT_TYPE,
+                        format_bytes(free),
+                        format_bytes(total),
+                    ),
+                    None => format!(
+                        "Disk {} Partition {} (WinRE {}): partition size {} (volume free space unavailable)",
+                        p.disk_number,
+                        p.partition_number,
+                        WINRE_GPT_TYPE,
+                        format_bytes(total),
+                    ),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        issues.push(
+            Issue::new(
+                "storage_winre_low_space",
+                module_id,
+                title,
+                "Storage & File System",
+                Severity::Warning,
+                RiskScore::Low,
+                "Microsoft requires at least 250 MB of free space in the Windows Recovery Environment (WinRE) partition to install WinRE security updates and Windows upgrades. An undersized or full recovery partition is a classic cause of Windows Update errors 0x80070643, 0xc1900104, and 0x800f0922.",
+                format!(
+                    "{details}\nMinimum required free space: {}",
+                    format_bytes(WINRE_MIN_FREE_BYTES),
+                ),
+                "Expand the WinRE recovery partition so at least 250 MB is free, then retry Windows Update",
+                vec![
+                    "Back up important data before modifying disk partitions".to_string(),
+                    "Follow Microsoft's WinRE resize procedure (reagentc /disable, shrink the OS partition by at least 250 MB, recreate the recovery partition, then reagentc /enable)".to_string(),
+                    "Retry Windows Update after confirming at least 250 MB free on the recovery partition".to_string(),
+                ],
+            )
+            .with_advice_only(),
+        );
+    }
+
+    issues
+}
+
+/// Media and bus classification of a physical disk from [`DISK_MEDIA_SCRIPT`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskMedia {
+    pub media_type: String,
+    pub bus_type: String,
+    pub name: String,
+}
+
+impl DiskMedia {
+    /// Whether CIM reports this disk as solid-state (`MediaType` 4=SSD, 5=SCM,
+    /// or `BusType` 17=NVMe). HDD (`3`) and unspecified non-NVMe disks return
+    /// `false` so HDD-only systems never trigger SSD TRIM warnings.
+    pub fn is_ssd(&self) -> bool {
+        let media = self.media_type.trim();
+        let bus = self.bus_type.trim();
+        matches!(media, "4" | "5")
+            || media.eq_ignore_ascii_case("SSD")
+            || media.eq_ignore_ascii_case("SCM")
+            || media.eq_ignore_ascii_case("Solid State")
+            || bus == "17"
+            || bus.eq_ignore_ascii_case("NVMe")
+    }
+}
+
+/// Parses `media_type|bus_type|friendly_name` lines from [`DISK_MEDIA_SCRIPT`].
+pub fn parse_disk_media(output: &str) -> Vec<DiskMedia> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut fields = trimmed.splitn(3, '|').map(str::trim);
+            Some(DiskMedia {
+                media_type: fields.next()?.to_string(),
+                bus_type: fields.next()?.to_string(),
+                name: fields.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Parses `fsutil behavior query DisableDeleteNotify` language-independently.
+///
+/// Modern Windows prints both `NTFS DisableDeleteNotify = <0|1> (...)` and
+/// `ReFS DisableDeleteNotify = <0|1> (...)` with localized parenthetical text;
+/// older builds print `DisableDeleteNotify = <0|1>`. Only the NTFS numeric
+/// value is read; `ReFS` lines and localized comments are ignored.
+pub fn parse_fsutil_trim_disabled(output: &str) -> Option<bool> {
+    let parse_value = |rhs: &str| -> Option<bool> {
+        let token = rhs.split_whitespace().next()?;
+        match token.parse::<u32>().ok()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    };
+
+    let mut generic = None;
+    for line in output.lines() {
+        let Some((lhs, rhs)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let lhs_lower = lhs.trim().to_ascii_lowercase();
+        if !lhs_lower.contains("disabledeletenotify") {
+            continue;
+        }
+        if lhs_lower.starts_with("ntfs") {
+            return parse_value(rhs);
+        }
+        if lhs_lower == "disabledeletenotify" && generic.is_none() {
+            generic = parse_value(rhs);
+        }
+    }
+    generic
+}
+
+/// Parses the integer printed by [`TRIM_REGISTRY_SCRIPT`] (`0` = enabled,
+/// `1` = disabled).
+pub fn parse_registry_trim_disabled(output: &str) -> Option<bool> {
+    let token = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    match token.parse::<u32>().ok()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+fn ssd_trim_disabled_finding(module_id: &str, ssds: &[&DiskMedia], evidence: &str) -> Issue {
+    let drives = ssds
+        .iter()
+        .map(|d| {
+            if d.name.is_empty() {
+                "SSD".to_string()
+            } else {
+                d.name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Issue::new(
+        "storage_ssd_trim_disabled",
+        module_id,
+        "SSD TRIM is disabled for NTFS (DisableDeleteNotify = 1)",
+        "Storage & File System",
+        Severity::Warning,
+        RiskScore::Low,
+        "Windows has NTFS TRIM (DisableDeleteNotify) turned off even though this PC has an SSD. Without TRIM, the SSD cannot reclaim deleted blocks in advance, which slows writes over time and increases flash wear.",
+        format!("Detected SSD(s): {drives}\nState: {evidence}"),
+        "Re-enable NTFS TRIM with 'fsutil behavior set DisableDeleteNotify 0'",
+        vec![
+            "Run 'fsutil behavior set DisableDeleteNotify 0'".to_string(),
+            "Verify that NTFS DisableDeleteNotify reads back as 0 (TRIM enabled)".to_string(),
+        ],
+    )
+    .with_benefit(RepairBenefit::Disk)
+    .with_pace(RepairPace::Quick)
 }
 
 /// Asks WMI for the dirty bit of `drive`, a letter and a colon. Prints `True`
