@@ -5,27 +5,46 @@ export component FluentCheckbox inherits Rectangle {
     in property <string> label: "";
     in property <string> accessible-name: "";
     in property <bool> enabled: true;
+    in property <bool> in-modal: false;
 
     callback toggled(bool);
 
-    min-height: 24px;
+    private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
+
+    min-height: 26px;
+    border-radius: Theme.radius-sm;
+    border-width: focus.has-focus && root.interactive ? 2px : 0px;
+    border-color: Theme.accent;
     background: Colors.transparent;
     opacity: root.enabled ? 1.0 : 0.45;
 
-    accessible-role: checkbox;
-    accessible-label: root.accessible-name != "" ? root.accessible-name : root.label;
-    accessible-checked: root.checked;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if (root.enabled) {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+    focus := FocusScope {
+        enabled: root.interactive;
+
+        accessible-role: checkbox;
+        accessible-label: root.accessible-name != "" ? root.accessible-name : root.label;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
+        accessible-action-default => {
+            if (root.interactive) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+
+        key-pressed(event) => {
+            if (root.interactive && (event.text == " " || event.text == Key.Return)) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            return reject;
         }
     }
 
     touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
         clicked => {
             root.checked = !root.checked;
             root.toggled(root.checked);
@@ -33,6 +52,8 @@ export component FluentCheckbox inherits Rectangle {
     }
 
     HorizontalLayout {
+        padding-left: 2px;
+        padding-right: 2px;
         spacing: root.label != "" ? 8px : 0px;
         alignment: start;
 
@@ -42,10 +63,10 @@ export component FluentCheckbox inherits Rectangle {
             y: (parent.height - self.height) / 2;
             border-radius: Theme.radius-sm;
             border-width: root.checked ? 0px : 1.5px;
-            border-color: touch.has-hover && root.enabled ? Theme.accent : Theme.muted;
+            border-color: touch.has-hover && root.interactive ? Theme.accent : Theme.muted;
             background: root.checked
-                ? (touch.has-hover && root.enabled ? Theme.accent-hover : Theme.accent)
-                : (touch.has-hover && root.enabled ? Theme.hover : Theme.card);
+                ? (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
+                : (touch.has-hover && root.interactive ? Theme.hover : Theme.card);
 
             animate background { duration: Theme.anim-fast; }
             animate border-color { duration: Theme.anim-fast; }
@@ -80,35 +101,53 @@ export component FluentSwitch inherits Rectangle {
     in-out property <bool> checked: false;
     in property <string> accessible-name: "";
     in property <bool> enabled: true;
+    in property <bool> in-modal: false;
 
     callback toggled(bool);
+
+    private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
     width: 40px;
     height: 22px;
     border-radius: 11px;
-    border-width: root.checked ? 0px : 1px;
-    border-color: touch.has-hover && root.enabled ? Theme.accent : Theme.muted;
+    border-width: focus.has-focus && root.interactive ? 2px : (root.checked ? 0px : 1px);
+    border-color: focus.has-focus && root.interactive
+        ? Theme.accent
+        : (touch.has-hover && root.interactive ? Theme.accent : Theme.muted);
     background: root.checked
-        ? (touch.has-hover && root.enabled ? Theme.accent-hover : Theme.accent)
-        : (touch.has-hover && root.enabled ? Theme.hover : Theme.subtle);
+        ? (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
+        : (touch.has-hover && root.interactive ? Theme.hover : Theme.subtle);
     opacity: root.enabled ? 1.0 : 0.45;
 
     animate background { duration: Theme.anim-fast; }
 
-    accessible-role: switch;
-    accessible-label: root.accessible-name;
-    accessible-checked: root.checked;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if (root.enabled) {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+    focus := FocusScope {
+        enabled: root.interactive;
+
+        accessible-role: switch;
+        accessible-label: root.accessible-name;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
+        accessible-action-default => {
+            if (root.interactive) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+
+        key-pressed(event) => {
+            if (root.interactive && (event.text == " " || event.text == Key.Return)) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            return reject;
         }
     }
 
     touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
         clicked => {
             root.checked = !root.checked;
             root.toggled(root.checked);
@@ -131,14 +170,21 @@ export component FluentSegmentedControl inherits Rectangle {
     in property <[string]> options;
     in-out property <int> selected-index: 0;
     in property <bool> enabled: true;
+    in property <bool> in-modal: false;
+    in property <string> accessible-label-text: "Options";
 
     callback selected(int);
+
+    private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
     height: 32px;
     border-radius: Theme.radius-md;
     background: Theme.subtle;
     border-width: 1px;
     border-color: Theme.border;
+
+    accessible-role: tab-list;
+    accessible-label: root.accessible-label-text;
 
     HorizontalLayout {
         padding: 3px;
@@ -148,27 +194,40 @@ export component FluentSegmentedControl inherits Rectangle {
             private property <bool> active: idx == root.selected-index;
             min-width: 72px;
             border-radius: Theme.radius-sm;
-            background: self.active ? Theme.card : (seg-touch.has-hover && root.enabled ? Theme.hover : Colors.transparent);
-            border-width: self.active ? 1px : 0px;
-            border-color: Theme.border;
+            background: self.active ? Theme.card : (seg-touch.has-hover && root.interactive ? Theme.hover : Colors.transparent);
+            border-width: seg-focus.has-focus && root.interactive ? 2px : (self.active ? 1px : 0px);
+            border-color: seg-focus.has-focus && root.interactive ? Theme.accent : Theme.border;
 
             animate background { duration: Theme.anim-fast; }
 
-            accessible-role: tab;
-            accessible-label: label;
-            accessible-item-selectable: true;
-            accessible-item-selected: self.active;
-            accessible-enabled: root.enabled;
-            accessible-action-default => {
-                if (root.enabled) {
-                    root.selected-index = idx;
-                    root.selected(idx);
+            seg-focus := FocusScope {
+                enabled: root.interactive;
+
+                accessible-role: tab;
+                accessible-label: label;
+                accessible-item-selectable: true;
+                accessible-item-selected: parent.active;
+                accessible-enabled: root.enabled;
+                accessible-action-default => {
+                    if (root.interactive) {
+                        root.selected-index = idx;
+                        root.selected(idx);
+                    }
+                }
+
+                key-pressed(event) => {
+                    if (root.interactive && (event.text == " " || event.text == Key.Return)) {
+                        root.selected-index = idx;
+                        root.selected(idx);
+                        return accept;
+                    }
+                    return reject;
                 }
             }
 
             seg-touch := TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: root.enabled ? pointer : default;
+                enabled: root.interactive;
+                mouse-cursor: root.interactive ? pointer : default;
                 clicked => {
                     root.selected-index = idx;
                     root.selected(idx);
@@ -192,6 +251,7 @@ export component FluentTextInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder: "";
     in property <bool> enabled: true;
+    in property <bool> in-modal: false;
     in property <string> accessible-name: "";
     out property <bool> input-focused: input.has-focus;
 
@@ -202,6 +262,17 @@ export component FluentTextInput inherits Rectangle {
     public function focus-input() {
         input.focus();
     }
+
+    public function focus-and-select-all() {
+        input.focus();
+        input.select-all();
+    }
+
+    public function sync-text(value: string) {
+        input.text = value;
+    }
+
+    private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
 
     height: 32px;
     border-radius: Theme.radius-md;
@@ -232,7 +303,7 @@ export component FluentTextInput inherits Rectangle {
 
             input := TextInput {
                 text <=> root.text;
-                enabled: root.enabled;
+                enabled: root.interactive;
                 font-family: Theme.font-family;
                 font-size: Theme.font-body;
                 color: Theme.text;

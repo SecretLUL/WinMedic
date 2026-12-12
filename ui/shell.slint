@@ -15,19 +15,34 @@ component NavTab inherits Rectangle {
 
     height: 36px;
     border-radius: Theme.radius-md;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
     background: root.selected
         ? Theme.selected
         : (touch.has-hover ? Theme.hover : Colors.transparent);
 
     animate background { duration: Theme.anim-fast; }
 
-    accessible-role: tab;
-    accessible-label: root.shortcut != "" ? (root.label + " (" + root.shortcut + ")") : root.label;
-    accessible-item-selectable: true;
-    accessible-item-selected: root.selected;
-    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        enabled: !Theme.modal-open;
+        accessible-role: tab;
+        accessible-label: root.shortcut != "" ? (root.label + " (" + root.shortcut + ")") : root.label;
+        accessible-item-selectable: true;
+        accessible-item-selected: root.selected;
+        accessible-action-default => { root.clicked(); }
+
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
 
     touch := TouchArea {
+        enabled: !Theme.modal-open;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -203,8 +218,9 @@ export component TopNavigation inherits Rectangle {
     }
 }
 
-export component BannerStack inherits VerticalLayout {
+export component BannerStack inherits Rectangle {
     in property <BannerState> state;
+    in property <length> max-banner-height: 220px;
 
     callback restart-now();
     callback toggle-not-checked-details();
@@ -212,94 +228,117 @@ export component BannerStack inherits VerticalLayout {
     callback open-crash-report();
     callback dismiss-crash-offer();
 
+    private property <bool> any-visible: root.state.show-restart
+        || root.state.show-not-checked
+        || root.state.show-update
+        || root.state.show-crash;
+
     vertical-stretch: 0;
-    spacing: 0px;
+    height: root.any-visible ? Math.min(banners-col.preferred-height, root.max-banner-height) : 0px;
+    clip: true;
+    background: Colors.transparent;
 
-    // 1. Restart pending banner
-    if root.state.show-restart : FluentBanner {
-        tone: "caution";
-        title: root.state.restart-text;
-        detail: root.state.can-restart ? "" : "Available once the current operation finishes.";
-        primary-label: "Restart now";
-        primary-enabled: root.state.can-restart;
-        accessible-role: text;
-        accessible-label: root.state.restart-text;
-        primary-clicked => { root.restart-now(); }
-    }
+    ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: self.visible-width;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: banners-col.preferred-height > root.max-banner-height
+            ? ScrollBarPolicy.as-needed
+            : ScrollBarPolicy.always-off;
 
-    // 2. Partly not checked banner with scrollable collapsible module details
-    if root.state.show-not-checked : FluentBanner {
-        tone: "caution";
-        title: root.state.not-checked-summary;
-        primary-label: root.state.not-checked-single
-            ? ""
-            : (root.state.not-checked-expanded ? "Hide details" : "Show details");
-        accessible-role: text;
-        accessible-label: root.state.not-checked-summary;
-        primary-clicked => { root.toggle-not-checked-details(); }
+        banners-col := VerticalLayout {
+            width: 100%;
+            spacing: 0px;
 
-        if root.state.not-checked-expanded && !root.state.not-checked-single : Rectangle {
-            height: Math.min(details-content.preferred-height + 16px, 180px);
-            background: Theme.caution-bg;
-            clip: true;
+            // 1. Restart pending banner
+            if root.state.show-restart : FluentBanner {
+                tone: "caution";
+                title: root.state.restart-text;
+                detail: root.state.can-restart ? "" : "Available once the current operation finishes.";
+                primary-label: "Restart now";
+                primary-enabled: root.state.can-restart;
+                primary-clicked => { root.restart-now(); }
+            }
 
-            VerticalLayout {
-                padding-left: 16px;
-                padding-right: 16px;
-                padding-bottom: 10px;
-                spacing: 0px;
+            // 2. Partly not checked banner with scrollable collapsible module details
+            if root.state.show-not-checked : FluentBanner {
+                tone: "caution";
+                title: root.state.not-checked-summary;
+                primary-label: root.state.not-checked-single
+                    ? ""
+                    : (root.state.not-checked-expanded ? "Hide details" : "Show details");
+                primary-expandable: !root.state.not-checked-single;
+                primary-expanded: root.state.not-checked-expanded;
+                primary-clicked => { root.toggle-not-checked-details(); }
 
-                Rectangle {
-                    height: 1px;
-                    background: Theme.caution-border;
-                    opacity: 0.6;
-                }
+                if root.state.not-checked-expanded && !root.state.not-checked-single : Rectangle {
+                    height: Math.min(details-content.preferred-height + 14px, 116px);
+                    background: Theme.caution-bg;
+                    clip: true;
 
-                ScrollView {
-                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 8px;
+                        spacing: 0px;
 
-                    details-content := VerticalLayout {
-                        padding-top: 8px;
-                        padding-bottom: 4px;
-                        spacing: 6px;
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.caution-border;
+                            opacity: 0.6;
+                        }
 
-                        for group in root.state.not-checked-groups : Rectangle {
-                            border-radius: Theme.radius-sm;
-                            background: Theme.card;
-                            border-width: 1px;
-                            border-color: Theme.caution-border;
+                        ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.visible-width;
+                            horizontal-scrollbar-policy: always-off;
 
-                            HorizontalLayout {
-                                spacing: 0px;
+                            details-content := VerticalLayout {
+                                width: 100%;
+                                padding-top: 6px;
+                                padding-bottom: 4px;
+                                spacing: 5px;
 
-                                Rectangle {
-                                    width: 3px;
-                                    border-radius: 1.5px;
-                                    background: Theme.amber;
-                                }
+                                for group in root.state.not-checked-groups : Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.card;
+                                    border-width: 1px;
+                                    border-color: Theme.caution-border;
 
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    padding-top: 6px;
-                                    padding-bottom: 6px;
-                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 0px;
 
-                                    Text {
-                                        text: group.module-name;
-                                        font-family: Theme.font-family;
-                                        font-size: Theme.font-caption;
-                                        font-weight: 600;
-                                        color: Theme.text;
-                                    }
+                                        Rectangle {
+                                            width: 3px;
+                                            border-radius: 1.5px;
+                                            background: Theme.amber;
+                                        }
 
-                                    Text {
-                                        text: group.notes-text;
-                                        font-family: Theme.font-family;
-                                        font-size: Theme.font-caption;
-                                        color: Theme.muted;
-                                        wrap: word-wrap;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 5px;
+                                            padding-bottom: 5px;
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: group.module-name;
+                                                font-family: Theme.font-family;
+                                                font-size: Theme.font-caption;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                            }
+
+                                            Text {
+                                                text: group.notes-text;
+                                                font-family: Theme.font-family;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.muted;
+                                                wrap: word-wrap;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -307,59 +346,55 @@ export component BannerStack inherits VerticalLayout {
                     }
                 }
             }
-        }
-    }
 
-    // 3. Update available / downloading banner with rotating quote & Fluent progress
-    if root.state.show-update : FluentBanner {
-        tone: "info";
-        title: root.state.update-quote;
-        detail: root.state.update-line;
-        primary-label: root.state.is-updating ? "" : "Update now";
-        primary-shortcut: root.state.update-show-shortcut ? "U" : "";
-        accessible-role: text;
-        accessible-label: root.state.update-quote + " " + root.state.update-line;
-        primary-clicked => { root.update-now(); }
+            // 3. Update available / downloading banner with rotating quote & Fluent progress
+            if root.state.show-update : FluentBanner {
+                tone: "info";
+                title: root.state.update-quote;
+                detail: root.state.update-line;
+                primary-label: root.state.is-updating ? "" : "Update now";
+                primary-shortcut: root.state.update-show-shortcut ? "U" : "";
+                primary-clicked => { root.update-now(); }
 
-        if root.state.is-updating : HorizontalLayout {
-            padding-left: 16px;
-            padding-right: 16px;
-            padding-bottom: 10px;
-            spacing: 10px;
-            alignment: stretch;
+                if root.state.is-updating : HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+                    alignment: stretch;
 
-            FluentProgressBar {
-                horizontal-stretch: 1;
-                progress: root.state.update-fraction;
-                indeterminate: !root.state.update-has-fraction;
-                bar-height: 6px;
-                y: (parent.height - self.height) / 2;
+                    FluentProgressBar {
+                        horizontal-stretch: 1;
+                        progress: root.state.update-fraction;
+                        indeterminate: !root.state.update-has-fraction;
+                        bar-height: 6px;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    if root.state.update-has-fraction : Text {
+                        text: Math.round(Math.clamp(root.state.update-fraction, 0.0, 1.0) * 100) + "%";
+                        font-family: Theme.mono-family;
+                        font-size: Theme.font-caption;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        min-width: 34px;
+                        horizontal-alignment: right;
+                    }
+                }
             }
 
-            if root.state.update-has-fraction : Text {
-                text: Math.round(Math.clamp(root.state.update-fraction, 0.0, 1.0) * 100) + "%";
-                font-family: Theme.mono-family;
-                font-size: Theme.font-caption;
-                font-weight: 600;
-                color: Theme.accent;
-                vertical-alignment: center;
-                min-width: 34px;
-                horizontal-alignment: right;
+            // 4. Previous crash detected banner
+            if root.state.show-crash : FluentBanner {
+                tone: "subtle";
+                title: "WinMedic ran into an error of its own last time.";
+                detail: "Review the sanitized report before deciding whether to share it.";
+                primary-label: "Review & send";
+                secondary-label: "Dismiss";
+                primary-clicked => { root.open-crash-report(); }
+                secondary-clicked => { root.dismiss-crash-offer(); }
             }
         }
-    }
-
-    // 4. Previous crash detected banner
-    if root.state.show-crash : FluentBanner {
-        tone: "subtle";
-        title: "WinMedic ran into an error of its own last time.";
-        detail: "Review the sanitized report before deciding whether to share it.";
-        primary-label: "Review & send";
-        secondary-label: "Dismiss";
-        accessible-role: text;
-        accessible-label: "Previous crash detected. Review and send crash report, or dismiss.";
-        primary-clicked => { root.open-crash-report(); }
-        secondary-clicked => { root.dismiss-crash-offer(); }
     }
 }
 
@@ -417,6 +452,7 @@ export component StatusBar inherits Rectangle {
                     horizontal-stretch: 1;
                     accessible-role: text;
                     accessible-label: "Status: " + root.message;
+                    accessible-live-region: polite;
                 }
             }
 

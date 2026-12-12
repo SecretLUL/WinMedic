@@ -23,6 +23,10 @@ component SettingCard inherits FluentCard {
 
     card-padding: 14px;
     highlighted: root.item.selected;
+    accessible-role: list-item;
+    accessible-label: root.item.label + ", " + root.item.value-text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.item.selected;
 
     HorizontalLayout {
         alignment: space-between;

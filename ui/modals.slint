@@ -11,9 +11,10 @@ import {
     StatusPill,
 } from "components/mod.slint";
 
-// Helper component so the numeric text input automatically receives keyboard
-// focus when the SettingInput modal mounts.
+// Helper component so the numeric text input deterministically receives
+// keyboard focus and selects all existing text whenever SettingInput opens.
 component SettingInputDialog inherits FluentCard {
+    in property <bool> active: false;
     in property <string> title;
     in property <string> range-hint;
     in property <string> buffer;
@@ -24,8 +25,9 @@ component SettingInputDialog inherits FluentCard {
     callback cancel();
     callback focus-changed(bool);
 
-    init => {
-        field.focus-input();
+    public function focus-and-select-all(buf: string) {
+        field.sync-text(buf);
+        field.focus-and-select-all();
     }
 
     card-padding: 20px;
@@ -50,6 +52,8 @@ component SettingInputDialog inherits FluentCard {
     }
 
     field := FluentTextInput {
+        in-modal: true;
+        enabled: root.active;
         text: root.buffer;
         placeholder: "Enter a whole number";
         accessible-name: root.title;
@@ -75,6 +79,8 @@ component SettingInputDialog inherits FluentCard {
         alignment: end;
 
         FluentButton {
+            in-modal: true;
+            enabled: root.active;
             text: "Cancel";
             shortcut: "Esc";
             variant: "secondary";
@@ -82,6 +88,8 @@ component SettingInputDialog inherits FluentCard {
         }
 
         FluentButton {
+            in-modal: true;
+            enabled: root.active;
             text: "Save";
             shortcut: "Enter";
             variant: "primary";
@@ -114,13 +122,28 @@ export component ModalOverlay inherits Rectangle {
     callback setting-input-focus-changed(bool);
     callback help-close();
 
+    public function focus-modal() {
+        if (root.state.active-modal == 5) {
+            setting-dialog.focus-and-select-all(root.state.input-buffer);
+        } else {
+            modal-focus.focus();
+        }
+    }
+
     visible: root.state.active-modal != 0;
     background: Theme.scrim;
 
-    // Swallow background pointer events while any modal is active.
-    TouchArea {}
+    // Swallow background pointer and wheel events while any modal is active.
+    TouchArea {
+        scroll-event(_) => { accept }
+    }
 
-    HorizontalLayout {
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.state.active-modal != 0;
+
+        HorizontalLayout {
         x: 0px;
         y: 0px;
         width: 100%;
@@ -203,6 +226,7 @@ export component ModalOverlay inherits Rectangle {
                             alignment: end;
 
                             FluentButton {
+                                in-modal: true;
                                 text: root.state.dismiss-label;
                                 shortcut: "Esc";
                                 variant: "secondary";
@@ -210,6 +234,7 @@ export component ModalOverlay inherits Rectangle {
                             }
 
                             FluentButton {
+                                in-modal: true;
                                 text: root.state.confirm-label;
                                 shortcut: "Y";
                                 variant: root.state.confirm-is-danger ? "danger" : "primary";
@@ -301,6 +326,7 @@ export component ModalOverlay inherits Rectangle {
                     alignment: space-between;
 
                     FluentButton {
+                        in-modal: true;
                         text: "Close";
                         shortcut: "Esc";
                         variant: "subtle";
@@ -311,6 +337,7 @@ export component ModalOverlay inherits Rectangle {
                         spacing: 8px;
 
                         FluentButton {
+                            in-modal: true;
                             text: "Copy";
                             variant: "secondary";
                             accessible-label-override: "Copy crash report to clipboard";
@@ -318,12 +345,14 @@ export component ModalOverlay inherits Rectangle {
                         }
 
                         FluentButton {
+                            in-modal: true;
                             text: "Save to file";
                             variant: "secondary";
                             clicked => { root.crash-save(); }
                         }
 
                         FluentButton {
+                            in-modal: true;
                             text: "Open on GitHub";
                             variant: "primary";
                             clicked => { root.crash-send(); }
@@ -393,6 +422,7 @@ export component ModalOverlay inherits Rectangle {
                     alignment: end;
 
                     FluentButton {
+                        in-modal: true;
                         text: "Copy JSON";
                         variant: "secondary";
                         accessible-label-override: "Copy usage payload JSON";
@@ -400,6 +430,7 @@ export component ModalOverlay inherits Rectangle {
                     }
 
                     FluentButton {
+                        in-modal: true;
                         text: "Close";
                         shortcut: "Esc";
                         variant: "primary";
@@ -502,6 +533,7 @@ export component ModalOverlay inherits Rectangle {
                     alignment: start;
 
                     FluentButton {
+                        in-modal: true;
                         text: "Show exactly what is sent";
                         variant: "link";
                         clicked => { root.usage-preview-open(); }
@@ -521,6 +553,7 @@ export component ModalOverlay inherits Rectangle {
                         padding-bottom: 8px;
 
                         FluentCheckbox {
+                            in-modal: true;
                             checked: root.state.usage-consent-checked;
                             label: "Share anonymous usage data after scans and repairs";
                             toggled(checked) => { root.usage-consent-toggled(checked); }
@@ -545,6 +578,7 @@ export component ModalOverlay inherits Rectangle {
                     }
 
                     FluentButton {
+                        in-modal: true;
                         text: "Continue";
                         variant: "primary";
                         clicked => { root.usage-consent-continue(); }
@@ -552,18 +586,8 @@ export component ModalOverlay inherits Rectangle {
                 }
             }
 
-            // 5: Setting numeric input modal
-            if root.state.active-modal == 5 : SettingInputDialog {
-                width: Math.min(root.width - 48px, 440px);
-                title: root.state.input-title;
-                range-hint: root.state.input-range-hint;
-                buffer: root.state.input-buffer;
-                error: root.state.input-error;
-                changed-text(v) => { root.setting-input-changed(v); }
-                submit => { root.setting-input-submit(); }
-                cancel => { root.setting-input-cancel(); }
-                focus-changed(f) => { root.setting-input-focus-changed(f); }
-            }
+            // 5: Setting numeric input modal is hosted in its own visibility-gated
+            // layer below so `focus-modal()` can synchronously focus and select-all.
 
             // 6: Help / Keyboard shortcuts modal (NO Welcome / Introduction link)
             if root.state.active-modal == 6 : FluentCard {
@@ -664,10 +688,46 @@ export component ModalOverlay inherits Rectangle {
                     alignment: end;
 
                     FluentButton {
+                        in-modal: true;
                         text: "Close";
                         shortcut: "Esc";
                         variant: "secondary";
                         clicked => { root.help-close(); }
+                    }
+                }
+            }
+        }
+    }
+
+        // 5: Setting numeric input modal (permanently mounted in its own
+        // visibility-gated layer so focus-modal() can synchronously focus and
+        // select-all existing text right after Rust syncs ModalState).
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            visible: root.state.active-modal == 5;
+            background: Colors.transparent;
+
+            HorizontalLayout {
+                alignment: center;
+                padding: 24px;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    setting-dialog := SettingInputDialog {
+                        active: root.state.active-modal == 5;
+                        width: Math.min(root.width - 48px, 440px);
+                        title: root.state.input-title;
+                        range-hint: root.state.input-range-hint;
+                        buffer: root.state.input-buffer;
+                        error: root.state.input-error;
+                        changed-text(v) => { root.setting-input-changed(v); }
+                        submit => { root.setting-input-submit(); }
+                        cancel => { root.setting-input-cancel(); }
+                        focus-changed(f) => { root.setting-input-focus-changed(f); }
                     }
                 }
             }
