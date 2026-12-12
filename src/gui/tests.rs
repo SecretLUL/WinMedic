@@ -217,6 +217,30 @@ impl GuiHarness {
         event.repeat = repeat;
         self.window.invoke_key_pressed(event)
     }
+
+    /// Dispatch a real Slint `WindowEvent::KeyPressed` + `KeyReleased` pair
+    /// through `MainWindow`'s actual focus tree (not bypassing focus via
+    /// `invoke_key_pressed`).
+    pub fn dispatch_text(&self, text: &str) {
+        let s: slint::SharedString = text.into();
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: s.clone() });
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: s });
+        self.render();
+    }
+
+    pub fn dispatch_key(&self, key: SlintKey) {
+        let s = char::from(key).to_string();
+        self.dispatch_text(&s);
+    }
+
+    pub fn dispatch_shift_tab(&self) {
+        let backtab = char::from(SlintKey::Backtab).to_string();
+        self.dispatch_text(&backtab);
+    }
 }
 
 pub(super) fn distinct_pixel_colors(buffer: &[Rgb8Pixel]) -> usize {
@@ -2424,6 +2448,16 @@ fn runtime_close_guard_tick_logic_and_inert_seams() {
         h.app().status_message.as_deref(),
         Some("Usage report JSON copied to clipboard.")
     );
+    // Background callbacks are blocked while any modal is open (P0 #4 defense-in-depth).
+    h.window.invoke_open_log_folder();
+    assert_eq!(
+        h.app().status_message.as_deref(),
+        Some("Usage report JSON copied to clipboard.")
+    );
+    h.window.invoke_usage_preview_close();
+    h.window.invoke_crash_close();
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
     h.window.invoke_open_log_folder();
     assert!(
         h.app()
@@ -2466,21 +2500,418 @@ fn runtime_close_guard_tick_logic_and_inert_seams() {
     }
 }
 
-/// Verify whether real Slint `WindowEvent::KeyPressed` dispatched to the window
-/// reaches `MainWindow::on_key_pressed` (checks FocusScope initialization).
+/// Verify real Slint `WindowEvent::KeyPressed` dispatched to the window
+/// reaches `MainWindow`'s root `FocusScope` immediately on startup.
 #[test]
 fn window_dispatched_key_events_reach_root_focus_scope() {
     let h = GuiHarness::new(scanned_app());
     h.render();
-    let f7_text: slint::SharedString = char::from(SlintKey::F7).to_string().into();
-    h.window.window().dispatch_event(WindowEvent::KeyPressed {
-        text: f7_text.clone(),
-    });
-    h.window
-        .window()
-        .dispatch_event(WindowEvent::KeyReleased { text: f7_text });
-    // Note: if MainWindow's root FocusScope lacks `init => { self.focus(); }`,
-    // this documents whether real OS key presses reach root.key-pressed before
-    // the user clicks inside the window.
-    let _ = h.app().config.advanced_mode;
+    assert!(h.app().config.advanced_mode);
+    h.dispatch_key(SlintKey::F7);
+    assert!(
+        !h.app().config.advanced_mode,
+        "F7 dispatched via WindowEvent must reach root FocusScope and toggle mode"
+    );
+}
+
+#[test]
+fn p0_setting_input_keyboard_edit_escape_and_return_focus_recovery() {
+    let mut app = fresh_app();
+    app.active_tab = TAB_SETTINGS;
+    app.open_settings_page(SettingsPage::Scans);
+    app.select_setting(SettingId::TempCleanThresholdMb);
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(h.app().config.temp_clean_threshold_mb, 500);
+
+    // 1. Enter opens SettingInput with existing "500" selected; Backspace clears it.
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_SETTING_INPUT
+    );
+    assert!(
+        h.window.get_text_input_focused(),
+        "SettingInput must focus its TextInput on open"
+    );
+    h.dispatch_key(SlintKey::Backspace);
+    assert_eq!(
+        h.app()
+            .overlays
+            .setting_input
+            .as_ref()
+            .map(|i| i.buffer.as_str()),
+        Some(""),
+        "Backspace immediately after opening SettingInput must clear selected text"
+    );
+
+    // 2. Typing "250" produces "250" (never prepends to "500").
+    h.dispatch_text("2");
+    h.dispatch_text("5");
+    h.dispatch_text("0");
+    assert_eq!(
+        h.app()
+            .overlays
+            .setting_input
+            .as_ref()
+            .map(|i| i.buffer.as_str()),
+        Some("250")
+    );
+
+    // 3. Esc while focused closes SettingInput without saving and restores root focus.
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+    assert!(!h.window.get_text_input_focused());
+    assert_eq!(h.app().config.temp_clean_threshold_mb, 500);
+
+    // 4. Subsequent `?` immediately opens Help (focus was not orphaned).
+    h.dispatch_text("?");
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_HELP);
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // 5. Re-open SettingInput, type directly over selected "500", submit with Return,
+    //    and verify `?` works immediately afterwards.
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_SETTING_INPUT
+    );
+    h.dispatch_text("2");
+    h.dispatch_text("5");
+    h.dispatch_text("0");
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+    assert!(!h.window.get_text_input_focused());
+    assert_eq!(h.app().config.temp_clean_threshold_mb, 250);
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help immediately after submitting SettingInput"
+    );
+}
+
+#[test]
+fn p0_f7_from_focused_search_input_resets_focus_and_preserves_shortcuts() {
+    let h = GuiHarness::sized(scanned_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+
+    h.dispatch_text("/");
+    assert!(
+        h.window.get_text_input_focused(),
+        "/ must focus search input"
+    );
+    h.dispatch_text("d");
+    assert_eq!(h.app().search_query, "d");
+
+    h.dispatch_key(SlintKey::F7);
+    assert!(!h.app().config.advanced_mode, "F7 must switch to Easy Mode");
+    assert!(
+        !h.window.get_text_input_focused(),
+        "switching mode must reset text_input_focused"
+    );
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help immediately after F7 from focused search input"
+    );
+}
+
+#[test]
+fn p0_easy_view_stage_transitions_preserve_keyboard_shortcuts() {
+    let h = GuiHarness::sized(easy_fresh_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(h.window.get_easy().stage, 0);
+
+    // Focus a control inside EasyView via Tab, then swap EasyView stage 0 -> 1.
+    for _ in 0..4 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    h.app_mut().scan.is_scanning = true;
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_easy().stage, 1);
+
+    // Shortcuts must still work after the old stage's button was destroyed.
+    h.dispatch_text("?");
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_HELP);
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Transition to result stage (3) and verify F7 still switches to Advanced mode.
+    h.app_mut().scan.is_scanning = false;
+    h.app_mut()
+        .issues
+        .push(issue("n1", "DNS issue", Severity::Warning));
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_easy().stage, 3);
+
+    h.dispatch_key(SlintKey::F7);
+    assert!(h.app().config.advanced_mode);
+}
+
+#[test]
+fn p0_modal_traps_tab_focus_and_blocks_background_actions() {
+    // 1. With UsageConsent open on Easy Mode, Tab + Space/Return NEVER triggers background scan.
+    let mut app = easy_fresh_app();
+    app.open_usage_question();
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_USAGE_CONSENT
+    );
+    assert!(h.window.global::<Theme>().get_modal_open());
+
+    // Direct background callback attempts while modal is open are ignored.
+    h.window.invoke_start_scan();
+    h.window.invoke_toggle_advanced_mode();
+    assert!(!h.app().scan.is_scanning);
+    assert!(!h.app().config.advanced_mode);
+
+    // Tabbing across controls stays inside the modal; background scan never starts.
+    for _ in 0..10 {
+        h.dispatch_key(SlintKey::Tab);
+        assert!(
+            !h.window.get_text_input_focused(),
+            "Tab inside UsageConsent must never focus background inputs"
+        );
+    }
+    assert!(!h.app().scan.is_scanning);
+    assert!(!h.app().config.advanced_mode);
+
+    // Esc declines cleanly with share_usage_data = false.
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+    assert!(!h.window.global::<Theme>().get_modal_open());
+    assert!(!h.app().config.share_usage_data);
+
+    // 2. With Help open over Advanced findings, Shift+Tab NEVER reaches background search-input.
+    let mut adv = scanned_app();
+    adv.overlays.show_help = true;
+    let h2 = GuiHarness::sized(adv, MIN_WIDTH, MIN_HEIGHT);
+    h2.render();
+    for _ in 0..12 {
+        h2.dispatch_shift_tab();
+        assert!(
+            !h2.window.get_text_input_focused(),
+            "Shift+Tab inside Help modal must never focus background search input"
+        );
+    }
+    h2.dispatch_key(SlintKey::Escape);
+    assert_eq!(h2.window.get_modals().active_modal, modals::MODAL_NONE);
+}
+
+#[test]
+fn p1_clear_filters_syncs_visible_search_text_input() {
+    let h = GuiHarness::sized(scanned_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+
+    h.dispatch_text("/");
+    h.dispatch_text("a");
+    h.dispatch_text("b");
+    h.dispatch_text("c");
+    assert_eq!(h.app().search_query, "abc");
+
+    // External clear (e.g. Clear button or 'x') must reset TextInput's visible text too.
+    h.window.invoke_clear_filters();
+    h.render();
+    assert_eq!(h.app().search_query, "");
+
+    // Typing 'z' while still focused must yield "z", never stale "abcz".
+    h.dispatch_text("z");
+    assert_eq!(
+        h.app().search_query,
+        "z",
+        "TextInput must reset its internal text when search_query is cleared externally"
+    );
+
+    // Blurring, clearing via 'x' shortcut, re-focusing via '/', and typing 'q' must yield "q".
+    h.dispatch_key(SlintKey::Escape);
+    h.dispatch_text("x");
+    assert_eq!(h.app().search_query, "");
+    h.dispatch_text("/");
+    h.dispatch_text("q");
+    assert_eq!(h.app().search_query, "q");
+}
+
+#[test]
+fn p1_escape_in_search_input_blurs_to_root_for_shortcuts() {
+    let mut app = scanned_app();
+    app.severity_filter = Some(Severity::Critical);
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+
+    h.dispatch_text("/");
+    assert!(h.window.get_text_input_focused());
+
+    // First Esc blurs search input without clearing severity_filter.
+    h.dispatch_key(SlintKey::Escape);
+    assert!(
+        !h.window.get_text_input_focused(),
+        "Esc inside search input must blur back to root"
+    );
+    assert_eq!(
+        h.app().severity_filter,
+        Some(Severity::Critical),
+        "Esc blurring search must not simultaneously clear severity_filter"
+    );
+
+    // Shortcuts work immediately after Esc blurred search.
+    h.dispatch_text("?");
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_HELP);
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Second Esc while unfocused clears severity_filter.
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.app().severity_filter, None);
+}
+
+#[test]
+fn p1_tab_focusing_a_button_does_not_disable_shortcuts() {
+    let h = GuiHarness::sized(scanned_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+
+    // Tab onto a FluentButton / NavTab / SeverityPill.
+    for _ in 0..5 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    assert!(!h.window.get_text_input_focused());
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must still open Help when a FluentButton has keyboard focus"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    h.dispatch_key(SlintKey::F7);
+    assert!(
+        !h.app().config.advanced_mode,
+        "F7 must still switch mode when a FluentButton has keyboard focus"
+    );
+}
+
+#[test]
+fn p1_cjk_content_switches_windows_font_family_dynamically() {
+    assert!(!motion::contains_cjk_ideographs("Systemprüfung ÄÖÜäöüß"));
+    assert!(motion::contains_cjk_ideographs("中文测试"));
+    assert!(motion::contains_cjk_ideographs("日本語テスト"));
+
+    let mut latin = fresh_app();
+    latin.status_message = Some("Prüfung abgeschlossen (ÄÖÜäöüß)".into());
+    let h_latin = GuiHarness::new(latin);
+    assert_eq!(
+        h_latin.window.global::<Theme>().get_font_family().as_str(),
+        motion::preferred_ui_font()
+    );
+    if motion::preferred_ui_font() == "Segoe UI" {
+        assert_eq!(
+            h_latin.window.global::<Theme>().get_mono_family().as_str(),
+            "Consolas"
+        );
+    }
+
+    let mut cjk = fresh_app();
+    cjk.status_message = Some("中文测试 / 日本語テスト".into());
+    let h_cjk = GuiHarness::new(cjk);
+    let font = h_cjk.window.global::<Theme>().get_font_family();
+    let mono = h_cjk.window.global::<Theme>().get_mono_family();
+    if motion::preferred_ui_font() == "Segoe UI" {
+        assert_eq!(font.as_str(), "Microsoft YaHei UI");
+        assert_eq!(mono.as_str(), "Microsoft YaHei UI");
+    } else {
+        assert_eq!(font.as_str(), motion::preferred_ui_font());
+    }
+}
+
+#[test]
+fn p1_busy_status_bar_never_shows_stale_ready() {
+    let mut scanning = easy_fresh_app();
+    scanning.scan.is_scanning = true;
+    scanning.scan.overall_progress = 72;
+    let h = GuiHarness::new(scanning);
+    assert_eq!(h.window.get_status_message().as_str(), "Scanning... 72%");
+
+    let mut repairing = easy_scanned_app();
+    repairing.repair.is_fixing = true;
+    repairing.repair.total_to_fix = 3;
+    repairing.repair.fixed_count = 1;
+    repairing.repair.failed_count = 0;
+    repairing.status_message = Some("Ready".into());
+    let h2 = GuiHarness::new(repairing);
+    assert_eq!(
+        h2.window.get_status_message().as_str(),
+        "Repairing... 1 of 3 done"
+    );
+
+    let mut dry = easy_scanned_app();
+    dry.repair.is_fixing = true;
+    dry.dry_run = true;
+    let h3 = GuiHarness::new(dry);
+    assert_eq!(
+        h3.window.get_status_message().as_str(),
+        "Simulating repairs..."
+    );
+
+    let mut restoring = fresh_app();
+    restoring.safety.is_restoring = true;
+    let h4 = GuiHarness::new(restoring);
+    assert_eq!(
+        h4.window.get_status_message().as_str(),
+        "Restoring registry backup..."
+    );
+}
+
+#[test]
+fn easy_scanning_single_module_does_not_duplicate_checking_prefix() {
+    let mut app = easy_fresh_app();
+    app.scan.is_scanning = true;
+    app.scan.overall_progress = 72;
+    for m in &mut app.scan.module_progress_list {
+        m.is_done = true;
+    }
+    if let Some(m) = app.scan.module_progress_list.first_mut() {
+        m.is_done = false;
+        m.step = "Checking Windows component store (DISM)".into();
+    }
+    let h = GuiHarness::new(app);
+    let note = h.window.get_easy().progress_note;
+    assert_eq!(
+        note.matches("Checking ").count(),
+        1,
+        "expected a single 'Checking ' prefix in progress_note, got: {note}"
+    );
+    assert!(note.contains("Windows component store (DISM)"));
+}
+
+#[test]
+fn the_quotes_take_turns() {
+    use std::hash::RandomState;
+    let order = bridge::shuffled(&RandomState::new());
+    let mut sorted = order;
+    sorted.sort_unstable();
+    let expected: [usize; bridge::UPDATE_QUOTES.len()] = std::array::from_fn(|i| i);
+    assert_eq!(
+        sorted, expected,
+        "every update quote must appear exactly once per cycle"
+    );
+}
+
+#[test]
+fn minimized_window_closes_when_should_quit_is_set_in_logic() {
+    let mut app = fresh_app();
+    app.should_quit = true;
+    let mut rt = WinMedicRuntime::from_app(app, taskbar::Taskbar::inert());
+    rt.tick_logic();
+    assert!(rt.app.should_quit);
+    assert_eq!(rt.handle_close_request(), CloseRequestResponse::HideWindow);
 }
