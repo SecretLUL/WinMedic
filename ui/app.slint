@@ -1,0 +1,288 @@
+import { Theme } from "theme.slint";
+import {
+    ArchivedRow,
+    AuditRow,
+    BackupRow,
+    BannerState,
+    EasyState,
+    FindingDetail,
+    FindingItem,
+    FindingsState,
+    HomeState,
+    LogLine,
+    ModalState,
+    ModuleCheckItem,
+    ModuleFilterOption,
+    NotCheckedGroup,
+    SettingRow,
+    SettingsState,
+    ShortcutRow,
+} from "types.slint";
+import { TopNavigation, BannerStack, StatusBar } from "shell.slint";
+import { EasyView } from "views/easy.slint";
+import { HomeView } from "views/home.slint";
+import { SettingsView } from "views/settings.slint";
+import { ModalOverlay } from "modals.slint";
+
+export {
+    Theme,
+    ArchivedRow,
+    AuditRow,
+    BackupRow,
+    BannerState,
+    EasyState,
+    FindingDetail,
+    FindingItem,
+    FindingsState,
+    HomeState,
+    LogLine,
+    ModalState,
+    ModuleCheckItem,
+    ModuleFilterOption,
+    NotCheckedGroup,
+    SettingRow,
+    SettingsState,
+    ShortcutRow,
+}
+
+export component MainWindow inherits Window {
+    title: "WinMedic";
+    icon: @image-url("../assets/logo.png");
+    min-width: 960px;
+    min-height: 640px;
+    preferred-width: 960px;
+    preferred-height: 640px;
+    background: Theme.canvas;
+    default-font-family: Theme.font-family;
+    forward-focus: root-focus;
+
+    // Top-level navigation & shell state
+    in property <int> active-tab: 0;
+    in property <bool> advanced-mode: false;
+    in property <bool> is-busy: false;
+    in property <string> status-message: "Ready";
+    in property <string> version-text: "WinMedic 0.19.0";
+    in-out property <bool> text-input-focused: false;
+    in-out property <length> scan-log-scroll-y: 0px;
+    in-out property <length> repair-log-scroll-y: 0px;
+
+    // Domain view states
+    in property <BannerState> banners;
+    in property <EasyState> easy;
+    in property <HomeState> home;
+    in property <FindingsState> findings;
+    in property <SettingsState> settings;
+    in property <ModalState> modals;
+
+    // Keyboard shortcut dispatch (forwarded to Rust gui::keys)
+    callback key-pressed(KeyEvent) -> EventResult;
+
+    // Navigation & Shell callbacks
+    callback select-tab(int);
+    callback toggle-advanced-mode();
+    callback export-report();
+    callback open-help();
+    callback restart-now();
+    callback toggle-not-checked-details();
+    callback update-now();
+    callback open-crash-report();
+    callback dismiss-crash-offer();
+
+    // Scan / Repair / Log callbacks
+    callback start-scan();
+    callback start-repairs();
+    callback cancel-operation();
+    callback toggle-dry-run();
+    callback toggle-log-open();
+    callback select-log-kind(int);
+
+    // Findings callbacks
+    callback search-changed(string);
+    callback toggle-severity-filter(int);
+    callback select-module-filter(int);
+    callback clear-filters();
+    callback select-all();
+    callback select-none();
+    callback select-row(int);
+    callback toggle-issue(int, int);
+    callback archive-issue(int);
+
+    // Settings callbacks
+    callback select-settings-page(int);
+    callback set-theme(int);
+    callback toggle-setting(int);
+    callback edit-setting(int);
+    callback open-usage-preview();
+    callback select-backup(int);
+    callback restore-backup();
+    callback refresh-restore-points();
+    callback show-archived-again(string);
+    callback request-remove();
+    callback open-log-folder();
+
+    // Modal callbacks
+    callback confirm-accept();
+    callback confirm-dismiss();
+    callback crash-send();
+    callback crash-save();
+    callback crash-close();
+    callback crash-copy();
+    callback usage-preview-close();
+    callback usage-preview-copy();
+    callback usage-consent-toggled(bool);
+    callback usage-consent-continue();
+    callback setting-input-changed(string);
+    callback setting-input-submit();
+    callback setting-input-cancel();
+    callback help-close();
+
+    // Imperative focus helpers called by bridge.rs whenever view/stage/modal
+    // transitions destroy or hide a previously focused widget.
+    public function focus-root() {
+        root.text-input-focused = false;
+        root-focus.focus();
+    }
+
+    public function focus-modal() {
+        root.text-input-focused = false;
+        modal-overlay.focus-modal();
+    }
+
+    // Root keyboard scope wrapping BOTH main content and ModalOverlay so keys
+    // pressed inside modals (including Esc while SettingInput TextInput has
+    // focus) always bubble up to root.key-pressed.
+    root-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        init => {
+            self.focus();
+        }
+
+        key-pressed(event) => {
+            root.key-pressed(event)
+        }
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            TopNavigation {
+                vertical-stretch: 0;
+                active-tab: root.active-tab;
+                advanced-mode: root.advanced-mode;
+                is-busy: root.is-busy;
+                select-tab(tab) => { root.select-tab(tab); }
+                toggle-advanced-mode => { root.toggle-advanced-mode(); }
+                export-report => { root.export-report(); }
+                open-help => { root.open-help(); }
+            }
+
+            BannerStack {
+                vertical-stretch: 0;
+                max-banner-height: Math.clamp(root.height * 0.30, 140px, 220px);
+                state: root.banners;
+                restart-now => { root.restart-now(); }
+                toggle-not-checked-details => { root.toggle-not-checked-details(); }
+                update-now => { root.update-now(); }
+                open-crash-report => { root.open-crash-report(); }
+                dismiss-crash-offer => { root.dismiss-crash-offer(); }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.canvas;
+                clip: true;
+
+                if root.active-tab == 0 && !root.advanced-mode : EasyView {
+                    width: 100%;
+                    height: 100%;
+                    state: root.easy;
+                    start-scan => { root.start-scan(); }
+                    start-repairs => { root.start-repairs(); }
+                    cancel-operation => { root.cancel-operation(); }
+                    restart-now => { root.restart-now(); }
+                    turn-off-dry-run => { root.toggle-dry-run(); }
+                    switch-to-advanced => { root.toggle-advanced-mode(); }
+                }
+
+                if root.active-tab == 0 && root.advanced-mode : HomeView {
+                    width: 100%;
+                    height: 100%;
+                    state: root.home;
+                    findings: root.findings;
+                    scan-log-scroll-y <=> root.scan-log-scroll-y;
+                    repair-log-scroll-y <=> root.repair-log-scroll-y;
+                    start-scan => { root.start-scan(); }
+                    start-repairs => { root.start-repairs(); }
+                    cancel-operation => { root.cancel-operation(); }
+                    toggle-dry-run => { root.toggle-dry-run(); }
+                    toggle-log-open => { root.toggle-log-open(); }
+                    select-log-kind(k) => { root.select-log-kind(k); }
+                    search-changed(v) => { root.search-changed(v); }
+                    search-focus-changed(f) => { root.text-input-focused = f; }
+                    blur-search => { root.focus-root(); }
+                    toggle-severity-filter(s) => { root.toggle-severity-filter(s); }
+                    select-module-filter(i) => { root.select-module-filter(i); }
+                    clear-filters => { root.clear-filters(); }
+                    select-all => { root.select-all(); }
+                    select-none => { root.select-none(); }
+                    select-row(p) => { root.select-row(p); }
+                    toggle-issue(p, i) => { root.toggle-issue(p, i); }
+                    archive-issue(i) => { root.archive-issue(i); }
+                }
+
+                if root.active-tab == 1 : SettingsView {
+                    width: 100%;
+                    height: 100%;
+                    state: root.settings;
+                    select-page(p) => { root.select-settings-page(p); }
+                    set-theme(t) => { root.set-theme(t); }
+                    toggle-setting(id) => { root.toggle-setting(id); }
+                    edit-setting(id) => { root.edit-setting(id); }
+                    open-usage-preview => { root.open-usage-preview(); }
+                    select-backup(p) => { root.select-backup(p); }
+                    restore-backup => { root.restore-backup(); }
+                    refresh-restore-points => { root.refresh-restore-points(); }
+                    show-archived-again(id) => { root.show-archived-again(id); }
+                    request-remove => { root.request-remove(); }
+                    open-log-folder => { root.open-log-folder(); }
+                }
+            }
+
+            StatusBar {
+                message: root.status-message;
+                version-text: root.version-text;
+                is-busy: root.is-busy;
+                mode-text: root.advanced-mode ? "Advanced mode" : "Easy mode";
+            }
+        }
+
+        // Stacked modal overlays above everything, inside root-focus so Esc
+        // and shortcut keys bubble reliably from any focused modal control.
+        modal-overlay := ModalOverlay {
+            width: 100%;
+            height: 100%;
+            state: root.modals;
+            confirm-accept => { root.confirm-accept(); }
+            confirm-dismiss => { root.confirm-dismiss(); }
+            crash-send => { root.crash-send(); }
+            crash-save => { root.crash-save(); }
+            crash-close => { root.crash-close(); }
+            crash-copy => { root.crash-copy(); }
+            usage-preview-open => { root.open-usage-preview(); }
+            usage-preview-close => { root.usage-preview-close(); }
+            usage-preview-copy => { root.usage-preview-copy(); }
+            usage-consent-toggled(c) => { root.usage-consent-toggled(c); }
+            usage-consent-continue => { root.usage-consent-continue(); }
+            setting-input-changed(v) => { root.setting-input-changed(v); }
+            setting-input-submit => { root.setting-input-submit(); }
+            setting-input-cancel => { root.setting-input-cancel(); }
+            setting-input-focus-changed(f) => { root.text-input-focused = f; }
+            help-close => { root.help-close(); }
+        }
+    }
+}

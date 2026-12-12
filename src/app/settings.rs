@@ -1,6 +1,6 @@
 use super::BackgroundEvent;
 use super::state::{App, SafetyFocus, SettingInput};
-use crate::config::{AppConfig, SettingId};
+use crate::config::{AppConfig, SettingId, ThemePreference};
 use crate::utils::background_task::helper_schedule;
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ impl SettingsPage {
             Self::Undo => "Take back what a repair changed.",
             Self::Scans => "What a scan reports, and when it runs.",
             Self::Logs => "What WinMedic did on this PC.",
-            Self::General => "Updates, and removing WinMedic.",
+            Self::General => "Appearance, updates, and removing WinMedic.",
         }
     }
 
@@ -192,14 +192,14 @@ impl App {
         self.select_setting(order[(at + by) % order.len()]);
     }
 
-    /// Usage data is switched on by the question's Yes and by nothing
+    /// Usage data is switched on by confirming the consent modal and by nothing
     /// else, so that whoever agrees has read where it goes. Switching it on
-    /// here opens that page; switching it off needs no page.
+    /// here opens that modal; switching it off needs no modal.
     fn asks_before_sharing(&mut self) -> bool {
         let asks =
             self.selected_setting() == SettingId::ShareUsageData && !self.config.share_usage_data;
         if asks && self.offers_usage_data() {
-            self.usage.question = true;
+            self.open_usage_question();
         }
         asks
     }
@@ -207,10 +207,29 @@ impl App {
     /// One line under a page's title: what the page is for.
     pub fn settings_summary(&self, page: SettingsPage) -> &'static str {
         if page == SettingsPage::General && self.offers_usage_data() {
-            "Updates, usage data, and removing WinMedic."
+            "Appearance, updates, usage data, and removing WinMedic."
         } else {
             page.summary()
         }
+    }
+
+    /// Change the color theme preference (`System`, `Light`, `Dark`) and
+    /// persist it when config persistence is enabled.
+    pub fn set_theme_preference(&mut self, preference: ThemePreference) {
+        if self.config.theme == preference {
+            return;
+        }
+        self.config.theme = preference;
+        let label = preference.label();
+        let unsaved = if self.system_actions.persist_config {
+            self.config.save().err()
+        } else {
+            None
+        };
+        self.status_message = Some(match unsaved {
+            None => format!("Theme set to {label}."),
+            Some(e) => format!("Theme set to {label}. The choice could not be saved: {e}"),
+        });
     }
 
     pub fn toggle_current_setting(&mut self) {

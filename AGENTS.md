@@ -31,7 +31,7 @@ effects:
   files outside a temp directory.
 - Side effects stay behind inert-by-default seams (`SystemActions`,
   `RestorePointService`, `AuditLogger`, `CommandRunner`, `CleanerPaths`). Only
-  `src/main.rs` and `WinMedicApp::new` (`src/gui/mod.rs` via
+  `src/main.rs` and `gui::run_native` (`src/gui/mod.rs` via
   `App::enable_real_system_actions`) enable real implementations.
 - Real test subprocesses must be harmless and windowless (e.g. `ping 127.0.0.1`).
 - Always enforce test timeouts. On Windows, never use `timeout 400 ...`

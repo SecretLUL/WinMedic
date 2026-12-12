@@ -1,0 +1,32 @@
+import { Theme } from "../theme.slint";
+
+export component FluentCard inherits Rectangle {
+    in property <length> card-padding: 16px;
+    in property <bool> highlighted: false;
+
+    background: root.highlighted ? Theme.selected : Theme.card;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: root.highlighted ? Theme.accent : Theme.border;
+
+    animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
+
+    VerticalLayout {
+        padding: root.card-padding;
+        spacing: 8px;
+        @children
+    }
+}
+
+export component FluentSectionHeader inherits Text {
+    font-family: Theme.font-family;
+    font-size: Theme.font-subtitle;
+    font-weight: 600;
+    color: Theme.text;
+}
+
+export component FluentDivider inherits Rectangle {
+    height: 1px;
+    background: Theme.border;
+}

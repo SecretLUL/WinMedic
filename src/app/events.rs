@@ -1,8 +1,8 @@
 //! Draining the scan, repair and background channels into application state.
 //!
-//! Called once per frame from the front end, out of `eframe::App::logic` —
-//! which runs even while the window is hidden, so a scan does not appear to
-//! stall when it is minimised. Everything here is non-blocking: `try_recv`
+//! Called on each adaptive timer tick from the front end (`gui::WinMedicRuntime::tick_logic`) —
+//! which keeps running even while the window is minimized, so a scan does not
+//! appear to stall when it is minimised. Everything here is non-blocking: `try_recv`
 //! until empty, never awaiting, so a slow producer cannot stall rendering.
 
 use super::archive::split as split_archived;
