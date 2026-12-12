@@ -3226,7 +3226,11 @@ fn copy_for_ai_and_scan_diff_project_cleanly_in_easy_and_advanced_modes() {
     );
     let open_advice =
         issue("crash_gpu_tdr_resets", "GPU TDR resets", Severity::Warning).with_advice_only();
-    let curr = ScanSnapshot::from_issues_at(&[open_advice.clone()], 85, "2026-12-12 10:00:00");
+    let curr = ScanSnapshot::from_issues_at(
+        std::slice::from_ref(&open_advice),
+        85,
+        "2026-12-12 10:00:00",
+    );
     let diff = prev.diff_against(&curr);
 
     // Easy mode with remaining advice-only finding + diff.
