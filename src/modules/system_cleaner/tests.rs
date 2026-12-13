@@ -1239,6 +1239,183 @@ async fn a_cleanup_that_ends_with_a_restart_pending_is_a_repair() {
     );
 }
 
+#[tokio::test]
+async fn cleanup_3010_with_unchanged_remaining_packages_is_changed_and_clears_note() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("AnalyzeComponentStore", store_with_reclaimable(3));
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::with_output(3010, "The operation completed successfully.\r\n", ""),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::with_output(3010, "Number of Reclaimable Packages : 3\n", ""),
+    );
+
+    let td = TempDir::new("winsxs_3010_unchanged");
+    let paths = CleanerPaths::rooted_at(td.path());
+    let data_dir = paths.data_dir.as_ref().unwrap();
+    let note_file = data_dir.join(WINSXS_PACKAGES_LEFT_FILE);
+    let cache_file = data_dir.join(WINSXS_ANALYSIS_CACHE_FILE);
+
+    let module = sandboxed(&td, Arc::new(mock))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module.scan(None).await.unwrap();
+
+    // Seed a pre-existing note after scan to verify repair clears it on 3010.
+    paths.remember_packages_left(Some(9));
+    assert!(note_file.exists());
+
+    match module.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::Changed(msg) => {
+            assert!(msg.contains("3 reclaimable package(s)"), "{msg}");
+            assert!(
+                msg.ends_with("Restart Windows to finish it."),
+                "must include restart note: {msg}"
+            );
+            assert!(
+                !msg.contains("different number"),
+                "must not claim suppression when note is cleared: {msg}"
+            );
+        }
+        other => panic!("3010 cleanup must be Repaired::Changed, got {other:?}"),
+    }
+    assert!(
+        !note_file.exists(),
+        "winsxs_packages_left.txt must be cleared when cleanup exits 3010"
+    );
+    assert_eq!(paths.packages_left_by_last_cleanup(), None);
+    assert!(
+        !cache_file.exists(),
+        "3010 cleanup must not populate winsxs_analysis_cache.json"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_3010_with_decreased_remaining_packages_includes_restart_note_and_clears_note() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("AnalyzeComponentStore", store_with_reclaimable(5));
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::with_output(3010, "The operation completed successfully.\r\n", ""),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 2\n"),
+    );
+
+    let td = TempDir::new("winsxs_3010_decreased");
+    let paths = CleanerPaths::rooted_at(td.path());
+    let data_dir = paths.data_dir.as_ref().unwrap();
+    let note_file = data_dir.join(WINSXS_PACKAGES_LEFT_FILE);
+    let cache_file = data_dir.join(WINSXS_ANALYSIS_CACHE_FILE);
+
+    let module = sandboxed(&td, Arc::new(mock))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module.scan(None).await.unwrap();
+
+    paths.remember_packages_left(Some(7));
+    assert!(note_file.exists());
+
+    match module.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::Changed(msg) => {
+            assert!(msg.contains("2 reclaimable package(s)"), "{msg}");
+            assert!(
+                msg.ends_with("Restart Windows to finish it."),
+                "must include restart note: {msg}"
+            );
+        }
+        other => panic!("expected Repaired::Changed, got {other:?}"),
+    }
+    assert!(
+        !note_file.exists(),
+        "winsxs_packages_left.txt must be cleared on 3010 cleanup"
+    );
+    assert_eq!(paths.packages_left_by_last_cleanup(), None);
+    assert!(!cache_file.exists());
+}
+
+#[tokio::test]
+async fn verification_3010_with_remaining_packages_clears_note_and_skips_cache() {
+    // 1. Verification returns 3010 with unchanged count -> NothingToRemove, note cleared.
+    let mock = MockCommandRunner::new();
+    mock.add_response("AnalyzeComponentStore", store_with_reclaimable(4));
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::with_output(3010, "Number of Reclaimable Packages : 4\n", ""),
+    );
+
+    let td = TempDir::new("winsxs_verify_3010_unchanged");
+    let paths = CleanerPaths::rooted_at(td.path());
+    let data_dir = paths.data_dir.as_ref().unwrap();
+    let note_file = data_dir.join(WINSXS_PACKAGES_LEFT_FILE);
+    let cache_file = data_dir.join(WINSXS_ANALYSIS_CACHE_FILE);
+
+    let module = sandboxed(&td, Arc::new(mock))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module.scan(None).await.unwrap();
+
+    paths.remember_packages_left(Some(6));
+    assert!(note_file.exists());
+
+    match module.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::NothingToRemove(msg) => {
+            assert!(msg.contains("4 reclaimable package(s)"), "{msg}");
+            assert!(!msg.contains("different number"), "{msg}");
+        }
+        other => panic!("expected Repaired::NothingToRemove, got {other:?}"),
+    }
+    assert!(!note_file.exists());
+    assert_eq!(paths.packages_left_by_last_cleanup(), None);
+    assert!(!cache_file.exists());
+
+    // 2. Verification returns 3010 with decreased count -> Changed, note cleared.
+    let mock2 = MockCommandRunner::new();
+    mock2.add_response("AnalyzeComponentStore", store_with_reclaimable(5));
+    mock2.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock2.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::with_output(3010, "Number of Reclaimable Packages : 2\n", ""),
+    );
+
+    let td2 = TempDir::new("winsxs_verify_3010_decreased");
+    let paths2 = CleanerPaths::rooted_at(td2.path());
+    let data_dir2 = paths2.data_dir.as_ref().unwrap();
+    let note_file2 = data_dir2.join(WINSXS_PACKAGES_LEFT_FILE);
+
+    let module2 = sandboxed(&td2, Arc::new(mock2))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module2.scan(None).await.unwrap();
+
+    paths2.remember_packages_left(Some(6));
+    assert!(note_file2.exists());
+
+    match module2.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::Changed(msg) => {
+            assert!(msg.contains("2 reclaimable package(s)"), "{msg}");
+            assert!(!msg.contains("different number"), "{msg}");
+        }
+        other => panic!("expected Repaired::Changed, got {other:?}"),
+    }
+    assert!(!note_file2.exists());
+    assert_eq!(paths2.packages_left_by_last_cleanup(), None);
+}
+
 fn cbs_state(last_modified_utc: &str, subkeys: u32, ft: u64, pending: bool) -> ComponentStoreState {
     ComponentStoreState {
         last_modified_utc: last_modified_utc.to_string(),

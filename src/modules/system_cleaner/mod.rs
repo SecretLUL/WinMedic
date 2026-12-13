@@ -470,6 +470,7 @@ impl SystemCleanerModule {
             // cache immediately so a cancelled/timed-out verification never
             // leaves stale scan numbers behind.
             self.paths.clear_winsxs_analysis_cache();
+            let cleanup_restart_pending = out.exit_code == Some(DISM_DONE_RESTART_PENDING);
             let restart = dism_restart_note(&out);
             let verified = tokio::select! {
                 biased;
@@ -482,6 +483,9 @@ impl SystemCleanerModule {
                 ) => Some(res),
             };
             let Some(verified) = verified else {
+                if cleanup_restart_pending {
+                    self.paths.remember_packages_left(None);
+                }
                 return Some(Ok(Repaired::Changed(format!(
                     "WinSxS component store cleaned successfully (StartComponentCleanup finished). Package verification was skipped after cancellation.{restart}"
                 ))));
@@ -489,16 +493,23 @@ impl SystemCleanerModule {
             let left = verified
                 .as_ref()
                 .and_then(|(analysis, _)| analysis.parsed_reclaimable_packages);
-            if let Some((analysis, verify_exit)) = verified
+            let verify_restart_pending = verified
+                .as_ref()
+                .is_some_and(|(_, exit)| *exit == Some(DISM_DONE_RESTART_PENDING));
+            let restart_pending = cleanup_restart_pending || verify_restart_pending;
+            if restart_pending {
+                // Pending reboot work means the reported package count is not
+                // final; clear any remembered suppression and skip caching so
+                // the post-reboot state is re-checked on the next scan.
+                self.paths.remember_packages_left(None);
+            } else if let Some((analysis, _)) = verified
                 && let Some(left) = analysis.parsed_reclaimable_packages
             {
                 self.paths
                     .remember_packages_left(Some(left).filter(|&n| n > 0));
-                if out.exit_code != Some(DISM_DONE_RESTART_PENDING)
-                    && verify_exit != Some(DISM_DONE_RESTART_PENDING)
-                    && let Some(state) = self
-                        .probe_component_store()
-                        .filter(ComponentStoreState::is_cacheable)
+                if let Some(state) = self
+                    .probe_component_store()
+                    .filter(ComponentStoreState::is_cacheable)
                 {
                     self.paths
                         .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
@@ -517,12 +528,31 @@ impl SystemCleanerModule {
                 (_, Some(0)) => Repaired::Changed(format!(
                     "WinSxS component store cleaned successfully (StartComponentCleanup finished). The store now reports 0 reclaimable packages.{restart}"
                 )),
-                (Some(before), Some(left)) if left >= before => Repaired::NothingToRemove(format!(
-                    "DISM still reports {left} reclaimable package(s) after StartComponentCleanup, which leaves them in place (for example a checkpoint cumulative update that later updates are built on). This finding comes back only when DISM reports a different number."
+                (_, Some(left)) if cleanup_restart_pending => Repaired::Changed(format!(
+                    "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s) while a restart is pending.{restart}"
                 )),
-                (_, Some(left)) => Repaired::Changed(format!(
-                    "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s), which the cleanup leaves in place; this is raised again only when DISM reports a different number."
-                )),
+                (Some(before), Some(left)) if left >= before => {
+                    if verify_restart_pending {
+                        Repaired::NothingToRemove(format!(
+                            "DISM still reports {left} reclaimable package(s) after StartComponentCleanup while a restart is pending.{restart}"
+                        ))
+                    } else {
+                        Repaired::NothingToRemove(format!(
+                            "DISM still reports {left} reclaimable package(s) after StartComponentCleanup, which leaves them in place (for example a checkpoint cumulative update that later updates are built on). This finding comes back only when DISM reports a different number.{restart}"
+                        ))
+                    }
+                }
+                (_, Some(left)) => {
+                    if verify_restart_pending {
+                        Repaired::Changed(format!(
+                            "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s) while a restart is pending.{restart}"
+                        ))
+                    } else {
+                        Repaired::Changed(format!(
+                            "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s), which the cleanup leaves in place; this is raised again only when DISM reports a different number.{restart}"
+                        ))
+                    }
+                }
             }))
         } else {
             let err = if out.stderr.trim().is_empty() {
