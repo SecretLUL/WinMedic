@@ -198,9 +198,12 @@ impl Removal {
         let winget = winget_exe.and_then(|winget_exe| {
             let product_code = winget_product_code(&target)?;
             // For machine-scope installs (under Program Files or any admin-only
-            // path), refusing to execute a user-writable `winget.exe` closes
-            // medium-to-high privilege escalation inside elevated PowerShell.
-            if is_machine_scope_winget(&target) && !is_trusted_winget_exe(&winget_exe) {
+            // path), require `winget_exe` itself to be strictly admin-only.
+            // Executing `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` from
+            // elevated PowerShell is vulnerable to a TOCTOU swap by a
+            // medium-integrity process even if it was an AppExecLink at check
+            // time.
+            if is_machine_scope_winget(&target) && !is_admin_only_winget_exe(&winget_exe) {
                 return None;
             }
             Some(WingetInstall {
@@ -459,11 +462,18 @@ fn winget_exe() -> Option<PathBuf> {
     is_trusted_winget_exe(&exe).then_some(exe)
 }
 
-/// Whether `winget_exe` is safe to execute from an elevated PowerShell:
+/// Whether `winget_exe` itself (and its parent chain) can only be modified by
+/// Administrators/SYSTEM — required before running it from elevated PowerShell
+/// for a machine-scope installation without any TOCTOU window.
+fn is_admin_only_winget_exe(winget_exe: &Path) -> bool {
+    acl::admin_only_problem(winget_exe).is_none()
+}
+
+/// Whether `winget_exe` is safe to execute for a per-user installation:
 /// either it passes `acl::admin_only_problem`, or it is an authentic Windows
 /// `IO_REPARSE_TAG_APPEXECLINK` pointing into `Program Files\WindowsApps`.
 fn is_trusted_winget_exe(winget_exe: &Path) -> bool {
-    if acl::admin_only_problem(winget_exe).is_none() {
+    if is_admin_only_winget_exe(winget_exe) {
         return true;
     }
     #[cfg(windows)]
@@ -1345,6 +1355,7 @@ mod tests {
         ));
 
         assert!(is_machine_scope_winget(&machine_exe));
+        assert!(!is_admin_only_winget_exe(&fake_winget));
         assert!(!is_trusted_winget_exe(&fake_winget));
 
         let removal = Removal::of(&machine_exe, vec![], 1, Some(fake_winget)).unwrap();
@@ -1353,5 +1364,23 @@ mod tests {
             "user-writable winget.exe must be skipped for machine-scope installs"
         );
         assert!(!removal.cleanup_script().contains("uninstall"));
+
+        // Even the real user-writable `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`
+        // AppExecLink (if present on the test machine) must be skipped for
+        // machine-scope installs to eliminate the elevated TOCTOU swap window.
+        if let Some(local_alias) = dirs::data_local_dir()
+            .map(|d| d.join("Microsoft").join("WindowsApps").join("winget.exe"))
+            .filter(|p| p.symlink_metadata().is_ok())
+        {
+            assert!(
+                !is_admin_only_winget_exe(&local_alias),
+                "WindowsApps alias is in a user-writable directory"
+            );
+            let removal_alias = Removal::of(&machine_exe, vec![], 1, Some(local_alias)).unwrap();
+            assert_eq!(
+                removal_alias.winget, None,
+                "machine-scope install must not invoke user-writable WindowsApps alias"
+            );
+        }
     }
 }

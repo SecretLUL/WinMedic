@@ -180,11 +180,9 @@ pub(super) fn find_nrpt_rule_for_issue(rules: Vec<NrptRule>, issue_id: &str) -> 
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&text[prefix.len()..])
-    } else {
-        None
-    }
+    text.get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
 }
 
 /// Split `reg query`'s `REG_MULTI_SZ` representation (`a\0b\0`) or plain

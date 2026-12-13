@@ -238,6 +238,10 @@ async fn bcd_fix_deletes_value_and_verifies_readback_and_catches_failure() {
     let after = r#"{"ok":true,"logical_cpus":12,"elements":[]}"#;
     mock.add_response("BcdStore", CmdOutput::ok(&before));
     mock.add_response(
+        "bcdedit.exe /export ",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock.add_response(
         "bcdedit.exe /deletevalue {current} useplatformclock",
         CmdOutput::ok("The operation completed successfully."),
     );
@@ -252,6 +256,14 @@ async fn bcd_fix_deletes_value_and_verifies_readback_and_catches_failure() {
         .await
         .unwrap();
     assert!(msg.contains("useplatformclock"), "{msg}");
+    assert!(msg.contains("BCD backup"), "{msg}");
+    assert!(
+        mock.executed()
+            .iter()
+            .any(|c| c.starts_with("bcdedit.exe /export ")),
+        "{:?}",
+        mock.executed()
+    );
     assert!(
         mock.executed()
             .iter()
@@ -264,6 +276,10 @@ async fn bcd_fix_deletes_value_and_verifies_readback_and_catches_failure() {
     let mock_fail = MockCommandRunner::new();
     mock_fail.add_response("BcdStore", CmdOutput::ok(&before));
     mock_fail.add_response(
+        "bcdedit.exe /export ",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock_fail.add_response(
         "bcdedit.exe /deletevalue {current} useplatformclock",
         CmdOutput::ok(""),
     );
@@ -272,6 +288,93 @@ async fn bcd_fix_deletes_value_and_verifies_readback_and_catches_failure() {
         .await
         .unwrap_err();
     assert!(err.contains("still active"), "{err}");
+
+    // Export failure must abort before running /deletevalue.
+    let mock_export_fail = MockCommandRunner::new();
+    mock_export_fail.add_response("BcdStore", CmdOutput::ok(&before));
+    mock_export_fail.add_response(
+        "bcdedit.exe /export ",
+        CmdOutput::failed(1, "Access is denied."),
+    );
+    let err = build_module(mock_export_fail.clone(), dir.path(), false)
+        .fix(BCD_USE_PLATFORM_CLOCK_ID, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("bcdedit /export failed"), "{err}");
+    assert!(
+        !mock_export_fail
+            .executed()
+            .iter()
+            .any(|c| c.contains("/deletevalue")),
+        "{:?}",
+        mock_export_fail.executed()
+    );
+
+    // BitLocker active on system volume + testsigning: suspend for 1 reboot first.
+    let before_ts = format!(
+        r#"{{"ok":true,"logical_cpus":12,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
+    );
+    let mock_bl = MockCommandRunner::new();
+    mock_bl.add_response("BcdStore", CmdOutput::ok(&before_ts));
+    mock_bl.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    mock_bl.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+    mock_bl.add_response("manage-bde.exe", CmdOutput::ok("Protectors suspended."));
+    mock_bl.add_response(
+        "bcdedit.exe /deletevalue {current} testsigning",
+        CmdOutput::ok(""),
+    );
+    mock_bl.add_response_after(
+        "/deletevalue {current} testsigning",
+        "BcdStore",
+        CmdOutput::ok(after),
+    );
+    let msg = build_module(mock_bl.clone(), dir.path(), false)
+        .fix(BCD_TEST_SIGNING_ID, None)
+        .await
+        .unwrap();
+    assert!(msg.contains("BitLocker protection"), "{msg}");
+    assert!(
+        mock_bl
+            .executed()
+            .iter()
+            .any(|c| c.contains("manage-bde.exe -protectors -disable") && c.contains("-rc 1")),
+        "{:?}",
+        mock_bl.executed()
+    );
+
+    // BitLocker suspension failure must abort before /deletevalue.
+    let mock_bl_fail = MockCommandRunner::new();
+    mock_bl_fail.add_response("BcdStore", CmdOutput::ok(&before_ts));
+    mock_bl_fail.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    mock_bl_fail.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+    mock_bl_fail.add_response("manage-bde.exe", CmdOutput::failed(1, "Access denied"));
+    let err = build_module(mock_bl_fail.clone(), dir.path(), false)
+        .fix(BCD_TEST_SIGNING_ID, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("BitLocker protection is active"), "{err}");
+    assert!(
+        !mock_bl_fail
+            .executed()
+            .iter()
+            .any(|c| c.contains("/deletevalue")),
+        "{:?}",
+        mock_bl_fail.executed()
+    );
+}
+
+#[test]
+fn non_ascii_utf8_boundaries_never_panic_in_tweaks_parsers() {
+    // Profiles: non-ASCII characters straddling byte 5 (`André`, `Иван`, `田中`).
+    assert!(!is_temp_profile_path(r"C:\Users\André"));
+    assert!(!is_temp_profile_path(r"C:\Users\Иван"));
+    assert!(!is_temp_profile_path(r"C:\Users\田中"));
+    // Defender exclusions: non-ASCII at bytes 3..5 (`Ü`, `Ö`).
+    let excl = parse_defender_exclusions_json(
+        r#"{"ok":true,"paths":["C:\\Übungen\\app","D:\\Öffentlich\\tool"],"extensions":[],"processes":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(excl.paths.len(), 2);
 }
 
 // =============================================================================

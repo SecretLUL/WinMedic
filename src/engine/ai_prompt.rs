@@ -414,6 +414,7 @@ mod tests {
                 profile: r"C:\Users\AliceDev".to_string(),
                 user: "AliceDev".to_string(),
                 computer: "WORKSTATION-99".to_string(),
+                domain: String::new(),
             },
         }
     }
@@ -559,6 +560,7 @@ mod tests {
                 profile: "C:\\Users\\\u{130}brahim".to_string(),
                 user: "\u{130}brahim".to_string(),
                 computer: "PC-ANKARA".to_string(),
+                domain: String::new(),
             },
         };
         let finding = issue(

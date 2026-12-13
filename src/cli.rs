@@ -788,14 +788,8 @@ pub async fn run_headless_with(
             },
             &env.ai_prompt_context,
         );
-        let write_result = (|| -> std::io::Result<()> {
-            if let Some(parent) = ai_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            crate::utils::fs_stats::write_atomic_no_follow(ai_path, prompt.as_bytes())
-        })();
+        let write_result =
+            crate::utils::fs_stats::write_atomic_no_follow(ai_path, prompt.as_bytes());
         match write_result {
             Ok(()) => {
                 if !quiet {
@@ -1118,6 +1112,7 @@ mod tests {
                     profile: r"C:\Users\TestUser".to_string(),
                     user: "TestUser".to_string(),
                     computer: "TEST-PC".to_string(),
+                    domain: String::new(),
                 },
             },
         }
@@ -1237,7 +1232,51 @@ mod tests {
 
     #[tokio::test]
     async fn headless_offline_autofix_runs_dism_before_sfc_and_unloads_hives() {
-        use crate::utils::cmd::CmdOutput;
+        use crate::utils::cmd::{CmdOutput, CommandRunner};
+        use std::time::Duration;
+        use tokio::sync::mpsc::Sender;
+
+        struct SfcLogMockRunner(Arc<MockCommandRunner>);
+
+        impl SfcLogMockRunner {
+            fn maybe_write_sfc_log(program: &str, args: &[&str]) {
+                if program == "sfc.exe"
+                    && let Some(log_arg) = args.iter().find_map(|a| a.strip_prefix("/OFFLOGFILE="))
+                {
+                    std::fs::write(
+                        log_arg,
+                        include_bytes!("../tests/fixtures/files/cbs_sfc_scannow_repaired.bin"),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for SfcLogMockRunner {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                timeout_duration: Duration,
+            ) -> Result<CmdOutput, String> {
+                Self::maybe_write_sfc_log(program, args);
+                self.0.run(program, args, timeout_duration).await
+            }
+
+            async fn run_streaming(
+                &self,
+                program: &str,
+                args: &[&str],
+                log_tx: Option<Sender<String>>,
+                timeout_duration: Duration,
+            ) -> Result<CmdOutput, String> {
+                Self::maybe_write_sfc_log(program, args);
+                self.0
+                    .run_streaming(program, args, log_tx, timeout_duration)
+                    .await
+            }
+        }
 
         let dir = TempDir::new("cli_offline_autofix");
         let win = make_fake_offline_dir(&dir);
@@ -1274,13 +1313,14 @@ mod tests {
             ),
         );
 
-        let env = test_headless_env_with_mock(
+        let mut env = test_headless_env_with_mock(
             &dir,
             AppConfig::default(),
             CancellationToken::new(),
             mock.clone(),
             ScanSnapshotStore::at_path(&snap_path),
         );
+        env.offline_runner = Arc::new(SfcLogMockRunner(mock.clone()));
         let args = parse(&[
             "--offline",
             win.to_str().unwrap(),

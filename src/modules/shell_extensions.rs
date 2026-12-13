@@ -113,7 +113,13 @@ pub fn shell_extension_crashes(events: &[EventRecord], windows_dir: &str) -> Vec
         let Some(path) = crash.module_path.map(str::trim) else {
             continue;
         };
-        if path.is_empty() || path.to_ascii_lowercase().starts_with(&windows) {
+        // Require a rooted absolute drive path (`X:\...`) so bare DLL names
+        // (e.g. `shell32.dll`, `combase.dll`, `unknown`) logged by WER cannot
+        // bypass the `C:\Windows\` filter and match Windows COM CLSIDs.
+        let bytes = path.as_bytes();
+        let is_rooted_drive =
+            bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
+        if !is_rooted_drive || path.to_ascii_lowercase().starts_with(&windows) {
             continue;
         }
         match found
@@ -329,15 +335,19 @@ fn expand_variables(path: &str) -> Option<String> {
 /// `?` paths fall back to filename matching.
 fn names_module(data: &str, module_path: &str) -> bool {
     let data = data.trim().trim_matches('"');
-    let by_name = || file_name(data).eq_ignore_ascii_case(file_name(module_path));
+    // Never fall back to filename-only matching for bare filenames: Windows
+    // registers core COM DLLs (combase.dll, mscoree.dll, etc.) as bare
+    // InprocServer32 values that COM resolves from System32.
     if !data.contains('\\') || !module_path.contains('\\') {
-        return by_name();
+        return false;
     }
+    let by_name = || file_name(data).eq_ignore_ascii_case(file_name(module_path));
     let Some(registered) = expand_variables(data) else {
         // Per-user or unknown variable: compare the trailing relative path
-        // after the variable rather than falling back to filename-only.
+        // after the variable only when it includes at least one subfolder
+        // segment (so `%USERPROFILE%\ext.dll` cannot match an arbitrary folder).
         if let Some((_, rest)) = data.split_once('%').and_then(|(_, r)| r.split_once('%'))
-            && rest.contains('\\')
+            && rest.trim_start_matches('\\').contains('\\')
         {
             let suffix = rest.to_lowercase();
             return module_path.to_lowercase().ends_with(&suffix);

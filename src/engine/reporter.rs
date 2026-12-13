@@ -542,12 +542,6 @@ impl DiagnosticReporter {
         not_checked: &[String],
         scan_diff: Option<&ScanDiff>,
     ) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())

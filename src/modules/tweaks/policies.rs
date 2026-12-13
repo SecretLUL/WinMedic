@@ -301,7 +301,10 @@ fn strip_hive_prefix(key: &str) -> &str {
         r"HKCU\",
         r"HKEY_CURRENT_USER\",
     ] {
-        if key.len() >= prefix.len() && key[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if key
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
             return &key[prefix.len()..];
         }
     }
@@ -323,8 +326,10 @@ pub(super) fn is_value_set_in_preg(bytes: &[u8], full_key: &str, value_name: &st
             active = false;
             continue;
         }
-        if entry.value.len() >= 6
-            && entry.value[..6].eq_ignore_ascii_case("**del.")
+        if entry
+            .value
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("**del."))
             && entry.value[6..].eq_ignore_ascii_case(value_name)
         {
             active = false;

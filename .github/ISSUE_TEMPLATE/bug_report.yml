@@ -40,7 +40,7 @@ body:
     attributes:
       label: WinMedic version
       description: Output of `winmedic.exe --version`
-      placeholder: "WinMedic 0.19.0"
+      placeholder: "WinMedic 1.0.0"
     validations:
       required: true
 
