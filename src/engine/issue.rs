@@ -189,8 +189,12 @@ impl RepairPhase {
             return Self::SystemFiles;
         }
 
-        // Phase 1: Hosts file blocks, clock offset, and non-rebooting network fixes
-        // (adapters, DHCP, DNS, NRPT, Proxy/PAC/WinHTTP, NCSI).
+        // Phase 1: Non-rebooting network/time prerequisite services, hosts file
+        // blocks, clock offset, and non-rebooting network fixes (adapters,
+        // DHCP, DNS, NRPT, Proxy/PAC/WinHTTP, NCSI).
+        if !issue.requires_reboot && is_network_or_time_service_id(&id) {
+            return Self::NetworkAndTime;
+        }
         if id.starts_with("tweak_hosts") || id == "clock_offset" {
             return Self::NetworkAndTime;
         }
@@ -209,7 +213,8 @@ impl RepairPhase {
 
         // Phase 2 explicit overrides (even when requires_reboot = true):
         // BCD traps, IFEO/Winlogon\Shell/tool unlocks, TLS/Cert/AuthRoot,
-        // policies, and disabled core/update/VSS/WLAN/BT services.
+        // policies, and disabled core/update/VSS/BT services (plus any
+        // reboot-requiring network services such as Dnscache).
         if id == "sys_vss_disabled"
             || id.starts_with("wu_svc_")
             || id.starts_with("tweak_svc_")
@@ -262,6 +267,43 @@ impl RepairPhase {
             _ => Self::RebootAndRemaining,
         }
     }
+
+    /// Deterministic sub-ordering within a [`RepairPhase`].
+    ///
+    /// Within Phase 1 (`NetworkAndTime`), concurrent scan completion order must
+    /// not let `clock_offset` or network repairs run before their prerequisite
+    /// services:
+    /// - `0`: non-rebooting network/time services (`Dhcp`, `nsi`, `Wcmsvc`,
+    ///   `WlanSvc`, `W32Time`)
+    /// - `1`: hosts file and network/DNS/NRPT/proxy/NCSI fixes
+    /// - `2`: `clock_offset` (NTP resync requires `W32Time` and working network)
+    ///
+    /// Other phases return `0` to preserve stable relative order.
+    pub(crate) fn intra_phase_rank(issue: &Issue) -> u8 {
+        if issue.effective_repair_phase() != Self::NetworkAndTime {
+            return 0;
+        }
+        if is_network_or_time_service_id(&issue.id) {
+            0
+        } else if issue.id.eq_ignore_ascii_case("clock_offset") {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Non-rebooting prerequisite services required by Phase 1 network and clock
+/// repairs (`Dhcp`, `nsi`, `Wcmsvc`, `WlanSvc`, `W32Time`).
+pub(crate) fn is_network_or_time_service_id(id: &str) -> bool {
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "tweak_svc_dhcp"
+            | "tweak_svc_nsi"
+            | "tweak_svc_wcmsvc"
+            | "tweak_svc_wlansvc"
+            | "tweak_svc_w32time"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +637,25 @@ mod tests {
             mk("tweak_hosts_blocks_windows", "tweaks", false).effective_repair_phase(),
             RepairPhase::NetworkAndTime
         );
+        // Non-rebooting network/time prerequisite services also belong in Phase 1.
+        for svc_id in [
+            "tweak_svc_dhcp",
+            "tweak_svc_nsi",
+            "tweak_svc_wcmsvc",
+            "tweak_svc_wlansvc",
+            "tweak_svc_w32time",
+        ] {
+            assert_eq!(
+                mk(svc_id, "tweaks", false).effective_repair_phase(),
+                RepairPhase::NetworkAndTime,
+                "non-rebooting {svc_id} must run in Phase 1"
+            );
+            assert_eq!(
+                mk(svc_id, "tweaks", true).effective_repair_phase(),
+                RepairPhase::PoliciesAndServices,
+                "reboot-requiring {svc_id} stays in Phase 2"
+            );
+        }
 
         // Phase 2: Policies, unlocked tools/Shell/IFEO, BCD, TLS/AuthRoot, services
         assert_eq!(
@@ -666,7 +727,7 @@ mod tests {
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
-            mk("tweak_svc_wlansvc", "tweaks", false).effective_repair_phase(),
+            mk("tweak_svc_dnscache", "tweaks", true).effective_repair_phase(),
             RepairPhase::PoliciesAndServices
         );
         assert_eq!(
