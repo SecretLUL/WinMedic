@@ -1591,3 +1591,143 @@ async fn a_rollback_of_another_installer_is_reported_without_a_cause() {
         found[0].description
     );
 }
+
+// ------------------------------------------------------------------ #375
+
+/// Serialize tests that interact with the process-wide `PENDING_DISMOUNTS`
+/// registry so parallel test tasks do not steal each other's handles.
+static DISMOUNT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn dismount_cancelled_during_now_registers_and_completes_via_pending_dismounts() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct BlockingDismountRunner {
+        calls: AtomicUsize,
+        first_started: Notify,
+        second_started: Notify,
+        allow_second_finish: Notify,
+        second_finished: AtomicBool,
+        scripts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for BlockingDismountRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            assert_eq!(program, "powershell");
+            self.scripts.lock().unwrap().push(args.join(" "));
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                // Simulate a dismount cancelled mid-await.
+                self.first_started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!();
+            } else {
+                // Background dismount spawned by `Dismount::drop`.
+                self.second_started.notify_one();
+                self.allow_second_finish.notified().await;
+                self.second_finished.store(true, Ordering::SeqCst);
+                Ok(CmdOutput::ok(""))
+            }
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout).await
+        }
+    }
+
+    let _guard = DISMOUNT_TEST_LOCK.lock().await;
+    // Drain anything left over before starting.
+    pending_dismounts(Duration::from_secs(5)).await;
+
+    let runner = Arc::new(BlockingDismountRunner {
+        calls: AtomicUsize::new(0),
+        first_started: Notify::new(),
+        second_started: Notify::new(),
+        allow_second_finish: Notify::new(),
+        second_finished: AtomicBool::new(false),
+        scripts: Mutex::new(Vec::new()),
+    });
+
+    let dismount = Dismount {
+        runner: runner.clone(),
+        isos: vec![ISO.to_string()],
+    };
+
+    let task = tokio::spawn(async move {
+        dismount.now().await;
+    });
+
+    runner.first_started.notified().await;
+    // Cancelling while `now()` is suspended mid-await must drop `Dismount`
+    // with `self.isos` still armed, spawning a tracked dismount task.
+    task.abort();
+    let _ = task.await;
+
+    runner.second_started.notified().await;
+    assert!(
+        !runner.second_finished.load(Ordering::SeqCst),
+        "background dismount should still be waiting on our gate"
+    );
+
+    let pending_done = Arc::new(AtomicBool::new(false));
+    let pending_done_check = pending_done.clone();
+    let releaser = {
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                !pending_done_check.load(Ordering::SeqCst),
+                "pending_dismounts must wait until the spawned dismount completes"
+            );
+            runner.allow_second_finish.notify_one();
+        })
+    };
+
+    pending_dismounts(Duration::from_secs(5)).await;
+    pending_done.store(true, Ordering::SeqCst);
+    releaser.await.unwrap();
+
+    assert!(runner.second_finished.load(Ordering::SeqCst));
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+    let scripts = runner.scripts.lock().unwrap();
+    assert!(
+        scripts[1].contains("Dismount-DiskImage") && scripts[1].contains(ISO),
+        "unexpected dismount script: {}",
+        scripts[1]
+    );
+}
+
+#[tokio::test]
+async fn dismount_now_completing_normally_disarms_drop() {
+    let _guard = DISMOUNT_TEST_LOCK.lock().await;
+    pending_dismounts(Duration::from_secs(5)).await;
+
+    let mock = Arc::new(MockCommandRunner::with_default_success());
+    let dismount = Dismount {
+        runner: mock.clone(),
+        isos: vec![ISO.to_string()],
+    };
+    dismount.now().await;
+    pending_dismounts(Duration::from_secs(5)).await;
+
+    assert_eq!(
+        mock.executed().len(),
+        1,
+        "completed Dismount::now must disarm Drop and not dismount twice: {:?}",
+        mock.executed()
+    );
+}

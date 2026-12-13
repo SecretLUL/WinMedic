@@ -256,15 +256,17 @@ pub(super) struct Dismount {
 
 impl Dismount {
     pub(super) async fn now(mut self) {
-        let isos = std::mem::take(&mut self.isos);
-        if !isos.is_empty() {
+        if !self.isos.is_empty() {
             let _ = self
                 .runner
                 .run_powershell(
-                    &install_media::dismount_script(&isos),
+                    &install_media::dismount_script(&self.isos),
                     Duration::from_secs(60),
                 )
                 .await;
+            // Disarm Drop only after dismounting completes so cancelling
+            // mid-await still hands the mounted ISOs to PENDING_DISMOUNTS.
+            self.isos.clear();
         }
     }
 }

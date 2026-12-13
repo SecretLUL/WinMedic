@@ -702,7 +702,10 @@ pub async fn run_headless_with(
         issues = fixed_issues;
         failed_fixes = failed;
         if !is_offline && env.restart_stopped_services {
-            utils::service::started_again(utils::service::START_AGAIN_LIMIT).await;
+            tokio::join!(
+                utils::service::started_again(utils::service::START_AGAIN_LIMIT),
+                modules::system_integrity::pending_dismounts(Duration::from_secs(60)),
+            );
         }
 
         if !quiet {
