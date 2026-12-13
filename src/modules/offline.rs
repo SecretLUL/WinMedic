@@ -308,36 +308,56 @@ impl MountedHiveGuard {
     ) -> Result<Self, String> {
         let hive_arg = strip_verbatim_prefix(&hive_path.to_string_lossy());
 
-        let out = runner
-            .run(
-                "reg.exe",
-                &["load", &mount_key, &hive_arg],
-                REG_HIVE_TIMEOUT,
-            )
-            .await?;
-        if !out.success {
-            let detail = out.stderr.trim();
-            return Err(format!(
-                "reg load {mount_key} failed (exit code {:?}): {}",
-                out.exit_code,
-                if detail.is_empty() {
-                    out.stdout.trim()
-                } else {
-                    detail
-                }
-            ));
-        }
-
+        // Arm the guard and register the live hive key *before* awaiting
+        // `reg load`. `run_cmd` has a second `.await` (pipe draining) after
+        // `reg.exe load` has already exited 0 and mounted the hive; cancelling
+        // mid-await must still drop an armed guard and trigger `reg unload`.
         if allow_sync_fallback {
             register_live_hive(&mount_key);
         }
-
-        Ok(Self {
+        let mut guard = Self {
             runner,
             mount_key,
             loaded: true,
             allow_sync_fallback,
-        })
+        };
+
+        let result = guard
+            .runner
+            .run(
+                "reg.exe",
+                &["load", &guard.mount_key, &hive_arg],
+                REG_HIVE_TIMEOUT,
+            )
+            .await;
+
+        match result {
+            Ok(out) if out.success => Ok(guard),
+            Ok(out) => {
+                guard.loaded = false;
+                if guard.allow_sync_fallback {
+                    unregister_live_hive(&guard.mount_key);
+                }
+                let detail = out.stderr.trim();
+                Err(format!(
+                    "reg load {} failed (exit code {:?}): {}",
+                    guard.mount_key,
+                    out.exit_code,
+                    if detail.is_empty() {
+                        out.stdout.trim()
+                    } else {
+                        detail
+                    }
+                ))
+            }
+            Err(err) => {
+                guard.loaded = false;
+                if guard.allow_sync_fallback {
+                    unregister_live_hive(&guard.mount_key);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Mounted registry key root (e.g. `HKLM\WinMedicOffline_1234_1_SYSTEM`).
@@ -1895,6 +1915,166 @@ mod tests {
             *runner.unloaded_keys.lock().unwrap(),
             vec![mount_key],
             "Drop guard must still unload when explicit unload().await is cancelled mid-flight"
+        );
+    }
+
+    /// Runner whose `reg load` notifies the test and then stalls indefinitely
+    /// (simulating cancellation mid-await in `run_cmd` after `reg.exe load`
+    /// already mounted the hive) while recording subsequent `reg unload` calls.
+    struct StallLoadRunner {
+        load_started: tokio::sync::Notify,
+        loaded_keys: Mutex<Vec<String>>,
+        unloaded_keys: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for StallLoadRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            if program == "reg.exe" {
+                match args.first().copied() {
+                    Some("load") => {
+                        if let Some(key) = args.get(1) {
+                            self.loaded_keys.lock().unwrap().push((*key).to_string());
+                        }
+                        self.load_started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Some("unload") => {
+                        if let Some(key) = args.get(1) {
+                            self.unloaded_keys.lock().unwrap().push((*key).to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_mid_load_still_runs_drop_fallback_unload() {
+        let runner = Arc::new(StallLoadRunner {
+            load_started: tokio::sync::Notify::new(),
+            loaded_keys: Mutex::new(Vec::new()),
+            unloaded_keys: Mutex::new(Vec::new()),
+        });
+
+        let task_runner = runner.clone();
+        let task = tokio::spawn(async move {
+            let _ = MountedHiveGuard::load(
+                task_runner,
+                "MID_LOAD",
+                Path::new(r"D:\Windows\System32\config\SYSTEM"),
+                false,
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), runner.load_started.notified())
+            .await
+            .expect("reg load should start promptly");
+        task.abort();
+        let _ = task.await;
+        flush_pending_unloads(Duration::from_secs(5)).await;
+
+        let loaded = runner.loaded_keys.lock().unwrap().clone();
+        assert_eq!(loaded.len(), 1, "expected exactly one reg load attempt");
+        assert_eq!(
+            *runner.unloaded_keys.lock().unwrap(),
+            loaded,
+            "Drop guard must unload when MountedHiveGuard::load_at is cancelled mid-await"
+        );
+    }
+
+    struct ErrOnLoadRunner {
+        executed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for ErrOnLoadRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.executed
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", args.join(" ")));
+            if program == "reg.exe" && args.first() == Some(&"load") {
+                return Err("spawn failed".to_string());
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reg_load_disarms_guard_without_calling_unload() {
+        // Non-zero exit code disarms guard.
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response("reg.exe load ", CmdOutput::failed(1, "Access is denied."));
+        let err = MountedHiveGuard::load(
+            mock.clone(),
+            "FAIL_EXIT",
+            Path::new(r"D:\Windows\System32\config\SYSTEM"),
+            false,
+        )
+        .await
+        .err()
+        .expect("non-zero reg load must return Err");
+        assert!(err.contains("Access is denied."), "{err}");
+        flush_pending_unloads(Duration::from_secs(5)).await;
+        assert!(
+            !mock.executed().iter().any(|c| c.contains("unload")),
+            "failed reg load must disarm guard instead of unloading: {:?}",
+            mock.executed()
+        );
+
+        // Runner Err disarms guard.
+        let err_runner = Arc::new(ErrOnLoadRunner {
+            executed: Mutex::new(Vec::new()),
+        });
+        let err = MountedHiveGuard::load(
+            err_runner.clone(),
+            "FAIL_ERR",
+            Path::new(r"D:\Windows\System32\config\SYSTEM"),
+            false,
+        )
+        .await
+        .err()
+        .expect("runner Err must propagate");
+        assert!(err.contains("spawn failed"), "{err}");
+        flush_pending_unloads(Duration::from_secs(5)).await;
+        let cmds = err_runner.executed.lock().unwrap().clone();
+        assert!(
+            !cmds.iter().any(|c| c.contains("unload")),
+            "Err from reg load must disarm guard instead of unloading: {cmds:?}"
         );
     }
 }
