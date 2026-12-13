@@ -238,15 +238,42 @@ fn an_add_on_is_matched_by_its_whole_path_including_unicode() {
         r"C:\Program Files\Foo\ShellExt.dll"
     ));
 
-    // Bare filename (no folder) or console-mangled `?` path.
-    assert!(registered(
+    // Bare InprocServer32 filenames (e.g. Windows COM `combase.dll`, `mscoree.dll`)
+    // and bare `ModulePath` values must NOT match by filename alone.
+    assert!(!registered(
         "ShellExt.dll",
         r"C:\Program Files\Foo\ShellExt.dll"
     ));
+    assert!(!registered(
+        "combase.dll",
+        r"C:\Program Files\App\combase.dll"
+    ));
+    assert!(!registered(
+        r"C:\Windows\System32\shell32.dll",
+        "shell32.dll"
+    ));
+    // Per-user env var with no subfolder must NOT degrade to filename-only match.
+    assert!(!registered(
+        r"%USERPROFILE%\ShellExt.dll",
+        r"C:\Program Files\Other\ShellExt.dll"
+    ));
+    assert!(registered(
+        r"%USERPROFILE%\AppA\ShellExt.dll",
+        r"C:\Users\Alice\AppA\ShellExt.dll"
+    ));
+    // Console-mangled `?` path still falls back to filename matching.
     assert!(registered(
         r"C:\Program Files\F?o\ShellExt.dll",
         r"C:\Program Files\Foo\ShellExt.dll"
     ));
+
+    // Bare `ModulePath` in Event 1000 must be ignored by `shell_extension_crashes`.
+    let bare_xml = explorer_crashing().replace(VISSHE, "shell32.dll");
+    let bare_events = parse_events(&bare_xml);
+    assert!(
+        shell_extension_crashes(&bare_events, r"C:\Windows").is_empty(),
+        "bare ModulePath must never be reported as a third-party shell extension"
+    );
 }
 
 #[test]

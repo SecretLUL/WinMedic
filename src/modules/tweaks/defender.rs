@@ -171,8 +171,9 @@ fn json_string_list(val: &serde_json::Value) -> Vec<String> {
 
 fn looks_like_unprivileged_placeholder(item: &str) -> bool {
     let trimmed = item.trim();
-    trimmed.len() >= 4
-        && trimmed[..4].eq_ignore_ascii_case("N/A:")
+    trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("N/A:"))
         && trimmed.to_ascii_lowercase().contains("administrator")
 }
 

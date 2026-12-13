@@ -212,10 +212,7 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
             && matches!(bytes[i + 2], b'\\' | b'/')
-            && text[i + 3..].len() >= 6
-            && text.is_char_boundary(i + 3)
-            && text.is_char_boundary(i + 9)
-            && text[i + 3..i + 8].eq_ignore_ascii_case("users")
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
             && matches!(bytes[i + 8], b'\\' | b'/')
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
@@ -910,5 +907,16 @@ mod tests {
         );
         assert!(draft.to_paste.is_some());
         assert_eq!(validate_issue_url(&draft.url), Ok(()));
+    }
+
+    #[test]
+    fn scrub_generic_user_paths_never_panics_on_non_ascii_drive_paths() {
+        for sample in [
+            r"D:\Папка\app.exe",
+            r"D:\データ\tool.exe",
+            r"C:\TempÜ\x.exe",
+        ] {
+            assert_eq!(scrub_generic_user_paths(sample), sample);
+        }
     }
 }

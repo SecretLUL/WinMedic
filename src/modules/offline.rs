@@ -592,6 +592,9 @@ pub struct OfflineModule {
     /// Optional deterministic mount prefix for unit tests so mocked `reg query`
     /// headers match the exact mounted key path.
     mount_prefix: Option<String>,
+    /// Directory where offline `sfc.exe /OFFLOGFILE=...` writes its temporary
+    /// verification log (defaults to `std::env::temp_dir()`).
+    sfc_log_dir: PathBuf,
 }
 
 impl OfflineModule {
@@ -604,6 +607,7 @@ impl OfflineModule {
             not_checked: Unchecked::default(),
             cancel,
             mount_prefix: None,
+            sfc_log_dir: std::env::temp_dir(),
         }
     }
 
@@ -621,7 +625,14 @@ impl OfflineModule {
             not_checked: Unchecked::default(),
             cancel,
             mount_prefix: None,
+            sfc_log_dir: std::env::temp_dir(),
         }
+    }
+
+    /// Override the directory used for temporary `/OFFLOGFILE=` logs (tests).
+    pub fn with_sfc_log_dir(mut self, dir: PathBuf) -> Self {
+        self.sfc_log_dir = dir;
+        self
     }
 
     #[cfg(test)]
@@ -679,6 +690,17 @@ impl OfflineModule {
             format!("/OFFBOOTDIR={}", self.target.boot_dir_arg()),
             format!("/OFFWINDIR={}", self.target.windows_dir_arg()),
         ]
+    }
+
+    /// SFC offline repair arguments including a dedicated `/OFFLOGFILE=` so the
+    /// CBS/SR outcome can be verified reliably instead of trusting exit code 0.
+    pub fn sfc_scannow_args_with_log(&self, log_path: &Path) -> Vec<String> {
+        let mut args = self.sfc_scannow_args();
+        args.push(format!(
+            "/OFFLOGFILE={}",
+            strip_verbatim_prefix(&log_path.to_string_lossy())
+        ));
+        args
     }
 
     async fn check_dism(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Option<Issue> {
@@ -1293,29 +1315,84 @@ impl DiagnosticModule for OfflineModule {
                 }
             }
             "offline_sfc_corrupt" => {
-                let args = self.sfc_scannow_args();
+                struct TempLogGuard(PathBuf);
+                impl Drop for TempLogGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
+                }
+
+                static OFFLINE_SFC_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+                let seq = OFFLINE_SFC_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+                let log_path = self.sfc_log_dir.join(format!(
+                    "winmedic_offline_sfc_{}_{seq}.log",
+                    std::process::id()
+                ));
+                let _log_guard = TempLogGuard(log_path.clone());
+
+                let args = self.sfc_scannow_args_with_log(&log_path);
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = self
                     .runner
                     .run_streaming("sfc.exe", &arg_refs, log_tx, SERVICING_TIMEOUT)
                     .await?;
-                if out.success {
-                    Ok(format!(
-                        "Offline SFC completed verification and repair on {}.",
-                        self.target.windows_dir_arg()
-                    ))
-                } else {
+                if !out.success {
                     let detail = out
                         .stderr
                         .lines()
                         .chain(out.stdout.lines())
                         .map(str::trim)
                         .find(|l| !l.is_empty())
-                        .unwrap_or("SFC reported unrepaired files or an execution error");
-                    Err(format!(
+                        .unwrap_or("SFC reported an execution error");
+                    return Err(format!(
                         "Offline SFC failed (exit code {:?}): {detail}",
                         out.exit_code
-                    ))
+                    ));
+                }
+
+                let read_path = log_path.clone();
+                let run_log = tokio::task::spawn_blocking(move || {
+                    std::fs::read(&read_path)
+                        .map(|bytes| crate::utils::decode::decode_output(&bytes))
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+
+                use crate::modules::system_integrity::{
+                    SfcOutcome, scannow_finished, sfc_message, sfc_outcome,
+                };
+                match sfc_outcome(&run_log) {
+                    SfcOutcome::Intact { .. } if !scannow_finished(&run_log) => Err(format!(
+                        "Offline SFC stopped before checking every file on {} (exit code {:?}): {}",
+                        self.target.windows_dir_arg(),
+                        out.exit_code,
+                        sfc_message(&out.stdout)
+                    )),
+                    SfcOutcome::Intact { repaired } if repaired.is_empty() => Ok(format!(
+                        "Offline SFC checked every protected system file on {} and left none damaged.",
+                        self.target.windows_dir_arg()
+                    )),
+                    SfcOutcome::Intact { repaired } => Ok(format!(
+                        "Offline SFC repaired {} damaged system file(s) on {}: {}.",
+                        repaired.len(),
+                        self.target.windows_dir_arg(),
+                        repaired
+                            .iter()
+                            .map(|path| path.rsplit('\\').next().unwrap_or(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                    SfcOutcome::Unrepaired(evidence) => Err(format!(
+                        "Offline SFC could not repair every damaged file on {}. Repair the offline component store first (DISM /RestoreHealth), then run SFC again.\n{evidence}",
+                        self.target.windows_dir_arg()
+                    )),
+                    SfcOutcome::NotRun => Err(format!(
+                        "Offline SFC checked no files on {} (exit code {:?}): {}",
+                        self.target.windows_dir_arg(),
+                        out.exit_code,
+                        sfc_message(&out.stdout)
+                    )),
                 }
             }
             other => Err(format!(
@@ -1568,26 +1645,68 @@ mod tests {
         );
     }
 
+    /// Runner that records commands and writes `sfc_log_bytes` to the
+    /// `/OFFLOGFILE=<path>` argument when `sfc.exe` runs.
+    struct OfflineSfcLogRunner {
+        sfc_log_bytes: Vec<u8>,
+        executed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for OfflineSfcLogRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.executed
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", args.join(" ")));
+            if program == "sfc.exe"
+                && let Some(log_arg) = args.iter().find_map(|a| a.strip_prefix("/OFFLOGFILE="))
+            {
+                if !self.sfc_log_bytes.is_empty() {
+                    std::fs::write(log_arg, &self.sfc_log_bytes).unwrap();
+                }
+            }
+            Ok(CmdOutput::ok("The operation completed successfully."))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
     #[tokio::test]
-    async fn offline_fix_runs_dism_restorehealth_and_sfc_scannow_with_correct_flags() {
+    async fn offline_fix_runs_dism_restorehealth_and_verifies_sfc_offlogfile() {
+        let log_dir = TempDir::new("offline_sfc_fix");
         let target = OfflineTarget::from_parts(
             PathBuf::from(r"D:\Windows"),
             PathBuf::from(r"D:\"),
             PathBuf::from(r"D:\"),
         );
-        let mock = Arc::new(MockCommandRunner::new());
-        mock.add_response(
-            "/RestoreHealth",
-            CmdOutput::ok("The restore operation completed successfully."),
-        );
-        mock.add_response(
-            "/SCANNOW",
-            CmdOutput::ok(
-                "Windows Resource Protection found corrupt files and successfully repaired them.",
-            ),
-        );
 
-        let module = OfflineModule::with_runner(target, mock.clone(), CancellationToken::new());
+        let repaired_runner = Arc::new(OfflineSfcLogRunner {
+            sfc_log_bytes: include_bytes!(
+                "../../tests/fixtures/files/cbs_sfc_scannow_repaired.bin"
+            )
+            .to_vec(),
+            executed: Mutex::new(Vec::new()),
+        });
+        let module = OfflineModule::with_runner(
+            target.clone(),
+            repaired_runner.clone(),
+            CancellationToken::new(),
+        )
+        .with_sfc_log_dir(log_dir.path().to_path_buf());
 
         let dism_msg = module.fix("offline_dism_corrupt", None).await.unwrap();
         assert!(dism_msg.contains(r"D:\"), "{dism_msg}");
@@ -1597,15 +1716,49 @@ mod tests {
 
         assert!(module.fix("offline_winlogon_shell", None).await.is_err());
 
-        let executed = mock.executed();
+        let executed = repaired_runner.executed.lock().unwrap().clone();
         assert_eq!(
             executed[0],
             r"dism.exe /English /Image:D:\ /Cleanup-Image /RestoreHealth"
         );
-        assert_eq!(
-            executed[1],
-            r"sfc.exe /SCANNOW /OFFBOOTDIR=D:\ /OFFWINDIR=D:\Windows"
+        assert!(
+            executed[1].starts_with(
+                r"sfc.exe /SCANNOW /OFFBOOTDIR=D:\ /OFFWINDIR=D:\Windows /OFFLOGFILE="
+            ),
+            "{}",
+            executed[1]
         );
+
+        // Exit 0 with unrepaired damage in /OFFLOGFILE must return Err (never false Ok).
+        let unrepaired_runner = Arc::new(OfflineSfcLogRunner {
+            sfc_log_bytes: include_bytes!(
+                "../../tests/fixtures/files/cbs_sfc_verifyonly_found_damage.bin"
+            )
+            .to_vec(),
+            executed: Mutex::new(Vec::new()),
+        });
+        let module_unrepaired =
+            OfflineModule::with_runner(target.clone(), unrepaired_runner, CancellationToken::new())
+                .with_sfc_log_dir(log_dir.path().to_path_buf());
+        let err = module_unrepaired
+            .fix("offline_sfc_corrupt", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("could not repair"), "{err}");
+
+        // Exit 0 with no log written must return Err (SfcOutcome::NotRun).
+        let empty_runner = Arc::new(OfflineSfcLogRunner {
+            sfc_log_bytes: Vec::new(),
+            executed: Mutex::new(Vec::new()),
+        });
+        let module_empty =
+            OfflineModule::with_runner(target, empty_runner, CancellationToken::new())
+                .with_sfc_log_dir(log_dir.path().to_path_buf());
+        let err = module_empty
+            .fix("offline_sfc_corrupt", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("checked no files"), "{err}");
     }
 
     #[tokio::test]

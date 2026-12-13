@@ -1159,6 +1159,23 @@ impl TweaksModule {
         } else {
             Severity::Warning
         };
+        let mut steps = vec![format!(
+            "Back up the current BCD store via bcdedit /export into {}",
+            self.backup_dir.display()
+        )];
+        if matches!(hit.id, BCD_TEST_SIGNING_ID | BCD_NO_INTEGRITY_CHECKS_ID) {
+            steps.push(
+                "Suspend BitLocker protection for one reboot if active on the system volume (manage-bde -protectors -disable <drive> -rc 1)"
+                    .to_string(),
+            );
+        }
+        steps.push(format!("bcdedit /deletevalue {{current}} {}", hit.element));
+        steps.push(format!(
+            "Read {{current}} back and confirm '{}' is cleared",
+            hit.element
+        ));
+        steps.push("Restart Windows for the boot configuration change to take effect".to_string());
+
         let mut issue = Issue::new(
             hit.id,
             self.id(),
@@ -1169,14 +1186,7 @@ impl TweaksModule {
             hit.description.clone(),
             hit.details.clone(),
             hit.recommendation.clone(),
-            vec![
-                format!("bcdedit /deletevalue {{current}} {}", hit.element),
-                format!(
-                    "Read {{current}} back and confirm '{}' is cleared",
-                    hit.element
-                ),
-                "Restart Windows for the boot configuration change to take effect".to_string(),
-            ],
+            steps,
         )
         .with_requires_reboot(true);
         let benefit = match hit.id {
@@ -1192,6 +1202,23 @@ impl TweaksModule {
         issue
     }
 
+    async fn bitlocker_system_volume_protected(&self, drive: &str) -> Option<bool> {
+        let script = format!(
+            "try {{ $v = Get-CimInstance -Namespace root/CIMV2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter \"DriveLetter='{}'\" -ErrorAction Stop; if ($null -eq $v) {{ 'OFF' }} elseif ([int]$v.ProtectionStatus -eq 1) {{ 'PROTECTED' }} else {{ 'OFF' }} }} catch {{ 'UNKNOWN' }}",
+            drive
+        );
+        let out = self
+            .runner
+            .query_powershell(&script, Duration::from_secs(15))
+            .await
+            .ok()?;
+        match out.stdout.trim() {
+            "PROTECTED" => Some(true),
+            "OFF" => Some(false),
+            _ => None,
+        }
+    }
+
     async fn fix_bcd(&self, issue_id: &str) -> Result<String, String> {
         let element = bcd_element_for_issue(issue_id)
             .ok_or_else(|| format!("Unknown BCD issue id: {issue_id}"))?;
@@ -1201,6 +1228,78 @@ impl TweaksModule {
                 "'{element}' is no longer active in {{current}} - nothing to change."
             ));
         }
+
+        // Export the current BCD store before mutating `{current}`: UEFI BCD
+        // lives on the EFI System Partition and is not covered by VSS.
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let (_folder, backup_path) = RegBackupManager::with_dir(self.backup_dir.clone())
+            .reserve_file_path(&format!("bcd_{stamp}_{element}"), "bak")
+            .map_err(|e| {
+                format!(
+                    "Aborted: BCD backup folder could not be prepared ({e}). Nothing was changed."
+                )
+            })?;
+        let backup_arg = backup_path.to_string_lossy().into_owned();
+        let export_out = self
+            .runner
+            .run(
+                "bcdedit.exe",
+                &["/export", &backup_arg],
+                Duration::from_secs(15),
+            )
+            .await?;
+        if !export_out.success {
+            return Err(format!(
+                "Aborted: bcdedit /export failed (exit code {:?}): {}. Nothing was changed.",
+                export_out.exit_code,
+                [export_out.stderr.trim(), export_out.stdout.trim()]
+                    .join(" ")
+                    .trim()
+            ));
+        }
+
+        // `testsigning` and `nointegritychecks` are part of the default
+        // BitLocker BCD validation profile (PCR 11). Suspend BitLocker for one
+        // reboot if active so the user is not locked into BitLocker Recovery.
+        let mut bitlocker_note = String::new();
+        if matches!(issue_id, BCD_TEST_SIGNING_ID | BCD_NO_INTEGRITY_CHECKS_ID) {
+            let sys_drive = self
+                .windows_root
+                .to_string_lossy()
+                .get(..2)
+                .filter(|d| d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':')
+                .unwrap_or("C:")
+                .to_ascii_uppercase();
+            match self.bitlocker_system_volume_protected(&sys_drive).await {
+                Some(true) => {
+                    let suspend = self
+                        .runner
+                        .run(
+                            "manage-bde.exe",
+                            &["-protectors", "-disable", &sys_drive, "-rc", "1"],
+                            Duration::from_secs(15),
+                        )
+                        .await?;
+                    if !suspend.success {
+                        return Err(format!(
+                            "Aborted: BitLocker protection is active on {sys_drive} and could not be suspended for one reboot (exit code {:?}): {}. Suspend BitLocker or have your 48-digit recovery key ready before removing '{element}'. Nothing was changed.",
+                            suspend.exit_code,
+                            [suspend.stderr.trim(), suspend.stdout.trim()]
+                                .join(" ")
+                                .trim()
+                        ));
+                    }
+                    bitlocker_note = format!(
+                        " BitLocker protection on {sys_drive} was suspended for one reboot."
+                    );
+                }
+                Some(false) => {}
+                None => {
+                    bitlocker_note = " Note: BitLocker status could not be verified — if BitLocker or Device Encryption is active, keep your 48-digit recovery key handy before restarting.".to_string();
+                }
+            }
+        }
+
         let out = self
             .runner
             .run(
@@ -1223,7 +1322,9 @@ impl TweaksModule {
             ));
         }
         Ok(format!(
-            "Removed '{element}' from the current boot entry ({{current}}). Restart Windows for the change to take effect."
+            "Removed '{element}' from the current boot entry ({{current}}). A BCD backup was saved to {}.{} Restart Windows for the change to take effect.",
+            backup_path.display(),
+            bitlocker_note
         ))
     }
 

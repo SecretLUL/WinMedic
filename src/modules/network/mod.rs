@@ -565,6 +565,12 @@ impl NetworkModule {
         ) else {
             return Ok("The adapter is no longer there - nothing to change.".to_string());
         };
+        if !adapter.dhcp {
+            return Err(format!(
+                "'{}' uses a static IP address (DHCP is disabled), so automatic DNS cannot obtain servers from a router. Nothing was changed.",
+                adapter.name
+            ));
+        }
         let servers = static_dns_servers(&interfaces, &adapter.guid);
         if servers.is_empty() {
             return Ok(format!(
@@ -583,7 +589,8 @@ impl NetworkModule {
         }
         if self.auto_backup_registry {
             let key = format!(r"{TCPIP_INTERFACES_KEY}\{}", adapter.guid);
-            RegBackupManager::with_dir(self.backup_dir.clone())
+            let backup_mgr = RegBackupManager::with_dir(self.backup_dir.clone());
+            backup_mgr
                 .export_key_with(
                     &*self.runner,
                     &key,
@@ -595,6 +602,31 @@ impl NetworkModule {
                         "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
                     )
                 })?;
+            // `Set-DnsClientServerAddress -ResetServerAddresses` resets both
+            // IPv4 and IPv6 DNS servers on the interface; back up Tcpip6 too
+            // when it exists so rollback preserves any IPv6 DNS entries.
+            let key6 = format!(
+                r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{}",
+                adapter.guid
+            );
+            if let Ok(Some(keys)) = registry::query(&*self.runner, &key6, false).await
+                && keys.iter().any(|k| {
+                    k.key.to_ascii_lowercase().contains("tcpip6")
+                        && k.value("NameServer")
+                            .is_some_and(|v| !v.data.trim().is_empty())
+                })
+            {
+                let _ = backup_mgr
+                    .export_key_with(
+                        &*self.runner,
+                        &key6,
+                        &format!(
+                            "Before resetting the IPv6 DNS servers of '{}'",
+                            adapter.name
+                        ),
+                    )
+                    .await;
+            }
         }
 
         let out = self
@@ -1001,6 +1033,34 @@ impl DiagnosticModule for NetworkModule {
                             continue;
                         }
                         dead_static_dns = true;
+                        if !adapter.dhcp {
+                            let mut issue = Issue::new(
+                                dead_dns_issue_id(adapter),
+                                self.id(),
+                                format!("'{}' uses static DNS servers that do not answer", adapter.name),
+                                "Network & DNS",
+                                Severity::Warning,
+                                RiskScore::Medium,
+                                "The DNS servers set on this adapter do not answer, and DHCP is disabled (static IP configuration). Switching to automatic DNS without DHCP would leave this adapter with no DNS servers at all. Verify your static IP/DNS configuration or update the DNS servers manually in Windows Settings.",
+                                format!(
+                                    "{TCPIP_INTERFACES_KEY}\\{}\nEnableDHCP: 0\nNameServer: {}\n{}\nping 1.1.1.1 succeeded",
+                                    adapter.guid,
+                                    servers.join(","),
+                                    log.join("\n")
+                                ),
+                                "Update the adapter's static DNS servers manually in Windows Network Settings",
+                                vec![format!(
+                                    "Check or replace the static DNS servers ({}) on '{}' in Settings > Network & internet",
+                                    servers.join(", "),
+                                    adapter.name
+                                )],
+                            )
+                            .with_advice_only()
+                            .with_benefit(RepairBenefit::Internet);
+                            issue.is_selected = false;
+                            issues.push(issue);
+                            continue;
+                        }
                         let recommended_fix = if self.auto_backup_registry {
                             "Switch the adapter back to automatic DNS (after a registry backup)"
                         } else {
