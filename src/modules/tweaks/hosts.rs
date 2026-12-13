@@ -179,6 +179,10 @@ pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let was_readonly = match std::fs::metadata(path) {
         Ok(meta) if meta.permissions().readonly() => {
             let mut perms = meta.permissions();
+            // Windows-only crate: `set_readonly(false)` only clears
+            // `FILE_ATTRIBUTE_READONLY` without altering NTFS ACLs (the Unix
+            // world-writable hazard does not apply).
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             std::fs::set_permissions(path, perms).is_ok()
         }

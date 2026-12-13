@@ -350,6 +350,9 @@ fn sweep_locked_read_only_file_counts_locked_bytes_and_stays_intact() {
     assert!(std::fs::metadata(&locked).unwrap().permissions().readonly());
     drop(_hold);
     let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    // Windows-only test cleanup: clears `FILE_ATTRIBUTE_READONLY` so `TempDir::drop`
+    // can remove the file (the Unix world-writable hazard does not apply).
+    #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     let _ = std::fs::set_permissions(&locked, perms);
 }
