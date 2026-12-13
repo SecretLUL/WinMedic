@@ -1850,3 +1850,82 @@ async fn scan_cancel_and_abort_clamp_stale_selected_filtered_index() {
         "aborted scan must clamp selected_filtered_index to restored list bounds"
     );
 }
+
+#[tokio::test]
+async fn real_repair_clears_stale_scan_diff_while_dry_run_and_zero_fixes_preserve_it() {
+    use crate::engine::scan_diff::{ScanDiff, ScanSnapshot};
+
+    let sample_diff = || {
+        let prev = ScanSnapshot::from_issues_at(&[page_file_issue("a")], 70, "2026-10-10 09:00:00");
+        let curr = ScanSnapshot::from_issues_at(&[page_file_issue("b")], 80, "2026-10-10 10:00:00");
+        ScanDiff::compute(&prev, &curr)
+    };
+
+    // 1. Real repair completing with fixed_count > 0 clears stale ScanDiff.
+    let (mut app, tx) = repairing_app(1);
+    app.dry_run = false;
+    app.scan.last_diff = Some(sample_diff());
+    tx.send(RepairEvent::AllRepairsCompleted {
+        fixed_count: 1,
+        failed_count: 0,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(
+        app.scan.last_diff, None,
+        "real repair with fixes must clear stale ScanDiff"
+    );
+
+    // 2. Cancelled real repair that already fixed at least one issue also clears stale ScanDiff.
+    let (mut app, tx) = repairing_app(2);
+    app.dry_run = false;
+    app.scan.last_diff = Some(sample_diff());
+    tx.send(RepairEvent::RepairsCancelled {
+        fixed_count: 1,
+        failed_count: 0,
+        remaining: 1,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(
+        app.scan.last_diff, None,
+        "cancelled real repair with >= 1 fix must clear stale ScanDiff"
+    );
+
+    // 3. Dry-run simulation must preserve ScanDiff because nothing changed.
+    let expected = sample_diff();
+    let (mut app, tx) = repairing_app(1);
+    app.dry_run = true;
+    app.scan.last_diff = Some(expected.clone());
+    tx.send(RepairEvent::AllRepairsCompleted {
+        fixed_count: 1,
+        failed_count: 0,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(
+        app.scan.last_diff,
+        Some(expected.clone()),
+        "dry-run simulation must not wipe ScanDiff"
+    );
+
+    // 4. Real repair with zero fixes (all failed) preserves ScanDiff.
+    let (mut app, tx) = repairing_app(1);
+    app.dry_run = false;
+    app.scan.last_diff = Some(expected.clone());
+    tx.send(RepairEvent::AllRepairsCompleted {
+        fixed_count: 0,
+        failed_count: 1,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(
+        app.scan.last_diff,
+        Some(expected),
+        "real repair with fixed_count == 0 must preserve ScanDiff"
+    );
+}

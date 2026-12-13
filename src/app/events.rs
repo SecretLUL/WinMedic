@@ -598,6 +598,9 @@ impl App {
             self.save_scan_state();
         }
         if repair_ended {
+            if !self.dry_run && self.repair.fixed_count > 0 {
+                self.scan.last_diff = None;
+            }
             self.repair.current_fix_title.clear();
             self.end_repair_step();
             self.repair.event_rx = None;
