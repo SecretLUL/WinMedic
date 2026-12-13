@@ -42,11 +42,121 @@ pub const BCD_NO_INTEGRITY_CHECKS_ID: &str = "tweak_bcd_nointegritychecks";
 /// Returns 0 when unknown so `numproc` never produces a false positive.
 pub type CpuCountSource = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Parse the total hardware thread count across all populated central
+/// processors from a raw Windows `RSMB` (`GetSystemFirmwareTable`) SMBIOS
+/// firmware table.
+///
+/// SMBIOS Type 4 (`Processor Information`) reports the physical CPU's thread
+/// count directly from firmware, so it is unaffected by a BCD `numproc` boot
+/// cap (unlike `std::thread::available_parallelism()`). Returns `None` if the
+/// table is truncated, has no populated Type 4 central processor entries, or
+/// reports zero threads/cores.
+pub fn parse_smbios_type4_threads(raw: &[u8]) -> Option<u64> {
+    // RawSMBIOSData header: 4 version/method bytes + u32 LE table length.
+    let table_len = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?) as usize;
+    let table_end = 8usize.checked_add(table_len)?.min(raw.len());
+    let table = raw.get(8..table_end)?;
+
+    let mut pos = 0usize;
+    let mut total_threads = 0u64;
+
+    while pos + 4 <= table.len() {
+        let struct_type = table[pos];
+        let len = table[pos + 1] as usize;
+        if len < 4 || pos + len > table.len() {
+            break;
+        }
+        // Type 127 marks End-of-Table.
+        if struct_type == 127 {
+            break;
+        }
+        if struct_type == 4 {
+            let entry = &table[pos..pos + len];
+            // Offset 0x05: Processor Type (0x03 = Central Processor).
+            let is_central_cpu = len <= 0x05 || entry[0x05] == 0x03;
+            // Offset 0x18: Status bit 6 (0x40) = CPU Socket Populated.
+            let is_populated = len <= 0x18 || (entry[0x18] & 0x40) != 0;
+            if is_central_cpu && is_populated {
+                let threads = if len > 0x25 {
+                    let tc = entry[0x25];
+                    if tc == 0xFF && len > 0x2F {
+                        u16::from_le_bytes([entry[0x2E], entry[0x2F]]) as u64
+                    } else {
+                        tc as u64
+                    }
+                } else {
+                    0
+                };
+                let count = if threads > 0 {
+                    threads
+                } else if len > 0x23 {
+                    // Fallback to CoreCount / CoreCount2 when ThreadCount is absent or 0.
+                    let cc = entry[0x23];
+                    if cc == 0xFF && len > 0x2B {
+                        u16::from_le_bytes([entry[0x2A], entry[0x2B]]) as u64
+                    } else {
+                        cc as u64
+                    }
+                } else {
+                    0
+                };
+                total_threads = total_threads.saturating_add(count);
+            }
+        }
+
+        // Advance past the formatted structure and its double-NUL-terminated string set.
+        let mut cursor = pos + len;
+        let mut found_end = false;
+        while cursor + 1 < table.len() {
+            if table[cursor] == 0 && table[cursor + 1] == 0 {
+                pos = cursor + 2;
+                found_end = true;
+                break;
+            }
+            cursor += 1;
+        }
+        if !found_end {
+            break;
+        }
+    }
+
+    (total_threads > 0).then_some(total_threads)
+}
+
+#[cfg(windows)]
+fn smbios_hardware_threads() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
+    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+    if needed < 8 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let written =
+        unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if written < 8 || written as usize > buf.len() {
+        return None;
+    }
+    parse_smbios_type4_threads(&buf[..written as usize])
+}
+
+#[cfg(not(windows))]
+fn smbios_hardware_threads() -> Option<u64> {
+    None
+}
+
+/// Hardware logical CPU count independent of any active BCD `numproc` cap.
+///
+/// Reads SMBIOS Type 4 `ThreadCount` via `GetSystemFirmwareTable('RSMB')` so a
+/// machine already booted with `numproc = N` still reports its real hardware
+/// thread count when `bcdedit` fallback runs, taking the max with
+/// `std::thread::available_parallelism()`.
 pub fn real_cpu_count() -> CpuCountSource {
     Arc::new(|| {
-        std::thread::available_parallelism()
+        let os_cpus = std::thread::available_parallelism()
             .map(|n| n.get() as u64)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        smbios_hardware_threads().unwrap_or(0).max(os_cpus)
     })
 }
 
@@ -54,7 +164,22 @@ pub fn real_cpu_count() -> CpuCountSource {
 /// logical CPU count from `Win32_Processor` (`ThreadCount` from SMBIOS is not
 /// capped by `numproc`, so taking the max with `NumberOfLogicalProcessors` and
 /// `[Environment]::ProcessorCount` reveals the real hardware thread count).
-pub(super) const BCD_WMI_SCRIPT: &str = r#"try {
+///
+/// The CPU count is queried first so even if `BcdStore` fails and the caller
+/// falls back to `bcdedit /enum {current}`, the hardware thread count is still
+/// returned in the error JSON.
+pub(super) const BCD_WMI_SCRIPT: &str = r#"$cpus = [uint64][Environment]::ProcessorCount
+try {
+  $procs = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop)
+  $tc = [uint64]0; $lp = [uint64]0
+  foreach ($p in $procs) {
+    if ($null -ne $p.ThreadCount) { $tc += [uint64]$p.ThreadCount }
+    if ($null -ne $p.NumberOfLogicalProcessors) { $lp += [uint64]$p.NumberOfLogicalProcessors }
+  }
+  if ($tc -gt $cpus) { $cpus = $tc }
+  if ($lp -gt $cpus) { $cpus = $lp }
+} catch {}
+try {
   $cls = Get-CimClass -Namespace 'root/wmi' -ClassName BcdStore -ErrorAction Stop
   $sr = Invoke-CimMethod -CimClass $cls -MethodName OpenStore -Arguments @{ File = '' } -ErrorAction Stop
   if (-not $sr.ReturnValue -or -not $sr.Store) { throw 'OpenStore failed' }
@@ -68,20 +193,9 @@ pub(super) const BCD_WMI_SCRIPT: &str = r#"try {
     if ($null -ne $_.PSObject.Properties['Boolean'] -and $null -ne $_.Boolean) { $obj['boolean'] = [bool]$_.Boolean }
     [PSCustomObject]$obj
   })
-  $cpus = [uint64][Environment]::ProcessorCount
-  try {
-    $procs = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop)
-    $tc = [uint64]0; $lp = [uint64]0
-    foreach ($p in $procs) {
-      if ($null -ne $p.ThreadCount) { $tc += [uint64]$p.ThreadCount }
-      if ($null -ne $p.NumberOfLogicalProcessors) { $lp += [uint64]$p.NumberOfLogicalProcessors }
-    }
-    if ($tc -gt $cpus) { $cpus = $tc }
-    if ($lp -gt $cpus) { $cpus = $lp }
-  } catch {}
   [PSCustomObject]@{ ok = $true; logical_cpus = $cpus; elements = $els } | ConvertTo-Json -Depth 4 -Compress
 } catch {
-  [PSCustomObject]@{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+  [PSCustomObject]@{ ok = $false; logical_cpus = $cpus; error = $_.Exception.Message } | ConvertTo-Json -Compress
 }"#;
 
 /// Parsed BCD settings of `{current}` relevant to tweak traps.
@@ -233,15 +347,28 @@ pub fn parse_bcd_wmi_json(stdout: &str) -> Result<BcdState, String> {
     Ok(state)
 }
 
+/// Extract `logical_cpus` reported alongside a failed [`BCD_WMI_SCRIPT`] JSON
+/// response so the `bcdedit` fallback can still use `Win32_Processor` hardware
+/// thread count when `root/cimv2` succeeded even though `root/wmi` `BcdStore`
+/// failed.
+pub(super) fn parse_bcd_wmi_fallback_cpus(stdout: &str) -> u64 {
+    serde_json::from_str::<RawBcdResponse>(stdout.trim())
+        .ok()
+        .and_then(|resp| resp.logical_cpus)
+        .unwrap_or(0)
+}
+
 /// Parse an unambiguous boolean token printed by `bcdedit /enum {current}`.
 /// Returns `None` for unrecognized localized text so we fail safe instead of
 /// inventing a finding.
 fn parse_bcdedit_bool(value: &str) -> Option<bool> {
     match value.trim().to_lowercase().as_str() {
-        "yes" | "true" | "on" | "1" | "ja" | "oui" | "sí" | "si" | "sim" | "sì" | "tak" | "da"
-        | "はい" | "是" | "예" => Some(true),
-        "no" | "false" | "off" | "0" | "nein" | "non" | "não" | "nie" | "нет" | "いいえ" | "否"
-        | "아니요" => Some(false),
+        "yes" | "true" | "on" | "1" | "ja" | "oui" | "sí" | "si" | "sim" | "sì" | "tak" | "да"
+        | "da" | "так" | "ano" | "áno" | "evet" | "igen" | "kyllä" | "ναι" | "はい" | "是"
+        | "예" => Some(true),
+        "no" | "false" | "off" | "0" | "nein" | "nee" | "nej" | "nei" | "non" | "não" | "nao"
+        | "nie" | "нет" | "ні" | "ne" | "hayır" | "hayir" | "nem" | "ei" | "nu" | "όχι"
+        | "いいえ" | "否" | "아니요" | "아니오" => Some(false),
         _ => None,
     }
 }

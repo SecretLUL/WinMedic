@@ -167,6 +167,169 @@ nointegritychecks       Ja\r\n";
     assert!(parse_bcdedit_enum("Zugriff verweigert.", 8).is_err());
 }
 
+#[test]
+fn bcdedit_bool_parses_cyrillic_russian_and_standard_localized_tokens() {
+    // Russian Windows prints Cyrillic "Да" / "Нет" (previously missed because
+    // only Latin "da" was listed).
+    let russian = "\r\nЗагрузка Windows\r\n----------------\r\n\
+Идентификатор           {current}\r\n\
+useplatformclock        Да\r\n\
+testsigning             Нет\r\n\
+nointegritychecks       ДА\r\n";
+    let state = parse_bcdedit_enum(russian, 12).unwrap();
+    assert_eq!(state.useplatformclock, Some(true));
+    assert_eq!(state.testsigning, Some(false));
+    assert_eq!(state.nointegritychecks, Some(true));
+
+    // Additional Windows display languages (FR, ES, PT, IT, PL, TR, CS, NL, UK, JP, ZH, KO).
+    for (yes_tok, no_tok) in [
+        ("Oui", "Non"),
+        ("Sí", "No"),
+        ("Sim", "Não"),
+        ("Sì", "No"),
+        ("Tak", "Nie"),
+        ("Evet", "Hayır"),
+        ("Ano", "Ne"),
+        ("Ja", "Nee"),
+        ("Так", "Ні"),
+        ("はい", "いいえ"),
+        ("是", "否"),
+        ("예", "아니요"),
+    ] {
+        let dump = format!(
+            "identifier {{current}}\r\nuseplatformclock {yes_tok}\r\ntestsigning {no_tok}\r\n"
+        );
+        let s = parse_bcdedit_enum(&dump, 8).unwrap();
+        assert_eq!(s.useplatformclock, Some(true), "yes token: {yes_tok}");
+        assert_eq!(s.testsigning, Some(false), "no token: {no_tok}");
+    }
+}
+
+/// Build a synthetic `RawSMBIOSData` buffer from `(struct_type, formatted_body)` entries.
+fn build_smbios_raw(entries: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut table = Vec::new();
+    for (idx, &(stype, body)) in entries.iter().enumerate() {
+        let len = (4 + body.len()) as u8;
+        table.push(stype);
+        table.push(len);
+        table.extend_from_slice(&(idx as u16).to_le_bytes());
+        table.extend_from_slice(body);
+        // Empty string set terminator.
+        table.extend_from_slice(&[0, 0]);
+    }
+    let mut raw = vec![0u8, 3, 2, 0];
+    raw.extend_from_slice(&(table.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&table);
+    raw
+}
+
+fn smbios_type4_body(
+    proc_type: u8,
+    status: u8,
+    core_count: u8,
+    thread_count: u8,
+    core_count2: Option<u16>,
+    thread_count2: Option<u16>,
+) -> Vec<u8> {
+    // Full formatted length = 0x30 (48 bytes) => body after 4-byte header is 44 bytes.
+    let mut full = vec![0u8; 0x30];
+    full[0x05] = proc_type;
+    full[0x18] = status;
+    full[0x23] = core_count;
+    full[0x25] = thread_count;
+    if let Some(cc2) = core_count2 {
+        full[0x2A..0x2C].copy_from_slice(&cc2.to_le_bytes());
+    }
+    if let Some(tc2) = thread_count2 {
+        full[0x2E..0x30].copy_from_slice(&tc2.to_le_bytes());
+    }
+    full[4..].to_vec()
+}
+
+#[test]
+fn smbios_type4_parser_reads_hardware_threads_independently_of_os_cap() {
+    // Single populated 12-thread CPU alongside an unpopulated socket and a non-CPU entry.
+    let populated_12 = smbios_type4_body(0x03, 0x41, 6, 12, None, None);
+    let empty_socket = smbios_type4_body(0x03, 0x00, 6, 12, None, None);
+    let math_coproc = smbios_type4_body(0x04, 0x41, 1, 1, None, None);
+    let raw = build_smbios_raw(&[
+        (0, &[0u8; 16]),
+        (4, &populated_12),
+        (4, &empty_socket),
+        (4, &math_coproc),
+    ]);
+    assert_eq!(parse_smbios_type4_threads(&raw), Some(12));
+
+    // Dual-socket SMBIOS 3.0+ with ThreadCount == 0xFF -> ThreadCount2 (256 each = 512).
+    let high_core = smbios_type4_body(0x03, 0x41, 0xFF, 0xFF, Some(128), Some(256));
+    let dual = build_smbios_raw(&[(4, &high_core), (4, &high_core)]);
+    assert_eq!(parse_smbios_type4_threads(&dual), Some(512));
+
+    // Legacy Type 4 where ThreadCount is 0 falls back to CoreCount.
+    let core_only = smbios_type4_body(0x03, 0x41, 8, 0, None, None);
+    assert_eq!(
+        parse_smbios_type4_threads(&build_smbios_raw(&[(4, &core_only)])),
+        Some(8)
+    );
+
+    // Truncated / empty / garbage buffers safely yield None.
+    assert_eq!(parse_smbios_type4_threads(&[]), None);
+    assert_eq!(parse_smbios_type4_threads(&[0; 7]), None);
+    assert_eq!(parse_smbios_type4_threads(&[0; 20]), None);
+}
+
+#[tokio::test]
+async fn bcdedit_fallback_detects_active_numproc_cap_after_reboot() {
+    // Simulate a 12-thread CPU already rebooted with `numproc = 4`:
+    // OS-visible available_parallelism() is 4, so `cpu_count` returns 4,
+    // while `BCD_WMI_SCRIPT` fails BcdStore but still reports Win32_Processor
+    // ThreadCount = 12 in its error JSON.
+    let dir = sandbox("bcd_numproc_reboot");
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "BcdStore",
+        CmdOutput::ok(r#"{"ok":false,"logical_cpus":12,"error":"BcdStore denied"}"#),
+    );
+    mock.add_response(
+        "bcdedit.exe /enum {current}",
+        CmdOutput::ok("identifier              {current}\r\nnumproc                 4\r\n"),
+    );
+    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
+    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "Get-MpPreference",
+        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
+    );
+    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
+    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
+
+    let module = build_module(mock, dir.path(), false).with_cpu_count(Arc::new(|| 4));
+    let issues = module.scan(None).await.unwrap();
+    let numproc = issues
+        .iter()
+        .find(|i| i.id == BCD_NUMPROC_ID)
+        .expect("numproc=4 cap on 12-thread CPU must still be detected after reboot");
+    assert!(numproc.title.contains("4 of 12"), "{}", numproc.title);
+}
+
+#[cfg(windows)]
+#[test]
+fn real_cpu_count_reports_positive_hardware_threads_on_windows() {
+    let os_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(0);
+    let count = real_cpu_count()();
+    assert!(count >= os_cpus && count > 0, "count={count}, os={os_cpus}");
+}
+
+#[tokio::test]
+async fn bcd_wmi_script_parses_in_powershell() {
+    assert_eq!(
+        crate::utils::cmd::powershell_parse_errors(BCD_WMI_SCRIPT).await,
+        0
+    );
+}
+
 #[tokio::test]
 async fn bcd_scan_uses_wmi_and_falls_back_to_bcdedit_or_reports_not_checked() {
     let dir = sandbox("bcd_scan");

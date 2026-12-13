@@ -35,7 +35,7 @@ pub use bcd::{
     BCD_TEST_SIGNING_ID, BCD_TRUNCATE_MEMORY_ID, BCD_TYPE_NO_INTEGRITY_CHECKS, BCD_TYPE_NUMPROC,
     BCD_TYPE_REMOVE_MEMORY, BCD_TYPE_SAFE_BOOT, BCD_TYPE_TEST_SIGNING, BCD_TYPE_TRUNCATE_MEMORY,
     BCD_TYPE_USE_PLATFORM_CLOCK, BCD_USE_PLATFORM_CLOCK_ID, BcdHit, BcdState, CpuCountSource,
-    bcd_hits, parse_bcd_wmi_json, parse_bcdedit_enum, real_cpu_count,
+    bcd_hits, parse_bcd_wmi_json, parse_bcdedit_enum, parse_smbios_type4_threads, real_cpu_count,
 };
 pub use defender::{
     BroadDefenderExclusions, DEFENDER_BROAD_EXCLUSIONS_ID, DEFENDER_OFF, DEFENDER_POLICY_KEY,
@@ -59,7 +59,10 @@ pub use tls::{
     auth_root_policy_hit, tls12_client_state,
 };
 
-use bcd::{BCD_ID_PREFIX, BCD_WMI_SCRIPT, bcd_element_for_issue, bcd_element_still_active};
+use bcd::{
+    BCD_ID_PREFIX, BCD_WMI_SCRIPT, bcd_element_for_issue, bcd_element_still_active,
+    parse_bcd_wmi_fallback_cpus,
+};
 use defender::{DEFENDER_EXCLUSIONS_SCRIPT, DEFENDER_STATUS_SCRIPT, POLICY_REFRESH_ARGS};
 use devices::{
     CHAIN_ID_PREFIX, CONTROL_KEY, DEFAULT_SPLIT_THRESHOLD_KB, DEVICE_DISABLED, DEVICE_ID_PREFIX,
@@ -1125,21 +1128,24 @@ impl TweaksModule {
     /// `ROOT\WMI` `BcdStore`, falling back to `bcdedit.exe /enum {current}`
     /// when WMI is unavailable.
     async fn read_bcd_state(&self) -> Result<BcdState, String> {
-        let wmi_err = match self
+        let (wmi_err, wmi_cpus) = match self
             .runner
             .query_powershell(BCD_WMI_SCRIPT, Duration::from_secs(20))
             .await
         {
             Ok(out) if out.success => match parse_bcd_wmi_json(&out.stdout) {
                 Ok(state) => return Ok(state),
-                Err(e) => e,
+                Err(e) => (e, parse_bcd_wmi_fallback_cpus(&out.stdout)),
             },
-            Ok(out) => format!(
-                "BcdStore WMI failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
+            Ok(out) => (
+                format!(
+                    "BcdStore WMI failed (exit code {:?}): {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                ),
+                0,
             ),
-            Err(e) => e,
+            Err(e) => (e, 0),
         };
 
         let out = self
@@ -1158,7 +1164,8 @@ impl TweaksModule {
                 out.stderr.trim()
             ));
         }
-        parse_bcdedit_enum(&out.stdout, (self.cpu_count)())
+        let logical_cpus = wmi_cpus.max((self.cpu_count)());
+        parse_bcdedit_enum(&out.stdout, logical_cpus)
             .map_err(|e| format!("{wmi_err}; bcdedit fallback failed: {e}"))
     }
 
