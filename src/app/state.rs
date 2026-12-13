@@ -320,6 +320,19 @@ pub struct UiOverlays {
     /// Timestamp when "Copy for AI" last succeeded, used for calm temporary
     /// "Copied for AI" UI feedback.
     pub ai_copied_at: Option<Instant>,
+    /// True when the startup crash check was requested while the first-start
+    /// modal was still open, deferring the check (and its `config.json` save)
+    /// until the user finishes the first-start modal.
+    pub deferred_crash_check: bool,
+}
+
+/// Serializes background `schtasks.exe` syncs for `WinMedicHelper` so rapid
+/// toggles never race each other or let a stale failure revert `config.helper_enabled`.
+#[derive(Default)]
+pub(super) struct HelperSyncState {
+    pub(super) seq: u64,
+    pub(super) in_flight: bool,
+    pub(super) pending: Option<(crate::config::SettingId, bool, u32, String)>,
 }
 
 pub struct App {
@@ -373,6 +386,7 @@ pub struct App {
 
     /// Cancels whichever scan or repair run is currently active.
     pub(super) cancel_token: Option<CancellationToken>,
+    pub(super) helper_sync: HelperSyncState,
     pub(super) bg_tx: UnboundedSender<BackgroundEvent>,
     pub(super) bg_rx: UnboundedReceiver<BackgroundEvent>,
 }
@@ -591,6 +605,7 @@ impl App {
             quit_when_repairs_end: false,
             settings_changed_while_busy: false,
             cancel_token: None,
+            helper_sync: HelperSyncState::default(),
             bg_tx,
             bg_rx,
         };
@@ -1040,8 +1055,9 @@ impl App {
     /// Persist the latest scan results, health score, and module statuses to disk.
     pub fn save_scan_state(&self) {
         // Guarded by the same seam as the browser and the UAC prompt: an `App`
-        // that was never handed the real machine does not write to it.
-        if !self.system_actions.persist_scan_state {
+        // that was never handed the real machine does not write to it, and an
+        // in-progress scan must never overwrite the last completed scan on disk.
+        if !self.system_actions.persist_scan_state || self.scan.is_scanning {
             return;
         }
         if let Some(state) = self.scan_to_save() {
