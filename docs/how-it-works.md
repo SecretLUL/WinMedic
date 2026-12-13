@@ -196,6 +196,13 @@ line.
     CBS.log or the `CbsPersist_*.log` files, which System Integrity reads), WER
     crash archives, D3D shader & certificate caches, your Recycle Bin (this
     account's, on the fixed drives), system temp.
+  - To avoid repeating the multi-minute `DISM /AnalyzeComponentStore` run on
+    consecutive scans, WinMedic keeps a short-term cache (up to 24 hours) in
+    `%APPDATA%\WinMedic` keyed to the Component Based Servicing registry
+    markers (`LastModified_UTC`, `Packages` subkey count and last-write time).
+    Any marker change, pending reboot/servicing flag, or `StartComponentCleanup`
+    run invalidates the cache and triggers a fresh DISM analysis; a completed
+    post-cleanup verification refreshes it for the next rescan.
 - **What it fixes:**
   - Runs `StartComponentCleanup` and counts the reclaimable packages before and
     after it; "before" is the scan's count when that is less than ten minutes

@@ -7,10 +7,10 @@ pub(crate) mod tests;
 
 pub use crate::utils::fs_stats::{DirStats, format_bytes};
 pub use paths::{
-    CleanerPaths, discover_browser_cache_dirs, discover_delivery_optimization_dirs,
-    discover_recycle_bin_dirs, discover_setup_log_dirs, discover_shader_and_cert_dirs,
-    discover_system_temp_dirs, discover_wer_and_dump_dirs, get_app_data, get_local_app_data,
-    get_program_data, get_system_root, get_user_profile,
+    CleanerPaths, WinSxSCachePolicy, discover_browser_cache_dirs,
+    discover_delivery_optimization_dirs, discover_recycle_bin_dirs, discover_setup_log_dirs,
+    discover_shader_and_cert_dirs, discover_system_temp_dirs, discover_wer_and_dump_dirs,
+    get_app_data, get_local_app_data, get_program_data, get_system_root, get_user_profile,
 };
 pub use sweep::{
     CleanStats, MIN_REPORTABLE_BROWSER_CACHE_BYTES, MIN_REPORTABLE_CLEANUP_BYTES,
@@ -19,13 +19,16 @@ pub use sweep::{
     scan_recycle_bin_contents, scan_temp_dir, sweep_blocking, worth_reporting,
 };
 pub use winsxs::{
-    WINSXS_ANALYSIS_SECONDS_FILE, WINSXS_PACKAGES_LEFT_FILE, WinSxSAnalysis, parse_winsxs_analysis,
+    CachedWinSxSAnalysis, ComponentStoreState, WINSXS_ANALYSIS_CACHE_FILE,
+    WINSXS_ANALYSIS_SECONDS_FILE, WINSXS_CACHE_MAX_AGE, WINSXS_PACKAGES_LEFT_FILE, WinSxSAnalysis,
+    parse_winsxs_analysis, read_live_component_store_state,
 };
 
 use crate::engine::issue::{Issue, RepairPace, RiskScore, Severity};
 use crate::modules::{
-    DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, Repaired, SERVICING_TIMEOUT,
-    console_lines, dism_finished, dism_restart_note, send_fix_step, send_progress,
+    DISM_DONE_RESTART_PENDING, DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress,
+    Repaired, SERVICING_TIMEOUT, console_lines, dism_finished, dism_restart_note, send_fix_step,
+    send_progress,
 };
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
@@ -40,6 +43,9 @@ use winsxs::{
     DISM_CLEANUP_ARGS, DISM_VERIFY_TIMEOUT, WINSXS_UNPARSEABLE_NOT_CHECKED, analysis_percent,
     minutes_and_seconds, store_not_checked,
 };
+
+type StoreStateProbe = Arc<dyn Fn() -> Option<ComponentStoreState> + Send + Sync>;
+type UnixClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub struct SystemCleanerModule {
     config: ModuleConfig,
@@ -56,6 +62,12 @@ pub struct SystemCleanerModule {
     /// [`DISM_VERIFY_TIMEOUT`], or a test's own limit for package recounting
     /// during a repair.
     verify_timeout: Duration,
+    /// Test seam overriding the live CBS registry probe for WinSxS caching.
+    store_probe: Option<StoreStateProbe>,
+    /// Maximum age for reusing a cached WinSxS analysis ([`WINSXS_CACHE_MAX_AGE`]).
+    cache_max_age: Duration,
+    /// Test seam overriding `Utc::now().timestamp()` for cache TTL checks.
+    clock: Option<UnixClock>,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
@@ -94,8 +106,52 @@ impl SystemCleanerModule {
             analysis_tick: Duration::from_secs(1),
             analysis_timeout: DISM_ANALYZE_TIMEOUT,
             verify_timeout: DISM_VERIFY_TIMEOUT,
+            store_probe: None,
+            cache_max_age: WINSXS_CACHE_MAX_AGE,
+            clock: None,
             not_checked: Default::default(),
         }
+    }
+
+    /// For tests: inject a synthetic CBS store-state probe for the short-term
+    /// WinSxS analysis cache without touching the host machine's registry.
+    pub fn with_store_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn() -> Option<ComponentStoreState> + Send + Sync + 'static,
+    {
+        self.store_probe = Some(Arc::new(probe));
+        self
+    }
+
+    /// For tests: override the short-term WinSxS cache TTL.
+    pub fn with_cache_max_age(mut self, max_age: Duration) -> Self {
+        self.cache_max_age = max_age;
+        self
+    }
+
+    /// For tests: override the UTC Unix clock used for cache age comparisons.
+    pub fn with_clock<F>(mut self, clock: F) -> Self
+    where
+        F: Fn() -> i64 + Send + Sync + 'static,
+    {
+        self.clock = Some(Arc::new(clock));
+        self
+    }
+
+    fn probe_component_store(&self) -> Option<ComponentStoreState> {
+        if let Some(probe) = &self.store_probe {
+            probe()
+        } else if self.paths.winsxs_cache == WinSxSCachePolicy::LiveRegistry {
+            read_live_component_store_state()
+        } else {
+            None
+        }
+    }
+
+    fn now_unix(&self) -> i64 {
+        self.clock
+            .as_ref()
+            .map_or_else(|| chrono::Utc::now().timestamp(), |clock| clock())
     }
 
     /// For tests: how long the scan's count of reclaimable packages stands
@@ -209,31 +265,134 @@ impl SystemCleanerModule {
         total
     }
 
-    /// How many reclaimable packages DISM counts, or `None` when the store
-    /// could not be read, timed out, or DISM's output was unparseable.
+    /// Run `DISM /AnalyzeComponentStore` during a repair and return the parsed
+    /// analysis together with DISM's exit code, or `None` when DISM failed,
+    /// timed out, or produced unparseable output.
     ///
     /// Streamed and announced as its own repair sub-step so DISM's progress
     /// bar reaches the window instead of leaving the repair frozen at 100%
     /// after `StartComponentCleanup`.
-    async fn count_reclaimable_packages(
+    async fn analyze_component_store_for_repair(
         &self,
         issue_id: &str,
         progress_tx: &Option<Sender<FixProgress>>,
         dbg: &DebugTrace,
         step: &str,
-    ) -> Option<u32> {
+    ) -> Option<(WinSxSAnalysis, Option<i32>)> {
         send_fix_step(progress_tx, issue_id, step).await;
-        dbg.run_streaming(
-            &self.runner,
-            "dism.exe",
-            DISM_ANALYZE_ARGS,
-            console_lines(issue_id, progress_tx.as_ref()),
-            self.verify_timeout,
-        )
-        .await
-        .ok()
-        .filter(dism_finished)
-        .and_then(|out| parse_winsxs_analysis(&out.stdout).parsed_reclaimable_packages)
+        let out = dbg
+            .run_streaming(
+                &self.runner,
+                "dism.exe",
+                DISM_ANALYZE_ARGS,
+                console_lines(issue_id, progress_tx.as_ref()),
+                self.verify_timeout,
+            )
+            .await
+            .ok()
+            .filter(dism_finished)?;
+        let analysis = parse_winsxs_analysis(&out.stdout);
+        analysis.parsed_reclaimable_packages?;
+        Some((analysis, out.exit_code))
+    }
+
+    /// Turn a parsed [`WinSxSAnalysis`] (either freshly returned by DISM or
+    /// reused from the short-term cache) into scan state and findings.
+    async fn apply_winsxs_analysis(
+        &self,
+        analysis: &WinSxSAnalysis,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        match analysis.parsed_reclaimable_packages {
+            None => {
+                self.not_checked.push(WINSXS_UNPARSEABLE_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    99,
+                    "Component store not checked",
+                    Some(WINSXS_UNPARSEABLE_NOT_CHECKED),
+                )
+                .await;
+            }
+            Some(found) => {
+                if let Ok(mut scan_count) = self.scan_count.lock() {
+                    *scan_count = Some((found, Instant::now()));
+                }
+                let left_by_last_cleanup = self.paths.packages_left_by_last_cleanup();
+                if left_by_last_cleanup.is_some_and(|left| left != found) {
+                    self.paths.remember_packages_left(None);
+                }
+                if found > 0 && left_by_last_cleanup == Some(found) {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        99,
+                        "Component store cleanup has nothing to reclaim",
+                        Some(&format!(
+                            "DISM reports {found} reclaimable packages, as many as the last StartComponentCleanup left: it does not remove them. No finding raised until DISM reports a different number."
+                        )),
+                    )
+                    .await;
+                } else if found > 0 {
+                    let title = format!(
+                        "WinSxS component store cleanup recommended ({} reclaimable packages)",
+                        found
+                    );
+
+                    let mut details = Vec::new();
+                    if let Some(size) = &analysis.reported_size {
+                        details.push(format!("Explorer size: {}", size));
+                    }
+                    if let Some(backups) = &analysis.backups_size {
+                        details.push(format!("Backups: {}", backups));
+                    }
+                    if let Some(cache) = &analysis.cache_size {
+                        details.push(format!("Cache & temp: {}", cache));
+                    }
+                    details.push(format!("Reclaimable packages: {}", found));
+                    let details_str = details.join(" | ");
+
+                    issues.push(
+                        Issue::new(
+                            "sys_clean_winsxs",
+                            self.id(),
+                            title,
+                            "System & Cache Cleaner",
+                            Severity::Warning,
+                            RiskScore::Medium,
+                            "The Windows component store (WinSxS) holds superseded update packages and backup data that can safely be reclaimed.",
+                            details_str,
+                            "Clean the WinSxS component store via DISM (dism.exe /Online /Cleanup-Image /StartComponentCleanup)",
+                            vec![
+                                "Run dism.exe /Online /Cleanup-Image /StartComponentCleanup (may take several minutes)".to_string(),
+                                "Count the reclaimable packages again (dism.exe /Online /Cleanup-Image /AnalyzeComponentStore) and remember how many the cleanup left".to_string(),
+                            ],
+                        )
+                        .with_pace(RepairPace::Minutes)
+                        .with_frees_unmeasured(true)
+                        .with_deletes_files(true),
+                    );
+                } else if analysis.cleanup_recommended {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        99,
+                        "Component store cleanup has nothing to reclaim",
+                        Some(&format!(
+                            "DISM recommends a component store cleanup but reports 0 reclaimable packages{}. StartComponentCleanup has nothing to remove; that size sits in backups and disabled features, which only '/ResetBase' reclaims - at the price of no longer being able to uninstall any installed update. No finding raised.",
+                            analysis
+                                .backups_size
+                                .as_ref()
+                                .map(|b| format!(" ({} in backups and disabled features)", b))
+                                .unwrap_or_default()
+                        )),
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     /// The WinSxS repair: StartComponentCleanup, with the reclaimable packages
@@ -275,12 +434,12 @@ impl SystemCleanerModule {
                 let count = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return None,
-                    count = self.count_reclaimable_packages(
+                    res = self.analyze_component_store_for_repair(
                         issue_id,
                         &progress_tx,
                         &dbg,
                         "Counting reclaimable WinSxS packages (DISM)...",
-                    ) => count,
+                    ) => res.and_then(|(analysis, _)| analysis.parsed_reclaimable_packages),
                 };
                 send_fix_step(
                     &progress_tx,
@@ -307,25 +466,47 @@ impl SystemCleanerModule {
             },
         };
         if dism_finished(&out) {
+            // The cleanup modified the store: drop any pre-cleanup analysis
+            // cache immediately so a cancelled/timed-out verification never
+            // leaves stale scan numbers behind.
+            self.paths.clear_winsxs_analysis_cache();
             let restart = dism_restart_note(&out);
             let verified = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
-                left = self.count_reclaimable_packages(
+                res = self.analyze_component_store_for_repair(
                     issue_id,
                     &progress_tx,
                     &dbg,
                     "Verifying WinSxS component store after cleanup (DISM)...",
-                ) => Some(left),
+                ) => Some(res),
             };
-            let Some(left) = verified else {
+            let Some(verified) = verified else {
                 return Some(Ok(Repaired::Changed(format!(
                     "WinSxS component store cleaned successfully (StartComponentCleanup finished). Package verification was skipped after cancellation.{restart}"
                 ))));
             };
-            if let Some(left) = left {
+            let left = verified
+                .as_ref()
+                .and_then(|(analysis, _)| analysis.parsed_reclaimable_packages);
+            if let Some((analysis, verify_exit)) = verified
+                && let Some(left) = analysis.parsed_reclaimable_packages
+            {
                 self.paths
                     .remember_packages_left(Some(left).filter(|&n| n > 0));
+                if out.exit_code != Some(DISM_DONE_RESTART_PENDING)
+                    && verify_exit != Some(DISM_DONE_RESTART_PENDING)
+                    && let Some(state) = self
+                        .probe_component_store()
+                        .filter(ComponentStoreState::is_cacheable)
+                {
+                    self.paths
+                        .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
+                            self.now_unix(),
+                            state,
+                            analysis,
+                        ));
+                }
             }
             Some(Ok(match (before, left) {
                 // A failed, timed-out or unparseable verification must never turn a
@@ -705,167 +886,129 @@ impl DiagnosticModule for SystemCleanerModule {
         }
 
         // 8. WinSxS Component Store Deep Clean
-        self.runner.after_pending_powershell().await;
-        let last_time = self.paths.last_analysis_duration();
-        let expected = last_time.unwrap_or(ANALYSIS_EXPECTED_DEFAULT);
-        let step = match last_time {
-            Some(took) => format!(
-                "Analysing the WinSxS component store (DISM, took {} last time)...",
-                minutes_and_seconds(took)
-            ),
-            None => "Analysing the WinSxS component store (DISM, can take several minutes)..."
-                .to_string(),
-        };
-        send_progress(
-            &progress_tx,
-            self.id(),
-            ANALYSIS_STARTS_AT,
-            &step,
-            Some(&format!("dism.exe {}", DISM_ANALYZE_ARGS.join(" "))),
-        )
-        .await;
+        let store_before = self.probe_component_store();
+        let cached_analysis = store_before.as_ref().and_then(|state| {
+            let cached = self.paths.load_winsxs_analysis_cache()?;
+            cached
+                .reusable_for(state, self.now_unix(), self.cache_max_age)
+                .cloned()
+        });
 
-        let started = Instant::now();
-        let dism_check = {
-            let analysis = self
-                .runner
-                .run("dism.exe", DISM_ANALYZE_ARGS, self.analysis_timeout);
-            tokio::pin!(analysis);
-            let mut tick = tokio::time::interval(self.analysis_tick);
-            loop {
-                tokio::select! {
-                    biased;
-                    out = &mut analysis => break out,
-                    _ = tick.tick() => {
-                        send_progress(
-                            &progress_tx,
-                            self.id(),
-                            analysis_percent(started.elapsed(), expected),
-                            &step,
-                            None,
-                        )
-                        .await;
-                    }
-                }
-            }
-        };
-        if dism_check.as_ref().is_ok_and(dism_finished) {
-            self.paths.remember_analysis_duration(started.elapsed());
-        }
-
-        let unfinished = match &dism_check {
-            Ok(out) if dism_finished(out) => None,
-            Ok(out) => Some(match out.exit_code {
-                Some(code) => format!("DISM ended with exit code {code}"),
-                None => "DISM ended without an exit code".to_string(),
-            }),
-            Err(err) => Some(err.clone()),
-        };
-        if let Some(reason) = unfinished {
-            self.not_checked
-                .push(store_not_checked(&reason, self.analysis_timeout));
+        if let Some(analysis) = cached_analysis {
+            let count = analysis.reclaimable_packages;
+            let modified = store_before
+                .as_ref()
+                .map(|s| s.last_modified_utc.as_str())
+                .unwrap_or("unknown");
             send_progress(
                 &progress_tx,
                 self.id(),
-                99,
-                "Component store not checked",
+                95,
+                "Component store unchanged since the last check (cached)",
                 Some(&format!(
-                    "The component store analysis did not finish, so this scan cannot say whether it holds packages to reclaim: {reason}"
+                    "Skipped DISM /AnalyzeComponentStore: CBS markers unchanged (LastModified_UTC {modified}), no restart pending, and last analysis is less than {} hours old. Reusing {count} reclaimable package(s).",
+                    self.cache_max_age.as_secs() / 3600
                 )),
             )
             .await;
-        }
+            self.apply_winsxs_analysis(&analysis, &mut issues, &progress_tx)
+                .await;
+        } else {
+            self.runner.after_pending_powershell().await;
+            let last_time = self.paths.last_analysis_duration();
+            let expected = last_time.unwrap_or(ANALYSIS_EXPECTED_DEFAULT);
+            let step = match last_time {
+                Some(took) => format!(
+                    "Analysing the WinSxS component store (DISM, took {} last time)...",
+                    minutes_and_seconds(took)
+                ),
+                None => "Analysing the WinSxS component store (DISM, can take several minutes)..."
+                    .to_string(),
+            };
+            send_progress(
+                &progress_tx,
+                self.id(),
+                ANALYSIS_STARTS_AT,
+                &step,
+                Some(&format!("dism.exe {}", DISM_ANALYZE_ARGS.join(" "))),
+            )
+            .await;
 
-        if let Some(out) = dism_check.ok().filter(dism_finished) {
-            let analysis = parse_winsxs_analysis(&out.stdout);
-            match analysis.parsed_reclaimable_packages {
-                None => {
-                    self.not_checked.push(WINSXS_UNPARSEABLE_NOT_CHECKED);
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        99,
-                        "Component store not checked",
-                        Some(WINSXS_UNPARSEABLE_NOT_CHECKED),
-                    )
-                    .await;
-                }
-                Some(found) => {
-                    if let Ok(mut scan_count) = self.scan_count.lock() {
-                        *scan_count = Some((found, Instant::now()));
-                    }
-                    let left_by_last_cleanup = self.paths.packages_left_by_last_cleanup();
-                    if left_by_last_cleanup.is_some_and(|left| left != found) {
-                        self.paths.remember_packages_left(None);
-                    }
-                    if found > 0 && left_by_last_cleanup == Some(found) {
-                        send_progress(
-                            &progress_tx,
-                            self.id(),
-                            99,
-                            "Component store cleanup has nothing to reclaim",
-                            Some(&format!(
-                                "DISM reports {found} reclaimable packages, as many as the last StartComponentCleanup left: it does not remove them. No finding raised until DISM reports a different number."
-                            )),
-                        )
-                        .await;
-                    } else if found > 0 {
-                        let title = format!(
-                            "WinSxS component store cleanup recommended ({} reclaimable packages)",
-                            found
-                        );
-
-                        let mut details = Vec::new();
-                        if let Some(size) = &analysis.reported_size {
-                            details.push(format!("Explorer size: {}", size));
-                        }
-                        if let Some(backups) = &analysis.backups_size {
-                            details.push(format!("Backups: {}", backups));
-                        }
-                        if let Some(cache) = &analysis.cache_size {
-                            details.push(format!("Cache & temp: {}", cache));
-                        }
-                        details.push(format!("Reclaimable packages: {}", found));
-                        let details_str = details.join(" | ");
-
-                        issues.push(
-                            Issue::new(
-                                "sys_clean_winsxs",
+            let started = Instant::now();
+            let dism_check = {
+                let analysis =
+                    self.runner
+                        .run("dism.exe", DISM_ANALYZE_ARGS, self.analysis_timeout);
+                tokio::pin!(analysis);
+                let mut tick = tokio::time::interval(self.analysis_tick);
+                loop {
+                    tokio::select! {
+                        biased;
+                        out = &mut analysis => break out,
+                        _ = tick.tick() => {
+                            send_progress(
+                                &progress_tx,
                                 self.id(),
-                                title,
-                                "System & Cache Cleaner",
-                                Severity::Warning,
-                                RiskScore::Medium,
-                                "The Windows component store (WinSxS) holds superseded update packages and backup data that can safely be reclaimed.",
-                                details_str,
-                                "Clean the WinSxS component store via DISM (dism.exe /Online /Cleanup-Image /StartComponentCleanup)",
-                                vec![
-                                    "Run dism.exe /Online /Cleanup-Image /StartComponentCleanup (may take several minutes)".to_string(),
-                                    "Count the reclaimable packages again (dism.exe /Online /Cleanup-Image /AnalyzeComponentStore) and remember how many the cleanup left".to_string(),
-                                ],
+                                analysis_percent(started.elapsed(), expected),
+                                &step,
+                                None,
                             )
-                            .with_pace(RepairPace::Minutes)
-                            .with_frees_unmeasured(true)
-                            .with_deletes_files(true),
-                        );
-                    } else if analysis.cleanup_recommended {
-                        send_progress(
-                            &progress_tx,
-                            self.id(),
-                            99,
-                            "Component store cleanup has nothing to reclaim",
-                            Some(&format!(
-                                "DISM recommends a component store cleanup but reports 0 reclaimable packages{}. StartComponentCleanup has nothing to remove; that size sits in backups and disabled features, which only '/ResetBase' reclaims - at the price of no longer being able to uninstall any installed update. No finding raised.",
-                                analysis
-                                    .backups_size
-                                    .as_ref()
-                                    .map(|b| format!(" ({} in backups and disabled features)", b))
-                                    .unwrap_or_default()
-                            )),
-                        )
-                        .await;
+                            .await;
+                        }
                     }
                 }
+            };
+            if dism_check.as_ref().is_ok_and(dism_finished) {
+                self.paths.remember_analysis_duration(started.elapsed());
+            }
+
+            let unfinished = match &dism_check {
+                Ok(out) if dism_finished(out) => None,
+                Ok(out) => Some(match out.exit_code {
+                    Some(code) => format!("DISM ended with exit code {code}"),
+                    None => "DISM ended without an exit code".to_string(),
+                }),
+                Err(err) => Some(err.clone()),
+            };
+            if let Some(reason) = unfinished {
+                self.not_checked
+                    .push(store_not_checked(&reason, self.analysis_timeout));
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    99,
+                    "Component store not checked",
+                    Some(&format!(
+                        "The component store analysis did not finish, so this scan cannot say whether it holds packages to reclaim: {reason}"
+                    )),
+                )
+                .await;
+            }
+
+            if let Some(out) = dism_check.ok().filter(dism_finished) {
+                let analysis = parse_winsxs_analysis(&out.stdout);
+                if analysis.parsed_reclaimable_packages.is_some() {
+                    if out.exit_code != Some(DISM_DONE_RESTART_PENDING) {
+                        let store_after = self.probe_component_store();
+                        if let Some(state) = store_after
+                            && store_before.as_ref() == Some(&state)
+                            && state.is_cacheable()
+                        {
+                            self.paths
+                                .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
+                                    self.now_unix(),
+                                    state,
+                                    analysis.clone(),
+                                ));
+                        } else if store_before.is_some() {
+                            self.paths.clear_winsxs_analysis_cache();
+                        }
+                    } else {
+                        self.paths.clear_winsxs_analysis_cache();
+                    }
+                }
+                self.apply_winsxs_analysis(&analysis, &mut issues, &progress_tx)
+                    .await;
             }
         }
 

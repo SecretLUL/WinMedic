@@ -2,11 +2,27 @@
 
 use crate::modules::system_cleaner::sweep::TEMP_FILE_MIN_AGE;
 use crate::modules::system_cleaner::winsxs::{
-    WINSXS_ANALYSIS_SECONDS_FILE, WINSXS_PACKAGES_LEFT_FILE,
+    CachedWinSxSAnalysis, WINSXS_ANALYSIS_CACHE_FILE, WINSXS_ANALYSIS_SECONDS_FILE,
+    WINSXS_PACKAGES_LEFT_FILE,
 };
+use crate::utils::fs_stats::{open_no_follow, reached_without_link, write_atomic_no_follow};
 use crate::utils::known_folders;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Whether [`CleanerPaths`] permits validating cached `DISM /AnalyzeComponentStore`
+/// results against the live Windows Component Based Servicing registry (#279).
+///
+/// Defaults to [`Self::Disabled`] so test seams (`inert`, `rooted_at`, `from_env`)
+/// never read the host machine's `HKLM` CBS keys by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WinSxSCachePolicy {
+    #[default]
+    Disabled,
+    LiveRegistry,
+}
 
 /// The Windows folder and `C:\ProgramData`, as Windows reports them, not as
 /// `%SystemRoot%` and `%ProgramData%` say: see
@@ -302,6 +318,9 @@ pub struct CleanerPaths {
     /// was written: [`TEMP_FILE_MIN_AGE`] on the real machine, no time
     /// under [`Self::rooted_at`], whose files a test has just written.
     pub temp_min_age: Duration,
+    /// Whether the short-term WinSxS analysis cache may probe the live
+    /// Windows CBS registry. Enabled only by [`Self::from_env_remembering`].
+    pub winsxs_cache: WinSxSCachePolicy,
 }
 
 impl CleanerPaths {
@@ -324,6 +343,7 @@ impl CleanerPaths {
             recycle_bins,
             data_dir: None,
             temp_min_age: TEMP_FILE_MIN_AGE,
+            winsxs_cache: WinSxSCachePolicy::Disabled,
         }
     }
 
@@ -349,6 +369,7 @@ impl CleanerPaths {
     pub fn from_env_remembering() -> Self {
         Self {
             data_dir: known_folders::roaming_app_data().map(|dir| dir.join("WinMedic")),
+            winsxs_cache: WinSxSCachePolicy::LiveRegistry,
             ..Self::from_env()
         }
     }
@@ -366,6 +387,7 @@ impl CleanerPaths {
             recycle_bins: Vec::new(),
             data_dir: None,
             temp_min_age: TEMP_FILE_MIN_AGE,
+            winsxs_cache: WinSxSCachePolicy::Disabled,
         }
     }
 
@@ -383,6 +405,7 @@ impl CleanerPaths {
             recycle_bins: vec![base.join("$Recycle.Bin")],
             data_dir: Some(base.join("AppData").join("Roaming").join("WinMedic")),
             temp_min_age: Duration::ZERO,
+            winsxs_cache: WinSxSCachePolicy::Disabled,
         }
     }
 
@@ -432,6 +455,46 @@ impl CleanerPaths {
             None => {
                 let _ = std::fs::remove_file(file);
             }
+        }
+    }
+
+    /// Read the short-term WinSxS analysis cache from `data_dir`, returning
+    /// `None` if absent, symlinked, unreadable, or malformed.
+    pub(super) fn load_winsxs_analysis_cache(&self) -> Option<CachedWinSxSAnalysis> {
+        let file = self.data_dir.as_ref()?.join(WINSXS_ANALYSIS_CACHE_FILE);
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let mut handle = open_no_follow(&file, &mut opts).ok()?;
+        let mut text = String::new();
+        handle.read_to_string(&mut text).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Persist a validated WinSxS analysis snapshot atomically. Best effort:
+    /// on failure the next scan simply runs DISM again.
+    pub(super) fn save_winsxs_analysis_cache(&self, entry: &CachedWinSxSAnalysis) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        if !reached_without_link(dir) {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(entry) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = write_atomic_no_follow(&dir.join(WINSXS_ANALYSIS_CACHE_FILE), &bytes);
+    }
+
+    /// Drop any cached WinSxS analysis (e.g. after `StartComponentCleanup` or
+    /// when a pending reboot is detected).
+    pub(super) fn clear_winsxs_analysis_cache(&self) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        let file = dir.join(WINSXS_ANALYSIS_CACHE_FILE);
+        if reached_without_link(&file) {
+            let _ = std::fs::remove_file(file);
         }
     }
 }
