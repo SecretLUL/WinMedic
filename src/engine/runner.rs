@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::engine::issue::{Issue, Severity};
+use crate::engine::issue::{Issue, RepairPhase, Severity};
 use crate::modules::{
     DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, Repaired, get_all_modules,
     get_all_modules_with_runner,
@@ -1209,7 +1209,8 @@ enum SingleRepairOutcome {
     Cancelled,
 }
 
-/// Indices of selected, repairable issues sorted stably by [`RepairPhase`].
+/// Indices of selected, repairable issues sorted stably by [`RepairPhase`]
+/// and intra-phase dependency rank.
 ///
 /// Sorting indices rather than mutating the caller's slice preserves display
 /// order for UI/tests while executing every repair in dependency-phase order.
@@ -1219,7 +1220,13 @@ pub(crate) fn repair_order(issues: &[Issue]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..issues.len())
         .filter(|&idx| issues[idx].will_repair())
         .collect();
-    order.sort_by_key(|&idx| issues[idx].effective_repair_phase());
+    order.sort_by_key(|&idx| {
+        let issue = &issues[idx];
+        (
+            issue.effective_repair_phase(),
+            RepairPhase::intra_phase_rank(issue),
+        )
+    });
     order
 }
 
@@ -2481,6 +2488,85 @@ mod tests {
                 "net_winsock_corrupt",
             ]
         );
+    }
+
+    #[test]
+    fn phase1_repair_order_puts_network_time_services_before_network_fixes_and_clock_offset() {
+        // Worst-case reverse scan completion order: clock_offset first, network
+        // and hosts fixes in the middle, prerequisite services last, plus a
+        // reboot-requiring service (Dnscache) and Phase 2 Bluetooth service.
+        let scrambled = vec![
+            phase_issue("clock_offset", "clock_restart", false),
+            phase_issue("tweak_svc_bthserv", "tweaks", false),
+            phase_issue("net_dns_failure", "network", false),
+            phase_issue("tweak_hosts_blocks_windows", "tweaks", false),
+            phase_issue("net_nrpt_orphaned", "network", false),
+            phase_issue("tweak_svc_dnscache", "tweaks", true),
+            phase_issue("tweak_svc_w32time", "tweaks", false),
+            phase_issue("tweak_svc_dhcp", "tweaks", false),
+            phase_issue("tweak_svc_nsi", "tweaks", false),
+            phase_issue("tweak_svc_wcmsvc", "tweaks", false),
+            phase_issue("tweak_svc_wlansvc", "tweaks", false),
+        ];
+
+        fn ordered_ids(issues: &[Issue]) -> Vec<&str> {
+            repair_order(issues)
+                .into_iter()
+                .map(|idx| issues[idx].id.as_str())
+                .collect()
+        }
+
+        let forward = ordered_ids(&scrambled);
+        assert_eq!(
+            forward,
+            vec![
+                // Tier 0: prerequisite network & time services
+                "tweak_svc_w32time",
+                "tweak_svc_dhcp",
+                "tweak_svc_nsi",
+                "tweak_svc_wcmsvc",
+                "tweak_svc_wlansvc",
+                // Tier 1: hosts & network/DNS/NRPT fixes (stable relative order)
+                "net_dns_failure",
+                "tweak_hosts_blocks_windows",
+                "net_nrpt_orphaned",
+                // Tier 2: clock_offset
+                "clock_offset",
+                // Phase 2: non-Phase-1 services stay after Phase 1
+                "tweak_svc_bthserv",
+                "tweak_svc_dnscache",
+            ]
+        );
+
+        // Regardless of input permutation, every tier boundary must hold.
+        let mut reversed = scrambled.clone();
+        reversed.reverse();
+        let rev = ordered_ids(&reversed);
+        let pos = |list: &[&str], id: &str| list.iter().position(|&x| x == id).unwrap();
+        for svc in [
+            "tweak_svc_w32time",
+            "tweak_svc_dhcp",
+            "tweak_svc_nsi",
+            "tweak_svc_wcmsvc",
+            "tweak_svc_wlansvc",
+        ] {
+            for mid in [
+                "tweak_hosts_blocks_windows",
+                "net_dns_failure",
+                "net_nrpt_orphaned",
+            ] {
+                assert!(
+                    pos(&rev, svc) < pos(&rev, mid),
+                    "{svc} must precede {mid}: {rev:?}"
+                );
+                assert!(
+                    pos(&rev, mid) < pos(&rev, "clock_offset"),
+                    "{mid} must precede clock_offset: {rev:?}"
+                );
+            }
+        }
+        assert!(pos(&rev, "clock_offset") < pos(&rev, "tweak_svc_bthserv"));
+        assert!(pos(&rev, "clock_offset") < pos(&rev, "tweak_svc_dnscache"));
     }
 
     #[tokio::test]
