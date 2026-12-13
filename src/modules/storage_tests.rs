@@ -15,6 +15,11 @@ fn storage_errors() -> Vec<EventRecord> {
 const PHYSICAL_DISKS: &str =
     include_str!("../../tests/fixtures/console/powershell_physical_disks.bin");
 
+/// The partition layout query as captured: one 2 TB GPT NVMe disk with healthy
+/// 100 MB ESP and 2 GB WinRE partitions.
+const SPECIAL_PARTITIONS_FIXTURE: &str =
+    include_str!("../../tests/fixtures/console/powershell_special_partitions.bin");
+
 fn isolated(mock: &MockCommandRunner) -> StorageModule {
     StorageModule::with_paths(
         ModuleConfig::default(),
@@ -1144,6 +1149,236 @@ async fn esp_and_winre_findings_detect_full_partitions_and_stay_quiet_on_legacy_
     );
     assert_eq!(unknown_free.len(), 1);
     assert_eq!(unknown_free[0].id, "storage_winre_low_space");
+}
+
+#[test]
+fn captured_partition_layout_fixture_parses_cleanly_and_stays_healthy() {
+    let layout = parse_partition_layout(SPECIAL_PARTITIONS_FIXTURE);
+    assert_eq!(layout.disks.len(), 1);
+    assert_eq!(layout.disks[0].disk_number, 0);
+    assert_eq!(layout.disks[0].partition_style, DiskPartitionStyle::Gpt);
+    assert_eq!(layout.disks[0].size_bytes, 2_000_398_934_016);
+
+    assert_eq!(layout.partitions.len(), 4);
+    assert_eq!(layout.partitions[2].partition_number, 3);
+    assert_eq!(layout.partitions[2].drive_letter, Some('C'));
+    assert_eq!(layout.partitions[3].partition_number, 4);
+    assert_eq!(layout.partitions[3].drive_letter, None);
+
+    assert_eq!(layout.special.len(), 2);
+    assert_eq!(layout.special[0].kind, SpecialPartitionKind::Esp);
+    assert_eq!(layout.special[1].kind, SpecialPartitionKind::WinRe);
+
+    let findings = special_partition_findings_with_layout("storage", &layout, "C:");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn winre_tailored_guidance_handles_trailing_unallocated_space_and_over_provisioning() {
+    // Mirrors a 2 TB GPT SSD with 186.3 GB unallocated after Partition 4 (e.g.
+    // Samsung Magician over-provisioning) and 115.2 MB free on a 1031 MB WinRE.
+    let raw = "\
+        DISK|0|2|2000398934016\r\n\
+        PART|0|1|1048576|104857600||{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|64241664|100663296|\r\n\
+        PART|0|2|105906176|16777216||{e3c9e316-0b5c-4db8-817d-f92df00215ae}|||\r\n\
+        PART|0|3|122683392|1799152992256|C|{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}|256127311872|1799152988160|220000000000\r\n\
+        PART|0|4|1799275675648|1081081856||{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|120795955|1081077760|\r\n";
+
+    let layout = parse_partition_layout(raw);
+    let issues = special_partition_findings_with_layout("storage", &layout, "C:");
+    assert_eq!(issues.len(), 1);
+    let winre = &issues[0];
+    assert_eq!(winre.id, "storage_winre_low_space");
+    assert!(winre.advice_only && !winre.is_selected);
+    assert!(
+        winre.technical_details.contains("over-provisioning"),
+        "{}",
+        winre.technical_details
+    );
+    assert!(
+        winre.technical_details.contains("without shrinking"),
+        "{}",
+        winre.technical_details
+    );
+
+    let joined_steps = winre.fix_steps.join("\n");
+    assert!(
+        joined_steps.contains("harddisk0\\partition4"),
+        "{joined_steps}"
+    );
+    assert!(joined_steps.contains("winre.wim"), "{joined_steps}");
+    assert!(joined_steps.contains("keep 'size=1536'"), "{joined_steps}");
+    assert!(
+        joined_steps.contains("shrink Partition 3 (C:) by 505 MB"),
+        "{joined_steps}"
+    );
+    assert!(
+        joined_steps
+            .contains("create partition primary size=1536 id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"),
+        "{joined_steps}"
+    );
+    assert!(
+        joined_steps.contains("gpt attributes=0x8000000000000001"),
+        "{joined_steps}"
+    );
+    // Primary diskpart command should NOT shrink C: when trailing space suffices.
+    let diskpart_step = winre
+        .fix_steps
+        .iter()
+        .find(|s| s.starts_with("Run 'diskpart'"))
+        .expect("diskpart step");
+    assert!(
+        !diskpart_step.contains("shrink desired="),
+        "{diskpart_step}"
+    );
+}
+
+#[test]
+fn winre_tailored_guidance_handles_standard_shrink_and_blocked_shrink() {
+    // Standard GPT layout: Partition 3 (C:) immediately before Partition 4
+    // (WinRE, 942 MB total, 57.7 MB free), ~0 MB unallocated after Partition 4.
+    let base_ok = "\
+        DISK|0|2|512110190592\r\n\
+        PART|0|1|1048576|104857600||{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|64241664|100663296|\r\n\
+        PART|0|2|105906176|16777216||{e3c9e316-0b5c-4db8-817d-f92df00215ae}|||\r\n\
+        PART|0|3|122683392|510998691840|C|{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}|214748364800|510998687744|200000000000\r\n\
+        PART|0|4|511121375232|987758592||{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|60461056|987754496|\r\n";
+
+    let layout = parse_partition_layout(base_ok);
+    let issues = special_partition_findings_with_layout("storage", &layout, "C:");
+    assert_eq!(issues.len(), 1);
+    let winre = &issues[0];
+    assert!(
+        winre
+            .technical_details
+            .contains("Shrink check: Partition 3 (C:) can currently be shrunk"),
+        "{}",
+        winre.technical_details
+    );
+    let diskpart_step = winre
+        .fix_steps
+        .iter()
+        .find(|s| s.starts_with("Run 'diskpart'"))
+        .expect("diskpart step");
+    assert!(
+        diskpart_step
+            .contains("select disk 0 -> select partition 3 -> shrink desired=594 minimum=594"),
+        "{diskpart_step}"
+    );
+    assert!(
+        diskpart_step
+            .contains("create partition primary size=1536 id=de94bba4-06d1-4d40-a16a-bfd50179d6ac"),
+        "{diskpart_step}"
+    );
+
+    // Same layout, but GetSupportedSize reports only 120 MB shrinkable on C:.
+    let blocked = base_ok.replace("|200000000000\r\n", "|125829120\r\n");
+    let blocked_issues =
+        special_partition_findings_with_layout("storage", &parse_partition_layout(&blocked), "C:");
+    assert_eq!(blocked_issues.len(), 1);
+    let blocked_winre = &blocked_issues[0];
+    assert!(
+        blocked_winre.technical_details.contains("unmovable files"),
+        "{}",
+        blocked_winre.technical_details
+    );
+    let blocked_steps = blocked_winre.fix_steps.join("\n");
+    assert!(blocked_steps.contains("powercfg /h off"), "{blocked_steps}");
+    assert!(
+        !blocked_winre
+            .fix_steps
+            .iter()
+            .any(|s| s.starts_with("Run 'diskpart'")),
+        "blocked shrink must not emit a direct diskpart shrink sequence"
+    );
+}
+
+#[test]
+fn winre_tailored_guidance_detects_non_standard_layouts() {
+    // WinRE is Partition 1 before C: (Partition 4) -> KB5028997 does not apply.
+    let winre_first = "\
+        DISK|0|2|512110190592\r\n\
+        PART|0|1|1048576|524288000||{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|83886080|524283904|\r\n\
+        PART|0|2|525336576|104857600||{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|64241664|100663296|\r\n\
+        PART|0|3|630194176|16777216||{e3c9e316-0b5c-4db8-817d-f92df00215ae}|||\r\n\
+        PART|0|4|646971392|511462170624|C|{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}|214748364800|511462166528|\r\n";
+
+    let issues = special_partition_findings_with_layout(
+        "storage",
+        &parse_partition_layout(winre_first),
+        "C:",
+    );
+    assert_eq!(issues.len(), 1);
+    assert!(
+        issues[0]
+            .technical_details
+            .contains("sits before OS Partition 4 (C:)"),
+        "{}",
+        issues[0].technical_details
+    );
+    assert!(
+        issues[0]
+            .fix_steps
+            .iter()
+            .any(|s| s.contains("Do not run Microsoft's standard KB5028997 shrink steps blindly")),
+        "{:?}",
+        issues[0].fix_steps
+    );
+
+    // Unmounted non-Windows partition (e.g. Linux ext4) sits immediately before WinRE.
+    let linux_before_winre = "\
+        DISK|0|2|512110190592\r\n\
+        PART|0|1|1048576|104857600||{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|64241664|100663296|\r\n\
+        PART|0|2|105906176|250000000000|C|{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}|100000000000|250000000000|\r\n\
+        PART|0|3|250105906176|261015469056||{0fc63daf-8483-4772-8e79-3d69d8477de4}|||\r\n\
+        PART|0|4|511121375232|987758592||{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|60461056|987754496|\r\n";
+
+    let dual_boot_issues = special_partition_findings_with_layout(
+        "storage",
+        &parse_partition_layout(linux_before_winre),
+        "C:",
+    );
+    assert_eq!(dual_boot_issues.len(), 1);
+    assert!(
+        dual_boot_issues[0]
+            .technical_details
+            .contains("not a mounted Windows volume"),
+        "{}",
+        dual_boot_issues[0].technical_details
+    );
+}
+
+#[tokio::test]
+async fn scan_wires_full_partition_layout_into_winre_guidance() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
+    mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        "MSFT_Partition",
+        CmdOutput::ok(
+            "DISK|0|2|512110190592\r\n\
+             PART|0|1|1048576|104857600||{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}|64241664|100663296|\r\n\
+             PART|0|3|122683392|510998691840|C|{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}|214748364800|510998687744|\r\n\
+             PART|0|4|511121375232|987758592||{de94bba4-06d1-4d40-a16a-bfd50179d6ac}|60461056|987754496|\r\n",
+        ),
+    );
+    add_healthy_storage_extras(&mock);
+
+    let issues = isolated(&mock).scan(None).await.unwrap();
+    let winre = issues
+        .iter()
+        .find(|i| i.id == "storage_winre_low_space")
+        .expect("tailored WinRE finding");
+    assert!(winre.advice_only && !winre.is_selected && !winre.requires_reboot);
+    assert!(
+        winre
+            .fix_steps
+            .iter()
+            .any(|s| s.contains("shrink desired=594 minimum=594")),
+        "{:?}",
+        winre.fix_steps
+    );
 }
 
 #[tokio::test]
