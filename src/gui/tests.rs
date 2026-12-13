@@ -3331,3 +3331,148 @@ fn copy_for_ai_and_scan_diff_project_cleanly_in_easy_and_advanced_modes() {
     // Render off-screen at 960x640 (Advanced) and 1280x820 without panic or blank frame.
     assert!(distinct_pixel_colors(&h.render()) >= 5);
 }
+
+#[test]
+fn advanced_home_stage_and_show_checks_transitions_preserve_keyboard_focus() {
+    let h = GuiHarness::sized(fresh_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(h.window.get_home().stage, 0);
+    assert!(h.window.get_home().show_checks);
+
+    // Tab into stage 0's if-gated "Scan now" button, then transition stage 0 -> 1.
+    for _ in 0..6 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    h.app_mut().scan.is_scanning = true;
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_home().stage, 1);
+    assert_eq!(h.ui().prev_home_stage, Some(1));
+
+    // Shortcuts must still reach root FocusScope after stage 0 button was torn down.
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after Advanced stage 0 -> 1 transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Tab onto stage 1's if-gated Cancel button, then complete scan (stage 1 -> 3, show_checks true -> false).
+    for _ in 0..6 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    {
+        let mut app = h.app_mut();
+        app.scan.is_scanning = false;
+        app.scan.duration = Some(Duration::from_secs(12));
+        app.issues.push(issue("n1", "DNS issue", Severity::Warning));
+    }
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_home().stage, 3);
+    assert!(!h.window.get_home().show_checks);
+    assert_eq!(h.ui().prev_home_stage, Some(3));
+    assert_eq!(h.ui().prev_show_checks, Some(false));
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after Advanced stage 1 -> 3 transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Focus the search input inside if-gated FindingsView, then flip show_checks false -> true
+    // while staying on stage 3 (e.g. last finding archived/cleared).
+    h.dispatch_text("/");
+    assert!(
+        h.window.get_text_input_focused(),
+        "/ must focus search input inside FindingsView"
+    );
+    h.app_mut().issues.clear();
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_home().stage, 3);
+    assert!(h.window.get_home().show_checks);
+    assert_eq!(h.ui().prev_show_checks, Some(true));
+    assert!(
+        !h.window.get_text_input_focused(),
+        "tearing down FindingsView via show_checks must clear text_input_focused"
+    );
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after show_checks false -> true transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    h.dispatch_key(SlintKey::F7);
+    assert!(!h.app().config.advanced_mode);
+}
+
+#[test]
+fn settings_page_transitions_preserve_keyboard_focus() {
+    let mut app = fresh_app();
+    app.active_tab = TAB_SETTINGS;
+    app.open_settings_page(SettingsPage::General);
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(
+        h.window.get_settings().active_page,
+        views::settings::page_index(SettingsPage::General)
+    );
+    assert_eq!(
+        h.ui().prev_settings_page,
+        Some(views::settings::page_index(SettingsPage::General))
+    );
+
+    // Tab deep enough to focus an if-gated control inside Settings page 4 (General),
+    // such as the Appearance segmented control or Remove button.
+    for _ in 0..12 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+
+    // Switch Settings page (General -> Logs), tearing down page 4's if-gated widgets.
+    h.app_mut().open_settings_page(SettingsPage::Logs);
+    h.sync();
+    h.render();
+    assert_eq!(
+        h.window.get_settings().active_page,
+        views::settings::page_index(SettingsPage::Logs)
+    );
+    assert_eq!(
+        h.ui().prev_settings_page,
+        Some(views::settings::page_index(SettingsPage::Logs))
+    );
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after Settings General -> Logs transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Tab into page 3 (Logs) controls, then switch to page 1 (Undo) and verify F7 still works.
+    for _ in 0..12 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    h.app_mut().open_settings_page(SettingsPage::Undo);
+    h.sync();
+    h.render();
+    assert_eq!(
+        h.ui().prev_settings_page,
+        Some(views::settings::page_index(SettingsPage::Undo))
+    );
+
+    h.dispatch_key(SlintKey::F7);
+    assert!(
+        !h.app().config.advanced_mode,
+        "F7 must toggle mode after Settings Logs -> Undo transition"
+    );
+}
