@@ -104,9 +104,15 @@ pub fn winhttp_proxy(hex: &str) -> Option<WinHttpProxy> {
 }
 
 fn strip_http_scheme(host: &str) -> &str {
-    if host.len() >= 7 && host[..7].eq_ignore_ascii_case("http://") {
+    if host
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &host[7..]
-    } else if host.len() >= 8 && host[..8].eq_ignore_ascii_case("https://") {
+    } else if host
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         &host[8..]
     } else {
         host
@@ -163,12 +169,20 @@ pub fn proxy_is_on_this_pc(server: &str) -> bool {
 /// for non-network schemes (such as `file://`) or unparseable URLs.
 pub fn pac_url_endpoint(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    let (rest, default_port) = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://")
+    let (rest, default_port) = if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
     {
         (&trimmed[7..], 80u16)
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         (&trimmed[8..], 443u16)
-    } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("ftp://") {
+    } else if trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ftp://"))
+    {
         (&trimmed[6..], 21u16)
     } else {
         return None;

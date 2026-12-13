@@ -762,12 +762,14 @@ impl App {
                     }
                 }
                 BackgroundEvent::HelperTaskSynced {
+                    seq,
                     setting_id,
                     requested_enabled,
                     base_message,
                     result,
                 } => {
                     self.finish_helper_task_sync(
+                        seq,
                         setting_id,
                         requested_enabled,
                         base_message,

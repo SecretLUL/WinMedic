@@ -150,6 +150,9 @@ impl App {
         if deferred && self.config.check_for_updates {
             self.start_update_check();
         }
+        if std::mem::take(&mut self.overlays.deferred_crash_check) {
+            self.start_crash_check();
+        }
     }
 
     /// Show the report a scan sends, with the numbers of the last scan: the

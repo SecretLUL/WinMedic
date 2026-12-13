@@ -754,3 +754,29 @@ async fn services_that_do_not_come_back_are_a_failure() {
         .unwrap_err();
     assert!(err.contains("did not start again: cryptsvc"), "{err}");
 }
+
+#[tokio::test]
+async fn rename_failure_awaits_service_restart_inline_and_reports_failed_restarts() {
+    let cache = make_cache("rename_inline_restart");
+    let dirs = component_dirs(&cache);
+    let _lock = std::fs::File::open(dirs[1].join("DataStore.edb")).unwrap();
+
+    // Services stop cleanly, rename fails, and services fail to come back up:
+    // fix() must await `net start` inline and report the failure instead of
+    // claiming "The services are being started again."
+    let mock = services(SERVICE_STOPPED, SERVICE_STOPPED);
+    let err = module(&mock, &cache)
+        .with_component_dirs(dirs)
+        .fix(UPDATE_RESET, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("could not be renamed"), "{err}");
+    assert!(err.contains("could not be started again"), "{err}");
+    assert!(
+        mock.executed()
+            .iter()
+            .any(|c| c.starts_with("net.exe start ")),
+        "stopped services must be restarted inline before returning Err: {:?}",
+        mock.executed()
+    );
+}
