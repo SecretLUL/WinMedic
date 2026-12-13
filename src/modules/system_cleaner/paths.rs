@@ -411,37 +411,50 @@ impl CleanerPaths {
 
     /// How many reclaimable packages the last cleanup left, if remembered.
     ///
-    /// A missing or damaged note is no note: the finding is raised as it was
-    /// before anything was remembered.
+    /// A missing, symlinked, or damaged note is no note: the finding is raised
+    /// as it was before anything was remembered.
     pub(super) fn packages_left_by_last_cleanup(&self) -> Option<u32> {
         let file = self.data_dir.as_ref()?.join(WINSXS_PACKAGES_LEFT_FILE);
-        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let mut handle = open_no_follow(&file, &mut opts).ok()?;
+        let mut text = String::new();
+        handle.read_to_string(&mut text).ok()?;
+        text.trim().parse().ok()
     }
 
     /// How long the last finished analysis took, if remembered.
     pub(super) fn last_analysis_duration(&self) -> Option<Duration> {
         let file = self.data_dir.as_ref()?.join(WINSXS_ANALYSIS_SECONDS_FILE);
-        let seconds: u64 = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let mut handle = open_no_follow(&file, &mut opts).ok()?;
+        let mut text = String::new();
+        handle.read_to_string(&mut text).ok()?;
+        let seconds: u64 = text.trim().parse().ok()?;
         Some(Duration::from_secs(seconds))
     }
 
     /// Remember how long an analysis took. Best effort: without the note the
-    /// next scan's bar runs by `ANALYSIS_EXPECTED_DEFAULT`.
+    /// next scan's bar runs by `ANALYSIS_EXPECTED_DEFAULT`. Refuses to follow
+    /// symlinks or directory junctions.
     pub(super) fn remember_analysis_duration(&self, took: Duration) {
         let Some(dir) = &self.data_dir else {
             return;
         };
-        let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(
-            dir.join(WINSXS_ANALYSIS_SECONDS_FILE),
-            took.as_secs().to_string(),
+        if !reached_without_link(dir) {
+            return;
+        }
+        let _ = write_atomic_no_follow(
+            &dir.join(WINSXS_ANALYSIS_SECONDS_FILE),
+            took.as_secs().to_string().as_bytes(),
         );
     }
 
     /// Remember how many packages a cleanup left, or forget with `None`.
     ///
     /// Best effort: a note that cannot be written only means the finding comes
-    /// back on the next scan.
+    /// back on the next scan. Refuses to follow symlinks or directory junctions.
     pub(super) fn remember_packages_left(&self, left: Option<u32>) {
         let Some(dir) = &self.data_dir else {
             return;
@@ -449,11 +462,16 @@ impl CleanerPaths {
         let file = dir.join(WINSXS_PACKAGES_LEFT_FILE);
         match left {
             Some(left) => {
-                let _ = std::fs::create_dir_all(dir);
-                let _ = std::fs::write(file, left.to_string());
+                if !reached_without_link(dir) {
+                    return;
+                }
+                let _ = write_atomic_no_follow(&file, left.to_string().as_bytes());
             }
             None => {
-                let _ = std::fs::remove_file(file);
+                if reached_without_link(&file) && file.symlink_metadata().is_ok_and(|m| m.is_file())
+                {
+                    let _ = std::fs::remove_file(file);
+                }
             }
         }
     }
@@ -502,5 +520,62 @@ impl CleanerPaths {
 impl Default for CleanerPaths {
     fn default() -> Self {
         Self::inert()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[test]
+    fn remember_helpers_refuse_to_write_or_delete_through_junction() {
+        let base = crate::utils::test_tmp::TempDir::new("cleaner_paths_junction");
+        let target = base.path().join("protected_target");
+        std::fs::create_dir_all(&target).unwrap();
+        let existing_pkg = target.join(WINSXS_PACKAGES_LEFT_FILE);
+        std::fs::write(&existing_pkg, "keep-me").unwrap();
+
+        let junction = base.path().join("WinMedic");
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+
+        let paths = CleanerPaths {
+            data_dir: Some(junction.clone()),
+            ..CleanerPaths::inert()
+        };
+        paths.remember_analysis_duration(Duration::from_secs(42));
+        assert!(
+            !target.join(WINSXS_ANALYSIS_SECONDS_FILE).exists(),
+            "remember_analysis_duration must not write through a junction"
+        );
+        assert_eq!(paths.last_analysis_duration(), None);
+
+        paths.remember_packages_left(Some(7));
+        assert_eq!(
+            std::fs::read_to_string(&existing_pkg).unwrap(),
+            "keep-me",
+            "remember_packages_left(Some) must not overwrite through a junction"
+        );
+        paths.remember_packages_left(None);
+        assert!(
+            existing_pkg.exists(),
+            "remember_packages_left(None) must not delete through a junction"
+        );
+        assert_eq!(paths.packages_left_by_last_cleanup(), None);
+
+        let _ = std::fs::remove_dir(&junction);
     }
 }

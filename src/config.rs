@@ -81,6 +81,12 @@ impl ConfigStatus {
 /// The file is renamed rather than deleted, so whatever the user had in there
 /// is still recoverable by hand.
 fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
+    if !crate::utils::fs_stats::reached_without_link(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is or lies behind a link or junction", path.display()),
+        ));
+    }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -90,8 +96,9 @@ fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
 
     let mut dest = dir.join(format!("{}.corrupt-{}", file_name, stamp));
     // Two failures inside the same second must not overwrite each other.
+    // Use symlink_metadata so dangling symlinks are not overwritten either.
     let mut counter = 1;
-    while dest.exists() {
+    while dest.symlink_metadata().is_ok() {
         dest = dir.join(format!("{}.corrupt-{}-{}", file_name, stamp, counter));
         counter += 1;
     }
@@ -365,7 +372,11 @@ impl AppConfig {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
             Ok(None) => (Self::default(), ConfigStatus::Missing),
             Err(error) => {
-                let quarantined = quarantine(path).ok();
+                let quarantined = if crate::utils::fs_stats::reached_without_link(path) {
+                    quarantine(path).ok()
+                } else {
+                    None
+                };
                 (
                     Self::default(),
                     ConfigStatus::Corrupt { error, quarantined },
@@ -400,6 +411,12 @@ impl AppConfig {
     /// The config in `path`; `None` when there is no file, and what was wrong
     /// when there is one that cannot be used.
     fn parse_file(path: &Path) -> Result<Option<Self>, String> {
+        if !crate::utils::fs_stats::reached_without_link(path) {
+            return Err(format!(
+                "refusing to read {}: path is or lies behind a link or junction",
+                path.display()
+            ));
+        }
         let data = match std::fs::read_to_string(path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1148,5 +1165,49 @@ mod tests {
         // Older config files without `check_for_prereleases` deserialize cleanly.
         let older: AppConfig = serde_json::from_str(r#"{"check_for_updates": true}"#).unwrap();
         assert_eq!(older.check_for_prereleases, is_prerelease_build());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_from_refuses_to_quarantine_config_behind_junction() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = crate::utils::test_tmp::TempDir::new("config_junction_quarantine");
+        let target = base.path().join("target_service");
+        std::fs::create_dir_all(&target).unwrap();
+        let victim = target.join(CONFIG_FILE_NAME);
+        std::fs::write(&victim, "[1, 2, 3]").unwrap();
+
+        let junction = base.path().join("WinMedic");
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+
+        let (_cfg, status) = AppConfig::load_from(&junction.join(CONFIG_FILE_NAME));
+        assert!(
+            matches!(
+                status,
+                ConfigStatus::Corrupt {
+                    quarantined: None,
+                    ..
+                }
+            ),
+            "junction config must not be quarantined: {status:?}"
+        );
+        assert!(
+            victim.exists(),
+            "victim config.json behind junction must remain untouched"
+        );
+        let _ = std::fs::remove_dir(&junction);
     }
 }
