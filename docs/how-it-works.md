@@ -217,6 +217,10 @@ line.
     a share is left alone, since the elevated scan cannot tell it is gone, and
     so is one named through a variable of one account, such as `%LOCALAPPDATA%`,
     which would be looked up in the profile of the account WinMedic runs as).
+    Known retired Windows inbox tasks whose binary Microsoft removed while
+    leaving the task registered (such as `\Microsoft\Windows\UpdateOrchestrator\`
+    tasks pointing at `MusNotification.exe` on Windows 11) are logged and
+    skipped rather than reported as warnings.
   - Tasks whose last run failed with a real error code rather than a `SCHED_S_*`
     status (1056 from `sc.exe` is a success: the service it was to start ran
     already; an informational value such as 0x40010004, and a COM handler's

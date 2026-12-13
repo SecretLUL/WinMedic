@@ -534,6 +534,69 @@ async fn a_windows_task_whose_program_is_gone_is_advice() {
     assert!(issues[0].fix_steps.is_empty());
 }
 
+#[tokio::test]
+async fn retired_update_orchestrator_mus_notification_tasks_are_not_findings() {
+    let missing_mus = r"C:\WinMedicDoesNotExist\MusNotification.exe";
+    let module = module_with(vec![
+        format!(
+            r"\Microsoft\Windows\UpdateOrchestrator\|USO_UxBroker|Ready|2147942402|1|{missing_mus}"
+        ),
+        format!(r"\Microsoft\Windows\UpdateOrchestrator\|Reboot_AC|Ready|0|0|{missing_mus}"),
+        format!(
+            r"\microsoft\windows\updateorchestrator\|MusUx_LogonUpdateResults|Ready|0|0|{missing_mus}"
+        ),
+    ]);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let issues = module.scan(Some(tx)).await.unwrap();
+    assert!(
+        issues.is_empty(),
+        "retired MusNotification tasks must not be raised as findings: {issues:?}"
+    );
+
+    let mut log_lines = Vec::new();
+    while let Ok(progress) = rx.try_recv() {
+        if let Some(detail) = progress.log_message {
+            log_lines.push(detail);
+        }
+    }
+    assert!(
+        log_lines.iter().any(|line| {
+            line.contains("Not a finding:")
+                && line.contains("USO_UxBroker")
+                && line.contains("retired Windows component")
+        }),
+        "expected progress log noting retired Windows component, got: {log_lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn non_mus_notification_or_non_windows_tasks_remain_findings() {
+    let missing_mus = r"C:\WinMedicDoesNotExist\MusNotification.exe";
+    let missing_uso = r"C:\WinMedicDoesNotExist\usoclient.exe";
+    let module = module_with(vec![
+        // Another binary under UpdateOrchestrator: still Windows advice.
+        format!(r"\Microsoft\Windows\UpdateOrchestrator\|USO_Core|Ready|0|0|{missing_uso}"),
+        // Third-party task pointing at MusNotification.exe: still a repairable orphan.
+        format!(r"\Vendor\|FakeUxBroker|Ready|0|0|{missing_mus}"),
+    ]);
+
+    let issues = module.scan(None).await.unwrap();
+    assert_eq!(issues.len(), 2, "{issues:?}");
+
+    let uso = issues
+        .iter()
+        .find(|i| i.title.contains("USO_Core"))
+        .expect("missing non-retired UpdateOrchestrator binary must still be reported");
+    assert!(uso.advice_only && !uso.is_selected);
+
+    let vendor = issues
+        .iter()
+        .find(|i| i.title.contains("FakeUxBroker"))
+        .expect("non-Windows task targeting MusNotification.exe must still be reported");
+    assert!(!vendor.advice_only);
+}
+
 /// #171. "Office Feature Updates" with its last result from the
 /// development PC, 0x800710E0, after an Office update had switched it
 /// back on.
