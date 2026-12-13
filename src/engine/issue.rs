@@ -316,6 +316,11 @@ pub struct Issue {
     /// Optional explicit dependency phase overriding automatic phase classification.
     #[serde(default)]
     pub repair_phase: Option<RepairPhase>,
+    /// Untick this finding automatically when a repair fails, so retrying
+    /// without an external change (hardware, driver install, reboot) does not
+    /// loop in Easy mode or repeated repair runs (#369).
+    #[serde(default)]
+    pub deselect_on_failure: bool,
 }
 
 impl Issue {
@@ -361,6 +366,7 @@ impl Issue {
             frees_unmeasured: false,
             deletes_files: false,
             repair_phase: None,
+            deselect_on_failure: false,
         }
     }
 
@@ -381,6 +387,9 @@ impl Issue {
             Err(_) => {
                 self.is_fixed = false;
                 self.is_reboot_pending = false;
+                if self.deselect_on_failure {
+                    self.is_selected = false;
+                }
             }
         }
         self.fix_error = result.as_ref().err().cloned();
@@ -446,6 +455,12 @@ impl Issue {
     /// Pin this finding to a specific [`RepairPhase`] during repair runs.
     pub fn with_repair_phase(mut self, phase: RepairPhase) -> Self {
         self.repair_phase = Some(phase);
+        self
+    }
+
+    /// Untick this finding automatically if a repair attempt fails.
+    pub fn with_deselect_on_failure(mut self, deselect: bool) -> Self {
+        self.deselect_on_failure = deselect;
         self
     }
 
@@ -724,5 +739,30 @@ mod tests {
         let json = serde_json::to_string(&pinned).unwrap();
         let restored: Issue = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.repair_phase, Some(RepairPhase::NetworkAndTime));
+    }
+
+    #[test]
+    fn deselect_on_failure_unticks_failed_repair_without_affecting_default() {
+        let mut standard = sample(RiskScore::Low);
+        standard.record_repair(&Err("locked".to_string()));
+        assert!(
+            standard.is_selected,
+            "default findings stay ticked on failure"
+        );
+        assert_eq!(standard.fix_error.as_deref(), Some("locked"));
+
+        let mut once = sample(RiskScore::Low).with_deselect_on_failure(true);
+        once.record_repair(&Err("no driver".to_string()));
+        assert!(!once.is_selected, "deselect_on_failure unticks on Err");
+        assert!(!once.will_repair());
+        assert_eq!(once.fix_error.as_deref(), Some("no driver"));
+
+        // Serde preserves the flag and defaults to false when absent in old JSON.
+        let json = serde_json::to_string(&once).unwrap();
+        let restored: Issue = serde_json::from_str(&json).unwrap();
+        assert!(restored.deselect_on_failure);
+        let stripped = json.replace(",\"deselect_on_failure\":true", "");
+        let legacy: Issue = serde_json::from_str(&stripped).unwrap();
+        assert!(!legacy.deselect_on_failure);
     }
 }

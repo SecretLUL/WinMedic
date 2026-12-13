@@ -521,7 +521,8 @@ impl DevicesModule {
                         "Check that the device now has a driver".to_string(),
                     ],
                 )
-                .with_pace(RepairPace::Quick);
+                .with_pace(RepairPace::Quick)
+                .with_deselect_on_failure(true);
                 // Windows looked for a driver when the device arrived; looking
                 // again only helps when one has turned up since.
                 issue.is_selected = false;
@@ -545,7 +546,8 @@ impl DevicesModule {
                 ],
             )
             .with_benefit(RepairBenefit::Devices)
-            .with_pace(RepairPace::Quick),
+            .with_pace(RepairPace::Quick)
+            .with_deselect_on_failure(true),
             Remedy::Advice => {
                 let (recommendation, step) = advice(device.problem);
                 Issue::new(
@@ -685,11 +687,29 @@ impl DiagnosticModule for DevicesModule {
 
         // Only asked when it can matter: while every device has a driver, a
         // policy that keeps drivers out of Windows Update costs nothing.
+        // When the policy is active, running `pnputil /scan-devices` cannot
+        // pull a driver from Windows Update (#369), so convert missing-driver
+        // findings into advice pointing at the manufacturer or the policy.
         let without_driver: Vec<&Device> = devices
             .iter()
             .filter(|d| remedy(d.problem) == Remedy::FindDriver)
             .collect();
         if !without_driver.is_empty() && self.drivers_excluded().await {
+            for issue in &mut issues {
+                if !issue.advice_only && issue.id.starts_with(NO_DRIVER_ID) {
+                    issue.advice_only = true;
+                    issue.is_selected = false;
+                    issue.benefit = None;
+                    issue.pace = None;
+                    issue.recommended_fix =
+                        "Get the driver from the device's manufacturer, or switch the policy off"
+                            .to_string();
+                    issue.fix_steps = vec![
+                        "Get the driver from the manufacturer's website".to_string(),
+                        POLICY_OFF.to_string(),
+                    ];
+                }
+            }
             issues.push(self.drivers_excluded_finding(&without_driver));
         }
 
