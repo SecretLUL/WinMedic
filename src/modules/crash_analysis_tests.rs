@@ -1464,6 +1464,59 @@ Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n\
     assert_eq!(parse_proc_throttle_max(&powercfg_de(101, 100)), None);
 }
 
+#[test]
+fn parse_proc_throttle_max_fails_safe_when_ac_or_dc_is_unknown() {
+    let mk_en = |ac_val: &str, dc_val: &str| {
+        format!(
+            "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)\r\n\
+               GUID Alias: SCHEME_BALANCED\r\n\
+               Subgroup GUID: 54533251-82be-4824-96c1-47b60b740d00  (Processor power management)\r\n\
+                 GUID Alias: SUB_PROCESSOR\r\n\
+                 Power Setting GUID: bc5038f7-23e0-4960-96da-33abaf5935ec  (Maximum processor state)\r\n\
+                   GUID Alias: PROCTHROTTLEMAX\r\n\
+                   Minimum Possible Setting: 0x00000000\r\n\
+                   Maximum Possible Setting: 0x00000064\r\n\
+                   Possible Settings increment: 0x00000001\r\n\
+                   Possible Settings units: %\r\n\
+                 Current AC Power Setting Index: {ac_val}\r\n\
+                 Current DC Power Setting Index: {dc_val}\r\n\r\n"
+        )
+    };
+
+    // Valid baseline with trailing blank line still parses cleanly.
+    assert_eq!(
+        parse_proc_throttle_max(&mk_en("0x00000064", "0x00000064")),
+        Some(ProcThrottleMax {
+            ac_percent: 100,
+            dc_percent: 100,
+        })
+    );
+
+    // DC=UNKNOWN must not shift AC into Increment (0x00000001 -> 1%).
+    assert_eq!(
+        parse_proc_throttle_max(&mk_en("0x00000064", "UNKNOWN")),
+        None
+    );
+
+    // AC=UNKNOWN must not shift AC into Increment (0x00000001 -> 1%).
+    assert_eq!(
+        parse_proc_throttle_max(&mk_en("UNKNOWN", "0x00000064")),
+        None
+    );
+
+    // Both UNKNOWN must not parse Maximum/Increment (100% / 1%).
+    assert_eq!(parse_proc_throttle_max(&mk_en("UNKNOWN", "UNKNOWN")), None);
+
+    // Truncated output ending at range metadata (Min/Max/Increment) must fail safe.
+    let truncated = "\
+Power Setting GUID: bc5038f7-23e0-4960-96da-33abaf5935ec  (Maximum processor state)\r\n\
+  GUID Alias: PROCTHROTTLEMAX\r\n\
+  Minimum Possible Setting: 0x00000000\r\n\
+  Maximum Possible Setting: 0x00000064\r\n\
+  Possible Settings increment: 0x00000001\r\n";
+    assert_eq!(parse_proc_throttle_max(truncated), None);
+}
+
 #[tokio::test]
 async fn dc_below_100_with_ac_at_100_must_not_trigger_a_finding() {
     let dir = TempDir::new("cpu_dc_only_capped");

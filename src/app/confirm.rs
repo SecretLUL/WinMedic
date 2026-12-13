@@ -699,10 +699,11 @@ impl App {
     /// registry restore, and ending the process there would leave a repair half
     /// done. So the restart waits for it; this runs every frame.
     pub(super) fn restart_into_update_when_idle(&mut self) {
-        if self.is_busy()
-            || self.pending_confirm.is_some()
-            || self.overlays.deferred_confirm.is_some()
-        {
+        if self.should_quit || self.quit_when_repairs_end {
+            self.update.restart_into = None;
+            return;
+        }
+        if self.is_busy() || self.dialog_open() || self.overlays.deferred_confirm.is_some() {
             return;
         }
         let Some(exe) = self.update.restart_into.take() else {

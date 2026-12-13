@@ -85,6 +85,8 @@ impl App {
     /// window closes once it has ended. A scan changes nothing and is left
     /// behind at once.
     pub fn request_quit(&mut self) {
+        // Explicit user quit supersedes any pending deferred self-update relaunch.
+        self.update.restart_into = None;
         if !self.is_mutating() {
             self.should_quit = true;
             return;

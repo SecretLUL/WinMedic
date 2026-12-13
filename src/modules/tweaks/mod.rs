@@ -35,7 +35,7 @@ pub use bcd::{
     BCD_TEST_SIGNING_ID, BCD_TRUNCATE_MEMORY_ID, BCD_TYPE_NO_INTEGRITY_CHECKS, BCD_TYPE_NUMPROC,
     BCD_TYPE_REMOVE_MEMORY, BCD_TYPE_SAFE_BOOT, BCD_TYPE_TEST_SIGNING, BCD_TYPE_TRUNCATE_MEMORY,
     BCD_TYPE_USE_PLATFORM_CLOCK, BCD_USE_PLATFORM_CLOCK_ID, BcdHit, BcdState, CpuCountSource,
-    bcd_hits, parse_bcd_wmi_json, parse_bcdedit_enum, real_cpu_count,
+    bcd_hits, parse_bcd_wmi_json, parse_bcdedit_enum, parse_smbios_type4_threads, real_cpu_count,
 };
 pub use defender::{
     BroadDefenderExclusions, DEFENDER_BROAD_EXCLUSIONS_ID, DEFENDER_OFF, DEFENDER_POLICY_KEY,
@@ -59,7 +59,10 @@ pub use tls::{
     auth_root_policy_hit, tls12_client_state,
 };
 
-use bcd::{BCD_ID_PREFIX, BCD_WMI_SCRIPT, bcd_element_for_issue, bcd_element_still_active};
+use bcd::{
+    BCD_ID_PREFIX, BCD_WMI_SCRIPT, bcd_element_for_issue, bcd_element_still_active,
+    parse_bcd_wmi_fallback_cpus,
+};
 use defender::{DEFENDER_EXCLUSIONS_SCRIPT, DEFENDER_STATUS_SCRIPT, POLICY_REFRESH_ARGS};
 use devices::{
     CHAIN_ID_PREFIX, CONTROL_KEY, DEFAULT_SPLIT_THRESHOLD_KB, DEVICE_DISABLED, DEVICE_ID_PREFIX,
@@ -99,6 +102,7 @@ pub struct TweaksModule {
     runner: Arc<dyn CommandRunner>,
     hosts_path: PathBuf,
     local_policy_path: PathBuf,
+    user_policy_path: PathBuf,
     backup_dir: PathBuf,
     /// How long Defender gets to switch its protection on after the policy
     /// is gone, before each of three looks.
@@ -151,6 +155,7 @@ impl TweaksModule {
             root.join(r"System32\GroupPolicy\Machine\Registry.pol"),
             RegBackupManager::new().backup_dir().to_path_buf(),
         )
+        .with_user_policy_path(root.join(r"System32\GroupPolicy\User\Registry.pol"))
     }
 
     /// For tests: a hosts file, a local policy file and a backup directory
@@ -162,11 +167,13 @@ impl TweaksModule {
         local_policy_path: PathBuf,
         backup_dir: PathBuf,
     ) -> Self {
+        let user_policy_path = local_policy_path.with_file_name("UserRegistry.pol");
         Self {
             config,
             runner,
             hosts_path,
             local_policy_path,
+            user_policy_path,
             backup_dir,
             defender_wait: Duration::from_secs(5),
             ram: real_ram(),
@@ -175,6 +182,12 @@ impl TweaksModule {
             windows_root: crate::utils::cmd::windows_root(),
             not_checked: Default::default(),
         }
+    }
+
+    /// For tests: override the local user Group Policy `User\Registry.pol` path.
+    pub fn with_user_policy_path(mut self, path: PathBuf) -> Self {
+        self.user_policy_path = path;
+        self
     }
 
     /// For tests: do not wait for Defender.
@@ -266,13 +279,19 @@ impl TweaksModule {
     /// `Win32_ComputerSystem.PartOfDomain` is False on a device joined to
     /// Entra ID only. Its update policies were reported as tweak damage (a
     /// WSUS server: critical), and a repair deleted values the management
-    /// puts back. `false` when `dsregcmd` did not say: the policies are then
-    /// judged as before.
-    async fn entra_joined(&self) -> bool {
-        self.runner
+    /// puts back. `None` when `dsregcmd` failed or did not report join status,
+    /// matching [`Self::part_of_domain`] so policies are not judged without
+    /// knowing whether this PC belongs to an organisation.
+    async fn entra_joined(&self) -> Option<bool> {
+        let out = self
+            .runner
             .run("dsregcmd.exe", &["/status"], Duration::from_secs(15))
             .await
-            .is_ok_and(|out| parse_entra_joined(&out.stdout))
+            .ok()?;
+        if !out.success {
+            return None;
+        }
+        parse_entra_joined(&out.stdout)
     }
 
     async fn current_policy_hits(&self) -> Result<Vec<PolicyHit>, String> {
@@ -328,22 +347,51 @@ impl TweaksModule {
     }
 
     /// Whether a `(key, value)` pair is actively set in the local Group Policy
-    /// `Machine\Registry.pol` file, which re-applies HKLM policies on the next
-    /// policy refresh however often they are deleted from the registry.
+    /// `Machine\Registry.pol` (for `HKLM`) or `User\Registry.pol` (for `HKCU`)
+    /// file, which re-applies policies on the next policy refresh however often
+    /// they are deleted from the registry.
     async fn first_local_policy_value<'a>(&self, values: &[(&'a str, &'a str)]) -> Option<&'a str> {
-        let path = self.local_policy_path.clone();
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
-            .await
-            .ok()?
-            .ok()?;
-        values
+        let is_hklm = |key: &str| {
+            let upper = key.to_ascii_uppercase();
+            upper.starts_with(r"HKLM\") || upper.starts_with(r"HKEY_LOCAL_MACHINE\")
+        };
+        let is_hkcu = |key: &str| {
+            let upper = key.to_ascii_uppercase();
+            upper.starts_with(r"HKCU\") || upper.starts_with(r"HKEY_CURRENT_USER\")
+        };
+
+        let machine_path = values
             .iter()
-            .filter(|(key, _)| {
-                let upper = key.to_ascii_uppercase();
-                upper.starts_with(r"HKLM\") || upper.starts_with(r"HKEY_LOCAL_MACHINE\")
-            })
-            .find(|(key, name)| is_value_set_in_preg(&bytes, key, name))
-            .map(|(_, name)| *name)
+            .any(|(key, _)| is_hklm(key))
+            .then(|| self.local_policy_path.clone());
+        let user_path = values
+            .iter()
+            .any(|(key, _)| is_hkcu(key))
+            .then(|| self.user_policy_path.clone());
+
+        let (machine_bytes, user_bytes) = tokio::task::spawn_blocking(move || {
+            let machine = machine_path.and_then(|p| std::fs::read(&p).ok());
+            let user = user_path.and_then(|p| std::fs::read(&p).ok());
+            (machine, user)
+        })
+        .await
+        .ok()?;
+
+        for &(key, name) in values {
+            if is_hklm(key)
+                && let Some(bytes) = machine_bytes.as_deref()
+                && is_value_set_in_preg(bytes, key, name)
+            {
+                return Some(name);
+            }
+            if is_hkcu(key)
+                && let Some(bytes) = user_bytes.as_deref()
+                && is_value_set_in_preg(bytes, key, name)
+            {
+                return Some(name);
+            }
+        }
+        None
     }
 
     async fn fix_policy(&self, issue_id: &str) -> Result<String, String> {
@@ -454,11 +502,20 @@ impl TweaksModule {
                 out.stdout.trim()
             ));
         }
-        if service::start_type(&*self.runner, svc.name).await? == Some(SERVICE_DISABLED) {
-            return Err(format!(
-                "Windows accepted the change but '{}' is still disabled - a group policy may enforce it",
-                svc.name
-            ));
+        match service::start_type(&*self.runner, svc.name).await? {
+            Some(st) if st != SERVICE_DISABLED => {}
+            Some(_) => {
+                return Err(format!(
+                    "Windows accepted the change but '{}' is still disabled - a group policy may enforce it",
+                    svc.name
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Windows accepted the change for '{}' but its start type could not be verified (service not found)",
+                    svc.name
+                ));
+            }
         }
         let set = format!(
             "'{}' is set to start {} again.",
@@ -1116,21 +1173,24 @@ impl TweaksModule {
     /// `ROOT\WMI` `BcdStore`, falling back to `bcdedit.exe /enum {current}`
     /// when WMI is unavailable.
     async fn read_bcd_state(&self) -> Result<BcdState, String> {
-        let wmi_err = match self
+        let (wmi_err, wmi_cpus) = match self
             .runner
             .query_powershell(BCD_WMI_SCRIPT, Duration::from_secs(20))
             .await
         {
             Ok(out) if out.success => match parse_bcd_wmi_json(&out.stdout) {
                 Ok(state) => return Ok(state),
-                Err(e) => e,
+                Err(e) => (e, parse_bcd_wmi_fallback_cpus(&out.stdout)),
             },
-            Ok(out) => format!(
-                "BcdStore WMI failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
+            Ok(out) => (
+                format!(
+                    "BcdStore WMI failed (exit code {:?}): {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                ),
+                0,
             ),
-            Err(e) => e,
+            Err(e) => (e, 0),
         };
 
         let out = self
@@ -1149,7 +1209,8 @@ impl TweaksModule {
                 out.stderr.trim()
             ));
         }
-        parse_bcdedit_enum(&out.stdout, (self.cpu_count)())
+        let logical_cpus = wmi_cpus.max((self.cpu_count)());
+        parse_bcdedit_enum(&out.stdout, logical_cpus)
             .map_err(|e| format!("{wmi_err}; bcdedit fallback failed: {e}"))
     }
 
@@ -2075,19 +2136,26 @@ impl DiagnosticModule for TweaksModule {
             Some("reg query HKLM\\SOFTWARE\\Policies\\Microsoft\\..."),
         )
         .await;
-        // Only a PC WMI calls standalone is judged: on a domain member these
-        // policies are its administrators' to set, and a PC whose membership
-        // could not be read may be one.
+        // Only a PC both WMI and dsregcmd call standalone is judged: on a domain
+        // or Entra ID member these policies are its administrators' to set, and
+        // a PC whose membership could not be read may be one.
         let membership = self.part_of_domain().await;
-        let entra = membership == Some(false) && self.entra_joined().await;
-        if membership != Some(false) || entra {
-            let why = if entra {
-                "This PC is joined to Entra ID, whose administrators set these policies on purpose."
-            } else if membership == Some(true) {
+        let entra = if membership == Some(false) {
+            self.entra_joined().await
+        } else {
+            None
+        };
+        if membership != Some(false) || entra != Some(false) {
+            let why = if membership == Some(true) {
                 "This PC is joined to a domain, whose administrators set these policies on purpose."
-            } else {
+            } else if entra == Some(true) {
+                "This PC is joined to Entra ID, whose administrators set these policies on purpose."
+            } else if membership.is_none() {
                 self.not_checked.push(MEMBERSHIP_NOT_KNOWN);
                 "WMI did not say whether this PC is joined to a domain, so its policies were not judged."
+            } else {
+                self.not_checked.push(MEMBERSHIP_NOT_KNOWN);
+                "dsregcmd did not say whether this PC is joined to Entra ID, so its policies were not judged."
             };
             send_progress(
                 &progress_tx,

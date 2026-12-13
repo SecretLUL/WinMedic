@@ -262,6 +262,7 @@ impl App {
             self.status_message = Some(msg);
         }
         if let Some(end) = scan_ended {
+            self.clamp_filtered_selection();
             // Only a scan that ran to its end is one: it gets a time and a
             // duration and is saved. A cancelled one leaves those of the
             // last complete scan, on screen and on disk.
@@ -597,6 +598,9 @@ impl App {
             self.save_scan_state();
         }
         if repair_ended {
+            if !self.dry_run && self.repair.fixed_count > 0 {
+                self.scan.last_diff = None;
+            }
             self.repair.current_fix_title.clear();
             self.end_repair_step();
             self.repair.event_rx = None;
@@ -722,7 +726,9 @@ impl App {
                             };
                             // A run in flight keeps the window open until it
                             // ends; see `restart_into_update_when_idle`.
-                            let restart = if self.is_busy() {
+                            let restart = if self.quit_when_repairs_end {
+                                "Closing WinMedic as requested."
+                            } else if self.is_busy() {
                                 "WinMedic restarts when the current run is finished."
                             } else {
                                 "Restarting..."
@@ -743,7 +749,9 @@ impl App {
                                 }
                             }
                             self.status_message = Some(message);
-                            self.update.restart_into = Some(installed.installed);
+                            if !self.quit_when_repairs_end {
+                                self.update.restart_into = Some(installed.installed);
+                            }
                         }
                         Err(err) => {
                             self.safety.audit_logger.log(

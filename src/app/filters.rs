@@ -142,6 +142,9 @@ impl App {
     }
 
     pub fn next_issue(&mut self) {
+        if self.scan.is_scanning {
+            return;
+        }
         let indices = self.filtered_issue_indices();
         if !indices.is_empty() {
             self.selected_filtered_index = (self.selected_filtered_index + 1) % indices.len();
@@ -149,6 +152,9 @@ impl App {
     }
 
     pub fn prev_issue(&mut self) {
+        if self.scan.is_scanning {
+            return;
+        }
         let indices = self.filtered_issue_indices();
         if !indices.is_empty() {
             if self.selected_filtered_index == 0 {
@@ -160,6 +166,9 @@ impl App {
     }
 
     pub fn first_issue(&mut self) {
+        if self.scan.is_scanning {
+            return;
+        }
         let indices = self.filtered_issue_indices();
         if !indices.is_empty() {
             self.selected_filtered_index = 0;
@@ -167,6 +176,9 @@ impl App {
     }
 
     pub fn last_issue(&mut self) {
+        if self.scan.is_scanning {
+            return;
+        }
         let indices = self.filtered_issue_indices();
         if !indices.is_empty() {
             self.selected_filtered_index = indices.len() - 1;
@@ -174,6 +186,9 @@ impl App {
     }
 
     pub fn page_up_issue(&mut self, step: usize) {
+        if self.scan.is_scanning {
+            return;
+        }
         let indices = self.filtered_issue_indices();
         if !indices.is_empty() {
             self.selected_filtered_index = self.selected_filtered_index.saturating_sub(step);
@@ -181,6 +196,9 @@ impl App {
     }
 
     pub fn page_down_issue(&mut self, step: usize) {
+        if self.scan.is_scanning {
+            return;
+        }
         let indices = self.filtered_issue_indices();
         if !indices.is_empty() {
             self.selected_filtered_index =
@@ -480,6 +498,41 @@ mod tests {
         assert_eq!(app.selected_filtered_index, 1);
 
         app.page_up_issue(10);
+        assert_eq!(app.selected_filtered_index, 0);
+    }
+
+    #[test]
+    fn issue_cursor_navigation_is_ignored_while_scanning() {
+        use crate::app::{Key, TAB_HOME, handle_key};
+
+        let mut app = app_with_issues();
+        app.config.advanced_mode = true;
+        app.active_tab = TAB_HOME;
+        app.selected_filtered_index = 1;
+        app.scan.is_scanning = true;
+
+        for key in [
+            Key::Down,
+            Key::Char('j'),
+            Key::Up,
+            Key::Char('k'),
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ] {
+            handle_key(&mut app, key);
+            assert_eq!(
+                app.selected_filtered_index, 1,
+                "key {key:?} must not move issue cursor while scanning"
+            );
+        }
+
+        // Once scanning finishes, navigation works normally again.
+        app.scan.is_scanning = false;
+        handle_key(&mut app, Key::Down);
+        assert_eq!(app.selected_filtered_index, 2);
+        handle_key(&mut app, Key::Home);
         assert_eq!(app.selected_filtered_index, 0);
     }
 }

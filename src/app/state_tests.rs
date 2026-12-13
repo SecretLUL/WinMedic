@@ -431,3 +431,25 @@ async fn poll_external_scan_updates_respects_helper_enabled_and_confirm_modal() 
     assert_eq!(app.issues.len(), 1);
     assert_eq!(app.issues[0].id, "keep_me");
 }
+
+#[test]
+fn background_scan_clears_stale_scan_diff() {
+    use crate::engine::scan_diff::{ScanDiff, ScanSnapshot};
+
+    let mut app = App::new();
+    let prev = ScanSnapshot::from_issues_at(&[finding("old")], 70, "2026-10-10 10:00:00");
+    let curr = ScanSnapshot::from_issues_at(&[finding("keep_me")], 80, "2026-10-10 11:00:00");
+    app.scan.last_diff = Some(ScanDiff::compute(&prev, &curr));
+    assert!(app.scan.last_diff.is_some());
+
+    let mut incoming = ScanState::new(90, vec![finding("from_helper")], Vec::new(), None);
+    incoming.timestamp = "2026-10-10 12:00:00".to_string();
+    app.take_in_background_scan(incoming);
+
+    assert_eq!(
+        app.scan.last_diff, None,
+        "loading a background helper scan must clear stale ScanDiff from an earlier scan"
+    );
+    assert_eq!(app.issues.len(), 1);
+    assert_eq!(app.issues[0].id, "from_helper");
+}

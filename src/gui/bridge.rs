@@ -114,6 +114,9 @@ pub struct UiState {
     pub prev_tab: Option<usize>,
     pub prev_advanced: Option<bool>,
     pub prev_easy_stage: Option<i32>,
+    pub prev_home_stage: Option<i32>,
+    pub prev_show_checks: Option<bool>,
+    pub prev_settings_page: Option<i32>,
     pub prev_modal: i32,
     pub models: UiModels,
 }
@@ -309,6 +312,9 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
 
     let active_modal = modal_state.active_modal;
     let easy_stage = easy_state.stage;
+    let home_stage = home_state.stage;
+    let show_checks = home_state.show_checks;
+    let settings_page = settings_state.active_page;
 
     let active_tab = app.active_tab as i32;
     if window.get_active_tab() != active_tab {
@@ -357,11 +363,22 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     let easy_stage_changed = !app.config.advanced_mode
         && app.active_tab == TAB_HOME
         && ui.prev_easy_stage != Some(easy_stage);
+    let home_stage_changed = app.config.advanced_mode
+        && app.active_tab == TAB_HOME
+        && ui.prev_home_stage != Some(home_stage);
+    let show_checks_changed = app.config.advanced_mode
+        && app.active_tab == TAB_HOME
+        && ui.prev_show_checks != Some(show_checks);
+    let settings_page_changed =
+        app.active_tab == TAB_SETTINGS && ui.prev_settings_page != Some(settings_page);
 
     ui.prev_modal = active_modal;
     ui.prev_tab = Some(app.active_tab);
     ui.prev_advanced = Some(app.config.advanced_mode);
     ui.prev_easy_stage = Some(easy_stage);
+    ui.prev_home_stage = Some(home_stage);
+    ui.prev_show_checks = Some(show_checks);
+    ui.prev_settings_page = Some(settings_page);
 
     if modal_changed {
         if active_modal == modals::MODAL_NONE {
@@ -372,7 +389,12 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
             window.invoke_focus_modal();
         }
     } else if active_modal == modals::MODAL_NONE
-        && (tab_changed || mode_changed || easy_stage_changed)
+        && (tab_changed
+            || mode_changed
+            || easy_stage_changed
+            || home_stage_changed
+            || show_checks_changed
+            || settings_page_changed)
     {
         window.set_text_input_focused(false);
         window.invoke_focus_root();

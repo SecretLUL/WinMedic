@@ -175,13 +175,39 @@ pub async fn state(runner: &dyn CommandRunner, service: &str) -> Result<Option<u
     Ok(parse_state(&out.stdout))
 }
 
-/// The service's start type, or `None` when `sc qc` did not report one (no
-/// such service, access denied).
+/// `ERROR_SERVICE_DOES_NOT_EXIST` (1060): `sc qc` exit code when a service is
+/// not installed on this Windows edition.
+pub const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+/// The service's start type, or `Ok(None)` when Windows reports that the
+/// service does not exist (`sc qc` exit code 1060). Any other non-zero exit
+/// code (such as 5 Access Denied or 1722 RPC server unavailable) or a zero
+/// exit without a `START_TYPE` field returns `Err`.
 pub async fn start_type(runner: &dyn CommandRunner, service: &str) -> Result<Option<u32>, String> {
     let out = runner
         .run("sc.exe", &["qc", service], Duration::from_secs(8))
         .await?;
-    Ok(parse_start_type(&out.stdout))
+    if !out.success {
+        if out.exit_code == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
+            return Ok(None);
+        }
+        let detail = [out.stdout.trim(), out.stderr.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Err(if detail.is_empty() {
+            format!("sc qc '{service}' failed (exit code {:?})", out.exit_code)
+        } else {
+            format!(
+                "sc qc '{service}' failed (exit code {:?}): {detail}",
+                out.exit_code
+            )
+        });
+    }
+    parse_start_type(&out.stdout)
+        .map(Some)
+        .ok_or_else(|| format!("sc qc '{service}' succeeded but reported no START_TYPE"))
 }
 
 /// `sc enumdepend`'s buffer in bytes, room for any number of services: one
@@ -784,6 +810,55 @@ mod tests {
                 "[SC] OpenService FEHLER 1060:\n\nDer angegebene Dienst ist nicht installiert."
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn start_type_distinguishes_missing_service_from_errors_and_malformed_output() {
+        use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+
+        // Exit 1060 (ERROR_SERVICE_DOES_NOT_EXIST) -> Ok(None).
+        let mock_1060 = MockCommandRunner::new();
+        mock_1060.add_response(
+            "qc NotInstalled",
+            CmdOutput::with_output(ERROR_SERVICE_DOES_NOT_EXIST, decode_output(QC_MISSING), ""),
+        );
+        assert_eq!(start_type(&mock_1060, "NotInstalled").await, Ok(None));
+
+        // Exit 5 (Access Denied) -> Err.
+        let mock_5 = MockCommandRunner::new();
+        mock_5.add_response(
+            "qc ProtectedSvc",
+            CmdOutput::with_output(5, "[SC] OpenService FAILED 5:\n\nAccess is denied.", ""),
+        );
+        let err = start_type(&mock_5, "ProtectedSvc").await.unwrap_err();
+        assert!(err.contains("Some(5)"), "{err}");
+        assert!(err.contains("Access is denied"), "{err}");
+
+        // Exit 1722 (RPC server unavailable) -> Err.
+        let mock_1722 = MockCommandRunner::new();
+        mock_1722.add_response(
+            "qc RpcDown",
+            CmdOutput::failed(1722, "RPC server unavailable"),
+        );
+        let err = start_type(&mock_1722, "RpcDown").await.unwrap_err();
+        assert!(err.contains("Some(1722)"), "{err}");
+
+        // Exit 0 without START_TYPE -> Err (not Ok(None)).
+        let mock_no_field = MockCommandRunner::new();
+        mock_no_field.add_response("qc WeirdSvc", CmdOutput::ok("SERVICE_NAME: WeirdSvc\r\n"));
+        let err = start_type(&mock_no_field, "WeirdSvc").await.unwrap_err();
+        assert!(err.contains("no START_TYPE"), "{err}");
+
+        // Exit 0 with valid START_TYPE -> Ok(Some(n)).
+        let mock_ok = MockCommandRunner::new();
+        mock_ok.add_response(
+            "qc Dhcp",
+            CmdOutput::ok(test_support::sc_qc_output("Dhcp", 2)),
+        );
+        assert_eq!(
+            start_type(&mock_ok, "Dhcp").await,
+            Ok(Some(SERVICE_AUTO_START))
         );
     }
 }

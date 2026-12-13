@@ -1,10 +1,17 @@
 //! Directory scanning, cancellable blocking sweeps, and file-cleanup helpers.
 
+use super::safe_fs;
 use crate::utils::fs_stats::{DirStats, dir_stats_recursive, format_bytes, reached_without_link};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 
 /// Statistics on cleaned directory contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,74 +131,149 @@ pub fn clean_path_contents(path: &Path) -> CleanStats {
 }
 
 /// The sweep behind [`clean_path_contents`], leaving alone whatever `skip`
-/// claims, and everything when `path` is a link or lies behind one: see
-/// [`reached_without_link`].
+/// claims, and everything when `path` is a link or lies behind one.
+///
+/// Opens `path` component-by-component without following reparse points and
+/// performs all enumeration, recursion, and deletion through open directory and
+/// child handles so an unprivileged process cannot swap a folder for an NTFS
+/// junction mid-sweep (TOCTOU).
 pub(super) fn clean_filtered(path: &Path, skip: &dyn Fn(&Path) -> bool) -> CleanStats {
-    if !reached_without_link(path) {
+    clean_filtered_with_min_age(path, skip, Duration::ZERO)
+}
+
+/// Handle-based sweep combining an optional path-name `skip` filter with an
+/// optional `min_age` check evaluated directly on directory/handle timestamps.
+fn clean_filtered_with_min_age(
+    path: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    min_age: Duration,
+) -> CleanStats {
+    let Ok(root) = safe_fs::open_dir_no_follow(path, true) else {
         return CleanStats::default();
-    }
-    sweep_tree(path, skip)
+    };
+    sweep_dir_handle(root.as_raw(), path, skip, min_age)
 }
 
-/// Whether `meta` (from `symlink_metadata`) represents a Windows directory
-/// symlink or NTFS junction. On Windows those require `remove_dir` rather
-/// than `remove_file`, which fails with Access Denied.
-fn is_dir_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-        (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-/// The walk behind [`clean_filtered`], for a folder that is no link.
-fn sweep_tree(path: &Path, skip: &dyn Fn(&Path) -> bool) -> CleanStats {
+/// The handle-based walk behind [`clean_filtered`], for an already-opened,
+/// non-reparse directory handle held without `FILE_SHARE_DELETE`.
+fn sweep_dir_handle(
+    dir: HANDLE,
+    dir_path: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    min_age: Duration,
+) -> CleanStats {
     let mut stats = CleanStats::default();
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if sweep_cancelled() {
-                break;
-            }
-            let p = entry.path();
-            if skip(&p) {
-                continue;
-            }
-            if let Ok(meta) = p.symlink_metadata() {
-                if meta.is_symlink() {
-                    let removed = if is_dir_reparse(&meta) {
-                        std::fs::remove_dir(&p).is_ok()
-                    } else {
-                        std::fs::remove_file(&p).is_ok()
+    for entry in safe_fs::DirEntries::new(dir) {
+        if sweep_cancelled() {
+            break;
+        }
+        let child_name = OsString::from_wide(&entry.name_utf16);
+        let child_path = dir_path.join(&child_name);
+        if skip(&child_path) {
+            continue;
+        }
+        let is_reparse = (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        let is_real_dir = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && !is_reparse;
+        if !is_real_dir
+            && safe_fs::filetimes_within(entry.creation_time, entry.last_write_time, min_age)
+        {
+            continue;
+        }
+
+        if is_reparse {
+            // Never recurse into a symlink or junction: unlink only the reparse
+            // point itself via a FILE_OPEN_REPARSE_POINT handle.
+            match safe_fs::open_child_for_delete(dir, &entry.name_utf16) {
+                Ok(handle) => {
+                    let Some(info) = safe_fs::file_info(handle.as_raw()) else {
+                        stats.skipped_locked += 1;
+                        continue;
                     };
-                    if removed {
+                    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        if safe_fs::delete_by_handle(handle.as_raw(), info.dwFileAttributes) {
+                            stats.deleted_files += 1;
+                        } else {
+                            stats.skipped_locked += 1;
+                        }
+                    }
+                }
+                Err(status) if safe_fs::is_gone_status(status) => {}
+                Err(_) => {
+                    stats.skipped_locked += 1;
+                }
+            }
+        } else if is_real_dir {
+            if let Ok((sub_handle, can_delete)) = safe_fs::open_child_dir(dir, &entry.name_utf16) {
+                let Some(info) = safe_fs::file_info(sub_handle.as_raw()) else {
+                    continue;
+                };
+                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    // Replaced with a junction/symlink between enumeration and
+                    // open: never recurse into its target.
+                    if can_delete
+                        && safe_fs::delete_by_handle(sub_handle.as_raw(), info.dwFileAttributes)
+                    {
                         stats.deleted_files += 1;
                     } else {
                         stats.skipped_locked += 1;
                     }
-                } else if meta.is_file() {
-                    let len = meta.len();
-                    if std::fs::remove_file(&p).is_ok() {
+                    continue;
+                }
+                if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                    continue;
+                }
+                let sub = sweep_dir_handle(sub_handle.as_raw(), &child_path, skip, min_age);
+                stats.freed_bytes += sub.freed_bytes;
+                stats.deleted_files += sub.deleted_files;
+                stats.skipped_locked += sub.skipped_locked;
+                stats.locked_bytes += sub.locked_bytes;
+                // Fails harmlessly on a folder that is not empty, a cancelled
+                // sweep's included.
+                if !sweep_cancelled() && can_delete {
+                    let _ = safe_fs::delete_by_handle(sub_handle.as_raw(), info.dwFileAttributes);
+                }
+            }
+        } else {
+            match safe_fs::open_child_for_delete(dir, &entry.name_utf16) {
+                Ok(handle) => {
+                    let Some(info) = safe_fs::file_info(handle.as_raw()) else {
+                        stats.skipped_locked += 1;
+                        stats.locked_bytes += entry.file_size;
+                        continue;
+                    };
+                    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        // Swapped to a symlink before open: unlink only the
+                        // symlink itself without following its target.
+                        if safe_fs::delete_by_handle(handle.as_raw(), info.dwFileAttributes) {
+                            stats.deleted_files += 1;
+                        } else {
+                            stats.skipped_locked += 1;
+                        }
+                        continue;
+                    }
+                    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                        continue;
+                    }
+                    if safe_fs::filetimes_within(
+                        safe_fs::filetime_to_i64(info.ftCreationTime),
+                        safe_fs::filetime_to_i64(info.ftLastWriteTime),
+                        min_age,
+                    ) {
+                        continue;
+                    }
+                    let len = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+                    if safe_fs::delete_by_handle(handle.as_raw(), info.dwFileAttributes) {
                         stats.freed_bytes += len;
                         stats.deleted_files += 1;
                     } else {
                         stats.skipped_locked += 1;
                         stats.locked_bytes += len;
                     }
-                } else if meta.is_dir() {
-                    let sub = sweep_tree(&p, skip);
-                    stats.freed_bytes += sub.freed_bytes;
-                    stats.deleted_files += sub.deleted_files;
-                    stats.skipped_locked += sub.skipped_locked;
-                    stats.locked_bytes += sub.locked_bytes;
-                    // Fails on a folder that is not empty, a cancelled
-                    // sweep's included.
-                    let _ = std::fs::remove_dir(&p);
+                }
+                Err(status) if safe_fs::is_gone_status(status) => {}
+                Err(_) => {
+                    stats.skipped_locked += 1;
+                    stats.locked_bytes += entry.file_size;
                 }
             }
         }
@@ -282,41 +364,65 @@ fn log_tree_stats(path: &Path) -> DirStats {
 /// Clean log and diagnostic archive files in a directory, leaving alone the
 /// logs a service holds open and the CBS logs System Integrity reads.
 pub fn clean_log_dir_files(path: &Path) -> CleanStats {
-    if !reached_without_link(path) {
+    let Ok(root) = safe_fs::open_dir_no_follow(path, true) else {
         return CleanStats::default();
-    }
-    sweep_log_tree(path)
+    };
+    sweep_log_dir_handle(root.as_raw())
 }
 
-/// The walk behind [`clean_log_dir_files`], for a folder that is no link.
-fn sweep_log_tree(path: &Path) -> CleanStats {
+/// The handle-based walk behind [`clean_log_dir_files`], for an already-opened,
+/// non-reparse directory handle held without `FILE_SHARE_DELETE`.
+fn sweep_log_dir_handle(dir: HANDLE) -> CleanStats {
     let mut stats = CleanStats::default();
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if sweep_cancelled() {
-                break;
-            }
-            let p = entry.path();
-            if let Ok(meta) = p.symlink_metadata() {
-                if meta.is_file() {
-                    if is_reclaimable_log(&p) {
-                        let len = meta.len();
-                        if std::fs::remove_file(&p).is_ok() {
-                            stats.freed_bytes += len;
-                            stats.deleted_files += 1;
-                        } else {
-                            stats.skipped_locked += 1;
-                            stats.locked_bytes += len;
-                        }
-                    }
-                } else if meta.is_dir() {
-                    let sub = sweep_log_tree(&p);
-                    stats.freed_bytes += sub.freed_bytes;
-                    stats.deleted_files += sub.deleted_files;
-                    stats.skipped_locked += sub.skipped_locked;
-                    stats.locked_bytes += sub.locked_bytes;
+    for entry in safe_fs::DirEntries::new(dir) {
+        if sweep_cancelled() {
+            break;
+        }
+        if entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        if entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            if let Ok(sub_handle) = safe_fs::open_child_dir_readonly(dir, &entry.name_utf16) {
+                let Some(info) = safe_fs::file_info(sub_handle.as_raw()) else {
+                    continue;
+                };
+                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                {
+                    continue;
                 }
+                let sub = sweep_log_dir_handle(sub_handle.as_raw());
+                stats.freed_bytes += sub.freed_bytes;
+                stats.deleted_files += sub.deleted_files;
+                stats.skipped_locked += sub.skipped_locked;
+                stats.locked_bytes += sub.locked_bytes;
             }
+            continue;
+        }
+        let child_name = OsString::from_wide(&entry.name_utf16);
+        let name_path = Path::new(&child_name);
+        if !has_log_extension(name_path) || is_read_by_system_integrity(name_path) {
+            continue;
+        }
+        // Opening with `DELETE` access atomically checks whether a service
+        // holds the log open without a path-based TOCTOU window. Logs held open
+        // by a service are deliberately left alone (not counted as failed).
+        let Ok(handle) = safe_fs::open_child_for_delete(dir, &entry.name_utf16) else {
+            continue;
+        };
+        let Some(info) = safe_fs::file_info(handle.as_raw()) else {
+            continue;
+        };
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            continue;
+        }
+        let len = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+        if safe_fs::delete_by_handle(handle.as_raw(), info.dwFileAttributes) {
+            stats.freed_bytes += len;
+            stats.deleted_files += 1;
+        } else {
+            stats.skipped_locked += 1;
+            stats.locked_bytes += len;
         }
     }
     stats
@@ -456,5 +562,5 @@ pub fn scan_temp_dir(path: &Path, min_age: Duration) -> DirStats {
 /// Empty a temp folder of everything that is neither in use nor written
 /// within `min_age` ([`TEMP_FILE_MIN_AGE`]).
 pub fn clean_temp_dir(path: &Path, min_age: Duration) -> CleanStats {
-    clean_filtered(path, &|entry| written_within(entry, min_age))
+    clean_filtered_with_min_age(path, &|_| false, min_age)
 }

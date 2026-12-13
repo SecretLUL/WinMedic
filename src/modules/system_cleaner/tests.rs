@@ -195,6 +195,168 @@ fn sweep_tree_removes_directory_junction_without_touching_target() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn sweep_removes_read_only_files_and_nested_directories() {
+    let td = TempDir::new("sweep_readonly_nested");
+    let ro_file = td.write_file("nested/deep/readonly.tmp", [1u8; 128]);
+    let normal_file = td.write_file("nested/normal.tmp", [2u8; 64]);
+    let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&ro_file, perms).unwrap();
+
+    let stats = clean_path_contents(td.path());
+    assert_eq!(stats.deleted_files, 2, "{stats:?}");
+    assert_eq!(stats.freed_bytes, 192, "{stats:?}");
+    assert_eq!(stats.skipped_locked, 0, "{stats:?}");
+    assert!(!ro_file.exists(), "read-only file must be deleted");
+    assert!(!normal_file.exists());
+    assert!(
+        !td.join("nested").exists(),
+        "emptied nested directories must be removed"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn sweep_refuses_root_at_or_behind_junction_without_touching_target() {
+    use std::os::windows::process::CommandExt;
+
+    let td = TempDir::new("sweep_root_junction");
+    let target = TempDir::new("sweep_root_junction_target");
+    let inner_sentinel = target.write_file("inner/keep.log", b"do not delete");
+    let junction = td.join("link");
+    let made = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction)
+        .arg(target.path())
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    assert_eq!(clean_path_contents(&junction), CleanStats::default());
+    assert_eq!(
+        clean_path_contents(&junction.join("inner")),
+        CleanStats::default()
+    );
+    assert_eq!(clean_log_dir_files(&junction), CleanStats::default());
+    assert_eq!(
+        clean_log_dir_files(&junction.join("inner")),
+        CleanStats::default()
+    );
+    assert!(
+        inner_sentinel.exists(),
+        "target files behind a junction must never be touched"
+    );
+
+    let _ = std::fs::remove_dir(&junction);
+}
+
+#[cfg(windows)]
+#[test]
+fn sweep_tree_leaves_filtered_files_and_non_empty_parents_intact() {
+    let td = TempDir::new("sweep_filtered_nested");
+    let keep = td.write_file("keep_dir/sub/keep.me", b"stay");
+    let drop_sibling = td.write_file("keep_dir/sub/drop.tmp", b"gone1");
+    let drop_branch = td.write_file("drop_dir/nested/drop.tmp", b"gone22");
+
+    let stats = clean_filtered(td.path(), &|p| {
+        p.file_name().is_some_and(|n| n == "keep.me")
+    });
+    assert_eq!(stats.deleted_files, 2, "{stats:?}");
+    assert_eq!(stats.freed_bytes, 11, "{stats:?}");
+    assert!(keep.exists(), "filtered file must remain");
+    assert!(!drop_sibling.exists());
+    assert!(!drop_branch.exists());
+    assert!(td.join("keep_dir/sub").exists());
+    assert!(
+        !td.join("drop_dir").exists(),
+        "empty non-filtered directory branch must be removed"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn sweep_log_dir_files_never_follows_or_deletes_junction_target() {
+    use std::os::windows::process::CommandExt;
+
+    let td = TempDir::new("sweep_log_junction_src");
+    let target = TempDir::new("sweep_log_junction_target");
+    let target_log = target.write_file("victim.log", b"must survive");
+    let local_log = td.write_file("local.log", b"delete me");
+    let junction = td.join("linked_logs");
+    let made = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction)
+        .arg(target.path())
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let stats = clean_log_dir_files(td.path());
+    assert_eq!(stats.deleted_files, 1, "{stats:?}");
+    assert_eq!(stats.freed_bytes, 9, "{stats:?}");
+    assert!(!local_log.exists());
+    assert!(junction.exists(), "log sweep does not unlink junctions");
+    assert!(
+        target_log.exists(),
+        "log files inside a junction target must NEVER be deleted"
+    );
+
+    let _ = std::fs::remove_dir(&junction);
+}
+
+#[cfg(windows)]
+#[test]
+fn safe_fs_holds_directory_against_concurrent_rename_while_open() {
+    let td = TempDir::new("safe_fs_rename_lock");
+    let sub = td.create_dir("target_dir");
+    let renamed = td.join("moved_dir");
+
+    let handle = super::safe_fs::open_dir_no_follow(&sub, true).expect("open dir without delete");
+    assert!(
+        std::fs::rename(&sub, &renamed).is_err(),
+        "directory held without FILE_SHARE_DELETE must not be renamable mid-sweep"
+    );
+    drop(handle);
+    std::fs::rename(&sub, &renamed).expect("rename succeeds after handle closes");
+    assert!(renamed.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn sweep_locked_read_only_file_counts_locked_bytes_and_stays_intact() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let td = TempDir::new("sweep_locked_ro");
+    let locked = td.write_file("locked.tmp", [9u8; 512]);
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&locked, perms).unwrap();
+
+    let _hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+
+    let stats = clean_path_contents(td.path());
+    assert_eq!(stats.deleted_files, 0, "{stats:?}");
+    assert_eq!(stats.skipped_locked, 1, "{stats:?}");
+    assert_eq!(stats.locked_bytes, 512, "{stats:?}");
+    assert!(locked.exists());
+    assert!(std::fs::metadata(&locked).unwrap().permissions().readonly());
+    drop(_hold);
+    let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+    // Windows-only test cleanup: clears `FILE_ATTRIBUTE_READONLY` so `TempDir::drop`
+    // can remove the file (the Unix world-writable hazard does not apply).
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    let _ = std::fs::set_permissions(&locked, perms);
+}
+
 /// Cancelling a repair drops the future that waits for the sweep. The
 /// sweep went on to the end of the folder all the same.
 #[tokio::test]
@@ -1237,6 +1399,183 @@ async fn a_cleanup_that_ends_with_a_restart_pending_is_a_repair() {
         repaired.ends_with("0 reclaimable packages. Restart Windows to finish it."),
         "{repaired}"
     );
+}
+
+#[tokio::test]
+async fn cleanup_3010_with_unchanged_remaining_packages_is_changed_and_clears_note() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("AnalyzeComponentStore", store_with_reclaimable(3));
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::with_output(3010, "The operation completed successfully.\r\n", ""),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::with_output(3010, "Number of Reclaimable Packages : 3\n", ""),
+    );
+
+    let td = TempDir::new("winsxs_3010_unchanged");
+    let paths = CleanerPaths::rooted_at(td.path());
+    let data_dir = paths.data_dir.as_ref().unwrap();
+    let note_file = data_dir.join(WINSXS_PACKAGES_LEFT_FILE);
+    let cache_file = data_dir.join(WINSXS_ANALYSIS_CACHE_FILE);
+
+    let module = sandboxed(&td, Arc::new(mock))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module.scan(None).await.unwrap();
+
+    // Seed a pre-existing note after scan to verify repair clears it on 3010.
+    paths.remember_packages_left(Some(9));
+    assert!(note_file.exists());
+
+    match module.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::Changed(msg) => {
+            assert!(msg.contains("3 reclaimable package(s)"), "{msg}");
+            assert!(
+                msg.ends_with("Restart Windows to finish it."),
+                "must include restart note: {msg}"
+            );
+            assert!(
+                !msg.contains("different number"),
+                "must not claim suppression when note is cleared: {msg}"
+            );
+        }
+        other => panic!("3010 cleanup must be Repaired::Changed, got {other:?}"),
+    }
+    assert!(
+        !note_file.exists(),
+        "winsxs_packages_left.txt must be cleared when cleanup exits 3010"
+    );
+    assert_eq!(paths.packages_left_by_last_cleanup(), None);
+    assert!(
+        !cache_file.exists(),
+        "3010 cleanup must not populate winsxs_analysis_cache.json"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_3010_with_decreased_remaining_packages_includes_restart_note_and_clears_note() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("AnalyzeComponentStore", store_with_reclaimable(5));
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::with_output(3010, "The operation completed successfully.\r\n", ""),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 2\n"),
+    );
+
+    let td = TempDir::new("winsxs_3010_decreased");
+    let paths = CleanerPaths::rooted_at(td.path());
+    let data_dir = paths.data_dir.as_ref().unwrap();
+    let note_file = data_dir.join(WINSXS_PACKAGES_LEFT_FILE);
+    let cache_file = data_dir.join(WINSXS_ANALYSIS_CACHE_FILE);
+
+    let module = sandboxed(&td, Arc::new(mock))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module.scan(None).await.unwrap();
+
+    paths.remember_packages_left(Some(7));
+    assert!(note_file.exists());
+
+    match module.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::Changed(msg) => {
+            assert!(msg.contains("2 reclaimable package(s)"), "{msg}");
+            assert!(
+                msg.ends_with("Restart Windows to finish it."),
+                "must include restart note: {msg}"
+            );
+        }
+        other => panic!("expected Repaired::Changed, got {other:?}"),
+    }
+    assert!(
+        !note_file.exists(),
+        "winsxs_packages_left.txt must be cleared on 3010 cleanup"
+    );
+    assert_eq!(paths.packages_left_by_last_cleanup(), None);
+    assert!(!cache_file.exists());
+}
+
+#[tokio::test]
+async fn verification_3010_with_remaining_packages_clears_note_and_skips_cache() {
+    // 1. Verification returns 3010 with unchanged count -> NothingToRemove, note cleared.
+    let mock = MockCommandRunner::new();
+    mock.add_response("AnalyzeComponentStore", store_with_reclaimable(4));
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::with_output(3010, "Number of Reclaimable Packages : 4\n", ""),
+    );
+
+    let td = TempDir::new("winsxs_verify_3010_unchanged");
+    let paths = CleanerPaths::rooted_at(td.path());
+    let data_dir = paths.data_dir.as_ref().unwrap();
+    let note_file = data_dir.join(WINSXS_PACKAGES_LEFT_FILE);
+    let cache_file = data_dir.join(WINSXS_ANALYSIS_CACHE_FILE);
+
+    let module = sandboxed(&td, Arc::new(mock))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module.scan(None).await.unwrap();
+
+    paths.remember_packages_left(Some(6));
+    assert!(note_file.exists());
+
+    match module.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::NothingToRemove(msg) => {
+            assert!(msg.contains("4 reclaimable package(s)"), "{msg}");
+            assert!(!msg.contains("different number"), "{msg}");
+        }
+        other => panic!("expected Repaired::NothingToRemove, got {other:?}"),
+    }
+    assert!(!note_file.exists());
+    assert_eq!(paths.packages_left_by_last_cleanup(), None);
+    assert!(!cache_file.exists());
+
+    // 2. Verification returns 3010 with decreased count -> Changed, note cleared.
+    let mock2 = MockCommandRunner::new();
+    mock2.add_response("AnalyzeComponentStore", store_with_reclaimable(5));
+    mock2.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock2.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::with_output(3010, "Number of Reclaimable Packages : 2\n", ""),
+    );
+
+    let td2 = TempDir::new("winsxs_verify_3010_decreased");
+    let paths2 = CleanerPaths::rooted_at(td2.path());
+    let data_dir2 = paths2.data_dir.as_ref().unwrap();
+    let note_file2 = data_dir2.join(WINSXS_PACKAGES_LEFT_FILE);
+
+    let module2 = sandboxed(&td2, Arc::new(mock2))
+        .with_store_probe(|| Some(cbs_state("2026/12/13/10:00:00", 5000, 1000, false)))
+        .with_clock(|| 1_765_000_000);
+    module2.scan(None).await.unwrap();
+
+    paths2.remember_packages_left(Some(6));
+    assert!(note_file2.exists());
+
+    match module2.repair("sys_clean_winsxs", None).await.unwrap() {
+        Repaired::Changed(msg) => {
+            assert!(msg.contains("2 reclaimable package(s)"), "{msg}");
+            assert!(!msg.contains("different number"), "{msg}");
+        }
+        other => panic!("expected Repaired::Changed, got {other:?}"),
+    }
+    assert!(!note_file2.exists());
+    assert_eq!(paths2.packages_left_by_last_cleanup(), None);
 }
 
 fn cbs_state(last_modified_utc: &str, subkeys: u32, ft: u64, pending: bool) -> ComponentStoreState {
