@@ -80,19 +80,60 @@ pub struct CliArgs {
     pub output_ai: Option<PathBuf>,
 
     /// Skip creating a Windows System Restore point before repairs. Without it, repairs stop before the first one when Windows creates no restore point
-    #[arg(long)]
+    #[arg(long, requires = "auto_fix", conflicts_with = "dry_run")]
     pub no_vss: bool,
 
     /// Run as background diagnostic helper (WinMedicHelper): scan silently, save the results for the window and exit 0. Does nothing while the setting is off.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "scan",
+            "auto_fix",
+            "dry_run",
+            "json",
+            "output",
+            "output_ai",
+            "no_vss",
+            "uninstall",
+            "purge",
+            "offline",
+        ]
+    )]
     pub helper: bool,
 
     /// Remove what WinMedic registered with Windows (the background scan task) and turn its setting off. Run this before deleting winmedic.exe. Settings, logs and registry backups stay unless --purge is given.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "scan",
+            "auto_fix",
+            "dry_run",
+            "json",
+            "output",
+            "output_ai",
+            "no_vss",
+            "helper",
+            "offline",
+        ]
+    )]
     pub uninstall: bool,
 
     /// With --uninstall: also delete %APPDATA%\WinMedic (settings, logs, reports), %ProgramData%\WinMedic and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
-    #[arg(long, requires = "uninstall")]
+    #[arg(
+        long,
+        requires = "uninstall",
+        conflicts_with_all = [
+            "scan",
+            "auto_fix",
+            "dry_run",
+            "json",
+            "output",
+            "output_ai",
+            "no_vss",
+            "helper",
+            "offline",
+        ]
+    )]
     pub purge: bool,
 
     /// Diagnose (and with --auto-fix or --dry-run, repair) an offline Windows installation (e.g. D:\Windows from WinRE or a recovery USB stick)
@@ -109,6 +150,7 @@ impl CliArgs {
             || self.dry_run
             || self.output.is_some()
             || self.output_ai.is_some()
+            || self.no_vss
             || self.helper
             || self.offline.is_some()
     }
@@ -603,7 +645,7 @@ pub async fn run_headless_with(
 
     // With repairs to follow, the JSON document is emitted at the very end so it
     // reflects the post-repair state instead of a snapshot that is already stale.
-    let defer_json = args.json && args.runs_repairs() && !scan_cancelled;
+    let defer_json = args.json && args.runs_repairs() && !scan_cancelled && !args.helper;
     if !args.json && !args.helper {
         DiagnosticReporter::print_cli_report(&issues, health_score, archived.len(), &notes);
         if let Some(ref diff) = scan_diff {
@@ -917,6 +959,108 @@ mod tests {
         assert_eq!(crash_mode(&ai_out), "--scan");
         assert!(parse(&["--output-ai", "ai.md", "--helper"]).is_err());
         assert!(parse(&["--output-ai", "ai.md", "--uninstall"]).is_err());
+    }
+
+    #[test]
+    fn cli_flag_conflicts_and_requirements_are_consistent() {
+        use clap::CommandFactory;
+        CliArgs::command().debug_assert();
+
+        // `--helper` must conflict with every other CLI flag.
+        let helper_conflicts: &[&[&str]] = &[
+            &["--helper", "--scan"],
+            &["--helper", "--auto-fix"],
+            &["--helper", "--dry-run"],
+            &["--helper", "--json"],
+            &["--helper", "--output", "out.json"],
+            &["--helper", "--output-ai", "ai.md"],
+            &["--helper", "--no-vss"],
+            &["--helper", "--uninstall"],
+            &["--helper", "--purge"],
+            &["--helper", "--offline", r"D:\Windows"],
+        ];
+        for argv in helper_conflicts {
+            let err = parse(argv).expect_err(&format!("expected conflict for {argv:?}"));
+            assert_eq!(
+                exit_code::from_command_line(err.use_stderr()),
+                exit_code::USAGE,
+                "unexpected exit code for {argv:?}"
+            );
+        }
+
+        // `--uninstall` (with or without `--purge`) must conflict with every non-uninstall flag.
+        let uninstall_conflicts: &[&[&str]] = &[
+            &["--uninstall", "--scan"],
+            &["--uninstall", "--auto-fix"],
+            &["--uninstall", "--dry-run"],
+            &["--uninstall", "--json"],
+            &["--uninstall", "--output", "out.json"],
+            &["--uninstall", "--output-ai", "ai.md"],
+            &["--uninstall", "--no-vss"],
+            &["--uninstall", "--helper"],
+            &["--uninstall", "--offline", r"D:\Windows"],
+            &["--uninstall", "--purge", "--scan"],
+            &["--uninstall", "--purge", "--auto-fix"],
+            &["--uninstall", "--purge", "--json"],
+            &["--purge", "--scan"],
+            &["--purge", "--auto-fix"],
+            &["--purge", "--dry-run"],
+            &["--purge", "--json"],
+            &["--purge", "--output", "out.json"],
+            &["--purge", "--output-ai", "ai.md"],
+            &["--purge", "--no-vss"],
+            &["--purge", "--offline", r"D:\Windows"],
+        ];
+        for argv in uninstall_conflicts {
+            let err = parse(argv).expect_err(&format!("expected conflict for {argv:?}"));
+            assert_eq!(
+                exit_code::from_command_line(err.use_stderr()),
+                exit_code::USAGE,
+                "unexpected exit code for {argv:?}"
+            );
+        }
+
+        // `--no-vss` requires `--auto-fix` and conflicts with `--dry-run`.
+        let no_vss_invalid: &[&[&str]] = &[
+            &["--no-vss"],
+            &["--scan", "--no-vss"],
+            &["--dry-run", "--no-vss"],
+            &["--auto-fix", "--dry-run", "--no-vss"],
+            &["--json", "--no-vss"],
+            &["--offline", r"D:\Windows", "--no-vss"],
+        ];
+        for argv in no_vss_invalid {
+            let err = parse(argv).expect_err(&format!("expected error for {argv:?}"));
+            assert_eq!(
+                exit_code::from_command_line(err.use_stderr()),
+                exit_code::USAGE,
+                "unexpected exit code for {argv:?}"
+            );
+        }
+
+        // Valid combinations continue to parse cleanly.
+        assert!(parse(&["--uninstall"]).is_ok());
+        assert!(parse(&["--uninstall", "--purge"]).is_ok());
+        assert!(parse(&["--auto-fix", "--no-vss"]).is_ok());
+        assert!(parse(&["--auto-fix", "--dry-run"]).is_ok());
+        assert!(
+            parse(&[
+                "--scan",
+                "--json",
+                "--output",
+                "r.json",
+                "--output-ai",
+                "a.md"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["--offline", r"D:\Windows", "--auto-fix", "--no-vss"]).is_ok());
+        assert!(parse(&["--offline", r"D:\Windows", "--dry-run"]).is_ok());
+
+        // Defensive: `is_headless()` includes `no_vss` even on hand-built structs.
+        let mut synthetic = parse(&[]).unwrap();
+        synthetic.no_vss = true;
+        assert!(synthetic.is_headless());
     }
 
     #[test]
