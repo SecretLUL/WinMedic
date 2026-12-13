@@ -271,8 +271,8 @@ impl App {
                     setting_id: SettingId::TempCleanThresholdMb,
                     setting_name: "Temp file threshold".to_string(),
                     unit: "MB".to_string(),
-                    min_value: 0,
-                    max_value: 1_000_000,
+                    min_value: AppConfig::TEMP_CLEAN_THRESHOLD_MIN_MB,
+                    max_value: AppConfig::TEMP_CLEAN_THRESHOLD_MAX_MB,
                     buffer: self.config.temp_clean_threshold_mb.to_string(),
                     error_msg: None,
                 });
@@ -282,8 +282,8 @@ impl App {
                     setting_id: SettingId::MaxEventLogHours,
                     setting_name: "Event log analysis window".to_string(),
                     unit: "Hours (h)".to_string(),
-                    min_value: 1,
-                    max_value: 8760,
+                    min_value: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MIN),
+                    max_value: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MAX),
                     buffer: self.config.max_event_log_hours.to_string(),
                     error_msg: None,
                 });
@@ -293,8 +293,8 @@ impl App {
                     setting_id: SettingId::HelperFrequencyHours,
                     setting_name: "WinMedicHelper scan frequency".to_string(),
                     unit: "Hours (h)".to_string(),
-                    min_value: 1,
-                    max_value: 720,
+                    min_value: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MIN),
+                    max_value: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MAX),
                     buffer: self.config.helper_frequency_hours.to_string(),
                     error_msg: None,
                 });
