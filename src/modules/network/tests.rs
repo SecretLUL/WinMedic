@@ -726,7 +726,10 @@ async fn a_proxy_nobody_answers_at_is_a_finding() {
         .find(|i| i.id == "net_winhttp_proxy_dead")
         .expect("no endpoint answered");
     assert!(issue.title.contains("127.0.0.1:8888"));
+    assert_eq!(issue.risk_score, RiskScore::Low);
+    assert!(issue.is_selected);
     assert_eq!(issue.benefit, Some(RepairBenefit::Updates));
+    assert!(issue.fix_steps.iter().any(|s| s.contains("Back up")));
     assert!(
         issue
             .technical_details
@@ -734,24 +737,137 @@ async fn a_proxy_nobody_answers_at_is_a_finding() {
     );
 }
 
-/// `reg` answers `before` until the reset ran, then `after`; the reset
-/// itself answers `reset`.
-fn winhttp_repair(before: String, reset: CmdOutput, after: String) -> MockCommandRunner {
+#[tokio::test]
+async fn remote_proxies_and_pac_are_medium_risk_and_not_auto_selected() {
+    // 1. Remote user proxy (off-VPN corporate proxy) -> Medium, unticked.
+    let remote_user_issues = scan_user_proxy(
+        internet_settings_with_proxy("proxy.corp.example:8080"),
+        Err("timed out".to_string()),
+    )
+    .await;
+    let user_issue = remote_user_issues
+        .iter()
+        .find(|i| i.id == "net_proxy_active")
+        .expect("dead remote user proxy should still be reported");
+    assert_eq!(user_issue.risk_score, RiskScore::Medium);
+    assert!(!user_issue.is_selected);
+
+    // Mixed loopback + remote proxy list is not purely on this PC -> Medium, unticked.
+    let mixed_user_issues = scan_user_proxy(
+        internet_settings_with_proxy("http=127.0.0.1:8888;https=proxy.corp.example:8443"),
+        Err("connection refused".to_string()),
+    )
+    .await;
+    let mixed_issue = mixed_user_issues
+        .iter()
+        .find(|i| i.id == "net_proxy_active")
+        .expect("dead mixed proxy should still be reported");
+    assert_eq!(mixed_issue.risk_score, RiskScore::Medium);
+    assert!(!mixed_issue.is_selected);
+
+    // 2. Remote PAC AutoConfigURL -> Medium, unticked.
+    let remote_pac_issues = scan_user_proxy(
+        internet_settings_with_pac("https://pac.corp.example/proxy.pac"),
+        Err("timed out".to_string()),
+    )
+    .await;
+    let pac_issue = remote_pac_issues
+        .iter()
+        .find(|i| i.id == "net_autoconfig_url")
+        .expect("dead remote PAC should still be reported");
+    assert_eq!(pac_issue.risk_score, RiskScore::Medium);
+    assert!(!pac_issue.is_selected);
+
+    // 3. Remote WinHTTP proxy -> Medium, unticked.
+    let (remote_winhttp_issues, _) = scan_winhttp(
+        winhttp_with_proxy("proxy.corp.example:8080", "<local>"),
+        Err("timed out".to_string()),
+    )
+    .await;
+    let winhttp_issue = remote_winhttp_issues
+        .iter()
+        .find(|i| i.id == "net_winhttp_proxy_dead")
+        .expect("dead remote WinHTTP proxy should still be reported");
+    assert_eq!(winhttp_issue.risk_score, RiskScore::Medium);
+    assert!(!winhttp_issue.is_selected);
+
+    // Loopback proxies stay Low risk and auto-selected.
+    let local_user_issues = scan_user_proxy(
+        internet_settings_with_proxy("127.0.0.1:8888"),
+        Err("connection refused".to_string()),
+    )
+    .await;
+    let local_user = local_user_issues
+        .iter()
+        .find(|i| i.id == "net_proxy_active")
+        .unwrap();
+    assert_eq!(local_user.risk_score, RiskScore::Low);
+    assert!(local_user.is_selected);
+
+    let local_pac_issues = scan_user_proxy(
+        internet_settings_with_pac("http://localhost:8888/proxy.pac"),
+        Err("connection refused".to_string()),
+    )
+    .await;
+    let local_pac = local_pac_issues
+        .iter()
+        .find(|i| i.id == "net_autoconfig_url")
+        .unwrap();
+    assert_eq!(local_pac.risk_score, RiskScore::Low);
+    assert!(local_pac.is_selected);
+
+    // WinHTTP scan omits the backup step when auto_backup_registry is false.
     let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe", CmdOutput::ok(before));
+    mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
+    mock.add_response(
+        "reg.exe",
+        CmdOutput::ok(winhttp_with_proxy("127.0.0.1:8888", "")),
+    );
+    mock.add_response(PROBE, resolved());
+    let no_backup_issues = NetworkModule::with_runner(Arc::new(mock))
+        .backing_up_registry(false)
+        .with_proxy_probe(Arc::new(|_: &str| Err("connection refused".to_string())))
+        .scan(None)
+        .await
+        .unwrap();
+    let no_backup = no_backup_issues
+        .iter()
+        .find(|i| i.id == "net_winhttp_proxy_dead")
+        .unwrap();
+    assert!(!no_backup.fix_steps.iter().any(|s| s.contains("Back up")));
+}
+
+/// `reg query` answers `before` until the reset ran, then `after`; `reg export`
+/// answers `export` (writing a backup file on success); the reset itself
+/// answers `reset`.
+fn winhttp_repair(
+    before: String,
+    export: CmdOutput,
+    reset: CmdOutput,
+    after: String,
+) -> MockCommandRunner {
+    let mock = MockCommandRunner::new();
+    mock.add_response("reg.exe query", CmdOutput::ok(before));
+    if export.success {
+        mock.add_written_file("reg.exe export", 2, "(what reg export wrote)");
+    }
+    mock.add_response("reg.exe export", export);
     mock.add_response("reset proxy", reset);
-    mock.add_response_after("reset proxy", "reg.exe", CmdOutput::ok(after));
+    mock.add_response_after("reset proxy", "reg.exe query", CmdOutput::ok(after));
     mock
 }
 
 #[tokio::test]
-async fn a_reset_proxy_is_read_back_and_can_be_put_back() {
+async fn a_reset_proxy_is_backed_up_read_back_and_can_be_put_back() {
+    let backups = TempDir::new("net_winhttp_ok");
     let mock = winhttp_repair(
         winhttp_with_proxy("proxy.corp:8080", "<local>"),
+        CmdOutput::ok(""),
         CmdOutput::ok(""),
         real_winhttp_direct(),
     );
     let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
         .fix("net_winhttp_proxy_dead", None)
         .await
         .unwrap();
@@ -759,17 +875,82 @@ async fn a_reset_proxy_is_read_back_and_can_be_put_back() {
         msg.contains("bypass-list=\"<local>\""),
         "the message has to say how to undo it: {msg}"
     );
+    let executed = mock.executed();
+    let export_pos = executed
+        .iter()
+        .position(|c| c.starts_with("reg.exe export") && c.contains(WINHTTP_KEY))
+        .expect("registry backup of WINHTTP_KEY must run before resetting WinHTTP proxy");
+    let reset_pos = executed
+        .iter()
+        .position(|c| c == "netsh.exe winhttp reset proxy")
+        .expect("netsh winhttp reset proxy must run");
+    assert!(export_pos < reset_pos, "{executed:?}");
+    assert_eq!(
+        RegBackupManager::with_dir(backups.path().to_path_buf())
+            .list_backups()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn winhttp_backup_failure_aborts_without_running_netsh() {
+    let backups = TempDir::new("net_winhttp_backup_fail");
+    let mock = winhttp_repair(
+        winhttp_with_proxy("proxy.corp:8080", "<local>"),
+        CmdOutput::with_output(1, "", "FEHLER"),
+        CmdOutput::ok(""),
+        real_winhttp_direct(),
+    );
+    let err = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_winhttp_proxy_dead", None)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Aborted"), "{err}");
     assert!(
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.contains("netsh.exe winhttp reset proxy")),
+        "{:?}",
         mock.executed()
-            .contains(&"netsh.exe winhttp reset proxy".to_string())
+    );
+}
+
+#[tokio::test]
+async fn winhttp_repair_skips_backup_when_disabled() {
+    let backups = TempDir::new("net_winhttp_no_backup");
+    let mock = winhttp_repair(
+        winhttp_with_proxy("proxy.corp:8080", ""),
+        CmdOutput::with_output(1, "", "must not run"),
+        CmdOutput::ok(""),
+        real_winhttp_direct(),
+    );
+    let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .backing_up_registry(false)
+        .fix("net_winhttp_proxy_dead", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("connects directly"), "{msg}");
+    assert!(
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.starts_with("reg.exe export")),
+        "{:?}",
+        mock.executed()
     );
 }
 
 #[tokio::test]
 async fn a_proxy_that_comes_back_is_a_failure() {
+    let backups = TempDir::new("net_winhttp_stays");
     let proxy = winhttp_with_proxy("proxy.corp:8080", "");
-    let mock = winhttp_repair(proxy.clone(), CmdOutput::ok(""), proxy);
+    let mock = winhttp_repair(proxy.clone(), CmdOutput::ok(""), CmdOutput::ok(""), proxy);
     let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
         .fix("net_winhttp_proxy_dead", None)
         .await
         .unwrap_err();
@@ -778,11 +959,13 @@ async fn a_proxy_that_comes_back_is_a_failure() {
 
 #[tokio::test]
 async fn a_refused_reset_says_what_netsh_said() {
+    let backups = TempDir::new("net_winhttp_refused");
     let proxy = winhttp_with_proxy("proxy.corp:8080", "");
     let refused =
         CmdOutput::with_output(1, "Error writing proxy settings. (5) Access is denied.", "");
-    let mock = winhttp_repair(proxy.clone(), refused, proxy);
+    let mock = winhttp_repair(proxy.clone(), CmdOutput::ok(""), refused, proxy);
     let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
         .fix("net_winhttp_proxy_dead", None)
         .await
         .unwrap_err();
