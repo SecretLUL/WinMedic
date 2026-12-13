@@ -704,6 +704,9 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             );
         }
     });
+    on!(on_first_start_updates_toggled, |rt, _win, checked| {
+        rt.app.set_first_start_updates_checked(checked);
+    });
     on!(on_usage_consent_toggled, |rt, _win, checked| {
         rt.app.set_usage_consent_checked(checked);
     });

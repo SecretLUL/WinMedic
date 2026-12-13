@@ -5,6 +5,16 @@ use std::path::{Path, PathBuf};
 /// File name of the config file inside the WinMedic config directory.
 pub const CONFIG_FILE_NAME: &str = "config.json";
 
+/// Whether a SemVer string represents a pre-release build (contains a `-` suffix).
+pub fn is_prerelease_version(version: &str) -> bool {
+    version.contains('-')
+}
+
+/// Whether this WinMedic binary is a pre-release build (`vX.Y.Z-pre.N`).
+pub fn is_prerelease_build() -> bool {
+    is_prerelease_version(env!("CARGO_PKG_VERSION"))
+}
+
 /// What [`AppConfig::load_from`] found on disk.
 ///
 /// The distinction between [`Self::Missing`] and [`Self::Corrupt`] is the point
@@ -132,11 +142,13 @@ pub enum SettingId {
     HelperFrequencyHours,
     /// 9: Share anonymous usage counts after a scan or repair.
     ShareUsageData,
+    /// 10: Include pre-release builds when checking GitHub for updates.
+    CheckForPrereleases,
 }
 
 impl SettingId {
-    /// Every editable setting, in canonical index order (`0..10`).
-    pub const ALL: [SettingId; 10] = [
+    /// Every editable setting, in canonical index order (`0..11`).
+    pub const ALL: [SettingId; 11] = [
         SettingId::CreateVssBeforeRepair,
         SettingId::AutoBackupRegistry,
         SettingId::AutoRestartServices,
@@ -147,9 +159,10 @@ impl SettingId {
         SettingId::HelperEnabled,
         SettingId::HelperFrequencyHours,
         SettingId::ShareUsageData,
+        SettingId::CheckForPrereleases,
     ];
 
-    /// Resolve a positional setting index (`0..10`) to its [`SettingId`].
+    /// Resolve a positional setting index (`0..11`) to its [`SettingId`].
     pub const fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::CreateVssBeforeRepair),
@@ -162,11 +175,12 @@ impl SettingId {
             7 => Some(Self::HelperEnabled),
             8 => Some(Self::HelperFrequencyHours),
             9 => Some(Self::ShareUsageData),
+            10 => Some(Self::CheckForPrereleases),
             _ => None,
         }
     }
 
-    /// The canonical positional index (`0..10`) for this setting.
+    /// The canonical positional index (`0..11`) for this setting.
     pub const fn index(self) -> usize {
         match self {
             Self::CreateVssBeforeRepair => 0,
@@ -179,6 +193,7 @@ impl SettingId {
             Self::HelperEnabled => 7,
             Self::HelperFrequencyHours => 8,
             Self::ShareUsageData => 9,
+            Self::CheckForPrereleases => 10,
         }
     }
 
@@ -268,6 +283,10 @@ pub struct AppConfig {
     pub max_event_log_hours: u32,
     /// Check for newer WinMedic releases on GitHub upon startup.
     pub check_for_updates: bool,
+    /// Include pre-release previews when checking GitHub for updates.
+    /// Defaults to `true` on pre-release builds and `false` on stable builds;
+    /// inactive while `check_for_updates` is `false`.
+    pub check_for_prereleases: bool,
     /// Emit detailed diagnostic traces and debug logs during scan and repair.
     pub verbose_logging: bool,
     /// Run automated diagnostic scans in the background via WinMedicHelper.
@@ -301,6 +320,7 @@ impl Default for AppConfig {
             temp_clean_threshold_mb: 500,
             max_event_log_hours: 24,
             check_for_updates: true,
+            check_for_prereleases: is_prerelease_build(),
             verbose_logging: false,
             helper_enabled: false,
             helper_frequency_hours: 24,
@@ -451,6 +471,11 @@ impl AppConfig {
                 on_off(self.check_for_updates),
                 "Asks GitHub for a newer WinMedic at startup. [Space/Enter] Toggle.",
             ),
+            SettingId::CheckForPrereleases => (
+                "Search for pre-releases",
+                on_off(self.check_for_prereleases),
+                "Experimental preview builds that may be unfinished or unstable. Requires automatic update checks to be on. [Space/Enter] Toggle.",
+            ),
             SettingId::TempCleanThresholdMb => (
                 "Temp file threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
@@ -484,8 +509,22 @@ impl AppConfig {
         }
     }
 
-    /// Toggle the boolean setting `id`. Returns `false` for numeric settings.
+    /// Whether setting `id` is currently interactive.
+    ///
+    /// `CheckForPrereleases` depends on `check_for_updates` and is disabled
+    /// (greyed out) whenever automatic update checks are switched off.
+    pub fn is_setting_enabled(&self, id: SettingId) -> bool {
+        match id {
+            SettingId::CheckForPrereleases => self.check_for_updates,
+            _ => true,
+        }
+    }
+
+    /// Toggle the boolean setting `id`. Returns `false` for numeric or disabled settings.
     pub fn toggle_id(&mut self, id: SettingId) -> bool {
+        if !self.is_setting_enabled(id) {
+            return false;
+        }
         match id {
             SettingId::CreateVssBeforeRepair => {
                 self.create_vss_before_repair = !self.create_vss_before_repair
@@ -495,6 +534,9 @@ impl AppConfig {
                 self.auto_restart_services = !self.auto_restart_services
             }
             SettingId::CheckForUpdates => self.check_for_updates = !self.check_for_updates,
+            SettingId::CheckForPrereleases => {
+                self.check_for_prereleases = !self.check_for_prereleases
+            }
             SettingId::VerboseLogging => self.verbose_logging = !self.verbose_logging,
             SettingId::HelperEnabled => self.helper_enabled = !self.helper_enabled,
             SettingId::ShareUsageData => self.share_usage_data = !self.share_usage_data,
@@ -1076,5 +1118,35 @@ mod tests {
                 assert!(cfg.toggle_id(id));
             }
         }
+    }
+
+    #[test]
+    fn prerelease_setting_defaults_by_version_and_is_disabled_when_updates_are_off() {
+        assert!(is_prerelease_version("1.0.0-pre.1"));
+        assert!(is_prerelease_version("0.20.0-rc.1"));
+        assert!(!is_prerelease_version("1.0.0"));
+        assert!(!is_prerelease_version("0.19.0"));
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.check_for_prereleases, is_prerelease_build());
+        assert!(cfg.is_setting_enabled(SettingId::CheckForPrereleases));
+
+        // Turning off automatic update checks disables toggling pre-releases.
+        cfg.check_for_updates = false;
+        assert!(!cfg.is_setting_enabled(SettingId::CheckForPrereleases));
+        let before = cfg.check_for_prereleases;
+        assert!(!cfg.toggle_id(SettingId::CheckForPrereleases));
+        assert!(!cfg.adjust_id(SettingId::CheckForPrereleases, true));
+        assert_eq!(cfg.check_for_prereleases, before);
+
+        // Turning automatic update checks back on re-enables toggling pre-releases.
+        cfg.check_for_updates = true;
+        assert!(cfg.is_setting_enabled(SettingId::CheckForPrereleases));
+        assert!(cfg.toggle_id(SettingId::CheckForPrereleases));
+        assert_eq!(cfg.check_for_prereleases, !before);
+
+        // Older config files without `check_for_prereleases` deserialize cleanly.
+        let older: AppConfig = serde_json::from_str(r#"{"check_for_updates": true}"#).unwrap();
+        assert_eq!(older.check_for_prereleases, is_prerelease_build());
     }
 }

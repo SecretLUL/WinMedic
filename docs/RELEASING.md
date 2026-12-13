@@ -25,7 +25,7 @@ gh workflow run release.yml --ref <branch> -f bump=patch -f prerelease=true
 ```
 
 - Tags `vX.Y.Z-pre.N` without pushing the bump to the branch. Requires green PR CI on `<branch>`.
-- Any `-` suffix marks a pre-release everywhere: GitHub keeps *Latest* on the last stable release; WinGet, Chocolatey, and the in-app updater skip it.
+- Any `-` suffix marks a pre-release everywhere: GitHub keeps *Latest* on the last stable release; WinGet and Chocolatey skip it, and the in-app updater skips it unless *Search for pre-releases* is enabled (default `on` on pre-release builds, `off` on stable builds).
 - **Ordering:** Release `main` first, merge `main` into `<branch>`, then cut the pre-release so numbering stays ahead of `main`.
 - **Pruning:** Every published release (stable or pre) removes older pre-releases from the Releases page (`scripts/prune-prereleases.ps1`; omit `-Delete` for a dry run). Tags and PDBs remain.
 

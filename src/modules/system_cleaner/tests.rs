@@ -1239,6 +1239,381 @@ async fn a_cleanup_that_ends_with_a_restart_pending_is_a_repair() {
     );
 }
 
+fn cbs_state(last_modified_utc: &str, subkeys: u32, ft: u64, pending: bool) -> ComponentStoreState {
+    ComponentStoreState {
+        last_modified_utc: last_modified_utc.to_string(),
+        packages_subkeys: subkeys,
+        packages_last_write_ft: ft,
+        pending_servicing: pending,
+    }
+}
+
+fn dism_analyze_calls(mock: &MockCommandRunner) -> usize {
+    mock.executed()
+        .iter()
+        .filter(|c| c.contains("/AnalyzeComponentStore"))
+        .count()
+}
+
+#[tokio::test]
+async fn winsxs_cache_reuses_analysis_when_cbs_markers_and_ttl_match() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "AnalyzeComponentStore",
+        CmdOutput::ok(
+            "Windows Explorer Reported Size of Component Store : 18.40 GB\n\
+             Backups and Disabled Features : 6.10 GB\n\
+             Cache and Temporary Data : 420.00 MB\n\
+             Component Store Cleanup Recommended : Yes\n\
+             Number of Reclaimable Packages : 8\n",
+        ),
+    );
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+
+    let td = TempDir::new("winsxs_cache_hit");
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_765_000_000));
+    let state = Arc::new(Mutex::new(Some(cbs_state(
+        "2026/12/13/09:38:48",
+        5162,
+        134_100_000_000_000_000,
+        false,
+    ))));
+    let now_ref = now.clone();
+    let state_ref = state.clone();
+    let module = sandboxed(&td, Arc::new(mock.clone()))
+        .with_store_probe(move || state_ref.lock().unwrap().clone())
+        .with_clock(move || now_ref.load(std::sync::atomic::Ordering::SeqCst));
+
+    // First scan runs DISM and populates the short-term cache.
+    let first = module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 1);
+    let first_issue = first
+        .iter()
+        .find(|i| i.id == "sys_clean_winsxs")
+        .expect("winsxs finding");
+    assert!(first_issue.title.contains("8 reclaimable packages"));
+    assert!(
+        td.path()
+            .join("AppData")
+            .join("Roaming")
+            .join("WinMedic")
+            .join(WINSXS_ANALYSIS_CACHE_FILE)
+            .exists()
+    );
+
+    // Second scan 1 hour later with identical CBS markers skips DISM completely.
+    now.fetch_add(3600, std::sync::atomic::Ordering::SeqCst);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let second = module.scan(Some(tx)).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 1, "cached scan must skip DISM");
+    let second_issue = second
+        .iter()
+        .find(|i| i.id == "sys_clean_winsxs")
+        .expect("cached winsxs finding");
+    assert_eq!(second_issue.title, first_issue.title);
+    assert_eq!(
+        second_issue.technical_details,
+        first_issue.technical_details
+    );
+
+    let mut saw_cached_log = false;
+    while let Ok(msg) = rx.try_recv() {
+        if msg
+            .log_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Skipped DISM /AnalyzeComponentStore"))
+        {
+            saw_cached_log = true;
+        }
+    }
+    assert!(saw_cached_log, "progress log should announce cache reuse");
+
+    // The cached scan also populated `scan_count`, so a repair right after it
+    // skips the pre-cleanup DISM recount and only runs post-cleanup verification.
+    let _ = module.fix("sys_clean_winsxs", None).await.unwrap();
+    assert_eq!(
+        dism_analyze_calls(&mock),
+        2,
+        "only post-cleanup recount should run DISM"
+    );
+}
+
+#[tokio::test]
+async fn winsxs_cache_invalidates_on_marker_change_pending_servicing_or_ttl_expiry() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 5\n"),
+    );
+
+    let td = TempDir::new("winsxs_cache_invalidate");
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_765_000_000));
+    let state = Arc::new(Mutex::new(Some(cbs_state(
+        "2026/12/13/09:38:48",
+        5162,
+        1000,
+        false,
+    ))));
+    let now_ref = now.clone();
+    let state_ref = state.clone();
+    let module = sandboxed(&td, Arc::new(mock.clone()))
+        .with_store_probe(move || state_ref.lock().unwrap().clone())
+        .with_clock(move || now_ref.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Seed cache (call 1).
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 1);
+
+    // 1. LastModified_UTC changes -> miss (call 2, re-caches new state).
+    *state.lock().unwrap() = Some(cbs_state("2026/12/13/10:00:00", 5162, 1000, false));
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 2);
+
+    // 2. Packages subkey count changes -> miss (call 3).
+    *state.lock().unwrap() = Some(cbs_state("2026/12/13/10:00:00", 5163, 1000, false));
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 3);
+
+    // 3. Packages last-write FILETIME changes -> miss (call 4).
+    *state.lock().unwrap() = Some(cbs_state("2026/12/13/10:00:00", 5163, 2000, false));
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 4);
+
+    // 4. Pending servicing active -> miss (call 5) and clears cache so even
+    // returning to non-pending triggers a fresh scan (call 6).
+    *state.lock().unwrap() = Some(cbs_state("2026/12/13/10:00:00", 5163, 2000, true));
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 5);
+    *state.lock().unwrap() = Some(cbs_state("2026/12/13/10:00:00", 5163, 2000, false));
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 6);
+
+    // 5. Clock advances past 24h TTL -> miss (call 7).
+    now.fetch_add(
+        WINSXS_CACHE_MAX_AGE.as_secs() as i64 + 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 7);
+
+    // 6. Clock jumps backwards before cached timestamp -> miss (call 8).
+    now.fetch_sub(60, std::sync::atomic::Ordering::SeqCst);
+    module.scan(None).await.unwrap();
+    assert_eq!(dism_analyze_calls(&mock), 8);
+}
+
+#[tokio::test]
+async fn winsxs_cleanup_invalidates_old_cache_and_warms_post_cleanup_cache() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 8\n"),
+    );
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 2\n"),
+    );
+
+    let td = TempDir::new("winsxs_cleanup_warms_cache");
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(1_765_000_000));
+    let mock_for_probe = mock.clone();
+    let module = sandboxed(&td, Arc::new(mock.clone()))
+        .with_store_probe(move || {
+            let cleaned = mock_for_probe
+                .executed()
+                .iter()
+                .any(|c| c.contains("/StartComponentCleanup"));
+            Some(if cleaned {
+                cbs_state("2026/12/13/10:02:27", 4976, 2000, false)
+            } else {
+                cbs_state("2026/12/13/09:38:48", 5162, 1000, false)
+            })
+        })
+        .with_clock(move || now.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Initial scan runs DISM (call 1) -> finds 8 packages.
+    let first = module.scan(None).await.unwrap();
+    assert!(first.iter().any(|i| i.id == "sys_clean_winsxs"));
+    assert_eq!(dism_analyze_calls(&mock), 1);
+
+    // Repair cleans the store and runs post-cleanup verification (call 2),
+    // which remembers 2 leftover packages AND warms the post-cleanup cache.
+    let repaired = module.fix("sys_clean_winsxs", None).await.unwrap();
+    assert!(repaired.contains("2 reclaimable package(s)"), "{repaired}");
+    assert_eq!(dism_analyze_calls(&mock), 2);
+
+    // Rescan after repair hits the post-cleanup cache (no 3rd DISM call) and
+    // raises no finding because 2 matches packages_left_by_last_cleanup.
+    let rescan = module.scan(None).await.unwrap();
+    assert_eq!(
+        dism_analyze_calls(&mock),
+        2,
+        "rescan after cleanup must reuse warmed post-cleanup cache"
+    );
+    assert!(
+        !rescan.iter().any(|i| i.id == "sys_clean_winsxs"),
+        "{rescan:?}"
+    );
+}
+
+#[tokio::test]
+async fn winsxs_cleanup_drops_cache_when_verification_fails() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 8\n"),
+    );
+    mock.add_response(
+        "StartComponentCleanup",
+        CmdOutput::ok("The operation completed successfully."),
+    );
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::failed(1, "timed out"),
+    );
+
+    let td = TempDir::new("winsxs_cleanup_drops_cache");
+    let state = cbs_state("2026/12/13/09:38:48", 5162, 1000, false);
+    let module = sandboxed(&td, Arc::new(mock.clone()))
+        .with_store_probe(move || Some(state.clone()))
+        .with_clock(|| 1_765_000_000);
+
+    module.scan(None).await.unwrap();
+    let cache_file = td
+        .path()
+        .join("AppData")
+        .join("Roaming")
+        .join("WinMedic")
+        .join(WINSXS_ANALYSIS_CACHE_FILE);
+    assert!(cache_file.exists());
+
+    // Even if CBS markers appeared unchanged, cleanup must drop the pre-cleanup
+    // cache when post-cleanup verification failed.
+    let _ = module.fix("sys_clean_winsxs", None).await.unwrap();
+    assert!(
+        !cache_file.exists(),
+        "cleanup must invalidate old cache when verification fails"
+    );
+}
+
+#[tokio::test]
+async fn winsxs_cache_not_written_on_dism_3010_or_mid_scan_store_change() {
+    let td = TempDir::new("winsxs_cache_no_write");
+    let cache_file = td
+        .path()
+        .join("AppData")
+        .join("Roaming")
+        .join("WinMedic")
+        .join(WINSXS_ANALYSIS_CACHE_FILE);
+
+    // 1. DISM exit 3010 (restart pending) must never populate the cache.
+    let mock_3010 = MockCommandRunner::new();
+    mock_3010.add_response("AnalyzeComponentStore", analysis_restart_pending());
+    let s = cbs_state("2026/12/13/09:38:48", 5162, 1000, false);
+    let mod_3010 = sandboxed(&td, Arc::new(mock_3010))
+        .with_store_probe(move || Some(s.clone()))
+        .with_clock(|| 1_765_000_000);
+    mod_3010.scan(None).await.unwrap();
+    assert!(!cache_file.exists(), "3010 must not be cached");
+
+    // 2. Store state changing mid-DISM must not populate the cache.
+    let mock_race = MockCommandRunner::new();
+    mock_race.add_response(
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 4\n"),
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mod_race = sandboxed(&td, Arc::new(mock_race))
+        .with_store_probe(move || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(cbs_state(
+                if n == 0 {
+                    "2026/12/13/09:38:48"
+                } else {
+                    "2026/12/13/09:40:00"
+                },
+                5162,
+                1000,
+                false,
+            ))
+        })
+        .with_clock(|| 1_765_000_000);
+    mod_race.scan(None).await.unwrap();
+    assert!(!cache_file.exists(), "mid-scan store change must not cache");
+}
+
+#[test]
+fn read_component_store_state_from_root_reads_markers_and_pending_flags() {
+    use crate::modules::system_cleaner::winsxs::read_component_store_state_from_root;
+    use winreg::RegKey;
+
+    let td = TempDir::new("cbs_hive_probe");
+    let root = RegKey::load_app_key(td.path().join("cbs.dat"), false).expect("app hive");
+
+    // Missing CBS key -> None.
+    assert_eq!(read_component_store_state_from_root(&root), None);
+
+    let (cbs, _) = root
+        .create_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing")
+        .unwrap();
+    let (pkgs, _) = cbs.create_subkey("Packages").unwrap();
+    pkgs.create_subkey("Package_1").unwrap();
+    pkgs.create_subkey("Package_2").unwrap();
+
+    // Missing LastModified_UTC -> None.
+    assert_eq!(read_component_store_state_from_root(&root), None);
+
+    cbs.set_value("LastModified_UTC", &"2026/12/13/09:38:48")
+        .unwrap();
+    // Empty RebootPending leftover and SessionsPending\Exclusive = 0 do NOT count as pending.
+    let (rp, _) = cbs.create_subkey("RebootPending").unwrap();
+    let (sp, _) = cbs.create_subkey("SessionsPending").unwrap();
+    sp.set_value("Exclusive", &0u32).unwrap();
+
+    let quiet = read_component_store_state_from_root(&root).expect("quiet CBS state");
+    assert_eq!(quiet.last_modified_utc, "2026/12/13/09:38:48");
+    assert_eq!(quiet.packages_subkeys, 2);
+    assert!(quiet.packages_last_write_ft > 0);
+    assert!(!quiet.pending_servicing);
+    assert!(quiet.is_cacheable());
+
+    // Non-empty RebootPending flips pending_servicing = true.
+    rp.set_value("Pending", &1u32).unwrap();
+    let pending = read_component_store_state_from_root(&root).expect("pending CBS state");
+    assert!(pending.pending_servicing);
+    assert!(!pending.is_cacheable());
+    rp.delete_value("Pending").unwrap();
+
+    // SessionsPending\Exclusive != 0 flips pending_servicing = true.
+    sp.set_value("Exclusive", &1u32).unwrap();
+    assert!(
+        read_component_store_state_from_root(&root)
+            .unwrap()
+            .pending_servicing
+    );
+    sp.set_value("Exclusive", &0u32).unwrap();
+
+    // WU RebootRequired flips pending_servicing = true.
+    root.create_subkey(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+    )
+    .unwrap();
+    assert!(
+        read_component_store_state_from_root(&root)
+            .unwrap()
+            .pending_servicing
+    );
+}
+
 #[tokio::test]
 async fn test_recycle_bin_fix() {
     let mock = MockCommandRunner::new();
@@ -1786,7 +2161,12 @@ fn the_real_paths_remember_nothing_unless_asked() {
         Vec::new(),
     );
     assert_eq!(paths.data_dir, None);
+    assert_eq!(paths.winsxs_cache, WinSxSCachePolicy::Disabled);
     assert_eq!(CleanerPaths::default().data_dir, None);
+    assert_eq!(
+        CleanerPaths::default().winsxs_cache,
+        WinSxSCachePolicy::Disabled
+    );
 }
 
 #[test]

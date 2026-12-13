@@ -220,8 +220,10 @@ export struct SettingRow {
     description: string,
     value-text: string,
     checked: bool,
+    enabled: bool,
     is-numeric: bool,
     is-usage-setting: bool,
+    is-caution: bool,
     selected: bool,
 }
 
@@ -294,7 +296,10 @@ export struct ModalState {
     // Usage preview modal
     usage-preview-text: string,
 
-    // Usage consent modal
+    // First-start / usage consent modal
+    first-start: bool,
+    first-start-updates-checked: bool,
+    first-start-show-usage: bool,
     usage-where-it-goes: string,
     usage-consent-checked: bool,
     usage-from-settings: bool,

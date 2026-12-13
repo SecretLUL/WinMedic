@@ -107,6 +107,9 @@ const MACHINE_WIDE_VARIABLES: &[&str] = &[
 /// Folder of the tasks Windows registers for its own upkeep.
 const WINDOWS_TASK_FOLDER: &str = r"\Microsoft\Windows\";
 
+/// Update Orchestrator task folder under [`WINDOWS_TASK_FOLDER`].
+const UPDATE_ORCHESTRATOR_FOLDER: &str = r"\Microsoft\Windows\UpdateOrchestrator\";
+
 /// Folder of the tasks Office Click-to-Run registers.
 const OFFICE_TASK_FOLDER: &str = r"\Microsoft\Office\";
 
@@ -266,6 +269,33 @@ impl ScheduledTask {
     /// so the same findings came back on every run, repair after repair.
     fn is_disabled(&self) -> bool {
         self.state.trim().eq_ignore_ascii_case("Disabled")
+    }
+
+    /// Whether this is a known Windows inbox task whose target binary Microsoft
+    /// removed in Windows 11 while leaving the task registered.
+    ///
+    /// On healthy Windows 11 (24H2/25H2/26H2) installations and after in-place
+    /// repairs, Windows itself registers tasks under
+    /// `\Microsoft\Windows\UpdateOrchestrator\` (such as `USO_UxBroker`,
+    /// `MusUx_LogonUpdateResults`, `Reboot_AC`, `Reboot_Battery`) pointing at
+    /// `%systemroot%\system32\MusNotification.exe`, even though Microsoft
+    /// retired `MusNotification.exe` in favour of modern update notifications
+    /// (`MusUpdateHandlers*.dll`). Neither DISM nor SFC will ever restore it,
+    /// so reporting it as a Warning with advice to run DISM/SFC is a false
+    /// positive that drags down the health score.
+    fn is_known_retired_windows_task(&self, missing: &std::path::Path) -> bool {
+        if self.owner() != TaskOwner::Windows {
+            return false;
+        }
+        let in_update_orchestrator = self
+            .path
+            .get(..UPDATE_ORCHESTRATOR_FOLDER.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(UPDATE_ORCHESTRATOR_FOLDER));
+        let targets_mus_notification = missing
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("MusNotification.exe"));
+        in_update_orchestrator && targets_mus_notification
     }
 }
 
@@ -917,6 +947,21 @@ impl DiagnosticModule for ScheduledTasksModule {
             let Some(missing) = Self::missing_target(&task.execute, &*self.drive_type) else {
                 continue;
             };
+            if task.is_known_retired_windows_task(&missing) {
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    45,
+                    "Checking task targets...",
+                    Some(&format!(
+                        "Not a finding: '{}' points at '{}', a retired Windows component that Microsoft removed while leaving the task registered.",
+                        task.full_path(),
+                        missing.display()
+                    )),
+                )
+                .await;
+                continue;
+            }
             orphaned += 1;
 
             let full = task.full_path();

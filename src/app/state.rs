@@ -260,12 +260,23 @@ pub struct UpdateState {
     /// The installed update to restart into, once no scan, repair or restore
     /// is running.
     pub restart_into: Option<std::path::PathBuf>,
+    /// True when the desktop front end requested the startup GitHub update
+    /// check while the first-start modal was still open, deferring the network
+    /// call until the user confirms `Continue`.
+    pub deferred_startup_check: bool,
 }
 
-/// Anonymous usage reporting opt-in, preview, and session identifier.
+/// Anonymous usage reporting opt-in, first-start modal state, preview, and session identifier.
 pub struct UsageState {
-    /// The compact `UsageConsent` modal on screen ([`super::usage`]).
+    /// The compact first-start / usage-consent modal on screen ([`super::usage`]).
     pub question: bool,
+    /// `true` when opened on a first start (shows both automatic update checks
+    /// and usage data); `false` when opened later from Settings > General
+    /// (shows usage data only).
+    pub is_first_start: bool,
+    /// Checkbox state for "Automatically check for updates (Recommended)"
+    /// inside the first-start modal. Starts `true` when opened.
+    pub updates_checked: bool,
     /// Checkbox state inside the `UsageConsent` modal. Starts `true` when the
     /// modal opens, while `config.share_usage_data` remains `false` until the
     /// user explicitly clicks `Continue`.
@@ -391,9 +402,8 @@ impl App {
         Self::opening(config, config_status, ScanState::load(), true)
     }
 
-    /// [`Self::build`], opening the compact usage-consent modal once on a
-    /// first start (`ConfigStatus::Missing` and no saved scan) when a receiver
-    /// is configured.
+    /// [`Self::build`], opening the compact first-start modal once on a first
+    /// start (`ConfigStatus::Missing` and no saved scan).
     pub(super) fn opening(
         config: AppConfig,
         config_status: ConfigStatus,
@@ -402,8 +412,8 @@ impl App {
     ) -> Self {
         let first_start = config_status == ConfigStatus::Missing && saved.is_none();
         let mut app = Self::build(config, config_status, saved, list_backups);
-        if first_start && app.offers_usage_data() {
-            app.open_usage_question();
+        if first_start {
+            app.open_first_start_modal();
         }
         app
     }
@@ -566,6 +576,8 @@ impl App {
             update: UpdateState::default(),
             usage: UsageState {
                 question: false,
+                is_first_start: false,
+                updates_checked: true,
                 consent_checked: true,
                 receiver: crate::utils::usage_data::RECEIVER,
                 preview: None,
@@ -634,6 +646,13 @@ impl App {
     /// inside `#[tokio::test]` — never reaches out to api.github.com. The
     /// desktop front end calls this once, right after construction.
     pub fn start_update_check(&mut self) {
+        if self.usage.question && self.usage.is_first_start {
+            // Defer the initial GitHub request until the user confirms the
+            // first-start modal so no network traffic goes out before they can
+            // opt out of update checks.
+            self.update.deferred_startup_check = true;
+            return;
+        }
         if !self.config.check_for_updates {
             return;
         }
@@ -641,12 +660,14 @@ impl App {
             return;
         };
         let tx = self.bg_tx.clone();
+        let include_prereleases = self.config.check_for_prereleases;
         handle.spawn(async move {
             let runner = SystemCommandRunner::new();
-            let update_info = updater::check_for_update(
+            let update_info = updater::check_for_update_with_prereleases(
                 &runner,
                 env!("CARGO_PKG_VERSION"),
                 Duration::from_secs(5),
+                include_prereleases,
             )
             .await;
             let _ = tx.send(BackgroundEvent::UpdateChecked(update_info));

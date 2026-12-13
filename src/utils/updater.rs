@@ -3,9 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::time::Duration;
 
-/// GitHub API endpoint for the latest published release.
+/// GitHub API endpoint for the latest published stable release.
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/SecretLUL/WinMedic/releases/latest";
+
+/// GitHub API endpoint listing recent published releases (including pre-releases).
+pub const GITHUB_RELEASES_URL: &str =
+    "https://api.github.com/repos/SecretLUL/WinMedic/releases?per_page=10";
 
 /// User-Agent header required by the GitHub API.
 pub const GITHUB_USER_AGENT: &str = "WinMedic";
@@ -228,39 +232,22 @@ pub struct UpdateInfo {
 /// somewhere else.
 pub const CURL_NO_CONFIG: &str = "-q";
 
-/// Query GitHub for the latest release and determine if a newer version is available.
-///
-/// Uses `curl.exe` through `CommandRunner` with timeout and required GitHub API headers.
-pub async fn check_for_update(
-    runner: &dyn CommandRunner,
+/// Convert a single GitHub release payload into [`UpdateInfo`] if it is newer
+/// than `current_version`, safe, and allowed by `include_prereleases`.
+fn update_info_from_release(
+    release: GitHubRelease,
     current_version: &str,
-    timeout_dur: Duration,
+    include_prereleases: bool,
 ) -> Option<UpdateInfo> {
-    let max_time_str = timeout_dur.as_secs().max(1).to_string();
-    let user_agent_header = format!("User-Agent: {}", GITHUB_USER_AGENT);
-    let args = [
-        CURL_NO_CONFIG,
-        "-s",
-        "-g",
-        "--max-time",
-        &max_time_str,
-        "-H",
-        &user_agent_header,
-        "-H",
-        "Accept: application/vnd.github.v3+json",
-        "--",
-        GITHUB_LATEST_RELEASE_URL,
-    ];
-
-    let output = runner.run("curl.exe", &args, timeout_dur).await.ok()?;
-    if !output.success {
+    // Drafts are never offered; pre-releases only when opted in.
+    if release.draft || (!include_prereleases && release.prerelease) {
         return None;
     }
 
-    let release: GitHubRelease = serde_json::from_str(&output.stdout).ok()?;
-    // Never nudge anyone onto an unfinished build. `/releases/latest` already
-    // excludes both, but the endpoint is not the only way this struct is filled.
-    if release.draft || release.prerelease {
+    // Also guard against a pre-release SemVer tag whose JSON `prerelease`
+    // flag was omitted or false when pre-releases are disabled.
+    let parsed = SemVer::parse(&release.tag_name)?;
+    if !include_prereleases && parsed.pre.is_some() {
         return None;
     }
 
@@ -282,6 +269,91 @@ pub async fn check_for_update(
     } else {
         None
     }
+}
+
+/// Select the highest-version eligible release from a GitHub `/releases` JSON
+/// array payload.
+pub fn parse_release_list(
+    json: &str,
+    current_version: &str,
+    include_prereleases: bool,
+) -> Option<UpdateInfo> {
+    let releases: Vec<GitHubRelease> = serde_json::from_str(json).ok()?;
+    let mut best: Option<(SemVer, UpdateInfo)> = None;
+
+    for release in releases {
+        let Some(ver) = SemVer::parse(&release.tag_name) else {
+            continue;
+        };
+        let Some(info) = update_info_from_release(release, current_version, include_prereleases)
+        else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_ver, _)| ver.is_newer_than(best_ver))
+        {
+            best = Some((ver, info));
+        }
+    }
+
+    best.map(|(_, info)| info)
+}
+
+/// Query GitHub for the latest stable release and determine if a newer version is available.
+///
+/// Uses `curl.exe` through `CommandRunner` with timeout and required GitHub API headers.
+pub async fn check_for_update(
+    runner: &dyn CommandRunner,
+    current_version: &str,
+    timeout_dur: Duration,
+) -> Option<UpdateInfo> {
+    check_for_update_with_prereleases(runner, current_version, timeout_dur, false).await
+}
+
+/// Query GitHub for the newest eligible release, optionally including pre-releases.
+///
+/// When `include_prereleases` is `false`, queries `/releases/latest` (stable only).
+/// When `include_prereleases` is `true`, queries `/releases?per_page=10` and picks
+/// the highest SemVer non-draft release strictly newer than `current_version`.
+pub async fn check_for_update_with_prereleases(
+    runner: &dyn CommandRunner,
+    current_version: &str,
+    timeout_dur: Duration,
+    include_prereleases: bool,
+) -> Option<UpdateInfo> {
+    let max_time_str = timeout_dur.as_secs().max(1).to_string();
+    let user_agent_header = format!("User-Agent: {}", GITHUB_USER_AGENT);
+    let url = if include_prereleases {
+        GITHUB_RELEASES_URL
+    } else {
+        GITHUB_LATEST_RELEASE_URL
+    };
+    let args = [
+        CURL_NO_CONFIG,
+        "-s",
+        "-g",
+        "--max-time",
+        &max_time_str,
+        "-H",
+        &user_agent_header,
+        "-H",
+        "Accept: application/vnd.github.v3+json",
+        "--",
+        url,
+    ];
+
+    let output = runner.run("curl.exe", &args, timeout_dur).await.ok()?;
+    if !output.success {
+        return None;
+    }
+
+    if include_prereleases {
+        return parse_release_list(&output.stdout, current_version, true);
+    }
+
+    let release: GitHubRelease = serde_json::from_str(&output.stdout).ok()?;
+    update_info_from_release(release, current_version, false)
 }
 
 /// Find the release binary and its `.sha256` manifest among a release's assets.
