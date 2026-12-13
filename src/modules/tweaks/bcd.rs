@@ -422,11 +422,11 @@ pub fn bcd_hits(state: &BcdState) -> Vec<BcdHit> {
             id: BCD_TEST_SIGNING_ID,
             element: "testsigning",
             title: "Driver test-signing mode is enabled (testsigning)".to_string(),
-            description: "The Windows boot entry enables 'testsigning', allowing self-signed test kernel drivers to load. This weakens driver security and causes many anti-cheat systems and DRM apps to refuse to launch. Leave unticked if you deliberately develop or test unsigned drivers.".to_string(),
+            description: "The Windows boot entry enables 'testsigning', allowing self-signed test kernel drivers to load. This weakens driver security and causes many anti-cheat systems and DRM apps to refuse to launch. Leave unticked if you deliberately develop or test unsigned drivers. If BitLocker or Windows Device Encryption is enabled, have your 48-digit recovery key ready before changing BCD boot settings (PCR 11).".to_string(),
             details: format!(
                 "BCD {{current}} element 0x{BCD_TYPE_TEST_SIGNING:08X} (testsigning) = true"
             ),
-            recommendation: "Remove testsigning from the current boot entry and restart Windows (only if not needed for driver development)".to_string(),
+            recommendation: "Back up the BCD store, suspend BitLocker for one reboot if enabled, remove testsigning from the current boot entry, and restart Windows (only if not needed for driver development)".to_string(),
             advisory_only_tone: true,
         });
     }
@@ -436,11 +436,11 @@ pub fn bcd_hits(state: &BcdState) -> Vec<BcdHit> {
             id: BCD_NO_INTEGRITY_CHECKS_ID,
             element: "nointegritychecks",
             title: "Kernel driver integrity checks are disabled (nointegritychecks)".to_string(),
-            description: "The Windows boot entry sets 'nointegritychecks = Yes', weakening boot/driver signature verification. This reduces kernel security and breaks anti-cheat or protected apps. Leave unticked only if you intentionally require unsigned kernel drivers.".to_string(),
+            description: "The Windows boot entry sets 'nointegritychecks = Yes', weakening boot/driver signature verification. This reduces kernel security and breaks anti-cheat or protected apps. Leave unticked only if you intentionally require unsigned kernel drivers. If BitLocker or Windows Device Encryption is enabled, have your 48-digit recovery key ready before changing BCD boot settings (PCR 11).".to_string(),
             details: format!(
                 "BCD {{current}} element 0x{BCD_TYPE_NO_INTEGRITY_CHECKS:08X} (nointegritychecks) = true"
             ),
-            recommendation: "Remove nointegritychecks from the current boot entry and restart Windows".to_string(),
+            recommendation: "Back up the BCD store, suspend BitLocker for one reboot if enabled, remove nointegritychecks from the current boot entry, and restart Windows".to_string(),
             advisory_only_tone: true,
         });
     }

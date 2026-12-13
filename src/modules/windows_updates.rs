@@ -552,15 +552,17 @@ impl WindowsUpdatesModule {
     }
 
     /// Stop [`CACHE_SERVICES`], each after the services that depend on it
-    /// and run, and check each one stopped. The guard starts them again if
-    /// the caller does not get to; `untouched` says what was left alone when
-    /// one does not stop.
+    /// and run, and check each one stopped. On a synchronous failure, any
+    /// already-stopped services are awaited back up inline before returning
+    /// `Err` (so subsequent repair phases never race a detached `StartAgain::drop`
+    /// task and restart failures are surfaced accurately).
     async fn stop_services(&self, untouched: &str) -> Result<StartAgain, String> {
         let mut services = StartAgain::new(self.runner.clone());
         for svc in CACHE_SERVICES {
-            services.stop(svc).await.map_err(|e| {
-                format!("{e}, so {untouched}. The services are being started again.")
-            })?;
+            if let Err(e) = services.stop(svc).await {
+                let restart_note = self.restart_after_error(services).await;
+                return Err(format!("{e}, so {untouched}. {restart_note}"));
+            }
         }
         Ok(services)
     }
@@ -573,6 +575,23 @@ impl WindowsUpdatesModule {
             .into_iter()
             .map(|(svc, state)| format!("{svc} (state {state:?})"))
             .collect())
+    }
+
+    /// Synchronously await restarting any stopped services on an error path
+    /// and describe the outcome truthfully.
+    async fn restart_after_error(&self, services: StartAgain) -> String {
+        match self.start_services(services).await {
+            Ok(not_running) if not_running.is_empty() => {
+                "The stopped services were started again.".to_string()
+            }
+            Ok(not_running) => format!(
+                "These services could not be started again: {}. Restart Windows to start them.",
+                not_running.join(", ")
+            ),
+            Err(e) => format!(
+                "Could not confirm that the stopped services started again ({e}). Restart Windows if updates fail."
+            ),
+        }
     }
 
     /// Reset Windows Update's components the way Microsoft describes it: stop
@@ -612,8 +631,9 @@ impl WindowsUpdatesModule {
                     .iter()
                     .rev()
                     .all(|(from, to)| std::fs::rename(to, from).is_ok());
+                let restart_note = self.restart_after_error(guard).await;
                 return Err(format!(
-                    "{} could not be renamed ({e}); a service or another program still uses it. {} The services are being started again.",
+                    "{} could not be renamed ({e}); a service or another program still uses it. {} {restart_note}",
                     dir.display(),
                     if undone {
                         "Nothing was changed."
@@ -682,9 +702,12 @@ impl WindowsUpdatesModule {
 
         say("Emptying SoftwareDistribution\\Download...").await;
         let dir = self.download_dir.clone();
-        let stats = sweep_blocking(move || clean_path_contents(&dir))
-            .await
-            .ok_or("The cache sweep stopped before it was through.")?;
+        let Some(stats) = sweep_blocking(move || clean_path_contents(&dir)).await else {
+            let restart_note = self.restart_after_error(guard).await;
+            return Err(format!(
+                "The cache sweep stopped before it was through. {restart_note}"
+            ));
+        };
 
         say("Starting the Windows Update services again...").await;
         let not_running = self.start_services(guard).await?;

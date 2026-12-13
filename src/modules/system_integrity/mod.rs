@@ -14,7 +14,9 @@ mod tests;
 pub use dism::{
     ComponentStoreHealth, StoreReport, last_store_report, pending_dismounts, store_report_in,
 };
-pub use sfc::{SfcOutcome, cbs_unrepaired_corruption, last_sfc_run, sfc_outcome};
+pub use sfc::{
+    SfcOutcome, cbs_unrepaired_corruption, last_sfc_run, scannow_finished, sfc_message, sfc_outcome,
+};
 pub use winre::winre_enabled;
 pub use wmi_appx::{
     APPX_BROKEN, APPX_OFFLINE, AppxPackage, broken_packages, offline_packages, parse_appx_packages,
@@ -36,10 +38,7 @@ use dism::{
 };
 use feature_rollback::Rollback;
 use install_media::Media;
-use sfc::{
-    CBS_TAIL_BYTES, dism_summary_evidence, read_since, read_tail, scannow_finished, sfc_evidence,
-    sfc_message, tail_slice,
-};
+use sfc::{CBS_TAIL_BYTES, dism_summary_evidence, read_since, read_tail, sfc_evidence, tail_slice};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
