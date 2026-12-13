@@ -1799,3 +1799,54 @@ async fn completed_scan_computes_diff_and_persists_snapshot_while_cancelled_pres
         "failed-module scan must not overwrite persisted snapshot"
     );
 }
+
+#[tokio::test]
+async fn scan_cancel_and_abort_clamp_stale_selected_filtered_index() {
+    // 1. ScanCancelled restores fewer issues than selected_filtered_index -> clamps to last valid row.
+    let mut app = App::new();
+    app.issues = vec![page_file_issue("before_1"), page_file_issue("before_2")];
+    let (mut app, tx) = scanning_again(app);
+    // Simulate stale selection index exceeding the restored 2-item list.
+    app.selected_filtered_index = 5;
+    tx.send(ScanEvent::ScanCancelled {
+        completed_modules: 0,
+        total_modules: 1,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert_eq!(app.issues.len(), 2);
+    assert_eq!(
+        app.selected_filtered_index, 1,
+        "ScanCancelled must clamp selected_filtered_index to restored list bounds"
+    );
+
+    // 2. ScanCancelled restoring an empty list clamps selected_filtered_index to 0.
+    let mut empty_app = App::new();
+    empty_app.issues.clear();
+    let (mut empty_app, tx_empty) = scanning_again(empty_app);
+    empty_app.selected_filtered_index = 3;
+    tx_empty
+        .send(ScanEvent::ScanCancelled {
+            completed_modules: 0,
+            total_modules: 1,
+        })
+        .await
+        .unwrap();
+    empty_app.process_background_events();
+    assert!(empty_app.issues.is_empty());
+    assert_eq!(empty_app.selected_filtered_index, 0);
+
+    // 3. Aborted scan (channel disconnect) restores before_scan and clamps selected_filtered_index.
+    let mut abort_app = App::new();
+    abort_app.issues = vec![page_file_issue("only_one")];
+    let (mut abort_app, tx_abort) = scanning_again(abort_app);
+    abort_app.selected_filtered_index = 4;
+    drop(tx_abort);
+    abort_app.process_background_events();
+    assert_eq!(abort_app.issues.len(), 1);
+    assert_eq!(
+        abort_app.selected_filtered_index, 0,
+        "aborted scan must clamp selected_filtered_index to restored list bounds"
+    );
+}

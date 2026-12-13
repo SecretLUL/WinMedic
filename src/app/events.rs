@@ -262,6 +262,7 @@ impl App {
             self.status_message = Some(msg);
         }
         if let Some(end) = scan_ended {
+            self.clamp_filtered_selection();
             // Only a scan that ran to its end is one: it gets a time and a
             // duration and is saved. A cancelled one leaves those of the
             // last complete scan, on screen and on disk.
