@@ -468,10 +468,7 @@ impl CleanerPaths {
                 let _ = write_atomic_no_follow(&file, left.to_string().as_bytes());
             }
             None => {
-                if reached_without_link(&file) && file.symlink_metadata().is_ok_and(|m| m.is_file())
-                {
-                    let _ = std::fs::remove_file(file);
-                }
+                super::safe_fs::delete_named_regular_file(dir, WINSXS_PACKAGES_LEFT_FILE);
             }
         }
     }
@@ -510,10 +507,7 @@ impl CleanerPaths {
         let Some(dir) = &self.data_dir else {
             return;
         };
-        let file = dir.join(WINSXS_ANALYSIS_CACHE_FILE);
-        if reached_without_link(&file) {
-            let _ = std::fs::remove_file(file);
-        }
+        super::safe_fs::delete_named_regular_file(dir, WINSXS_ANALYSIS_CACHE_FILE);
     }
 }
 

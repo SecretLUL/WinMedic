@@ -1,4 +1,5 @@
 mod paths;
+pub(crate) mod safe_fs;
 mod sweep;
 mod winsxs;
 
