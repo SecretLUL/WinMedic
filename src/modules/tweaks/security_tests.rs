@@ -235,7 +235,7 @@ fn smbios_type4_body(
     thread_count2: Option<u16>,
 ) -> Vec<u8> {
     // Full formatted length = 0x30 (48 bytes) => body after 4-byte header is 44 bytes.
-    let mut full = vec![0u8; 0x30];
+    let mut full = [0u8; 0x30];
     full[0x05] = proc_type;
     full[0x18] = status;
     full[0x23] = core_count;
