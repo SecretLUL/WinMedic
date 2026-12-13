@@ -150,6 +150,7 @@ pub struct Identity {
     pub profile: String,
     pub user: String,
     pub computer: String,
+    pub domain: String,
 }
 
 impl Identity {
@@ -160,6 +161,7 @@ impl Identity {
             profile: var("USERPROFILE"),
             user: var("USERNAME"),
             computer: var("COMPUTERNAME"),
+            domain: var("USERDOMAIN"),
         }
     }
 
@@ -172,17 +174,31 @@ impl Identity {
         replace_ignoring_case(&text, &self.user, "<user>", true)
     }
 
-    /// Strict privacy redaction for sharing scan summaries with external AI
-    /// assistants: applies [`Self::scrub`] plus forward-slash profile variants
-    /// and generic `<Drive>:\Users\<account>` paths (while preserving built-in
-    /// folders like `Public` / `Default` and suffixes such as `.bak`).
+    /// Strict privacy redaction for sharing scan summaries and public crash
+    /// reports: applies [`Self::scrub`] plus forward-slash and escaped
+    /// double-backslash (`{:?}`) profile variants, AD `USERDOMAIN` names,
+    /// generic `<Drive>:\Users\<account>` paths, Windows domain/machine SIDs
+    /// (`S-1-5-21-...`), and embedded URL credentials/query tokens.
     pub fn scrub_for_sharing(&self, text: &str) -> String {
         let mut out = self.scrub(text);
         if self.profile.contains('\\') {
             let forward = self.profile.replace('\\', "/");
             out = replace_ignoring_case(&out, &forward, "%USERPROFILE%", false);
+            let escaped = self.profile.replace('\\', r"\\");
+            out = replace_ignoring_case(&out, &escaped, "%USERPROFILE%", false);
         }
-        scrub_generic_user_paths(&out)
+        let domain = self.domain.trim();
+        if domain.len() >= 2
+            && !domain.eq_ignore_ascii_case(&self.computer)
+            && !domain.eq_ignore_ascii_case("WORKGROUP")
+            && !domain.eq_ignore_ascii_case("NT AUTHORITY")
+            && !domain.eq_ignore_ascii_case("BUILTIN")
+        {
+            out = replace_ignoring_case(&out, domain, "<domain>", true);
+        }
+        out = scrub_generic_user_paths(&out);
+        out = scrub_sids(&out);
+        scrub_url_secrets(&out)
     }
 }
 
@@ -197,29 +213,93 @@ const BUILTIN_USER_FOLDERS: &[&str] = &[
     "%userprofile%",
 ];
 
-/// Replace remaining `<Drive>:\Users\<account>` and `<Drive>:/Users/<account>`
-/// path segments with `<user>` (preserving `.bak` / `.000` temp-profile
-/// suffixes so profile-corruption diagnostics stay actionable).
+/// Match `<Drive>:\Users\`, `<Drive>:/Users/`, or Rust `{:?}`-escaped
+/// `<Drive>:\\Users\\` starting at byte offset `i`, returning the byte offset
+/// right after the trailing separator.
+fn match_users_prefix(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 2 >= bytes.len()
+        || !bytes[i].is_ascii_alphabetic()
+        || bytes[i + 1] != b':'
+        || (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let (sep_len, sep_is_escaped) = if i + 3 < bytes.len() && &bytes[i + 2..i + 4] == b"\\\\" {
+        (2, true)
+    } else if matches!(bytes[i + 2], b'\\' | b'/') {
+        (1, false)
+    } else {
+        return None;
+    };
+    let users_start = i + 2 + sep_len;
+    let users_end = users_start + 5;
+    if users_end + sep_len > bytes.len()
+        || !bytes[users_start..users_end].eq_ignore_ascii_case(b"users")
+    {
+        return None;
+    }
+    if sep_is_escaped {
+        (&bytes[users_end..users_end + 2] == b"\\\\").then_some(users_end + 2)
+    } else {
+        matches!(bytes[users_end], b'\\' | b'/').then_some(users_end + 1)
+    }
+}
+
+/// Extract the user folder segment from `raw_seg` when no path separator
+/// immediately follows it (e.g. `ProfileImagePath=C:\Users\John Doe)` or
+/// `... still in C:\Users\John Doe.`), while avoiding swallowing prose words
+/// like `on`, `in`, `at`, `when` that follow a single-word folder name.
+fn trailing_user_segment(raw_seg: &str) -> &str {
+    const PROSE_STOPS: &[&str] = &[
+        "on", "in", "at", "to", "for", "from", "with", "by", "of", "and", "or", "is", "was", "are",
+        "has", "have", "when", "while", "after", "before", "still", "because", "that", "which",
+        "cannot", "could", "did", "does", "failed", "not", "uses", "using", "found", "detected",
+    ];
+    let trimmed = raw_seg.trim_end_matches(['.', ':', '!', ' ']);
+    if !trimmed.contains(char::is_whitespace) {
+        return trimmed;
+    }
+    let mut end = 0usize;
+    let mut words = 0usize;
+    let mut idx = 0usize;
+    let bytes = trimmed.as_bytes();
+    while idx < bytes.len() && words < 3 {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let word = &trimmed[start..idx];
+        let clean_word = word.trim_end_matches(['.', ':', '!']);
+        if words > 0
+            && PROSE_STOPS
+                .iter()
+                .any(|stop| clean_word.eq_ignore_ascii_case(stop))
+        {
+            break;
+        }
+        end = idx;
+        words += 1;
+    }
+    trimmed[..end].trim_end_matches(['.', ':', '!', ' '])
+}
+
+/// Replace remaining `<Drive>:\Users\<account>`, `<Drive>:/Users/<account>`,
+/// and escaped `<Drive>:\\Users\\<account>` path segments with `<user>`
+/// (preserving `.bak` / `.000` temp-profile suffixes so profile-corruption
+/// diagnostics stay actionable).
 pub fn scrub_generic_user_paths(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
 
     while i < bytes.len() {
-        // Match `<ASCII drive letter>:\Users\` or `<ASCII drive letter>:/Users/`
-        // (case-insensitive, not preceded by another alphanumeric character).
-        if i + 9 <= bytes.len()
-            && bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && matches!(bytes[i + 2], b'\\' | b'/')
-            && text[i + 3..].len() >= 6
-            && text.is_char_boundary(i + 3)
-            && text.is_char_boundary(i + 9)
-            && text[i + 3..i + 8].eq_ignore_ascii_case("users")
-            && matches!(bytes[i + 8], b'\\' | b'/')
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            let prefix_end = i + 9;
+        if let Some(prefix_end) = match_users_prefix(bytes, i) {
             // Read the account folder segment until separator or path delimiter.
             let rest = &text[prefix_end..];
             let seg_len = rest
@@ -245,9 +325,6 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
                 .map_or(rest.len(), |(idx, _)| idx);
 
             let raw_seg = &rest[..seg_len];
-            // Trim trailing spaces/punctuation only if no further path follows;
-            // if a slash immediately follows `raw_seg`, spaces inside the folder
-            // name (e.g. `Default User` or `John Doe`) belong to the folder.
             let next_is_sep = rest
                 .as_bytes()
                 .get(seg_len)
@@ -255,10 +332,7 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
             let seg = if next_is_sep {
                 raw_seg
             } else {
-                raw_seg
-                    .split_once(char::is_whitespace)
-                    .map_or(raw_seg, |(head, _)| head)
-                    .trim_end_matches(['.', ':', '!'])
+                trailing_user_segment(raw_seg)
             };
 
             if !seg.is_empty() {
@@ -287,6 +361,123 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
         i += ch.len_utf8();
     }
 
+    out
+}
+
+/// Replace Windows machine/domain SIDs (`S-1-5-21-<d>-<d>-<d>[-<rid>]`) with
+/// `<SID>`, preserving any trailing `.bak` suffix.
+pub fn scrub_sids(text: &str) -> String {
+    const PREFIX: &[u8] = b"S-1-5-21-";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + PREFIX.len() < bytes.len()
+            && bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + PREFIX.len();
+            let mut groups = 0usize;
+            while j < bytes.len() {
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == start {
+                    break;
+                }
+                groups += 1;
+                if j < bytes.len() && bytes[j] == b'-' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if groups >= 3 {
+                if j > i && bytes[j - 1] == b'-' {
+                    j -= 1;
+                }
+                out.push_str("<SID>");
+                i = j;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strip embedded URL userinfo (`://user:pass@` -> `://<redacted>@`) and query
+/// strings (`?token=...` -> `?<redacted>`) on `http://`, `https://`, and
+/// `ftp://` URLs.
+pub fn scrub_url_secrets(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let scheme_len = if bytes
+            .get(i..i + 8)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+        {
+            Some(8)
+        } else if bytes
+            .get(i..i + 7)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
+        {
+            Some(7)
+        } else if bytes
+            .get(i..i + 6)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"ftp://"))
+        {
+            Some(6)
+        } else {
+            None
+        };
+
+        if let Some(slen) = scheme_len {
+            let rest = &text[i + slen..];
+            let url_len = rest
+                .char_indices()
+                .find(|&(_, ch)| {
+                    ch.is_whitespace()
+                        || matches!(ch, '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',')
+                })
+                .map_or(rest.len(), |(idx, _)| idx);
+            let url_body = &rest[..url_len];
+
+            out.push_str(&text[i..i + slen]);
+            let auth_end = url_body.find(['/', '?', '#']).unwrap_or(url_body.len());
+            let authority = &url_body[..auth_end];
+            if let Some((_, host_port)) = authority.rsplit_once('@') {
+                out.push_str("<redacted>@");
+                out.push_str(host_port);
+            } else {
+                out.push_str(authority);
+            }
+
+            let tail = &url_body[auth_end..];
+            if let Some(q_idx) = tail.find('?') {
+                out.push_str(&tail[..q_idx]);
+                out.push_str("?<redacted>");
+                if let Some(hash_rel) = tail[q_idx..].find('#') {
+                    out.push_str(&tail[q_idx + hash_rel..]);
+                }
+            } else {
+                out.push_str(tail);
+            }
+
+            i += slen + url_len;
+            continue;
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
     out
 }
 
@@ -374,7 +565,7 @@ pub struct Report {
 
 impl Report {
     pub fn of(crash: &Crash, identity: &Identity, windows_now: &str) -> Self {
-        let summary = identity.scrub(&crash.summary);
+        let summary = identity.scrub_for_sharing(&crash.summary);
         let mode = match crash.mode.as_deref() {
             Some("window") => "Desktop window (GUI)",
             Some("--auto-fix") => "Headless with repairs (--auto-fix)",
@@ -385,7 +576,7 @@ impl Report {
         let bounded_summary = truncate(&summary, 240);
         let bounded_version = truncate(&crash.version, 64);
         let bounded_windows = truncate(
-            &identity.scrub(crash.windows.as_deref().unwrap_or(windows_now)),
+            &identity.scrub_for_sharing(crash.windows.as_deref().unwrap_or(windows_now)),
             128,
         );
         let mut fields = vec![
@@ -406,7 +597,7 @@ impl Report {
         Self {
             title: format!("Crash: {}", truncate(&summary, 80)),
             fields,
-            log: identity.scrub(&crash.log),
+            log: identity.scrub_for_sharing(&crash.log),
         }
     }
 
@@ -609,6 +800,7 @@ mod tests {
             profile: r"C:\Users\AMMAR-PC".to_string(),
             user: "AMMAR-PC".to_string(),
             computer: "DESKTOP-416752K".to_string(),
+            domain: String::new(),
         }
     }
 
@@ -752,6 +944,7 @@ mod tests {
             profile: "C:\\Users\\\u{130}brahim".to_string(),
             user: "\u{130}brahim".to_string(),
             computer: "PC-1".to_string(),
+            domain: String::new(),
         };
         assert_eq!(
             ibrahim.scrub("C:\\USERS\\\u{130}BRAHIM\\Downloads, \u{130}brahim on pc-1"),
@@ -910,5 +1103,62 @@ mod tests {
         );
         assert!(draft.to_paste.is_some());
         assert_eq!(validate_issue_url(&draft.url), Ok(()));
+    }
+
+    #[test]
+    fn scrub_generic_user_paths_never_panics_on_non_ascii_drive_paths() {
+        for sample in [
+            r"D:\Папка\app.exe",
+            r"D:\データ\tool.exe",
+            r"C:\TempÜ\x.exe",
+        ] {
+            assert_eq!(scrub_generic_user_paths(sample), sample);
+        }
+    }
+
+    #[test]
+    fn scrub_for_sharing_redacts_sids_escaped_paths_spaced_profiles_urls_and_domain() {
+        let id = Identity {
+            profile: r"C:\Users\ammar".to_string(),
+            user: "AmmarAdmin".to_string(),
+            computer: "DEV-BOX".to_string(),
+            domain: "CONTOSO".to_string(),
+        };
+        let raw = concat!(
+            r#"Debug path: "C:\\Users\\ammar\\AppData\\Local\\Temp\\x" and "D:\\Users\\OtherUser\\file""#,
+            "\nProfileList\\S-1-5-21-3623811015-3361044348-30300820-1001.bak (ProfileImagePath=C:\\Users\\John Doe)",
+            "\nAutoConfigURL: https://alice:secret@proxy.corp.local/wpad.pac?token=abc123",
+            "\nUser: CONTOSO\\AmmarAdmin on C:\\Users\\Jane on DEV-BOX",
+        );
+        let scrubbed = id.scrub_for_sharing(raw);
+        assert!(!scrubbed.contains("ammar"), "{scrubbed}");
+        assert!(!scrubbed.contains("OtherUser"), "{scrubbed}");
+        assert!(!scrubbed.contains("3623811015"), "{scrubbed}");
+        assert!(scrubbed.contains("<SID>.bak"), "{scrubbed}");
+        assert!(!scrubbed.contains("John"), "{scrubbed}");
+        assert!(!scrubbed.contains("Doe"), "{scrubbed}");
+        assert!(!scrubbed.contains("alice:secret"), "{scrubbed}");
+        assert!(!scrubbed.contains("token=abc123"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("https://<redacted>@proxy.corp.local/wpad.pac?<redacted>"),
+            "{scrubbed}"
+        );
+        assert!(!scrubbed.contains("CONTOSO"), "{scrubbed}");
+        assert!(scrubbed.contains("<domain>\\<user>"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("C:\\Users\\<user> on <computer>"),
+            "{scrubbed}"
+        );
+    }
+
+    #[test]
+    fn report_of_uses_strict_sharing_redaction_for_public_github_issues() {
+        let mut crash = Crash::from_crash_log(&written()).unwrap();
+        crash.summary = r#"panicked at "C:\\Users\\OtherPerson\\file.rs""#.to_string();
+        crash.log = "C:/Users/AnotherUser/Downloads\nS-1-5-21-111-222-333-1001".to_string();
+        let report = Report::of(&crash, &identity(), "Windows 11");
+        assert!(!report.title.contains("OtherPerson"), "{}", report.title);
+        assert!(!report.log.contains("AnotherUser"), "{}", report.log);
+        assert!(!report.log.contains("S-1-5-21-111"), "{}", report.log);
     }
 }

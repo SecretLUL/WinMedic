@@ -94,7 +94,10 @@ fn word_ends(command: &str) -> impl Iterator<Item = usize> + '_ {
 fn expand_system_root(raw: &str, windows_root: &Path) -> String {
     let trimmed = raw.trim();
     for var in ["%SystemRoot%", "%windir%"] {
-        if trimmed.len() >= var.len() && trimmed[..var.len()].eq_ignore_ascii_case(var) {
+        if trimmed
+            .get(..var.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(var))
+        {
             let rest = &trimmed[var.len()..];
             if rest.is_empty() || rest.starts_with(['\\', '/']) {
                 return format!(

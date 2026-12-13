@@ -68,12 +68,12 @@ impl App {
         }
     }
 
-    /// Whether the ticks may change now. A repair run works on the findings
-    /// as they were ticked when it started, so a tick changed during the run
-    /// changed only the list on screen: a finding unticked while DISM ran
-    /// was repaired anyway (#262).
+    /// Whether the ticks may change now. Locked during both scans (so
+    /// keyboard shortcuts cannot mutate partial findings or overwrite
+    /// `last_scan.json` while `FindingsView` is hidden) and repair runs (so
+    /// ticks cannot diverge from the snapshot being repaired, #262).
     pub fn selection_locked(&self) -> bool {
-        self.repair.is_fixing
+        self.is_busy()
     }
 
     pub fn toggle_selected_issue(&mut self) {

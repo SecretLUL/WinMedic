@@ -426,42 +426,67 @@ pub async fn install(
     plan: &InstallPlan,
     progress: Option<&UnboundedSender<InstallProgress>>,
 ) -> Result<InstalledUpdate, UpdateFailure> {
-    let (staged, manifest) = prepare_staging_paths(plan)?;
+    let (staged, manifest, staging_guard) = prepare_staging_paths(plan)?;
+    let require_admin_acl = staging_guard.is_some();
     let retired = sibling(&plan.exe, RETIRED_INFIX, &plan.tag)?;
 
-    let result =
-        stage_verify_and_swap(fetch, runner, plan, &staged, &manifest, &retired, progress).await;
+    let result = stage_verify_and_swap(
+        fetch,
+        runner,
+        plan,
+        &staged,
+        &manifest,
+        &retired,
+        require_admin_acl,
+        progress,
+    )
+    .await;
 
     // The staged file and manifest have served their purpose either way:
     // bytes are streamed from the locked staging handle into the target on
     // success, and rejected downloads must never survive on disk.
     let _ = fs::remove_file(&manifest);
     let _ = fs::remove_file(&staged);
+    drop(staging_guard);
     result
+}
+
+/// Keeps the admin staging directory and its parent (`%ProgramData%\WinMedic`)
+/// open without `FILE_SHARE_DELETE` for the entire lifetime of an elevated
+/// self-update so no unprivileged process can rename, delete, or retarget
+/// either directory during download or verification.
+struct StagingGuard {
+    #[cfg(windows)]
+    _parent: fs::File,
+    #[cfg(windows)]
+    _dir: fs::File,
 }
 
 /// Choose unpredictable staging paths for the binary and its checksum manifest.
 ///
 /// When running elevated, staging happens inside an admin-only directory
-/// (`%ProgramData%\WinMedic\staging`) whose ACL is verified on an open
-/// non-following handle so no medium-integrity process can plant symlinks or
-/// tamper with files during download. When running unelevated (e.g. unit
-/// tests), a unique random sibling path beside `plan.exe` is used instead.
-fn prepare_staging_paths(plan: &InstallPlan) -> Result<(PathBuf, PathBuf), UpdateFailure> {
+/// (`%ProgramData%\WinMedic\staging`) whose ACL and parent ACL are verified on
+/// open non-following handles held without `FILE_SHARE_DELETE` so no
+/// medium-integrity process can plant symlinks, rename the parent, or tamper
+/// with files during download. When running unelevated (e.g. unit tests), a
+/// unique random sibling path beside `plan.exe` is used instead.
+fn prepare_staging_paths(
+    plan: &InstallPlan,
+) -> Result<(PathBuf, PathBuf, Option<StagingGuard>), UpdateFailure> {
     let nonce = random_nonce();
     let tag = tag_slug(&plan.tag);
 
     #[cfg(windows)]
     if admin::is_admin() {
-        let dir = ensure_admin_staging_dir()?;
+        let (dir, guard) = ensure_admin_staging_dir()?;
         let staged = dir.join(format!("winmedic-{tag}-{nonce}.new"));
         let manifest = with_suffix(&staged, ".sha256");
-        return Ok((staged, manifest));
+        return Ok((staged, manifest, Some(guard)));
     }
 
     let staged = sibling(&plan.exe, STAGING_INFIX, &format!("{tag}-{nonce}"))?;
     let manifest = with_suffix(&staged, ".sha256");
-    Ok((staged, manifest))
+    Ok((staged, manifest, None))
 }
 
 fn random_nonce() -> String {
@@ -477,31 +502,28 @@ fn random_nonce() -> String {
 }
 
 #[cfg(windows)]
-fn ensure_admin_staging_dir() -> Result<PathBuf, UpdateFailure> {
+fn open_locked_admin_dir(dir: &Path, label: &str) -> Result<fs::File, UpdateFailure> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    let program_data = crate::safety::reg_backup::program_data();
-    let dir = program_data.join("WinMedic").join("staging");
-    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
-
+    // Explicitly omit `FILE_SHARE_DELETE` so neither `dir` nor any ancestor
+    // can be renamed or deleted while the returned handle is held open.
     let handle = fs::OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&dir)
+        .open(dir)
         .map_err(|e| {
             UpdateFailure::Environment(format!(
-                "could not open staging folder {}: {e}",
+                "could not open {label} folder {}: {e}",
                 dir.display()
             ))
         })?;
     if is_handle_reparse_point(&handle) {
         return Err(UpdateFailure::Verification(format!(
-            "staging folder {} is a link or junction",
+            "{label} folder {} is a link or junction",
             dir.display()
         )));
     }
@@ -509,11 +531,63 @@ fn ensure_admin_staging_dir() -> Result<PathBuf, UpdateFailure> {
         acl::who_else_can_change_file(&handle, Part::Store).map_err(UpdateFailure::Environment)?
     {
         return Err(UpdateFailure::Verification(format!(
-            "{who} can change the staging folder {}",
+            "{who} can change the {label} folder {}",
             dir.display()
         )));
     }
-    Ok(dir)
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn final_path_of_handle(file: &fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        match len {
+            0 => return Err(std::io::Error::last_os_error()),
+            len if len < buffer.len() => {
+                buffer.truncate(len);
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
+                return Ok(acl::plain(&path));
+            }
+            len => buffer.resize(len, 0),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_admin_staging_dir() -> Result<(PathBuf, StagingGuard), UpdateFailure> {
+    let program_data = crate::safety::reg_backup::program_data();
+    let parent = program_data.join("WinMedic");
+    let dir = parent.join("staging");
+    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
+
+    let parent_handle = open_locked_admin_dir(&parent, "staging parent")?;
+    let dir_handle = open_locked_admin_dir(&dir, "staging")?;
+    let canonical = final_path_of_handle(&dir_handle).map_err(|e| {
+        UpdateFailure::Environment(format!(
+            "could not resolve canonical path of staging folder {}: {e}",
+            dir.display()
+        ))
+    })?;
+    Ok((
+        canonical,
+        StagingGuard {
+            _parent: parent_handle,
+            _dir: dir_handle,
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,6 +598,7 @@ async fn stage_verify_and_swap(
     staged: &Path,
     manifest: &Path,
     retired: &Path,
+    require_admin_acl: bool,
     progress: Option<&UnboundedSender<InstallProgress>>,
 ) -> Result<InstalledUpdate, UpdateFailure> {
     step(
@@ -548,7 +623,7 @@ async fn stage_verify_and_swap(
     // Authenticode verification, and writing into the final target. No other
     // process can modify, replace, or delete `staged` while this handle is
     // open, closing the TOCTOU window during PowerShell verification.
-    let (mut held, downloaded) = open_staged_locked(staged)?;
+    let (mut held, downloaded) = open_staged_locked(staged, require_admin_acl)?;
     // All of it, whatever size the release stated: the bar is full now.
     report(
         progress,
@@ -569,7 +644,8 @@ async fn stage_verify_and_swap(
         .await?;
 
     step(progress, "Verifying the SHA256 checksum...");
-    let expected = read_checksum_manifest(manifest, &plan.download.binary_name)?;
+    let expected =
+        read_checksum_manifest_with_acl(manifest, &plan.download.binary_name, require_admin_acl)?;
     let sha256 = verify_held(&mut held, &expected)?;
 
     step(progress, "Checking the Authenticode signature...");
@@ -599,7 +675,12 @@ async fn stage_verify_and_swap(
 
 /// Open `staged` without following reparse points and lock it against
 /// concurrent writes, renames, or deletions (`FILE_SHARE_READ` only).
-fn open_staged_locked(staged: &Path) -> Result<(fs::File, u64), UpdateFailure> {
+fn open_staged_locked(
+    staged: &Path,
+    require_admin_acl: bool,
+) -> Result<(fs::File, u64), UpdateFailure> {
+    #[cfg(not(windows))]
+    let _ = require_admin_acl;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -621,6 +702,16 @@ fn open_staged_locked(staged: &Path) -> Result<(fs::File, u64), UpdateFailure> {
     if is_handle_reparse_point(&file) {
         return Err(UpdateFailure::Verification(format!(
             "the staged download at {} is a link or junction",
+            staged.display()
+        )));
+    }
+    #[cfg(windows)]
+    if require_admin_acl
+        && let Some(who) =
+            acl::who_else_can_change_file(&file, Part::File).map_err(UpdateFailure::Environment)?
+    {
+        return Err(UpdateFailure::Verification(format!(
+            "{who} can change the staged download at {}",
             staged.display()
         )));
     }
@@ -714,6 +805,16 @@ async fn fetch_reporting(
 
 /// Read the digest the release published for `binary_name`.
 pub fn read_checksum_manifest(manifest: &Path, binary_name: &str) -> Result<String, UpdateFailure> {
+    read_checksum_manifest_with_acl(manifest, binary_name, false)
+}
+
+fn read_checksum_manifest_with_acl(
+    manifest: &Path,
+    binary_name: &str,
+    require_admin_acl: bool,
+) -> Result<String, UpdateFailure> {
+    #[cfg(not(windows))]
+    let _ = require_admin_acl;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -731,6 +832,16 @@ pub fn read_checksum_manifest(manifest: &Path, binary_name: &str) -> Result<Stri
     if is_handle_reparse_point(&file) {
         return Err(UpdateFailure::Verification(format!(
             "the checksum file at {} is a link or junction",
+            manifest.display()
+        )));
+    }
+    #[cfg(windows)]
+    if require_admin_acl
+        && let Some(who) =
+            acl::who_else_can_change_file(&file, Part::File).map_err(UpdateFailure::Environment)?
+    {
+        return Err(UpdateFailure::Verification(format!(
+            "{who} can change the checksum file at {}",
             manifest.display()
         )));
     }
@@ -2445,7 +2556,7 @@ mod tests {
         let dir = TempDir::new("staged_lock");
         let staged = dir.file("winmedic.exe.new-v1", "verified bytes");
 
-        let (mut held, size) = open_staged_locked(&staged).unwrap();
+        let (mut held, size) = open_staged_locked(&staged, false).unwrap();
         assert_eq!(size, 14);
 
         // Another reader (such as PowerShell Authenticode check) can read it.
@@ -2458,6 +2569,39 @@ mod tests {
         // Hashing through the held handle still succeeds.
         let expected = sha256_file(&staged).unwrap();
         assert_eq!(verify_held(&mut held, &expected).unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_acl_check_rejects_user_writable_staged_and_manifest_files() {
+        let dir = TempDir::new("staged_acl_reject");
+        let staged = dir.file("winmedic.exe.new-v1", "verified bytes");
+        let manifest = dir.file("m.sha256", &format!("{}  winmedic.exe\n", "a".repeat(64)));
+
+        let staged_err = open_staged_locked(&staged, true).unwrap_err();
+        assert!(
+            staged_err.is_verification_failure(),
+            "{}",
+            staged_err.reason()
+        );
+        assert!(
+            staged_err.reason().contains("can change"),
+            "{}",
+            staged_err.reason()
+        );
+
+        let manifest_err =
+            read_checksum_manifest_with_acl(&manifest, "winmedic.exe", true).unwrap_err();
+        assert!(
+            manifest_err.is_verification_failure(),
+            "{}",
+            manifest_err.reason()
+        );
+        assert!(
+            manifest_err.reason().contains("can change"),
+            "{}",
+            manifest_err.reason()
+        );
     }
 
     #[cfg(windows)]

@@ -54,7 +54,11 @@ pub fn is_temp_profile_path(profile_image_path: &str) -> bool {
         return false;
     }
     leaf.eq_ignore_ascii_case("TEMP")
-        || (leaf.len() > 5 && leaf[..5].eq_ignore_ascii_case("TEMP.") && !leaf[5..].is_empty())
+        || (leaf.len() > 5
+            && leaf
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("TEMP."))
+            && !leaf[5..].is_empty())
 }
 
 /// Inspect `reg query ...ProfileList /s` results for `.bak` profile keys or
@@ -66,7 +70,11 @@ pub fn find_temp_profile(keys: &[RegKeyValues]) -> Option<TempProfileFinding> {
 
     for entry in keys {
         let full = expand_hive(&entry.key);
-        if full.len() <= prefix.len() || !full[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        if full.len() <= prefix.len()
+            || !full
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+        {
             continue;
         }
         let subkey = &full[prefix.len()..];
@@ -81,7 +89,11 @@ pub fn find_temp_profile(keys: &[RegKeyValues]) -> Option<TempProfileFinding> {
             .filter(|s| !s.is_empty());
         let state = entry.value("State").and_then(|v| v.number());
 
-        if subkey.len() > 4 && subkey[subkey.len() - 4..].eq_ignore_ascii_case(".bak") {
+        if subkey.len() > 4
+            && subkey
+                .get(subkey.len() - 4..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(".bak"))
+        {
             bak_entries.push((subkey.to_string(), image_path));
             continue;
         }

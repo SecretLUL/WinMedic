@@ -484,23 +484,35 @@ jobs:
           path: generated-notes
 
       # Use the notes written by Gemini in the `notes` job; if unavailable or
-      # mismatched, fall back to GitHub's auto-generated commit list.
+      # mismatched, fall back to GitHub's auto-generated commit list. For a
+      # release published by hand (`on: release`), leave its existing title and
+      # hand-written release notes untouched.
       - name: Resolve Release Notes
         id: notes
         shell: pwsh
         env:
           TAG: ${{ needs.build.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          if ($env:EVENT_NAME -eq 'release') {
+            Write-Host "Release was published by hand; keeping its existing title and release notes"
+            "body_path="    | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "generate=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "name="         | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
           $written = 'generated-notes/release-notes.md'
           if ((Test-Path $written) -and (Select-String -Path $written -Pattern "^# WinMedic $([regex]::Escape($env:TAG))$" -Quiet)) {
             # The title is the check that these notes are for this version.
             Write-Host "Using the release notes Gemini wrote"
             "body_path=$written" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "generate=false"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "name=$env:TAG"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
             Write-Host "No Gemini release notes available, generating from commits"
             "body_path="       | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "generate=true"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "name=$env:TAG"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
 
       - name: Upload Binary to Release Assets
@@ -510,7 +522,7 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ needs.build.outputs.tag }}
-          name: ${{ needs.build.outputs.tag }}
+          name: ${{ steps.notes.outputs.name }}
           prerelease: ${{ contains(needs.build.outputs.tag, '-') }}
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: ${{ steps.notes.outputs.generate }}
@@ -614,23 +626,28 @@ jobs:
             $reasons += 'No RELEASE_TOKEN secret is set, so the direct push can only succeed while the branch is unprotected.'
           }
 
-          # The bump commit was created and tagged by the `build` job.
-          git @auth fetch $remote "+refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
+          # The bump commit was created and tagged by the `build` job. Use
+          # actions/checkout's GITHUB_TOKEN (not RELEASE_TOKEN) for tag fetch,
+          # fallback branch push, and post-push verification so an expired
+          # RELEASE_TOKEN still falls back cleanly to `release/<tag>`.
+          git fetch $remote "+refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::error::Could not fetch tag $env:TAG to update $env:BRANCH."
             exit 1
           }
           $commit = (git rev-parse "refs/tags/$($env:TAG)^{commit}").Trim()
 
+          $fallbackPushed = $false
           git @auth push $remote "${commit}:refs/heads/$env:BRANCH"
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::warning::Branch protection rejected the push to $env:BRANCH. Falling back to a pull request, which will leave this step red until it is merged."
             $reasons += "The direct push to $env:BRANCH was rejected."
 
-            git @auth push --force $remote "${commit}:refs/heads/$head"
+            git push --force $remote "${commit}:refs/heads/$head"
             if ($LASTEXITCODE -ne 0) {
               $reasons += "The fallback branch $head could not be pushed either, so the bump exists only inside this run."
             } else {
+              $fallbackPushed = $true
               $body = "Raises the version to ``$env:TAG`` across Cargo.toml, Cargo.lock and the issue template.`n`nThe release itself already shipped from the tag, which carries this same commit — merging this only stops ``$env:BRANCH`` from claiming an older version."
               $created = gh pr create --base $env:BRANCH --head $head --title "chore(release): $env:TAG" --body $body 2>&1 | Out-String
               $createExit = $LASTEXITCODE
@@ -653,7 +670,7 @@ jobs:
           # The one question that matters, asked of the remote. Reading it back
           # also covers a push that reported success but did not end up where
           # this step believes it did.
-          git @auth fetch --no-tags $remote "+refs/heads/$($env:BRANCH):refs/remotes/verify/$($env:BRANCH)"
+          git fetch --no-tags $remote "+refs/heads/$($env:BRANCH):refs/remotes/verify/$($env:BRANCH)"
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::error::Could not read $env:BRANCH back from the remote, so whether $env:TAG landed on it is unknown. Check it by hand before the next release."
             exit 1
@@ -693,7 +710,11 @@ jobs:
             $summary += ""
             $summary += "Until this is fixed, a build from ``$env:BRANCH`` reports the previous version through CARGO_PKG_VERSION — the header, ``--version``, the HTML report and the update check all read it, so the tool will offer its own release as an available update."
             $summary += ""
-            $summary += "**To recover this release:** open a pull request from ``$head`` (it was pushed and still holds the bump), or run ``./scripts/set-version.ps1 $($env:TAG.TrimStart('v', 'V'))`` on a branch and merge that."
+            if ($fallbackPushed) {
+              $summary += "**To recover this release:** open a pull request from ``$head`` (it was pushed and still holds the bump), or run ``./scripts/set-version.ps1 $($env:TAG.TrimStart('v', 'V'))`` on a branch and merge that."
+            } else {
+              $summary += "**To recover this release:** run ``./scripts/set-version.ps1 $($env:TAG.TrimStart('v', 'V'))`` on a branch and merge that."
+            }
             $summary += ""
             $summary += "**To stop it happening again:** set or renew the ``RELEASE_TOKEN`` secret; see ``docs/RELEASING.md``."
           }
