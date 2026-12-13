@@ -454,11 +454,20 @@ impl TweaksModule {
                 out.stdout.trim()
             ));
         }
-        if service::start_type(&*self.runner, svc.name).await? == Some(SERVICE_DISABLED) {
-            return Err(format!(
-                "Windows accepted the change but '{}' is still disabled - a group policy may enforce it",
-                svc.name
-            ));
+        match service::start_type(&*self.runner, svc.name).await? {
+            Some(st) if st != SERVICE_DISABLED => {}
+            Some(_) => {
+                return Err(format!(
+                    "Windows accepted the change but '{}' is still disabled - a group policy may enforce it",
+                    svc.name
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Windows accepted the change for '{}' but its start type could not be verified (service not found)",
+                    svc.name
+                ));
+            }
         }
         let set = format!(
             "'{}' is set to start {} again.",
