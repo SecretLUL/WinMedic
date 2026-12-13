@@ -42,6 +42,10 @@ impl App {
     /// [`App::offer_crashes`]. The desktop front end calls it once, as it
     /// calls the update check.
     pub fn start_crash_check(&mut self) {
+        if self.usage.question && self.usage.is_first_start {
+            self.overlays.deferred_crash_check = true;
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -78,7 +82,8 @@ impl App {
             .unwrap_or(now - chrono::Duration::days(FIRST_LOOK_BACK_DAYS));
         let crashes = crash_report::crashes_since(logs, events, seen_until);
         self.config.crashes_offered_until = Some(now);
-        if self.system_actions.persist_config {
+        if self.system_actions.persist_config && !(self.usage.question && self.usage.is_first_start)
+        {
             // A failed save offers the same crash again at the next start,
             // which is better than not at all.
             let _ = self.config.save();

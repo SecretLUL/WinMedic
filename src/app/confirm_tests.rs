@@ -508,6 +508,7 @@ fn copy_for_ai_uses_clipboard_seam_redacts_identity_and_resets_feedback() {
             profile: r"C:\Users\SecretUser".to_string(),
             user: "SecretUser".to_string(),
             computer: "SECRET-BOX".to_string(),
+            domain: String::new(),
         },
     };
 

@@ -353,3 +353,74 @@ async fn toggling_helper_setting_under_runtime_syncs_in_background() {
         app.status_message
     );
 }
+
+#[test]
+fn stale_helper_sync_failure_does_not_revert_newer_enabled_setting() {
+    let mut app = App::new();
+    app.config.helper_enabled = true;
+    app.helper_sync.seq = 3;
+
+    // A stale failure from seq=1 must be ignored and must not revert helper_enabled.
+    app.finish_helper_task_sync(
+        1,
+        SettingId::HelperEnabled,
+        true,
+        "Background scan enabled".to_string(),
+        Err("schtasks collision".to_string()),
+    );
+    assert!(
+        app.config.helper_enabled,
+        "stale HelperTaskSynced failure must not revert helper_enabled"
+    );
+}
+
+#[test]
+fn selection_is_locked_during_active_scan() {
+    let mut app = App::new();
+    let mut issue = crate::engine::issue::Issue::new(
+        "high_risk_fix",
+        "tweaks",
+        "High risk",
+        "Tweaks",
+        crate::engine::issue::Severity::Warning,
+        crate::engine::issue::RiskScore::High,
+        "desc",
+        "details",
+        "rec",
+        vec!["step".to_string()],
+    );
+    issue.is_selected = false;
+    app.issues.push(issue);
+    app.scan.is_scanning = true;
+
+    assert!(app.selection_locked());
+    app.select_all_issues();
+    app.toggle_selected_issue();
+    assert!(
+        !app.issues[0].is_selected,
+        "selection shortcuts must be no-ops while a scan is running"
+    );
+}
+
+#[test]
+fn first_start_modal_defers_crash_check_until_confirmed() {
+    let mut app = App::opening(
+        AppConfig::default(),
+        crate::config::ConfigStatus::Missing,
+        None,
+        false,
+    );
+    assert!(app.usage.question && app.usage.is_first_start);
+
+    app.start_crash_check();
+    assert!(
+        app.overlays.deferred_crash_check,
+        "start_crash_check must defer while the first-start modal is open"
+    );
+
+    app.confirm_usage_question();
+    assert!(
+        !app.overlays.deferred_crash_check,
+        "confirming first-start must consume deferred_crash_check"
+    );
+}

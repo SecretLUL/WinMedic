@@ -1112,6 +1112,7 @@ mod tests {
                     profile: r"C:\Users\TestUser".to_string(),
                     user: "TestUser".to_string(),
                     computer: "TEST-PC".to_string(),
+                    domain: String::new(),
                 },
             },
         }
