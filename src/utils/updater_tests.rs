@@ -677,6 +677,82 @@ async fn a_tampered_asset_url_downgrades_the_update_to_the_browser_flow() {
     );
 }
 
+#[tokio::test]
+async fn check_for_update_with_prereleases_picks_highest_non_draft_release() {
+    let mock = MockCommandRunner::new();
+    let payload = r#"[
+        {
+            "tag_name": "v1.0.0-pre.3",
+            "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v1.0.0-pre.3",
+            "draft": true,
+            "prerelease": true
+        },
+        {
+            "tag_name": "v1.0.0-pre.2",
+            "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v1.0.0-pre.2",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+                {"name": "winmedic-v1.0.0-pre.2.exe", "browser_download_url": "https://github.com/SecretLUL/WinMedic/releases/download/v1.0.0-pre.2/winmedic-v1.0.0-pre.2.exe", "size": 4200000},
+                {"name": "winmedic-v1.0.0-pre.2.exe.sha256", "browser_download_url": "https://github.com/SecretLUL/WinMedic/releases/download/v1.0.0-pre.2/winmedic-v1.0.0-pre.2.exe.sha256", "size": 93}
+            ]
+        },
+        {
+            "tag_name": "v0.19.0",
+            "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v0.19.0",
+            "draft": false,
+            "prerelease": false
+        }
+    ]"#;
+    mock.add_response("curl.exe", CmdOutput::ok(payload));
+
+    let info =
+        check_for_update_with_prereleases(&mock, "1.0.0-pre.1", Duration::from_secs(5), true)
+            .await
+            .expect("expected pre.2 update for pre.1");
+    assert_eq!(info.latest_version, "v1.0.0-pre.2");
+    assert!(info.download.is_some());
+    assert!(
+        mock.executed()
+            .iter()
+            .any(|cmd| cmd.contains(GITHUB_RELEASES_URL)),
+        "pre-release check must query GITHUB_RELEASES_URL"
+    );
+
+    // Stable 1.0.0 outranks 1.0.0-pre.2 even when listed after it.
+    let with_stable = r#"[
+        {
+            "tag_name": "v1.0.0-pre.2",
+            "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v1.0.0-pre.2",
+            "draft": false,
+            "prerelease": true
+        },
+        {
+            "tag_name": "v1.0.0",
+            "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v1.0.0",
+            "draft": false,
+            "prerelease": false
+        }
+    ]"#;
+    let picked = parse_release_list(with_stable, "1.0.0-pre.1", true).expect("expected 1.0.0");
+    assert_eq!(picked.latest_version, "v1.0.0");
+
+    // Pre-release opt-out ignores pre-release entries even in a list response.
+    let stable_only = parse_release_list(payload, "0.19.0", false);
+    assert!(stable_only.is_none());
+
+    // Unsafe URL on a newer pre-release is skipped cleanly.
+    let hostile = r#"[
+        {
+            "tag_name": "v2.0.0-pre.1",
+            "html_url": "https://evil.example/winmedic",
+            "draft": false,
+            "prerelease": true
+        }
+    ]"#;
+    assert!(parse_release_list(hostile, "1.0.0", true).is_none());
+}
+
 /// No test may call [`launch_browser`]: it hands the URL to the OS, so an
 /// assertion on its return value opens a real browser window on whoever runs
 /// the suite — every run, once per call, across parallel test binaries.

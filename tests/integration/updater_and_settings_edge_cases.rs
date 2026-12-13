@@ -315,7 +315,7 @@ fn test_launch_browser_valid_urls() {
 fn test_app_config_defaults_and_setting_count() {
     let cfg = AppConfig::default();
     assert!(cfg.check_for_updates);
-    assert_eq!(AppConfig::SETTING_COUNT, 10);
+    assert_eq!(AppConfig::SETTING_COUNT, 11);
 }
 
 #[test]
@@ -368,9 +368,9 @@ fn test_app_config_setting_row_and_toggle() {
     assert!(cfg.check_for_updates);
 
     // Out-of-bounds indices
-    assert!(!cfg.toggle_setting(10));
+    assert!(!cfg.toggle_setting(AppConfig::SETTING_COUNT));
     assert!(!cfg.toggle_setting(99));
-    assert!(cfg.setting_row(10).is_none());
+    assert!(cfg.setting_row(AppConfig::SETTING_COUNT).is_none());
 }
 
 // ============================================================================
