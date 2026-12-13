@@ -186,6 +186,7 @@ pub fn crash_mode(args: &CliArgs) -> &'static str {
 pub struct UninstallEnv {
     pub config_path: PathBuf,
     pub backup_dir: PathBuf,
+    pub end_running_helper: Box<dyn Fn()>,
     pub remove_helper_task: Box<dyn Fn() -> Result<(), String>>,
     pub remove_legacy_autostart: Box<dyn Fn() -> Result<bool, String>>,
     pub delete_machine_anchors: Box<dyn Fn() -> Result<bool, String>>,
@@ -196,6 +197,7 @@ impl UninstallEnv {
         Self {
             config_path: AppConfig::config_path(),
             backup_dir: reg_backup::default_backup_dir(),
+            end_running_helper: Box::new(utils::background_task::end_running_helper),
             remove_helper_task: Box::new(|| utils::background_task::sync_helper_task(false, 0)),
             remove_legacy_autostart: Box::new(utils::background_task::remove_legacy_autostart),
             delete_machine_anchors: Box::new(reg_backup::delete_machine_anchors),
@@ -226,6 +228,9 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
         }
     };
 
+    // Stop any WinMedicHelper scan still in flight before deleting the task
+    // or data folders (matches GUI self_remove::remove_this_installation).
+    (env.end_running_helper)();
     report(
         "Removed the background scan task",
         (env.remove_helper_task)(),
@@ -1079,6 +1084,7 @@ mod tests {
         let env = UninstallEnv {
             config_path: config_path.clone(),
             backup_dir,
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(true)),
             delete_machine_anchors: Box::new(|| {
@@ -1112,6 +1118,7 @@ mod tests {
         let env = UninstallEnv {
             config_path,
             backup_dir,
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
             delete_machine_anchors: Box::new(|| Ok(true)),
@@ -1127,6 +1134,7 @@ mod tests {
         let unsafe_env = UninstallEnv {
             config_path: PathBuf::from(r".\WinMedic\config.json"),
             backup_dir: PathBuf::from(r"C:\NotWinMedic\backups"),
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
             delete_machine_anchors: Box::new(|| Ok(false)),
@@ -1164,6 +1172,7 @@ mod tests {
         let env = UninstallEnv {
             config_path: dangling.join("config.json"),
             backup_dir: dir.join(r"ProgramData\WinMedic\backups"),
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
             delete_machine_anchors: Box::new(|| Ok(false)),
@@ -1172,6 +1181,128 @@ mod tests {
         assert!(
             dangling.symlink_metadata().is_err(),
             "dangling junction must be removed by --purge"
+        );
+    }
+
+    #[test]
+    fn uninstall_ends_running_helper_before_removing_task_and_deleting_folders() {
+        use std::sync::Mutex;
+
+        // --uninstall --purge order: end_running_helper -> remove_helper_task ->
+        // remove_legacy_autostart -> folder deletion -> delete_machine_anchors.
+        let dir = TempDir::new("cli_uninstall_order_purge");
+        let appdata = dir.create_dir(r"Roaming\WinMedic");
+        let config_path = appdata.join("config.json");
+        std::fs::write(&config_path, "{}").unwrap();
+        let shared = dir.create_dir(r"ProgramData\WinMedic");
+        let backup_dir = shared.join("backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let env = UninstallEnv {
+            config_path,
+            backup_dir,
+            end_running_helper: {
+                let order = order.clone();
+                let appdata = appdata.clone();
+                let shared = shared.clone();
+                Box::new(move || {
+                    assert!(
+                        appdata.exists() && shared.exists(),
+                        "end_running_helper must run before folders are deleted"
+                    );
+                    order.lock().unwrap().push("end_running_helper");
+                })
+            },
+            remove_helper_task: {
+                let order = order.clone();
+                let appdata = appdata.clone();
+                Box::new(move || {
+                    assert!(
+                        appdata.exists(),
+                        "remove_helper_task must run before folders are deleted"
+                    );
+                    order.lock().unwrap().push("remove_helper_task");
+                    Ok(())
+                })
+            },
+            remove_legacy_autostart: {
+                let order = order.clone();
+                Box::new(move || {
+                    order.lock().unwrap().push("remove_legacy_autostart");
+                    Ok(false)
+                })
+            },
+            delete_machine_anchors: {
+                let order = order.clone();
+                let appdata = appdata.clone();
+                let shared = shared.clone();
+                Box::new(move || {
+                    assert!(
+                        !appdata.exists() && !shared.exists(),
+                        "folders must already be deleted before delete_machine_anchors"
+                    );
+                    order.lock().unwrap().push("delete_machine_anchors");
+                    Ok(true)
+                })
+            },
+        };
+
+        assert_eq!(run_uninstall_with(true, &env), exit_code::OK);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                "end_running_helper",
+                "remove_helper_task",
+                "remove_legacy_autostart",
+                "delete_machine_anchors",
+            ]
+        );
+
+        // --uninstall without --purge also stops a running helper before removing the task.
+        let dir_keep = TempDir::new("cli_uninstall_order_keep");
+        let appdata_keep = dir_keep.create_dir(r"Roaming\WinMedic");
+        let config_keep = appdata_keep.join("config.json");
+        AppConfig {
+            helper_enabled: true,
+            ..AppConfig::default()
+        }
+        .save_to(&config_keep)
+        .unwrap();
+
+        let keep_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let env_keep = UninstallEnv {
+            config_path: config_keep,
+            backup_dir: dir_keep.create_dir(r"ProgramData\WinMedic\backups"),
+            end_running_helper: {
+                let keep_order = keep_order.clone();
+                Box::new(move || keep_order.lock().unwrap().push("end_running_helper"))
+            },
+            remove_helper_task: {
+                let keep_order = keep_order.clone();
+                Box::new(move || {
+                    keep_order.lock().unwrap().push("remove_helper_task");
+                    Ok(())
+                })
+            },
+            remove_legacy_autostart: {
+                let keep_order = keep_order.clone();
+                Box::new(move || {
+                    keep_order.lock().unwrap().push("remove_legacy_autostart");
+                    Ok(false)
+                })
+            },
+            delete_machine_anchors: Box::new(|| panic!("must not run without --purge")),
+        };
+
+        assert_eq!(run_uninstall_with(false, &env_keep), exit_code::OK);
+        assert_eq!(
+            *keep_order.lock().unwrap(),
+            vec![
+                "end_running_helper",
+                "remove_helper_task",
+                "remove_legacy_autostart",
+            ]
         );
     }
 
