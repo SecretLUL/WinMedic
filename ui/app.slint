@@ -130,6 +130,7 @@ export component MainWindow inherits Window {
     callback crash-copy();
     callback usage-preview-close();
     callback usage-preview-copy();
+    callback first-start-updates-toggled(bool);
     callback usage-consent-toggled(bool);
     callback usage-consent-continue();
     callback setting-input-changed(string);
@@ -279,6 +280,7 @@ export component MainWindow inherits Window {
             usage-preview-open => { root.open-usage-preview(); }
             usage-preview-close => { root.usage-preview-close(); }
             usage-preview-copy => { root.usage-preview-copy(); }
+            first-start-updates-toggled(c) => { root.first-start-updates-toggled(c); }
             usage-consent-toggled(c) => { root.usage-consent-toggled(c); }
             usage-consent-continue => { root.usage-consent-continue(); }
             setting-input-changed(v) => { root.setting-input-changed(v); }

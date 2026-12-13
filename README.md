@@ -59,8 +59,9 @@ WinMedic opens straight into **Easy mode** in a compact, fixed-size
 (`960 × 640`) Windows 11 Fluent window: how your PC is doing, what Repair will
 do (for example "Frees about 8.4 GB of disk space"), about how long that takes,
 and two big buttons. On the very first start (no settings file and no saved
-scan), a compact modal asks once whether you want to share anonymous usage data
-before you begin.
+scan), a compact welcome modal asks once whether to check for updates
+automatically (*Recommended*) and whether to share anonymous usage data before
+you begin.
 
 Press **F7**, or click *Advanced mode* top right, for **Advanced mode**: a
 resizable Master-Detail workspace with every finding, live severity filter
@@ -109,9 +110,11 @@ Exactly what each check looks at and runs is in
 WinMedic sends nothing about you or your PC unless you say yes. It goes online
 only for this:
 
-- **Updates:** it asks GitHub whether there is a newer version and downloads
-  it when you click *Update now*. You can turn the check off under
-  **Settings**. GitHub's
+- **Updates:** it asks GitHub whether there is a newer version (only after you
+  confirm the first-start modal, and controllable anytime under
+  **Settings → General** with *Check for updates automatically* and *Search for
+  pre-releases*, which defaults to on in pre-release builds and off in stable
+  releases) and downloads it only when you click *Update now*. GitHub's
   [privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)
   applies to both.
 - **Scan:** it tests your internet connection by looking up `dns.google` and
@@ -127,11 +130,12 @@ only for this:
   form with it in your browser, where you post it or not.
 - **Anonymous usage data, only after you confirm:** on the very first start
   (no settings file and no saved scan), WinMedic opens Easy mode with a compact
-  *Help improve WinMedic* modal asking whether to share anonymous usage data.
-  The checkbox in that modal starts ticked, **while sharing remains strictly
-  off (`share_usage_data = false`) until you click *Continue***. Unticking the
-  box before *Continue* — or pressing **Esc** to close the modal — declines and
-  keeps sharing off. You can change the switch under **Settings → General** at
+  *Before you start* modal asking whether to check for updates automatically
+  and whether to share anonymous usage data. Both checkboxes start ticked,
+  **while sharing remains strictly off (`share_usage_data = false`) and no
+  startup update check is sent until you click *Continue***. Unticking a box
+  before *Continue* leaves that option off, and pressing **Esc** closes with
+  both off. You can change both switches under **Settings → General** at
   any time. With it on, the window sends a short report after each scan and
   each repair: the WinMedic version, the Windows build number, Easy or Advanced
   mode, how long the scan or repair took, the health score, which check took

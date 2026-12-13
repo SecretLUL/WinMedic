@@ -23,8 +23,15 @@ component SettingCard inherits FluentCard {
 
     card-padding: 14px;
     highlighted: root.item.selected;
+    background: root.item.is-caution && root.item.enabled
+        ? Theme.caution-bg
+        : (root.item.selected ? Theme.selected : Theme.card);
+    border-color: root.item.is-caution && root.item.enabled
+        ? (root.item.selected ? Theme.amber : Theme.caution-border)
+        : (root.item.selected ? Theme.accent : Theme.border);
     accessible-role: list-item;
     accessible-label: root.item.label + ", " + root.item.value-text;
+    accessible-enabled: root.item.enabled;
     accessible-item-selectable: true;
     accessible-item-selected: root.item.selected;
 
@@ -36,14 +43,28 @@ component SettingCard inherits FluentCard {
             spacing: 3px;
             horizontal-stretch: 1;
             alignment: center;
+            opacity: root.item.enabled ? 1.0 : 0.45;
 
-            Text {
-                text: root.item.label;
-                font-family: Theme.font-family;
-                font-size: Theme.font-body;
-                font-weight: 600;
-                color: Theme.text;
-                wrap: word-wrap;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: root.item.label;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-body;
+                    font-weight: 600;
+                    color: root.item.is-caution && root.item.enabled ? Theme.amber : Theme.text;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                if root.item.is-caution : StatusPill {
+                    text: "Experimental";
+                    tone: root.item.enabled ? 2 : 0;
+                    bordered: root.item.enabled;
+                    y: (parent.height - self.height) / 2;
+                }
             }
 
             Text {
@@ -75,7 +96,10 @@ component SettingCard inherits FluentCard {
                 font-family: Theme.font-family;
                 font-size: Theme.font-caption;
                 font-weight: 600;
-                color: root.item.checked ? Theme.accent : Theme.muted;
+                color: root.item.checked && root.item.enabled
+                    ? (root.item.is-caution ? Theme.amber : Theme.accent)
+                    : Theme.muted;
+                opacity: root.item.enabled ? 1.0 : 0.45;
                 vertical-alignment: center;
                 min-width: 22px;
                 horizontal-alignment: right;
@@ -83,6 +107,8 @@ component SettingCard inherits FluentCard {
 
             FluentSwitch {
                 checked: root.item.checked;
+                enabled: root.item.enabled;
+                caution: root.item.is-caution;
                 accessible-name: root.item.label;
                 y: (parent.height - self.height) / 2;
                 toggled(_) => { root.toggle(root.item.id-index); }

@@ -114,6 +114,7 @@ export component ModalOverlay inherits Rectangle {
     callback usage-preview-open();
     callback usage-preview-close();
     callback usage-preview-copy();
+    callback first-start-updates-toggled(bool);
     callback usage-consent-toggled(bool);
     callback usage-consent-continue();
     callback setting-input-changed(string);
@@ -439,13 +440,16 @@ export component ModalOverlay inherits Rectangle {
                 }
             }
 
-            // 4: Compact UsageConsent modal (NO 3-page introduction; privacy invariant:
-            // checkbox starts checked while config.share_usage_data stays false until Continue).
+            // 4: Combined first-start setup modal (updates + usage data) or
+            // Settings-triggered UsageConsent modal (usage data only).
+            // Privacy/timing invariant: checkboxes start checked while
+            // `config.share_usage_data` stays false and the startup update
+            // check stays deferred until Continue is clicked.
             if root.state.active-modal == 4 : FluentCard {
-                width: Math.min(root.width - 48px, 540px);
-                card-padding: 20px;
+                width: Math.min(root.width - 48px, 560px);
+                card-padding: 18px;
                 accessible-role: groupbox;
-                accessible-label: "Anonymous usage data consent";
+                accessible-label: root.state.first-start ? "WinMedic first-start preferences" : "Anonymous usage data consent";
 
                 HorizontalLayout {
                     spacing: 10px;
@@ -462,7 +466,7 @@ export component ModalOverlay inherits Rectangle {
                     }
 
                     Text {
-                        text: "Help improve WinMedic";
+                        text: root.state.first-start ? "Before you start" : "Help improve WinMedic";
                         font-family: Theme.font-family;
                         font-size: Theme.font-subtitle;
                         font-weight: 600;
@@ -471,92 +475,132 @@ export component ModalOverlay inherits Rectangle {
                     }
                 }
 
-                // Personal thank-you note from the developer
-                Rectangle {
-                    border-radius: Theme.radius-md;
-                    background: Theme.info-bg;
-                    border-width: 1px;
-                    border-color: Theme.info-border;
-
-                    HorizontalLayout {
-                        padding: 12px;
-                        spacing: 10px;
-
-                        Rectangle {
-                            width: 3px;
-                            border-radius: 1.5px;
-                            background: Theme.accent;
-                        }
-
-                        Text {
-                            text: "I build and maintain WinMedic in my spare time. I am truly grateful if you keep anonymous usage data enabled — seeing which Windows checks and repairs help most directly guides how I improve WinMedic.";
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-body;
-                            color: Theme.text;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
-                    }
-                }
-
-                // Short & transparent breakdown
-                VerticalLayout {
-                    spacing: 6px;
-                    padding-top: 2px;
-
-                    Text {
-                        text: "What is sent: Anonymous scan and repair counts, check durations, health score, and Windows build number.";
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        color: Theme.muted;
-                        wrap: word-wrap;
-                    }
-
-                    Text {
-                        text: "Never sent: No file names, user names, computer names, IP addresses, finding text, or personal data.";
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        color: Theme.muted;
-                        wrap: word-wrap;
-                    }
-
-                    if root.state.usage-where-it-goes != "" : Text {
-                        text: "Where it goes: " + root.state.usage-where-it-goes;
-                        font-family: Theme.font-family;
-                        font-size: Theme.font-caption;
-                        color: Theme.muted;
-                        wrap: word-wrap;
-                    }
-                }
-
-                HorizontalLayout {
-                    alignment: start;
-
-                    FluentButton {
-                        in-modal: true;
-                        text: "Show exactly what is sent";
-                        variant: "link";
-                        clicked => { root.usage-preview-open(); }
-                    }
-                }
-
-                Rectangle {
+                // Automatic update checks section (first start only)
+                if root.state.first-start : Rectangle {
                     border-radius: Theme.radius-md;
                     background: Theme.subtle;
                     border-width: 1px;
                     border-color: Theme.border;
 
-                    HorizontalLayout {
+                    VerticalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
                         padding-top: 8px;
-                        padding-bottom: 8px;
+                        padding-bottom: 10px;
+                        spacing: 3px;
 
                         FluentCheckbox {
                             in-modal: true;
-                            checked: root.state.usage-consent-checked;
-                            label: "Share anonymous usage data after scans and repairs";
-                            toggled(checked) => { root.usage-consent-toggled(checked); }
+                            checked: root.state.first-start-updates-checked;
+                            label: "Automatically check for updates (Recommended)";
+                            toggled(checked) => { root.first-start-updates-toggled(checked); }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 28px;
+
+                            Text {
+                                text: "Checks GitHub on startup and only installs an update when you click Update now.";
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-caption;
+                                color: Theme.muted;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                }
+
+                // Usage-data consent section (shown whenever a receiver is configured)
+                if root.state.first-start-show-usage : VerticalLayout {
+                    spacing: 8px;
+
+                    // Personal thank-you note from the developer
+                    Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: Theme.info-bg;
+                        border-width: 1px;
+                        border-color: Theme.info-border;
+
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+
+                            Rectangle {
+                                width: 3px;
+                                border-radius: 1.5px;
+                                background: Theme.accent;
+                            }
+
+                            Text {
+                                text: "I build and maintain WinMedic in my spare time. I am truly grateful if you keep anonymous usage data enabled — seeing which Windows checks and repairs help most directly guides how I improve WinMedic.";
+                                font-family: Theme.font-family;
+                                font-size: Theme.font-body;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    // Short & transparent breakdown
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: "What is sent: Anonymous scan and repair counts, check durations, health score, and Windows build number.";
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "Never sent: No file names, user names, computer names, IP addresses, finding text, or personal data.";
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+
+                        if root.state.usage-where-it-goes != "" : Text {
+                            text: "Where it goes: " + root.state.usage-where-it-goes;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+
+                        FluentButton {
+                            in-modal: true;
+                            text: "Show exactly what is sent";
+                            variant: "link";
+                            clicked => { root.usage-preview-open(); }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: Theme.subtle;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+
+                            FluentCheckbox {
+                                in-modal: true;
+                                checked: root.state.usage-consent-checked;
+                                label: "Share anonymous usage data after scans and repairs";
+                                toggled(checked) => { root.usage-consent-toggled(checked); }
+                            }
                         }
                     }
                 }
@@ -568,7 +612,9 @@ export component ModalOverlay inherits Rectangle {
                     alignment: space-between;
 
                     Text {
-                        text: "Settings > General changes this anytime. Esc closes without sharing.";
+                        text: root.state.first-start
+                            ? "Settings > General changes these anytime. Esc closes with both off."
+                            : "Settings > General changes this anytime. Esc closes without sharing.";
                         font-family: Theme.font-family;
                         font-size: Theme.font-caption;
                         color: Theme.muted;

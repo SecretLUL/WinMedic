@@ -94,6 +94,9 @@ pub fn build_state(app: &mut App) -> ModalState {
         crash_earlier_note: SharedString::new(),
         crash_preview: SharedString::new(),
         usage_preview_text: SharedString::new(),
+        first_start: app.usage.is_first_start,
+        first_start_updates_checked: app.usage.updates_checked,
+        first_start_show_usage: app.offers_usage_data(),
         usage_where_it_goes: SharedString::new(),
         usage_consent_checked: app.usage.consent_checked,
         usage_from_settings: app.active_tab == TAB_SETTINGS,
@@ -143,6 +146,9 @@ pub fn build_state(app: &mut App) -> ModalState {
             if let Some(receiver) = app.usage.receiver {
                 state.usage_where_it_goes = receiver.where_it_goes.into();
             }
+            state.first_start = app.usage.is_first_start;
+            state.first_start_updates_checked = app.usage.updates_checked;
+            state.first_start_show_usage = app.offers_usage_data();
             state.usage_consent_checked = app.usage.consent_checked;
         }
         MODAL_SETTING_INPUT => {
