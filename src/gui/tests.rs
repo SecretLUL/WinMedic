@@ -922,6 +922,67 @@ fn settings_usage_switch_opens_consent_on_enable_and_turns_off_immediately() {
 }
 
 #[test]
+fn combined_first_start_modal_and_disabled_prerelease_setting_work_in_gui() {
+    // 1. Combined first-start modal exposes both checkboxes and defers updates until Continue.
+    let mut app = easy_fresh_app();
+    app.open_first_start_modal();
+    app.start_update_check();
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    let m = h.window.get_modals();
+    assert_eq!(m.active_modal, modals::MODAL_USAGE_CONSENT);
+    assert!(m.first_start);
+    assert!(m.first_start_updates_checked);
+    assert!(m.first_start_show_usage);
+    assert!(m.usage_consent_checked);
+    assert!(h.app().update.deferred_startup_check);
+    assert!(!h.app().config.share_usage_data);
+
+    // Untick updates, keep usage checked, click Continue.
+    h.window.invoke_first_start_updates_toggled(false);
+    assert!(!h.window.get_modals().first_start_updates_checked);
+    h.window.invoke_usage_consent_continue();
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+    assert!(!h.app().config.check_for_updates);
+    assert!(h.app().config.share_usage_data);
+    assert!(!h.app().update.deferred_startup_check);
+
+    // 2. Settings > General grays out "Search for pre-releases" while updates are OFF.
+    let mut app = fresh_app();
+    app.active_tab = TAB_SETTINGS;
+    app.open_settings_page(SettingsPage::General);
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+
+    let find_row = |id: SettingId| {
+        let model = h.window.get_settings().settings;
+        (0..model.row_count())
+            .filter_map(|i| model.row_data(i))
+            .find(|row| row.id_index == id.index() as i32)
+            .expect("setting row present")
+    };
+
+    assert!(find_row(SettingId::CheckForUpdates).checked);
+    assert!(find_row(SettingId::CheckForPrereleases).enabled);
+
+    // Disable automatic update checks -> pre-release row becomes disabled and ignores toggles.
+    let before_pre = h.app().config.check_for_prereleases;
+    h.window
+        .invoke_toggle_setting(SettingId::CheckForUpdates.index() as i32);
+    assert!(!h.app().config.check_for_updates);
+    assert!(!find_row(SettingId::CheckForPrereleases).enabled);
+    h.window
+        .invoke_toggle_setting(SettingId::CheckForPrereleases.index() as i32);
+    assert_eq!(h.app().config.check_for_prereleases, before_pre);
+
+    // Re-enable automatic update checks -> pre-release row is enabled and toggleable again.
+    h.window
+        .invoke_toggle_setting(SettingId::CheckForUpdates.index() as i32);
+    assert!(find_row(SettingId::CheckForPrereleases).enabled);
+    h.window
+        .invoke_toggle_setting(SettingId::CheckForPrereleases.index() as i32);
+    assert_eq!(h.app().config.check_for_prereleases, !before_pre);
+}
+
+#[test]
 fn build_without_receiver_offers_no_usage_setting() {
     let mut app = fresh_app();
     app.usage.receiver = None;

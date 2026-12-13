@@ -597,3 +597,50 @@ fn capture_copy_ai_and_diff_screenshots() {
         assert!(distinct_pixel_colors(&buf) >= 5);
     }
 }
+
+/// Focused visual capture for the combined first-start modal and the new
+/// update/pre-release settings (including the disabled/greyed-out state) in
+/// Dark and Light mode at minimum size (`960x640`).
+#[test]
+#[ignore = "on-demand off-screen PNG screenshot capture"]
+fn capture_first_start_and_update_settings_screenshots() {
+    let out_dir = std::env::var("WINMEDIC_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("winmedic_first_start_screenshots"));
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+    for (tag, theme) in [
+        ("dark", ThemePreference::Dark),
+        ("light", ThemePreference::Light),
+    ] {
+        // 1. Combined first-start modal (updates + usage data) at 960x640
+        let mut first = easy_fresh_app();
+        first.config.theme = theme;
+        first.open_first_start_modal();
+        let h_first = GuiHarness::sized(first, 960, 640);
+        let buf = h_first.save_png(&out_dir.join(format!("first_start_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // 2. Settings > General with CheckForUpdates ON (pre-releases enabled) at 960x640
+        let mut gen_on = fresh_app();
+        gen_on.config.theme = theme;
+        gen_on.config.check_for_updates = true;
+        gen_on.config.check_for_prereleases = true;
+        gen_on.active_tab = TAB_SETTINGS;
+        gen_on.open_settings_page(SettingsPage::General);
+        let h_on = GuiHarness::sized(gen_on, 960, 640);
+        let buf = h_on.save_png(&out_dir.join(format!("settings_general_on_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // 3. Settings > General with CheckForUpdates OFF (pre-releases greyed out) at 960x640
+        let mut gen_off = fresh_app();
+        gen_off.config.theme = theme;
+        gen_off.config.check_for_updates = false;
+        gen_off.config.check_for_prereleases = true;
+        gen_off.active_tab = TAB_SETTINGS;
+        gen_off.open_settings_page(SettingsPage::General);
+        let h_off = GuiHarness::sized(gen_off, 960, 640);
+        let buf = h_off.save_png(&out_dir.join(format!("settings_general_off_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+    }
+}

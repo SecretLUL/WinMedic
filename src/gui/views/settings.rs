@@ -92,8 +92,10 @@ pub fn build_state(app: &App) -> SettingsState {
                 description: description.into(),
                 value_text: value.clone().into(),
                 checked: value == "ON",
+                enabled: app.config.is_setting_enabled(id),
                 is_numeric: id.is_numeric(),
                 is_usage_setting: id == SettingId::ShareUsageData,
+                is_caution: id == SettingId::CheckForPrereleases,
                 selected,
             }
         })
@@ -218,8 +220,12 @@ mod tests {
         let state = build_state(&app);
         assert_eq!(state.active_page, 4);
         assert_eq!(state.theme_index, ThemePreference::Light.index() as i32);
-        assert_eq!(state.settings.row_count(), 2);
-        let usage = state.settings.row_data(1).expect("usage row");
+        assert_eq!(state.settings.row_count(), 3);
+        let prerelease = state.settings.row_data(1).expect("pre-release row");
+        assert!(prerelease.enabled);
+        assert!(prerelease.is_caution);
+        assert!(prerelease.description.contains("Experimental"));
+        let usage = state.settings.row_data(2).expect("usage row");
         assert!(usage.is_usage_setting);
         assert!(!usage.checked);
     }

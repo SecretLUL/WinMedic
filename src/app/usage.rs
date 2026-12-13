@@ -45,7 +45,21 @@ impl App {
         self.usage.receiver.is_some()
     }
 
-    /// Open the compact `UsageConsent` modal when this build has a receiver.
+    /// Open the combined first-start setup modal (automatic update checks +
+    /// anonymous usage data when a receiver is configured).
+    ///
+    /// Both checkboxes start checked (`true`), while `config.share_usage_data`
+    /// MUST remain `false` and the deferred startup update check MUST wait
+    /// until the user explicitly confirms `Continue`.
+    pub fn open_first_start_modal(&mut self) {
+        self.usage.question = true;
+        self.usage.is_first_start = true;
+        self.usage.updates_checked = true;
+        self.usage.consent_checked = self.offers_usage_data();
+    }
+
+    /// Open the compact `UsageConsent` modal (usage data only, e.g. from
+    /// Settings > General) when this build has a receiver.
     ///
     /// The modal checkbox starts checked (`true`), while
     /// `config.share_usage_data` MUST remain `false` until the user explicitly
@@ -53,40 +67,76 @@ impl App {
     pub fn open_usage_question(&mut self) {
         if self.offers_usage_data() {
             self.usage.question = true;
+            self.usage.is_first_start = false;
             self.usage.consent_checked = true;
         }
     }
 
-    /// Update the checkbox inside the open `UsageConsent` modal without
-    /// changing `config.share_usage_data` yet.
+    /// Update the "Automatically check for updates" checkbox inside the open
+    /// first-start modal without persisting or triggering a check yet.
+    pub fn set_first_start_updates_checked(&mut self, checked: bool) {
+        if self.usage.question && self.usage.is_first_start {
+            self.usage.updates_checked = checked;
+        }
+    }
+
+    /// Update the usage-data checkbox inside the open `UsageConsent` modal
+    /// without changing `config.share_usage_data` yet.
     pub fn set_usage_consent_checked(&mut self, checked: bool) {
         if self.usage.question {
             self.usage.consent_checked = checked;
         }
     }
 
-    /// Confirm the `UsageConsent` modal (`Continue`), persisting the current
-    /// checkbox state to `config.share_usage_data`.
+    /// Confirm the first-start / usage-consent modal (`Continue`), persisting
+    /// the current checkbox state(s) and running any deferred startup update
+    /// check if update checks were kept enabled.
     pub fn confirm_usage_question(&mut self) {
         let share = self.usage.consent_checked;
-        self.answer_usage_question(share);
+        let check_updates = self.usage.updates_checked;
+        self.finish_usage_modal(share, check_updates);
     }
 
     /// Answer the usage-consent modal. Only an explicit confirmation with
     /// `share == true` switches reports on; dismissing with `Esc` passes
-    /// `false` and leaves `config.share_usage_data = false`.
+    /// `false` and leaves `config.share_usage_data = false` (and on first
+    /// start also keeps `config.check_for_updates = false` so nothing contacts
+    /// GitHub without confirmation).
     pub fn answer_usage_question(&mut self, share: bool) {
+        self.finish_usage_modal(share, share);
+    }
+
+    fn finish_usage_modal(&mut self, share: bool, check_updates: bool) {
         if !std::mem::take(&mut self.usage.question) {
             return;
         }
+        let was_first_start = std::mem::take(&mut self.usage.is_first_start);
         self.usage.preview = None;
         self.config.share_usage_data = share && self.offers_usage_data();
+        if was_first_start {
+            self.config.check_for_updates = check_updates;
+        }
         let unsaved = if self.system_actions.persist_config {
             self.config.save().err()
         } else {
             None
         };
-        let said = if self.config.share_usage_data {
+        let said = if was_first_start {
+            match (self.config.check_for_updates, self.config.share_usage_data) {
+                (true, true) => {
+                    "Update checks and anonymous usage data are on. Settings > General changes these anytime."
+                }
+                (true, false) => {
+                    "Automatic update checks are on; no usage data is sent. Settings > General changes these anytime."
+                }
+                (false, true) => {
+                    "Automatic update checks are off; anonymous usage data is on. Settings > General changes these anytime."
+                }
+                (false, false) => {
+                    "Update checks and usage data are off. Settings > General can switch them on."
+                }
+            }
+        } else if self.config.share_usage_data {
             "Anonymous usage data is on. Settings > General switches it off."
         } else {
             "No usage data is sent. Settings > General can switch it on."
@@ -95,6 +145,11 @@ impl App {
             None => said.to_string(),
             Some(e) => format!("{said} The choice could not be saved: {e}"),
         });
+
+        let deferred = std::mem::take(&mut self.update.deferred_startup_check);
+        if deferred && self.config.check_for_updates {
+            self.start_update_check();
+        }
     }
 
     /// Show the report a scan sends, with the numbers of the last scan: the
@@ -317,6 +372,51 @@ pub(crate) mod tests {
         assert!(app.usage.consent_checked);
         crate::app::handle_key(&mut app, crate::app::Key::Esc);
         assert!(!app.usage.question);
+        assert!(!app.usage.is_first_start);
+        assert!(!app.config.share_usage_data);
+    }
+
+    #[test]
+    fn first_start_modal_persists_both_choices_and_defers_startup_update_check() {
+        use crate::config::ConfigStatus;
+
+        // Opening on first start opens the combined modal with both boxes checked
+        // while keeping share_usage_data false and deferring the startup update check.
+        let mut app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        assert!(app.usage.question);
+        assert!(app.usage.is_first_start);
+        assert!(app.usage.updates_checked);
+        assert!(!app.config.share_usage_data);
+
+        // Calling start_update_check while first-start modal is open defers it.
+        app.start_update_check();
+        assert!(app.update.deferred_startup_check);
+
+        // Unticking updates and confirming saves check_for_updates=false and clears deferred check.
+        app.set_first_start_updates_checked(false);
+        app.set_usage_consent_checked(true);
+        app.confirm_usage_question();
+        assert!(!app.usage.question);
+        assert!(!app.usage.is_first_start);
+        assert!(!app.config.check_for_updates);
+        assert_eq!(app.config.share_usage_data, app.offers_usage_data());
+        assert!(!app.update.deferred_startup_check);
+
+        // Pressing Esc on first start closes with both updates and usage data off.
+        let mut app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        app.start_update_check();
+        assert!(app.update.deferred_startup_check);
+        crate::app::handle_key(&mut app, crate::app::Key::Esc);
+        assert!(!app.usage.question);
+        assert!(!app.config.check_for_updates);
+        assert!(!app.config.share_usage_data);
+        assert!(!app.update.deferred_startup_check);
+
+        // Opening usage consent from Settings leaves check_for_updates untouched on Esc.
+        let mut app = asked();
+        app.config.check_for_updates = true;
+        crate::app::handle_key(&mut app, crate::app::Key::Esc);
+        assert!(app.config.check_for_updates);
         assert!(!app.config.share_usage_data);
     }
 

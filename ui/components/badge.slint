@@ -43,9 +43,18 @@ export component SeverityBadge inherits Rectangle {
 export component StatusPill inherits Rectangle {
     in property <string> text;
     in property <int> tone: 0;
+    in property <bool> bordered: false;
 
     height: 22px;
     border-radius: Theme.radius-sm;
+    border-width: root.bordered ? 1px : 0px;
+    border-color: {
+        if (root.tone == 1) { Theme.success-border }
+        else if (root.tone == 2) { Theme.caution-border }
+        else if (root.tone == 3) { Theme.danger-border }
+        else if (root.tone == 4) { Theme.info-border }
+        else { Theme.border }
+    };
     background: {
         if (root.tone == 1) { Theme.success-bg }
         else if (root.tone == 2) { Theme.caution-bg }

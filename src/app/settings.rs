@@ -75,7 +75,11 @@ impl SettingsPage {
                 SettingId::HelperFrequencyHours,
             ],
             Self::Logs => &[SettingId::VerboseLogging],
-            Self::General => &[SettingId::CheckForUpdates, SettingId::ShareUsageData],
+            Self::General => &[
+                SettingId::CheckForUpdates,
+                SettingId::CheckForPrereleases,
+                SettingId::ShareUsageData,
+            ],
         }
     }
 
@@ -90,7 +94,9 @@ impl SettingsPage {
             | SettingId::HelperEnabled
             | SettingId::HelperFrequencyHours => Self::Scans,
             SettingId::VerboseLogging => Self::Logs,
-            SettingId::CheckForUpdates | SettingId::ShareUsageData => Self::General,
+            SettingId::CheckForUpdates
+            | SettingId::CheckForPrereleases
+            | SettingId::ShareUsageData => Self::General,
         }
     }
 }

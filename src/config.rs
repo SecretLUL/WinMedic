@@ -474,7 +474,7 @@ impl AppConfig {
             SettingId::CheckForPrereleases => (
                 "Search for pre-releases",
                 on_off(self.check_for_prereleases),
-                "Includes preview releases when checking GitHub for updates. Requires automatic update checks to be on. [Space/Enter] Toggle.",
+                "Experimental preview builds that may be unfinished or unstable. Requires automatic update checks to be on. [Space/Enter] Toggle.",
             ),
             SettingId::TempCleanThresholdMb => (
                 "Temp file threshold",
