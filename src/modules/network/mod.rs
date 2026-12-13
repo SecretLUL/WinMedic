@@ -1729,6 +1729,17 @@ impl DiagnosticModule for NetworkModule {
                 if let Some(evidence) = evidence {
                     // The reset also removes the entries of VPN and security
                     // software that is still installed, and needs a restart.
+                    let recommended_fix = if self.auto_backup_registry {
+                        "Reset the Winsock catalog (netsh winsock reset, after a registry backup), then restart"
+                    } else {
+                        "Reset the Winsock catalog (netsh winsock reset), then restart"
+                    };
+                    let mut steps = Vec::new();
+                    if self.auto_backup_registry {
+                        steps.push(format!("Back up {WINSOCK_CATALOG}"));
+                    }
+                    steps.push("Run netsh winsock reset".to_string());
+                    steps.push("Restart Windows".to_string());
                     let mut issue = Issue::new(
                         "net_winsock_corrupt",
                         self.id(),
@@ -1738,11 +1749,8 @@ impl DiagnosticModule for NetworkModule {
                         RiskScore::High,
                         "The Winsock catalog names network components whose files are gone, usually left by an uninstalled VPN or security program. That breaks connections. The reset removes every added component, also those of programs still installed, which may need reinstalling afterwards.",
                         evidence,
-                        "Reset the Winsock catalog (netsh winsock reset), then restart",
-                        vec![
-                            "Run netsh winsock reset".to_string(),
-                            "Restart Windows".to_string(),
-                        ],
+                        recommended_fix,
+                        steps,
                     )
                     .with_requires_reboot(true)
                     .with_benefit(RepairBenefit::Internet);
@@ -1815,6 +1823,20 @@ impl DiagnosticModule for NetworkModule {
             // addresses and DNS servers, which have nothing to do with a
             // catalog entry whose file is gone.
             "net_winsock_corrupt" => {
+                if self.auto_backup_registry {
+                    RegBackupManager::with_dir(self.backup_dir.clone())
+                        .export_key_with(
+                            &*self.runner,
+                            WINSOCK_CATALOG,
+                            "Before resetting the Winsock catalog (netsh winsock reset)",
+                        )
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "Aborted: the registry backup of '{WINSOCK_CATALOG}' failed ({e}). Nothing was changed."
+                            )
+                        })?;
+                }
                 let out = self
                     .runner
                     .run("netsh.exe", &["winsock", "reset"], Duration::from_secs(30))

@@ -22,10 +22,13 @@ fn reg_output(lines: &str) -> CmdOutput {
     CmdOutput::ok(format!("\r\n{lines}\r\n\r\n"))
 }
 
+const DSREGCMD_STANDALONE: &str = "AzureAdJoined : NO\r\nEnterpriseJoined : NO\r\n";
+
 fn healthy_mock() -> MockCommandRunner {
     let mock = MockCommandRunner::new();
     mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
     mock.add_response(
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":12,"elements":[]}"#),
@@ -834,6 +837,7 @@ async fn tool_privacy_and_authroot_policies_respect_domain_join_and_repair_clean
     // 1. Standalone PC -> all active locks found; Camera=1 (Force Allow) NOT flagged!
     let mock = MockCommandRunner::new();
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
     setup_policies(&mock);
     let issues = build_module(mock, dir.path(), false)
         .scan(None)
@@ -1128,6 +1132,7 @@ async fn desktop_without_wlan_or_bluetooth_hardware_raises_no_false_positives() 
     );
     mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
     mock.add_response(
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),

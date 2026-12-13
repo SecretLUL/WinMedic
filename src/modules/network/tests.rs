@@ -986,25 +986,105 @@ async fn a_winsock_finding_waits_to_be_ticked_and_needs_a_restart() {
     assert!(!issue.is_selected);
     assert!(issue.requires_reboot);
     assert_eq!(issue.risk_score, RiskScore::High);
+    assert!(issue.fix_steps.iter().any(|s| s.contains("Back up")));
 }
 
 #[tokio::test]
-async fn the_winsock_repair_leaves_the_ip_settings_alone() {
+async fn the_winsock_repair_backs_up_catalog_and_leaves_ip_settings_alone() {
+    let backups = TempDir::new("net_winsock_ok");
     let mock = MockCommandRunner::new();
+    mock.add_written_file("reg.exe export", 2, "(exported winsock catalog)");
+    mock.add_response("reg.exe export", CmdOutput::ok(""));
     mock.add_response("netsh.exe", CmdOutput::ok(""));
     let msg = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
         .fix("net_winsock_corrupt", None)
         .await
         .unwrap();
     assert!(msg.contains("restart"), "{msg}");
-    assert_eq!(mock.executed(), ["netsh.exe winsock reset"]);
+    let executed = mock.executed();
+    let export_pos = executed
+        .iter()
+        .position(|c| c.starts_with("reg.exe export") && c.contains(WINSOCK_CATALOG))
+        .expect("WINSOCK_CATALOG must be backed up before netsh winsock reset");
+    let reset_pos = executed
+        .iter()
+        .position(|c| c == "netsh.exe winsock reset")
+        .expect("netsh winsock reset must run");
+    assert!(export_pos < reset_pos, "{executed:?}");
+    assert!(!executed.iter().any(|c| c.contains("int ip reset")));
+    assert_eq!(
+        RegBackupManager::with_dir(backups.path().to_path_buf())
+            .list_backups()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn winsock_backup_failure_aborts_and_disabled_backup_skips_export() {
+    let backups = TempDir::new("net_winsock_backup_fail");
+    let mock = MockCommandRunner::new();
+    mock.add_response("reg.exe export", CmdOutput::with_output(1, "", "FEHLER"));
+    mock.add_response("netsh.exe", CmdOutput::ok(""));
+    let err = NetworkModule::with_runner(Arc::new(mock.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .fix("net_winsock_corrupt", None)
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("Aborted"), "{err}");
+    assert!(!mock.executed().iter().any(|c| c.contains("netsh.exe")));
+
+    // When auto_backup_registry is false, reg export is skipped.
+    let mock_no_backup = MockCommandRunner::new();
+    mock_no_backup.add_response(
+        "reg.exe export",
+        CmdOutput::with_output(1, "", "must not run"),
+    );
+    mock_no_backup.add_response("netsh.exe", CmdOutput::ok(""));
+    let msg = NetworkModule::with_runner(Arc::new(mock_no_backup.clone()))
+        .with_backup_dir(backups.path().to_path_buf())
+        .backing_up_registry(false)
+        .fix("net_winsock_corrupt", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("restart"), "{msg}");
+    assert_eq!(mock_no_backup.executed(), ["netsh.exe winsock reset"]);
+}
+
+#[test]
+fn provider_is_missing_uses_is_gone_for_existing_missing_and_unreadable_paths() {
+    let dir = TempDir::new("winsock_is_gone");
+    let present = dir.write_file("present_lsp.dll", b"dll");
+    let absent = dir.path().join("absent_lsp.dll");
+    // A path containing an embedded NUL or invalid Win32 syntax causes
+    // `try_exists()` to return `Err`, which `is_gone` must treat as NOT gone
+    // (fail safe, unlike `Path::exists()` which collapses every error to false).
+    let unreadable = format!(r"{}\bad<>name?.dll", dir.path().display());
+
+    assert!(!provider_is_missing(&WinsockProvider {
+        path: present.to_string_lossy().into_owned(),
+        for_32_bit: false,
+    }));
+    assert!(provider_is_missing(&WinsockProvider {
+        path: absent.to_string_lossy().into_owned(),
+        for_32_bit: false,
+    }));
+    assert!(!provider_is_missing(&WinsockProvider {
+        path: unreadable,
+        for_32_bit: false,
+    }));
 }
 
 #[tokio::test]
 async fn a_refused_winsock_reset_is_a_failure() {
+    let backups = TempDir::new("net_winsock_refused");
     let mock = MockCommandRunner::new();
+    mock.add_written_file("reg.exe export", 2, "(exported winsock catalog)");
+    mock.add_response("reg.exe export", CmdOutput::ok(""));
     mock.add_response("netsh.exe", CmdOutput::with_output(1, "", "denied"));
     let err = NetworkModule::with_runner(Arc::new(mock))
+        .with_backup_dir(backups.path().to_path_buf())
         .fix("net_winsock_corrupt", None)
         .await
         .unwrap_err();

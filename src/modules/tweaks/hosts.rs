@@ -166,14 +166,35 @@ fn active_remainder(text: &[u8]) -> Vec<u8> {
 /// Replaces the file at `path` with `bytes` in one step. The bytes are written
 /// and synced to `path.winmedic-tmp` beside it, which is then renamed over
 /// `path`. The rename either happens or it does not, so `path` is always either
-/// the old file or the new one. A failure removes the temp file.
+/// the old file or the new one. If `path` has `FILE_ATTRIBUTE_READONLY` set,
+/// the attribute is cleared before the rename and restored if the rename fails.
+/// A failure removes the temp file.
 pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("winmedic-tmp");
-    let written = write_synced(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
+    if let Err(e) = write_synced(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    written
+
+    let was_readonly = match std::fs::metadata(path) {
+        Ok(meta) if meta.permissions().readonly() => {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(path, perms).is_ok()
+        }
+        _ => false,
+    };
+
+    let renamed = std::fs::rename(&tmp, path);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        if was_readonly && let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    renamed
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

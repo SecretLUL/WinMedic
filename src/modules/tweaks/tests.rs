@@ -45,9 +45,13 @@ fn module(mock: MockCommandRunner, dir: &Path, hosts: &[u8]) -> TweaksModule {
     )
 }
 
-/// Every service enabled, no policy, not in a domain, clean BCD and Defender exclusions.
+/// Every service enabled, no policy, not in a domain or Entra ID, clean BCD and Defender exclusions.
 fn healthy(mock: &MockCommandRunner) {
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "dsregcmd.exe",
+        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
+    );
     mock.add_response(
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
@@ -303,6 +307,10 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     services_listed(&mock);
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
     mock.add_response(
+        "dsregcmd.exe",
+        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
+    );
+    mock.add_response(
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
     );
@@ -328,6 +336,10 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     let mock = MockCommandRunner::new();
     services_listed(&mock);
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "dsregcmd.exe",
+        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
+    );
     mock.add_response(
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
@@ -362,6 +374,10 @@ async fn silent_skips_in_services_defender_and_hosts_report_not_checked() {
     let mock = MockCommandRunner::new();
     services_listed(&mock);
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "dsregcmd.exe",
+        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
+    );
     mock.add_response(
         format!("query {DEFENDER_POLICY_KEY}"),
         CmdOutput::ok(defender_switched_off()),
@@ -1154,7 +1170,13 @@ async fn the_store_policy_repair_reads_the_edition_too() {
 /// Store policy; `domain` is what WMI says about membership, `None`
 /// when it does not answer.
 async fn wsus_scan(name: &str, domain: Option<&str>) -> Vec<Issue> {
-    wsus_scan_with(name, domain, None).await
+    wsus_scan_with(
+        name,
+        domain,
+        Some(CmdOutput::ok(decode_output(DSREGCMD_STATUS))),
+    )
+    .await
+    .0
 }
 
 // Captured on a German Windows 11 that is joined to nothing; see
@@ -1168,28 +1190,67 @@ const DSREGCMD_STATUS: &[u8] =
 #[tokio::test]
 async fn policies_of_an_entra_joined_pc_are_left_alone() {
     let not_joined = decode_output(DSREGCMD_STATUS);
-    assert!(!parse_entra_joined(&not_joined));
+    assert_eq!(parse_entra_joined(&not_joined), Some(false));
     let joined = not_joined.replace("AzureAdJoined : NO", "AzureAdJoined : YES");
-    assert!(parse_entra_joined(&joined));
+    assert_eq!(parse_entra_joined(&joined), Some(true));
+    let enterprise = not_joined.replace("EnterpriseJoined : NO", "EnterpriseJoined : YES");
+    assert_eq!(parse_entra_joined(&enterprise), Some(true));
     // A work account on a private PC joins nothing.
-    assert!(!parse_entra_joined(
-        &not_joined.replace("WorkplaceJoined : NO", "WorkplaceJoined : YES")
-    ));
+    assert_eq!(
+        parse_entra_joined(&not_joined.replace("WorkplaceJoined : NO", "WorkplaceJoined : YES")),
+        Some(false)
+    );
+    // Empty or malformed output yields None (unknown membership).
+    assert_eq!(parse_entra_joined(""), None);
+    assert_eq!(parse_entra_joined("Access is denied."), None);
+    assert_eq!(
+        parse_entra_joined(&not_joined.replace("AzureAdJoined : NO", "AzureAdJoined : UNKNOWN")),
+        None
+    );
 
-    let issues = wsus_scan_with("entra_no", Some("False"), Some(not_joined)).await;
+    let (issues, notes) =
+        wsus_scan_with("entra_no", Some("False"), Some(CmdOutput::ok(not_joined))).await;
     assert!(
         issues.iter().any(|i| i.id == "tweak_policy_wsus"),
         "{issues:?}"
     );
-    let issues = wsus_scan_with("entra_yes", Some("False"), Some(joined)).await;
+    assert!(
+        !notes.iter().any(|n| n == MEMBERSHIP_NOT_KNOWN),
+        "{notes:?}"
+    );
+
+    let (issues, notes) =
+        wsus_scan_with("entra_yes", Some("False"), Some(CmdOutput::ok(joined))).await;
     assert!(issues.is_empty(), "{issues:?}");
+    assert!(
+        !notes.iter().any(|n| n == MEMBERSHIP_NOT_KNOWN),
+        "{notes:?}"
+    );
+
+    // Failed dsregcmd or missing output -> policies left alone and MEMBERSHIP_NOT_KNOWN recorded.
+    for (tag, out) in [
+        ("entra_missing", None),
+        ("entra_failed", Some(CmdOutput::failed(5, "Access denied"))),
+        ("entra_empty", Some(CmdOutput::ok(""))),
+    ] {
+        let (issues, notes) = wsus_scan_with(tag, Some("False"), out).await;
+        assert!(issues.is_empty(), "{tag}: {issues:?}");
+        assert!(
+            notes.iter().any(|n| n == MEMBERSHIP_NOT_KNOWN),
+            "{tag}: expected MEMBERSHIP_NOT_KNOWN in {notes:?}"
+        );
+    }
 }
 
-async fn wsus_scan_with(name: &str, domain: Option<&str>, dsregcmd: Option<String>) -> Vec<Issue> {
+async fn wsus_scan_with(
+    name: &str,
+    domain: Option<&str>,
+    dsregcmd: Option<CmdOutput>,
+) -> (Vec<Issue>, Vec<String>) {
     let dir = sandbox(name);
     let mock = MockCommandRunner::new();
     if let Some(status) = dsregcmd {
-        mock.add_response("dsregcmd.exe", CmdOutput::ok(status));
+        mock.add_response("dsregcmd.exe", status);
     }
     if let Some(answer) = domain {
         mock.add_response("PartOfDomain", CmdOutput::ok(format!("{answer}\r\n")));
@@ -1202,7 +1263,9 @@ async fn wsus_scan_with(name: &str, domain: Option<&str>, dsregcmd: Option<Strin
     );
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-    module(mock, dir.path(), b"").scan(None).await.unwrap()
+    let m = module(mock, dir.path(), b"");
+    let issues = m.scan(None).await.unwrap();
+    (issues, m.not_checked())
 }
 
 #[tokio::test]
@@ -1256,6 +1319,90 @@ async fn a_policy_from_local_group_policy_is_not_deleted() {
         .unwrap_err();
     assert!(err.contains("local Group Policy"), "{err}");
     assert!(!mock.executed().iter().any(|c| c.contains("delete")));
+}
+
+#[tokio::test]
+async fn hkcu_tool_lock_in_user_registry_pol_is_not_deleted() {
+    let one = 1u32.to_le_bytes();
+    for (issue_id, reg_key, full_key, preg_subkey, value_name) in [
+        (
+            POLICY_DISABLE_TASKMGR_ID,
+            HKCU_SYSTEM_POLICY_KEY,
+            r"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+            "DisableTaskMgr",
+        ),
+        (
+            POLICY_DISABLE_REGEDIT_ID,
+            HKCU_SYSTEM_POLICY_KEY,
+            r"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+            "DisableRegistryTools",
+        ),
+        (
+            POLICY_DISABLE_CMD_ID,
+            HKCU_WINDOWS_SYSTEM_POLICY_KEY,
+            r"HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Windows\System",
+            r"Software\Policies\Microsoft\Windows\System",
+            "DisableCMD",
+        ),
+    ] {
+        let dir = sandbox(&format!("user_gpo_{value_name}"));
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            format!("query {reg_key}"),
+            reg_output(&format!(
+                "{full_key}\r\n    {value_name}    REG_DWORD    0x1"
+            )),
+        );
+        mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
+
+        let user_pol_path = dir.path().join("User_Registry.pol");
+        let pol = build_preg(&[(preg_subkey, value_name, 4, &one)]);
+        std::fs::write(&user_pol_path, pol).unwrap();
+
+        let m = module(mock.clone(), dir.path(), b"").with_user_policy_path(user_pol_path);
+        let err = m.fix(issue_id, None).await.unwrap_err();
+        assert!(
+            err.contains(value_name) && err.contains("local Group Policy"),
+            "{issue_id}: {err}"
+        );
+        assert!(
+            !mock.executed().iter().any(|c| c.contains("delete")),
+            "{issue_id}: must not delete HKCU policy managed by User\\Registry.pol"
+        );
+    }
+
+    // Cross-hive isolation: a policy present only in Machine\Registry.pol must
+    // NOT block deleting an HKCU-only registry value.
+    let dir = sandbox("user_gpo_cross_hive");
+    let mock = MockCommandRunner::new();
+    let full_key = r"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+    mock.add_response(
+        format!("query {HKCU_SYSTEM_POLICY_KEY}"),
+        reg_output(&format!(
+            "{full_key}\r\n    DisableTaskMgr    REG_DWORD    0x1"
+        )),
+    );
+    mock.add_response("reg.exe delete", CmdOutput::ok(""));
+    mock.add_response_after(
+        "delete",
+        format!("query {HKCU_SYSTEM_POLICY_KEY}"),
+        CmdOutput::with_output(1, "", "FEHLER"),
+    );
+    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
+    let machine_pol = build_preg(&[(
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+        "DisableTaskMgr",
+        4,
+        &one,
+    )]);
+    std::fs::write(dir.path().join("Registry.pol"), machine_pol).unwrap();
+    let msg = module(mock.clone(), dir.path(), b"")
+        .fix(POLICY_DISABLE_TASKMGR_ID, None)
+        .await
+        .unwrap();
+    assert!(msg.contains("DisableTaskMgr"), "{msg}");
 }
 
 /// The captured policy key with automatic updates switched off by policy
@@ -1319,6 +1466,10 @@ async fn policy_repair_backs_up_via_runner_and_aborts_fail_closed_on_backup_erro
         CmdOutput::ok(decode_output(WU_POLICY)),
     );
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "dsregcmd.exe",
+        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
+    );
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
     let mod_backup = backing_up(mock.clone(), dir.path());
@@ -1486,24 +1637,64 @@ async fn a_hosts_repair_that_cannot_write_says_the_file_is_unchanged() {
 }
 
 #[tokio::test]
-async fn a_read_only_hosts_file_is_not_replaced_and_no_temp_file_is_left() {
-    let dir = sandbox("hostsreadonly");
-    let module = module(MockCommandRunner::with_default_success(), dir.path(), HOSTS);
-    set_read_only(&dir.path().join("hosts"), true);
+async fn a_read_only_hosts_file_is_replaced_and_restores_readonly_on_rename_failure() {
+    // 1. Success path: FILE_ATTRIBUTE_READONLY is cleared before rename so
+    // repairing a read-only hosts file succeeds.
+    let dir = sandbox("hostsreadonly_ok");
+    let hosts_path = dir.path().join("hosts");
+    let m = module(MockCommandRunner::with_default_success(), dir.path(), HOSTS);
+    set_read_only(&hosts_path, true);
 
-    let err = module
-        .fix("tweak_hosts_blocks_windows", None)
-        .await
-        .unwrap_err();
-
-    assert!(err.contains("was not changed"), "{err}");
-    assert_eq!(std::fs::read(dir.path().join("hosts")).unwrap(), HOSTS);
+    let msg = m.fix("tweak_hosts_blocks_windows", None).await.unwrap();
+    assert!(msg.contains("Unblocked"), "{msg}");
+    let after = std::fs::read(&hosts_path).unwrap();
+    assert!(hosts_blocks(&String::from_utf8_lossy(&after)).is_empty());
     assert!(!dir.path().join("hosts.winmedic-tmp").exists());
-    // A read-only file cannot be removed with the sandbox: clear the flags first.
-    for entry in std::fs::read_dir(dir.path().join("backups")).unwrap() {
-        set_read_only(&entry.unwrap().path(), false);
+
+    // 2. Failure path: if rename still fails (e.g. file locked without
+    // FILE_SHARE_DELETE), the temp file is removed and FILE_ATTRIBUTE_READONLY
+    // is restored on the untouched hosts file.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let dir_fail = sandbox("hostsreadonly_fail");
+        let locked_path = dir_fail.path().join("hosts");
+        let m_fail = module(
+            MockCommandRunner::with_default_success(),
+            dir_fail.path(),
+            HOSTS,
+        );
+        set_read_only(&locked_path, true);
+
+        // Hold an open handle without FILE_SHARE_DELETE so SetFileAttributesW
+        // can clear/restore readonly while MoveFileExW fails with sharing violation.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked_path)
+            .unwrap();
+
+        let err = m_fail
+            .fix("tweak_hosts_blocks_windows", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("was not changed"), "{err}");
+        assert!(
+            std::fs::metadata(&locked_path)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "FILE_ATTRIBUTE_READONLY must be restored when rename fails"
+        );
+        assert_eq!(std::fs::read(&locked_path).unwrap(), HOSTS);
+        assert!(!dir_fail.path().join("hosts.winmedic-tmp").exists());
+
+        drop(_lock);
+        set_read_only(&locked_path, false);
     }
-    set_read_only(&dir.path().join("hosts"), false);
 }
 
 fn set_read_only(path: &Path, read_only: bool) {
@@ -1579,6 +1770,10 @@ async fn defender_scan(name: &str, status: String) -> Vec<Issue> {
     let dir = sandbox(name);
     let mock = MockCommandRunner::new();
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+    mock.add_response(
+        "dsregcmd.exe",
+        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
+    );
     mock.add_response(
         format!("query {DEFENDER_POLICY_KEY}"),
         CmdOutput::ok(defender_switched_off()),
