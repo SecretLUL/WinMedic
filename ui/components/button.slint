@@ -75,7 +75,7 @@ export component FluentButton inherits Rectangle {
         }
 
         key-pressed(event) => {
-            if (root.interactive && (event.text == Key.Return || event.text == " ")) {
+            if (root.interactive && !event.repeat && (event.text == Key.Return || event.text == " ")) {
                 root.clicked();
                 return accept;
             }
