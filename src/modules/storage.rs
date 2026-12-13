@@ -64,15 +64,37 @@ const ESP_GPT_TYPE: &str = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}";
 /// Standard GPT partition type GUID for a Windows Recovery Environment (WinRE)
 /// partition.
 const WINRE_GPT_TYPE: &str = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}";
+/// Raw WinRE GPT type GUID without braces, as expected by `diskpart`.
+const WINRE_GPT_TYPE_DISKPART: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+/// Recommended free headroom on a resized WinRE partition (double Microsoft's
+/// 250 MB minimum so future Windows feature updates do not immediately trip the
+/// warning again).
+const WINRE_RECOMMENDED_FREE_BYTES: u64 = 512 * 1024 * 1024;
+/// Trailing bytes reserved on a GPT disk for the backup GPT header and
+/// partition alignment when estimating unallocated space at the end of the disk.
+const GPT_TRAILING_OVERHEAD_BYTES: u64 = 2 * 1024 * 1024;
+/// Trailing unallocated space at or above this size is flagged as likely
+/// intentional SSD over-provisioning (e.g. Samsung Magician).
+const OVER_PROVISIONING_HINT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Maximum alignment gap between the OS partition and WinRE still considered
+/// contiguous for Microsoft's standard shrink-and-recreate procedure.
+const CONTIGUOUS_GAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Queries GPT ESP and WinRE partitions by their language-independent GPT
-/// partition type GUIDs and joins them against `Win32_Volume` by volume device
-/// path (`\\?\Volume{...}\`), which reports free space for unmounted system
-/// partitions including FAT32 ESPs even without a drive letter.
+/// Queries disks (`MSFT_Disk`), partitions (`MSFT_Partition`), and volumes
+/// (`Win32_Volume`) via language-independent numeric enums and GPT GUIDs.
 ///
-/// Output format per line:
-/// `disk_number|partition_number|gpt_type|partition_size|free_space|volume_capacity`
-const SPECIAL_PARTITIONS_SCRIPT: &str = "$vols = @{}; Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop | ForEach-Object { if ($_.DeviceID) { $vols[$_.DeviceID.TrimEnd('\\').ToLowerInvariant()] = $_ } }; Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Partition -ErrorAction Stop | Where-Object { $_.GptType -in @('{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}','{de94bba4-06d1-4d40-a16a-bfd50179d6ac}') } | ForEach-Object { $v = $null; foreach ($p in @($_.AccessPaths)) { if ($p) { $k = $p.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.DiskNumber, $_.PartitionNumber, $_.GptType, $_.Size, $(if ($v -and $null -ne $v.FreeSpace) { $v.FreeSpace } else { '' }), $(if ($v -and $null -ne $v.Capacity) { $v.Capacity } else { '' }) }";
+/// Joining `MSFT_Partition` against `Win32_Volume` by volume device path
+/// (`\\?\Volume{...}\`) reports free space for unmounted system partitions
+/// (including FAT32 ESPs and WinRE) without assigning a drive letter. When a
+/// WinRE partition has less than 250 MB free, the script also calls
+/// `GetSupportedSize` on drive-lettered partitions on that disk (best-effort,
+/// since `GetSupportedSize` requires elevation) so the advice can report
+/// whether the OS partition can actually be shrunk online.
+///
+/// Output format:
+/// - `DISK|disk_number|partition_style|disk_size`
+/// - `PART|disk_number|partition_number|offset|size|drive_letter|gpt_type|free_space|volume_capacity|max_shrink`
+const SPECIAL_PARTITIONS_SCRIPT: &str = "$vols = @{}; Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop | ForEach-Object { if ($_.DeviceID) { $vols[$_.DeviceID.TrimEnd('\\').ToLowerInvariant()] = $_ } }; $disks = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Disk -ErrorAction Stop); $parts = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Partition -ErrorAction Stop); $lowWinReDisks = @{}; foreach ($p in $parts) { if ($p.GptType -and $p.GptType.Equals('{de94bba4-06d1-4d40-a16a-bfd50179d6ac}', [System.StringComparison]::OrdinalIgnoreCase)) { $v = $null; foreach ($ap in @($p.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $isLow = if ($v -and $null -ne $v.FreeSpace) { [int64]$v.FreeSpace -lt 262144000 } else { [int64]$p.Size -gt 0 -and [int64]$p.Size -lt 262144000 }; if ($isLow) { $lowWinReDisks[$p.DiskNumber] = $true } } }; foreach ($d in $disks) { 'DISK|{0}|{1}|{2}' -f $d.Number, $d.PartitionStyle, $d.Size }; foreach ($p in $parts) { $v = $null; foreach ($ap in @($p.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $dl = if ($p.DriveLetter -and [int]$p.DriveLetter -gt 0) { [string]$p.DriveLetter } else { '' }; $shrink = ''; if ($lowWinReDisks.ContainsKey($p.DiskNumber) -and $dl -ne '') { try { $sr = Invoke-CimMethod -InputObject $p -MethodName GetSupportedSize -ErrorAction Stop; if ($null -ne $sr.SizeMin) { $avail = [int64]$p.Size - [int64]$sr.SizeMin; $shrink = if ($avail -gt 0) { $avail } else { 0 } } } catch {} }; 'PART|{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}' -f $p.DiskNumber, $p.PartitionNumber, $p.Offset, $p.Size, $dl, $p.GptType, $(if ($v -and $null -ne $v.FreeSpace) { $v.FreeSpace } else { '' }), $(if ($v -and $null -ne $v.Capacity) { $v.Capacity } else { '' }), $shrink }";
 
 /// Queries physical disk media and bus types via CIM numeric enums (`MediaType`
 /// 3=HDD, 4=SSD, 5=SCM; `BusType` 17=NVMe) so SSD detection never depends on
@@ -596,11 +618,15 @@ impl DiagnosticModule for StorageModule {
         )
         .await;
 
-        match self.special_partitions(&dbg).await {
-            Ok(partitions) => {
-                dbg.kv("special_partitions", partitions.len().to_string())
+        match self.partition_layout(&dbg).await {
+            Ok(layout) => {
+                dbg.kv("special_partitions", layout.special.len().to_string())
                     .await;
-                issues.extend(special_partition_findings(self.id(), &partitions));
+                issues.extend(special_partition_findings_with_layout(
+                    self.id(),
+                    &layout,
+                    &self.system_drive,
+                ));
             }
             Err(err) => {
                 self.not_checked.push(SPECIAL_PARTITIONS_NOT_CHECKED);
@@ -1112,7 +1138,7 @@ impl StorageModule {
             .ok_or_else(|| "Win32_LogicalDisk returned no drive space data".to_string())
     }
 
-    async fn special_partitions(&self, _dbg: &DebugTrace) -> Result<Vec<SpecialPartition>, String> {
+    async fn partition_layout(&self, _dbg: &DebugTrace) -> Result<PartitionLayout, String> {
         let out = self
             .runner
             .query_powershell(SPECIAL_PARTITIONS_SCRIPT, Duration::from_secs(20))
@@ -1124,7 +1150,7 @@ impl StorageModule {
                 out.stderr.lines().next().unwrap_or("").trim()
             ));
         }
-        Ok(parse_special_partitions(&out.stdout))
+        Ok(parse_partition_layout(&out.stdout))
     }
 
     async fn disk_media(&self, _dbg: &DebugTrace) -> Result<Vec<DiskMedia>, String> {
@@ -1273,6 +1299,37 @@ pub enum SpecialPartitionKind {
     WinRe,
 }
 
+/// Partition table style reported by `MSFT_Disk.PartitionStyle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskPartitionStyle {
+    Mbr,
+    Gpt,
+    Unknown(u32),
+}
+
+/// One disk record (`DISK|disk_number|partition_style|disk_size`) from
+/// [`SPECIAL_PARTITIONS_SCRIPT`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskLayoutDisk {
+    pub disk_number: u32,
+    pub partition_style: DiskPartitionStyle,
+    pub size_bytes: u64,
+}
+
+/// One partition record (`PART|...`) from [`SPECIAL_PARTITIONS_SCRIPT`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskPartitionEntry {
+    pub disk_number: u32,
+    pub partition_number: u32,
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+    pub drive_letter: Option<char>,
+    pub gpt_type: Option<String>,
+    pub free_bytes: Option<u64>,
+    pub volume_bytes: Option<u64>,
+    pub max_shrink_bytes: Option<u64>,
+}
+
 /// One GPT ESP or WinRE recovery partition from [`SPECIAL_PARTITIONS_SCRIPT`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecialPartition {
@@ -1284,46 +1341,458 @@ pub struct SpecialPartition {
     pub volume_bytes: Option<u64>,
 }
 
-/// Parses `disk|partition|gpt_type|partition_size|free_bytes|volume_capacity`.
-pub fn parse_special_partitions(output: &str) -> Vec<SpecialPartition> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.trim().splitn(6, '|').map(str::trim);
-            let disk_number = fields.next()?.parse::<u32>().ok()?;
-            let partition_number = fields.next()?.parse::<u32>().ok()?;
-            let gpt_type = fields.next()?;
-            let kind = if gpt_type.eq_ignore_ascii_case(ESP_GPT_TYPE) {
-                SpecialPartitionKind::Esp
-            } else if gpt_type.eq_ignore_ascii_case(WINRE_GPT_TYPE) {
-                SpecialPartitionKind::WinRe
-            } else {
-                return None;
+/// Full disk and partition layout parsed from [`SPECIAL_PARTITIONS_SCRIPT`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionLayout {
+    pub disks: Vec<DiskLayoutDisk>,
+    pub partitions: Vec<DiskPartitionEntry>,
+    pub special: Vec<SpecialPartition>,
+}
+
+fn special_kind_from_gpt_type(gpt_type: &str) -> Option<SpecialPartitionKind> {
+    if gpt_type.eq_ignore_ascii_case(ESP_GPT_TYPE) {
+        Some(SpecialPartitionKind::Esp)
+    } else if gpt_type.eq_ignore_ascii_case(WINRE_GPT_TYPE) {
+        Some(SpecialPartitionKind::WinRe)
+    } else {
+        None
+    }
+}
+
+fn parse_opt_u64(field: Option<&str>) -> Option<u64> {
+    field
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+/// Parses both the current tagged output (`DISK|...` and `PART|...`) of
+/// [`SPECIAL_PARTITIONS_SCRIPT`] and the legacy 6-field special-partition lines
+/// (`disk|partition|gpt_type|partition_size|free_bytes|volume_capacity`).
+pub fn parse_partition_layout(output: &str) -> PartitionLayout {
+    let mut layout = PartitionLayout::default();
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("DISK|") {
+            let mut fields = rest.splitn(3, '|').map(str::trim);
+            let (Some(disk_s), Some(style_s), Some(size_s)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
             };
-            let partition_bytes = fields.next()?.parse::<u64>().ok()?;
-            let free_bytes = fields
+            let (Ok(disk_number), Ok(style_num), Ok(size_bytes)) = (
+                disk_s.parse::<u32>(),
+                style_s.parse::<u32>(),
+                size_s.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            let partition_style = match style_num {
+                1 => DiskPartitionStyle::Mbr,
+                2 => DiskPartitionStyle::Gpt,
+                other => DiskPartitionStyle::Unknown(other),
+            };
+            layout.disks.push(DiskLayoutDisk {
+                disk_number,
+                partition_style,
+                size_bytes,
+            });
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("PART|") {
+            let mut fields = rest.splitn(9, '|').map(str::trim);
+            let (Some(disk_s), Some(part_s), Some(offset_s), Some(size_s)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let (Ok(disk_number), Ok(partition_number), Ok(offset_bytes), Ok(size_bytes)) = (
+                disk_s.parse::<u32>(),
+                part_s.parse::<u32>(),
+                offset_s.parse::<u64>(),
+                size_s.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            let drive_letter = fields
+                .next()
+                .and_then(|s| s.chars().next())
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase());
+            let gpt_type = fields
                 .next()
                 .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<u64>().ok());
-            let volume_bytes = fields
-                .next()
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<u64>().ok());
-            Some(SpecialPartition {
+                .map(ToOwned::to_owned);
+            let free_bytes = parse_opt_u64(fields.next());
+            let volume_bytes = parse_opt_u64(fields.next());
+            let max_shrink_bytes = parse_opt_u64(fields.next());
+
+            if let Some(kind) = gpt_type.as_deref().and_then(special_kind_from_gpt_type) {
+                layout.special.push(SpecialPartition {
+                    disk_number,
+                    partition_number,
+                    kind,
+                    partition_bytes: size_bytes,
+                    free_bytes,
+                    volume_bytes,
+                });
+            }
+
+            layout.partitions.push(DiskPartitionEntry {
                 disk_number,
                 partition_number,
-                kind,
-                partition_bytes,
+                offset_bytes,
+                size_bytes,
+                drive_letter,
+                gpt_type,
                 free_bytes,
                 volume_bytes,
-            })
+                max_shrink_bytes,
+            });
+            continue;
+        }
+
+        // Legacy 6-field special-partition format:
+        // `disk|partition|gpt_type|partition_size|free_bytes|volume_capacity`
+        let mut fields = line.splitn(6, '|').map(str::trim);
+        let Some(disk_number) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(partition_number) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(kind) = fields.next().and_then(special_kind_from_gpt_type) else {
+            continue;
+        };
+        let Some(partition_bytes) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let free_bytes = parse_opt_u64(fields.next());
+        let volume_bytes = parse_opt_u64(fields.next());
+        layout.special.push(SpecialPartition {
+            disk_number,
+            partition_number,
+            kind,
+            partition_bytes,
+            free_bytes,
+            volume_bytes,
+        });
+    }
+
+    layout
+}
+
+/// Parses ESP and WinRE partitions from [`SPECIAL_PARTITIONS_SCRIPT`] output.
+pub fn parse_special_partitions(output: &str) -> Vec<SpecialPartition> {
+    parse_partition_layout(output).special
+}
+
+/// Recommended target size in MiB for a resized WinRE partition: current used
+/// size (or current partition size when free space is unknown) plus 512 MiB of
+/// headroom, rounded up to a 512 MiB multiple (minimum 1024 MiB) and always at
+/// least 256 MiB larger than the existing partition.
+fn recommended_winre_target_mb(winre: &SpecialPartition) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let current_mb = winre.partition_bytes / MIB;
+    let total_bytes = winre.volume_bytes.unwrap_or(winre.partition_bytes);
+    let desired_bytes = match winre.free_bytes {
+        Some(free) => total_bytes
+            .saturating_sub(free)
+            .saturating_add(WINRE_RECOMMENDED_FREE_BYTES),
+        None => winre
+            .partition_bytes
+            .saturating_add(WINRE_RECOMMENDED_FREE_BYTES),
+    };
+    let desired_mb = desired_bytes.div_ceil(MIB);
+    let min_mb = desired_mb.max(current_mb.saturating_add(256)).max(1024);
+    min_mb.div_ceil(512) * 512
+}
+
+struct WinReTailoredGuidance {
+    layout_details: String,
+    recommended_fix: String,
+    fix_steps: Vec<String>,
+}
+
+fn system_drive_letter(system_drive: &str) -> Option<char> {
+    system_drive
+        .trim()
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+}
+
+fn is_mounted_shrinkable(part: &DiskPartitionEntry) -> bool {
+    part.drive_letter.is_some()
+        && part
+            .gpt_type
+            .as_deref()
+            .and_then(special_kind_from_gpt_type)
+            .is_none()
+}
+
+fn format_partition_label(part: &DiskPartitionEntry) -> String {
+    match part.drive_letter {
+        Some(letter) => format!("Partition {} ({letter}:)", part.partition_number),
+        None => format!("Partition {}", part.partition_number),
+    }
+}
+
+/// Builds layout-specific, copy-ready WinRE resize guidance when full disk and
+/// partition topology is available for a single low-space GPT WinRE partition.
+fn tailored_winre_guidance(
+    winre: &SpecialPartition,
+    layout: &PartitionLayout,
+    system_drive: &str,
+) -> Option<WinReTailoredGuidance> {
+    const MIB: u64 = 1024 * 1024;
+
+    let disk = layout
+        .disks
+        .iter()
+        .find(|d| d.disk_number == winre.disk_number);
+    if let Some(d) = disk
+        && d.partition_style != DiskPartitionStyle::Gpt
+    {
+        return None;
+    }
+
+    let mut disk_parts: Vec<&DiskPartitionEntry> = layout
+        .partitions
+        .iter()
+        .filter(|p| p.disk_number == winre.disk_number)
+        .collect();
+    if disk_parts.is_empty() {
+        return None;
+    }
+    disk_parts.sort_by_key(|p| p.offset_bytes);
+
+    let winre_idx = disk_parts
+        .iter()
+        .position(|p| p.partition_number == winre.partition_number)?;
+    let winre_entry = disk_parts[winre_idx];
+    let d = winre.disk_number;
+    let p = winre.partition_number;
+
+    let target_mb = recommended_winre_target_mb(winre);
+    let current_mb = winre.partition_bytes / MIB;
+    let extra_needed_mb = target_mb.saturating_sub(current_mb).max(250);
+
+    let winre_end = winre_entry
+        .offset_bytes
+        .saturating_add(winre_entry.size_bytes);
+    let is_last_partition = winre_idx + 1 == disk_parts.len();
+    let unalloc_after_bytes = if let Some(next_part) = disk_parts.get(winre_idx + 1) {
+        next_part.offset_bytes.saturating_sub(winre_end)
+    } else if let Some(disk_info) = disk {
+        disk_info
+            .size_bytes
+            .saturating_sub(winre_end)
+            .saturating_sub(GPT_TRAILING_OVERHEAD_BYTES)
+    } else {
+        0
+    };
+    let unalloc_after_mb = unalloc_after_bytes / MIB;
+
+    let prev = winre_idx
+        .checked_sub(1)
+        .and_then(|i| disk_parts.get(i))
+        .copied();
+    let gap_before_bytes = prev
+        .map(|pr| {
+            let prev_end = pr.offset_bytes.saturating_add(pr.size_bytes);
+            winre_entry.offset_bytes.saturating_sub(prev_end)
         })
-        .collect()
+        .unwrap_or(0);
+    let contiguous_prev_shrinkable =
+        prev.filter(|pr| gap_before_bytes <= CONTIGUOUS_GAP_MAX_BYTES && is_mounted_shrinkable(pr));
+
+    let os_letter = system_drive_letter(system_drive);
+    let backup_step =
+        "Back up important data (and save your BitLocker recovery key if enabled) before modifying disk partitions"
+            .to_string();
+    let disable_step = format!(
+        "Open an elevated Command Prompt, run 'reagentc /info' to confirm WinRE points to harddisk{d}\\partition{p}, then run 'reagentc /disable' and verify C:\\Windows\\System32\\Recovery\\winre.wim exists before deleting the partition"
+    );
+    let enable_step = format!(
+        "Run 'reagentc /enable' and 'reagentc /info' to verify WinRE is enabled on harddisk{d}\\partition{p}, then retry Windows Update"
+    );
+
+    // Case 1: Enough unallocated space already sits immediately after WinRE.
+    if unalloc_after_mb >= extra_needed_mb {
+        let unalloc_str = format_bytes(unalloc_after_bytes);
+        let mut layout_details = format!(
+            "Layout: Disk {d} (GPT) already has {unalloc_str} of unallocated space directly after Partition {p} — enough to recreate Partition {p} at {target_mb} MB without shrinking the OS partition."
+        );
+        if is_last_partition && unalloc_after_bytes >= OVER_PROVISIONING_HINT_BYTES {
+            layout_details.push_str(
+                "\nNote: Large unallocated space at the end of an SSD is often intentional over-provisioning (for example Samsung Magician).",
+            );
+        }
+
+        let mut fix_steps = vec![backup_step, disable_step];
+        if unalloc_after_mb > extra_needed_mb.saturating_add(256) {
+            let keep_unalloc_hint = match contiguous_prev_shrinkable {
+                Some(pr) => format!(
+                    " To leave that unallocated space untouched, shrink {} by {extra_needed_mb} MB before deleting Partition {p}.",
+                    format_partition_label(pr)
+                ),
+                None => String::new(),
+            };
+            fix_steps.push(format!(
+                "Important: keep 'size={target_mb}' in diskpart — omitting 'size=' would consume all {unalloc_str} of unallocated space after Partition {p}.{keep_unalloc_hint}"
+            ));
+        }
+        fix_steps.push(format!(
+            "Run 'diskpart', then: select disk {d} -> select partition {p} -> delete partition override -> create partition primary size={target_mb} id={WINRE_GPT_TYPE_DISKPART} -> gpt attributes=0x8000000000000001 -> format quick fs=ntfs label=\"Windows RE tools\" -> exit"
+        ));
+        fix_steps.push(enable_step);
+
+        return Some(WinReTailoredGuidance {
+            layout_details,
+            recommended_fix: format!(
+                "Recreate Disk {d} Partition {p} at {target_mb} MB using existing unallocated space after it (with explicit size={target_mb}), then retry Windows Update"
+            ),
+            fix_steps,
+        });
+    }
+
+    // Case 2: Standard GPT layout — mounted Windows partition sits directly
+    // before WinRE.
+    if let Some(pr) = contiguous_prev_shrinkable {
+        let prev_label = format_partition_label(pr);
+        let shrink_mb = extra_needed_mb;
+
+        if let Some(max_shrink) = pr.max_shrink_bytes
+            && max_shrink < shrink_mb.saturating_mul(MIB)
+        {
+            let max_shrink_str = format_bytes(max_shrink);
+            let layout_details = format!(
+                "Layout: Disk {d} (GPT), Partition {p} immediately follows {prev_label} (recommended target WinRE size: {target_mb} MB, shrink needed: {shrink_mb} MB).\nShrink check: {prev_label} currently allows shrinking by only {max_shrink_str} — usually because unmovable files (pagefile.sys, hiberfil.sys, or System Restore shadow copies) sit near the end of the volume or free space is low."
+            );
+            return Some(WinReTailoredGuidance {
+                layout_details,
+                recommended_fix: format!(
+                    "Free shrinkable space at the end of Disk {d} {prev_label}, then resize WinRE Partition {p} to {target_mb} MB"
+                ),
+                fix_steps: vec![
+                    backup_step,
+                    format!(
+                        "{prev_label} currently reports only {max_shrink_str} shrinkable ({shrink_mb} MB needed): free disk space and, if needed, temporarily disable hibernation ('powercfg /h off') or clear old shadow copies so Windows can shrink {prev_label}"
+                    ),
+                    format!(
+                        "Once {prev_label} can shrink by at least {shrink_mb} MB, run Microsoft's WinRE resize steps (reagentc /disable, verify C:\\Windows\\System32\\Recovery\\winre.wim, shrink Partition {} by {shrink_mb} MB, recreate Partition {p} with size={target_mb}, then reagentc /enable)",
+                        pr.partition_number
+                    ),
+                    "If Windows still cannot shrink the partition online, resize the partitions with a trusted offline partition tool after a full backup".to_string(),
+                ],
+            });
+        }
+
+        let mut layout_details = format!(
+            "Layout: Disk {d} (GPT), Partition {p} immediately follows {prev_label}. Recommended target WinRE size: {target_mb} MB (shrink Partition {} by {shrink_mb} MB).",
+            pr.partition_number
+        );
+        if let Some(max_shrink) = pr.max_shrink_bytes {
+            layout_details.push_str(&format!(
+                "\nShrink check: {prev_label} can currently be shrunk by up to {}.",
+                format_bytes(max_shrink)
+            ));
+        }
+
+        return Some(WinReTailoredGuidance {
+            layout_details,
+            recommended_fix: format!(
+                "Shrink Disk {d} {prev_label} by {shrink_mb} MB and recreate WinRE Partition {p} at {target_mb} MB, then retry Windows Update"
+            ),
+            fix_steps: vec![
+                backup_step,
+                disable_step,
+                format!(
+                    "Run 'diskpart', then: select disk {d} -> select partition {} -> shrink desired={shrink_mb} minimum={shrink_mb} -> select partition {p} -> delete partition override -> create partition primary size={target_mb} id={WINRE_GPT_TYPE_DISKPART} -> gpt attributes=0x8000000000000001 -> format quick fs=ntfs label=\"Windows RE tools\" -> exit",
+                    pr.partition_number
+                ),
+                enable_step,
+            ],
+        });
+    }
+
+    // Case 3: Non-standard layout — WinRE is not immediately after a shrinkable
+    // Windows partition (for example, it sits before C:, after MSR/ESP, after a
+    // non-Windows partition, or behind a large gap).
+    let os_after = os_letter.and_then(|letter| {
+        disk_parts[winre_idx + 1..]
+            .iter()
+            .find(|part| part.drive_letter == Some(letter))
+            .copied()
+    });
+    let reason = if let Some(os_part) = os_after {
+        format!(
+            "WinRE Partition {p} sits before OS {} on Disk {d}, not after it",
+            format_partition_label(os_part)
+        )
+    } else if let Some(pr) = prev {
+        if gap_before_bytes > CONTIGUOUS_GAP_MAX_BYTES {
+            format!(
+                "{} of unallocated space sits between {} and WinRE Partition {p} on Disk {d}",
+                format_bytes(gap_before_bytes),
+                format_partition_label(pr)
+            )
+        } else {
+            format!(
+                "{} immediately before WinRE Partition {p} on Disk {d} is not a mounted Windows volume",
+                format_partition_label(pr)
+            )
+        }
+    } else {
+        format!(
+            "WinRE Partition {p} is the first partition on Disk {d}, so there is no preceding OS partition to shrink"
+        )
+    };
+
+    Some(WinReTailoredGuidance {
+        layout_details: format!(
+            "Layout: {reason}. Microsoft's standard diskpart shrink-and-recreate procedure (KB5028997) does not apply directly here. Recommended target WinRE size: {target_mb} MB."
+        ),
+        recommended_fix: format!(
+            "Back up data and expand or relocate Disk {d} WinRE Partition {p} to at least {target_mb} MB with a partition tool"
+        ),
+        fix_steps: vec![
+            backup_step,
+            format!("Do not run Microsoft's standard KB5028997 shrink steps blindly: {reason}"),
+            format!(
+                "After a full backup, use a trusted partition tool to expand Partition {p} to at least {target_mb} MB, or create a new {target_mb} MB GPT recovery partition at the end of Disk {d} and re-register WinRE with 'reagentc /disable' and 'reagentc /enable'"
+            ),
+            "Retry Windows Update after confirming at least 250 MB free on the recovery partition"
+                .to_string(),
+        ],
+    })
 }
 
 /// Advice-only findings for full EFI System Partitions (< 15 MB free) and
 /// full or undersized WinRE recovery partitions (< 250 MB free).
 pub fn special_partition_findings(module_id: &str, partitions: &[SpecialPartition]) -> Vec<Issue> {
+    let layout = PartitionLayout {
+        special: partitions.to_vec(),
+        ..Default::default()
+    };
+    special_partition_findings_with_layout(module_id, &layout, "C:")
+}
+
+/// Layout-aware variant of [`special_partition_findings`] that generates
+/// disk- and partition-specific WinRE resize guidance when full partition
+/// topology is available.
+pub fn special_partition_findings_with_layout(
+    module_id: &str,
+    layout: &PartitionLayout,
+    system_drive: &str,
+) -> Vec<Issue> {
+    let partitions = &layout.special;
     let mut issues = Vec::new();
 
     let low_esp: Vec<(&SpecialPartition, u64)> = partitions
@@ -1435,6 +1904,38 @@ pub fn special_partition_findings(module_id: &str, partitions: &[SpecialPartitio
             })
             .collect::<Vec<_>>()
             .join("\n");
+
+        let tailored = if low_winre.len() == 1 {
+            tailored_winre_guidance(low_winre[0], layout, system_drive)
+        } else {
+            None
+        };
+
+        let (technical_details, recommended_fix, fix_steps) = match tailored {
+            Some(g) => (
+                format!(
+                    "{details}\nMinimum required free space: {}\n{}",
+                    format_bytes(WINRE_MIN_FREE_BYTES),
+                    g.layout_details,
+                ),
+                g.recommended_fix,
+                g.fix_steps,
+            ),
+            None => (
+                format!(
+                    "{details}\nMinimum required free space: {}",
+                    format_bytes(WINRE_MIN_FREE_BYTES),
+                ),
+                "Expand the WinRE recovery partition so at least 250 MB is free, then retry Windows Update"
+                    .to_string(),
+                vec![
+                    "Back up important data before modifying disk partitions".to_string(),
+                    "Follow Microsoft's WinRE resize procedure (reagentc /disable, shrink the OS partition by at least 250 MB, recreate the recovery partition, then reagentc /enable)".to_string(),
+                    "Retry Windows Update after confirming at least 250 MB free on the recovery partition".to_string(),
+                ],
+            ),
+        };
+
         issues.push(
             Issue::new(
                 "storage_winre_low_space",
@@ -1444,16 +1945,9 @@ pub fn special_partition_findings(module_id: &str, partitions: &[SpecialPartitio
                 Severity::Warning,
                 RiskScore::Low,
                 "Microsoft requires at least 250 MB of free space in the Windows Recovery Environment (WinRE) partition to install WinRE security updates and Windows upgrades. An undersized or full recovery partition is a classic cause of Windows Update errors 0x80070643, 0xc1900104, and 0x800f0922.",
-                format!(
-                    "{details}\nMinimum required free space: {}",
-                    format_bytes(WINRE_MIN_FREE_BYTES),
-                ),
-                "Expand the WinRE recovery partition so at least 250 MB is free, then retry Windows Update",
-                vec![
-                    "Back up important data before modifying disk partitions".to_string(),
-                    "Follow Microsoft's WinRE resize procedure (reagentc /disable, shrink the OS partition by at least 250 MB, recreate the recovery partition, then reagentc /enable)".to_string(),
-                    "Retry Windows Update after confirming at least 250 MB free on the recovery partition".to_string(),
-                ],
+                technical_details,
+                recommended_fix,
+                fix_steps,
             )
             .with_advice_only(),
         );
