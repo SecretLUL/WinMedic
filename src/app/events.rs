@@ -726,7 +726,9 @@ impl App {
                             };
                             // A run in flight keeps the window open until it
                             // ends; see `restart_into_update_when_idle`.
-                            let restart = if self.is_busy() {
+                            let restart = if self.quit_when_repairs_end {
+                                "Closing WinMedic as requested."
+                            } else if self.is_busy() {
                                 "WinMedic restarts when the current run is finished."
                             } else {
                                 "Restarting..."
@@ -747,7 +749,9 @@ impl App {
                                 }
                             }
                             self.status_message = Some(message);
-                            self.update.restart_into = Some(installed.installed);
+                            if !self.quit_when_repairs_end {
+                                self.update.restart_into = Some(installed.installed);
+                            }
                         }
                         Err(err) => {
                             self.safety.audit_logger.log(
