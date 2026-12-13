@@ -381,10 +381,16 @@ line.
 - **What it fixes:**
   - `pnputil /restart-device` for a stopped device, `pnputil /scan-devices` for
     a missing driver. Both read the device's state back, since pnputil exits 0
-    even when it was refused. Before Windows 10 2004 pnputil has neither switch,
-    and the findings point to Device Manager instead. A blocked or unsigned
-    driver, a switched-off driver service and a device waiting for Windows to
-    restart are advice: restarting the device cannot clear them.
+    even when it was refused, and a failed attempt unticks itself so subsequent
+    runs (and Easy mode) do not keep looping on the same device without a
+    driver or hardware change. When the Windows Update policy
+    `ExcludeWUDriversInQualityUpdate = 1` keeps drivers out of Windows Update,
+    missing-driver findings become advice pointing to the manufacturer and
+    policy instead of offering `pnputil /scan-devices`. Before Windows 10 2004
+    pnputil has neither switch, and the findings point to Device Manager
+    instead. A blocked or unsigned driver, a switched-off driver service and a
+    device waiting for Windows to restart are advice: restarting the device
+    cannot clear them.
   - A graphics card's OpenGL entry is pointed at the file of the same name
     beside its Direct3D driver (`UserModeDriverName`), its own driver package,
     after a backup of the entry, and read back with a check that the file is

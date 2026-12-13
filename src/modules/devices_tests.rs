@@ -200,6 +200,79 @@ async fn a_policy_that_keeps_drivers_out_of_windows_update_is_named() {
         "{}",
         hint.technical_details
     );
+    // Missing-driver findings become advice-only while the policy blocks
+    // Windows Update driver delivery (#369).
+    let no_drivers: Vec<&Issue> = issues
+        .iter()
+        .filter(|i| i.id.starts_with(NO_DRIVER_ID))
+        .collect();
+    assert_eq!(no_drivers.len(), 2);
+    for issue in no_drivers {
+        assert!(issue.advice_only && !issue.is_selected && !issue.will_repair());
+        assert_eq!(issue.pace, None);
+        assert_eq!(issue.benefit, None);
+        assert!(
+            issue.fix_steps.iter().all(|s| !s.contains("pnputil")),
+            "{:?}",
+            issue.fix_steps
+        );
+        assert!(
+            issue
+                .fix_steps
+                .iter()
+                .any(|s| s.contains("manufacturer's website")),
+            "{:?}",
+            issue.fix_steps
+        );
+    }
+}
+
+#[tokio::test]
+async fn policy_keeps_stopped_device_repairable_while_missing_driver_is_advice() {
+    let (issues, _) =
+        scan_with_policy(brio_reporting(43), CmdOutput::ok(decode_output(WU_POLICY))).await;
+    let stopped = issues
+        .iter()
+        .find(|i| i.id == brio_id(43))
+        .expect("stopped Brio finding");
+    assert!(stopped.is_selected && !stopped.advice_only && stopped.will_repair());
+    assert!(stopped.deselect_on_failure);
+
+    let amd = issues
+        .iter()
+        .find(|i| i.id.starts_with(NO_DRIVER_ID))
+        .expect("missing-driver AMD finding");
+    assert!(amd.advice_only && !amd.is_selected && !amd.will_repair());
+}
+
+#[tokio::test]
+async fn failed_device_repairs_deselect_and_stay_unticked_across_rescan() {
+    let mut issues = scan(brio_reporting(43)).await;
+    let brio_pos = issues.iter().position(|i| i.id == brio_id(43)).unwrap();
+    let amd_pos = issues
+        .iter()
+        .position(|i| i.id.starts_with(NO_DRIVER_ID))
+        .unwrap();
+
+    // User ticks the missing-driver finding manually; stopped device starts ticked.
+    issues[amd_pos].is_selected = true;
+    assert!(issues[brio_pos].will_repair());
+    assert!(issues[amd_pos].will_repair());
+
+    issues[brio_pos].record_repair(&Err("still reports problem code 43".to_string()));
+    issues[amd_pos].record_repair(&Err("Windows looked again and has no driver".to_string()));
+
+    assert!(!issues[brio_pos].is_selected && !issues[brio_pos].will_repair());
+    assert!(!issues[amd_pos].is_selected && !issues[amd_pos].will_repair());
+
+    // Rescanning carries the unticked state and error message forward.
+    let mut fresh = scan(brio_reporting(43)).await;
+    crate::app::state::carry_over(&mut fresh, &issues);
+    for id in [issues[brio_pos].id.as_str(), issues[amd_pos].id.as_str()] {
+        let item = fresh.iter().find(|i| i.id == id).unwrap();
+        assert!(!item.is_selected && !item.will_repair(), "{id}");
+        assert!(item.fix_error.is_some(), "{id}");
+    }
 }
 
 #[tokio::test]
