@@ -95,14 +95,20 @@ jobs:
             exit 0
           }
 
+          if ($env:TAG -notmatch '^[vV]?\d+\.\d+\.\d+$') {
+            throw "Invalid release tag '$env:TAG'. Expected a SemVer release tag like v1.0.0 or 1.0.0."
+          }
+
+          $normalizedTag = "v$($env:TAG -replace '^[vV]', '')"
+
           # Red rather than skipped, on purpose. A release that quietly did not
           # reach WinGet is the failure mode worth noticing; the release itself
           # is finished and correct by the time this workflow runs, so nothing
           # is lost by saying so loudly.
           if (-not $env:WINGET_TOKEN) {
-            Write-Host "::error::No WINGET_TOKEN secret is set, so $env:TAG cannot be submitted to WinGet. See docs/RELEASING.md."
+            Write-Host "::error::No WINGET_TOKEN secret is set, so $normalizedTag cannot be submitted to WinGet. See docs/RELEASING.md."
             Add-Summary @(
-              "### ``$env:TAG`` was not submitted to WinGet"
+              "### ``$normalizedTag`` was not submitted to WinGet"
               ''
               'The release shipped correctly — this is only the WinGet submission, and it needs one-time setup that has not been done:'
               ''
@@ -110,11 +116,12 @@ jobs:
               '2. Create a **classic** personal access token with the `public_repo` and `workflow` scopes.'
               '3. Save it as the repository secret `WINGET_TOKEN`.'
               ''
-              'Then re-run this workflow from the Actions tab with the tag `' + $env:TAG + '`. `docs/RELEASING.md` has the rest.'
+              'Then re-run this workflow from the Actions tab with the tag `' + $normalizedTag + '`. `docs/RELEASING.md` has the rest.'
             )
             exit 1
           }
 
+          "tag=$normalizedTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "publish=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       # komac itself, not WinGet Releaser, the action that wraps it. The action
@@ -164,6 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${TAG#[vV]}"
+          tag="v$version"
           fork="${REPO%%/*}/winget-pkgs"
           synced=true
           if [ "${REHEARSAL:-false}" = "true" ]; then
@@ -202,11 +210,11 @@ jobs:
           # from the version already in winget-pkgs.
           if ! komac update SecretLUL.WinMedic \
             --version "$version" \
-            --urls "https://github.com/$REPO/releases/download/$TAG/winmedic-$TAG.exe" \
-            --release-notes-url "https://github.com/$REPO/releases/tag/$TAG" \
+            --urls "https://github.com/$REPO/releases/download/$tag/winmedic-$tag.exe" \
+            --release-notes-url "https://github.com/$REPO/releases/tag/$tag" \
             "$mode"; then
             if [ "$synced" != "true" ]; then
-              echo "::error::$TAG was not submitted to WinGet, most likely because $fork is behind microsoft/winget-pkgs. Bring it up to date (gh repo sync $fork --branch master, or \"Sync fork\" on its page), then re-run this job."
+              echo "::error::$tag was not submitted to WinGet, most likely because $fork is behind microsoft/winget-pkgs. Bring it up to date (gh repo sync $fork --branch master, or \"Sync fork\" on its page), then re-run this job."
             fi
             exit 1
           fi
@@ -215,7 +223,7 @@ jobs:
         if: steps.gate.outputs.publish == 'true' && !inputs.dry_run
         shell: pwsh
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.gate.outputs.tag }}
         run: |
           # The submission is a pull request against someone else's repository:
           # it still has to pass their validation and be reviewed, so "submitted"
