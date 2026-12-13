@@ -100,20 +100,23 @@ export component FluentSwitch inherits Rectangle {
     in property <string> accessible-name: "";
     in property <bool> enabled: true;
     in property <bool> in-modal: false;
+    in property <bool> caution: false;
 
     callback toggled(bool);
 
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
+    private property <color> active-color: root.caution ? Theme.amber : Theme.accent;
+    private property <color> active-hover: root.caution ? Theme.amber : Theme.accent-hover;
 
     width: 40px;
     height: 22px;
     border-radius: 11px;
     border-width: focus.has-focus && root.interactive ? 2px : (root.checked ? 0px : 1px);
     border-color: focus.has-focus && root.interactive
-        ? Theme.accent
-        : (touch.has-hover && root.interactive ? Theme.accent : Theme.muted);
+        ? root.active-color
+        : (touch.has-hover && root.interactive ? root.active-color : Theme.muted);
     background: root.checked
-        ? (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
+        ? (touch.has-hover && root.interactive ? root.active-hover : root.active-color)
         : (touch.has-hover && root.interactive ? Theme.hover : Theme.subtle);
     opacity: root.enabled ? 1.0 : 0.45;
 
