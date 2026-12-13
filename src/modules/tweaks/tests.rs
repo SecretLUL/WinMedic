@@ -519,6 +519,102 @@ async fn a_service_is_not_started_when_services_may_not_be_and_says_so() {
     assert!(!mock.executed().iter().any(|c| c.starts_with("net.exe")));
 }
 
+#[tokio::test]
+async fn fix_service_rejects_unverified_or_errored_start_type_readback() {
+    let dir = sandbox("svcfix_verify");
+    for (label, qc_out, expected_substr) in [
+        (
+            "still disabled",
+            CmdOutput::ok(sc_qc_output("Dhcp", 4)),
+            "still disabled",
+        ),
+        (
+            "access denied",
+            CmdOutput::with_output(5, "[SC] OpenService FAILED 5: Access is denied.", ""),
+            "Some(5)",
+        ),
+        (
+            "rpc unavailable",
+            CmdOutput::failed(1722, "RPC server unavailable"),
+            "Some(1722)",
+        ),
+        (
+            "missing start_type on exit 0",
+            CmdOutput::ok("SERVICE_NAME: Dhcp\r\n"),
+            "no START_TYPE",
+        ),
+        (
+            "service disappeared (1060)",
+            CmdOutput::failed(service::ERROR_SERVICE_DOES_NOT_EXIST, "not installed"),
+            "could not be verified",
+        ),
+    ] {
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "config Dhcp",
+            CmdOutput::ok("[SC] ChangeServiceConfig ERFOLG"),
+        );
+        mock.add_response("qc Dhcp", qc_out);
+        let err = module(mock.clone(), dir.path(), b"")
+            .fix("tweak_svc_dhcp", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains(expected_substr),
+            "case '{label}': expected '{expected_substr}' in '{err}'"
+        );
+        assert!(
+            !mock.executed().iter().any(|c| c.starts_with("net.exe")),
+            "case '{label}' must not attempt net start on unverified config"
+        );
+    }
+}
+
+#[tokio::test]
+async fn service_scan_flags_access_denied_as_not_checked_but_ignores_1060() {
+    // Exit 5 (Access Denied) on a core service -> CORE_SERVICES_NOT_CHECKED.
+    let dir_denied = sandbox("svc_denied");
+    let mock_denied = MockCommandRunner::new();
+    services_listed(&mock_denied);
+    mock_denied.add_response(
+        "qc Dhcp",
+        CmdOutput::with_output(5, "[SC] OpenService FAILED 5: Access is denied.", ""),
+    );
+    healthy(&mock_denied);
+    let m_denied = module(mock_denied, dir_denied.path(), b"");
+    let issues = m_denied.scan(None).await.unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert!(
+        m_denied
+            .not_checked()
+            .iter()
+            .any(|n| n == CORE_SERVICES_NOT_CHECKED),
+        "{:?}",
+        m_denied.not_checked()
+    );
+
+    // Exit 1060 (not installed) -> cleanly ignored, NOT reported as unreadable.
+    let dir_1060 = sandbox("svc_1060");
+    let mock_1060 = MockCommandRunner::new();
+    services_listed(&mock_1060);
+    mock_1060.add_response(
+        "qc WSearch",
+        CmdOutput::failed(service::ERROR_SERVICE_DOES_NOT_EXIST, "not installed"),
+    );
+    healthy(&mock_1060);
+    let m_1060 = module(mock_1060, dir_1060.path(), b"");
+    let issues = m_1060.scan(None).await.unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+    assert!(
+        !m_1060
+            .not_checked()
+            .iter()
+            .any(|n| n == CORE_SERVICES_NOT_CHECKED),
+        "{:?}",
+        m_1060.not_checked()
+    );
+}
+
 /// Elevated, `OpenService` with `SERVICE_CHANGE_CONFIG` was refused for
 /// these six on Windows 11 Pro 25H2 (26200) and granted for the other
 /// 18 (#184).
