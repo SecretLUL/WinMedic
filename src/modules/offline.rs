@@ -1666,10 +1666,9 @@ mod tests {
                 .push(format!("{program} {}", args.join(" ")));
             if program == "sfc.exe"
                 && let Some(log_arg) = args.iter().find_map(|a| a.strip_prefix("/OFFLOGFILE="))
+                && !self.sfc_log_bytes.is_empty()
             {
-                if !self.sfc_log_bytes.is_empty() {
-                    std::fs::write(log_arg, &self.sfc_log_bytes).unwrap();
-                }
+                std::fs::write(log_arg, &self.sfc_log_bytes).unwrap();
             }
             Ok(CmdOutput::ok("The operation completed successfully."))
         }
