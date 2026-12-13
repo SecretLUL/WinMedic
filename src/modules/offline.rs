@@ -1168,7 +1168,9 @@ pub fn is_valid_winlogon_shell(shell_value: &str) -> bool {
     lower == "explorer.exe"
         || lower == r"%systemroot%\explorer.exe"
         || lower == r"%windir%\explorer.exe"
-        || (lower.ends_with(r"\windows\explorer.exe") && !lower.contains(' '))
+        || (lower.len() == r"c:\windows\explorer.exe".len()
+            && lower.as_bytes()[0].is_ascii_alphabetic()
+            && &lower[1..] == r":\windows\explorer.exe")
 }
 
 /// Detect `.bak` profile entries or `Users\TEMP*` profile redirects in a parsed
@@ -1478,13 +1480,26 @@ mod tests {
     fn winlogon_shell_and_bak_profile_parsers_avoid_false_positives() {
         assert!(is_valid_winlogon_shell("explorer.exe"));
         assert!(is_valid_winlogon_shell("  Explorer.EXE  "));
+        assert!(is_valid_winlogon_shell("\"explorer.exe\""));
         assert!(is_valid_winlogon_shell(r"%SystemRoot%\explorer.exe"));
+        assert!(is_valid_winlogon_shell(r"%windir%\explorer.exe"));
         assert!(is_valid_winlogon_shell(r"C:\Windows\explorer.exe"));
+        assert!(is_valid_winlogon_shell(r"D:\WINDOWS\Explorer.exe"));
+        assert!(is_valid_winlogon_shell("\"C:\\Windows\\explorer.exe\""));
 
         assert!(!is_valid_winlogon_shell(""));
         assert!(!is_valid_winlogon_shell("cmd.exe"));
         assert!(!is_valid_winlogon_shell("explorer.exe, malware.exe"));
         assert!(!is_valid_winlogon_shell(r"C:\Temp\evil.exe"));
+        assert!(!is_valid_winlogon_shell(
+            r"C:\ProgramData\Windows\explorer.exe"
+        ));
+        assert!(!is_valid_winlogon_shell(
+            r"\\attacker.example\share\windows\explorer.exe"
+        ));
+        assert!(!is_valid_winlogon_shell(r"1:\windows\explorer.exe"));
+        assert!(!is_valid_winlogon_shell(r"\windows\explorer.exe"));
+        assert!(!is_valid_winlogon_shell(r":\windows\explorer.exe"));
 
         let clean = registry::parse_reg_query(
             "HKEY_LOCAL_MACHINE\\WinMedicOffline_1_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1001\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\Alice\r\n",
