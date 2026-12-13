@@ -428,9 +428,17 @@ impl AppConfig {
         // such a file was moved aside as corrupt.
         serde_json::from_str::<Self>(data.strip_prefix('\u{feff}').unwrap_or(&data))
             .map(|mut cfg| {
-                cfg.temp_clean_threshold_mb = cfg.temp_clean_threshold_mb.clamp(100, 100_000);
-                cfg.max_event_log_hours = cfg.max_event_log_hours.clamp(1, 720);
-                cfg.helper_frequency_hours = cfg.helper_frequency_hours.clamp(1, 720);
+                cfg.temp_clean_threshold_mb = cfg.temp_clean_threshold_mb.clamp(
+                    Self::TEMP_CLEAN_THRESHOLD_MIN_MB,
+                    Self::TEMP_CLEAN_THRESHOLD_MAX_MB,
+                );
+                cfg.max_event_log_hours = cfg
+                    .max_event_log_hours
+                    .clamp(Self::MAX_EVENT_LOG_HOURS_MIN, Self::MAX_EVENT_LOG_HOURS_MAX);
+                cfg.helper_frequency_hours = cfg.helper_frequency_hours.clamp(
+                    Self::HELPER_FREQUENCY_HOURS_MIN,
+                    Self::HELPER_FREQUENCY_HOURS_MAX,
+                );
                 Some(cfg)
             })
             .map_err(|e| format!("{} is malformed: {}", CONFIG_FILE_NAME, e))
@@ -450,6 +458,15 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self)?;
         crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
     }
+
+    /// Single-source-of-truth numeric bounds shared between config load/adjust
+    /// clamps and the GUI `SettingInput` validator.
+    pub const TEMP_CLEAN_THRESHOLD_MIN_MB: u64 = 100;
+    pub const TEMP_CLEAN_THRESHOLD_MAX_MB: u64 = 100_000;
+    pub const MAX_EVENT_LOG_HOURS_MIN: u32 = 1;
+    pub const MAX_EVENT_LOG_HOURS_MAX: u32 = 720;
+    pub const HELPER_FREQUENCY_HOURS_MIN: u32 = 1;
+    pub const HELPER_FREQUENCY_HOURS_MAX: u32 = 720;
 
     /// Number of editable settings exposed in the settings tab.
     pub const SETTING_COUNT: usize = SettingId::ALL.len();
@@ -572,9 +589,11 @@ impl AppConfig {
                 let new = if increase {
                     self.temp_clean_threshold_mb
                         .saturating_add(100)
-                        .min(100_000)
+                        .min(Self::TEMP_CLEAN_THRESHOLD_MAX_MB)
                 } else {
-                    self.temp_clean_threshold_mb.saturating_sub(100).max(100)
+                    self.temp_clean_threshold_mb
+                        .saturating_sub(100)
+                        .max(Self::TEMP_CLEAN_THRESHOLD_MIN_MB)
                 };
                 let changed = new != self.temp_clean_threshold_mb;
                 self.temp_clean_threshold_mb = new;
@@ -582,9 +601,13 @@ impl AppConfig {
             }
             SettingId::MaxEventLogHours => {
                 let new = if increase {
-                    self.max_event_log_hours.saturating_add(6).min(720)
+                    self.max_event_log_hours
+                        .saturating_add(6)
+                        .min(Self::MAX_EVENT_LOG_HOURS_MAX)
                 } else {
-                    self.max_event_log_hours.saturating_sub(6).max(1)
+                    self.max_event_log_hours
+                        .saturating_sub(6)
+                        .max(Self::MAX_EVENT_LOG_HOURS_MIN)
                 };
                 let changed = new != self.max_event_log_hours;
                 self.max_event_log_hours = new;
@@ -594,15 +617,20 @@ impl AppConfig {
                 // Task Scheduler repeats every 1-23 hours or every whole number
                 // of days, so past a day the step is a day: 24 + 6 h has no
                 // schedule.
-                let current = self.helper_frequency_hours.clamp(1, 720);
+                let current = self.helper_frequency_hours.clamp(
+                    Self::HELPER_FREQUENCY_HOURS_MIN,
+                    Self::HELPER_FREQUENCY_HOURS_MAX,
+                );
                 let new = if increase && current < 24 {
                     (current + 6).min(24)
                 } else if increase {
-                    ((current / 24 + 1) * 24).min(720)
+                    ((current / 24 + 1) * 24).min(Self::HELPER_FREQUENCY_HOURS_MAX)
                 } else if current > 24 {
                     (current - 1) / 24 * 24
                 } else {
-                    current.saturating_sub(6).max(1)
+                    current
+                        .saturating_sub(6)
+                        .max(Self::HELPER_FREQUENCY_HOURS_MIN)
                 };
                 let changed = new != self.helper_frequency_hours;
                 self.helper_frequency_hours = new;

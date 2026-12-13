@@ -1149,6 +1149,7 @@ impl App {
             Self::reconcile_module_statuses(&default_statuses, &saved.module_statuses);
         self.scan.not_checked = std::mem::take(&mut saved.not_checked);
         self.scan.health_score = DiagnosticEngine::calculate_health_score(&shown);
+        self.scan.last_diff = None;
         self.issues = shown;
         self.scan.archived_issues = archived;
         self.recount_module_statuses();

@@ -96,7 +96,7 @@ fn as_32_bit_programs_see(path: &str) -> String {
 /// "does not exist", and the reset offered for it removes a working
 /// component.
 pub fn provider_is_missing(provider: &WinsockProvider) -> bool {
-    provider_is_missing_where(provider, &|path| path.exists())
+    provider_is_missing_where(provider, &|path| !crate::utils::system_info::is_gone(path))
 }
 
 pub(super) fn provider_is_missing_where(

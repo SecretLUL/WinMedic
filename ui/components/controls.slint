@@ -33,7 +33,7 @@ export component FluentCheckbox inherits Rectangle {
         }
 
         key-pressed(event) => {
-            if (root.interactive && (event.text == " " || event.text == Key.Return)) {
+            if (root.interactive && !event.repeat && (event.text == " " || event.text == Key.Return)) {
                 root.toggled(!root.checked);
                 return accept;
             }
@@ -136,7 +136,7 @@ export component FluentSwitch inherits Rectangle {
         }
 
         key-pressed(event) => {
-            if (root.interactive && (event.text == " " || event.text == Key.Return)) {
+            if (root.interactive && !event.repeat && (event.text == " " || event.text == Key.Return)) {
                 root.toggled(!root.checked);
                 return accept;
             }
@@ -213,7 +213,7 @@ export component FluentSegmentedControl inherits Rectangle {
                 }
 
                 key-pressed(event) => {
-                    if (root.interactive && (event.text == " " || event.text == Key.Return)) {
+                    if (root.interactive && !event.repeat && (event.text == " " || event.text == Key.Return)) {
                         root.selected(idx);
                         return accept;
                     }

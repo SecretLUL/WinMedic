@@ -1101,26 +1101,19 @@ fn install_from_held(
         ))
     })?;
 
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            };
-            opts.share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let mut dest = opts.open(target)?;
-        std::io::copy(held, &mut dest)?;
-        dest.sync_all()?;
-        Ok(())
-    })();
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(target);
+    let rollback = |e: std::io::Error| -> UpdateFailure {
         let recovery = match fs::rename(retired, exe) {
             Ok(()) => "the installed version was put back and is unchanged".to_string(),
             Err(restore_err) => format!(
@@ -1129,10 +1122,26 @@ fn install_from_held(
                 retired.display()
             ),
         };
-        return Err(UpdateFailure::Install(format!(
+        UpdateFailure::Install(format!(
             "could not write the verified download into place: {} - {}",
             e, recovery
-        )));
+        ))
+    };
+
+    // Never remove `target` when `create_new` itself fails (e.g. AlreadyExists):
+    // this call did not create `target`, so deleting it would destroy a
+    // pre-existing file.
+    let mut dest = match opts.open(target) {
+        Ok(file) => file,
+        Err(e) => return Err(rollback(e)),
+    };
+
+    let write_result = std::io::copy(held, &mut dest).and_then(|_| dest.sync_all());
+    drop(dest);
+
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(target);
+        return Err(rollback(e));
     }
 
     Ok(())
@@ -2644,5 +2653,35 @@ mod tests {
         let dir = TempDir::new("relaunch_acl");
         let exe = dir.file("winmedic.exe", "MZ");
         assert!(relaunch_location_problem(&exe).is_some());
+    }
+
+    #[test]
+    fn install_from_held_preserves_existing_target_on_already_exists_and_rolls_back() {
+        let dir = TempDir::new("install_held_exists");
+        let exe = dir.file("winmedic-v1.0.0.exe", "current running binary");
+        let target = dir.file("winmedic-v1.1.0.exe", "pre-existing user file");
+        let staged = dir.file("staged.bin", "new verified binary");
+        let retired = dir.path.join("winmedic-v1.0.0.exe.old-v1.1.0");
+
+        let mut held = fs::File::open(&staged).unwrap();
+        let err = install_from_held(&exe, &mut held, &retired, &target).unwrap_err();
+        assert_eq!(err.kind(), "INSTALL");
+        assert!(
+            err.reason().contains("the installed version was put back"),
+            "{}",
+            err.reason()
+        );
+
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "pre-existing user file",
+            "pre-existing target must not be deleted when create_new fails with AlreadyExists"
+        );
+        assert_eq!(
+            fs::read_to_string(&exe).unwrap(),
+            "current running binary",
+            "retired binary must roll back cleanly to exe"
+        );
+        assert!(!retired.exists(), "retired path should be restored to exe");
     }
 }

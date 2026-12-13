@@ -241,6 +241,19 @@ impl GuiHarness {
         let backtab = char::from(SlintKey::Backtab).to_string();
         self.dispatch_text(&backtab);
     }
+
+    pub fn dispatch_repeat_text(&self, text: &str) {
+        let s: slint::SharedString = text.into();
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressRepeated { text: s });
+        self.render();
+    }
+
+    pub fn dispatch_repeat_key(&self, key: SlintKey) {
+        let s = char::from(key).to_string();
+        self.dispatch_repeat_text(&s);
+    }
 }
 
 pub(super) fn distinct_pixel_colors(buffer: &[Rgb8Pixel]) -> usize {
@@ -3330,4 +3343,331 @@ fn copy_for_ai_and_scan_diff_project_cleanly_in_easy_and_advanced_modes() {
 
     // Render off-screen at 960x640 (Advanced) and 1280x820 without panic or blank frame.
     assert!(distinct_pixel_colors(&h.render()) >= 5);
+}
+
+#[test]
+fn advanced_home_stage_and_show_checks_transitions_preserve_keyboard_focus() {
+    let h = GuiHarness::sized(fresh_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(h.window.get_home().stage, 0);
+    assert!(h.window.get_home().show_checks);
+
+    // Tab into stage 0's if-gated "Scan now" button, then transition stage 0 -> 1.
+    for _ in 0..6 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    h.app_mut().scan.is_scanning = true;
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_home().stage, 1);
+    assert_eq!(h.ui().prev_home_stage, Some(1));
+
+    // Shortcuts must still reach root FocusScope after stage 0 button was torn down.
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after Advanced stage 0 -> 1 transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Tab onto stage 1's if-gated Cancel button, then complete scan (stage 1 -> 3, show_checks true -> false).
+    for _ in 0..6 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    {
+        let mut app = h.app_mut();
+        app.scan.is_scanning = false;
+        app.scan.duration = Some(Duration::from_secs(12));
+        app.issues.push(issue("n1", "DNS issue", Severity::Warning));
+    }
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_home().stage, 3);
+    assert!(!h.window.get_home().show_checks);
+    assert_eq!(h.ui().prev_home_stage, Some(3));
+    assert_eq!(h.ui().prev_show_checks, Some(false));
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after Advanced stage 1 -> 3 transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Focus the search input inside if-gated FindingsView, then flip show_checks false -> true
+    // while staying on stage 3 (e.g. last finding archived/cleared).
+    h.dispatch_text("/");
+    assert!(
+        h.window.get_text_input_focused(),
+        "/ must focus search input inside FindingsView"
+    );
+    h.app_mut().issues.clear();
+    h.sync();
+    h.render();
+    assert_eq!(h.window.get_home().stage, 3);
+    assert!(h.window.get_home().show_checks);
+    assert_eq!(h.ui().prev_show_checks, Some(true));
+    assert!(
+        !h.window.get_text_input_focused(),
+        "tearing down FindingsView via show_checks must clear text_input_focused"
+    );
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after show_checks false -> true transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    h.dispatch_key(SlintKey::F7);
+    assert!(!h.app().config.advanced_mode);
+}
+
+#[test]
+fn settings_page_transitions_preserve_keyboard_focus() {
+    let mut app = fresh_app();
+    app.active_tab = TAB_SETTINGS;
+    app.open_settings_page(SettingsPage::General);
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(
+        h.window.get_settings().active_page,
+        views::settings::page_index(SettingsPage::General)
+    );
+    assert_eq!(
+        h.ui().prev_settings_page,
+        Some(views::settings::page_index(SettingsPage::General))
+    );
+
+    // Tab deep enough to focus an if-gated control inside Settings page 4 (General),
+    // such as the Appearance segmented control or Remove button.
+    for _ in 0..12 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+
+    // Switch Settings page (General -> Logs), tearing down page 4's if-gated widgets.
+    h.app_mut().open_settings_page(SettingsPage::Logs);
+    h.sync();
+    h.render();
+    assert_eq!(
+        h.window.get_settings().active_page,
+        views::settings::page_index(SettingsPage::Logs)
+    );
+    assert_eq!(
+        h.ui().prev_settings_page,
+        Some(views::settings::page_index(SettingsPage::Logs))
+    );
+
+    h.dispatch_text("?");
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_HELP,
+        "? must open Help after Settings General -> Logs transition"
+    );
+    h.dispatch_key(SlintKey::Escape);
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    // Tab into page 3 (Logs) controls, then switch to page 1 (Undo) and verify F7 still works.
+    for _ in 0..12 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    h.app_mut().open_settings_page(SettingsPage::Undo);
+    h.sync();
+    h.render();
+    assert_eq!(
+        h.ui().prev_settings_page,
+        Some(views::settings::page_index(SettingsPage::Undo))
+    );
+
+    h.dispatch_key(SlintKey::F7);
+    assert!(
+        !h.app().config.advanced_mode,
+        "F7 must toggle mode after Settings Logs -> Undo transition"
+    );
+}
+
+#[test]
+fn poll_timer_uses_weak_runtime_and_allows_clean_drop() {
+    ensure_offscreen_platform();
+    let window = MainWindow::new().expect("MainWindow should instantiate off-screen");
+    let runtime = Rc::new(RefCell::new(WinMedicRuntime::from_app(
+        App::new(),
+        taskbar::Taskbar::inert(),
+    )));
+    let weak = Rc::downgrade(&runtime);
+
+    // Installing the polling timer must NOT create a strong Rc cycle back to runtime.
+    WinMedicRuntime::install_poll_timer(&runtime, &window);
+    assert_eq!(
+        Rc::strong_count(&runtime),
+        1,
+        "poll_timer closure must hold a Weak<RefCell<WinMedicRuntime>>, not a strong Rc"
+    );
+    assert!(runtime.borrow().poll_timer.is_some());
+
+    // Clearing the polling timer releases it cleanly and dropping runtime actually drops it.
+    runtime.borrow_mut().clear_poll_timer();
+    assert!(runtime.borrow().poll_timer.is_none());
+    drop(runtime);
+    assert!(
+        weak.upgrade().is_none(),
+        "WinMedicRuntime must drop cleanly once strong owners drop"
+    );
+
+    // Even without an explicit clear_poll_timer(), Weak capture ensures no Rc cycle leaks runtime.
+    let runtime2 = Rc::new(RefCell::new(WinMedicRuntime::from_app(
+        App::new(),
+        taskbar::Taskbar::inert(),
+    )));
+    let weak2 = Rc::downgrade(&runtime2);
+    WinMedicRuntime::install_poll_timer(&runtime2, &window);
+    assert_eq!(Rc::strong_count(&runtime2), 1);
+    drop(runtime2);
+    assert!(
+        weak2.upgrade().is_none(),
+        "dropping runtime with active poll_timer must still drop WinMedicRuntime without leaking"
+    );
+}
+
+#[test]
+fn slint_controls_ignore_key_repeat_for_space_and_enter() {
+    // 1. NavTab ("Settings") and FluentButton ("Easy mode") in TopNavigation.
+    let h = GuiHarness::sized(fresh_app(), MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+    assert_eq!(h.app().active_tab, TAB_HOME);
+    assert!(h.app().config.advanced_mode);
+
+    // Tab 1 -> Scan & Repair NavTab, Tab 2 -> Settings NavTab.
+    h.dispatch_key(SlintKey::Tab);
+    h.dispatch_key(SlintKey::Tab);
+    h.dispatch_repeat_text(" ");
+    h.dispatch_repeat_key(SlintKey::Return);
+    assert_eq!(
+        h.app().active_tab,
+        TAB_HOME,
+        "NavTab must ignore repeated Space/Return key events"
+    );
+    h.dispatch_text(" ");
+    assert_eq!(
+        h.app().active_tab,
+        TAB_SETTINGS,
+        "NavTab must still activate on non-repeated Space"
+    );
+
+    // Switch back to Home; Tab 3 reaches FluentButton ("Easy mode").
+    h.app_mut().goto_tab(TAB_HOME);
+    h.sync();
+    h.render();
+    for _ in 0..3 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+    h.dispatch_repeat_text(" ");
+    h.dispatch_repeat_key(SlintKey::Return);
+    assert!(
+        h.app().config.advanced_mode,
+        "FluentButton must ignore repeated Space/Return key events"
+    );
+    h.dispatch_key(SlintKey::Return);
+    assert!(
+        !h.app().config.advanced_mode,
+        "FluentButton must still activate on non-repeated Return"
+    );
+
+    // 2. FluentCheckbox ("Simulate only") in Advanced Home stage 3.
+    // Focus order: TopNav (5) + Repair + Scan again + Simulate only = 8th Tab.
+    let mut app_cb = fresh_app();
+    app_cb.scan.duration = Some(Duration::from_secs(10));
+    app_cb
+        .issues
+        .push(issue("c1", "Critical finding", Severity::Critical));
+    let h_cb = GuiHarness::sized(app_cb, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    h_cb.render();
+    for _ in 0..8 {
+        h_cb.dispatch_key(SlintKey::Tab);
+    }
+    h_cb.dispatch_repeat_text(" ");
+    h_cb.dispatch_repeat_key(SlintKey::Return);
+    assert!(
+        !h_cb.app().dry_run,
+        "FluentCheckbox must ignore repeated Space/Return"
+    );
+    h_cb.dispatch_text(" ");
+    assert!(
+        h_cb.app().dry_run,
+        "FluentCheckbox must toggle on non-repeated Space"
+    );
+
+    // 3. FluentSegmentedControl and FluentSwitch in Settings General page.
+    let mut app_set = fresh_app();
+    app_set.active_tab = TAB_SETTINGS;
+    app_set.open_settings_page(SettingsPage::General);
+    app_set.config.theme = ThemePreference::Dark;
+    let initial_updates = app_set.config.check_for_updates;
+    let h_set = GuiHarness::sized(app_set, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    h_set.render();
+
+    // TopNav (5) + "System" segment (6th Tab; sidebar nav items use TouchArea).
+    for _ in 0..6 {
+        h_set.dispatch_key(SlintKey::Tab);
+    }
+    h_set.dispatch_repeat_text(" ");
+    h_set.dispatch_repeat_key(SlintKey::Return);
+    assert_eq!(
+        h_set.app().config.theme,
+        ThemePreference::Dark,
+        "FluentSegmentedControl must ignore repeated Space/Return"
+    );
+    h_set.dispatch_text(" ");
+    assert_eq!(
+        h_set.app().config.theme,
+        ThemePreference::System,
+        "FluentSegmentedControl must activate on non-repeated Space"
+    );
+
+    // Next 2 Tabs pass "Light" and "Dark" segments -> 3rd Tab reaches first FluentSwitch ("Check for updates").
+    for _ in 0..3 {
+        h_set.dispatch_key(SlintKey::Tab);
+    }
+    h_set.dispatch_repeat_text(" ");
+    h_set.dispatch_repeat_key(SlintKey::Return);
+    assert_eq!(
+        h_set.app().config.check_for_updates,
+        initial_updates,
+        "FluentSwitch must ignore repeated Space/Return"
+    );
+    h_set.dispatch_text(" ");
+    assert_ne!(
+        h_set.app().config.check_for_updates,
+        initial_updates,
+        "FluentSwitch must toggle on non-repeated Space"
+    );
+
+    // 4. SeverityPill in FindingsView: focus search box with '/' then Tab once to Critical SeverityPill.
+    let mut app_sev = fresh_app();
+    app_sev.scan.duration = Some(Duration::from_secs(10));
+    app_sev
+        .issues
+        .push(issue("c1", "Critical finding", Severity::Critical));
+    let h_sev = GuiHarness::sized(app_sev, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    h_sev.render();
+    h_sev.dispatch_text("/");
+    assert!(h_sev.window.get_text_input_focused());
+    h_sev.dispatch_key(SlintKey::Tab);
+    h_sev.dispatch_repeat_text(" ");
+    h_sev.dispatch_repeat_key(SlintKey::Return);
+    assert_eq!(
+        h_sev.app().severity_filter,
+        None,
+        "SeverityPill must ignore repeated Space/Return"
+    );
+    h_sev.dispatch_text(" ");
+    assert_eq!(
+        h_sev.app().severity_filter,
+        Some(Severity::Critical),
+        "SeverityPill must toggle on non-repeated Space"
+    );
 }

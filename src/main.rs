@@ -2,12 +2,13 @@
 // also what the integration tests link against. The binary is a thin front end
 // over it — declaring `mod app; mod config; …` here again would compile every
 // module a second time into a separate, untested set of types.
-use winmedic::{cli, engine, gui, safety, utils};
+use winmedic::{cli, engine, gui, modules, safety, utils};
 
 use clap::Parser;
 use std::ffi::OsString;
 use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use cli::{CliArgs, crash_mode, run_headless, run_uninstall};
 use engine::exit_code;
@@ -180,11 +181,15 @@ fn run_gui() -> Result<u8, Box<dyn std::error::Error>> {
         std::panic::catch_unwind(AssertUnwindSafe(gui::run_native))
     };
 
-    // A repair the window cancelled to close may have left services stopped;
-    // they are started again on this runtime, which has to live that long.
-    runtime.block_on(utils::service::started_again(
-        utils::service::START_AGAIN_LIMIT,
-    ));
+    // A repair the window cancelled to close may have left services stopped
+    // or a Windows ISO mounted; both are cleaned up on this runtime, which has
+    // to live that long.
+    runtime.block_on(async {
+        tokio::join!(
+            utils::service::started_again(utils::service::START_AGAIN_LIMIT),
+            modules::system_integrity::pending_dismounts(Duration::from_secs(60)),
+        );
+    });
 
     // Shut down rather than drop: a scan can still be in flight when the window
     // closes, and dropping the runtime would block on it. Closing the window

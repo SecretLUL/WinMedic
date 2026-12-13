@@ -1708,6 +1708,19 @@ pub struct ProcThrottleMax {
     pub dc_percent: u32,
 }
 
+/// Parses a `Label: 0x000000xx` hex value line from `powercfg /query`.
+fn parse_powercfg_hex_line(line: &str) -> Option<u32> {
+    let (_, rhs) = line.rsplit_once(':')?;
+    let token = rhs.trim();
+    let digits = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))?;
+    if digits.is_empty() || digits.len() > 8 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
 /// Parses `powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX`
 /// language-independently.
 ///
@@ -1715,35 +1728,31 @@ pub struct ProcThrottleMax {
 /// (`bc5038f7-23e0-4960-96da-33abaf5935ec` / alias `PROCTHROTTLEMAX`) and the
 /// hex setting indices (`0x000000xx`) stay invariant. Within the setting block
 /// the range metadata (`Minimum`, `Maximum`, `Increment`, `%`) precede the two
-/// index lines, with AC always second-to-last and DC always last.
+/// index lines, with AC always second-to-last and DC always last. Inspecting
+/// the last two non-empty lines directly ensures a non-hex value such as
+/// `UNKNOWN` on either AC or DC fails safe (`None`) instead of shifting into
+/// the preceding range metadata (`Increment: 0x00000001`).
 pub fn parse_proc_throttle_max(output: &str) -> Option<ProcThrottleMax> {
     let lower = output.to_ascii_lowercase();
     let anchor = lower
         .find(PROCTHROTTLEMAX_GUID)
         .or_else(|| lower.find("procthrottlemax"))?;
-    let block = &output[anchor..];
-    let hex_values: Vec<u32> = block
+    let non_empty: Vec<&str> = output[anchor..]
         .lines()
-        .filter_map(|line| {
-            let (_, rhs) = line.rsplit_once(':')?;
-            let token = rhs.trim();
-            let digits = token
-                .strip_prefix("0x")
-                .or_else(|| token.strip_prefix("0X"))?;
-            if digits.is_empty()
-                || digits.len() > 8
-                || !digits.chars().all(|c| c.is_ascii_hexdigit())
-            {
-                return None;
-            }
-            u32::from_str_radix(digits, 16).ok()
-        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .collect();
-    if hex_values.len() < 2 {
+    if non_empty.len() < 3 {
         return None;
     }
-    let ac_percent = hex_values[hex_values.len() - 2];
-    let dc_percent = hex_values[hex_values.len() - 1];
+    // In a complete setting block the line immediately preceding AC/DC is
+    // metadata such as `Possible Settings units: %` (not a hex index); reject
+    // three consecutive hex lines (e.g. output truncated mid-range metadata).
+    if parse_powercfg_hex_line(non_empty[non_empty.len() - 3]).is_some() {
+        return None;
+    }
+    let ac_percent = parse_powercfg_hex_line(non_empty[non_empty.len() - 2])?;
+    let dc_percent = parse_powercfg_hex_line(non_empty[non_empty.len() - 1])?;
     if ac_percent > 100 || dc_percent > 100 {
         return None;
     }

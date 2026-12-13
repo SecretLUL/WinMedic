@@ -102,6 +102,41 @@ impl WinMedicRuntime {
         }
     }
 
+    /// Attach the adaptive polling timer using a `Weak` reference to `runtime`
+    /// so `runtime -> poll_timer -> closure` cannot form an `Rc` cycle.
+    pub(crate) fn install_poll_timer(runtime: &Rc<RefCell<Self>>, window: &MainWindow) {
+        let timer = Rc::new(Timer::default());
+        runtime.borrow_mut().poll_timer = Some(Rc::clone(&timer));
+        let initial_interval = runtime.borrow().desired_poll_interval();
+        let rt_weak = Rc::downgrade(runtime);
+        let win_weak = window.as_weak();
+        timer.start(TimerMode::Repeated, initial_interval, move || {
+            let (Some(win), Some(rt)) = (win_weak.upgrade(), rt_weak.upgrade()) else {
+                return;
+            };
+            let mut rt = rt.borrow_mut();
+            rt.tick_logic();
+
+            let minimized = window::is_minimized(win.window(), rt.hwnd);
+            let restored = rt.was_minimized && !minimized;
+            rt.was_minimized = minimized;
+
+            if !minimized || restored {
+                let WinMedicRuntime { app, ui, .. } = &mut *rt;
+                bridge::sync_to_window(&win, app, ui);
+            }
+            rt.sync_platform_state(&win);
+        });
+    }
+
+    /// Stop and release the polling timer on shutdown so `WinMedicRuntime`
+    /// drops cleanly when the event loop exits.
+    pub(crate) fn clear_poll_timer(&mut self) {
+        if let Some(timer) = self.poll_timer.take() {
+            timer.stop();
+        }
+    }
+
     /// Drain channels, poll external scans once per second, and update taskbar progress.
     pub fn tick_logic(&mut self) {
         self.app.process_background_events();
@@ -272,33 +307,11 @@ pub fn run_native() -> Result<(), slint::PlatformError> {
     // Adaptive polling timer: 40 ms while active (scan/repair/restore/update),
     // 1 s while idle. Continues draining channels and updating taskbar progress
     // while minimized without forcing software repaints while iconic.
-    let timer = Rc::new(Timer::default());
-    runtime.borrow_mut().poll_timer = Some(Rc::clone(&timer));
-    let initial_interval = runtime.borrow().desired_poll_interval();
-    {
-        let rt = Rc::clone(&runtime);
-        let weak = main_window.as_weak();
-        timer.start(TimerMode::Repeated, initial_interval, move || {
-            let Some(win) = weak.upgrade() else {
-                return;
-            };
-            let mut rt = rt.borrow_mut();
-            rt.tick_logic();
-
-            let minimized = window::is_minimized(win.window(), rt.hwnd);
-            let restored = rt.was_minimized && !minimized;
-            rt.was_minimized = minimized;
-
-            if !minimized || restored {
-                let WinMedicRuntime { app, ui, .. } = &mut *rt;
-                bridge::sync_to_window(&win, app, ui);
-            }
-            rt.sync_platform_state(&win);
-        });
-    }
+    WinMedicRuntime::install_poll_timer(&runtime, &main_window);
 
     let run_result = slint::run_event_loop();
     runtime.borrow_mut().persist_geometry_once(&main_window);
+    runtime.borrow_mut().clear_poll_timer();
     let _ = main_window.hide();
     run_result
 }

@@ -59,7 +59,7 @@ component SeverityPill inherits Rectangle {
         accessible-action-default => { root.clicked(); }
 
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") {
+            if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
                 root.clicked();
                 accept
             } else {

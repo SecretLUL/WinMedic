@@ -424,3 +424,80 @@ fn first_start_modal_defers_crash_check_until_confirmed() {
         "confirming first-start must consume deferred_crash_check"
     );
 }
+
+#[test]
+fn setting_input_bounds_match_app_config_clamps() {
+    let mut app = App::new();
+
+    // 1. TempCleanThresholdMb: 100..=100_000 MB
+    app.select_setting(SettingId::TempCleanThresholdMb);
+    app.open_setting_input();
+    let input = app.overlays.setting_input.as_ref().unwrap();
+    assert_eq!(input.min_value, AppConfig::TEMP_CLEAN_THRESHOLD_MIN_MB);
+    assert_eq!(input.max_value, AppConfig::TEMP_CLEAN_THRESHOLD_MAX_MB);
+
+    for invalid in ["0", "99", "100001", "1000000"] {
+        app.overlays.setting_input.as_mut().unwrap().buffer = invalid.to_string();
+        assert!(
+            !app.submit_setting_input(),
+            "TempCleanThresholdMb must reject out-of-clamp value {invalid}"
+        );
+    }
+    app.overlays.setting_input.as_mut().unwrap().buffer =
+        AppConfig::TEMP_CLEAN_THRESHOLD_MIN_MB.to_string();
+    assert!(app.submit_setting_input());
+    assert_eq!(
+        app.config.temp_clean_threshold_mb,
+        AppConfig::TEMP_CLEAN_THRESHOLD_MIN_MB
+    );
+
+    app.open_setting_input();
+    app.overlays.setting_input.as_mut().unwrap().buffer =
+        AppConfig::TEMP_CLEAN_THRESHOLD_MAX_MB.to_string();
+    assert!(app.submit_setting_input());
+    assert_eq!(
+        app.config.temp_clean_threshold_mb,
+        AppConfig::TEMP_CLEAN_THRESHOLD_MAX_MB
+    );
+
+    // 2. MaxEventLogHours: 1..=720 h
+    app.select_setting(SettingId::MaxEventLogHours);
+    app.open_setting_input();
+    let input = app.overlays.setting_input.as_ref().unwrap();
+    assert_eq!(
+        input.min_value,
+        u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MIN)
+    );
+    assert_eq!(
+        input.max_value,
+        u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MAX)
+    );
+
+    for invalid in ["0", "721", "8760"] {
+        app.overlays.setting_input.as_mut().unwrap().buffer = invalid.to_string();
+        assert!(
+            !app.submit_setting_input(),
+            "MaxEventLogHours must reject out-of-clamp value {invalid}"
+        );
+    }
+    app.overlays.setting_input.as_mut().unwrap().buffer =
+        AppConfig::MAX_EVENT_LOG_HOURS_MAX.to_string();
+    assert!(app.submit_setting_input());
+    assert_eq!(
+        app.config.max_event_log_hours,
+        AppConfig::MAX_EVENT_LOG_HOURS_MAX
+    );
+
+    // 3. HelperFrequencyHours: 1..=720 h
+    app.select_setting(SettingId::HelperFrequencyHours);
+    app.open_setting_input();
+    let input = app.overlays.setting_input.as_ref().unwrap();
+    assert_eq!(
+        input.min_value,
+        u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MIN)
+    );
+    assert_eq!(
+        input.max_value,
+        u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MAX)
+    );
+}

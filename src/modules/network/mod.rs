@@ -454,11 +454,26 @@ impl NetworkModule {
         if log.is_empty() { Ok(()) } else { Err(log) }
     }
 
-    /// Switch WinHTTP back to a direct connection, then read the value back.
+    /// Switch WinHTTP back to a direct connection, after backing up
+    /// [`WINHTTP_KEY`] when enabled, then read the value back.
     async fn fix_winhttp_proxy(&self) -> Result<String, String> {
         let Some(before) = self.configured_winhttp_proxy().await? else {
             return Ok("WinHTTP already connects directly.".to_string());
         };
+        if self.auto_backup_registry {
+            RegBackupManager::with_dir(self.backup_dir.clone())
+                .export_key_with(
+                    &*self.runner,
+                    WINHTTP_KEY,
+                    &format!("Before resetting the WinHTTP proxy '{}'", before.server),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup of '{WINHTTP_KEY}' failed ({e}). Nothing was changed."
+                    )
+                })?;
+        }
         let out = self
             .runner
             .run(
@@ -1395,6 +1410,16 @@ impl DiagnosticModule for NetworkModule {
                             )
                             .await;
                         } else if let Err(log) = self.proxy_answers(&server).await {
+                            // A remote proxy may belong to a corporate or school
+                            // network that is only reachable on VPN: keep it
+                            // unticked (`Medium` risk) so Easy mode does not wipe
+                            // it automatically off-VPN (#373).
+                            let on_this_pc = proxy_is_on_this_pc(&server);
+                            let risk = if on_this_pc {
+                                RiskScore::Low
+                            } else {
+                                RiskScore::Medium
+                            };
                             let recommended_fix = if self.auto_backup_registry {
                                 "Switch the proxy off (the address is kept, after a registry backup)"
                             } else {
@@ -1408,26 +1433,26 @@ impl DiagnosticModule for NetworkModule {
                                 "Set ProxyEnable to 0 under {INTERNET_SETTINGS_KEY}"
                             ));
                             steps.push("Check that the proxy is switched off".to_string());
-                            issues.push(
-                                Issue::new(
-                                    "net_proxy_active",
-                                    self.id(),
-                                    format!("The proxy set for this user does not answer: {server}"),
-                                    "Network & DNS",
-                                    Severity::Warning,
-                                    RiskScore::Low,
-                                    format!(
-                                        "Browsers and most programs connect through the proxy {server}, and nothing answers there, so their connections fail. VPN clients and debugging tools leave such a setting behind. If this PC is managed by a company or school, ask its IT first."
-                                    ),
-                                    format!(
-                                        "{INTERNET_SETTINGS_KEY}\nProxyEnable: 1\nProxyServer: {server}\n{}",
-                                        log.join("\n")
-                                    ),
-                                    recommended_fix,
-                                    steps,
-                                )
-                                .with_benefit(RepairBenefit::Internet),
-                            );
+                            let mut issue = Issue::new(
+                                "net_proxy_active",
+                                self.id(),
+                                format!("The proxy set for this user does not answer: {server}"),
+                                "Network & DNS",
+                                Severity::Warning,
+                                risk,
+                                format!(
+                                    "Browsers and most programs connect through the proxy {server}, and nothing answers there, so their connections fail. VPN clients and debugging tools leave such a setting behind. If this PC is managed by a company or school, ask its IT first."
+                                ),
+                                format!(
+                                    "{INTERNET_SETTINGS_KEY}\nProxyEnable: 1\nProxyServer: {server}\n{}",
+                                    log.join("\n")
+                                ),
+                                recommended_fix,
+                                steps,
+                            )
+                            .with_benefit(RepairBenefit::Internet);
+                            issue.is_selected = on_this_pc;
+                            issues.push(issue);
                         }
                     }
                     None if settings.auto_config_url.is_none() => {
@@ -1458,6 +1483,12 @@ impl DiagnosticModule for NetworkModule {
                         )
                         .await;
                     } else if let Err(why) = self.probe_endpoint(&endpoint).await {
+                        let on_this_pc = pac_url_is_on_this_pc(&url);
+                        let risk = if on_this_pc {
+                            RiskScore::Low
+                        } else {
+                            RiskScore::Medium
+                        };
                         let recommended_fix = if self.auto_backup_registry {
                             "Remove the unreachable AutoConfigURL (PAC) setting (after a registry backup)"
                         } else {
@@ -1471,25 +1502,25 @@ impl DiagnosticModule for NetworkModule {
                             "Delete AutoConfigURL under {INTERNET_SETTINGS_KEY}"
                         ));
                         steps.push("Check that AutoConfigURL is removed".to_string());
-                        issues.push(
-                            Issue::new(
-                                "net_autoconfig_url",
-                                self.id(),
-                                format!("The automatic proxy script (PAC) does not answer: {url}"),
-                                "Network & DNS",
-                                Severity::Warning,
-                                RiskScore::Low,
-                                format!(
-                                    "Windows and browsers try to fetch proxy rules from {url}, and nothing answers at {endpoint}, causing slow or failing connections. VPN clients, proxy tools, and former corporate networks often leave AutoConfigURL behind. If this PC is managed by a company or school, ask its IT first."
-                                ),
-                                format!(
-                                    "{INTERNET_SETTINGS_KEY}\nAutoConfigURL: {url}\n{endpoint}: {why}"
-                                ),
-                                recommended_fix,
-                                steps,
-                            )
-                            .with_benefit(RepairBenefit::Internet),
-                        );
+                        let mut issue = Issue::new(
+                            "net_autoconfig_url",
+                            self.id(),
+                            format!("The automatic proxy script (PAC) does not answer: {url}"),
+                            "Network & DNS",
+                            Severity::Warning,
+                            risk,
+                            format!(
+                                "Windows and browsers try to fetch proxy rules from {url}, and nothing answers at {endpoint}, causing slow or failing connections. VPN clients, proxy tools, and former corporate networks often leave AutoConfigURL behind. If this PC is managed by a company or school, ask its IT first."
+                            ),
+                            format!(
+                                "{INTERNET_SETTINGS_KEY}\nAutoConfigURL: {url}\n{endpoint}: {why}"
+                            ),
+                            recommended_fix,
+                            steps,
+                        )
+                        .with_benefit(RepairBenefit::Internet);
+                        issue.is_selected = on_this_pc;
+                        issues.push(issue);
                     }
                 }
             }
@@ -1527,32 +1558,46 @@ impl DiagnosticModule for NetworkModule {
                     )
                     .await;
                 } else if let Err(log) = self.proxy_answers(&proxy.server).await {
-                    issues.push(
-                        Issue::new(
-                            "net_winhttp_proxy_dead",
-                            self.id(),
-                            format!("Windows Update's proxy does not answer: {}", proxy.server),
-                            "Network & DNS",
-                            Severity::Warning,
-                            RiskScore::Low,
-                            format!(
-                                "Windows Update, the Microsoft Store and many background services connect through the WinHTTP proxy, which is set apart from the browser's. It points at {}, and nothing answers there, so those connections fail while the browser still works. VPN clients, debugging proxies and company networks leave such a setting behind. If this PC is managed by a company, ask its IT first.",
-                                proxy.server
-                            ),
-                            format!(
-                                "{WINHTTP_KEY}\\WinHttpSettings\nProxy: {}\nBypass list: {}\n{}",
-                                proxy.server,
-                                proxy.bypass.as_deref().unwrap_or("(none)"),
-                                log.join("\n")
-                            ),
-                            "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy)",
-                            vec![
-                                "Run netsh winhttp reset proxy".to_string(),
-                                "Check that WinHTTP no longer names a proxy".to_string(),
-                            ],
-                        )
-                        .with_benefit(RepairBenefit::Updates),
-                    );
+                    let on_this_pc = proxy_is_on_this_pc(&proxy.server);
+                    let risk = if on_this_pc {
+                        RiskScore::Low
+                    } else {
+                        RiskScore::Medium
+                    };
+                    let recommended_fix = if self.auto_backup_registry {
+                        "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy, after a registry backup)"
+                    } else {
+                        "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy)"
+                    };
+                    let mut steps = Vec::new();
+                    if self.auto_backup_registry {
+                        steps.push(format!("Back up {WINHTTP_KEY}"));
+                    }
+                    steps.push("Run netsh winhttp reset proxy".to_string());
+                    steps.push("Check that WinHTTP no longer names a proxy".to_string());
+                    let mut issue = Issue::new(
+                        "net_winhttp_proxy_dead",
+                        self.id(),
+                        format!("Windows Update's proxy does not answer: {}", proxy.server),
+                        "Network & DNS",
+                        Severity::Warning,
+                        risk,
+                        format!(
+                            "Windows Update, the Microsoft Store and many background services connect through the WinHTTP proxy, which is set apart from the browser's. It points at {}, and nothing answers there, so those connections fail while the browser still works. VPN clients, debugging proxies and company networks leave such a setting behind. If this PC is managed by a company, ask its IT first.",
+                            proxy.server
+                        ),
+                        format!(
+                            "{WINHTTP_KEY}\\WinHttpSettings\nProxy: {}\nBypass list: {}\n{}",
+                            proxy.server,
+                            proxy.bypass.as_deref().unwrap_or("(none)"),
+                            log.join("\n")
+                        ),
+                        recommended_fix,
+                        steps,
+                    )
+                    .with_benefit(RepairBenefit::Updates);
+                    issue.is_selected = on_this_pc;
+                    issues.push(issue);
                 }
             }
             Ok(None) => {}
@@ -1684,6 +1729,17 @@ impl DiagnosticModule for NetworkModule {
                 if let Some(evidence) = evidence {
                     // The reset also removes the entries of VPN and security
                     // software that is still installed, and needs a restart.
+                    let recommended_fix = if self.auto_backup_registry {
+                        "Reset the Winsock catalog (netsh winsock reset, after a registry backup), then restart"
+                    } else {
+                        "Reset the Winsock catalog (netsh winsock reset), then restart"
+                    };
+                    let mut steps = Vec::new();
+                    if self.auto_backup_registry {
+                        steps.push(format!("Back up {WINSOCK_CATALOG}"));
+                    }
+                    steps.push("Run netsh winsock reset".to_string());
+                    steps.push("Restart Windows".to_string());
                     let mut issue = Issue::new(
                         "net_winsock_corrupt",
                         self.id(),
@@ -1693,11 +1749,8 @@ impl DiagnosticModule for NetworkModule {
                         RiskScore::High,
                         "The Winsock catalog names network components whose files are gone, usually left by an uninstalled VPN or security program. That breaks connections. The reset removes every added component, also those of programs still installed, which may need reinstalling afterwards.",
                         evidence,
-                        "Reset the Winsock catalog (netsh winsock reset), then restart",
-                        vec![
-                            "Run netsh winsock reset".to_string(),
-                            "Restart Windows".to_string(),
-                        ],
+                        recommended_fix,
+                        steps,
                     )
                     .with_requires_reboot(true)
                     .with_benefit(RepairBenefit::Internet);
@@ -1770,6 +1823,20 @@ impl DiagnosticModule for NetworkModule {
             // addresses and DNS servers, which have nothing to do with a
             // catalog entry whose file is gone.
             "net_winsock_corrupt" => {
+                if self.auto_backup_registry {
+                    RegBackupManager::with_dir(self.backup_dir.clone())
+                        .export_key_with(
+                            &*self.runner,
+                            WINSOCK_CATALOG,
+                            "Before resetting the Winsock catalog (netsh winsock reset)",
+                        )
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "Aborted: the registry backup of '{WINSOCK_CATALOG}' failed ({e}). Nothing was changed."
+                            )
+                        })?;
+                }
                 let out = self
                     .runner
                     .run("netsh.exe", &["winsock", "reset"], Duration::from_secs(30))

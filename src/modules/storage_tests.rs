@@ -813,25 +813,142 @@ async fn a_normal_icon_cache_is_not_a_finding() {
 
 #[tokio::test]
 async fn the_icon_cache_repair_reads_what_it_deleted() {
+    use std::os::windows::fs::OpenOptionsExt;
+
     let temp = TempDir::new("storage_icon_fix_temp");
     let explorer = TempDir::new("storage_icon_fix_explorer");
-    let mock = MockCommandRunner::new();
-    mock.add_response("iconcache_", CmdOutput::ok("80000000|0\r\n"));
-    let module = sandboxed(&temp, Some(&explorer), &mock);
+    let cache_a = explorer.write_file("iconcache_256.db", vec![0u8; 80 * 1024]);
+    let cache_ro = explorer.write_file("iconcache_32.db", vec![1u8; 16 * 1024]);
+    let mut perms = std::fs::metadata(&cache_ro).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&cache_ro, perms).unwrap();
+    let keep = explorer.write_file("thumbcache_256.db", b"not icon cache");
+
+    let mock = MockCommandRunner::with_default_success();
+    let module =
+        sandboxed(&temp, Some(&explorer), &mock).with_icon_cache_retry_delay(Duration::ZERO);
     let msg = module
         .fix("storage_icon_cache_bloated", None)
         .await
         .unwrap();
-    assert!(msg.contains("76.3 MB deleted"), "{msg}");
+    assert!(msg.contains("96.0 KB deleted"), "{msg}");
+    assert!(!cache_a.exists(), "iconcache_256.db must be deleted");
+    assert!(
+        !cache_ro.exists(),
+        "read-only iconcache_32.db must be deleted"
+    );
+    assert!(keep.exists(), "unrelated files must remain untouched");
+    let executed = mock.executed();
+    assert!(
+        executed
+            .iter()
+            .any(|c| c.contains("Stop-Process -Name explorer")),
+        "must stop explorer before deleting: {executed:?}"
+    );
+    assert!(
+        executed.iter().any(|c| c.contains("/trustlevel:0x20000")),
+        "must restart explorer after deleting: {executed:?}"
+    );
+    assert!(
+        executed.iter().all(|c| !c.contains("Remove-Item")),
+        "must not delete files via path-based PowerShell Remove-Item: {executed:?}"
+    );
 
-    let mock = MockCommandRunner::new();
-    mock.add_response("iconcache_", CmdOutput::ok("0|2\r\n"));
-    let module = sandboxed(&temp, Some(&explorer), &mock);
+    // Locked icon cache files report how many stayed in use and still restart Explorer.
+    let explorer_locked = TempDir::new("storage_icon_fix_locked");
+    let lock_a = explorer_locked.write_file("iconcache_16.db", vec![0u8; 1024]);
+    let lock_b = explorer_locked.write_file("iconcache_48.db", vec![0u8; 1024]);
+    let _hold_a = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&lock_a)
+        .unwrap();
+    let _hold_b = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&lock_b)
+        .unwrap();
+    let mock = MockCommandRunner::with_default_success();
+    let module =
+        sandboxed(&temp, Some(&explorer_locked), &mock).with_icon_cache_retry_delay(Duration::ZERO);
     let err = module
         .fix("storage_icon_cache_bloated", None)
         .await
         .unwrap_err();
     assert!(err.contains("2 icon cache file(s) stayed in use"), "{err}");
+    assert!(lock_a.exists() && lock_b.exists());
+    assert!(
+        mock.executed()
+            .iter()
+            .any(|c| c.contains("/trustlevel:0x20000")),
+        "Explorer must still be restarted even when files stay locked: {:?}",
+        mock.executed()
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn icon_cache_repair_ignores_reparse_point_children_and_ancestor_junctions() {
+    use std::os::windows::process::CommandExt;
+
+    let temp = TempDir::new("storage_icon_reparse_temp");
+    let explorer = TempDir::new("storage_icon_reparse_explorer");
+    let target = TempDir::new("storage_icon_reparse_target");
+    let sentinel = target.write_file("keep.txt", b"do not delete");
+    let real_cache = explorer.write_file("iconcache_96.db", vec![0u8; 4096]);
+
+    // A directory junction named like an icon cache file inside Explorer dir.
+    let evil_link = explorer.join("iconcache_evil.db");
+    let made = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        .args(["/c", "mklink", "/J"])
+        .arg(&evil_link)
+        .arg(target.path())
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let mock = MockCommandRunner::with_default_success();
+    let msg = sandboxed(&temp, Some(&explorer), &mock)
+        .with_icon_cache_retry_delay(Duration::ZERO)
+        .fix("storage_icon_cache_bloated", None)
+        .await
+        .unwrap();
+    assert!(msg.contains("4.0 KB deleted"), "{msg}");
+    assert!(!real_cache.exists());
+    assert!(evil_link.exists(), "reparse point child must be ignored");
+    assert!(sentinel.exists(), "junction target must never be touched");
+    let _ = std::fs::remove_dir(&evil_link);
+
+    // An Explorer folder lying behind an ancestor junction is also refused.
+    let nested_target = TempDir::new("storage_icon_anc_target");
+    let nested_explorer = nested_target.create_dir("Explorer");
+    std::fs::write(nested_explorer.join("iconcache_256.db"), b"secret").unwrap();
+    let anc_link = temp.join("anc_link");
+    let made = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        .args(["/c", "mklink", "/J"])
+        .arg(&anc_link)
+        .arg(nested_target.path())
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let mock = MockCommandRunner::new();
+    let module = StorageModule::with_paths(
+        ModuleConfig::default(),
+        Arc::new(mock.clone()),
+        vec![temp.path().to_path_buf()],
+        Some(anc_link.join("Explorer")),
+    );
+    let err = module
+        .fix("storage_icon_cache_bloated", None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("is a link"), "{err}");
+    assert!(mock.executed().is_empty(), "{:?}", mock.executed());
+    assert!(nested_explorer.join("iconcache_256.db").exists());
+    let _ = std::fs::remove_dir(&anc_link);
 }
 
 /// A junction where Explorer keeps the icon cache, to a folder holding a
@@ -876,8 +993,16 @@ async fn an_icon_cache_folder_that_is_a_link_is_left_alone() {
 
 #[tokio::test]
 async fn the_icon_cache_script_parses_and_launches_explorer_non_elevated() {
-    let script = StorageModule::icon_cache_script(Path::new(r"C:\Users\x\Explorer"));
+    assert_eq!(
+        crate::utils::cmd::powershell_parse_errors(STOP_EXPLORER_SCRIPT).await,
+        0
+    );
+    let script = StorageModule::restart_explorer_script();
     assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
+    assert!(
+        !STOP_EXPLORER_SCRIPT.contains("Remove-Item") && !script.contains("Remove-Item"),
+        "icon cache deletion must happen via handles in Rust, not PowerShell Remove-Item"
+    );
     assert!(
         !script.contains("Start-Process explorer"),
         "must never launch explorer directly from an elevated shell: {script}"

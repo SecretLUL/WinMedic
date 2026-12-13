@@ -80,19 +80,60 @@ pub struct CliArgs {
     pub output_ai: Option<PathBuf>,
 
     /// Skip creating a Windows System Restore point before repairs. Without it, repairs stop before the first one when Windows creates no restore point
-    #[arg(long)]
+    #[arg(long, requires = "auto_fix", conflicts_with = "dry_run")]
     pub no_vss: bool,
 
     /// Run as background diagnostic helper (WinMedicHelper): scan silently, save the results for the window and exit 0. Does nothing while the setting is off.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "scan",
+            "auto_fix",
+            "dry_run",
+            "json",
+            "output",
+            "output_ai",
+            "no_vss",
+            "uninstall",
+            "purge",
+            "offline",
+        ]
+    )]
     pub helper: bool,
 
     /// Remove what WinMedic registered with Windows (the background scan task) and turn its setting off. Run this before deleting winmedic.exe. Settings, logs and registry backups stay unless --purge is given.
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "scan",
+            "auto_fix",
+            "dry_run",
+            "json",
+            "output",
+            "output_ai",
+            "no_vss",
+            "helper",
+            "offline",
+        ]
+    )]
     pub uninstall: bool,
 
     /// With --uninstall: also delete %APPDATA%\WinMedic (settings, logs, reports), %ProgramData%\WinMedic and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
-    #[arg(long, requires = "uninstall")]
+    #[arg(
+        long,
+        requires = "uninstall",
+        conflicts_with_all = [
+            "scan",
+            "auto_fix",
+            "dry_run",
+            "json",
+            "output",
+            "output_ai",
+            "no_vss",
+            "helper",
+            "offline",
+        ]
+    )]
     pub purge: bool,
 
     /// Diagnose (and with --auto-fix or --dry-run, repair) an offline Windows installation (e.g. D:\Windows from WinRE or a recovery USB stick)
@@ -109,6 +150,7 @@ impl CliArgs {
             || self.dry_run
             || self.output.is_some()
             || self.output_ai.is_some()
+            || self.no_vss
             || self.helper
             || self.offline.is_some()
     }
@@ -144,6 +186,7 @@ pub fn crash_mode(args: &CliArgs) -> &'static str {
 pub struct UninstallEnv {
     pub config_path: PathBuf,
     pub backup_dir: PathBuf,
+    pub end_running_helper: Box<dyn Fn()>,
     pub remove_helper_task: Box<dyn Fn() -> Result<(), String>>,
     pub remove_legacy_autostart: Box<dyn Fn() -> Result<bool, String>>,
     pub delete_machine_anchors: Box<dyn Fn() -> Result<bool, String>>,
@@ -154,6 +197,7 @@ impl UninstallEnv {
         Self {
             config_path: AppConfig::config_path(),
             backup_dir: reg_backup::default_backup_dir(),
+            end_running_helper: Box::new(utils::background_task::end_running_helper),
             remove_helper_task: Box::new(|| utils::background_task::sync_helper_task(false, 0)),
             remove_legacy_autostart: Box::new(utils::background_task::remove_legacy_autostart),
             delete_machine_anchors: Box::new(reg_backup::delete_machine_anchors),
@@ -184,6 +228,9 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
         }
     };
 
+    // Stop any WinMedicHelper scan still in flight before deleting the task
+    // or data folders (matches GUI self_remove::remove_this_installation).
+    (env.end_running_helper)();
     report(
         "Removed the background scan task",
         (env.remove_helper_task)(),
@@ -603,7 +650,7 @@ pub async fn run_headless_with(
 
     // With repairs to follow, the JSON document is emitted at the very end so it
     // reflects the post-repair state instead of a snapshot that is already stale.
-    let defer_json = args.json && args.runs_repairs() && !scan_cancelled;
+    let defer_json = args.json && args.runs_repairs() && !scan_cancelled && !args.helper;
     if !args.json && !args.helper {
         DiagnosticReporter::print_cli_report(&issues, health_score, archived.len(), &notes);
         if let Some(ref diff) = scan_diff {
@@ -702,7 +749,10 @@ pub async fn run_headless_with(
         issues = fixed_issues;
         failed_fixes = failed;
         if !is_offline && env.restart_stopped_services {
-            utils::service::started_again(utils::service::START_AGAIN_LIMIT).await;
+            tokio::join!(
+                utils::service::started_again(utils::service::START_AGAIN_LIMIT),
+                modules::system_integrity::pending_dismounts(Duration::from_secs(60)),
+            );
         }
 
         if !quiet {
@@ -917,6 +967,108 @@ mod tests {
     }
 
     #[test]
+    fn cli_flag_conflicts_and_requirements_are_consistent() {
+        use clap::CommandFactory;
+        CliArgs::command().debug_assert();
+
+        // `--helper` must conflict with every other CLI flag.
+        let helper_conflicts: &[&[&str]] = &[
+            &["--helper", "--scan"],
+            &["--helper", "--auto-fix"],
+            &["--helper", "--dry-run"],
+            &["--helper", "--json"],
+            &["--helper", "--output", "out.json"],
+            &["--helper", "--output-ai", "ai.md"],
+            &["--helper", "--no-vss"],
+            &["--helper", "--uninstall"],
+            &["--helper", "--purge"],
+            &["--helper", "--offline", r"D:\Windows"],
+        ];
+        for argv in helper_conflicts {
+            let err = parse(argv).expect_err(&format!("expected conflict for {argv:?}"));
+            assert_eq!(
+                exit_code::from_command_line(err.use_stderr()),
+                exit_code::USAGE,
+                "unexpected exit code for {argv:?}"
+            );
+        }
+
+        // `--uninstall` (with or without `--purge`) must conflict with every non-uninstall flag.
+        let uninstall_conflicts: &[&[&str]] = &[
+            &["--uninstall", "--scan"],
+            &["--uninstall", "--auto-fix"],
+            &["--uninstall", "--dry-run"],
+            &["--uninstall", "--json"],
+            &["--uninstall", "--output", "out.json"],
+            &["--uninstall", "--output-ai", "ai.md"],
+            &["--uninstall", "--no-vss"],
+            &["--uninstall", "--helper"],
+            &["--uninstall", "--offline", r"D:\Windows"],
+            &["--uninstall", "--purge", "--scan"],
+            &["--uninstall", "--purge", "--auto-fix"],
+            &["--uninstall", "--purge", "--json"],
+            &["--purge", "--scan"],
+            &["--purge", "--auto-fix"],
+            &["--purge", "--dry-run"],
+            &["--purge", "--json"],
+            &["--purge", "--output", "out.json"],
+            &["--purge", "--output-ai", "ai.md"],
+            &["--purge", "--no-vss"],
+            &["--purge", "--offline", r"D:\Windows"],
+        ];
+        for argv in uninstall_conflicts {
+            let err = parse(argv).expect_err(&format!("expected conflict for {argv:?}"));
+            assert_eq!(
+                exit_code::from_command_line(err.use_stderr()),
+                exit_code::USAGE,
+                "unexpected exit code for {argv:?}"
+            );
+        }
+
+        // `--no-vss` requires `--auto-fix` and conflicts with `--dry-run`.
+        let no_vss_invalid: &[&[&str]] = &[
+            &["--no-vss"],
+            &["--scan", "--no-vss"],
+            &["--dry-run", "--no-vss"],
+            &["--auto-fix", "--dry-run", "--no-vss"],
+            &["--json", "--no-vss"],
+            &["--offline", r"D:\Windows", "--no-vss"],
+        ];
+        for argv in no_vss_invalid {
+            let err = parse(argv).expect_err(&format!("expected error for {argv:?}"));
+            assert_eq!(
+                exit_code::from_command_line(err.use_stderr()),
+                exit_code::USAGE,
+                "unexpected exit code for {argv:?}"
+            );
+        }
+
+        // Valid combinations continue to parse cleanly.
+        assert!(parse(&["--uninstall"]).is_ok());
+        assert!(parse(&["--uninstall", "--purge"]).is_ok());
+        assert!(parse(&["--auto-fix", "--no-vss"]).is_ok());
+        assert!(parse(&["--auto-fix", "--dry-run"]).is_ok());
+        assert!(
+            parse(&[
+                "--scan",
+                "--json",
+                "--output",
+                "r.json",
+                "--output-ai",
+                "a.md"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["--offline", r"D:\Windows", "--auto-fix", "--no-vss"]).is_ok());
+        assert!(parse(&["--offline", r"D:\Windows", "--dry-run"]).is_ok());
+
+        // Defensive: `is_headless()` includes `no_vss` even on hand-built structs.
+        let mut synthetic = parse(&[]).unwrap();
+        synthetic.no_vss = true;
+        assert!(synthetic.is_headless());
+    }
+
+    #[test]
     fn uninstall_without_purge_disables_helper_and_keeps_folders() {
         let dir = TempDir::new("cli_uninstall_keep");
         let appdata = dir.create_dir(r"Roaming\WinMedic");
@@ -932,6 +1084,7 @@ mod tests {
         let env = UninstallEnv {
             config_path: config_path.clone(),
             backup_dir,
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(true)),
             delete_machine_anchors: Box::new(|| {
@@ -965,6 +1118,7 @@ mod tests {
         let env = UninstallEnv {
             config_path,
             backup_dir,
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
             delete_machine_anchors: Box::new(|| Ok(true)),
@@ -980,6 +1134,7 @@ mod tests {
         let unsafe_env = UninstallEnv {
             config_path: PathBuf::from(r".\WinMedic\config.json"),
             backup_dir: PathBuf::from(r"C:\NotWinMedic\backups"),
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
             delete_machine_anchors: Box::new(|| Ok(false)),
@@ -1017,6 +1172,7 @@ mod tests {
         let env = UninstallEnv {
             config_path: dangling.join("config.json"),
             backup_dir: dir.join(r"ProgramData\WinMedic\backups"),
+            end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
             delete_machine_anchors: Box::new(|| Ok(false)),
@@ -1025,6 +1181,128 @@ mod tests {
         assert!(
             dangling.symlink_metadata().is_err(),
             "dangling junction must be removed by --purge"
+        );
+    }
+
+    #[test]
+    fn uninstall_ends_running_helper_before_removing_task_and_deleting_folders() {
+        use std::sync::Mutex;
+
+        // --uninstall --purge order: end_running_helper -> remove_helper_task ->
+        // remove_legacy_autostart -> folder deletion -> delete_machine_anchors.
+        let dir = TempDir::new("cli_uninstall_order_purge");
+        let appdata = dir.create_dir(r"Roaming\WinMedic");
+        let config_path = appdata.join("config.json");
+        std::fs::write(&config_path, "{}").unwrap();
+        let shared = dir.create_dir(r"ProgramData\WinMedic");
+        let backup_dir = shared.join("backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let env = UninstallEnv {
+            config_path,
+            backup_dir,
+            end_running_helper: {
+                let order = order.clone();
+                let appdata = appdata.clone();
+                let shared = shared.clone();
+                Box::new(move || {
+                    assert!(
+                        appdata.exists() && shared.exists(),
+                        "end_running_helper must run before folders are deleted"
+                    );
+                    order.lock().unwrap().push("end_running_helper");
+                })
+            },
+            remove_helper_task: {
+                let order = order.clone();
+                let appdata = appdata.clone();
+                Box::new(move || {
+                    assert!(
+                        appdata.exists(),
+                        "remove_helper_task must run before folders are deleted"
+                    );
+                    order.lock().unwrap().push("remove_helper_task");
+                    Ok(())
+                })
+            },
+            remove_legacy_autostart: {
+                let order = order.clone();
+                Box::new(move || {
+                    order.lock().unwrap().push("remove_legacy_autostart");
+                    Ok(false)
+                })
+            },
+            delete_machine_anchors: {
+                let order = order.clone();
+                let appdata = appdata.clone();
+                let shared = shared.clone();
+                Box::new(move || {
+                    assert!(
+                        !appdata.exists() && !shared.exists(),
+                        "folders must already be deleted before delete_machine_anchors"
+                    );
+                    order.lock().unwrap().push("delete_machine_anchors");
+                    Ok(true)
+                })
+            },
+        };
+
+        assert_eq!(run_uninstall_with(true, &env), exit_code::OK);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![
+                "end_running_helper",
+                "remove_helper_task",
+                "remove_legacy_autostart",
+                "delete_machine_anchors",
+            ]
+        );
+
+        // --uninstall without --purge also stops a running helper before removing the task.
+        let dir_keep = TempDir::new("cli_uninstall_order_keep");
+        let appdata_keep = dir_keep.create_dir(r"Roaming\WinMedic");
+        let config_keep = appdata_keep.join("config.json");
+        AppConfig {
+            helper_enabled: true,
+            ..AppConfig::default()
+        }
+        .save_to(&config_keep)
+        .unwrap();
+
+        let keep_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let env_keep = UninstallEnv {
+            config_path: config_keep,
+            backup_dir: dir_keep.create_dir(r"ProgramData\WinMedic\backups"),
+            end_running_helper: {
+                let keep_order = keep_order.clone();
+                Box::new(move || keep_order.lock().unwrap().push("end_running_helper"))
+            },
+            remove_helper_task: {
+                let keep_order = keep_order.clone();
+                Box::new(move || {
+                    keep_order.lock().unwrap().push("remove_helper_task");
+                    Ok(())
+                })
+            },
+            remove_legacy_autostart: {
+                let keep_order = keep_order.clone();
+                Box::new(move || {
+                    keep_order.lock().unwrap().push("remove_legacy_autostart");
+                    Ok(false)
+                })
+            },
+            delete_machine_anchors: Box::new(|| panic!("must not run without --purge")),
+        };
+
+        assert_eq!(run_uninstall_with(false, &env_keep), exit_code::OK);
+        assert_eq!(
+            *keep_order.lock().unwrap(),
+            vec![
+                "end_running_helper",
+                "remove_helper_task",
+                "remove_legacy_autostart",
+            ]
         );
     }
 
