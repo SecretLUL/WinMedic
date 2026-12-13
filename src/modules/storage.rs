@@ -1,4 +1,5 @@
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::modules::system_cleaner::safe_fs::{self, OpenDirError};
 use crate::modules::system_cleaner::{
     CleanStats, TEMP_FILE_MIN_AGE, clean_temp_dir, cleanup_result, scan_temp_dir, sweep_blocking,
 };
@@ -6,7 +7,7 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, read_events, system_log_query};
-use crate::utils::fs_stats::{format_bytes, measure_dirs, reached_without_link};
+use crate::utils::fs_stats::{format_bytes, measure_dirs};
 use crate::utils::known_folders;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,8 @@ pub struct StorageModule {
     explorer_dir: Option<PathBuf>,
     /// How long a temp file is left alone after it was written.
     temp_min_age: Duration,
+    /// Delay between icon-cache deletion retries while Explorer releases locks.
+    icon_cache_retry_delay: Duration,
     /// The drive Windows is on, as `C:`.
     system_drive: String,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
@@ -111,6 +114,13 @@ const TRIM_REGISTRY_SCRIPT: &str = "$k = Get-Item -LiteralPath 'HKLM:\\SYSTEM\\C
 const ICON_CACHE_PATTERN: &str = "iconcache_*.db";
 /// Above this the icon cache is not just large but broken.
 const ICON_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+/// How many times to attempt deleting `iconcache_*.db` files after stopping Explorer.
+const ICON_CACHE_DELETE_ATTEMPTS: usize = 20;
+/// Default pause between icon cache deletion retries while Explorer exits.
+const ICON_CACHE_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Stops Explorer so it releases its handles on `iconcache_*.db`.
+const STOP_EXPLORER_SCRIPT: &str =
+    "Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue";
 
 fn is_icon_cache_file(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -397,6 +407,7 @@ impl StorageModule {
             explorer_dir,
             // The files under such folders were written a moment ago.
             temp_min_age: Duration::ZERO,
+            icon_cache_retry_delay: ICON_CACHE_RETRY_DELAY,
             system_drive: "C:".to_string(),
             not_checked: Default::default(),
         }
@@ -418,43 +429,35 @@ impl StorageModule {
         self
     }
 
-    /// The icon cache files and their size together; nothing for a folder
-    /// that is a link or lies behind one ([`reached_without_link`]).
-    ///
-    /// Uses `symlink_metadata` so a symlink inside the Explorer folder is
-    /// never followed or counted as an icon cache file.
-    fn icon_cache(&self) -> (usize, u64) {
-        let Some(dir) = self
-            .explorer_dir
-            .as_ref()
-            .filter(|dir| reached_without_link(dir))
-        else {
-            return (0, 0);
-        };
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|e| is_icon_cache_file(&e.file_name().to_string_lossy()))
-                    .filter_map(|e| std::fs::symlink_metadata(e.path()).ok())
-                    .filter(|m| m.is_file())
-                    .fold((0, 0), |(count, bytes), m| (count + 1, bytes + m.len()))
-            })
-            .unwrap_or((0, 0))
+    #[cfg(test)]
+    fn with_icon_cache_retry_delay(mut self, delay: Duration) -> Self {
+        self.icon_cache_retry_delay = delay;
+        self
     }
 
-    /// Stops Explorer, deletes the icon cache while nothing holds it, waits
-    /// for Winlogon's `AutoRestartShell` to bring Explorer back, and only if
-    /// Explorer is still absent starts it non-elevated (`runas /trustlevel:0x20000`
-    /// — never directly from an elevated PowerShell token, which would break
-    /// UAC desktop isolation). Prints `freed|left`.
-    fn icon_cache_script(dir: &Path) -> String {
+    /// The icon cache files and their size together; nothing for a folder
+    /// that is a link or lies behind one.
+    ///
+    /// Opens the folder component-by-component without following reparse points
+    /// and inspects entries directly from the directory handle so symlinks and
+    /// junctions are never followed or counted.
+    fn icon_cache(&self) -> (usize, u64) {
+        let Some(dir) = self.explorer_dir.as_ref() else {
+            return (0, 0);
+        };
+        safe_fs::scan_matching_files_in_dir(dir, &is_icon_cache_file)
+    }
+
+    /// Waits for Winlogon's `AutoRestartShell` to bring Explorer back, and only
+    /// if Explorer is still absent starts it non-elevated
+    /// (`runas /trustlevel:0x20000` — never directly from an elevated
+    /// PowerShell token, which would break UAC desktop isolation).
+    fn restart_explorer_script() -> String {
         let win_root = crate::utils::cmd::windows_root();
         let runas = win_root.join("System32").join("runas.exe");
         let explorer = win_root.join("explorer.exe");
         format!(
-            "$dir = {}; $freed = 0; Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; for ($i = 0; $i -lt 20; $i++) {{ $files = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue); if ($files.Count -eq 0) {{ break }}; foreach ($f in $files) {{ $len = $f.Length; try {{ Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $freed += $len }} catch {{ }} }}; Start-Sleep -Milliseconds 250 }}; $left = @(Get-ChildItem -LiteralPath $dir -Filter '{ICON_CACHE_PATTERN}' -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue).Count; for ($w = 0; $w -lt 16; $w++) {{ if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {{ break }}; Start-Sleep -Milliseconds 250 }}; if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {{ $runas = {}; $explorer = {}; Start-Process -FilePath $runas -ArgumentList '/trustlevel:0x20000', $explorer -WindowStyle Hidden -ErrorAction SilentlyContinue }}; '{{0}}|{{1}}' -f $freed, $left",
-            ps_single_quoted(&dir.to_string_lossy()),
+            "for ($w = 0; $w -lt 16; $w++) {{ if (Get-Process -Name explorer -ErrorAction SilentlyContinue) {{ break }}; Start-Sleep -Milliseconds 250 }}; if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {{ $runas = {}; $explorer = {}; Start-Process -FilePath $runas -ArgumentList '/trustlevel:0x20000', $explorer -WindowStyle Hidden -ErrorAction SilentlyContinue }}",
             ps_single_quoted(&runas.to_string_lossy()),
             ps_single_quoted(&explorer.to_string_lossy()),
         )
@@ -970,7 +973,11 @@ impl DiagnosticModule for StorageModule {
                 cleanup_result("Temporary files cleaned", total)
             }
             // Explorer holds the cache open, so it is stopped first; deleting
-            // before that, as this used to, deleted nothing.
+            // before that, as this used to, deleted nothing. Open and hold the
+            // Explorer directory handle without FILE_SHARE_DELETE before
+            // stopping Explorer, then delete matching iconcache_*.db regular
+            // files directly through relative FILE_OPEN_REPARSE_POINT handles
+            // instead of running path-based Remove-Item in PowerShell.
             "storage_icon_cache_bloated" => {
                 dbg.section("rebuilding the icon cache").await;
                 let Some(dir) = &self.explorer_dir else {
@@ -979,40 +986,81 @@ impl DiagnosticModule for StorageModule {
                     );
                 };
                 dbg.path("icon cache", dir).await;
-                if !reached_without_link(dir) {
+                let dir_handle = match safe_fs::open_dir_no_follow(dir, true) {
+                    Ok(handle) => handle,
+                    Err(OpenDirError::LinkOrReparse) => {
+                        return Err(format!(
+                            "{} is a link or lies behind one, so nothing in it was deleted.",
+                            dir.display()
+                        ));
+                    }
+                    Err(OpenDirError::NotFound) => {
+                        return Err(format!(
+                            "{} does not exist, so the icon cache cannot be rebuilt.",
+                            dir.display()
+                        ));
+                    }
+                    Err(OpenDirError::Other) => {
+                        return Err(format!(
+                            "{} could not be opened safely, so nothing in it was deleted.",
+                            dir.display()
+                        ));
+                    }
+                };
+                let stop_out = dbg
+                    .run_powershell(&self.runner, STOP_EXPLORER_SCRIPT, Duration::from_secs(15))
+                    .await?;
+                if !stop_out.success {
+                    drop(dir_handle);
                     return Err(format!(
-                        "{} is a link or lies behind one, so nothing in it was deleted.",
-                        dir.display()
+                        "The icon cache could not be rebuilt (exit code {:?}): {}",
+                        stop_out.exit_code,
+                        stop_out.stderr.trim()
                     ));
                 }
-                let out = dbg
+
+                let mut freed: u64 = 0;
+                let mut left: usize = 0;
+                for attempt in 0..ICON_CACHE_DELETE_ATTEMPTS {
+                    let stats =
+                        safe_fs::clean_matching_files_in_handle(&dir_handle, &is_icon_cache_file);
+                    freed = freed.saturating_add(stats.freed_bytes);
+                    left = stats.skipped_locked;
+                    if left == 0 {
+                        break;
+                    }
+                    if attempt + 1 < ICON_CACHE_DELETE_ATTEMPTS
+                        && !self.icon_cache_retry_delay.is_zero()
+                    {
+                        sleep(self.icon_cache_retry_delay).await;
+                    }
+                }
+                // Release the directory handle before bringing Explorer back.
+                drop(dir_handle);
+
+                let restart_res = dbg
                     .run_powershell(
                         &self.runner,
-                        &Self::icon_cache_script(dir),
-                        Duration::from_secs(30),
+                        &Self::restart_explorer_script(),
+                        Duration::from_secs(15),
                     )
-                    .await?;
-                let counts = out
-                    .stdout
-                    .lines()
-                    .rev()
-                    .find_map(|line| line.trim().split_once('|'))
-                    .and_then(|(freed, left)| {
-                        Some((freed.parse::<u64>().ok()?, left.parse::<usize>().ok()?))
-                    });
-                match counts {
-                    Some((freed, 0)) => Ok(format!(
+                    .await;
+                if let Err(err) = restart_res {
+                    return Err(format!(
+                        "Icon cache files were processed ({} deleted), but Explorer could not be restarted: {err}",
+                        format_bytes(freed)
+                    ));
+                }
+
+                if left == 0 {
+                    Ok(format!(
                         "Icon cache rebuilt: {} deleted, Explorer restarted.",
                         format_bytes(freed)
-                    )),
-                    Some((_, left)) => Err(format!(
+                    ))
+                } else {
+                    Err(format!(
                         "{left} icon cache file(s) stayed in use and were not deleted. Sign out and in again, then try once more."
-                    )),
-                    None => Err(format!(
-                        "The icon cache could not be rebuilt (exit code {:?}): {}",
-                        out.exit_code,
-                        out.stderr.trim()
-                    )),
+                    ))
                 }
             }
             "storage_ssd_trim_disabled" => {
