@@ -788,14 +788,8 @@ pub async fn run_headless_with(
             },
             &env.ai_prompt_context,
         );
-        let write_result = (|| -> std::io::Result<()> {
-            if let Some(parent) = ai_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            crate::utils::fs_stats::write_atomic_no_follow(ai_path, prompt.as_bytes())
-        })();
+        let write_result =
+            crate::utils::fs_stats::write_atomic_no_follow(ai_path, prompt.as_bytes());
         match write_result {
             Ok(()) => {
                 if !quiet {

@@ -426,7 +426,7 @@ pub async fn install(
     plan: &InstallPlan,
     progress: Option<&UnboundedSender<InstallProgress>>,
 ) -> Result<InstalledUpdate, UpdateFailure> {
-    let (staged, manifest) = prepare_staging_paths(plan)?;
+    let (staged, manifest, _staging_guard) = prepare_staging_paths(plan)?;
     let retired = sibling(&plan.exe, RETIRED_INFIX, &plan.tag)?;
 
     let result =
@@ -440,28 +440,42 @@ pub async fn install(
     result
 }
 
+/// Keeps the admin staging directory and its parent (`%ProgramData%\WinMedic`)
+/// open without `FILE_SHARE_DELETE` for the entire lifetime of an elevated
+/// self-update so no unprivileged process can rename, delete, or retarget
+/// either directory during download or verification.
+struct StagingGuard {
+    #[cfg(windows)]
+    _parent: fs::File,
+    #[cfg(windows)]
+    _dir: fs::File,
+}
+
 /// Choose unpredictable staging paths for the binary and its checksum manifest.
 ///
 /// When running elevated, staging happens inside an admin-only directory
-/// (`%ProgramData%\WinMedic\staging`) whose ACL is verified on an open
-/// non-following handle so no medium-integrity process can plant symlinks or
-/// tamper with files during download. When running unelevated (e.g. unit
-/// tests), a unique random sibling path beside `plan.exe` is used instead.
-fn prepare_staging_paths(plan: &InstallPlan) -> Result<(PathBuf, PathBuf), UpdateFailure> {
+/// (`%ProgramData%\WinMedic\staging`) whose ACL and parent ACL are verified on
+/// open non-following handles held without `FILE_SHARE_DELETE` so no
+/// medium-integrity process can plant symlinks, rename the parent, or tamper
+/// with files during download. When running unelevated (e.g. unit tests), a
+/// unique random sibling path beside `plan.exe` is used instead.
+fn prepare_staging_paths(
+    plan: &InstallPlan,
+) -> Result<(PathBuf, PathBuf, Option<StagingGuard>), UpdateFailure> {
     let nonce = random_nonce();
     let tag = tag_slug(&plan.tag);
 
     #[cfg(windows)]
     if admin::is_admin() {
-        let dir = ensure_admin_staging_dir()?;
+        let (dir, guard) = ensure_admin_staging_dir()?;
         let staged = dir.join(format!("winmedic-{tag}-{nonce}.new"));
         let manifest = with_suffix(&staged, ".sha256");
-        return Ok((staged, manifest));
+        return Ok((staged, manifest, Some(guard)));
     }
 
     let staged = sibling(&plan.exe, STAGING_INFIX, &format!("{tag}-{nonce}"))?;
     let manifest = with_suffix(&staged, ".sha256");
-    Ok((staged, manifest))
+    Ok((staged, manifest, None))
 }
 
 fn random_nonce() -> String {
@@ -477,31 +491,28 @@ fn random_nonce() -> String {
 }
 
 #[cfg(windows)]
-fn ensure_admin_staging_dir() -> Result<PathBuf, UpdateFailure> {
+fn open_locked_admin_dir(dir: &Path, label: &str) -> Result<fs::File, UpdateFailure> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    let program_data = crate::safety::reg_backup::program_data();
-    let dir = program_data.join("WinMedic").join("staging");
-    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
-
+    // Explicitly omit `FILE_SHARE_DELETE` so neither `dir` nor any ancestor
+    // can be renamed or deleted while the returned handle is held open.
     let handle = fs::OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(&dir)
+        .open(dir)
         .map_err(|e| {
             UpdateFailure::Environment(format!(
-                "could not open staging folder {}: {e}",
+                "could not open {label} folder {}: {e}",
                 dir.display()
             ))
         })?;
     if is_handle_reparse_point(&handle) {
         return Err(UpdateFailure::Verification(format!(
-            "staging folder {} is a link or junction",
+            "{label} folder {} is a link or junction",
             dir.display()
         )));
     }
@@ -509,11 +520,63 @@ fn ensure_admin_staging_dir() -> Result<PathBuf, UpdateFailure> {
         acl::who_else_can_change_file(&handle, Part::Store).map_err(UpdateFailure::Environment)?
     {
         return Err(UpdateFailure::Verification(format!(
-            "{who} can change the staging folder {}",
+            "{who} can change the {label} folder {}",
             dir.display()
         )));
     }
-    Ok(dir)
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn final_path_of_handle(file: &fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        match len {
+            0 => return Err(std::io::Error::last_os_error()),
+            len if len < buffer.len() => {
+                buffer.truncate(len);
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
+                return Ok(acl::plain(&path));
+            }
+            len => buffer.resize(len, 0),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_admin_staging_dir() -> Result<(PathBuf, StagingGuard), UpdateFailure> {
+    let program_data = crate::safety::reg_backup::program_data();
+    let parent = program_data.join("WinMedic");
+    let dir = parent.join("staging");
+    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
+
+    let parent_handle = open_locked_admin_dir(&parent, "staging parent")?;
+    let dir_handle = open_locked_admin_dir(&dir, "staging")?;
+    let canonical = final_path_of_handle(&dir_handle).map_err(|e| {
+        UpdateFailure::Environment(format!(
+            "could not resolve canonical path of staging folder {}: {e}",
+            dir.display()
+        ))
+    })?;
+    Ok((
+        canonical,
+        StagingGuard {
+            _parent: parent_handle,
+            _dir: dir_handle,
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -624,6 +687,16 @@ fn open_staged_locked(staged: &Path) -> Result<(fs::File, u64), UpdateFailure> {
             staged.display()
         )));
     }
+    #[cfg(windows)]
+    if admin::is_admin()
+        && let Some(who) =
+            acl::who_else_can_change_file(&file, Part::File).map_err(UpdateFailure::Environment)?
+    {
+        return Err(UpdateFailure::Verification(format!(
+            "{who} can change the staged download at {}",
+            staged.display()
+        )));
+    }
     // curl's --max-filesize only fires when the server announced a length, so
     // the size the download actually reached is checked on the locked handle.
     let downloaded = file
@@ -731,6 +804,16 @@ pub fn read_checksum_manifest(manifest: &Path, binary_name: &str) -> Result<Stri
     if is_handle_reparse_point(&file) {
         return Err(UpdateFailure::Verification(format!(
             "the checksum file at {} is a link or junction",
+            manifest.display()
+        )));
+    }
+    #[cfg(windows)]
+    if admin::is_admin()
+        && let Some(who) =
+            acl::who_else_can_change_file(&file, Part::File).map_err(UpdateFailure::Environment)?
+    {
+        return Err(UpdateFailure::Verification(format!(
+            "{who} can change the checksum file at {}",
             manifest.display()
         )));
     }
