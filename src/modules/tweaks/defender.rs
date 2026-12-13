@@ -50,14 +50,26 @@ pub(super) const DEFENDER_STATUS_SCRIPT: &str = "try { 'MP|{0}' -f (Get-MpComput
 
 /// Whether `dsregcmd /status` says the device is joined to Entra ID
 /// (`AzureAdJoined : YES`) or to an on-premises registration service
-/// (`EnterpriseJoined : YES`). The tool prints English on every Windows.
+/// (`EnterpriseJoined : YES`). Returns `Some(true)` if joined, `Some(false)` if
+/// the status explicitly reports `NO`, or `None` when neither field was found or
+/// carried an unrecognized value. The tool prints English on every Windows.
 /// `WorkplaceJoined`, a work account added to a private PC, is no join.
-pub fn parse_entra_joined(dsregcmd_status: &str) -> bool {
-    dsregcmd_status.lines().any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            matches!(name.trim(), "AzureAdJoined" | "EnterpriseJoined") && value.trim() == "YES"
-        })
-    })
+pub fn parse_entra_joined(dsregcmd_status: &str) -> Option<bool> {
+    let mut saw_no = false;
+    let mut saw_unknown = false;
+    for line in dsregcmd_status.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if matches!(name.trim(), "AzureAdJoined" | "EnterpriseJoined") {
+            match value.trim() {
+                "YES" => return Some(true),
+                "NO" => saw_no = true,
+                _ => saw_unknown = true,
+            }
+        }
+    }
+    (saw_no && !saw_unknown).then_some(false)
 }
 
 /// Microsoft Defender's `instanceGuid` in Windows Security.
