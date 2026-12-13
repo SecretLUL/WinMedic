@@ -667,9 +667,59 @@ pub fn current_geometry(window: &slint::Window, hwnd: Option<isize>) -> Option<G
     })
 }
 
-/// Execute [`WindowCommand`]s produced by [`WindowLock::commands`] against the
-/// Slint [`slint::Window`] and optional Win32 `HWND`.
-pub fn apply_commands(window: &slint::Window, hwnd: Option<isize>, commands: &[WindowCommand]) {
+/// Seam used by [`apply_commands`] so Win32 frame-flag ordering relative to
+/// Slint resize/position/maximize calls can be unit-tested without an OS window.
+trait CommandTarget {
+    fn set_maximized(&mut self, on: bool);
+    fn set_inner_size(&mut self, size: (f32, f32));
+    fn set_position(&mut self, pos: (i32, i32));
+    fn set_frame_flags(&mut self, resizable: Option<bool>, maximizable: Option<bool>);
+}
+
+struct SlintWindowTarget<'a> {
+    window: &'a slint::Window,
+    hwnd: Option<isize>,
+}
+
+impl CommandTarget for SlintWindowTarget<'_> {
+    fn set_maximized(&mut self, on: bool) {
+        self.window.set_maximized(on);
+    }
+
+    fn set_inner_size(&mut self, (w, h): (f32, f32)) {
+        self.window.set_size(LogicalSize::new(w, h));
+    }
+
+    fn set_position(&mut self, (x, y): (i32, i32)) {
+        self.window.set_position(PhysicalPosition::new(x, y));
+    }
+
+    fn set_frame_flags(&mut self, resizable: Option<bool>, maximizable: Option<bool>) {
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd
+            && hwnd != 0
+            && (resizable.is_some() || maximizable.is_some())
+        {
+            win32::set_frame_flags(hwnd, resizable, maximizable);
+        }
+        #[cfg(not(windows))]
+        let _ = (self.hwnd, resizable, maximizable);
+    }
+}
+
+fn flush_enabling_flags<T: CommandTarget>(
+    target: &mut T,
+    resizable: &mut Option<bool>,
+    maximizable: &mut Option<bool>,
+) {
+    let enable_resizable = (*resizable == Some(true)).then(|| resizable.take().unwrap());
+    let enable_maximizable = (*maximizable == Some(true)).then(|| maximizable.take().unwrap());
+    if enable_resizable.is_some() || enable_maximizable.is_some() {
+        target.set_frame_flags(enable_resizable, enable_maximizable);
+    }
+}
+
+fn apply_commands_to<T: CommandTarget>(target: &mut T, commands: &[WindowCommand]) {
     let mut resizable: Option<bool> = None;
     let mut maximizable: Option<bool> = None;
 
@@ -680,13 +730,18 @@ pub fn apply_commands(window: &slint::Window, hwnd: Option<isize>, commands: &[W
                 // MainWindow; smaller screens maximize via `Maximized(true)`.
             }
             WindowCommand::Maximized(on) => {
-                window.set_maximized(on);
+                if on {
+                    flush_enabling_flags(target, &mut resizable, &mut maximizable);
+                }
+                target.set_maximized(on);
             }
-            WindowCommand::InnerSize((w, h)) => {
-                window.set_size(LogicalSize::new(w, h));
+            WindowCommand::InnerSize(size) => {
+                flush_enabling_flags(target, &mut resizable, &mut maximizable);
+                target.set_inner_size(size);
             }
-            WindowCommand::Position((x, y)) => {
-                window.set_position(PhysicalPosition::new(x, y));
+            WindowCommand::Position(pos) => {
+                flush_enabling_flags(target, &mut resizable, &mut maximizable);
+                target.set_position(pos);
             }
             WindowCommand::Resizable(on) => {
                 resizable = Some(on);
@@ -697,15 +752,16 @@ pub fn apply_commands(window: &slint::Window, hwnd: Option<isize>, commands: &[W
         }
     }
 
-    #[cfg(windows)]
-    if let Some(hwnd) = hwnd
-        && hwnd != 0
-        && (resizable.is_some() || maximizable.is_some())
-    {
-        win32::set_frame_flags(hwnd, resizable, maximizable);
+    if resizable.is_some() || maximizable.is_some() {
+        target.set_frame_flags(resizable, maximizable);
     }
-    #[cfg(not(windows))]
-    let _ = (hwnd, resizable, maximizable);
+}
+
+/// Execute [`WindowCommand`]s produced by [`WindowLock::commands`] against the
+/// Slint [`slint::Window`] and optional Win32 `HWND`.
+pub fn apply_commands(window: &slint::Window, hwnd: Option<isize>, commands: &[WindowCommand]) {
+    let mut target = SlintWindowTarget { window, hwnd };
+    apply_commands_to(&mut target, commands);
 }
 
 #[cfg(windows)]
@@ -1019,5 +1075,130 @@ mod tests {
         for bad in ["", "1600", "10 10 0", "NaN 1000 0", "1600 1000 2"] {
             assert_eq!(Geometry::from_stored(bad), None);
         }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum RecordedCall {
+        Maximized(bool),
+        InnerSize((f32, f32)),
+        Position((i32, i32)),
+        FrameFlags(Option<bool>, Option<bool>),
+    }
+
+    #[derive(Default)]
+    struct MockWindowTarget {
+        calls: Vec<RecordedCall>,
+    }
+
+    impl CommandTarget for MockWindowTarget {
+        fn set_maximized(&mut self, on: bool) {
+            self.calls.push(RecordedCall::Maximized(on));
+        }
+
+        fn set_inner_size(&mut self, size: (f32, f32)) {
+            self.calls.push(RecordedCall::InnerSize(size));
+        }
+
+        fn set_position(&mut self, pos: (i32, i32)) {
+            self.calls.push(RecordedCall::Position(pos));
+        }
+
+        fn set_frame_flags(&mut self, resizable: Option<bool>, maximizable: Option<bool>) {
+            self.calls
+                .push(RecordedCall::FrameFlags(resizable, maximizable));
+        }
+    }
+
+    #[test]
+    fn apply_commands_flushes_enabling_frame_flags_before_size_position_and_maximize() {
+        let mut lock = WindowLock::remembering(Some(PersistedGeometry {
+            width: 1400.0,
+            height: 860.0,
+            x: Some(120),
+            y: Some(80),
+            maximized: true,
+        }));
+        let cmds = lock.commands(true, at(MIN_SIZE.0, MIN_SIZE.1));
+
+        let mut target = MockWindowTarget::default();
+        apply_commands_to(&mut target, &cmds);
+
+        assert_eq!(
+            target.calls,
+            vec![
+                RecordedCall::FrameFlags(Some(true), Some(true)),
+                RecordedCall::InnerSize((1400.0, 860.0)),
+                RecordedCall::Position((120, 80)),
+                RecordedCall::Maximized(true),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_commands_flushes_enabling_flags_before_maximize_on_small_monitor() {
+        let mut lock = WindowLock::default();
+        let small_screen = Some(Geometry {
+            size: MIN_SIZE,
+            position: Some((0, 0)),
+            maximized: false,
+            monitor: Some((1097.0, 594.0)),
+            work_area_physical: Some(PhysicalRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }),
+            scale: 1.75,
+        });
+        let cmds = lock.commands(false, small_screen);
+
+        let mut target = MockWindowTarget::default();
+        apply_commands_to(&mut target, &cmds);
+
+        assert_eq!(
+            target.calls,
+            vec![
+                RecordedCall::FrameFlags(Some(true), Some(true)),
+                RecordedCall::Maximized(true),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_commands_defers_disabling_frame_flags_until_after_unmaximize_and_resize() {
+        let mut lock = WindowLock::default();
+        let easy_cmds = lock.commands(false, at(1400.0, 860.0));
+
+        let mut target = MockWindowTarget::default();
+        apply_commands_to(&mut target, &easy_cmds);
+
+        assert_eq!(
+            target.calls,
+            vec![
+                RecordedCall::Maximized(false),
+                RecordedCall::InnerSize(MIN_SIZE),
+                RecordedCall::FrameFlags(Some(false), Some(false)),
+            ]
+        );
+
+        // Even if disabling flags are ordered ahead of Maximized(false)/InnerSize,
+        // apply_commands still defers them until after geometry changes complete.
+        let reordered = [
+            WindowCommand::Resizable(false),
+            WindowCommand::EnableMaximizeButton(false),
+            WindowCommand::Maximized(false),
+            WindowCommand::InnerSize(MIN_SIZE),
+        ];
+        let mut target2 = MockWindowTarget::default();
+        apply_commands_to(&mut target2, &reordered);
+
+        assert_eq!(
+            target2.calls,
+            vec![
+                RecordedCall::Maximized(false),
+                RecordedCall::InnerSize(MIN_SIZE),
+                RecordedCall::FrameFlags(Some(false), Some(false)),
+            ]
+        );
     }
 }
