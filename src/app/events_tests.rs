@@ -1929,3 +1929,150 @@ async fn real_repair_clears_stale_scan_diff_while_dry_run_and_zero_fixes_preserv
         "real repair with fixed_count == 0 must preserve ScanDiff"
     );
 }
+
+#[tokio::test]
+async fn explicit_quit_during_self_update_closes_without_relaunching_new_executable() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RELAUNCHED: AtomicBool = AtomicBool::new(false);
+    RELAUNCHED.store(false, Ordering::SeqCst);
+
+    let (mut app, dir) = app_with_scratch_audit_log();
+    app.system_actions.start_installed_update = |_| {
+        RELAUNCHED.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+
+    // User explicitly requests quit while self-update install is in flight.
+    app.request_quit();
+    assert!(!app.should_quit);
+    assert!(app.quit_when_repairs_end);
+
+    app.bg_tx
+        .send(BackgroundEvent::UpdateInstallFinished {
+            version: "v0.2.0".to_string(),
+            release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0".to_string(),
+            result: Ok(installed_update()),
+        })
+        .unwrap();
+    app.process_background_events();
+
+    assert!(!app.is_updating);
+    assert!(
+        app.should_quit,
+        "app must close once the in-flight update finishes after request_quit"
+    );
+    assert!(
+        app.update.restart_into.is_none(),
+        "restart_into must not be armed when user explicitly requested quit"
+    );
+    assert!(
+        !RELAUNCHED.load(Ordering::SeqCst),
+        "explicit quit must never relaunch the new executable"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn explicit_quit_during_repair_cancels_already_queued_update_relaunch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RELAUNCHED: AtomicBool = AtomicBool::new(false);
+    RELAUNCHED.store(false, Ordering::SeqCst);
+
+    let (mut app, tx) = repairing_app(1);
+    app.system_actions.start_installed_update = |_| {
+        RELAUNCHED.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic.exe"));
+
+    // User quits while the repair is still running.
+    app.request_quit();
+    assert!(app.quit_when_repairs_end);
+    assert!(app.update.restart_into.is_none());
+
+    tx.send(RepairEvent::RepairsCancelled {
+        fixed_count: 0,
+        failed_count: 0,
+        remaining: 1,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+
+    assert!(app.should_quit);
+    assert!(
+        !RELAUNCHED.load(Ordering::SeqCst),
+        "cancelling out via request_quit must not relaunch a previously parked update"
+    );
+}
+
+#[tokio::test]
+async fn deferred_self_update_waits_for_open_non_confirm_modals() {
+    use crate::app::state::SettingInput;
+    use crate::config::SettingId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RELAUNCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+    RELAUNCH_COUNT.store(0, Ordering::SeqCst);
+
+    // 1. Open CrashReport modal defers relaunch until closed.
+    let (mut app, dir) = app_with_scratch_audit_log();
+    app.system_actions.start_installed_update = |_| {
+        RELAUNCH_COUNT.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let crash_bytes =
+        include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000_winmedic.bin");
+    let crash_events =
+        crate::utils::event_xml::parse_events(&crate::utils::decode::decode_output(crash_bytes));
+    let offer_time =
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 10, 13, 22, 0, 0).unwrap();
+    app.offer_crashes(&[], &crash_events, offer_time);
+    app.open_crash_report();
+    assert!(
+        app.overlays.crash_report.is_some(),
+        "CrashReport modal should be open"
+    );
+    app.bg_tx
+        .send(BackgroundEvent::UpdateInstallFinished {
+            version: "v0.2.0".to_string(),
+            release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0".to_string(),
+            result: Ok(installed_update()),
+        })
+        .unwrap();
+    app.process_background_events();
+
+    assert!(!app.should_quit, "CrashReport modal must block relaunch");
+    assert_eq!(RELAUNCH_COUNT.load(Ordering::SeqCst), 0);
+    assert!(app.update.restart_into.is_some());
+
+    // 2. Switching to an open SettingInput modal also keeps relaunch deferred.
+    app.overlays.crash_report = None;
+    app.overlays.setting_input = Some(SettingInput {
+        setting_id: SettingId::TempCleanThresholdMb,
+        setting_name: "Temp file threshold".to_string(),
+        unit: "MB".to_string(),
+        min_value: 100,
+        max_value: 100_000,
+        buffer: "500".to_string(),
+        error_msg: None,
+    });
+    app.process_background_events();
+
+    assert!(!app.should_quit, "SettingInput modal must block relaunch");
+    assert_eq!(RELAUNCH_COUNT.load(Ordering::SeqCst), 0);
+    assert!(app.update.restart_into.is_some());
+
+    // 3. Closing all modals allows the deferred relaunch to proceed.
+    app.overlays.setting_input = None;
+    app.process_background_events();
+
+    assert!(app.should_quit);
+    assert_eq!(RELAUNCH_COUNT.load(Ordering::SeqCst), 1);
+    assert!(app.update.restart_into.is_none());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
