@@ -130,12 +130,12 @@ pub fn sfc_outcome(run_log: &str) -> SfcOutcome {
 }
 
 /// Whether a `sfc /scannow` ran to its end.
-pub(super) fn scannow_finished(run_log: &str) -> bool {
+pub fn scannow_finished(run_log: &str) -> bool {
     run_log.contains("[SR] Repair complete")
 }
 
 /// What SFC printed after its progress bar, or all of it when it had none.
-pub(super) fn sfc_message(stdout: &str) -> String {
+pub fn sfc_message(stdout: &str) -> String {
     let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
     let after_progress = lines
         .iter()

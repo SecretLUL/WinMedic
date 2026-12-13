@@ -19,7 +19,8 @@
         ./scripts/virustotal-scan.ps1 target/release/winmedic.exe
 
 .PARAMETER Path
-    The file to upload. Up to 32 MB; larger files need VirusTotal's upload_url.
+    The file to upload. Up to 650 MB (files over 31 MB automatically use
+    VirusTotal's one-time upload_url endpoint).
 
 .PARAMETER ApiKey
     A VirusTotal API key. Defaults to $env:VIRUSTOTAL_API_KEY.
@@ -60,7 +61,13 @@ $name = [System.IO.Path]::GetFileName($Path)
 $sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
 $report = "https://www.virustotal.com/gui/file/$sha256/detection"
 
-$upload = Invoke-RestMethod -Method Post -Uri "$ApiBase/files" -Headers $headers -Form @{ file = Get-Item -LiteralPath $Path }
+$file = Get-Item -LiteralPath $Path
+$uploadUri = if ($file.Length -gt 31MB) {
+    (Invoke-RestMethod -Method Get -Uri "$ApiBase/files/upload_url" -Headers $headers).data
+} else {
+    "$ApiBase/files"
+}
+$upload = Invoke-RestMethod -Method Post -Uri $uploadUri -Headers $headers -Form @{ file = $file }
 $id = $upload.data.id
 Write-Host "Uploaded $name ($sha256), analysis $id"
 

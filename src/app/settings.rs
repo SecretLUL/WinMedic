@@ -414,32 +414,7 @@ impl App {
             _ => None,
         };
         if let Some((enabled, frequency_hours)) = needs_sync {
-            let sync = self.system_actions.sync_helper_task;
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                self.status_message = Some(message.clone());
-                let tx = self.bg_tx.clone();
-                handle.spawn(async move {
-                    let blocking =
-                        tokio::task::spawn_blocking(move || sync(enabled, frequency_hours));
-                    let result = match tokio::time::timeout(Duration::from_secs(30), blocking).await
-                    {
-                        Ok(Ok(res)) => res,
-                        Ok(Err(_)) => {
-                            Err("background scan task sync stopped unexpectedly".to_string())
-                        }
-                        Err(_) => Err("background scan task sync timed out".to_string()),
-                    };
-                    let _ = tx.send(BackgroundEvent::HelperTaskSynced {
-                        setting_id: id,
-                        requested_enabled: enabled,
-                        base_message: message,
-                        result,
-                    });
-                });
-            } else {
-                let result = sync(enabled, frequency_hours);
-                self.finish_helper_task_sync(id, enabled, message, result);
-            }
+            self.enqueue_helper_task_sync(id, enabled, frequency_hours, message);
         } else {
             self.status_message = Some(message);
         }
@@ -460,13 +435,66 @@ impl App {
         self.module_statuses = Self::reconcile_module_statuses(&statuses, &self.module_statuses);
     }
 
+    fn enqueue_helper_task_sync(
+        &mut self,
+        id: SettingId,
+        enabled: bool,
+        frequency_hours: u32,
+        message: String,
+    ) {
+        self.helper_sync.seq = self.helper_sync.seq.wrapping_add(1);
+        let seq = self.helper_sync.seq;
+        let sync = self.system_actions.sync_helper_task;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.status_message = Some(message.clone());
+            if self.helper_sync.in_flight {
+                // Serialize `schtasks.exe`: record only the latest desired
+                // state to run immediately once the active sync finishes.
+                self.helper_sync.pending = Some((id, enabled, frequency_hours, message));
+                return;
+            }
+            self.helper_sync.in_flight = true;
+            let tx = self.bg_tx.clone();
+            handle.spawn(async move {
+                let blocking = tokio::task::spawn_blocking(move || sync(enabled, frequency_hours));
+                let result = match tokio::time::timeout(Duration::from_secs(30), blocking).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => Err("background scan task sync stopped unexpectedly".to_string()),
+                    Err(_) => Err("background scan task sync timed out".to_string()),
+                };
+                let _ = tx.send(BackgroundEvent::HelperTaskSynced {
+                    seq,
+                    setting_id: id,
+                    requested_enabled: enabled,
+                    base_message: message,
+                    result,
+                });
+            });
+        } else {
+            let result = sync(enabled, frequency_hours);
+            self.finish_helper_task_sync(seq, id, enabled, message, result);
+        }
+    }
+
     pub(super) fn finish_helper_task_sync(
         &mut self,
+        seq: u64,
         id: SettingId,
         requested_enabled: bool,
         mut message: String,
         synced: Result<(), String>,
     ) {
+        self.helper_sync.in_flight = false;
+        if let Some((next_id, next_enabled, next_freq, next_msg)) = self.helper_sync.pending.take()
+        {
+            // A newer toggle superseded this sync: start converging Windows
+            // to the latest desired state and ignore the stale result.
+            self.enqueue_helper_task_sync(next_id, next_enabled, next_freq, next_msg);
+            return;
+        }
+        if seq != self.helper_sync.seq {
+            return;
+        }
         match synced {
             // A background scan that could not be set up is off, and the
             // setting says so: left on, every start of the window tried again.

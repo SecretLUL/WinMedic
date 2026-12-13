@@ -583,6 +583,19 @@ impl RegBackupManager {
         records
     }
 
+    /// Reserve a non-colliding file path inside the backup folder while holding
+    /// the folder open without `FILE_SHARE_DELETE`, for external tools such as
+    /// `bcdedit.exe /export` that write the backup file directly.
+    pub fn reserve_file_path(
+        &self,
+        stem: &str,
+        extension: &str,
+    ) -> Result<(File, PathBuf), String> {
+        let (folder, real) = self.open_folder_to_write()?;
+        let name = free_name(&real, stem, extension);
+        Ok((folder, real.join(name)))
+    }
+
     /// Write `bytes` into the backup folder as `name`, for a copy that
     /// WinMedic never reads back, such as the hosts file's. Its path is
     /// named like a backup's, from the folder as this manager was given it.

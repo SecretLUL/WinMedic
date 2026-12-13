@@ -3007,3 +3007,57 @@ async fn ncsi_repair_readback_failure_refused_write_and_already_enabled() {
     assert!(msg.contains("already enabled"), "{msg}");
     assert!(!mock.executed().iter().any(|c| c.contains("reg.exe add")));
 }
+
+#[tokio::test]
+async fn static_ip_adapter_dead_dns_is_advice_only_and_refuses_auto_reset() {
+    // Physical adapter with DHCP disabled (`Disabled`) + dead static DNS.
+    let static_adapters =
+        "{11111111-2222-3333-4444-555555555555}|Up|Up|Disabled|192.168.1.50|Ethernet\n";
+    let tcpip = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\{11111111-2222-3333-4444-555555555555}\r\n    NameServer    REG_SZ    10.0.0.53\r\n\r\n";
+
+    let mock = MockCommandRunner::new();
+    mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(static_adapters));
+    mock.add_response("reg.exe query HKLM\\SYSTEM", CmdOutput::ok(tcpip));
+    mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    mock.add_response(SERVER_PROBE, server_timeout());
+    mock.add_response(PROBE, not_resolved());
+    mock.add_response("ping.exe", ping_answers());
+
+    let module = NetworkModule::with_runner(Arc::new(mock.clone()));
+    let issues = module.scan(None).await.unwrap();
+    let dns_issue = issues
+        .iter()
+        .find(|i| i.id.starts_with("net_static_dns_dead_"))
+        .expect("static-IP dead DNS finding must be raised");
+    assert!(
+        dns_issue.advice_only,
+        "static-IP adapter dead DNS must be advice_only"
+    );
+    assert!(
+        !dns_issue.is_selected,
+        "static-IP adapter dead DNS must NOT be auto-selected"
+    );
+
+    // Attempting to fix it directly must refuse without calling Set-DnsClientServerAddress.
+    let err = module.fix(&dns_issue.id, None).await.unwrap_err();
+    assert!(err.contains("DHCP is disabled"), "{err}");
+    assert!(
+        !mock
+            .executed()
+            .iter()
+            .any(|c| c.contains("Set-DnsClientServerAddress")),
+        "fix_dead_dns must not reset DNS on a static-IP adapter"
+    );
+}
+
+#[test]
+fn non_ascii_proxy_and_pac_urls_never_panic_on_utf8_boundaries() {
+    assert_eq!(proxy_endpoints("прокси:8080"), vec!["прокси:8080"]);
+    assert_eq!(
+        proxy_endpoints("proxy-ü.local:8080"),
+        vec!["proxy-ü.local:8080"]
+    );
+    assert_eq!(pac_url_endpoint("file://Ü/proxy.pac"), None);
+    assert_eq!(pac_url_endpoint("прокси://host/pac"), None);
+}
