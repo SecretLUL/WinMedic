@@ -10,6 +10,18 @@
 //!   cancellation handling.
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
+use crate::modules::offline_rescue::{
+    BcdStoreDiscovery, ClockFn, DEFAULT_WINLOGON_SHELL, DEFAULT_WINLOGON_USERINIT, FileMtimeFn,
+    OFFLINE_BCD_NUMPROC_ID, OFFLINE_BCD_REMOVE_MEMORY_ID, OFFLINE_BCD_SAFEBOOT_ID,
+    OFFLINE_BCD_TRUNCATE_MEMORY_ID, OFFLINE_PENDING_UPDATES_ID, OFFLINE_WINLOGON_SHELL_ID,
+    OFFLINE_WINLOGON_USERINIT_ID, OfflineBcdState, PendingUpdateState, default_clock,
+    default_file_mtime, discover_offline_bcd_store, dism_get_packages_args,
+    dism_revert_deferred_to_boot, dism_revert_pending_args, find_recent_boot_drivers,
+    inspect_pending_xml, is_valid_winlogon_userinit, is_winre_ramdisk_path,
+    offline_bcd_element_for_issue, offline_bcd_element_still_active, offline_bcd_issues,
+    offline_winlogon_shell_issue, offline_winlogon_userinit_issue, parse_dism_pending_packages,
+    parse_offline_bcd_enum, pending_updates_issue, recent_boot_drivers_issue,
+};
 use crate::modules::system_integrity::{
     ComponentStoreHealth, cbs_unrepaired_corruption, last_sfc_run,
 };
@@ -17,8 +29,10 @@ use crate::modules::{
     DiagnosticModule, FixProgress, ModuleProgress, SERVICING_TIMEOUT, Unchecked, console_lines,
     dism_finished, send_progress,
 };
+use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegKeyValues};
+use chrono::Local;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -218,6 +232,14 @@ impl OfflineTarget {
 
     pub fn cbs_log(&self) -> PathBuf {
         self.windows_dir.join("Logs").join("CBS").join("CBS.log")
+    }
+
+    pub fn winsxs_pending_xml(&self) -> PathBuf {
+        self.windows_dir.join("WinSxS").join("pending.xml")
+    }
+
+    pub fn drivers_dir(&self) -> PathBuf {
+        self.windows_dir.join("System32").join("drivers")
     }
 }
 
@@ -615,6 +637,19 @@ pub struct OfflineModule {
     /// Directory where offline `sfc.exe /OFFLOGFILE=...` writes its temporary
     /// verification log (defaults to `std::env::temp_dir()`).
     sfc_log_dir: PathBuf,
+    /// Whether to back up offline registry values / BCD stores before mutating.
+    auto_backup_registry: bool,
+    /// Directory used by [`RegBackupManager`] for offline backups.
+    backup_dir: PathBuf,
+    /// Optional explicit offline BCD store file path (overrides boot-root discovery).
+    bcd_store_override: Option<PathBuf>,
+    /// Running host's Windows root used to ensure offline BCD discovery never
+    /// touches the live host system volume (e.g. `--offline C:\Windows.old`).
+    live_windows_root: PathBuf,
+    /// Injectable clock for boot-start driver recency checks.
+    clock: ClockFn,
+    /// Injectable file mtime reader for boot-start driver recency checks.
+    file_mtime: FileMtimeFn,
 }
 
 impl OfflineModule {
@@ -628,6 +663,12 @@ impl OfflineModule {
             cancel,
             mount_prefix: None,
             sfc_log_dir: std::env::temp_dir(),
+            auto_backup_registry: true,
+            backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
+            bcd_store_override: None,
+            live_windows_root: crate::utils::cmd::windows_root(),
+            clock: default_clock(),
+            file_mtime: default_file_mtime(),
         }
     }
 
@@ -646,12 +687,60 @@ impl OfflineModule {
             cancel,
             mount_prefix: None,
             sfc_log_dir: std::env::temp_dir(),
+            auto_backup_registry: true,
+            backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
+            bcd_store_override: None,
+            // Inert sentinel drive so TempDir fixtures under C:\Users\...\Temp
+            // are not mistaken for the live OS volume unless a test explicitly
+            // sets `with_live_windows_root`.
+            live_windows_root: PathBuf::from(r"Z:\WinMedicLiveTest"),
+            clock: default_clock(),
+            file_mtime: default_file_mtime(),
         }
     }
 
     /// Override the directory used for temporary `/OFFLOGFILE=` logs (tests).
     pub fn with_sfc_log_dir(mut self, dir: PathBuf) -> Self {
         self.sfc_log_dir = dir;
+        self
+    }
+
+    /// Configure whether offline registry and BCD repairs take backups first.
+    pub fn backing_up_registry(mut self, enabled: bool) -> Self {
+        self.auto_backup_registry = enabled;
+        self
+    }
+
+    /// Override the backup directory used by [`RegBackupManager`] (tests).
+    pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
+        self.backup_dir = dir;
+        self
+    }
+
+    /// Explicitly point to an offline BCD store file (e.g. a mounted EFI
+    /// System Partition's `EFI\Microsoft\Boot\BCD` or a temp file in tests).
+    pub fn with_bcd_store(mut self, path: PathBuf) -> Self {
+        self.bcd_store_override = Some(path);
+        self
+    }
+
+    /// Override the running host's Windows root used to guard offline BCD
+    /// discovery against touching the live system volume (tests).
+    pub fn with_live_windows_root(mut self, path: PathBuf) -> Self {
+        self.live_windows_root = path;
+        self
+    }
+
+    /// Override the wall-clock source used for boot-start driver recency checks.
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Override the file modification-time reader used for boot-start driver
+    /// recency checks.
+    pub fn with_file_mtime(mut self, file_mtime: FileMtimeFn) -> Self {
+        self.file_mtime = file_mtime;
         self
     }
 
@@ -723,13 +812,139 @@ impl OfflineModule {
         args
     }
 
+    async fn check_pending_updates(
+        &self,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Option<Issue> {
+        let mut state = PendingUpdateState::default();
+        let pending_xml = self.target.winsxs_pending_xml();
+        match inspect_pending_xml(&pending_xml) {
+            Ok(Some(bytes)) => {
+                state.pending_xml_path = Some(pending_xml);
+                state.pending_xml_bytes = Some(bytes);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.not_checked.push(format!(
+                    "Offline WinSxS\\pending.xml was not checked ({err})."
+                ));
+            }
+        }
+
+        let args = dism_get_packages_args(&self.target);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        send_progress(
+            progress_tx,
+            self.id(),
+            10,
+            "Checking offline image for stuck pending updates...",
+            Some(&format!("Running dism.exe {}...", args.join(" "))),
+        )
+        .await;
+
+        match self
+            .runner
+            .run("dism.exe", &arg_refs, OFFLINE_DISM_CHECK_TIMEOUT)
+            .await
+        {
+            Ok(out) if dism_finished(&out) => match parse_dism_pending_packages(&out.stdout) {
+                Ok(pkgs) => state.pending_packages = pkgs,
+                Err(reason) => {
+                    self.not_checked.push(format!(
+                        "Offline pending packages were not checked: {reason}."
+                    ));
+                }
+            },
+            Ok(out) => {
+                self.not_checked.push(format!(
+                    "Offline pending packages were not checked: DISM /Get-Packages failed (exit code {:?}).",
+                    out.exit_code
+                ));
+            }
+            Err(err) => {
+                self.not_checked.push(format!(
+                    "Offline pending packages were not checked: DISM could not run ({err})."
+                ));
+            }
+        }
+
+        state
+            .has_pending()
+            .then(|| pending_updates_issue(self.id(), &self.target, &state))
+    }
+
+    async fn read_offline_bcd(&self, bcd_path: &Path) -> Result<OfflineBcdState, String> {
+        let bcd_arg = strip_verbatim_prefix(&bcd_path.to_string_lossy());
+        let out = self
+            .runner
+            .run(
+                "bcdedit.exe",
+                &["/store", &bcd_arg, "/enum", "{default}"],
+                Duration::from_secs(15),
+            )
+            .await?;
+        if !out.success {
+            let detail = [out.stderr.trim(), out.stdout.trim()].join(" ");
+            return Err(format!(
+                "bcdedit /store {bcd_arg} /enum {{default}} failed (exit code {:?}): {}",
+                out.exit_code,
+                detail.trim()
+            ));
+        }
+        parse_offline_bcd_enum(&out.stdout)
+    }
+
+    async fn check_offline_bcd(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Vec<Issue> {
+        let bcd_path = match discover_offline_bcd_store(
+            &self.target,
+            self.bcd_store_override.as_deref(),
+            &self.live_windows_root,
+        ) {
+            BcdStoreDiscovery::Found(path) => path,
+            BcdStoreDiscovery::SkippedLiveVolume(root) => {
+                self.not_checked.push(format!(
+                    "Offline BCD store was not checked: target boot volume '{}' shares the live host system drive, skipped to avoid modifying the running OS's BCD store.",
+                    root.display()
+                ));
+                return Vec::new();
+            }
+            BcdStoreDiscovery::NotFound => {
+                self.not_checked.push(
+                    "Offline BCD store was not checked: no BCD file was found under the target boot volume (EFI\\Microsoft\\Boot\\BCD or Boot\\BCD)."
+                        .to_string(),
+                );
+                return Vec::new();
+            }
+        };
+
+        send_progress(
+            progress_tx,
+            self.id(),
+            50,
+            "Checking offline BCD store for boot traps...",
+            Some(&format!("Inspecting {}...", bcd_path.display())),
+        )
+        .await;
+
+        match self.read_offline_bcd(&bcd_path).await {
+            Ok(state) => {
+                offline_bcd_issues(self.id(), &bcd_path, &state, self.auto_backup_registry)
+            }
+            Err(err) => {
+                self.not_checked
+                    .push(format!("Offline BCD store was not checked: {err}."));
+                Vec::new()
+            }
+        }
+    }
+
     async fn check_dism(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Option<Issue> {
         let args = self.dism_check_args();
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         send_progress(
             progress_tx,
             self.id(),
-            15,
+            25,
             "Checking offline component store (DISM /CheckHealth)...",
             Some(&format!("Running dism.exe {}...", args.join(" "))),
         )
@@ -864,7 +1079,7 @@ impl OfflineModule {
         send_progress(
             progress_tx,
             self.id(),
-            45,
+            65,
             "Inspecting offline SYSTEM registry hive (read-only)...",
             Some(&format!("Loading {}...", hive_path.display())),
         )
@@ -958,6 +1173,38 @@ impl OfflineModule {
             }
         }
 
+        if !self.cancel.is_cancelled() {
+            let services_key = format!(r"{mount_key}\{control_set}\Services");
+            match registry::query(&*self.runner, &services_key, true).await {
+                Ok(Some(keys)) => {
+                    let now = (self.clock)();
+                    let recent = find_recent_boot_drivers(
+                        &keys,
+                        &services_key,
+                        &self.target.windows_dir,
+                        now,
+                        &*self.file_mtime,
+                    );
+                    if !recent.is_empty() {
+                        issues.push(recent_boot_drivers_issue(
+                            self.id(),
+                            &self.target,
+                            &control_set,
+                            &recent,
+                            now,
+                        ));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.not_checked.push(
+                        "Offline boot-start drivers were not checked: could not enumerate Services in the SYSTEM hive."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
         issues
     }
 
@@ -981,7 +1228,7 @@ impl OfflineModule {
         send_progress(
             progress_tx,
             self.id(),
-            75,
+            85,
             "Inspecting offline SOFTWARE registry hive (read-only)...",
             Some(&format!("Loading {}...", hive_path.display())),
         )
@@ -1115,34 +1362,16 @@ impl OfflineModule {
             return issues;
         }
 
-        // 3. Winlogon\Shell hijack / corruption
+        // 3. Winlogon\Shell hijack / corruption (repairable offline)
         let winlogon_key = format!(r"{mount_key}\Microsoft\Windows NT\CurrentVersion\Winlogon");
         match registry::query_value(&*self.runner, &winlogon_key, "Shell").await {
             Ok(Some(val)) if !is_valid_winlogon_shell(&val.data) => {
-                issues.push(
-                    Issue::new(
-                        "offline_winlogon_shell",
-                        self.id(),
-                        "Offline Winlogon Shell is modified (desktop may not load)",
-                        "Offline Shell",
-                        Severity::Critical,
-                        RiskScore::High,
-                        "Winlogon\\Shell in the offline SOFTWARE hive does not point to explorer.exe. Windows may boot to a black screen or launch an unintended executable instead of the desktop.",
-                        format!(
-                            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell = '{}'",
-                            val.data
-                        ),
-                        "Restore Winlogon\\Shell to 'explorer.exe' in the offline SOFTWARE hive",
-                        vec![
-                            format!(
-                                "Load {} into HKLM\\OfflineSoft in WinRE",
-                                self.target.software_hive().display()
-                            ),
-                            r"Set HKLM\OfflineSoft\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell (REG_SZ) to explorer.exe and unload the hive".to_string(),
-                        ],
-                    )
-                    .with_advice_only(),
-                );
+                issues.push(offline_winlogon_shell_issue(
+                    self.id(),
+                    &self.target,
+                    &val.data,
+                    self.auto_backup_registry,
+                ));
             }
             Ok(_) => {}
             Err(_) => {
@@ -1152,7 +1381,391 @@ impl OfflineModule {
             }
         }
 
+        if self.cancel.is_cancelled() {
+            return issues;
+        }
+
+        // 4. Winlogon\Userinit missing userinit.exe / corruption (repairable offline)
+        match registry::query_value(&*self.runner, &winlogon_key, "Userinit").await {
+            Ok(Some(val)) if !is_valid_winlogon_userinit(&val.data) => {
+                issues.push(offline_winlogon_userinit_issue(
+                    self.id(),
+                    &self.target,
+                    &val.data,
+                    self.auto_backup_registry,
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                self.not_checked.push(
+                    "Offline Winlogon\\Userinit could not be read from the SOFTWARE hive."
+                        .to_string(),
+                );
+            }
+        }
+
         issues
+    }
+
+    /// Revert stuck pending servicing actions on the offline image.
+    ///
+    /// NOTE: Exact offline `DISM /Cleanup-Image /RevertPendingActions` output
+    /// (whether DISM clears `pending.xml` immediately or defers final cleanup
+    /// to the target's next boot) has not yet been captured on a real broken
+    /// WinRE image. This handles both outcomes honestly:
+    /// - If read-back confirms `pending.xml` is gone and `/Get-Packages` has no
+    ///   pending packages -> reports verified revert.
+    /// - If DISM finished (`dism_finished`) and signaled deferred next-boot
+    ///   completion (exit `3010` or `/English` deferred-boot message) while
+    ///   pending state still exists on disk -> reports scheduled next-boot
+    ///   revert honestly instead of falsely failing a successful rescue.
+    /// - If DISM failed (`!dism_finished`) or exited 0 with no deferred-boot
+    ///   indication yet pending state remains -> returns `Err`.
+    async fn fix_pending_updates(&self, log_tx: Option<Sender<String>>) -> Result<String, String> {
+        let args = dism_revert_pending_args(&self.target);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self
+            .runner
+            .run_streaming("dism.exe", &arg_refs, log_tx, SERVICING_TIMEOUT)
+            .await?;
+        if !dism_finished(&out) {
+            let detail = out
+                .stderr
+                .lines()
+                .chain(out.stdout.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("no error detail reported");
+            return Err(format!(
+                "Offline DISM /RevertPendingActions failed (exit code {:?}): {detail}",
+                out.exit_code
+            ));
+        }
+
+        let deferred_to_boot = out.exit_code == Some(crate::modules::DISM_DONE_RESTART_PENDING)
+            || dism_revert_deferred_to_boot(&out.stdout);
+
+        // Read-back verification: inspect WinSxS\pending.xml and DISM /Get-Packages.
+        let pending_xml = self.target.winsxs_pending_xml();
+        let xml_present = match inspect_pending_xml(&pending_xml) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) if deferred_to_boot => {
+                return Ok(format!(
+                    "Scheduled pending update revert on {} for the target's next boot (pending.xml could not be re-read: {err}). Boot the target Windows installation and re-scan afterwards.",
+                    self.target.image_root_arg()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "DISM /RevertPendingActions completed, but pending.xml could not be verified ({err})."
+                ));
+            }
+        };
+
+        let verify_args = dism_get_packages_args(&self.target);
+        let verify_refs: Vec<&str> = verify_args.iter().map(String::as_str).collect();
+        let remaining_packages = match self
+            .runner
+            .run("dism.exe", &verify_refs, OFFLINE_DISM_CHECK_TIMEOUT)
+            .await
+        {
+            Ok(verify_out) if dism_finished(&verify_out) => {
+                match parse_dism_pending_packages(&verify_out.stdout) {
+                    Ok(pkgs) => Ok(pkgs),
+                    Err(reason) => Err(format!(
+                        "read-back verification could not parse DISM /Get-Packages ({reason})"
+                    )),
+                }
+            }
+            Ok(verify_out) => Err(format!(
+                "read-back verification via DISM /Get-Packages failed (exit code {:?})",
+                verify_out.exit_code
+            )),
+            Err(err) => Err(format!(
+                "read-back verification via DISM /Get-Packages failed ({err})"
+            )),
+        };
+
+        match (xml_present, remaining_packages) {
+            (false, Ok(pkgs)) if pkgs.is_empty() => Ok(format!(
+                "Reverted stuck pending update actions on {} and verified no pending packages or WinSxS\\pending.xml remain.",
+                self.target.image_root_arg()
+            )),
+            _ if deferred_to_boot => Ok(format!(
+                "Scheduled pending update revert on {} for the target's next boot (DISM deferred completion until startup, so WinSxS\\pending.xml or pending packages remain until the target boots). Restart into the target Windows installation and re-scan afterwards.",
+                self.target.image_root_arg()
+            )),
+            (true, _) => Err(format!(
+                "DISM /RevertPendingActions completed without scheduling a boot-time revert, but {} is still present on disk — pending actions were not cleared.",
+                pending_xml.display()
+            )),
+            (false, Ok(remaining)) => {
+                let list: Vec<String> = remaining
+                    .iter()
+                    .map(|p| format!("{} [{}]", p.identity, p.state))
+                    .collect();
+                Err(format!(
+                    "DISM /RevertPendingActions completed without scheduling a boot-time revert, but pending packages still remain: {}",
+                    list.join(", ")
+                ))
+            }
+            (false, Err(reason)) => Err(format!(
+                "DISM /RevertPendingActions completed, but {reason}."
+            )),
+        }
+    }
+
+    async fn fix_offline_bcd(&self, issue_id: &str) -> Result<String, String> {
+        let element = offline_bcd_element_for_issue(issue_id)
+            .ok_or_else(|| format!("Unknown offline BCD issue id: {issue_id}"))?;
+        let bcd_path = match discover_offline_bcd_store(
+            &self.target,
+            self.bcd_store_override.as_deref(),
+            &self.live_windows_root,
+        ) {
+            BcdStoreDiscovery::Found(path) => path,
+            BcdStoreDiscovery::SkippedLiveVolume(root) => {
+                return Err(format!(
+                    "Refused: offline BCD root '{}' shares the live host system drive. Nothing was changed to avoid modifying the running OS's BCD store.",
+                    root.display()
+                ));
+            }
+            BcdStoreDiscovery::NotFound => {
+                return Err(
+                    "Offline BCD store could not be found under the target boot volume (EFI\\Microsoft\\Boot\\BCD or Boot\\BCD)."
+                        .to_string(),
+                );
+            }
+        };
+
+        let before = self.read_offline_bcd(&bcd_path).await?;
+        if !offline_bcd_element_still_active(&before, issue_id) {
+            return Ok(format!(
+                "Offline BCD element '{element}' is already absent from {{default}} — nothing to change."
+            ));
+        }
+
+        let backup_note = if self.auto_backup_registry {
+            let raw = std::fs::read(&bcd_path).map_err(|e| {
+                format!(
+                    "Aborted: could not read offline BCD store {} for backup ({e}). Nothing was changed.",
+                    bcd_path.display()
+                )
+            })?;
+            let backup_name = format!(
+                "offline_bcd_{}_{}.bcd",
+                Local::now().format("%Y%m%d_%H%M%S"),
+                element
+            );
+            let saved = RegBackupManager::with_dir(self.backup_dir.clone())
+                .save_copy(&backup_name, &raw)
+                .map_err(|e| {
+                    format!(
+                        "Aborted: could not save offline BCD backup ({e}). Nothing was changed."
+                    )
+                })?;
+            let ramdisk_note = if is_winre_ramdisk_path(&saved) {
+                " Note: X:\\ is WinRE's volatile RAM disk — copy this backup to a persistent drive before rebooting."
+            } else {
+                ""
+            };
+            format!(
+                " A BCD backup was saved to {}.{ramdisk_note}",
+                saved.display()
+            )
+        } else {
+            String::new()
+        };
+
+        let bcd_arg = strip_verbatim_prefix(&bcd_path.to_string_lossy());
+        let out = self
+            .runner
+            .run(
+                "bcdedit.exe",
+                &["/store", &bcd_arg, "/deletevalue", "{default}", element],
+                Duration::from_secs(15),
+            )
+            .await?;
+        if !out.success {
+            let detail = [out.stderr.trim(), out.stdout.trim()].join(" ");
+            return Err(format!(
+                "bcdedit /store {bcd_arg} /deletevalue {{default}} {element} failed (exit code {:?}): {}",
+                out.exit_code,
+                detail.trim()
+            ));
+        }
+
+        let after = self.read_offline_bcd(&bcd_path).await.map_err(|err| {
+            format!(
+                "bcdedit removed '{element}', but read-back verification of {bcd_arg} failed ({err})."
+            )
+        })?;
+        if offline_bcd_element_still_active(&after, issue_id) {
+            return Err(format!(
+                "bcdedit accepted the delete, but '{element}' is still active in the offline BCD {{default}} entry."
+            ));
+        }
+
+        Ok(format!(
+            "Removed '{element}' from the offline BCD {{default}} entry ({bcd_arg}) and verified via read-back.{backup_note}"
+        ))
+    }
+
+    async fn fix_offline_winlogon(
+        &self,
+        value_name: &str,
+        default_value: &str,
+        is_valid: fn(&str) -> bool,
+    ) -> Result<String, String> {
+        let hive_path = self.target.software_hive();
+        let guard = self.mount_hive("SOFTWARE", &hive_path).await?;
+        let mount_key = guard.mount_key().to_string();
+
+        // Capture inner result without `?` so `guard.unload().await` ALWAYS
+        // runs on both Ok and Err paths (and `Drop` still catches panics/aborts).
+        let repair_res = self
+            .repair_mounted_winlogon_value(&mount_key, value_name, default_value, is_valid)
+            .await;
+        let unload_res = guard.unload().await;
+
+        match (repair_res, unload_res) {
+            (Ok(msg), Ok(())) => Ok(msg),
+            (Ok(msg), Err(uerr)) => Err(format!(
+                "{msg} However, unloading the offline SOFTWARE hive failed ({uerr})."
+            )),
+            (Err(rerr), Ok(())) => Err(rerr),
+            (Err(rerr), Err(uerr)) => Err(format!(
+                "{rerr} (additionally, unloading the offline SOFTWARE hive failed: {uerr})"
+            )),
+        }
+    }
+
+    async fn repair_mounted_winlogon_value(
+        &self,
+        mount_key: &str,
+        value_name: &str,
+        default_value: &str,
+        is_valid: fn(&str) -> bool,
+    ) -> Result<String, String> {
+        let winlogon_key = format!(r"{mount_key}\Microsoft\Windows NT\CurrentVersion\Winlogon");
+        let current = registry::query_value(&*self.runner, &winlogon_key, value_name).await?;
+        if let Some(ref val) = current
+            && is_valid(&val.data)
+        {
+            return Ok(format!(
+                "Offline Winlogon\\{value_name} is already valid ('{}') — nothing to change.",
+                val.data
+            ));
+        }
+
+        // Export the mounted offline Winlogon key to a standalone `.reg` file in
+        // WinMedic's admin-only backup directory WITHOUT registering an HKLM
+        // one-click rollback anchor: `mount_key` (`HKLM\WinMedicOffline_*`) is
+        // ephemeral and cannot be imported via Settings -> Undo changes once the
+        // hive is unloaded.
+        let backup_note = if current.is_some() && self.auto_backup_registry {
+            let stem = format!(
+                "offline_winlogon_{}_{}",
+                Local::now().format("%Y%m%d_%H%M%S"),
+                value_name.to_ascii_lowercase()
+            );
+            let (_folder, backup_path) = RegBackupManager::with_dir(self.backup_dir.clone())
+                .reserve_file_path(&stem, "reg")
+                .map_err(|e| {
+                    format!(
+                        "Aborted: the registry backup folder for offline Winlogon\\{value_name} could not be prepared ({e}). Nothing was changed."
+                    )
+                })?;
+            let backup_arg = strip_verbatim_prefix(&backup_path.to_string_lossy());
+            let export_out = self
+                .runner
+                .run(
+                    "reg.exe",
+                    &["export", &winlogon_key, &backup_arg, "/y"],
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&backup_path);
+                    format!(
+                        "Aborted: the registry backup of offline Winlogon\\{value_name} failed ({e}). Nothing was changed."
+                    )
+                })?;
+            if !export_out.success {
+                let _ = std::fs::remove_file(&backup_path);
+                let detail = [export_out.stderr.trim(), export_out.stdout.trim()].join(" ");
+                return Err(format!(
+                    "Aborted: the registry backup of offline Winlogon\\{value_name} failed (exit code {:?}): {}. Nothing was changed.",
+                    export_out.exit_code,
+                    detail.trim()
+                ));
+            }
+            let written_len = std::fs::metadata(&backup_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if written_len == 0 {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(format!(
+                    "Aborted: reg export of offline Winlogon\\{value_name} produced no backup file at {}. Nothing was changed.",
+                    backup_path.display()
+                ));
+            }
+            let hive_display = self.target.software_hive().display().to_string();
+            let ramdisk_note = if is_winre_ramdisk_path(&backup_path) {
+                " Note: X:\\ is WinRE's volatile RAM disk — copy this backup to a persistent drive before rebooting."
+            } else {
+                ""
+            };
+            format!(
+                " A manual-restore backup was saved to {} (exported while '{}' was mounted at '{}'; cannot be one-click rolled back on the host — by hand: run `reg load \"{mount_key}\" \"{hive_display}\"`, `reg import \"{backup_arg}\"`, then `reg unload \"{mount_key}\"`).{ramdisk_note}",
+                backup_path.display(),
+                hive_display,
+                mount_key,
+            )
+        } else {
+            String::new()
+        };
+
+        let out = self
+            .runner
+            .run(
+                "reg.exe",
+                &[
+                    "add",
+                    &winlogon_key,
+                    "/v",
+                    value_name,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    default_value,
+                    "/f",
+                ],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            let detail = [out.stderr.trim(), out.stdout.trim()].join(" ");
+            return Err(format!(
+                "Could not restore offline Winlogon\\{value_name} (exit code {:?}): {}",
+                out.exit_code,
+                detail.trim()
+            ));
+        }
+
+        match registry::query_value(&*self.runner, &winlogon_key, value_name).await? {
+            Some(after) if is_valid(&after.data) => Ok(format!(
+                "Restored offline Winlogon\\{value_name} to '{default_value}' and verified via read-back.{backup_note}"
+            )),
+            Some(after) => Err(format!(
+                "reg add accepted the change, but offline Winlogon\\{value_name} still read back as '{}'.",
+                after.data
+            )),
+            None => Err(format!(
+                "reg add accepted the change, but offline Winlogon\\{value_name} was missing on read-back."
+            )),
+        }
     }
 }
 
@@ -1248,7 +1861,18 @@ impl DiagnosticModule for OfflineModule {
             return Ok(issues);
         }
 
-        // 1. Offline DISM CheckHealth
+        // 1. Offline stuck update boot-loop check (WinSxS\pending.xml + DISM /Get-Packages).
+        // Discovered before `offline_dism_corrupt` so within `RepairPhase::ComponentStore`,
+        // `/RevertPendingActions` runs before `/RestoreHealth`.
+        if let Some(pending_issue) = self.check_pending_updates(&progress_tx).await {
+            issues.push(pending_issue);
+        }
+
+        if self.cancel.is_cancelled() {
+            return Ok(issues);
+        }
+
+        // 2. Offline DISM CheckHealth
         let dism_issue = self.check_dism(&progress_tx).await;
         let dism_repairable = dism_issue
             .as_ref()
@@ -1261,11 +1885,11 @@ impl DiagnosticModule for OfflineModule {
             return Ok(issues);
         }
 
-        // 2. Offline CBS.log / SFC status
+        // 3. Offline CBS.log / SFC status
         send_progress(
             &progress_tx,
             self.id(),
-            30,
+            40,
             "Checking offline CBS.log for system file corruption...",
             Some(&format!(
                 "Inspecting {}...",
@@ -1281,14 +1905,21 @@ impl DiagnosticModule for OfflineModule {
             return Ok(issues);
         }
 
-        // 3. Offline SYSTEM hive (critical disabled services)
+        // 4. Offline BCD boot traps (safeboot, numproc, truncatememory, removememory)
+        issues.extend(self.check_offline_bcd(&progress_tx).await);
+
+        if self.cancel.is_cancelled() {
+            return Ok(issues);
+        }
+
+        // 5. Offline SYSTEM hive (critical disabled services + recent Start=0 boot drivers)
         issues.extend(self.check_system_hive(&progress_tx).await);
 
         if self.cancel.is_cancelled() {
             return Ok(issues);
         }
 
-        // 4. Offline SOFTWARE hive (policies, ProfileList .bak, Winlogon\Shell)
+        // 6. Offline SOFTWARE hive (policies, ProfileList .bak, Winlogon\Shell & Userinit)
         issues.extend(self.check_software_hive(&progress_tx).await);
 
         send_progress(
@@ -1416,6 +2047,23 @@ impl DiagnosticModule for OfflineModule {
                         sfc_message(&out.stdout)
                     )),
                 }
+            }
+            OFFLINE_PENDING_UPDATES_ID => self.fix_pending_updates(log_tx).await,
+            OFFLINE_BCD_SAFEBOOT_ID
+            | OFFLINE_BCD_NUMPROC_ID
+            | OFFLINE_BCD_TRUNCATE_MEMORY_ID
+            | OFFLINE_BCD_REMOVE_MEMORY_ID => self.fix_offline_bcd(issue_id).await,
+            OFFLINE_WINLOGON_SHELL_ID => {
+                self.fix_offline_winlogon("Shell", DEFAULT_WINLOGON_SHELL, is_valid_winlogon_shell)
+                    .await
+            }
+            OFFLINE_WINLOGON_USERINIT_ID => {
+                self.fix_offline_winlogon(
+                    "Userinit",
+                    DEFAULT_WINLOGON_USERINIT,
+                    is_valid_winlogon_userinit,
+                )
+                .await
             }
             other => Err(format!(
                 "Offline finding '{other}' is advisory only and cannot be repaired automatically."
@@ -1748,7 +2396,18 @@ mod tests {
         let sfc_msg = module.fix("offline_sfc_corrupt", None).await.unwrap();
         assert!(sfc_msg.contains(r"D:\Windows"), "{sfc_msg}");
 
-        assert!(module.fix("offline_winlogon_shell", None).await.is_err());
+        assert!(
+            module
+                .fix("offline_policy_disable_taskmgr", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            module
+                .fix("offline_recent_boot_drivers", None)
+                .await
+                .is_err()
+        );
 
         let executed = repaired_runner.executed.lock().unwrap().clone();
         assert_eq!(
@@ -2090,6 +2749,986 @@ mod tests {
         assert!(
             !cmds.iter().any(|c| c.contains("unload")),
             "Err from reg load must disarm guard instead of unloading: {cmds:?}"
+        );
+    }
+
+    fn utf16le_reg(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn assert_all_loads_unloaded(executed: &[String], expected_count: usize) {
+        let loads: Vec<String> = executed
+            .iter()
+            .filter_map(|cmd| {
+                cmd.strip_prefix("reg.exe load ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .map(str::to_string)
+            })
+            .collect();
+        let unloads: Vec<String> = executed
+            .iter()
+            .filter_map(|cmd| cmd.strip_prefix("reg.exe unload ").map(str::to_string))
+            .collect();
+        assert_eq!(
+            loads.len(),
+            expected_count,
+            "expected {expected_count} reg load call(s): {executed:?}"
+        );
+        assert_eq!(
+            loads, unloads,
+            "every mounted offline hive must be unloaded: {executed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_updates_scan_and_revert_with_readback_verification() {
+        let dir = TempDir::new("offline_pending_updates");
+        let win = create_fake_offline_windows(&dir);
+        let winsxs = dir.create_dir(r"Windows\WinSxS");
+        let pending_xml = winsxs.join("pending.xml");
+        std::fs::write(&pending_xml, b"<PendingTransaction/>").unwrap();
+
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "/Get-Packages",
+            CmdOutput::with_output(
+                crate::modules::DISM_DONE_RESTART_PENDING,
+                "Packages listing:\r\nPackage Identity : Package_for_RollupFix~amd64~~22621.3007\r\nState : Install Pending\r\nThe operation completed successfully.\r\n",
+                "",
+            ),
+        );
+        mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+
+        let module =
+            OfflineModule::with_runner(target.clone(), mock.clone(), CancellationToken::new());
+        let issues = module.scan(None).await.expect("scan succeeds");
+
+        let pending = issues
+            .iter()
+            .find(|i| i.id == OFFLINE_PENDING_UPDATES_ID)
+            .expect("should detect stuck pending updates");
+        assert_eq!(pending.severity, Severity::Critical);
+        assert_eq!(pending.risk_score, RiskScore::High);
+        assert!(!pending.is_selected, "High-risk revert must start unticked");
+        assert!(!pending.advice_only);
+        assert_eq!(
+            pending.effective_repair_phase(),
+            RepairPhase::ComponentStore
+        );
+        assert!(pending.technical_details.contains("pending.xml"));
+        assert!(pending.technical_details.contains("Install Pending"));
+
+        // Verify /English and /NoRestart were passed to DISM /Get-Packages.
+        let get_pkg_cmd = mock
+            .executed()
+            .into_iter()
+            .find(|c| c.contains("/Get-Packages"))
+            .expect("DISM /Get-Packages must run");
+        assert!(get_pkg_cmd.contains("/English"), "{get_pkg_cmd}");
+        assert!(get_pkg_cmd.contains("/NoRestart"), "{get_pkg_cmd}");
+
+        // Repair failure: pending.xml still on disk after /RevertPendingActions -> honest Err.
+        let fail_mock = Arc::new(MockCommandRunner::new());
+        fail_mock.add_response(
+            "/RevertPendingActions",
+            CmdOutput::ok("The operation completed successfully."),
+        );
+        let fail_mod =
+            OfflineModule::with_runner(target.clone(), fail_mock, CancellationToken::new());
+        let err = fail_mod
+            .fix(OFFLINE_PENDING_UPDATES_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("pending.xml is still present"), "{err}");
+
+        // Repair failure: pending.xml removed, but /Get-Packages still shows pending package -> Err.
+        let still_pending_mock = Arc::new(MockCommandRunner::new());
+        let xml_to_delete = pending_xml.clone();
+        still_pending_mock.on_command(move |prog, args| {
+            if prog == "dism.exe" && args.contains(&"/RevertPendingActions") {
+                let _ = std::fs::remove_file(&xml_to_delete);
+                return Some(Ok(CmdOutput::ok("The operation completed successfully.")));
+            }
+            None
+        });
+        still_pending_mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok(
+                "Packages listing:\r\nPackage Identity : Pkg_Stuck\r\nState : Uninstall Pending\r\n",
+            ),
+        );
+        let still_mod = OfflineModule::with_runner(
+            target.clone(),
+            still_pending_mock,
+            CancellationToken::new(),
+        );
+        let err = still_mod
+            .fix(OFFLINE_PENDING_UPDATES_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("pending packages still remain"), "{err}");
+
+        // Happy path A (immediate clear): /RevertPendingActions deletes pending.xml
+        // and read-back reports Installed (constructed sample).
+        std::fs::write(&pending_xml, b"<PendingTransaction/>").unwrap();
+        let ok_mock = Arc::new(MockCommandRunner::new());
+        let xml_to_delete2 = pending_xml.clone();
+        ok_mock.on_command(move |prog, args| {
+            if prog == "dism.exe" && args.contains(&"/RevertPendingActions") {
+                let _ = std::fs::remove_file(&xml_to_delete2);
+                return Some(Ok(CmdOutput::ok("The operation completed successfully.")));
+            }
+            None
+        });
+        ok_mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok(
+                "Packages listing:\r\nPackage Identity : Pkg_OK\r\nState : Installed\r\nThe operation completed successfully.\r\n",
+            ),
+        );
+        let ok_mod =
+            OfflineModule::with_runner(target.clone(), ok_mock.clone(), CancellationToken::new());
+        let msg = ok_mod
+            .fix(OFFLINE_PENDING_UPDATES_ID, None)
+            .await
+            .expect("immediate revert + read-back succeeds");
+        assert!(
+            msg.contains("Reverted stuck pending update actions"),
+            "{msg}"
+        );
+        let revert_cmd = ok_mock
+            .executed()
+            .into_iter()
+            .find(|c| c.contains("/RevertPendingActions"))
+            .expect("RevertPendingActions must run");
+        assert!(revert_cmd.contains("/English"), "{revert_cmd}");
+        assert!(revert_cmd.contains("/NoRestart"), "{revert_cmd}");
+
+        // Happy path B (deferred to next boot): DISM reports revert deferred until
+        // next boot (or exits 3010) while pending.xml / Install Pending remain on disk ->
+        // must report scheduled next-boot revert honestly instead of false Err.
+        std::fs::write(&pending_xml, b"<PendingTransaction/>").unwrap();
+        let deferred_mock = Arc::new(MockCommandRunner::new());
+        deferred_mock.add_response(
+            "/RevertPendingActions",
+            CmdOutput::ok(
+                "Reverting pending actions from the image....\r\nThe pending actions will be reverted after the next boot.\r\nThe operation completed successfully.\r\n",
+            ),
+        );
+        deferred_mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok(
+                "Packages listing:\r\nPackage Identity : Pkg_Pending\r\nState : Install Pending\r\n",
+            ),
+        );
+        let deferred_mod =
+            OfflineModule::with_runner(target.clone(), deferred_mock, CancellationToken::new());
+        let deferred_msg = deferred_mod
+            .fix(OFFLINE_PENDING_UPDATES_ID, None)
+            .await
+            .expect("deferred next-boot revert must succeed honestly");
+        assert!(
+            deferred_msg.contains("next boot") && deferred_msg.contains("re-scan afterwards"),
+            "{deferred_msg}"
+        );
+
+        // Exit 3010 (DISM_DONE_RESTART_PENDING) with remaining pending state also
+        // reports scheduled next-boot revert honestly.
+        let reboot_code_mock = Arc::new(MockCommandRunner::new());
+        reboot_code_mock.add_response(
+            "/RevertPendingActions",
+            CmdOutput::with_output(
+                crate::modules::DISM_DONE_RESTART_PENDING,
+                "The operation completed successfully.",
+                "",
+            ),
+        );
+        reboot_code_mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok(
+                "Packages listing:\r\nPackage Identity : Pkg_Pending\r\nState : Install Pending\r\n",
+            ),
+        );
+        let reboot_code_mod =
+            OfflineModule::with_runner(target, reboot_code_mock, CancellationToken::new());
+        let reboot_msg = reboot_code_mod
+            .fix(OFFLINE_PENDING_UPDATES_ID, None)
+            .await
+            .expect("exit 3010 deferred revert must succeed honestly");
+        assert!(reboot_msg.contains("next boot"), "{reboot_msg}");
+    }
+
+    #[tokio::test]
+    async fn pending_updates_dism_failure_records_unchecked() {
+        let dir = TempDir::new("offline_pending_unchecked");
+        let win = create_fake_offline_windows(&dir);
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "/Get-Packages",
+            CmdOutput::failed(740, "Error: 740 Elevated permissions are required."),
+        );
+        mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+
+        let module = OfflineModule::with_runner(target, mock, CancellationToken::new());
+        let issues = module.scan(None).await.expect("scan finishes cleanly");
+        assert!(
+            !issues.iter().any(|i| i.id == OFFLINE_PENDING_UPDATES_ID),
+            "must not invent a finding on DISM refusal"
+        );
+        let unchecked = module.not_checked();
+        assert!(
+            unchecked
+                .iter()
+                .any(|n| n.contains("Offline pending packages were not checked")),
+            "failed DISM /Get-Packages must record Unchecked: {unchecked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_bcd_detects_traps_backs_up_repairs_and_verifies_readback() {
+        let dir = TempDir::new("offline_bcd_rescue");
+        let win = create_fake_offline_windows(&dir);
+        let efi_boot = dir.create_dir(r"EFI\Microsoft\Boot");
+        let bcd_file = efi_boot.join("BCD");
+        std::fs::write(&bcd_file, b"fake-offline-bcd-hive").unwrap();
+        let backup_dir = dir.join("backups");
+
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        // Constructed bcdedit /enum {default} samples (live capture requires elevation).
+        let bcd_with_traps_constructed = "\
+Windows Boot Loader\r\n\
+-------------------\r\n\
+identifier              {default}\r\n\
+device                  partition=D:\r\n\
+path                    \\Windows\\system32\\winload.efi\r\n\
+safeboot                Minimal\r\n\
+numproc                 1\r\n\
+truncatememory          0x10000000\r\n\
+removememory            1024\r\n";
+        let bcd_clean_constructed = "\
+Windows Boot Loader\r\n\
+-------------------\r\n\
+identifier              {default}\r\n\
+device                  partition=D:\r\n\
+path                    \\Windows\\system32\\winload.efi\r\n";
+
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
+        );
+        mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        mock.add_response("/enum {default}", CmdOutput::ok(bcd_with_traps_constructed));
+        mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+
+        let module =
+            OfflineModule::with_runner(target.clone(), mock.clone(), CancellationToken::new())
+                .with_backup_dir(backup_dir.clone());
+        let issues = module.scan(None).await.expect("scan succeeds");
+
+        for id in [
+            OFFLINE_BCD_SAFEBOOT_ID,
+            OFFLINE_BCD_NUMPROC_ID,
+            OFFLINE_BCD_TRUNCATE_MEMORY_ID,
+            OFFLINE_BCD_REMOVE_MEMORY_ID,
+        ] {
+            let issue = issues
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap_or_else(|| panic!("expected {id} in {issues:?}"));
+            assert_eq!(issue.risk_score, RiskScore::High);
+            assert!(!issue.is_selected, "{id} must start unticked");
+            assert!(!issue.advice_only);
+            assert_eq!(
+                issue.effective_repair_phase(),
+                RepairPhase::PoliciesAndServices
+            );
+        }
+
+        // Repair `safeboot` with backup enabled + read-back clearing safeboot.
+        let fix_mock = Arc::new(MockCommandRunner::new());
+        fix_mock.add_sequence(
+            "/enum {default}",
+            [
+                Ok(CmdOutput::ok(bcd_with_traps_constructed)),
+                Ok(CmdOutput::ok(bcd_clean_constructed)),
+            ],
+        );
+        fix_mock.add_response("/deletevalue {default} safeboot", CmdOutput::ok(""));
+
+        let fix_mod =
+            OfflineModule::with_runner(target.clone(), fix_mock.clone(), CancellationToken::new())
+                .with_backup_dir(backup_dir.clone())
+                .backing_up_registry(true);
+        let msg = fix_mod
+            .fix(OFFLINE_BCD_SAFEBOOT_ID, None)
+            .await
+            .expect("BCD safeboot repair succeeds");
+        assert!(msg.contains("Removed 'safeboot'"), "{msg}");
+        assert!(msg.contains("BCD backup was saved"), "{msg}");
+        // Verify backup file was created inside the temp backup dir.
+        let backup_files: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bcd"))
+            .collect();
+        assert_eq!(backup_files.len(), 1, "expected 1 offline BCD backup file");
+
+        // Read-back failure: deletevalue exits 0, but read-back still shows truncatememory -> Err.
+        let stuck_mock = Arc::new(MockCommandRunner::new());
+        stuck_mock.add_response("/enum {default}", CmdOutput::ok(bcd_with_traps_constructed));
+        stuck_mock.add_response("/deletevalue {default} truncatememory", CmdOutput::ok(""));
+        let stuck_mod =
+            OfflineModule::with_runner(target.clone(), stuck_mock, CancellationToken::new())
+                .backing_up_registry(false);
+        let err = stuck_mod
+            .fix(OFFLINE_BCD_TRUNCATE_MEMORY_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("still active"), "{err}");
+
+        // Live system volume guard: when target shares the live host's drive
+        // (e.g. `--offline C:\Windows.old`), scan records Unchecked and never
+        // invokes bcdedit, and fix() refuses cleanly.
+        let live_guard_mock = Arc::new(MockCommandRunner::new());
+        live_guard_mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
+        );
+        live_guard_mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        live_guard_mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        live_guard_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        live_guard_mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+        let live_guard_mod = OfflineModule::with_runner(
+            target.clone(),
+            live_guard_mock.clone(),
+            CancellationToken::new(),
+        )
+        .with_live_windows_root(dir.join("LiveWindows"));
+        let _ = live_guard_mod.scan(None).await.unwrap();
+        assert!(
+            live_guard_mod
+                .not_checked()
+                .iter()
+                .any(|n| n.contains("shares the live host system drive")),
+            "live-volume BCD must be skipped with Unchecked: {:?}",
+            live_guard_mod.not_checked()
+        );
+        let refused = live_guard_mod
+            .fix(OFFLINE_BCD_SAFEBOOT_ID, None)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("live host system drive"), "{refused}");
+        assert!(
+            !live_guard_mock
+                .executed()
+                .iter()
+                .any(|c| c.starts_with("bcdedit.exe")),
+            "must never run bcdedit against live host volume: {:?}",
+            live_guard_mock.executed()
+        );
+
+        // Missing BCD store fails safe with Unchecked.
+        std::fs::remove_file(&bcd_file).unwrap();
+        let no_bcd_mock = Arc::new(MockCommandRunner::new());
+        no_bcd_mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
+        );
+        no_bcd_mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        no_bcd_mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        no_bcd_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        no_bcd_mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+        let no_bcd_mod =
+            OfflineModule::with_runner(target, no_bcd_mock.clone(), CancellationToken::new());
+        let _ = no_bcd_mod.scan(None).await.unwrap();
+        assert!(
+            no_bcd_mod
+                .not_checked()
+                .iter()
+                .any(|n| n.contains("Offline BCD store was not checked")),
+            "missing BCD must record Unchecked: {:?}",
+            no_bcd_mod.not_checked()
+        );
+        assert!(
+            !no_bcd_mock
+                .executed()
+                .iter()
+                .any(|c| c.starts_with("bcdedit.exe")),
+            "must not invoke bcdedit when offline BCD store is missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_winlogon_shell_and_userinit_repair_backup_readback_and_unload() {
+        let dir = TempDir::new("offline_winlogon_fix");
+        let win = create_fake_offline_windows(&dir);
+        let backup_dir = dir.join("backups");
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+
+        let winlogon_key = r"HKEY_LOCAL_MACHINE\WinMedicOffline_WL_SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+        let reg_export_text = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[{winlogon_key}]\r\n\"Shell\"=\"cmd.exe\"\r\n\"Userinit\"=\"\"\r\n"
+        );
+        let reg_export_bytes = utf16le_reg(&reg_export_text);
+
+        // 1. Scan detects both Shell and Userinit as repairable High-risk unticked findings.
+        let scan_mock = Arc::new(MockCommandRunner::new());
+        scan_mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
+        );
+        scan_mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        scan_mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        scan_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        scan_mock.add_response(
+            "Winlogon /v Shell",
+            CmdOutput::ok(format!(
+                "{winlogon_key}\r\n    Shell    REG_SZ    cmd.exe\r\n"
+            )),
+        );
+        scan_mock.add_response(
+            "Winlogon /v Userinit",
+            CmdOutput::ok(format!("{winlogon_key}\r\n    Userinit    REG_SZ    \r\n")),
+        );
+        scan_mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+
+        let scan_mod =
+            OfflineModule::with_runner(target.clone(), scan_mock.clone(), CancellationToken::new())
+                .with_mount_prefix("WinMedicOffline_WL");
+        let issues = scan_mod.scan(None).await.unwrap();
+        for id in [OFFLINE_WINLOGON_SHELL_ID, OFFLINE_WINLOGON_USERINIT_ID] {
+            let issue = issues
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap_or_else(|| panic!("expected {id}"));
+            assert_eq!(issue.severity, Severity::Critical);
+            assert_eq!(issue.risk_score, RiskScore::High);
+            assert!(!issue.is_selected, "{id} must start unticked");
+            assert!(!issue.advice_only, "{id} must be repairable");
+            assert_eq!(
+                issue.effective_repair_phase(),
+                RepairPhase::PoliciesAndServices
+            );
+        }
+        assert_all_loads_unloaded(&scan_mock.executed(), 2);
+
+        // 2. Repair Winlogon\Shell with anchored backup + read-back + guaranteed reg unload.
+        let shell_mock = Arc::new(MockCommandRunner::new());
+        shell_mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        shell_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        shell_mock.add_written_file("reg.exe export ", 2, reg_export_bytes.clone());
+        shell_mock.add_response("reg.exe export ", CmdOutput::ok(""));
+        shell_mock.add_response("reg.exe add ", CmdOutput::ok(""));
+        shell_mock.add_response(
+            "Winlogon /v Shell",
+            CmdOutput::ok(format!(
+                "{winlogon_key}\r\n    Shell    REG_SZ    cmd.exe\r\n"
+            )),
+        );
+        shell_mock.add_response_after(
+            "reg.exe add ",
+            "Winlogon /v Shell",
+            CmdOutput::ok(format!(
+                "{winlogon_key}\r\n    Shell    REG_SZ    explorer.exe\r\n"
+            )),
+        );
+
+        let shell_mod = OfflineModule::with_runner(
+            target.clone(),
+            shell_mock.clone(),
+            CancellationToken::new(),
+        )
+        .with_mount_prefix("WinMedicOffline_WL")
+        .with_backup_dir(backup_dir.clone())
+        .backing_up_registry(true);
+        let msg = shell_mod
+            .fix(OFFLINE_WINLOGON_SHELL_ID, None)
+            .await
+            .expect("Shell repair succeeds");
+        assert!(msg.contains("explorer.exe"), "{msg}");
+        assert!(msg.contains("manual-restore backup"), "{msg}");
+        assert!(msg.contains("reg load"), "{msg}");
+        assert!(msg.contains("reg import"), "{msg}");
+        assert!(msg.contains("reg unload"), "{msg}");
+        assert!(msg.contains("WinMedicOffline_WL_SOFTWARE"), "{msg}");
+        assert_all_loads_unloaded(&shell_mock.executed(), 1);
+        assert!(
+            RegBackupManager::with_dir(backup_dir.clone())
+                .list_backups()
+                .is_empty(),
+            "offline hive backup must not create an un-restorable host one-click rollback anchor"
+        );
+        let reg_backups: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("reg"))
+            .collect();
+        assert_eq!(
+            reg_backups.len(),
+            1,
+            "Shell repair must write a standalone .reg backup file"
+        );
+
+        // 3. Repair Winlogon\Userinit with manual-restore backup + read-back + guaranteed reg unload.
+        let userinit_mock = Arc::new(MockCommandRunner::new());
+        userinit_mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        userinit_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        userinit_mock.add_written_file("reg.exe export ", 2, reg_export_bytes);
+        userinit_mock.add_response("reg.exe export ", CmdOutput::ok(""));
+        userinit_mock.add_response("reg.exe add ", CmdOutput::ok(""));
+        userinit_mock.add_response(
+            "Winlogon /v Userinit",
+            CmdOutput::ok(format!("{winlogon_key}\r\n    Userinit    REG_SZ    \r\n")),
+        );
+        userinit_mock.add_response_after(
+            "reg.exe add ",
+            "Winlogon /v Userinit",
+            CmdOutput::ok(format!(
+                "{winlogon_key}\r\n    Userinit    REG_SZ    {DEFAULT_WINLOGON_USERINIT}\r\n"
+            )),
+        );
+
+        let userinit_mod = OfflineModule::with_runner(
+            target.clone(),
+            userinit_mock.clone(),
+            CancellationToken::new(),
+        )
+        .with_mount_prefix("WinMedicOffline_WL")
+        .with_backup_dir(backup_dir.clone())
+        .backing_up_registry(true);
+        let msg = userinit_mod
+            .fix(OFFLINE_WINLOGON_USERINIT_ID, None)
+            .await
+            .expect("Userinit repair succeeds");
+        assert!(msg.contains(DEFAULT_WINLOGON_USERINIT), "{msg}");
+        assert!(msg.contains("manual-restore backup"), "{msg}");
+        assert_all_loads_unloaded(&userinit_mock.executed(), 1);
+        let reg_backups_after: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("reg"))
+            .collect();
+        assert_eq!(
+            reg_backups_after.len(),
+            2,
+            "Userinit repair must also write a standalone .reg backup file"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_winlogon_repair_always_unloads_hive_on_every_error_path() {
+        let dir = TempDir::new("offline_winlogon_unload_err");
+        let win = create_fake_offline_windows(&dir);
+        let backup_dir = dir.join("backups");
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        let winlogon_key = r"HKEY_LOCAL_MACHINE\WinMedicOffline_ERR_SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+
+        // Error path A: backup (reg export) fails -> aborts before reg add AND still unloads hive.
+        let mock_backup_err = Arc::new(MockCommandRunner::new());
+        mock_backup_err.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock_backup_err.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock_backup_err.add_response(
+            "Winlogon /v Shell",
+            CmdOutput::ok(format!(
+                "{winlogon_key}\r\n    Shell    REG_SZ    evil.exe\r\n"
+            )),
+        );
+        mock_backup_err.add_response("reg.exe export ", CmdOutput::failed(1, "Access denied"));
+
+        let mod_a = OfflineModule::with_runner(
+            target.clone(),
+            mock_backup_err.clone(),
+            CancellationToken::new(),
+        )
+        .with_mount_prefix("WinMedicOffline_ERR")
+        .with_backup_dir(backup_dir.clone())
+        .backing_up_registry(true);
+        let err = mod_a
+            .fix(OFFLINE_WINLOGON_SHELL_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("registry backup"), "{err}");
+        assert!(
+            !mock_backup_err
+                .executed()
+                .iter()
+                .any(|c| c.starts_with("reg.exe add ")),
+            "must abort before reg add when backup fails"
+        );
+        assert_all_loads_unloaded(&mock_backup_err.executed(), 1);
+
+        // Error path B: reg add fails -> returns Err AND still unloads hive.
+        let mock_add_err = Arc::new(MockCommandRunner::new());
+        mock_add_err.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock_add_err.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock_add_err.add_response("reg.exe add ", CmdOutput::failed(1, "Write protected"));
+        mock_add_err.add_response(
+            "Winlogon /v Shell",
+            CmdOutput::ok(format!(
+                "{winlogon_key}\r\n    Shell    REG_SZ    evil.exe\r\n"
+            )),
+        );
+
+        let mod_b = OfflineModule::with_runner(
+            target.clone(),
+            mock_add_err.clone(),
+            CancellationToken::new(),
+        )
+        .with_mount_prefix("WinMedicOffline_ERR")
+        .backing_up_registry(false);
+        let err = mod_b
+            .fix(OFFLINE_WINLOGON_SHELL_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Could not restore"), "{err}");
+        assert!(
+            !mock_add_err
+                .executed()
+                .iter()
+                .any(|c| c.starts_with("reg.exe export ")),
+            "auto_backup_registry = false must skip reg export"
+        );
+        assert_all_loads_unloaded(&mock_add_err.executed(), 1);
+
+        // Error path C: reg add exits 0, but read-back still shows corrupted value -> Err AND unload.
+        let mock_readback_err = Arc::new(MockCommandRunner::new());
+        mock_readback_err.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock_readback_err.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock_readback_err.add_response("reg.exe add ", CmdOutput::ok(""));
+        mock_readback_err.add_response(
+            "Winlogon /v Userinit",
+            CmdOutput::ok(format!(
+                "{winlogon_key}\r\n    Userinit    REG_SZ    cmd.exe\r\n"
+            )),
+        );
+
+        let mod_c =
+            OfflineModule::with_runner(target, mock_readback_err.clone(), CancellationToken::new())
+                .with_mount_prefix("WinMedicOffline_ERR")
+                .backing_up_registry(false);
+        let err = mod_c
+            .fix(OFFLINE_WINLOGON_USERINIT_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("still read back as 'cmd.exe'"), "{err}");
+        assert_all_loads_unloaded(&mock_readback_err.executed(), 1);
+    }
+
+    #[tokio::test]
+    async fn recent_boot_start_drivers_emits_advice_only_by_hand_and_unloads_system_hive() {
+        use crate::engine::issue::BY_HAND;
+        use crate::modules::offline_rescue::OFFLINE_RECENT_BOOT_DRIVERS_ID;
+        use std::time::SystemTime;
+
+        let dir = TempDir::new("offline_boot_drivers");
+        let win = create_fake_offline_windows(&dir);
+        let drivers_dir = dir.create_dir(r"Windows\System32\drivers");
+        std::fs::write(drivers_dir.join("badboot.sys"), b"fake-sys").unwrap();
+        std::fs::write(drivers_dir.join("oldboot.sys"), b"fake-sys").unwrap();
+        std::fs::write(drivers_dir.join("ntfs.sys"), b"fake-sys").unwrap();
+
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        let two_days_ago = now - Duration::from_secs(2 * 86_400);
+        let fourteen_days_ago = now - Duration::from_secs(14 * 86_400);
+
+        let services_dump = concat!(
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_DRV_SYSTEM\\ControlSet002\\Services\\BadBootDrv\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x1\r\n",
+            "    ImagePath    REG_EXPAND_SZ    system32\\drivers\\badboot.sys\r\n",
+            "\r\n",
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_DRV_SYSTEM\\ControlSet002\\Services\\OldBootDrv\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x1\r\n",
+            "    ImagePath    REG_EXPAND_SZ    system32\\drivers\\oldboot.sys\r\n",
+            "\r\n",
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_DRV_SYSTEM\\ControlSet002\\Services\\NTFS\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x2\r\n",
+            "    ImagePath    REG_EXPAND_SZ    system32\\drivers\\ntfs.sys\r\n",
+        );
+
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
+        );
+        mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock.add_response(
+            "\\Select /v Current",
+            CmdOutput::ok(
+                "HKEY_LOCAL_MACHINE\\WinMedicOffline_DRV_SYSTEM\\Select\r\n    Current    REG_DWORD    0x2\r\n",
+            ),
+        );
+        mock.add_response("ControlSet002\\Services /s", CmdOutput::ok(services_dump));
+        mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+
+        let module = OfflineModule::with_runner(target, mock.clone(), CancellationToken::new())
+            .with_mount_prefix("WinMedicOffline_DRV")
+            .with_clock(Arc::new(move || now))
+            .with_file_mtime(Arc::new(move |p| match p.file_name()?.to_str()? {
+                "badboot.sys" | "ntfs.sys" => Some(two_days_ago),
+                "oldboot.sys" => Some(fourteen_days_ago),
+                _ => None,
+            }));
+
+        let issues = module.scan(None).await.expect("scan succeeds");
+        let drv_issue = issues
+            .iter()
+            .find(|i| i.id == OFFLINE_RECENT_BOOT_DRIVERS_ID)
+            .expect("should report recently modified non-inbox Start=0 driver");
+
+        assert_eq!(drv_issue.severity, Severity::Critical);
+        assert_eq!(drv_issue.risk_score, RiskScore::High);
+        assert!(
+            drv_issue.advice_only,
+            "must never auto-disable boot drivers"
+        );
+        assert!(!drv_issue.is_selected);
+        assert!(
+            drv_issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)),
+            "all rescue steps must start with BY_HAND: {:?}",
+            drv_issue.fix_steps
+        );
+        assert!(drv_issue.technical_details.contains("badboot.sys"));
+        assert!(drv_issue.technical_details.contains("BadBootDrv"));
+        assert!(drv_issue.technical_details.contains("ControlSet002"));
+        assert!(!drv_issue.technical_details.contains("oldboot.sys"));
+        assert!(!drv_issue.technical_details.contains("ntfs.sys"));
+
+        // fix() must refuse automatic disabling.
+        assert!(
+            module
+                .fix(OFFLINE_RECENT_BOOT_DRIVERS_ID, None)
+                .await
+                .is_err()
+        );
+        assert_all_loads_unloaded(&mock.executed(), 2);
+    }
+
+    #[tokio::test]
+    async fn system_services_query_error_records_unchecked_and_still_unloads_hive() {
+        let dir = TempDir::new("offline_services_err_unload");
+        let win = create_fake_offline_windows(&dir);
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "/Get-Packages",
+            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
+        );
+        mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok("No component store corruption detected."),
+        );
+        mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+        mock.add_response(
+            "ControlSet001\\Services /s",
+            CmdOutput::with_output(1, "", "ERROR: Access is denied."),
+        );
+        mock.add_response(
+            "reg.exe query ",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: The system was unable to find the specified registry key or value.",
+            ),
+        );
+
+        let module = OfflineModule::with_runner(target, mock.clone(), CancellationToken::new())
+            .with_mount_prefix("WinMedicOffline_SVCERR");
+        let _ = module.scan(None).await.expect("scan finishes cleanly");
+
+        assert!(
+            module
+                .not_checked()
+                .iter()
+                .any(|n| n.contains("Offline boot-start drivers were not checked")),
+            "Services /s failure must record Unchecked: {:?}",
+            module.not_checked()
+        );
+        assert_all_loads_unloaded(&mock.executed(), 2);
+    }
+
+    /// Runner that stalls during `reg.exe add` (simulating Ctrl+C aborting
+    /// `fix_offline_winlogon` mid-write) and records `reg load` / `reg unload`.
+    struct StallAddRunner {
+        add_started: tokio::sync::Notify,
+        loaded_keys: Mutex<Vec<String>>,
+        unloaded_keys: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for StallAddRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            if program == "reg.exe" {
+                match args.first().copied() {
+                    Some("load") => {
+                        if let Some(key) = args.get(1) {
+                            self.loaded_keys.lock().unwrap().push((*key).to_string());
+                        }
+                        return Ok(CmdOutput::ok(""));
+                    }
+                    Some("query") => {
+                        let key = args.get(1).copied().unwrap_or_default();
+                        let expanded = key.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
+                        return Ok(CmdOutput::ok(format!(
+                            "{expanded}\r\n    Shell    REG_SZ    cmd.exe\r\n"
+                        )));
+                    }
+                    Some("add") => {
+                        self.add_started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Some("unload") => {
+                        if let Some(key) = args.get(1) {
+                            self.unloaded_keys.lock().unwrap().push((*key).to_string());
+                        }
+                        return Ok(CmdOutput::ok(""));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_winlogon_repair_mid_write_still_unloads_software_hive() {
+        let dir = TempDir::new("offline_winlogon_abort");
+        let win = create_fake_offline_windows(&dir);
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+
+        let runner = Arc::new(StallAddRunner {
+            add_started: tokio::sync::Notify::new(),
+            loaded_keys: Mutex::new(Vec::new()),
+            unloaded_keys: Mutex::new(Vec::new()),
+        });
+        let module = OfflineModule::with_runner(target, runner.clone(), CancellationToken::new())
+            .backing_up_registry(false);
+
+        let task = tokio::spawn(async move {
+            let _ = module.fix(OFFLINE_WINLOGON_SHELL_ID, None).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), runner.add_started.notified())
+            .await
+            .expect("reg add should start promptly");
+        task.abort();
+        let _ = task.await;
+        flush_pending_unloads(Duration::from_secs(5)).await;
+
+        let loaded = runner.loaded_keys.lock().unwrap().clone();
+        assert_eq!(loaded.len(), 1, "expected 1 SOFTWARE hive load");
+        assert_eq!(
+            *runner.unloaded_keys.lock().unwrap(),
+            loaded,
+            "Drop guard must unload SOFTWARE hive when Winlogon repair is aborted mid-write"
         );
     }
 }

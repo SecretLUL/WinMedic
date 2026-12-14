@@ -1,0 +1,19 @@
+Der aktive Status wird abgefragt...
+
+Globale TCP-Parameter
+----------------------------------------------
+Zustand der empfangsseitigen Skalierung          : enabled 
+Autom. Abstimmungsgrad Empfangsfenster    : normal 
+Add-On "Überlastungssteuerungsanbieter"  : default 
+ECN-Funktion                      : disabled 
+RFC 1323-Zeitstempel                 : disabled 
+RTO (anfänglich)                         : 1000 
+Zustand der Empfangssegmentzusammenfügung    : enabled 
+Nicht-SACK-RTT-Widerstandsfähigkeit             : disabled 
+Maximale SYN-Neuübertragungen             : 4 
+Fast Open                           : enabled 
+Fast Open-Fallback                  : enabled 
+HyStart                             : enabled 
+Proportionale Ratenreduzierung         : enabled 
+Schrittsteuerungsprofil                      : off 
+

@@ -24,6 +24,44 @@ fn reg_output(lines: &str) -> CmdOutput {
 
 const DSREGCMD_STANDALONE: &str = "AzureAdJoined : NO\r\nEnterpriseJoined : NO\r\n";
 
+fn add_healthy_extra_checks(mock: &MockCommandRunner) {
+    mock.add_response(
+        "Get-NetFirewallProfile",
+        CmdOutput::ok(
+            r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Private","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Public","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#,
+        ),
+    );
+    mock.add_response(
+        "Confirm-SecureBootUEFI",
+        CmdOutput::ok(r#"{"ok":true,"firmware":"UEFI","secure_boot":true}"#),
+    );
+    mock.add_response(
+        r"SecureBoot\Servicing",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    Updated\r\n    WindowsUEFICA2023Capable    REG_DWORD    0x2\r\n",
+        ),
+    );
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        r"Session Manager\Environment",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\r\n",
+        ),
+    );
+    mock.add_response(
+        r"HKLM\SOFTWARE\Classes\exefile\shell\open\command",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    \"%1\" %*\r\n",
+        ),
+    );
+    mock.add_response(
+        "/v Userinit",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
+        ),
+    );
+}
+
 fn healthy_mock() -> MockCommandRunner {
     let mock = MockCommandRunner::new();
     mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
@@ -37,6 +75,7 @@ fn healthy_mock() -> MockCommandRunner {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
+    add_healthy_extra_checks(&mock);
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     mock
@@ -381,6 +420,7 @@ async fn bcd_scan_uses_wmi_and_falls_back_to_bcdedit_or_reports_not_checked() {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
+    add_healthy_extra_checks(&mock2);
     mock2.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock2.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
@@ -830,6 +870,7 @@ async fn tool_privacy_and_authroot_policies_respect_domain_join_and_repair_clean
             "Get-MpPreference",
             CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
         );
+        add_healthy_extra_checks(mock);
         mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
         mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     };
@@ -1107,6 +1148,7 @@ async fn defender_broad_exclusions_scan_raises_warning_advice_only_and_ignores_p
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
     );
+    add_healthy_extra_checks(&mock_safe);
     mock_safe.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock_safe.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     let safe_issues = build_module(mock_safe, dir.path(), false)
@@ -1141,6 +1183,7 @@ async fn desktop_without_wlan_or_bluetooth_hardware_raises_no_false_positives() 
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
+    add_healthy_extra_checks(&mock);
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
@@ -1237,6 +1280,7 @@ async fn conditional_services_hardware_query_failure_reports_not_checked() {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
+    add_healthy_extra_checks(&mock);
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
@@ -1395,6 +1439,7 @@ async fn defender_policy_broad_exclusions_and_unprivileged_not_checked() {
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
     );
+    add_healthy_extra_checks(&mock2);
     mock2.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock2.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 

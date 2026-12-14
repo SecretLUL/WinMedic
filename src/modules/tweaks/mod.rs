@@ -13,11 +13,18 @@
 //! network, no sound, no updates — are ticked by default.
 
 mod bcd;
+pub mod bcd_hypervisor;
 mod defender;
 mod devices;
+pub mod file_assoc_logon;
+pub mod firewall;
 mod hosts;
+pub mod hvci_blockers;
+pub mod installer_lock;
+pub mod path_env;
 mod policies;
 mod profiles;
+pub mod secure_boot_ca;
 /// Why a service cannot start, down to the device, for the tweaks check.
 pub mod service_chain;
 mod services;
@@ -2486,11 +2493,63 @@ impl DiagnosticModule for TweaksModule {
             }
         }
 
-        // 9. hosts
+        // 9. Windows traps & core environment (MSI lock, System PATH, file assoc/Winlogon/AppInit, Hypervisor BCD)
         send_progress(
             &progress_tx,
             self.id(),
-            94,
+            92,
+            "Checking Windows installer lock, System PATH, file associations, and hypervisor BCD...",
+            Some("Checking Installer\\InProgress, System Path, .lnk/exefile/Userinit/AppInit_DLLs, and hypervisorlaunchtype"),
+        )
+        .await;
+        issues.extend(installer_lock::scan(&*self.runner, &self.config, &self.not_checked).await);
+        issues.extend(
+            path_env::scan(
+                &*self.runner,
+                &self.config,
+                &self.windows_root,
+                &self.not_checked,
+            )
+            .await,
+        );
+        issues.extend(
+            file_assoc_logon::scan(
+                &*self.runner,
+                &self.config,
+                &self.windows_root,
+                &*self.drive_type,
+                &self.not_checked,
+            )
+            .await,
+        );
+        issues.extend(
+            bcd_hypervisor::scan(
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.not_checked,
+            )
+            .await,
+        );
+
+        // 10. Security diagnostics (Firewall profiles/outbound, Secure Boot 2026 CA, HVCI blockers)
+        send_progress(
+            &progress_tx,
+            self.id(),
+            95,
+            "Checking Windows Firewall, Secure Boot 2026 CA, and HVCI blockers...",
+            Some("Checking Defender Firewall profiles, Secure Boot CA rollover, and CodeIntegrity HVCI driver blocks"),
+        )
+        .await;
+        issues.extend(firewall::scan(&*self.runner, &self.config, &self.not_checked).await);
+        issues.extend(secure_boot_ca::scan(&*self.runner, &self.not_checked).await);
+        issues.extend(hvci_blockers::scan(&*self.runner, &self.not_checked).await);
+
+        // 11. hosts
+        send_progress(
+            &progress_tx,
+            self.id(),
+            97,
             "Checking the hosts file...",
             Some(&format!("Reading {}...", self.hosts_path.display())),
         )
@@ -2587,6 +2646,35 @@ impl DiagnosticModule for TweaksModule {
                 .run("ipconfig.exe", &["/flushdns"], Duration::from_secs(8))
                 .await;
             return Ok(message);
+        }
+        if installer_lock::handles_issue(issue_id) {
+            return installer_lock::fix(&*self.runner, &self.config, &self.backup_dir).await;
+        }
+        if path_env::handles_issue(issue_id) {
+            return path_env::fix(
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.windows_root,
+            )
+            .await;
+        }
+        if file_assoc_logon::handles_issue(issue_id) {
+            return file_assoc_logon::fix(
+                issue_id,
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.windows_root,
+                &*self.drive_type,
+            )
+            .await;
+        }
+        if bcd_hypervisor::handles_issue(issue_id) {
+            return bcd_hypervisor::fix(&*self.runner, &self.config, &self.backup_dir).await;
+        }
+        if firewall::is_firewall_issue(issue_id) {
+            return firewall::fix(&*self.runner, &self.config, &self.backup_dir, issue_id).await;
         }
         Err(format!("Unknown tweaks issue id: {issue_id}"))
     }

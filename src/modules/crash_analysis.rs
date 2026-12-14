@@ -479,7 +479,7 @@ impl DiagnosticModule for CrashAnalysisModule {
     }
 
     fn description(&self) -> &'static str {
-        "Parses kernel minidumps, BugCheck events, GPU TDR resets, CPU throttling and Explorer add-on crashes"
+        "Parses kernel minidumps, BugCheck events, GPU TDR resets, CPU throttling, Audio APO crashes, and Explorer add-on crashes"
     }
 
     fn icon(&self) -> &'static str {
@@ -513,6 +513,24 @@ impl DiagnosticModule for CrashAnalysisModule {
             Err(err) => {
                 self.not_checked.push(EXPLORER_NOT_CHECKED);
                 dbg.warn(format!("Explorer's crashes were not checked: {err}"))
+                    .await
+            }
+        }
+
+        // Windows Audio Device Graph Isolation (audiodg.exe) crashing in a
+        // third-party Audio Processing Object (APO): no blue screen either.
+        match crate::modules::audio_health::apo_findings(
+            &*self.runner,
+            self.id(),
+            &self.windows_dir,
+        )
+        .await
+        {
+            Ok(found) => issues.extend(found),
+            Err(err) => {
+                self.not_checked
+                    .push(crate::modules::audio_health::APO_NOT_CHECKED);
+                dbg.warn(format!("Audio APO crashes were not checked: {err}"))
                     .await
             }
         }

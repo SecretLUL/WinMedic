@@ -1,0 +1,992 @@
+Microsoft-PnP-Hilfsprogramm
+
+Veröffentlichter Name:     oem51.inf
+Originalname:      amdafd.inf
+Anbietername:      AMD
+Klassenname:         Extension
+Klassen-GUID:         {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+Erweiterungs-ID:       {749c0fb3-1916-4f9d-9a9c-d3876af81ec2}
+Treiberversion:     04/14/2026 26.20.0.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem66.inf
+Originalname:      amdappcompat.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     09/09/2025 1.0.0.3
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem74.inf
+Originalname:      amdfendr.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     07/17/2026 26.20.0.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem23.inf
+Originalname:      amdgpio2.inf
+Anbietername:      Advanced Micro Devices, Inc
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     03/22/2026 2.2.0.137
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem27.inf
+Originalname:      amdgpio3.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     11/10/2025 3.0.5.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem26.inf
+Originalname:      amdi2c.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     09/09/2026 1.2.0.133
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem35.inf
+Originalname:      amdpcibridgeextension.inf
+Anbietername:      AMD
+Klassenname:         Extension
+Klassen-GUID:         {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+Erweiterungs-ID:       {122e82d5-85d9-4053-8eaa-e3c2051f3276}
+Treiberversion:     09/10/2025 25.20.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem55.inf
+Originalname:      amdpcidev.inf
+Anbietername:      Advanced Micro Devices
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     09/09/2025 1.0.0.90
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem32.inf
+Originalname:      amdppkg.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     07/23/2026 8.0.0.65
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem42.inf
+Originalname:      amdpsp.inf
+Anbietername:      Advanced Micro Devices Inc.
+Klassenname:         SecurityDevices
+Klassen-GUID:         {d94ee5d8-d189-4994-83d2-f68d7d41b0e6}
+Treiberversion:     06/04/2026 5.46.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem97.inf
+Originalname:      amdxe.inf
+Anbietername:      AMD
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     03/13/2026 26.10.0.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem5.inf
+Originalname:      appleusb.inf
+Anbietername:      Apple, Inc.
+Klassenname:         USBDevice
+Klassen-GUID:         {88bae032-5a81-49f0-bc3d-a4ff138216d6}
+Treiberversion:     06/14/2023 538.0.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem21.inf
+Originalname:      bm2300ews.inf
+Anbietername:      Pantum
+Klassenname:         USB
+Klassen-GUID:         {36fc9e60-c465-11cf-8056-444553540000}
+Treiberversion:     04/01/2024 1.0.2.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem95.inf
+Originalname:      httptousbbridge.inf
+Anbietername:      Brother
+Klassenname:         Ports
+Klassen-GUID:         {4d36e978-e325-11ce-bfc1-08002be10318}
+Treiberversion:     05/29/2025 2.0.43.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem99.inf
+Originalname:      hznusb.inf
+Anbietername:      Omnissa, LLC
+Klassenname:         USB
+Klassen-GUID:         {36fc9e60-c465-11cf-8056-444553540000}
+Treiberversion:     06/21/2026 8.14.16.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem18.inf
+Originalname:      logi_joy_bus_enum.inf
+Anbietername:      Logitech
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     02/05/2026 2026.0.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem96.inf
+Originalname:      logi_joy_hid.inf
+Anbietername:      Logitech
+Klassenname:         HIDClass
+Klassen-GUID:         {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Treiberversion:     09/02/2022 2022.3.0.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem14.inf
+Originalname:      logi_joy_vir_hid.inf
+Anbietername:      Logitech
+Klassenname:         HIDClass
+Klassen-GUID:         {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Treiberversion:     02/05/2026 2026.0.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem89.inf
+Originalname:      logi_lamparray_hid.inf
+Anbietername:      Logitech
+Klassenname:         HIDClass
+Klassen-GUID:         {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Treiberversion:     06/17/2026 1.1.91.2790
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem58.inf
+Originalname:      logi_lamparray_usb.inf
+Anbietername:      Logitech
+Klassenname:         USB
+Klassen-GUID:         {36fc9e60-c465-11cf-8056-444553540000}
+Treiberversion:     06/17/2026 1.1.91.2790
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem28.inf
+Originalname:      smbusamd.inf
+Anbietername:      Advanced Micro Devices, Inc
+Klassenname:         System
+Klassen-GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     09/09/2025 5.12.0.44
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem1.inf
+Originalname:      ssudbus.inf
+Anbietername:      SAMSUNG Electronics Co., Ltd. 
+Klassenname:         USB
+Klassen-GUID:         {36fc9e60-c465-11cf-8056-444553540000}
+Treiberversion:     09/26/2022 2.19.1.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem48.inf
+Originalname:      synthgpdriver.inf
+Anbietername:      XBOX
+Klassenname:         HIDClass
+Klassen-GUID:         {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Treiberversion:     10/08/2026 18.14.58.767
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem76.inf
+Originalname:      xboxsyntheticdeviceext.inf
+Anbietername:      XBOX
+Klassenname:         Extension
+Klassen-GUID:         {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+Erweiterungs-ID:       {ca3c3d7d-4746-4354-91ba-b961456abb4e}
+Treiberversion:     10/08/2026 18.14.58.940
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem75.inf
+Originalname:      xboxwirelessaccessorydriver.inf
+Anbietername:      XBOX
+Klassenname:         HIDClass
+Klassen-GUID:         {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Treiberversion:     10/14/2026 21.34.14.269
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem19.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     11/13/2026 10.0.22030.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem98.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     07/16/2026 10.0.22029.3
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem53.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/05/2026 10.0.22027.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem40.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     01/17/2025 10.0.22021.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem59.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     09/11/2025 10.0.22024.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem79.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     10/11/2026 10.0.22030.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem30.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     12/08/2025 10.0.22026.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem57.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     08/05/2025 10.0.22023.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem12.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     10/14/2025 10.0.22025.3
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem8.inf
+Originalname:      xvdd.inf
+Anbietername:      Xbox
+Klassenname:         SCSIAdapter
+Klassen-GUID:         {4d36e97b-e325-11ce-bfc1-08002be10318}
+Treiberversion:     04/23/2026 10.0.22028.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem61.inf
+Originalname:      adobepdf.inf
+Anbietername:      Adobe
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     11/11/2021 21.3.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem24.inf
+Originalname:      amdfdans.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         SoftwareComponent
+Klassen-GUID:         {5c4c3332-344d-483c-8739-259e934c9cc8}
+Treiberversion:     06/18/2026 1.4.41.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem20.inf
+Originalname:      amdocl.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         SoftwareComponent
+Klassen-GUID:         {5c4c3332-344d-483c-8739-259e934c9cc8}
+Treiberversion:     10/18/2026 32.0.32015.7029
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem84.inf
+Originalname:      amdogl.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         SoftwareComponent
+Klassen-GUID:         {5c4c3332-344d-483c-8739-259e934c9cc8}
+Treiberversion:     10/18/2026 32.0.32015.7029
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem49.inf
+Originalname:      amdsafd.inf
+Anbietername:      AMD
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/05/2024 1.0.0.14
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem77.inf
+Originalname:      amdvlk.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         SoftwareComponent
+Klassen-GUID:         {5c4c3332-344d-483c-8739-259e934c9cc8}
+Treiberversion:     10/18/2026 32.0.32015.7029
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem22.inf
+Originalname:      amdwin-u0205306.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         SoftwareComponent
+Klassen-GUID:         {5c4c3332-344d-483c-8739-259e934c9cc8}
+Treiberversion:     10/18/2026 32.0.32015.7029
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem10.inf
+Originalname:      atihdwt6.inf
+Anbietername:      Advanced Micro Devices
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     05/26/2025 10.0.1.41
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem54.inf
+Originalname:      brimc20a.inf
+Anbietername:      Brother
+Klassenname:         Image
+Klassen-GUID:         {6bdd1fc6-810f-11d0-bec7-08002be2092f}
+Treiberversion:     06/03/2024 1.0.19.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem69.inf
+Originalname:      brofx12a.inf
+Anbietername:      Brother
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     02/19/2014 1.2.0.0
+Name des Signaturgebers:        Brother Industries, Ltd.
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem85.inf
+Originalname:      brofx13a.inf
+Anbietername:      Brother
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     08/07/2020 1.4.2.0
+Name des Signaturgebers:        Brother Industries, Ltd.
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem17.inf
+Originalname:      brprc20a.inf
+Anbietername:      Brother
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     11/26/2024 1.7.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem67.inf
+Originalname:      davincikeyboards.inf
+Anbietername:      Blackmagic Design
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     07/16/2025 1.6.4.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem33.inf
+Originalname:      davincipanels.inf
+Anbietername:      Blackmagic Design
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     07/16/2025 2.3.4.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem65.inf
+Originalname:      e3xw10x64.inf
+Anbietername:      Killer
+Klassenname:         Net
+Klassen-GUID:         {4d36e972-e325-11ce-bfc1-08002be10318}
+Treiberversion:     09/28/2020 10.45.928.2020
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem73.inf
+Originalname:      fairlightpanels.inf
+Anbietername:      Blackmagic Design
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/25/2025 1.7.5.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem72.inf
+Originalname:      gameflt.inf
+Anbietername:      Xbox
+Klassenname:         HSM
+Klassen-GUID:         {d546500a-2aeb-45f6-9482-f4b1799c3177}
+Treiberversion:     11/13/2024 10.0.22018.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem43.inf
+Originalname:      gameflt.inf
+Anbietername:      Xbox
+Klassenname:         HSM
+Klassen-GUID:         {d546500a-2aeb-45f6-9482-f4b1799c3177}
+Treiberversion:     05/01/2026 10.0.22019.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem71.inf
+Originalname:      gameflt.inf
+Anbietername:      Xbox
+Klassenname:         HSM
+Klassen-GUID:         {d546500a-2aeb-45f6-9482-f4b1799c3177}
+Treiberversion:     04/20/2026 10.0.22019.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem92.inf
+Originalname:      gameflt.inf
+Anbietername:      Xbox
+Klassenname:         HSM
+Klassen-GUID:         {d546500a-2aeb-45f6-9482-f4b1799c3177}
+Treiberversion:     08/06/2026 10.0.22021.3
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem29.inf
+Originalname:      gameflt.inf
+Anbietername:      Xbox
+Klassenname:         HSM
+Klassen-GUID:         {d546500a-2aeb-45f6-9482-f4b1799c3177}
+Treiberversion:     08/25/2026 10.0.22021.4
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem41.inf
+Originalname:      gameflt.inf
+Anbietername:      Xbox
+Klassenname:         HSM
+Klassen-GUID:         {d546500a-2aeb-45f6-9482-f4b1799c3177}
+Treiberversion:     03/04/2026 10.0.22018.2
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem60.inf
+Originalname:      gameflt.inf
+Anbietername:      Xbox
+Klassenname:         HSM
+Klassen-GUID:         {d546500a-2aeb-45f6-9482-f4b1799c3177}
+Treiberversion:     02/04/2026 10.0.22018.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem34.inf
+Originalname:      hamdrv.inf
+Anbietername:      LogMeIn Inc.
+Klassenname:         Net
+Klassen-GUID:         {4d36e972-e325-11ce-bfc1-08002be10318}
+Treiberversion:     03/30/2015 15.28.40.464
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem36.inf
+Originalname:      iriunaud.inf
+Anbietername:      Iriun
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     08/08/2025 1.2.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem47.inf
+Originalname:      iriunv0.inf
+Anbietername:      Iriun
+Klassenname:         Camera
+Klassen-GUID:         {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Treiberversion:     07/05/2025 1.8.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem7.inf
+Originalname:      logi_audio.inf
+Anbietername:      Logitech
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     08/15/2024 2024.7.60.8851
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem68.inf
+Originalname:      logi_audio_bluevoice_1_capture_apo.inf
+Anbietername:      Logitech
+Klassenname:         AudioProcessingObject
+Klassen-GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Treiberversion:     08/15/2024 2024.7.60.8851
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem44.inf
+Originalname:      logi_audio_bluevoice_2_capture_apo.inf
+Anbietername:      Logitech
+Klassenname:         AudioProcessingObject
+Klassen-GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Treiberversion:     08/15/2024 2024.7.60.8851
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem70.inf
+Originalname:      logi_audio_headset_capture_apo.inf
+Anbietername:      Logitech
+Klassenname:         AudioProcessingObject
+Klassen-GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Treiberversion:     08/15/2024 2024.7.60.8851
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem80.inf
+Originalname:      logi_audio_headset_render_apo.inf
+Anbietername:      Logitech
+Klassenname:         AudioProcessingObject
+Klassen-GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Treiberversion:     08/15/2024 2024.7.60.8851
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem91.inf
+Originalname:      logi_audio_hx2e_render_apo.inf
+Anbietername:      Logitech
+Klassenname:         AudioProcessingObject
+Klassen-GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Treiberversion:     09/11/2026 2026.7.96.4393
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem9.inf
+Originalname:      logi_audio_speaker_render_apo.inf
+Anbietername:      Logitech
+Klassenname:         AudioProcessingObject
+Klassen-GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Treiberversion:     08/15/2024 2024.7.60.8851
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem46.inf
+Originalname:      logi_win_usb.inf
+Anbietername:      Logitech G series
+Klassenname:         LGHUBWinUSB
+Klassen-GUID:         {9164fbf8-1925-4b46-b3a8-206547b3a587}
+Treiberversion:     02/05/2026 2026.0.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem52.inf
+Originalname:      mtkwl6ex.inf
+Anbietername:      MediaTek, Inc.
+Klassenname:         Net
+Klassen-GUID:         {4d36e972-e325-11ce-bfc1-08002be10318}
+Treiberversion:     02/25/2022 3.3.0.467
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem25.inf
+Originalname:      netmp60.inf
+Anbietername:      Famatech
+Klassenname:         Net
+Klassen-GUID:         {4d36e972-e325-11ce-bfc1-08002be10318}
+Treiberversion:     08/11/2022 15.39.54.8
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem62.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.8036
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem11.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.5074
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem3.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.9974
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem37.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.7019
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem6.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.6899
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem39.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.3912
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem0.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.3624
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem82.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.7623
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem38.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.7171
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem13.inf
+Originalname:      ntprint.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Treiberversion:     06/21/2006 10.0.26100.6584
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem4.inf
+Originalname:      ovpn-dco.inf
+Anbietername:      OpenVPN, Inc
+Klassenname:         Net
+Klassen-GUID:         {4d36e972-e325-11ce-bfc1-08002be10318}
+Treiberversion:     11/12/2026 2.8.15.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem103.inf
+Originalname:      prnms001.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Klassenversion:      4.0
+Treiberversion:     06/21/2006 10.0.26100.1
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem78.inf
+Originalname:      prnms006.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Klassenversion:      4.0
+Treiberversion:     11/29/2016 16.0.7629.4000
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem102.inf
+Originalname:      prnms009.inf
+Anbietername:      Microsoft
+Klassenname:         Printer
+Klassen-GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Klassenversion:      4.0
+Treiberversion:     06/21/2006 10.0.26100.4484
+Name des Signaturgebers:        Microsoft Windows
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem45.inf
+Originalname:      rt640x64.inf
+Anbietername:      Realtek
+Klassenname:         Net
+Klassen-GUID:         {4d36e972-e325-11ce-bfc1-08002be10318}
+Treiberversion:     04/07/2026 10.80.50.407
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem88.inf
+Originalname:      ssudadb.inf
+Anbietername:      SAMSUNG Electronics Co., Ltd. 
+Klassenname:         AndroidUsbDeviceClass
+Klassen-GUID:         {3f966bd9-fa04-4ec5-991c-d326973b5128}
+Treiberversion:     09/26/2022 2.19.1.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem50.inf
+Originalname:      ssudmdm.inf
+Anbietername:      SAMSUNG Electronics Co., Ltd. 
+Klassenname:         Modem
+Klassen-GUID:         {4d36e96d-e325-11ce-bfc1-08002be10318}
+Treiberversion:     09/26/2022 2.19.1.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Legacy
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem63.inf
+Originalname:      u0205306.inf
+Anbietername:      Advanced Micro Devices, Inc.
+Klassenname:         Display
+Klassen-GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Treiberversion:     10/18/2026 32.0.32015.7029
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem64.inf
+Originalname:      usbmmidd.inf
+Anbietername:      Amyuni
+Klassenname:         Display
+Klassen-GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Klassenversion:      2.0
+Treiberversion:     08/31/2021 2.0.0.1
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem86.inf
+Originalname:      vbmmecable64_win10.inf
+Anbietername:      VB-Audio Software
+Klassenname:         MEDIA
+Klassen-GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
+Treiberversion:     10/07/2024 3.3.1.7
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+                    Attested
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem101.inf
+Originalname:      voiceclarityep_audio_component.inf
+Anbietername:      Microsoft Corporation
+Klassenname:         AudioProcessingObject
+Klassen-GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Treiberversion:     10/16/2026 1.0.4.55794
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem56.inf
+Originalname:      wireguard.inf
+Anbietername:      WireGuard LLC
+Klassenname:         Net
+Klassen-GUID:         {4d36e972-e325-11ce-bfc1-08002be10318}
+Treiberversion:     05/06/2026 1.1.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Universal
+WHCP-Version:       Unbekannt
+
+Veröffentlichter Name:     oem100.inf
+Originalname:      y27h-30.inf
+Anbietername:      Lenovo Inc.
+Klassenname:         Monitor
+Klassen-GUID:         {4d36e96e-e325-11ce-bfc1-08002be10318}
+Treiberversion:     05/19/2022 1.0.0.0
+Name des Signaturgebers:        Microsoft Windows Hardware Compatibility Publisher
+Attribute:         Declarative
+WHCP-Version:       Unbekannt
+

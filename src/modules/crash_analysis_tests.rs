@@ -972,7 +972,13 @@ async fn explorer_crashes_that_could_not_be_read_are_told_to_the_window() {
     );
     let issues = module.scan(None).await.expect("scan failed");
     assert!(issues.is_empty(), "{issues:?}");
-    assert_eq!(module.not_checked(), [EXPLORER_NOT_CHECKED]);
+    assert_eq!(
+        module.not_checked(),
+        [
+            EXPLORER_NOT_CHECKED,
+            crate::modules::audio_health::APO_NOT_CHECKED
+        ]
+    );
 }
 
 #[tokio::test]

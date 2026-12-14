@@ -489,7 +489,7 @@ async fn a_healthy_adapter_is_not_a_finding() {
     let queries = mock
         .executed()
         .iter()
-        .filter(|c| c.contains("Get-NetAdapter"))
+        .filter(|c| c.contains("Get-NetAdapter -Physical"))
         .count();
     assert_eq!(queries, 1, "{:?}", mock.executed());
 }
@@ -1802,6 +1802,15 @@ async fn notes_after(runner: impl CommandRunner + 'static) -> Vec<String> {
 
 /// #338: what could not be asked was a step text, gone when the check
 /// finished. The window is told, once per part.
+fn add_healthy_network_extras(mock: &MockCommandRunner) {
+    mock.add_response("Get-NetTCPSetting", CmdOutput::ok("3|Normal\r\n"));
+    mock.add_response(
+        "Get-NetRoute",
+        CmdOutput::ok(r#"{"adapters":[],"interfaces":[],"routes":[]}"#),
+    );
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+}
+
 #[tokio::test]
 async fn what_could_not_be_asked_is_told_to_the_window() {
     let refused = || CmdOutput::failed(5, "Access is denied.");
@@ -1820,7 +1829,10 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
             PROXY_NOT_CHECKED,
             WINHTTP_NOT_CHECKED,
             NCSI_NOT_CHECKED,
-            WINSOCK_NOT_CHECKED
+            WINSOCK_NOT_CHECKED,
+            tcp_tuning::NOT_CHECKED,
+            routes::NOT_CHECKED,
+            capi2::NOT_CHECKED,
         ]
     );
 
@@ -1828,19 +1840,21 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     // cannot be read.
     let mock = MockCommandRunner::new();
     mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(PROBE, not_resolved());
     mock.add_response("ping.exe", ping_answers());
     mock.add_response(r"Tcpip\Parameters\Interfaces", refused());
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    add_healthy_network_extras(&mock);
     assert_eq!(notes_after(mock).await, [DNS_SERVERS_NOT_CHECKED]);
 
     // A catalog that does not come back in time.
     let mock = MockCommandRunner::new();
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(PROBE, resolved());
     mock.add_response("ping.exe", ping_answers());
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    add_healthy_network_extras(&mock);
     assert_eq!(
         notes_after(CatalogTimesOut(mock.clone())).await,
         [WINSOCK_NOT_CHECKED]
@@ -1900,22 +1914,24 @@ impl CommandRunner for CatalogTimesOut {
 async fn a_check_that_got_through_everything_leaves_no_note() {
     let mock = MockCommandRunner::new();
     mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(PROBE, resolved());
     mock.add_response("ping.exe", ping_answers());
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    add_healthy_network_extras(&mock);
     let notes = notes_after(mock).await;
     assert!(notes.is_empty(), "{notes:?}");
 
     let mock = MockCommandRunner::new();
     mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(
         "reg.exe",
         CmdOutput::ok(internet_settings_with_proxy("proxy.school:3128")),
     );
     mock.add_response(PROBE, not_resolved());
     mock.add_response("ping.exe", CmdOutput::failed(1, ""));
+    add_healthy_network_extras(&mock);
     let notes = notes_after(mock).await;
     assert!(notes.is_empty(), "{notes:?}");
 }
@@ -3101,6 +3117,7 @@ async fn scan_ncsi(ncsi_response: CmdOutput) -> (Vec<Issue>, Vec<String>) {
     mock.add_response(NCSI_ACTIVE_PROBING_VALUE, ncsi_response);
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
     mock.add_response(PROBE, resolved());
+    add_healthy_network_extras(&mock);
     let module = NetworkModule::with_runner(Arc::new(mock));
     let issues = module.scan(None).await.unwrap();
     (issues, module.not_checked())

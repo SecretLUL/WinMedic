@@ -47,7 +47,7 @@ pub fn sandboxed_cleaner(
 }
 
 /// Lightweight inert module used alongside a real sandboxed module when testing
-/// 14-module `DiagnosticEngine` orchestration without touching the host OS.
+/// 17-module `DiagnosticEngine` orchestration without touching the host OS.
 pub struct StubDiagnosticModule {
     id: &'static str,
     name: &'static str,
@@ -93,8 +93,8 @@ impl DiagnosticModule for StubDiagnosticModule {
     }
 }
 
-/// Build a 14-module `DiagnosticEngine` with a real sandboxed
-/// `SystemCleanerModule` rooted inside `ws` and 13 inert stubs for the other
+/// Build a 17-module `DiagnosticEngine` with a real sandboxed
+/// `SystemCleanerModule` rooted inside `ws` and 16 inert stubs for the other
 /// registered module IDs.
 ///
 /// Never walks host directories, host registry keys, or SetupAPI, and leaves
@@ -137,6 +137,18 @@ pub fn sandboxed_engine_14(ws: &TempWorkspace, runner: Arc<dyn CommandRunner>) -
             "Clock & Restart",
         )),
         Arc::new(StubDiagnosticModule::new("devices", "Devices & Drivers")),
+        Arc::new(StubDiagnosticModule::new(
+            "search_index",
+            "Windows Search Index",
+        )),
+        Arc::new(StubDiagnosticModule::new(
+            "shell_folders",
+            "User Shell Folders",
+        )),
+        Arc::new(StubDiagnosticModule::new(
+            "power_battery",
+            "Power & Battery",
+        )),
     ];
     DiagnosticEngine::with_modules(modules)
 }

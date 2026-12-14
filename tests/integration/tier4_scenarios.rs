@@ -22,7 +22,7 @@ use winmedic::utils::cmd::CmdOutput;
 use winmedic::utils::updater::check_for_update;
 
 // ============================================================================
-// SCENARIO 1: Full System Scan & Dry-Run Triage across all 14 modules (F2–F12)
+// SCENARIO 1: Full System Scan & Dry-Run Triage across all 17 modules (F2–F12)
 // ============================================================================
 
 #[tokio::test]
@@ -67,7 +67,7 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     }
 
     let mut issues = scan_handle.await.unwrap();
-    assert_eq!(finished_modules, 14);
+    assert_eq!(finished_modules, 17);
     assert!(!issues.is_empty());
 
     // 2. Triage state: verify issues present and select all
