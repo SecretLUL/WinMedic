@@ -1,12 +1,15 @@
-// Registered diagnostic modules (14), instantiated in [`all_modules`].
+// Registered diagnostic modules (17), instantiated in [`all_modules`].
 pub mod clock_restart;
 pub mod crash_analysis;
 pub mod devices;
 pub mod event_log;
 pub mod network;
 pub mod page_file;
+pub mod power_battery;
 pub mod registry_startup;
 pub mod scheduled_tasks;
+pub mod search_index;
+pub mod shell_folders;
 pub mod storage;
 pub mod system_cleaner;
 pub mod system_integrity;
@@ -16,14 +19,22 @@ pub mod windows_updates;
 
 // Helper submodules owned by specific diagnostic modules (kept publicly
 // reachable at `crate::modules::<name>` for callers and tests).
+/// Core Windows audio service and third-party APO crash checks, for [`devices`] and [`crash_analysis`].
+pub mod audio_health;
 /// What changed before the crashes began, for [`crash_analysis`].
 pub mod crash_timeline;
 /// Offline / WinRE diagnostic and repair module (`--offline <WindowsDir>`).
 pub mod offline;
+/// Offline WinRE boot-killer rescue checks and repairs, for [`offline`].
+pub mod offline_rescue;
 /// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
 pub mod opengl_driver;
 /// Explorer crashing in a program's add-on, for [`crash_analysis`].
 pub mod shell_extensions;
+/// VSS shadow storage diagnostics and opt-in resize repair, for [`storage`].
+pub mod storage_vss;
+/// Vulkan ICD driver manifest checks and orphan cleanup, for [`devices`].
+pub mod vulkan_driver;
 pub use system_integrity::{feature_rollback, install_media};
 pub use tweaks::service_chain;
 
@@ -436,7 +447,8 @@ fn all_modules(
         )),
         Arc::new(
             network::NetworkModule::with_runner(runner.clone())
-                .backing_up_registry(cfg.auto_backup_registry),
+                .backing_up_registry(cfg.auto_backup_registry)
+                .restarting_services(cfg.auto_restart_services),
         ),
         Arc::new(event_log::EventLogModule::with_runner(runner.clone())),
         Arc::new(storage::StorageModule::with_runner(
@@ -474,10 +486,22 @@ fn all_modules(
             runner.clone(),
         )),
         Arc::new(
-            devices::DevicesModule::with_runner(runner)
+            devices::DevicesModule::with_runner(runner.clone())
                 .restarting_services(cfg.auto_restart_services)
                 .backing_up_registry(cfg.auto_backup_registry),
         ),
+        Arc::new(search_index::SearchIndexModule::with_runner(
+            cfg.clone(),
+            runner.clone(),
+        )),
+        Arc::new(shell_folders::ShellFoldersModule::with_runner(
+            cfg.clone(),
+            runner.clone(),
+        )),
+        Arc::new(power_battery::PowerBatteryModule::with_runner(
+            cfg.clone(),
+            runner,
+        )),
     ]
 }
 

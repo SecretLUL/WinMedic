@@ -730,19 +730,21 @@ impl DiagnosticEngine {
             }
 
             // Special case: if the Volume Shadow Copy (VSS) service itself is
-            // disabled and selected for repair in this run, re-enable it first
-            // so Windows can actually create the restore point. Never silently
-            // bypass restore-point protection if enabling VSS fails.
+            // disabled or VSS shadow storage is cramped and selected for repair
+            // in this run, repair them first (in phase order: VSS service
+            // before shadow storage resize) so Windows can actually create the
+            // restore point. Never silently bypass restore-point protection if
+            // a prerequisite fails.
             let (vss_indices, remaining_order): (Vec<usize>, Vec<usize>) = order
                 .into_iter()
-                .partition(|&idx| is_vss_service_repair(&issues[idx]));
+                .partition(|&idx| is_vss_prerequisite_repair(&issues[idx]));
             order = remaining_order;
 
-            let mut vss_repair_error: Option<String> = None;
+            let mut vss_repair_error: Option<(bool, String)> = None;
             if !vss_indices.is_empty() {
                 run_trace
                     .hint(
-                        "VSS is disabled and selected for repair; enabling VSS before creating the restore point",
+                        "VSS prerequisite repair selected; preparing VSS before creating the restore point",
                     )
                     .await;
                 for idx in vss_indices {
@@ -767,6 +769,9 @@ impl DiagnosticEngine {
                         return (fixed_count, failed_count);
                     }
                     processed += 1;
+                    let is_shadow_storage = issues[idx]
+                        .id
+                        .eq_ignore_ascii_case("storage_vss_shadowstorage_low");
                     match self
                         .execute_single_repair(
                             &mut issues[idx],
@@ -782,7 +787,7 @@ impl DiagnosticEngine {
                         SingleRepairOutcome::Failed(err) => {
                             failed_count += 1;
                             if vss_repair_error.is_none() {
-                                vss_repair_error = Some(err);
+                                vss_repair_error = Some((is_shadow_storage, err));
                             }
                         }
                         SingleRepairOutcome::Cancelled => {
@@ -799,11 +804,17 @@ impl DiagnosticEngine {
                 }
             }
 
-            if let Some(vss_err) = vss_repair_error {
+            if let Some((is_shadow_storage, vss_err)) = vss_repair_error {
                 if !order.is_empty() {
-                    let message = format!(
-                        "Volume Shadow Copy (VSS) could not be enabled ({vss_err}), so no restore point could be created."
-                    );
+                    let message = if is_shadow_storage {
+                        format!(
+                            "VSS shadow storage could not be expanded ({vss_err}), so no restore point could be created."
+                        )
+                    } else {
+                        format!(
+                            "Volume Shadow Copy (VSS) could not be enabled ({vss_err}), so no restore point could be created."
+                        )
+                    };
                     run_trace
                         .hint("no remaining repair runs without a new restore point unless the user says so")
                         .await;
@@ -1230,11 +1241,15 @@ pub(crate) fn repair_order(issues: &[Issue]) -> Vec<usize> {
     order
 }
 
-/// Whether `issue` re-enables the Volume Shadow Copy (`VSS`) service, which
-/// Windows System Restore depends on to create a pre-repair checkpoint.
-fn is_vss_service_repair(issue: &Issue) -> bool {
+/// Whether `issue` prepares Volume Shadow Copy (`VSS`) or its shadow storage
+/// allocation, which Windows System Restore depends on to create a pre-repair
+/// checkpoint.
+fn is_vss_prerequisite_repair(issue: &Issue) -> bool {
     issue.id.eq_ignore_ascii_case("sys_vss_disabled")
         || issue.id.eq_ignore_ascii_case("tweak_svc_disabled_vss")
+        || issue
+            .id
+            .eq_ignore_ascii_case("storage_vss_shadowstorage_low")
 }
 
 /// The last line of a simulated repair: how many of its steps the repair
@@ -1267,7 +1282,7 @@ mod tests {
     /// Deliberately a literal rather than `get_all_modules().len()`: derived
     /// from the registry these assertions would be tautologies, and would stop
     /// noticing a module that quietly fell out of it.
-    const MODULE_COUNT: usize = 14;
+    const MODULE_COUNT: usize = 17;
 
     fn sample_issues() -> Vec<Issue> {
         vec![
@@ -2743,5 +2758,57 @@ mod tests {
                 "unexpected restore point event when VSS was the only repair: {evt:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn vss_shadow_storage_is_expanded_after_vss_service_and_before_restore_point() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = DiagnosticEngine::with_modules(vec![
+            Arc::new(RecordingModule::new("system_integrity", log.clone())),
+            Arc::new(RecordingModule::new("storage", log.clone())),
+            Arc::new(RecordingModule::new("network", log.clone())),
+        ])
+        .with_restore_points(RestorePointService::created());
+
+        let mut issues = vec![
+            phase_issue("storage_vss_shadowstorage_low", "storage", false),
+            phase_issue("net_dns_failure", "network", false),
+            phase_issue("sys_vss_disabled", "system_integrity", false),
+        ];
+
+        let (tx, mut rx) = channel::<RepairEvent>(100);
+        let options = RepairOptions {
+            create_vss: true,
+            ..LIVE
+        };
+        let (fixed, failed) = engine
+            .run_repairs(&mut issues, options, tx, CancellationToken::new())
+            .await;
+
+        assert_eq!((fixed, failed), (3, 0));
+
+        let mut timeline = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                RepairEvent::FixStarted { issue_id, .. } => {
+                    timeline.push(format!("fix:{issue_id}"));
+                }
+                RepairEvent::VssStarted => timeline.push("vss:start".to_string()),
+                RepairEvent::VssCompleted { success, .. } => {
+                    timeline.push(format!("vss:done:{success}"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            timeline,
+            vec![
+                "fix:sys_vss_disabled",
+                "fix:storage_vss_shadowstorage_low",
+                "vss:start",
+                "vss:done:true",
+                "fix:net_dns_failure",
+            ]
+        );
     }
 }

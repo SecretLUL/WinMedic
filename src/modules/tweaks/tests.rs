@@ -45,7 +45,45 @@ fn module(mock: MockCommandRunner, dir: &Path, hosts: &[u8]) -> TweaksModule {
     )
 }
 
-/// Every service enabled, no policy, not in a domain or Entra ID, clean BCD and Defender exclusions.
+fn add_healthy_extra_checks(mock: &MockCommandRunner) {
+    mock.add_response(
+        "Get-NetFirewallProfile",
+        CmdOutput::ok(
+            r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Private","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Public","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#,
+        ),
+    );
+    mock.add_response(
+        "Confirm-SecureBootUEFI",
+        CmdOutput::ok(r#"{"ok":true,"firmware":"UEFI","secure_boot":true}"#),
+    );
+    mock.add_response(
+        r"SecureBoot\Servicing",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    Updated\r\n    WindowsUEFICA2023Capable    REG_DWORD    0x2\r\n",
+        ),
+    );
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+    mock.add_response(
+        r"Session Manager\Environment",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\r\n",
+        ),
+    );
+    mock.add_response(
+        r"HKLM\SOFTWARE\Classes\exefile\shell\open\command",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    \"%1\" %*\r\n",
+        ),
+    );
+    mock.add_response(
+        "/v Userinit",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
+        ),
+    );
+}
+
+/// Every service enabled, no policy, not in a domain or Entra ID, clean BCD, Defender, Firewall, Secure Boot, HVCI, Path, file associations, and Winlogon.
 fn healthy(mock: &MockCommandRunner) {
     mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
     mock.add_response(
@@ -60,6 +98,7 @@ fn healthy(mock: &MockCommandRunner) {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
+    add_healthy_extra_checks(mock);
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 }
@@ -299,6 +338,13 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
             PROFILES_NOT_CHECKED,
             SHELL_TOOLS_NOT_CHECKED,
             TLS_NOT_CHECKED,
+            installer_lock::INSTALLER_LOCK_NOT_CHECKED,
+            path_env::SYSTEM_PATH_NOT_CHECKED,
+            file_assoc_logon::FILE_ASSOC_LOGON_NOT_CHECKED,
+            bcd_hypervisor::HYPERVISOR_NOT_CHECKED,
+            firewall::FIREWALL_NOT_CHECKED,
+            secure_boot_ca::SECURE_BOOT_CA_NOT_CHECKED,
+            hvci_blockers::HVCI_BLOCKERS_NOT_CHECKED,
         ]
     );
 
@@ -318,6 +364,17 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
+    mock.add_response(
+        "Get-NetFirewallProfile",
+        CmdOutput::ok(
+            r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Private","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Public","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#,
+        ),
+    );
+    mock.add_response(
+        "Confirm-SecureBootUEFI",
+        CmdOutput::ok(r#"{"ok":true,"firmware":"UEFI","secure_boot":true}"#),
+    );
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
     mock.add_response("reg.exe", refused());
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     assert_eq!(
@@ -328,6 +385,10 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
             PROFILES_NOT_CHECKED,
             SHELL_TOOLS_NOT_CHECKED,
             TLS_NOT_CHECKED,
+            installer_lock::INSTALLER_LOCK_NOT_CHECKED,
+            path_env::SYSTEM_PATH_NOT_CHECKED,
+            file_assoc_logon::FILE_ASSOC_LOGON_NOT_CHECKED,
+            secure_boot_ca::SECURE_BOOT_CA_NOT_CHECKED,
         ]
     );
 
@@ -335,19 +396,6 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     // is protected.
     let mock = MockCommandRunner::new();
     services_listed(&mock);
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "dsregcmd.exe",
-        CmdOutput::ok(decode_output(DSREGCMD_STATUS)),
-    );
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
     mock.add_response(
         format!("query {DEFENDER_POLICY_KEY}"),
         CmdOutput::ok(defender_switched_off()),
@@ -358,8 +406,7 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
             "MP|FAILED|HRESULT 0x80041010,Get-MpComputerStatus\r\nAV|FAILED|HRESULT 0x8004100e,Get-CimInstance\r\n",
         ),
     );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
+    healthy(&mock);
     assert_eq!(
         notes_after("defender_unknown", mock).await,
         [DEFENDER_POLICY_NOT_CHECKED]
@@ -381,6 +428,24 @@ async fn silent_skips_in_services_defender_and_hosts_report_not_checked() {
     mock.add_response(
         format!("query {DEFENDER_POLICY_KEY}"),
         CmdOutput::ok(defender_switched_off()),
+    );
+    mock.add_response(
+        r"Session Manager\Environment",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\r\n",
+        ),
+    );
+    mock.add_response(
+        r"HKLM\SOFTWARE\Classes\exefile\shell\open\command",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    \"%1\" %*\r\n",
+        ),
+    );
+    mock.add_response(
+        "/v Userinit",
+        CmdOutput::ok(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
+        ),
     );
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     // No mock for `sc.exe qc` -> `service::start_type` returns `Err`.
@@ -1261,6 +1326,7 @@ async fn wsus_scan_with(
             "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\r\n    WUServer    REG_SZ    http://wsus.corp:8530\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\r\n    UseWUServer    REG_DWORD    0x1",
         ),
     );
+    add_healthy_extra_checks(&mock);
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     let m = module(mock, dir.path(), b"");
@@ -1779,6 +1845,7 @@ async fn defender_scan(name: &str, status: String) -> Vec<Issue> {
         CmdOutput::ok(defender_switched_off()),
     );
     mock.add_response("Get-MpComputerStatus", CmdOutput::ok(status));
+    add_healthy_extra_checks(&mock);
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     module(mock, dir.path(), b"").scan(None).await.unwrap()

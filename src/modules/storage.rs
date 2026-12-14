@@ -475,7 +475,7 @@ impl DiagnosticModule for StorageModule {
     }
 
     fn description(&self) -> &'static str {
-        "Checks system drive and special partition free space, SSD TRIM status, SMART drive health, disk and controller errors, file system dirty bit, junk/temp files and the icon cache"
+        "Checks system drive and special partition free space, VSS shadow storage, SSD TRIM status, SMART drive health, disk and controller errors, file system dirty bit, junk/temp files and the icon cache"
     }
 
     fn icon(&self) -> &'static str {
@@ -596,8 +596,10 @@ impl DiagnosticModule for StorageModule {
         )
         .await;
 
+        let mut volume_total_bytes: Option<u64> = None;
         match self.system_drive_space(&dbg).await {
             Ok(space) => {
+                volume_total_bytes = Some(space.total_bytes);
                 dbg.kv("system_drive_free", format_bytes(space.free_bytes))
                     .await;
                 if let Some(issue) = system_drive_space_finding(self.id(), &space) {
@@ -609,6 +611,30 @@ impl DiagnosticModule for StorageModule {
                 dbg.warn(format!("System drive free space could not be read: {err}"))
                     .await;
             }
+        }
+
+        // 1b2. VSS Shadow Storage allocation & volsnap Event 36 exhaustion
+        send_progress(
+            &progress_tx,
+            self.id(),
+            32,
+            &format!("Checking VSS shadow storage on {}...", self.system_drive),
+            Some("vssadmin list shadowstorage and System log volsnap Event 36..."),
+        )
+        .await;
+        let vss_scan = crate::modules::storage_vss::scan_vss_shadow_storage(
+            &self.runner,
+            self.id(),
+            &self.system_drive,
+            volume_total_bytes,
+            &dbg,
+        )
+        .await;
+        if let Some(issue) = vss_scan.issue {
+            issues.push(issue);
+        }
+        for note in vss_scan.not_checked {
+            self.not_checked.push(note);
         }
 
         // 1c. EFI System Partition (ESP) & WinRE Recovery Partition Free Space
@@ -1100,9 +1126,40 @@ impl DiagnosticModule for StorageModule {
                     ),
                 }
             }
+            crate::modules::storage_vss::ISSUE_ID => {
+                crate::modules::storage_vss::fix_vss_shadow_storage(
+                    &self.runner,
+                    &self.system_drive,
+                    None,
+                    &dbg,
+                )
+                .await
+                .map(|repaired| repaired.message())
+            }
             // A SMART warning is hardware wear and advice only: only a drive
             // replacement clears it, so a repair run never asks.
             _ => Err(format!("Unknown issue ID: {}", issue_id)),
+        }
+    }
+
+    async fn repair(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<crate::modules::Repaired, String> {
+        if issue_id == crate::modules::storage_vss::ISSUE_ID {
+            let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
+            crate::modules::storage_vss::fix_vss_shadow_storage(
+                &self.runner,
+                &self.system_drive,
+                None,
+                &dbg,
+            )
+            .await
+        } else {
+            self.fix(issue_id, progress_tx)
+                .await
+                .map(crate::modules::Repaired::Changed)
         }
     }
 }

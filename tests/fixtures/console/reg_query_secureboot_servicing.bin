@@ -1,0 +1,18 @@
+
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing
+    RefireRunDate    REG_QWORD    0x1dd9d70df588000
+    RefireRunDateUBR    REG_DWORD    0x280d
+    SecureBootTelemetryState    REG_DWORD    0x4
+    RefireLastUBR    REG_DWORD    0x280d
+    TaskState    REG_DWORD    0xd
+    WindowsUEFICA2023Capable    REG_DWORD    0x2
+    UEFICA2023Status    REG_SZ    Updated
+    LastParsedBucketDataVersion    REG_DWORD    0x1c
+    BucketHash    REG_SZ    97b46b4bc0f0d5b8e9caa2c957b1b9c15836b271f6b7cce3604d2007a582c2c2
+    ConfidenceLevel    REG_SZ    High Confidence
+    ConfidenceUpdateType    REG_DWORD    0x5944
+    LastTelemetrySendTime    REG_BINARY    B4452112EC8BDD01
+    LastFirmwareFreezeStateAtTaskStart    REG_DWORD    0xd
+
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\DeviceAttributes
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecureBoot\Servicing\UploadedForCurrentBootCycle

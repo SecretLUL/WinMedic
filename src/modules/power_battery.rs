@@ -1,0 +1,1302 @@
+//! Modern Standby (S0ix) wake-loop diagnostics, active `powercfg /requests`
+//! sleep blockers, and laptop battery wear health checks.
+//!
+//! All findings produced by this module are calm, actionable `with_advice_only()`
+//! diagnostics with [`BY_HAND`] steps — WinMedic does not blindly disable wake
+//! devices, force-override driver power requests, or alter battery firmware.
+//!
+//! Language-neutral design:
+//! - Event logs (`Microsoft-Windows-Power-Troubleshooter` Event `1`,
+//!   `Microsoft-Windows-Kernel-Power` Events `506`/`507`) are queried as XML
+//!   (`wevtutil qe ... /f:xml`) and parsed via `utils::event_xml`.
+//! - `powercfg /requests` uses invariant ALL-CAPS section headers (`DISPLAY:`,
+//!   `SYSTEM:`, `AWAYMODE:`, `EXECUTION:`) and invariant bracketed caller tags
+//!   (`[DRIVER]`, `[PROCESS]`, `[SERVICE]`, `[LEGACY KERNEL CALLER]`), never
+//!   matching localized empty-section strings (`None.` / `Keine.`).
+//! - Laptop battery capacity (`root\WMI` `BatteryStaticData` vs.
+//!   `BatteryFullChargedCapacity` + `Win32_Battery`) is queried via PowerShell
+//!   CIM JSON. Desktops and VMs with no battery skip cleanly with zero findings
+//!   and zero `Unchecked` notes.
+
+use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
+use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
+use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
+use crate::utils::debug_log::DebugTrace;
+use crate::utils::event_xml::{EventRecord, logged_at, read_events, system_log_query};
+use chrono::{DateTime, Local, TimeDelta, Utc};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::Sender;
+
+/// Finding ID for recurring aborted/short Modern Standby (S0ix) sleep sessions
+/// or rapid wake loops.
+pub const MODERN_STANDBY_WAKE_LOOP_ID: &str = "power_modern_standby_wake_loop";
+
+/// Finding ID for active `powercfg /requests` callers blocking sleep/display off.
+pub const SLEEP_REQUESTS_ACTIVE_ID: &str = "power_sleep_requests_active";
+
+/// Finding ID for worn or WMI-degraded laptop batteries.
+pub const BATTERY_WEAR_ID: &str = "power_battery_wear";
+
+pub const POWER_TROUBLESHOOTER_PROVIDER: &str = "Microsoft-Windows-Power-Troubleshooter";
+pub const KERNEL_POWER_PROVIDER: &str = "Microsoft-Windows-Kernel-Power";
+
+/// Lookback window for Modern Standby and wake-loop event analysis (7 days).
+pub const POWER_LOOKBACK_DAYS: u64 = 7;
+
+/// Maximum duration (seconds) of a Modern Standby / sleep session considered
+/// aborted or unexpectedly short.
+pub const SHORT_SLEEP_MAX_SECS: i64 = 180;
+
+/// Maximum duration (seconds) of a rapid sleep/wake cycle inside a wake-loop
+/// burst (even if exit reason reports lid/HID input, e.g. faulty lid sensor or
+/// phantom mouse wake).
+pub const RAPID_BURST_SLEEP_MAX_SECS: i64 = 60;
+
+/// Sliding time window (seconds) used to detect rapid wake-loop bursts.
+pub const RAPID_BURST_WINDOW_SECS: i64 = 1800;
+
+/// Minimum count of short/aborted sleep sessions required to raise a finding.
+pub const MIN_WAKE_LOOP_EVENTS: usize = 3;
+
+/// Battery wear percentage thresholds (advice-only).
+pub const BATTERY_WEAR_WARNING_PERCENT: f64 = 40.0;
+pub const BATTERY_WEAR_CRITICAL_PERCENT: f64 = 50.0;
+
+/// Upper sanity cap on reported battery capacity in mWh (1,000 Wh) to ignore
+/// bogus firmware sentinel values such as `0xFFFFFFFF`.
+const MAX_SANE_CAPACITY_MWH: u64 = 1_000_000;
+
+const POWER_TROUBLESHOOTER_NOT_CHECKED: &str = "Wake-source history (Power-Troubleshooter Event 1) was not checked: the System event log could not be read.";
+const MODERN_STANDBY_NOT_CHECKED: &str = "Modern Standby sleep sessions (Kernel-Power Events 506/507) were not checked: the System event log could not be read.";
+const POWER_REQUESTS_NOT_CHECKED: &str =
+    "Active sleep blockers (powercfg /requests) were not checked: powercfg did not report them.";
+const BATTERY_HEALTH_NOT_CHECKED: &str =
+    "Laptop battery health was not checked: WMI battery information could not be queried.";
+
+/// Language-neutral PowerShell CIM query for laptop battery health.
+///
+/// Queries `Win32_Battery` first: on desktops and VMs with zero batteries,
+/// returns `has_battery = false` immediately so no `Unchecked` note or finding
+/// is raised. When at least one battery is present, queries `root/WMI`
+/// `BatteryStaticData` (`DesignedCapacity`) and `BatteryFullChargedCapacity`
+/// (`FullChargedCapacity`) and pairs them by `InstanceName`.
+pub const BATTERY_HEALTH_SCRIPT: &str = r#"try {
+  $win32 = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction Stop)
+} catch {
+  [PSCustomObject]@{ ok = $false; has_battery = $false; wmi_ok = $false; error = $_.Exception.Message; wmi_batteries = @(); win32_batteries = @() } | ConvertTo-Json -Depth 4 -Compress
+  exit 0
+}
+if ($win32.Count -eq 0) {
+  [PSCustomObject]@{ ok = $true; has_battery = $false; wmi_ok = $true; wmi_batteries = @(); win32_batteries = @() } | ConvertTo-Json -Depth 4 -Compress
+  exit 0
+}
+$w32List = @($win32 | ForEach-Object {
+  [PSCustomObject]@{
+    device_id = [string]$_.DeviceID
+    name = [string]$_.Name
+    status = [string]$_.Status
+    battery_status = if ($null -ne $_.BatteryStatus) { [uint16]$_.BatteryStatus } else { $null }
+  }
+})
+$wmiOk = $false
+$wmiList = @()
+try {
+  $staticData = @(Get-CimInstance -Namespace 'root/WMI' -ClassName BatteryStaticData -ErrorAction Stop)
+  $fullData = @(Get-CimInstance -Namespace 'root/WMI' -ClassName BatteryFullChargedCapacity -ErrorAction Stop)
+  $wmiOk = $true
+  $fullByInst = @{}
+  foreach ($f in $fullData) {
+    if ($null -ne $f.InstanceName) {
+      $fullByInst[$f.InstanceName.ToLowerInvariant()] = [uint64]$f.FullChargedCapacity
+    }
+  }
+  foreach ($s in $staticData) {
+    $inst = [string]$s.InstanceName
+    $key = $inst.ToLowerInvariant()
+    $fullCap = if ($fullByInst.ContainsKey($key)) { [uint64]$fullByInst[$key] } else { [uint64]0 }
+    $wmiList += [PSCustomObject]@{
+      instance = $inst
+      designed_mwh = if ($null -ne $s.DesignedCapacity) { [uint64]$s.DesignedCapacity } else { [uint64]0 }
+      full_charged_mwh = $fullCap
+    }
+  }
+} catch {}
+[PSCustomObject]@{
+  ok = $true
+  has_battery = $true
+  wmi_ok = $wmiOk
+  wmi_batteries = $wmiList
+  win32_batteries = $w32List
+} | ConvertTo-Json -Depth 5 -Compress"#;
+
+/// `wevtutil` arguments for `Microsoft-Windows-Power-Troubleshooter` Event `1`
+/// over the last [`POWER_LOOKBACK_DAYS`] days, as XML.
+pub fn power_troubleshooter_query() -> Vec<String> {
+    system_log_query(
+        &format!("Provider[@Name='{POWER_TROUBLESHOOTER_PROVIDER}'] and EventID=1"),
+        POWER_LOOKBACK_DAYS * 86_400_000,
+        100,
+    )
+}
+
+/// `wevtutil` arguments for `Microsoft-Windows-Kernel-Power` Events `506` and
+/// `507` (Modern Standby enter/exit) over the last [`POWER_LOOKBACK_DAYS`]
+/// days, as XML.
+pub fn modern_standby_query() -> Vec<String> {
+    system_log_query(
+        &format!("Provider[@Name='{KERNEL_POWER_PROVIDER}'] and (EventID=506 or EventID=507)"),
+        POWER_LOOKBACK_DAYS * 86_400_000,
+        200,
+    )
+}
+
+/// Human-readable label for a numeric `Kernel-Power` Event `507` `Reason` code.
+///
+/// Note: This label table is compiled from documented Windows PDC /
+/// `Kernel-Power` Event 507 exit reasons and has not yet been verified against
+/// live Modern Standby laptop captures; the raw numeric `code` is always
+/// preserved in the returned string so unknown or build-specific codes remain
+/// truthful.
+pub fn modern_standby_exit_reason_label(code: u32) -> String {
+    match code {
+        0 => "Power Button (0)".to_string(),
+        1 => "Lid (1)".to_string(),
+        2 => "Input (2)".to_string(),
+        4 => "AC/DC Power Source Change (4)".to_string(),
+        5 => "Low or Critical Battery (5)".to_string(),
+        6 => "Battery Status Change (6)".to_string(),
+        13 => "ACPI / System Wake (13)".to_string(),
+        16 => "Mouse Input (16)".to_string(),
+        17 => "Keyboard Input (17)".to_string(),
+        18 => "Touchpad Input (18)".to_string(),
+        19 => "Touchscreen Input (19)".to_string(),
+        20 => "Pen Input (20)".to_string(),
+        27 => "HID Input (27)".to_string(),
+        32 => "Doze to Hibernate (32)".to_string(),
+        35 => "System Maintenance / Task (35)".to_string(),
+        36 => "Audio (36)".to_string(),
+        37 => "Network / Wake-on-LAN (37)".to_string(),
+        38 => "Notification (38)".to_string(),
+        43 => "RTC Timer / Wake Alarm (43)".to_string(),
+        48 => "Thermal Event (48)".to_string(),
+        50 => "PDC Resiliency / Active Session (50)".to_string(),
+        54 => "User Presence / Biometric (54)".to_string(),
+        other => format!("Exit Reason {other}"),
+    }
+}
+
+/// Whether a `Kernel-Power` Event `507` numeric exit reason represents normal
+/// direct user interaction (button, lid, keyboard/mouse/touch/pen/HID, user
+/// presence).
+pub fn is_user_standby_exit_reason(code: u32) -> bool {
+    matches!(code, 0 | 1 | 2 | 16 | 17 | 18 | 19 | 20 | 27 | 54)
+}
+
+/// A paired Modern Standby session (`Kernel-Power` 506 enter -> 507 exit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModernStandbySession {
+    pub entered_at: DateTime<Utc>,
+    pub exited_at: DateTime<Utc>,
+    pub duration_secs: i64,
+    pub exit_reason: Option<u32>,
+}
+
+/// Pair chronological `Kernel-Power` Event `506` (enter Modern Standby) and
+/// `507` (exit Modern Standby) records into sessions.
+pub fn pair_modern_standby_sessions(events: &[EventRecord]) -> Vec<ModernStandbySession> {
+    let mut ordered: Vec<(DateTime<Utc>, &EventRecord)> = events
+        .iter()
+        .filter(|e| e.provider == KERNEL_POWER_PROVIDER && matches!(e.event_id, 506 | 507))
+        .filter_map(|e| logged_at(e).map(|ts| (ts, e)))
+        .collect();
+    ordered.sort_by_key(|(ts, e)| (*ts, e.event_id));
+
+    let mut sessions = Vec::new();
+    let mut entered: Option<DateTime<Utc>> = None;
+    for (ts, ev) in ordered {
+        match ev.event_id {
+            506 => {
+                entered = Some(ts);
+            }
+            507 => {
+                if let Some(start) = entered.take() {
+                    let duration_secs = (ts - start).num_seconds();
+                    if duration_secs >= 0 {
+                        let exit_reason =
+                            ev.data("Reason").and_then(|s| s.trim().parse::<u32>().ok());
+                        sessions.push(ModernStandbySession {
+                            entered_at: start,
+                            exited_at: ts,
+                            duration_secs,
+                            exit_reason,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    sessions
+}
+
+/// One parsed `Microsoft-Windows-Power-Troubleshooter` Event `1` wake record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeRecord {
+    pub sleep_time: Option<DateTime<Utc>>,
+    pub wake_time: Option<DateTime<Utc>>,
+    pub duration_secs: Option<i64>,
+    pub wake_source_type: Option<u32>,
+    pub wake_source_text: String,
+    pub wake_timer_owner: Option<String>,
+}
+
+impl WakeRecord {
+    /// Human-readable label for the wake source of this Event 1 record.
+    pub fn source_label(&self) -> String {
+        if let Some(owner) = self
+            .wake_timer_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("Wake Timer ({owner})");
+        }
+        let text = self.wake_source_text.trim();
+        if !text.is_empty() && !text.eq_ignore_ascii_case("unknown") {
+            return text.to_string();
+        }
+        match self.wake_source_type {
+            Some(0) => "Unknown wake source (type 0)".to_string(),
+            Some(1) => "Power Button (type 1)".to_string(),
+            Some(4) => "Lid / Fixed Feature (type 4)".to_string(),
+            Some(5) => "Device wake (type 5)".to_string(),
+            Some(7) => "Wake Timer (type 7)".to_string(),
+            Some(other) => format!("Wake source type {other}"),
+            None => "Unknown wake source".to_string(),
+        }
+    }
+
+    fn is_user_button_or_lid(&self) -> bool {
+        matches!(self.wake_source_type, Some(1 | 4))
+            && self
+                .wake_timer_owner
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }
+}
+
+/// Parse `Microsoft-Windows-Power-Troubleshooter` Event `1` records from XML.
+pub fn parse_power_troubleshooter_events(events: &[EventRecord]) -> Vec<WakeRecord> {
+    events
+        .iter()
+        .filter(|e| e.provider == POWER_TROUBLESHOOTER_PROVIDER && e.event_id == 1)
+        .map(|ev| {
+            let sleep_time = ev
+                .data("SleepTime")
+                .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|t| t.with_timezone(&Utc));
+            let wake_time = ev
+                .data("WakeTime")
+                .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|t| t.with_timezone(&Utc))
+                .or_else(|| logged_at(ev));
+            let duration_secs = match (sleep_time, wake_time) {
+                (Some(s), Some(w)) => {
+                    let secs = (w - s).num_seconds();
+                    (secs >= 0).then_some(secs)
+                }
+                _ => None,
+            };
+            let wake_source_type = ev
+                .data("WakeSourceType")
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let wake_source_text = ev
+                .data("WakeSourceText")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let wake_timer_owner = ev
+                .data("WakeTimerOwner")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            WakeRecord {
+                sleep_time,
+                wake_time,
+                duration_secs,
+                wake_source_type,
+                wake_source_text,
+                wake_timer_owner,
+            }
+        })
+        .collect()
+}
+
+/// Whether `timestamps` contains at least `min_count` events within a single
+/// sliding window of `window_secs`.
+fn has_rapid_burst(
+    timestamps: &[DateTime<Utc>],
+    window_secs: i64,
+    min_count: usize,
+) -> Option<usize> {
+    if timestamps.len() < min_count {
+        return None;
+    }
+    let mut sorted = timestamps.to_vec();
+    sorted.sort_unstable();
+    let window = TimeDelta::seconds(window_secs);
+    let mut best = 0usize;
+    let mut left = 0usize;
+    for right in 0..sorted.len() {
+        while sorted[right] - sorted[left] > window {
+            left += 1;
+        }
+        let count = right - left + 1;
+        if count > best {
+            best = count;
+        }
+    }
+    (best >= min_count).then_some(best)
+}
+
+/// Build an advice-only finding for recurring aborted Modern Standby sessions
+/// or wake loops, or `None` when sleep/wake history looks normal.
+pub fn modern_standby_wake_loop_finding(
+    module_id: &str,
+    sessions: &[ModernStandbySession],
+    wakes: &[WakeRecord],
+) -> Option<Issue> {
+    // 1. Aborted / short Modern Standby sessions with non-user exit reasons.
+    let aborted_standby: Vec<&ModernStandbySession> = sessions
+        .iter()
+        .filter(|s| {
+            s.duration_secs <= SHORT_SLEEP_MAX_SECS
+                && s.exit_reason
+                    .is_none_or(|r| !is_user_standby_exit_reason(r))
+        })
+        .collect();
+
+    // 2. Rapid Modern Standby wake-loop bursts (<= 60s sleep, even if HID/lid).
+    let rapid_standby_times: Vec<DateTime<Utc>> = sessions
+        .iter()
+        .filter(|s| s.duration_secs <= RAPID_BURST_SLEEP_MAX_SECS)
+        .map(|s| s.exited_at)
+        .collect();
+    let standby_burst = has_rapid_burst(
+        &rapid_standby_times,
+        RAPID_BURST_WINDOW_SECS,
+        MIN_WAKE_LOOP_EVENTS,
+    );
+
+    // 3. Unexpected short sleeps from Power-Troubleshooter Event 1.
+    let short_wakes: Vec<&WakeRecord> = wakes
+        .iter()
+        .filter(|w| {
+            w.duration_secs
+                .is_some_and(|secs| secs <= SHORT_SLEEP_MAX_SECS)
+                && !w.is_user_button_or_lid()
+        })
+        .collect();
+
+    let rapid_wake_times: Vec<DateTime<Utc>> = wakes
+        .iter()
+        .filter(|w| {
+            w.duration_secs
+                .is_some_and(|secs| secs <= RAPID_BURST_SLEEP_MAX_SECS)
+        })
+        .filter_map(|w| w.wake_time)
+        .collect();
+    let wake_burst = has_rapid_burst(
+        &rapid_wake_times,
+        RAPID_BURST_WINDOW_SECS,
+        MIN_WAKE_LOOP_EVENTS,
+    );
+
+    let has_standby_loop = aborted_standby.len() >= MIN_WAKE_LOOP_EVENTS || standby_burst.is_some();
+    let has_wake_loop = short_wakes.len() >= MIN_WAKE_LOOP_EVENTS || wake_burst.is_some();
+    if !has_standby_loop && !has_wake_loop {
+        return None;
+    }
+
+    // Aggregate top exit reasons and wake sources for clear diagnostics.
+    let mut exit_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let standby_to_summarize: Vec<&ModernStandbySession> =
+        if aborted_standby.len() >= MIN_WAKE_LOOP_EVENTS {
+            aborted_standby.clone()
+        } else {
+            sessions
+                .iter()
+                .filter(|s| s.duration_secs <= RAPID_BURST_SLEEP_MAX_SECS)
+                .collect()
+        };
+    for s in &standby_to_summarize {
+        let label = s
+            .exit_reason
+            .map(modern_standby_exit_reason_label)
+            .unwrap_or_else(|| "Unknown Exit Reason".to_string());
+        *exit_reason_counts.entry(label).or_insert(0) += 1;
+    }
+
+    let mut wake_source_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let wakes_to_summarize: Vec<&WakeRecord> = if short_wakes.len() >= MIN_WAKE_LOOP_EVENTS {
+        short_wakes.clone()
+    } else {
+        wakes
+            .iter()
+            .filter(|w| {
+                w.duration_secs
+                    .is_some_and(|secs| secs <= RAPID_BURST_SLEEP_MAX_SECS)
+            })
+            .collect()
+    };
+    for w in &wakes_to_summarize {
+        *wake_source_counts.entry(w.source_label()).or_insert(0) += 1;
+    }
+
+    let top_reason = exit_reason_counts
+        .iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(label, _)| label.clone());
+    let top_wake_source = wake_source_counts
+        .iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(label, _)| label.clone());
+
+    let primary_cause = match (&top_wake_source, &top_reason) {
+        (Some(src), Some(reason)) => format!("{src} / {reason}"),
+        (Some(src), None) => src.clone(),
+        (None, Some(reason)) => reason.clone(),
+        (None, None) => "repeated short sleep exits".to_string(),
+    };
+
+    let incident_count = standby_to_summarize
+        .len()
+        .max(wakes_to_summarize.len())
+        .max(standby_burst.unwrap_or(0))
+        .max(wake_burst.unwrap_or(0));
+
+    let mut details = Vec::new();
+    if !standby_to_summarize.is_empty() {
+        details.push(format!(
+            "Aborted/short Modern Standby sessions (Kernel-Power 506/507, last {POWER_LOOKBACK_DAYS} days): {}",
+            standby_to_summarize.len()
+        ));
+        for (reason, count) in &exit_reason_counts {
+            details.push(format!("  Exit reason: {reason} x{count}"));
+        }
+        for s in standby_to_summarize.iter().rev().take(5) {
+            let when = s.exited_at.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+            let reason = s
+                .exit_reason
+                .map(modern_standby_exit_reason_label)
+                .unwrap_or_else(|| "Unknown".to_string());
+            details.push(format!(
+                "  {when}  slept {}s -> exited ({reason})",
+                s.duration_secs
+            ));
+        }
+    }
+    if !wakes_to_summarize.is_empty() {
+        details.push(format!(
+            "Short sleep/wake resumes (Power-Troubleshooter Event 1, last {POWER_LOOKBACK_DAYS} days): {}",
+            wakes_to_summarize.len()
+        ));
+        for (src, count) in &wake_source_counts {
+            details.push(format!("  Wake source: {src} x{count}"));
+        }
+    }
+
+    let mut steps = vec![
+        format!(
+            "{BY_HAND}Inspect the primary wake trigger ({primary_cause}) by running 'powercfg /lastwake' and 'powercfg /sleepstudy' in an elevated terminal"
+        ),
+        format!(
+            "{BY_HAND}Check armed wake devices with 'powercfg /devicequery wake_armed' and disable 'Allow this device to wake the computer' in Device Manager for noisy USB, network, or HID devices"
+        ),
+        format!(
+            "{BY_HAND}Check scheduled wake timers with 'powercfg /waketimers' and review Windows Power Options -> Sleep -> Allow wake timers"
+        ),
+    ];
+    if top_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("Network") || r.contains("37"))
+    {
+        steps.push(format!(
+            "{BY_HAND}Disable Wake-on-LAN / Wake on Pattern Match in your Wi-Fi or Ethernet adapter's Advanced properties in Device Manager"
+        ));
+    }
+
+    Some(
+        Issue::new(
+            MODERN_STANDBY_WAKE_LOOP_ID,
+            module_id,
+            format!(
+                "Modern Standby / sleep wake loop detected ({incident_count} short sleep sessions in {POWER_LOOKBACK_DAYS} days)"
+            ),
+            "Power & Battery",
+            Severity::Warning,
+            RiskScore::Low,
+            format!(
+                "Windows repeatedly exited sleep or Modern Standby (S0ix) after only seconds to minutes (most frequent trigger: {primary_cause}). Wake loops drain laptop batteries while the lid is closed, cause heat buildup in bags, and prevent deep sleep."
+            ),
+            details.join("\n"),
+            format!("Investigate the wake source ({primary_cause}) using powercfg /sleepstudy and disable unnecessary wake-armed devices or wake timers"),
+            steps,
+        )
+        .with_advice_only(),
+    )
+}
+
+/// Active sleep-blocking section from `powercfg /requests`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerRequestSection {
+    Display,
+    System,
+    AwayMode,
+    Execution,
+    PerfBoost,
+    ActiveLockScreen,
+}
+
+impl PowerRequestSection {
+    fn from_header(line: &str) -> Option<Self> {
+        let header = line.trim().strip_suffix(':')?.trim();
+        match header {
+            "DISPLAY" => Some(Self::Display),
+            "SYSTEM" => Some(Self::System),
+            "AWAYMODE" => Some(Self::AwayMode),
+            "EXECUTION" => Some(Self::Execution),
+            "PERFBOOST" => Some(Self::PerfBoost),
+            "ACTIVELOCKSCREEN" => Some(Self::ActiveLockScreen),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Display => "DISPLAY",
+            Self::System => "SYSTEM",
+            Self::AwayMode => "AWAYMODE",
+            Self::Execution => "EXECUTION",
+            Self::PerfBoost => "PERFBOOST",
+            Self::ActiveLockScreen => "ACTIVELOCKSCREEN",
+        }
+    }
+
+    /// Whether this section actively blocks sleep or turning off the display.
+    /// `PERFBOOST` and `ACTIVELOCKSCREEN` do not prevent normal sleep entry.
+    pub fn blocks_sleep(self) -> bool {
+        matches!(
+            self,
+            Self::Display | Self::System | Self::AwayMode | Self::Execution
+        )
+    }
+}
+
+/// One active caller parsed from `powercfg /requests`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerRequestEntry {
+    pub section: PowerRequestSection,
+    /// Invariant caller tag without brackets: `DRIVER`, `PROCESS`, `SERVICE`,
+    /// `LEGACY KERNEL CALLER`, etc.
+    pub caller_kind: String,
+    /// Caller name/path printed after `[KIND]`.
+    pub caller: String,
+    /// Optional detail line directly beneath the caller entry.
+    pub detail: Option<String>,
+}
+
+/// Parse an invariant `[CALLER_KIND] <caller>` line from `powercfg /requests`.
+fn parse_request_caller_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let kind = rest[..end].trim();
+    if kind.is_empty()
+        || !kind
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '_' | '-'))
+    {
+        return None;
+    }
+    let caller = rest[end + 1..].trim();
+    if caller.is_empty() {
+        return None;
+    }
+    Some((kind.to_string(), caller.to_string()))
+}
+
+/// Language-neutral parser for `powercfg /requests` output.
+///
+/// Recognizes invariant English ALL-CAPS section headers (`DISPLAY:`,
+/// `SYSTEM:`, `AWAYMODE:`, `EXECUTION:`, `PERFBOOST:`, `ACTIVELOCKSCREEN:`)
+/// and invariant bracketed caller tags (`[DRIVER]`, `[PROCESS]`, `[SERVICE]`,
+/// `[LEGACY KERNEL CALLER]`). Localized empty-section words (`None.`,
+/// `Keine.`, `Aucun.`) do not start with `[` and are ignored safely.
+///
+/// Returns `Err` if stdout contains no recognized section headers at all so
+/// error/refused output is never misread as "no blockers".
+pub fn parse_powercfg_requests(output: &str) -> Result<Vec<PowerRequestEntry>, String> {
+    let mut current_section: Option<PowerRequestSection> = None;
+    let mut saw_header = false;
+    let mut entries: Vec<PowerRequestEntry> = Vec::new();
+    let mut expecting_detail_for_last = false;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            expecting_detail_for_last = false;
+            continue;
+        }
+        if let Some(sec) = PowerRequestSection::from_header(trimmed) {
+            saw_header = true;
+            current_section = Some(sec);
+            expecting_detail_for_last = false;
+            continue;
+        }
+        let Some(section) = current_section else {
+            continue;
+        };
+        if let Some((caller_kind, caller)) = parse_request_caller_line(trimmed) {
+            if section.blocks_sleep() && !caller.to_ascii_lowercase().contains("winmedic") {
+                entries.push(PowerRequestEntry {
+                    section,
+                    caller_kind,
+                    caller,
+                    detail: None,
+                });
+                expecting_detail_for_last = true;
+            } else {
+                expecting_detail_for_last = false;
+            }
+            continue;
+        }
+        if expecting_detail_for_last
+            && let Some(last) = entries.last_mut()
+            && last.detail.is_none()
+        {
+            last.detail = Some(trimmed.to_string());
+        }
+        expecting_detail_for_last = false;
+    }
+
+    if !saw_header {
+        return Err(
+            "powercfg /requests output did not contain any recognized section headers".to_string(),
+        );
+    }
+    Ok(entries)
+}
+
+/// Build an advice-only finding for active `powercfg /requests` sleep blockers.
+pub fn sleep_requests_finding(module_id: &str, entries: &[PowerRequestEntry]) -> Option<Issue> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    let has_system_driver_or_service = entries.iter().any(|e| {
+        matches!(
+            e.section,
+            PowerRequestSection::System | PowerRequestSection::AwayMode
+        ) && matches!(
+            e.caller_kind.as_str(),
+            "DRIVER" | "SERVICE" | "LEGACY KERNEL CALLER"
+        )
+    });
+    let severity = if has_system_driver_or_service {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
+
+    let primary = &entries[0];
+    let mut details = vec![format!(
+        "Active powercfg /requests sleep blockers: {}",
+        entries.len()
+    )];
+    for entry in entries.iter().take(10) {
+        details.push(format!(
+            "  {}: [{}] {}",
+            entry.section.name(),
+            entry.caller_kind,
+            entry.caller
+        ));
+        if let Some(ref note) = entry.detail {
+            details.push(format!("    {note}"));
+        }
+    }
+
+    let steps = vec![
+        format!(
+            "{BY_HAND}Review the active sleep blocker '[{}] {}' ({}) by running 'powercfg /requests' in an elevated terminal",
+            primary.caller_kind,
+            primary.caller,
+            primary.section.name()
+        ),
+        format!(
+            "{BY_HAND}Close any active media playback, audio stream, or background transfer holding the power request and check whether it clears"
+        ),
+        format!(
+            "{BY_HAND}If a stuck driver or service keeps blocking sleep indefinitely, update that driver or configure a targeted 'powercfg /requestsoverride' rule"
+        ),
+    ];
+
+    Some(
+        Issue::new(
+            SLEEP_REQUESTS_ACTIVE_ID,
+            module_id,
+            format!(
+                "Active sleep blocker detected: [{}] {}",
+                primary.caller_kind, primary.caller
+            ),
+            "Power & Battery",
+            severity,
+            RiskScore::Low,
+            format!(
+                "Windows currently has {} active power request(s) preventing idle sleep or display timeout, led by [{}] {} in {}. While a running video, audio stream, or backup legitimately holds a request briefly, a stuck driver or service request stops the PC from sleeping.",
+                entries.len(),
+                primary.caller_kind,
+                primary.caller,
+                primary.section.name()
+            ),
+            details.join("\n"),
+            format!(
+                "Check [{}] {} with 'powercfg /requests' and close or update the blocker if it stays stuck",
+                primary.caller_kind, primary.caller
+            ),
+            steps,
+        )
+        .with_advice_only(),
+    )
+}
+
+/// Deserialize a PowerShell `ConvertTo-Json` field that may be `null`, a single
+/// JSON object (PowerShell 5.1 collapses 1-element arrays), or an array.
+fn deserialize_vec_or_one<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<T>, _>>()
+            .map_err(serde::de::Error::custom),
+        other => serde_json::from_value(other)
+            .map(|one| vec![one])
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WmiBatteryCapacity {
+    #[serde(default)]
+    pub instance: String,
+    #[serde(default)]
+    pub designed_mwh: u64,
+    #[serde(default)]
+    pub full_charged_mwh: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Win32BatteryInfo {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub battery_status: Option<u16>,
+}
+
+/// Parsed JSON response from [`BATTERY_HEALTH_SCRIPT`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BatteryQueryResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub has_battery: bool,
+    #[serde(default)]
+    pub wmi_ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_one")]
+    pub wmi_batteries: Vec<WmiBatteryCapacity>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_one")]
+    pub win32_batteries: Vec<Win32BatteryInfo>,
+}
+
+/// Parse the JSON emitted by [`BATTERY_HEALTH_SCRIPT`].
+pub fn parse_battery_query_json(stdout: &str) -> Result<BatteryQueryResult, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("Battery CIM query returned empty output".to_string());
+    }
+    serde_json::from_str(trimmed).map_err(|e| format!("Could not parse battery health JSON: {e}"))
+}
+
+/// Compute wear percentage (`0.0..=100.0`) from designed and full-charged
+/// capacities in mWh, returning `None` if firmware reported invalid/zero
+/// sentinel values.
+pub fn battery_wear_percent(designed_mwh: u64, full_charged_mwh: u64) -> Option<f64> {
+    if designed_mwh == 0
+        || full_charged_mwh == 0
+        || designed_mwh > MAX_SANE_CAPACITY_MWH
+        || full_charged_mwh > designed_mwh.saturating_mul(2)
+    {
+        return None;
+    }
+    if full_charged_mwh >= designed_mwh {
+        return Some(0.0);
+    }
+    let lost = (designed_mwh - full_charged_mwh) as f64;
+    Some((lost / designed_mwh as f64) * 100.0)
+}
+
+/// Whether a `Win32_Battery.Status` invariant CIM enum value indicates a
+/// degraded or failing battery.
+pub fn is_degraded_battery_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "degraded" | "error" | "pred fail" | "nonrecover" | "stressed" | "service"
+    )
+}
+
+/// Evaluated health outcome for the battery query.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatteryHealthVerdict {
+    /// Desktop / VM without a battery — skip cleanly with zero findings and
+    /// zero `Unchecked` notes.
+    NoBattery,
+    /// Battery present and within healthy wear/status bounds.
+    Healthy,
+    /// Battery present, but WMI capacity could not be read and no degraded
+    /// `Win32_Battery` status was reported — caller should record `Unchecked`.
+    Unchecked(String),
+    /// Battery wear >= 40% (Warning) or >= 50% / degraded WMI status (Critical).
+    Finding(Box<Issue>),
+}
+
+/// Evaluate a parsed [`BatteryQueryResult`] into a [`BatteryHealthVerdict`].
+pub fn evaluate_battery_health(
+    module_id: &str,
+    result: &BatteryQueryResult,
+) -> BatteryHealthVerdict {
+    if !result.ok {
+        return BatteryHealthVerdict::Unchecked(
+            result
+                .error
+                .clone()
+                .unwrap_or_else(|| "Win32_Battery query failed".to_string()),
+        );
+    }
+    if !result.has_battery || result.win32_batteries.is_empty() {
+        return BatteryHealthVerdict::NoBattery;
+    }
+
+    let degraded_statuses: Vec<&Win32BatteryInfo> = result
+        .win32_batteries
+        .iter()
+        .filter(|b| is_degraded_battery_status(&b.status))
+        .collect();
+
+    let mut measured: Vec<(&WmiBatteryCapacity, f64)> = Vec::new();
+    for b in &result.wmi_batteries {
+        if let Some(wear) = battery_wear_percent(b.designed_mwh, b.full_charged_mwh) {
+            measured.push((b, wear));
+        }
+    }
+
+    let worst_wear = measured.iter().max_by(|a, b| a.1.total_cmp(&b.1)).copied();
+
+    let is_critical = !degraded_statuses.is_empty()
+        || worst_wear.is_some_and(|(_, wear)| wear >= BATTERY_WEAR_CRITICAL_PERCENT);
+    let is_warning = worst_wear.is_some_and(|(_, wear)| wear >= BATTERY_WEAR_WARNING_PERCENT);
+
+    if !is_critical && !is_warning {
+        if !result.wmi_ok {
+            return BatteryHealthVerdict::Unchecked(
+                "root\\WMI BatteryStaticData / BatteryFullChargedCapacity could not be read"
+                    .to_string(),
+            );
+        }
+        return BatteryHealthVerdict::Healthy;
+    }
+
+    let severity = if is_critical {
+        Severity::Critical
+    } else {
+        Severity::Warning
+    };
+
+    let title = match (worst_wear, !degraded_statuses.is_empty()) {
+        (Some((_, wear)), true) if wear >= BATTERY_WEAR_WARNING_PERCENT => format!(
+            "Laptop battery is severely worn ({wear:.0}% wear) and reports a degraded status"
+        ),
+        (Some((_, wear)), true) => {
+            let status = degraded_statuses[0].status.trim();
+            format!("Laptop battery reports degraded WMI health status ({status}, {wear:.0}% wear)")
+        }
+        (Some((_, wear)), false) => {
+            format!("Laptop battery wear is high ({wear:.0}% capacity lost)")
+        }
+        (None, true) => {
+            let status = degraded_statuses[0].status.trim();
+            format!("Laptop battery reports degraded WMI health status ({status})")
+        }
+        (None, false) => unreachable!(),
+    };
+
+    let description = match (worst_wear, !degraded_statuses.is_empty()) {
+        (Some((bat, wear)), true) if wear >= BATTERY_WEAR_WARNING_PERCENT => format!(
+            "Windows reports a degraded battery status ('{}') and reduced charge capacity: {} mWh full-charged out of {} mWh designed ({wear:.1}% wear). Lithium-ion batteries degrade naturally over charge cycles; heavy wear reduces runtime and can cause sudden shutdowns under load.",
+            degraded_statuses[0].status.trim(),
+            bat.full_charged_mwh,
+            bat.designed_mwh
+        ),
+        (Some((bat, wear)), true) => format!(
+            "Win32_Battery reports status '{}' even though measured capacity is {} mWh full-charged out of {} mWh designed ({wear:.1}% wear). Check battery health with your laptop manufacturer's diagnostics and back up work regularly while unplugged.",
+            degraded_statuses[0].status.trim(),
+            bat.full_charged_mwh,
+            bat.designed_mwh
+        ),
+        (Some((bat, wear)), false) => format!(
+            "Your laptop battery now holds {} mWh at full charge compared to its original {} mWh design capacity ({wear:.1}% wear). This is normal chemical aging over time, but above {:.0}% wear you may notice noticeably shorter unplugged runtime or faster percentage drops.",
+            bat.full_charged_mwh,
+            bat.designed_mwh,
+            if is_critical {
+                BATTERY_WEAR_CRITICAL_PERCENT
+            } else {
+                BATTERY_WEAR_WARNING_PERCENT
+            }
+        ),
+        (None, true) => format!(
+            "Win32_Battery reports status '{}' for battery '{}'. Consider backing up work regularly while unplugged and checking battery health with your laptop manufacturer's diagnostics.",
+            degraded_statuses[0].status.trim(),
+            degraded_statuses[0].name.trim()
+        ),
+        (None, false) => unreachable!(),
+    };
+
+    let mut details = Vec::new();
+    for (bat, wear) in &measured {
+        let remaining_pct = 100.0 - wear;
+        details.push(format!(
+            "Battery [{}]: full-charged {} mWh / designed {} mWh ({remaining_pct:.1}% health, {wear:.1}% wear)",
+            if bat.instance.is_empty() {
+                "Primary"
+            } else {
+                bat.instance.as_str()
+            },
+            bat.full_charged_mwh,
+            bat.designed_mwh
+        ));
+    }
+    for info in &result.win32_batteries {
+        let label = if info.name.trim().is_empty() {
+            info.device_id.trim()
+        } else {
+            info.name.trim()
+        };
+        let bs = info
+            .battery_status
+            .map(|c| format!(", BatteryStatus={c}"))
+            .unwrap_or_default();
+        details.push(format!(
+            "Win32_Battery [{}]: Status={}{bs}",
+            if label.is_empty() { "Battery" } else { label },
+            if info.status.trim().is_empty() {
+                "Unknown"
+            } else {
+                info.status.trim()
+            }
+        ));
+    }
+
+    let steps = vec![
+        format!(
+            "{BY_HAND}Generate a detailed battery history report with 'powercfg /batteryreport' to see cycle count and capacity trend"
+        ),
+        format!(
+            "{BY_HAND}Run your laptop manufacturer's built-in battery diagnostics / calibration tool (e.g. Lenovo Vantage, Dell SupportAssist, HP UEFI Diagnostics)"
+        ),
+        format!(
+            "{BY_HAND}Plan a battery replacement if unplugged runtime is no longer adequate, and stop using the battery immediately if you notice case swelling or unusual heat"
+        ),
+    ];
+
+    BatteryHealthVerdict::Finding(Box::new(
+        Issue::new(
+            BATTERY_WEAR_ID,
+            module_id,
+            title,
+            "Power & Battery",
+            severity,
+            RiskScore::Low,
+            description,
+            details.join("\n"),
+            "Run 'powercfg /batteryreport' and consider battery calibration or replacement if runtime is insufficient",
+            steps,
+        )
+        .with_advice_only(),
+    ))
+}
+
+/// Diagnostic module inspecting Modern Standby (S0ix) wake loops, active
+/// `powercfg /requests` sleep blockers, and laptop battery health.
+pub struct PowerBatteryModule {
+    config: ModuleConfig,
+    runner: Arc<dyn CommandRunner>,
+    not_checked: crate::modules::Unchecked,
+}
+
+impl PowerBatteryModule {
+    pub fn new(config: ModuleConfig) -> Self {
+        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+    }
+
+    pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            config,
+            runner,
+            not_checked: Default::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DiagnosticModule for PowerBatteryModule {
+    fn id(&self) -> &'static str {
+        "power_battery"
+    }
+
+    fn name(&self) -> &'static str {
+        "Power, Modern Standby & Battery"
+    }
+
+    fn description(&self) -> &'static str {
+        "Diagnoses Modern Standby (S0ix) wake loops, active powercfg /requests sleep blockers, and laptop battery wear"
+    }
+
+    fn icon(&self) -> &'static str {
+        "[PWR]"
+    }
+
+    fn not_checked(&self) -> Vec<String> {
+        self.not_checked.notes()
+    }
+
+    async fn scan(
+        &self,
+        progress_tx: Option<Sender<ModuleProgress>>,
+    ) -> Result<Vec<Issue>, String> {
+        self.not_checked.clear();
+        let mut issues = Vec::new();
+        let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
+
+        // 1. Modern Standby (Kernel-Power 506/507) + Power-Troubleshooter Event 1
+        send_progress(
+            &progress_tx,
+            self.id(),
+            20,
+            "Checking Modern Standby (S0ix) and wake-loop history...",
+            Some("Querying Power-Troubleshooter Event 1 and Kernel-Power Events 506/507..."),
+        )
+        .await;
+
+        let pt_query = power_troubleshooter_query();
+        let pt_args: Vec<&str> = pt_query.iter().map(String::as_str).collect();
+        let wakes = match read_events(
+            dbg.run(
+                &self.runner,
+                "wevtutil.exe",
+                &pt_args,
+                Duration::from_secs(15),
+            )
+            .await,
+        ) {
+            Ok(events) => {
+                let parsed = parse_power_troubleshooter_events(&events);
+                dbg.kv("power_troubleshooter_events", parsed.len().to_string())
+                    .await;
+                parsed
+            }
+            Err(err) => {
+                self.not_checked.push(POWER_TROUBLESHOOTER_NOT_CHECKED);
+                dbg.warn(format!("Power-Troubleshooter Event 1 query failed: {err}"))
+                    .await;
+                Vec::new()
+            }
+        };
+
+        let ms_query = modern_standby_query();
+        let ms_args: Vec<&str> = ms_query.iter().map(String::as_str).collect();
+        let sessions = match read_events(
+            dbg.run(
+                &self.runner,
+                "wevtutil.exe",
+                &ms_args,
+                Duration::from_secs(15),
+            )
+            .await,
+        ) {
+            Ok(events) => {
+                let paired = pair_modern_standby_sessions(&events);
+                dbg.kv("modern_standby_sessions", paired.len().to_string())
+                    .await;
+                paired
+            }
+            Err(err) => {
+                self.not_checked.push(MODERN_STANDBY_NOT_CHECKED);
+                dbg.warn(format!("Kernel-Power 506/507 query failed: {err}"))
+                    .await;
+                Vec::new()
+            }
+        };
+
+        if let Some(issue) = modern_standby_wake_loop_finding(self.id(), &sessions, &wakes) {
+            issues.push(issue);
+        }
+
+        // 2. Active powercfg /requests sleep blockers
+        send_progress(
+            &progress_tx,
+            self.id(),
+            55,
+            "Checking active sleep blockers (powercfg /requests)...",
+            Some("Running powercfg /requests..."),
+        )
+        .await;
+
+        match dbg
+            .run(
+                &self.runner,
+                "powercfg.exe",
+                &["/requests"],
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(out) if out.success => match parse_powercfg_requests(&out.stdout) {
+                Ok(entries) => {
+                    dbg.kv("active_sleep_requests", entries.len().to_string())
+                        .await;
+                    if let Some(issue) = sleep_requests_finding(self.id(), &entries) {
+                        issues.push(issue);
+                    }
+                }
+                Err(err) => {
+                    self.not_checked.push(POWER_REQUESTS_NOT_CHECKED);
+                    dbg.warn(format!("powercfg /requests parse failed: {err}"))
+                        .await;
+                }
+            },
+            Ok(out) => {
+                self.not_checked.push(POWER_REQUESTS_NOT_CHECKED);
+                dbg.warn(format!(
+                    "powercfg /requests failed (exit code {:?}): {}",
+                    out.exit_code,
+                    out.stderr.lines().next().unwrap_or("").trim()
+                ))
+                .await;
+            }
+            Err(err) => {
+                self.not_checked.push(POWER_REQUESTS_NOT_CHECKED);
+                dbg.warn(format!("powercfg /requests could not run: {err}"))
+                    .await;
+            }
+        }
+
+        // 3. Laptop battery health (skips cleanly on desktops/VMs without a battery)
+        send_progress(
+            &progress_tx,
+            self.id(),
+            80,
+            "Checking laptop battery health via WMI...",
+            Some("Querying Win32_Battery and root\\WMI battery capacity..."),
+        )
+        .await;
+
+        match self
+            .runner
+            .query_powershell(BATTERY_HEALTH_SCRIPT, Duration::from_secs(20))
+            .await
+        {
+            Ok(out) if out.success => match parse_battery_query_json(&out.stdout) {
+                Ok(parsed) => match evaluate_battery_health(self.id(), &parsed) {
+                    BatteryHealthVerdict::NoBattery => {
+                        dbg.kv("battery_health", "no battery present (desktop/VM skipped)")
+                            .await;
+                    }
+                    BatteryHealthVerdict::Healthy => {
+                        dbg.kv("battery_health", "healthy").await;
+                    }
+                    BatteryHealthVerdict::Unchecked(why) => {
+                        self.not_checked.push(BATTERY_HEALTH_NOT_CHECKED);
+                        dbg.warn(format!("Battery health unchecked: {why}")).await;
+                    }
+                    BatteryHealthVerdict::Finding(issue) => {
+                        issues.push(*issue);
+                    }
+                },
+                Err(err) => {
+                    self.not_checked.push(BATTERY_HEALTH_NOT_CHECKED);
+                    dbg.warn(format!("Battery health JSON parse failed: {err}"))
+                        .await;
+                }
+            },
+            Ok(out) => {
+                self.not_checked.push(BATTERY_HEALTH_NOT_CHECKED);
+                dbg.warn(format!(
+                    "Battery health CIM query failed (exit code {:?}): {}",
+                    out.exit_code,
+                    out.stderr.lines().next().unwrap_or("").trim()
+                ))
+                .await;
+            }
+            Err(err) => {
+                self.not_checked.push(BATTERY_HEALTH_NOT_CHECKED);
+                dbg.warn(format!("Battery health CIM query error: {err}"))
+                    .await;
+            }
+        }
+
+        send_progress(
+            &progress_tx,
+            self.id(),
+            100,
+            "Power, Modern Standby and battery diagnostics complete",
+            None,
+        )
+        .await;
+
+        Ok(issues)
+    }
+
+    async fn fix(
+        &self,
+        issue_id: &str,
+        _progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<String, String> {
+        match issue_id {
+            MODERN_STANDBY_WAKE_LOOP_ID | SLEEP_REQUESTS_ACTIVE_ID | BATTERY_WEAR_ID => {
+                Err(format!(
+                    "Finding '{issue_id}' is advice-only and has no automated repair; follow the manual troubleshooting steps."
+                ))
+            }
+            _ => Err(format!("Unknown issue ID: {issue_id}")),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "power_battery_tests.rs"]
+mod tests;
