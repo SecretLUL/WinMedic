@@ -168,22 +168,26 @@ if ($LASTEXITCODE -ne 0 -or -not $releasesJson) {
 }
 
 function Select-StyleExample($Items) {
-    $curated = $Items | Where-Object { $_.Body -notmatch "(?m)^## What's Changed\b" } | Select-Object -Last 1
+    $list = @($Items | Where-Object { $null -ne $_ })
+    if (-not $list) { return $null }
+    $curated = $list | Where-Object { $_.Body -notmatch "(?m)^## What's Changed\b" } | Select-Object -Last 1
     if ($curated) { return $curated }
-    return ($Items | Select-Object -Last 1)
+    return ($list | Select-Object -Last 1)
 }
 
-$exampleRelease = Select-StyleExample ($published | Where-Object { -not $_.IsPre })
-$examplePre = Select-StyleExample ($published | Where-Object { $_.IsPre })
+$exampleRelease = Select-StyleExample @($published | Where-Object { -not $_.IsPre })
+$examplePre = Select-StyleExample @($published | Where-Object { $_.IsPre })
 # Earlier published previews of this very version, if still present on GitHub Releases.
 $previews = @($published | Where-Object { $_.IsPre -and $_.Version -eq $target.Version })
 
 # --- The request -------------------------------------------------------------
 
 $kind = if ($target.IsPre) {
-    "a pre-release: a preview for testers, downloaded by hand. Head the list of changes '## To try', as the pre-release example does, and say in 'Good to know' that it is a pre-release WinMedic does not offer as an update and WinGet and Chocolatey do not carry"
+    $preRef = if ($examplePre) { ', as the pre-release example does,' } else { '' }
+    "a pre-release: a preview for testers, downloaded by hand. Head the list of changes '## To try'$preRef and say in 'Good to know' that it is a pre-release WinMedic does not offer as an update and WinGet and Chocolatey do not carry"
 } else {
-    "a release for everyone. Head the list of changes '## New', as the release example does"
+    $relRef = if ($exampleRelease) { ', as the release example does' } else { '' }
+    "a release for everyone. Head the list of changes '## New'$relRef"
 }
 
 $system = @"
