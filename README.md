@@ -78,16 +78,19 @@ dark theme by default, and **Settings → General** lets you choose *System*,
 | :--- | :--- |
 | **System files** | Damaged Windows files, the recovery environment, WMI, Start, Settings or the Store not opening, Windows features whose installation was rolled back |
 | **Windows Update** | Stuck update services and download caches, updates that keep failing and why |
-| **Internet** | A switched-off adapter, no IP address from the router (DHCP), name resolution (DNS), dead DNS servers, leftover VPN NRPT rules, Winsock, broken user/PAC/WinHTTP proxies, disabled NCSI internet probing |
-| **Crashes & Stability** | Blue screens, recurring GPU driver resets (TDR 4101), CPU firmware/thermal throttling (Event 37) and capped AC CPU power limits, what changed in the week before crashes began, the last memory test, program add-ons that crash Explorer |
+| **Internet** | A switched-off adapter, no IP address from the router (DHCP), name resolution (DNS), dead DNS servers, leftover VPN NRPT rules, stale disconnected VPN default routes, disabled TCP auto-tuning, Winsock, broken user/PAC/WinHTTP proxies, disabled NCSI internet probing, broken CAPI2 root certificate cache |
+| **Crashes & Stability** | Blue screens, recurring GPU driver resets (TDR 4101), CPU firmware/thermal throttling (Event 37) and capped AC CPU power limits, what changed in the week before crashes began, the last memory test, program add-ons that crash Explorer, third-party audio enhancement (APO) crashes in `audiodg.exe` |
 | **Hardware** | Processor, memory and PCIe errors Windows has logged (WHEA) |
-| **Disk** | File system errors, drive health (SMART), disk and controller errors Windows logged, low free space on the system drive / EFI / WinRE recovery partitions, disabled SSD TRIM, temporary files |
+| **Disk** | File system errors, drive health (SMART), disk and controller errors Windows logged, low free space on the system drive / EFI / WinRE recovery partitions, cramped or exhausted VSS shadow storage (`volsnap` Event 36), disabled SSD TRIM, temporary files |
 | **Startup** | Autostart entries and scheduled tasks that point at deleted programs or keep failing |
-| **Cleanup** | Caches and leftovers that take up space |
+| **Cleanup** | Caches and leftovers that take up space, superseded OEM Driver Store packages, expired `Windows.old` installations |
 | **Memory** | A switched-off or too small page file |
-| **Tweaks & Security** | Disabled core, Wi-Fi, or Bluetooth services, disabled Windows system devices, BCD/`msconfig` boot traps, temporary `.bak` user profiles, dead IFEO debugger entries, altered `Winlogon\Shell`, locked tools/mic/camera/AuthRoot policies, disabled TLS 1.2, overbroad Defender exclusions, and which device keeps a service from starting |
+| **Tweaks & Security** | Disabled core, Wi-Fi, or Bluetooth services, disabled Windows system devices, BCD/`msconfig` boot traps (including `hypervisorlaunchtype off` with Hyper-V/WSL2/Sandbox), temporary `.bak` user profiles, stuck MSI installer locks, broken System `PATH`, hijacked `.lnk`/`exefile`/`Winlogon\Shell`/`Userinit`, dead IFEO or `AppInit_DLLs` entries, locked tools/mic/camera/AuthRoot policies, disabled TLS 1.2, disabled Windows Firewall profiles or outbound block-all lockouts, Secure Boot 2026 CA rollover issues, HVCI/Memory Integrity incompatible drivers, overbroad Defender exclusions, and which device keeps a service from starting |
 | **Clock and restart** | A wrong clock, a PC that has not been restarted for weeks |
-| **Devices** | Devices that stopped working or have no driver, a graphics card whose OpenGL driver Windows cannot find, a stuck print queue |
+| **Devices** | Devices that stopped working or have no driver, a graphics card whose OpenGL or Vulkan driver Windows cannot find, stopped core Windows audio services, a stuck print queue |
+| **Search Index** | Corrupted or repeatedly failing Windows Search index (`Windows.edb` / ESENT and `Microsoft-Windows-Search` errors) |
+| **User Shell Folders** | Desktop, Documents, Downloads, AppData, and media folders redirected to a missing fixed-drive path |
+| **Power & Battery** | Modern Standby wake loops, active sleep blockers (`powercfg /requests`), and degraded laptop batteries |
 
 Exactly what each check looks at and runs is in
 [How WinMedic works](docs/how-it-works.md).
@@ -95,7 +98,7 @@ Exactly what each check looks at and runs is in
 ## Is it safe?
 
 - Scanning only reads. Nothing changes until you click **Repair**.
-- Before a repair, WinMedic creates a Windows restore point (repairing a disabled VSS service first when selected) and backs up the
+- Before a repair, WinMedic creates a Windows restore point (repairing a disabled VSS service or cramped VSS shadow storage first when selected) and backs up the
   registry keys it deletes from or rewrites; those can be rolled back under
   **Settings**. Multiple selected repairs execute in deterministic dependency phases (network/time → policies/services → storage/cleanup → DISM → SFC → reboot-requiring fixes). Emptying the Recycle Bin or a cache cannot be undone, which is
   why WinMedic asks you first.
