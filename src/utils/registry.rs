@@ -78,17 +78,20 @@ pub fn parse_reg_query(output: &str) -> Vec<RegKeyValues> {
     keys
 }
 
-/// Whether `reg.exe` exit code 1 stderr indicates an access, syntax, or
-/// corruption failure rather than a missing key/value.
+/// Whether `reg.exe` exit code 1 output indicates an access, policy lock,
+/// syntax, or corruption failure rather than a missing key/value.
 ///
 /// `reg.exe` uses exit code 1 for every error (missing key, access denied,
-/// invalid syntax, corrupt hive). Access denied and syntax/IO errors must
-/// propagate as errors ("not checked", never silently "healthy").
-fn is_reg_fatal_error(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
+/// `DisableRegistryTools` policy refusal, invalid syntax, corrupt hive).
+/// Fatal errors must propagate as `Err` ("not checked", never silently
+/// "healthy" or "missing key").
+pub(crate) fn is_reg_fatal_error(output: &str) -> bool {
+    let lower = output.to_lowercase();
     const PATTERNS: &[&str] = &[
         "access is denied",
         "access denied",
+        "error accessing the registry",
+        "fehler beim zugriff",
         "zugriff verweigert",
         "zugriff wurde verweigert",
         "accès refusé",
@@ -101,6 +104,41 @@ fn is_reg_fatal_error(stderr: &str) -> bool {
         "アクセスが拒否されました",
         "拒绝访问",
         "액세스가 거부",
+        // DisableRegistryTools policy: `reg.exe` exits 1 with
+        // "ERROR: Registry editing has been disabled by your administrator."
+        // (or its localized MUI equivalent).
+        "registry editing has been disabled",
+        "disabled by your administrator",
+        "bearbeiten der registrierung",
+        "administrator deaktiviert",
+        "modification du registre",
+        "désactivée par votre administrateur",
+        "modificación del registro",
+        "administrador ha deshabilitado",
+        "modifica del registro",
+        "disabilitata dall'amministratore",
+        "edição do registro",
+        "edição do registo",
+        "desativada pelo administrador",
+        "edycja rejestru",
+        "wyłączona przez administratora",
+        "bewerken van het register",
+        "door de beheerder uitgeschakeld",
+        "редактирование реестра",
+        "запрещено администратором",
+        "редагування реєстру",
+        "заборонено адміністратором",
+        "レジストリ編集",
+        "管理者によって使用不可",
+        "注册表编辑",
+        "已被管理员禁用",
+        "登錄編輯",
+        "系統管理員已停用",
+        "레지스트리 편집",
+        "관리자가 레지스트리",
+        "kayıt defteri düzenleme",
+        "úpravy registru",
+        "registerredigering",
         "invalid syntax",
         "ungültige syntax",
         "invalid key name",
@@ -132,10 +170,10 @@ pub async fn query(
         .await?;
     match out.exit_code {
         Some(0) => Ok(Some(parse_reg_query(&out.stdout))),
-        Some(1) if !is_reg_fatal_error(&out.stderr) => Ok(None),
+        Some(1) if !is_reg_fatal_error(&out.stderr) && !is_reg_fatal_error(&out.stdout) => Ok(None),
         code => Err(format!(
             "reg query {key} failed (exit code {code:?}): {}",
-            out.stderr.trim()
+            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
         )),
     }
 }
@@ -156,12 +194,24 @@ pub async fn query_value(
         .await?;
     match out.exit_code {
         Some(0) => Ok(find(&parse_reg_query(&out.stdout), key, name).cloned()),
-        Some(1) if !is_reg_fatal_error(&out.stderr) => Ok(None),
+        Some(1) if !is_reg_fatal_error(&out.stderr) && !is_reg_fatal_error(&out.stdout) => Ok(None),
         code => Err(format!(
             "reg query {key} /v {name} failed (exit code {code:?}): {}",
-            out.stderr.trim()
+            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
         )),
     }
+}
+
+fn parse_hive_and_subkey(path: &str) -> Result<(winreg::HKEY, &str), String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let (hive, subkey) = path.split_once('\\').unwrap_or((path, ""));
+    let root = match hive.to_ascii_uppercase().as_str() {
+        "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
+        "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
+        _ => return Err(format!("{path} is in no registry hive WinMedic reads")),
+    };
+    Ok((root, subkey))
 }
 
 /// The string values (`REG_SZ` and `REG_EXPAND_SZ`) of the key `path`
@@ -174,19 +224,114 @@ pub async fn query_value(
 /// `C:\Users\Łukasz\app.exe` arrives as `C:\Users\Lukasz\app.exe`, a file
 /// that does not exist.
 pub fn read_string_values(path: &str) -> Result<Vec<RegValue>, String> {
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::enums::KEY_READ;
 
-    let (hive, subkey) = path.split_once('\\').unwrap_or((path, ""));
-    let root = match hive.to_ascii_uppercase().as_str() {
-        "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
-        "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
-        _ => return Err(format!("{path} is in no registry hive WinMedic reads")),
-    };
+    let (root, subkey) = parse_hive_and_subkey(path)?;
     match winreg::RegKey::predef(root).open_subkey_with_flags(subkey, KEY_READ) {
         Ok(key) => Ok(string_values_of(&key)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(format!("{path} could not be read: {e}")),
     }
+}
+
+/// Read a single `REG_DWORD` value directly from `path\name` via Win32
+/// (`winreg`), bypassing `reg.exe`.
+///
+/// Returns `Ok(None)` when the key or value does not exist or has a non-DWORD
+/// type. Used for `DisableRegistryTools`, which causes `reg.exe` itself to
+/// refuse every subcommand while Win32 registry APIs remain available.
+pub fn read_dword_value(path: &str, name: &str) -> Result<Option<u32>, String> {
+    use winreg::enums::KEY_READ;
+
+    let (root, subkey) = parse_hive_and_subkey(path)?;
+    match winreg::RegKey::predef(root).open_subkey_with_flags(subkey, KEY_READ) {
+        Ok(key) => read_dword_from_key(&key, name)
+            .map_err(|e| format!("{path}\\{name} could not be read: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{path} could not be read: {e}")),
+    }
+}
+
+fn read_dword_from_key(key: &winreg::RegKey, name: &str) -> std::io::Result<Option<u32>> {
+    use winreg::enums::RegType::REG_DWORD;
+
+    match key.get_raw_value(name) {
+        Ok(raw) => {
+            if raw.vtype == REG_DWORD
+                && let Ok(bytes) = <[u8; 4]>::try_from(raw.bytes.as_ref())
+            {
+                Ok(Some(u32::from_le_bytes(bytes)))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete a single value `name` under `path` directly via Win32 (`winreg`),
+/// bypassing `reg.exe`. Returns `Ok(true)` if deleted or `Ok(false)` if the
+/// key or value was already absent.
+pub fn delete_reg_value(path: &str, name: &str) -> Result<bool, String> {
+    use winreg::enums::KEY_SET_VALUE;
+
+    let (root, subkey) = parse_hive_and_subkey(path)?;
+    match winreg::RegKey::predef(root).open_subkey_with_flags(subkey, KEY_SET_VALUE) {
+        Ok(key) => delete_value_from_key(&key, name)
+            .map_err(|e| format!("{path}\\{name} could not be deleted: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{path} could not be opened for writing: {e}")),
+    }
+}
+
+fn delete_value_from_key(key: &winreg::RegKey, name: &str) -> std::io::Result<bool> {
+    match key.delete_value(name) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Direct Win32 registry access seam bypassing `reg.exe`.
+///
+/// Allows policy checks and repairs that must function even when
+/// `DisableRegistryTools` blocks `reg.exe` to stay 100% testable without
+/// touching the host registry.
+pub trait DirectRegistry: Send + Sync {
+    /// Read a `REG_DWORD` value at `key\name`, or `Ok(None)` if absent.
+    fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String>;
+
+    /// Delete value `name` under `key`. Returns `Ok(true)` if removed or
+    /// `Ok(false)` if already absent.
+    fn delete_value(&self, key: &str, name: &str) -> Result<bool, String>;
+}
+
+/// Production [`DirectRegistry`] implementation backed by Win32 (`winreg`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32DirectRegistry;
+
+impl DirectRegistry for Win32DirectRegistry {
+    fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String> {
+        read_dword_value(key, name)
+    }
+
+    fn delete_value(&self, key: &str, name: &str) -> Result<bool, String> {
+        delete_reg_value(key, name)
+    }
+}
+
+/// Format a single `REG_DWORD` value as a UTF-16LE `.reg` backup file (with
+/// BOM), identical to `reg export` output, without invoking `reg.exe`.
+pub(crate) fn format_dword_reg_export(key_path: &str, value_name: &str, value: u32) -> Vec<u8> {
+    let expanded = expand_hive(key_path);
+    let escaped = value_name.replace('\\', r"\\").replace('"', r#"\""#);
+    let text = format!(
+        "Windows Registry Editor Version 5.00\r\n\r\n[{expanded}]\r\n\"{escaped}\"=dword:{value:08x}\r\n\r\n"
+    );
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
 }
 
 /// The named string values directly under `key`, as [`read_string_values`]
@@ -450,5 +595,102 @@ mod tests {
                 "{err_text} must not be treated as missing value"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn disable_registry_tools_errors_in_multiple_locales_return_err() {
+        for err_text in [
+            "ERROR: Registry editing has been disabled by your administrator.",
+            "FEHLER: Das Bearbeiten der Registrierung wurde durch den Administrator deaktiviert.",
+            "ERREUR : La modification du Registre a été désactivée par votre administrateur.",
+            "ERROR: El administrador ha deshabilitado la modificación del Registro.",
+            "ОШИБКА: Редактирование реестра запрещено администратором.",
+            "エラー: レジストリ編集は、管理者によって使用不可にされています。",
+            "错误: 注册表编辑已被管理员禁用。",
+            "오류: 관리자가 레지스트리 편집을 사용하지 않도록 설정했습니다.",
+            "ERROR: Error accessing the registry.",
+        ] {
+            // Delivered on stderr
+            let mock_stderr = MockCommandRunner::new();
+            mock_stderr.add_response("reg.exe", CmdOutput::with_output(1, "", err_text));
+            assert!(
+                query(&mock_stderr, r"HKCU\SOFTWARE\Microsoft\Windows", false)
+                    .await
+                    .is_err(),
+                "stderr '{err_text}' must return Err from query"
+            );
+            assert!(
+                query_value(
+                    &mock_stderr,
+                    r"HKCU\SOFTWARE\Microsoft\Windows",
+                    "DisableRegistryTools"
+                )
+                .await
+                .is_err(),
+                "stderr '{err_text}' must return Err from query_value"
+            );
+
+            // Delivered on stdout
+            let mock_stdout = MockCommandRunner::new();
+            mock_stdout.add_response("reg.exe", CmdOutput::with_output(1, err_text, ""));
+            assert!(
+                query(&mock_stdout, r"HKCU\SOFTWARE\Microsoft\Windows", false)
+                    .await
+                    .is_err(),
+                "stdout '{err_text}' must return Err from query"
+            );
+        }
+    }
+
+    #[test]
+    fn dword_read_delete_and_reg_export_work_on_private_app_hive() {
+        let dir =
+            std::env::temp_dir().join(format!("winmedic_registry_dword_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = winreg::RegKey::load_app_key(dir.join("policy.dat"), false).unwrap();
+        let (key, _) = root.create_subkey("System").unwrap();
+
+        assert_eq!(
+            read_dword_from_key(&key, "DisableRegistryTools").unwrap(),
+            None
+        );
+        key.set_value("DisableRegistryTools", &2u32).unwrap();
+        key.set_value("NotADword", &"hello").unwrap();
+
+        assert_eq!(
+            read_dword_from_key(&key, "DisableRegistryTools").unwrap(),
+            Some(2)
+        );
+        assert_eq!(read_dword_from_key(&key, "NotADword").unwrap(), None);
+
+        assert!(delete_value_from_key(&key, "DisableRegistryTools").unwrap());
+        assert_eq!(
+            read_dword_from_key(&key, "DisableRegistryTools").unwrap(),
+            None
+        );
+        assert!(!delete_value_from_key(&key, "DisableRegistryTools").unwrap());
+
+        let exported = format_dword_reg_export(
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            "DisableRegistryTools",
+            2,
+        );
+        assert_eq!(&exported[..2], b"\xFF\xFE");
+        let u16s: Vec<u16> = exported[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let text = String::from_utf16(&u16s).unwrap();
+        assert!(text.starts_with("Windows Registry Editor Version 5.00\r\n"));
+        assert!(text.contains(
+            r"[HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System]"
+        ));
+        assert!(text.contains(r#""DisableRegistryTools"=dword:00000002"#));
+
+        drop((key, root));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

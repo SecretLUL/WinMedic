@@ -592,7 +592,10 @@ export component HomeView inherits Rectangle {
                         shortcut: "L";
                         variant: "subtle";
                         accessible-label-override: "Hide live log panel";
-                        clicked => { root.toggle-log-open(); }
+                        clicked => {
+                            root.blur-search();
+                            root.toggle-log-open();
+                        }
                     }
                 }
 

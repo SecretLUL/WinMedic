@@ -622,11 +622,13 @@ export component FindingsView inherits Rectangle {
                             accessible-label: "Clear search query";
                             accessible-action-default => {
                                 search-input.text = "";
+                                root.blur-search();
                                 root.search-changed("");
                             }
                             key-pressed(event) => {
-                                if (event.text == Key.Return || event.text == " ") {
+                                if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
                                     search-input.text = "";
+                                    root.blur-search();
                                     root.search-changed("");
                                     accept
                                 } else {
@@ -702,7 +704,10 @@ export component FindingsView inherits Rectangle {
                 shortcut: "X";
                 variant: "subtle";
                 accessible-label-override: "Clear all active filters";
-                clicked => { root.clear-filters(); }
+                clicked => {
+                    root.blur-search();
+                    root.clear-filters();
+                }
             }
         }
 
@@ -816,7 +821,10 @@ export component FindingsView inherits Rectangle {
                             text: "Clear filters";
                             shortcut: "X";
                             variant: "secondary";
-                            clicked => { root.clear-filters(); }
+                            clicked => {
+                                root.blur-search();
+                                root.clear-filters();
+                            }
                         }
                     }
                 }

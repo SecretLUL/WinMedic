@@ -366,4 +366,30 @@ mod platform_tests {
         rt.app.repair.is_fixing = false;
         assert_eq!(rt.handle_close_request(), CloseRequestResponse::HideWindow);
     }
+
+    #[test]
+    fn pre_hwnd_sync_platform_state_preserves_saved_advanced_geometry() {
+        let mut app = App::new();
+        app.config.advanced_mode = true;
+        let saved = window::PersistedGeometry {
+            width: 2400.0,
+            height: 1400.0,
+            x: Some(3200),
+            y: Some(-400),
+            maximized: false,
+        };
+        let harness = crate::gui::tests::GuiHarness::new(app);
+        {
+            let mut rt = harness.runtime.borrow_mut();
+            rt.window_lock = window::WindowLock::remembering(Some(saved));
+            // Off-screen test window has no native HWND (work_area_physical == None),
+            // matching `run_native()`'s initial sync before `run_event_loop()`.
+            rt.sync_platform_state(&harness.window);
+            assert_eq!(
+                rt.window_lock.kept(),
+                Some(saved),
+                "pre-HWND sync must not consume saved geometry before monitor clamping"
+            );
+        }
+    }
 }

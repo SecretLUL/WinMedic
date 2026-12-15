@@ -186,13 +186,57 @@ impl RegBackupManager {
                 self.backup_dir.display()
             )
         };
+        // When checking permissions on the real backup tree (`%ProgramData%\WinMedic\backups`),
+        // create, pin, and verify the non-root parent (`%ProgramData%\WinMedic`)
+        // with `Part::Store` BEFORE creating `self.backup_dir`. Otherwise an
+        // unprivileged user who pre-created an empty regular `WinMedic` folder
+        // (permitted by `C:\ProgramData`'s `Users: AD`) could have `backups`
+        // created inside a user-owned folder or race `FSCTL_SET_REPARSE_POINT`.
+        let _parent_guard = if self.checked
+            && let Some(parent) = self.backup_dir.parent().filter(|p| p.parent().is_some())
+        {
+            acl::create_admin_only_dir(parent).map_err(unusable)?;
+            let (parent_handle, parent_real) = open_held(parent, true).map_err(unusable)?;
+            #[cfg(windows)]
+            if !acl::same_final_path(parent, &parent_real) {
+                return Err(unusable(format!(
+                    "its parent {} leads to {} through a link or junction",
+                    parent.display(),
+                    parent_real.display()
+                )));
+            }
+            if let Some(who) =
+                acl::who_else_can_change_file(&parent_handle, Part::Store).map_err(|e| {
+                    unusable(format!(
+                        "the permissions of {} could not be read ({e})",
+                        parent.display()
+                    ))
+                })?
+            {
+                return Err(unusable(format!(
+                    "{who} can change {}; delete that folder, then repair again",
+                    parent.display()
+                )));
+            }
+            Some(parent_handle)
+        } else {
+            None
+        };
+
         let created = if self.checked {
             acl::create_admin_only_dir(&self.backup_dir)
         } else {
-            std::fs::create_dir_all(&self.backup_dir).map_err(|e| e.to_string())
+            create_dir_all_no_follow(&self.backup_dir)
         };
         created.map_err(unusable)?;
         let (folder, real) = open_held(&self.backup_dir, true).map_err(unusable)?;
+        #[cfg(windows)]
+        if !acl::same_final_path(&self.backup_dir, &real) {
+            return Err(unusable(format!(
+                "it leads to {} through a link or junction",
+                real.display()
+            )));
+        }
         if self.checked
             && let Some(who) = acl::who_else_can_change_file(&folder, Part::Store)
                 .map_err(|e| unusable(format!("its permissions could not be read ({e})")))?
@@ -278,9 +322,35 @@ impl RegBackupManager {
         value_name: &str,
         description: &str,
     ) -> Result<BackupRecord, String> {
-        let value = registry::query_value(runner, key_path, value_name)
-            .await?
-            .ok_or_else(|| format!("{key_path}\\{value_name} does not exist"))?;
+        // On a live Windows runner, read the value directly through UTF-16
+        // `winreg` (`RegQueryValueExW`) so non-OEM Unicode value names (such as
+        // Vulkan ICD manifest paths containing `Ł`, Cyrillic, or CJK) are never
+        // mangled by `reg.exe query`'s console code page. Mock runners have no
+        // real registry and continue through `registry::query_value`.
+        let value = {
+            #[cfg(windows)]
+            let live = runner.registry_string_values(key_path).is_some();
+            #[cfg(not(windows))]
+            let live = false;
+
+            if live {
+                #[cfg(windows)]
+                {
+                    let owned_key = key_path.to_string();
+                    let owned_name = value_name.to_string();
+                    tokio::task::spawn_blocking(move || read_value_winreg(&owned_key, &owned_name))
+                        .await
+                        .map_err(|e| format!("Registry value read failed: {e}"))??
+                }
+                #[cfg(not(windows))]
+                {
+                    unreachable!()
+                }
+            } else {
+                registry::query_value(runner, key_path, value_name).await?
+            }
+        }
+        .ok_or_else(|| format!("{key_path}\\{value_name} does not exist"))?;
         let number = match value.kind.as_str() {
             "REG_DWORD" => Some(dword_export(key_path, &value)?),
             "REG_SZ" | "REG_EXPAND_SZ" | "REG_MULTI_SZ" => None,
@@ -535,6 +605,14 @@ impl RegBackupManager {
             .ok_or_else(|| refused(format!("it is not in {}", self.backup_dir.display())))?;
         let anchor = self.anchor_of(id).map_err(refused)?;
         let (_folder, real) = open_held(&self.backup_dir, true).map_err(refused)?;
+        #[cfg(windows)]
+        if !acl::same_final_path(&self.backup_dir, &real) {
+            return Err(refused(format!(
+                "{} leads to {} through a link or junction",
+                self.backup_dir.display(),
+                real.display()
+            )));
+        }
         let file = real.join(id);
         let (_held, bytes) = read_held(&file).map_err(refused)?;
         if sha256(&bytes) != anchor.sha256 {
@@ -615,6 +693,127 @@ impl RegBackupManager {
             .map_err(|e| format!("{} could not be written ({e})", path.display()))?;
         Ok(self.backup_dir.join(name))
     }
+}
+
+/// Create `dir` and any missing parents without traversing a symlink or
+/// directory junction on any component.
+fn create_dir_all_no_follow(dir: &Path) -> Result<(), String> {
+    let ancestors: Vec<&Path> = dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for folder in ancestors.into_iter().rev() {
+        match folder.symlink_metadata() {
+            Ok(meta) => {
+                #[cfg(windows)]
+                let is_reparse = {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    meta.file_type().is_symlink()
+                        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse = meta.file_type().is_symlink();
+                if is_reparse {
+                    return Err(format!("{} is a link", folder.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("{} is not a directory", folder.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(err) = std::fs::create_dir(folder)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(format!("{} could not be created ({err})", folder.display()));
+                }
+            }
+            Err(e) => {
+                return Err(format!("{} could not be inspected ({e})", folder.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one named registry value directly via UTF-16 `winreg` (`RegQueryValueExW`),
+/// preserving value names outside the OEM console code page.
+#[cfg(windows)]
+fn read_value_winreg(key_path: &str, value_name: &str) -> Result<Option<RegValue>, String> {
+    use winreg::enums::{
+        HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
+        KEY_READ, KEY_WOW64_64KEY,
+    };
+
+    let (hive, subkey) = key_path
+        .trim_end_matches('\\')
+        .split_once('\\')
+        .ok_or_else(|| format!("Invalid registry key path: {key_path}"))?;
+    let root = match hive.to_ascii_uppercase().as_str() {
+        "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
+        "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
+        "HKCR" | "HKEY_CLASSES_ROOT" => HKEY_CLASSES_ROOT,
+        "HKU" | "HKEY_USERS" => HKEY_USERS,
+        "HKCC" | "HKEY_CURRENT_CONFIG" => HKEY_CURRENT_CONFIG,
+        _ => return Err(format!("Unsupported registry hive in {key_path}")),
+    };
+    let key = match RegKey::predef(root).open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_64KEY)
+    {
+        Ok(key) => key,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{key_path} could not be read: {e}")),
+    };
+    read_value_from_regkey(&key, value_name)
+}
+
+/// Read `value_name` from an open [`RegKey`] with lossless UTF-16 fidelity.
+#[cfg(windows)]
+fn read_value_from_regkey(key: &RegKey, value_name: &str) -> Result<Option<RegValue>, String> {
+    use winreg::enums::RegType::{
+        REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
+    };
+    use winreg::types::FromRegValue;
+
+    let raw = match key.get_raw_value(value_name) {
+        Ok(val) => val,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{value_name} could not be read: {e}")),
+    };
+    let (kind, data) = match raw.vtype {
+        REG_DWORD => {
+            let num = u32::from_reg_value(&raw)
+                .map_err(|e| format!("{value_name} is not a valid REG_DWORD: {e}"))?;
+            ("REG_DWORD".to_string(), format!("0x{num:x}"))
+        }
+        REG_SZ => (
+            "REG_SZ".to_string(),
+            String::from_reg_value(&raw).unwrap_or_default(),
+        ),
+        REG_EXPAND_SZ => (
+            "REG_EXPAND_SZ".to_string(),
+            String::from_reg_value(&raw).unwrap_or_default(),
+        ),
+        REG_MULTI_SZ => (
+            "REG_MULTI_SZ".to_string(),
+            Vec::<String>::from_reg_value(&raw)
+                .map(|parts| parts.join(r"\0"))
+                .unwrap_or_default(),
+        ),
+        REG_QWORD => {
+            let num = u64::from_reg_value(&raw).unwrap_or(0);
+            ("REG_QWORD".to_string(), format!("0x{num:x}"))
+        }
+        REG_BINARY => {
+            let hex: String = raw.bytes.iter().map(|b| format!("{b:02x}")).collect();
+            ("REG_BINARY".to_string(), hex)
+        }
+        other => (format!("{other:?}"), String::new()),
+    };
+    Ok(Some(RegValue {
+        name: value_name.to_string(),
+        kind,
+        data,
+    }))
 }
 
 /// Sanitize a registry key or value name for use inside a `.reg` filename.
@@ -891,6 +1090,7 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
     let mut lines = text.split("\r\n");
     let mut header = None;
     let mut first = None;
+    let mut first_rest = None;
     for line in lines.by_ref() {
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if header.is_some() {
@@ -901,15 +1101,15 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
             }
             continue;
         }
-        let named = line.len() >= starts.len()
-            && line.is_char_boundary(starts.len())
-            && line[..starts.len()].eq_ignore_ascii_case(&starts);
-        if header.is_some() && named {
+        if header.is_some()
+            && let Some(rest) = strip_prefix_ignore_case(line, &starts)
+        {
             first = Some(line);
+            first_rest = Some(rest);
             break;
         }
     }
-    let (Some(header), Some(first)) = (header, first) else {
+    let (Some(header), Some(first), Some(first_rest)) = (header, first, first_rest) else {
         return Err(format!(
             "reg export wrote no {value_name} directly under {key_path}"
         ));
@@ -926,7 +1126,7 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
             }
         }
     }
-    let string = first[starts.len()..].strip_prefix('"');
+    let string = first_rest.strip_prefix('"');
     let unclosed = string.is_some_and(|s| value.len() > 1 || !closes_string(s));
     if unclosed || value.iter().any(|line| line.contains(['\r', '\n', '\0'])) {
         return Err(format!(
@@ -937,6 +1137,35 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
         "{REG_EXPORT_SIGNATURE}\r\n\r\n{header}\r\n{}\r\n\r\n",
         value.join("\r\n")
     )))
+}
+
+/// Strip `prefix` from the start of `line` case-insensitively across full
+/// Unicode (including characters like `İ` whose lowercase expansion changes
+/// UTF-8 byte length), returning the remaining slice on a valid char boundary.
+fn strip_prefix_ignore_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    if line.len() >= prefix.len()
+        && line.is_char_boundary(prefix.len())
+        && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        return Some(&line[prefix.len()..]);
+    }
+    let needle: Vec<char> = prefix.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Some(line);
+    }
+    let mut matched = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        for lower in ch.to_lowercase() {
+            if needle.get(matched) != Some(&lower) {
+                return None;
+            }
+            matched += 1;
+        }
+        if matched == needle.len() {
+            return Some(&line[byte_idx + ch.len_utf8()..]);
+        }
+    }
+    None
 }
 
 /// Whether the rest of a `"..."` string line ends with its closing quote: a
@@ -1057,3 +1286,162 @@ pub(crate) mod test_support {
 #[cfg(test)]
 #[path = "reg_backup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+
+    struct ScopedDir(PathBuf);
+
+    impl ScopedDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "winmedic_regbackup_sec_{label}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for ScopedDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn parent_junction_is_rejected_before_creating_or_writing_backups() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = ScopedDir::new("parent_junction");
+        let victim = dir.0.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let junction = dir.0.join("WinMedic");
+
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&victim)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let backup_dir = junction.join("backups");
+        let mgr = RegBackupManager::with_dir(backup_dir.clone());
+        let runner = MockCommandRunner::new();
+        runner.add_response("reg.exe export", CmdOutput::ok(""));
+
+        let err = mgr
+            .export_key_with(&runner, r"HKLM\SOFTWARE\WinMedicTest", "test")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("is a link") || err.contains("link or junction"),
+            "{err}"
+        );
+        assert!(runner.executed().is_empty());
+        assert!(
+            !victim.join("backups").exists(),
+            "parent junction traversal must never create child dirs inside victim"
+        );
+        assert!(mgr.save_copy("hosts.bak", b"data").is_err());
+
+        // Even if `backups` already existed inside `victim`, open_folder_to_write
+        // must still reject it via parent reparse check + GetFinalPathNameByHandleW.
+        std::fs::create_dir(victim.join("backups")).unwrap();
+        let err_existing = mgr.save_copy("hosts.bak", b"data").unwrap_err();
+        assert!(
+            err_existing.contains("is a link") || err_existing.contains("link or junction"),
+            "{err_existing}"
+        );
+        assert_eq!(
+            std::fs::read_dir(victim.join("backups")).unwrap().count(),
+            0
+        );
+
+        let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winreg_reads_and_exports_non_oem_unicode_value_names_losslessly() {
+        let dir = ScopedDir::new("unicode_val");
+        let root = RegKey::load_app_key(dir.0.join("unicode.dat"), false).unwrap();
+        let (key, _) = root.create_subkey("Drivers").unwrap();
+
+        let unicode_name = "C:\\Users\\\u{0141}ukasz\\\u{041a}\u{0438}\u{0440}\u{0438}\u{043b}\u{043b}\u{0438}\u{0446}\u{0430}\\\u{65e5}\u{672c}\u{8a9e}\\icd.json";
+        key.set_value(unicode_name, &0u32).unwrap();
+
+        let read = read_value_from_regkey(&key, unicode_name)
+            .unwrap()
+            .expect("Unicode value must be read losslessly");
+        assert_eq!(read.name, unicode_name);
+        assert_eq!(read.kind, "REG_DWORD");
+        assert_eq!(read.number(), Some(0));
+
+        let vulkan_key = r"HKLM\SOFTWARE\Khronos\Vulkan\Drivers";
+        let bytes = dword_export(vulkan_key, &read).unwrap();
+        assert_eq!(check_contents(&bytes, vulkan_key), Ok(()));
+        let exported = reg_export_text(&bytes).unwrap();
+        let escaped_name = reg_quoted(unicode_name);
+        assert!(
+            exported.contains(&format!("{escaped_name}=dword:00000000")),
+            "{exported}"
+        );
+
+        // cut_value must also match Unicode value names cleanly in UTF-16 exports.
+        let cut = cut_value(&bytes, vulkan_key, unicode_name).unwrap();
+        assert_eq!(reg_export_text(&cut).unwrap(), exported);
+
+        // Missing value returns Ok(None).
+        assert_eq!(read_value_from_regkey(&key, "NoSuchValue").unwrap(), None);
+
+        // Unicode case-folding that changes UTF-8 byte length (`İ` -> `i\u{307}`).
+        let turkish_export = reg_export_bytes(
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Test]\r\n\"\u{0130}cd\"=\"ok\"\r\n\r\n",
+        );
+        let cut_turkish = cut_value(&turkish_export, r"HKLM\SOFTWARE\Test", "i\u{0307}cd").unwrap();
+        assert!(
+            reg_export_text(&cut_turkish)
+                .unwrap()
+                .contains("\"\u{0130}cd\"=\"ok\"")
+        );
+
+        drop((key, root));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn checked_open_folder_rejects_user_owned_parent_before_creating_backups() {
+        let dir = ScopedDir::new("user_owned_parent");
+        let parent = dir.0.join("WinMedic");
+        std::fs::create_dir(&parent).unwrap();
+        let backups = parent.join("backups");
+
+        let mgr = RegBackupManager::checked_at(backups.clone());
+        let runner = MockCommandRunner::new();
+        runner.add_response("reg.exe export", CmdOutput::ok(""));
+
+        let err = mgr
+            .export_key_with(&runner, r"HKLM\SOFTWARE\WinMedicTest", "test")
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot be used"), "{err}");
+        assert!(err.contains("can change"), "{err}");
+        assert!(
+            !backups.exists(),
+            "backups child directory must NOT be created inside a user-owned WinMedic parent"
+        );
+        assert!(runner.executed().is_empty());
+    }
+}

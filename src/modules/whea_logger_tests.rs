@@ -399,6 +399,83 @@ async fn test_scan_reports_unknown_level_1_or_2_whea_events_as_fatal() {
     }
 }
 
+#[tokio::test]
+async fn test_scan_classifies_fatal_pcie_event_16_and_40_as_critical_fatal_not_corrected() {
+    for id in [16, 40] {
+        let xml = whea_event(
+            id,
+            2,
+            &[
+                ("Bus", "0x0"),
+                ("Device", "0x1c"),
+                ("Function", "0x5"),
+                ("PrimaryDeviceName", r"PCI\VEN_10DE&amp;DEV_2684"),
+            ],
+        );
+        let issues = scan_with(xml).await;
+        assert_eq!(issues.len(), 1, "event {id} must emit only fatal finding");
+        let issue = &issues[0];
+        assert_eq!(issue.id, "whea_storage_platform_error");
+        assert_eq!(issue.severity, Severity::Critical);
+        assert!(issue.advice_only);
+        assert!(
+            issue.title.contains("fatal hardware error"),
+            "{}",
+            issue.title
+        );
+        assert!(
+            issue.description.contains("fatal, uncorrectable PCIe"),
+            "{}",
+            issue.description
+        );
+        assert!(
+            issue.technical_details.contains("0x0:0x1c:0x5"),
+            "{}",
+            issue.technical_details
+        );
+        assert!(
+            issue.technical_details.contains(r"PCI\VEN_10DE&DEV_2684"),
+            "{}",
+            issue.technical_details
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_scan_separates_fatal_event_16_from_corrected_event_17() {
+    let event16 = whea_event(
+        16,
+        2,
+        &[
+            ("Bus", "0x0"),
+            ("Device", "0x1"),
+            ("Function", "0x0"),
+            ("PrimaryDeviceName", r"PCI\VEN_10DE&amp;DEV_2684"),
+        ],
+    );
+    let event17 = pcie_event();
+    let issues = scan_with(format!("{event16}{event17}")).await;
+    assert_eq!(issues.len(), 2, "{issues:?}");
+
+    let pcie = issues
+        .iter()
+        .find(|i| i.id == "whea_pcie_bus_error")
+        .expect("corrected Event 17 produces whea_pcie_bus_error");
+    assert_eq!(pcie.severity, Severity::Warning);
+    assert!(pcie.technical_details.contains("Total Occurrences: 1\n"));
+    assert!(pcie.title.contains("0x0:0x1:0x1"));
+    assert!(!pcie.title.contains("0x0:0x1:0x0"));
+
+    let fatal = issues
+        .iter()
+        .find(|i| i.id == "whea_storage_platform_error")
+        .expect("fatal Event 16 produces whea_storage_platform_error");
+    assert_eq!(fatal.severity, Severity::Critical);
+    assert!(fatal.advice_only);
+    assert!(fatal.technical_details.contains("Total Events: 1\n"));
+    assert!(fatal.technical_details.contains("0x0:0x1:0x0"));
+}
+
 /// #265. Fifty corrected PCIe errors fill the first query; the memory
 /// error behind them is asked for on its own.
 #[tokio::test]

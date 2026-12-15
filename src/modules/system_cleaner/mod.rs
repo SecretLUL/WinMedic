@@ -1,6 +1,8 @@
+pub mod driver_store;
 mod paths;
 pub(crate) mod safe_fs;
 mod sweep;
+pub mod windows_old;
 mod winsxs;
 
 #[cfg(test)]
@@ -916,7 +918,35 @@ impl DiagnosticModule for SystemCleanerModule {
             );
         }
 
-        // 8. WinSxS Component Store Deep Clean
+        // 8. Superseded OEM Driver Store packages & expired Windows.old
+        let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
+        send_progress(
+            &progress_tx,
+            self.id(),
+            8,
+            "Checking Driver Store packages and Windows.old...",
+            Some("Checking pnputil /enum-drivers and expired Windows.old..."),
+        )
+        .await;
+        let ds_scan =
+            driver_store::scan_driver_store(&self.runner, self.id(), &self.paths.sys_root, &dbg)
+                .await;
+        if let Some(issue) = ds_scan.issue {
+            issues.push(issue);
+        }
+        for note in ds_scan.not_checked {
+            self.not_checked.push(note);
+        }
+
+        let win_old_scan = windows_old::scan_windows_old(self.id(), &self.paths.sys_root).await;
+        if let Some(issue) = win_old_scan.issue {
+            issues.push(issue);
+        }
+        for note in win_old_scan.not_checked {
+            self.not_checked.push(note);
+        }
+
+        // 9. WinSxS Component Store Deep Clean
         let store_before = self.probe_component_store();
         let cached_analysis = store_before.as_ref().and_then(|state| {
             let cached = self.paths.load_winsxs_analysis_cache()?;
@@ -1193,6 +1223,14 @@ impl DiagnosticModule for SystemCleanerModule {
                 .await;
                 cleanup_result("Extended system temp directories cleaned", total_clean)
             }
+            driver_store::ISSUE_ID => {
+                driver_store::fix_driver_store(&self.runner, &self.paths.sys_root, &dbg)
+                    .await
+                    .map(|repaired| repaired.message())
+            }
+            windows_old::ISSUE_ID => windows_old::fix_windows_old(&self.paths.sys_root, &dbg)
+                .await
+                .map(|repaired| repaired.message()),
             _ => Err(format!("Unknown issue ID: {}", issue_id)),
         }
     }
@@ -1204,6 +1242,14 @@ impl DiagnosticModule for SystemCleanerModule {
     ) -> Result<Repaired, String> {
         match issue_id {
             "sys_clean_winsxs" => self.clean_component_store(issue_id, progress_tx).await,
+            driver_store::ISSUE_ID => {
+                let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
+                driver_store::fix_driver_store(&self.runner, &self.paths.sys_root, &dbg).await
+            }
+            windows_old::ISSUE_ID => {
+                let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
+                windows_old::fix_windows_old(&self.paths.sys_root, &dbg).await
+            }
             _ => self.fix(issue_id, progress_tx).await.map(Repaired::Changed),
         }
     }

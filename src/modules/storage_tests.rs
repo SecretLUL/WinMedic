@@ -54,6 +54,16 @@ fn add_healthy_storage_extras(mock: &MockCommandRunner) {
              ReFS DisableDeleteNotify = 0  (TRIM-Vorgänge dürfen an Speichergeräte gesendet werden)\r\n",
         ),
     );
+    mock.add_response(
+        "vssadmin.exe",
+        CmdOutput::ok(
+            "For volume: (C:)\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\\r\n\
+             Shadow Copy Storage volume: (C:)\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\\r\n\
+             Used Shadow Copy Storage space: 1.00 GB (1%)\r\n\
+             Allocated Shadow Copy Storage space: 2.00 GB (2%)\r\n\
+             Maximum Shadow Copy Storage space: 10.00 GB (10%)\r\n",
+        ),
+    );
 }
 
 /// A scan whose disk query answers `disks`, with the progress lines.
@@ -170,7 +180,14 @@ async fn unread_disks_and_an_unread_event_log_are_told_to_the_window() {
         CmdOutput::failed(5, "Access is denied."),
     )
     .await;
-    assert_eq!(notes, [SMART_NOT_CHECKED, STORAGE_ERRORS_NOT_CHECKED]);
+    assert_eq!(
+        notes,
+        [
+            crate::modules::storage_vss::NOT_CHECKED_VOLSNAP_EVENTS,
+            SMART_NOT_CHECKED,
+            STORAGE_ERRORS_NOT_CHECKED,
+        ]
+    );
 }
 
 /// A check that got through everything leaves no note, and takes the

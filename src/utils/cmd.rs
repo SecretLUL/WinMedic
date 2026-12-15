@@ -4,6 +4,7 @@ use crate::utils::pnp::PnpDevice;
 use std::io::{PipeReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command as TokioCommand;
@@ -451,6 +452,30 @@ fn windows_folder(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Optio
 /// rest takes milliseconds; whatever arrived by the limit is kept.
 const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
+/// Run `fut` on a fresh Tokio runtime and shut the runtime down with a bounded
+/// grace period instead of blocking indefinitely in `Runtime::drop`.
+///
+/// Headless invocations (`--scan`, `--auto-fix`, `--helper`, `--offline`) can
+/// leave `spawn_blocking` threads running past exit — for example a cancelled
+/// directory walk after `Ctrl+C` or a pipe-reader thread left behind after
+/// [`PIPE_DRAIN_LIMIT`]. Shutting down with a short grace period mirrors
+/// `run_gui`'s non-blocking shutdown so the CLI never hangs on exit.
+pub fn block_on_bounded_shutdown<F, T>(
+    fut: F,
+    shutdown_grace: Duration,
+) -> Result<T, std::io::Error>
+where
+    F: std::future::Future<Output = T>,
+{
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(fut)));
+    runtime.shutdown_timeout(shutdown_grace);
+    match result {
+        Ok(value) => Ok(value),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 /// Wait up to `limit` ([`PIPE_DRAIN_LIMIT`]) for both readers. A reader that
 /// is still reading then goes on in the background until its pipe closes;
 /// the caller takes what it has collected so far.
@@ -568,18 +593,76 @@ fn ended(job: &Option<Job>) {
 
 /// Read `pipe` to the end into `out`, a piece at a time, so that what has
 /// arrived is kept when nobody waits for the rest. Blocks: for a blocking
-/// thread.
-fn read_into(mut pipe: PipeReader, out: &Mutex<Vec<u8>>) {
+/// thread. Stops promptly if `stopped` is set after the caller stops waiting.
+fn read_into(mut pipe: PipeReader, out: &Mutex<Vec<u8>>, stopped: &AtomicBool) {
     let mut buf = [0u8; 4096];
     loop {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
         match pipe.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(read) => {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 if let Ok(mut out) = out.lock() {
                     out.extend_from_slice(&buf[..read]);
                 }
             }
         }
+    }
+}
+
+/// Revocable shared `log_tx` holder for streaming pipe-reader threads.
+///
+/// A blocking `pipe.read()` thread cannot be interrupted by Tokio task abort if
+/// a descendant process keeps the write end of stdout/stderr open past
+/// [`PIPE_DRAIN_LIMIT`]. Storing the caller's `Sender<String>` inside this
+/// guard ensures that as soon as [`run_cmd_streaming`] finishes draining (or
+/// returns early on timeout, error, or cancellation), the `Sender` is dropped
+/// immediately — closing downstream receivers such as `console_lines` so
+/// repair completion can never deadlock waiting on a leaked pipe reader.
+type SharedLogSender = Arc<Mutex<Option<Sender<String>>>>;
+
+struct StreamingLogGate {
+    tx: SharedLogSender,
+    stopped: Arc<AtomicBool>,
+}
+
+impl StreamingLogGate {
+    fn new(log_tx: Option<Sender<String>>) -> Self {
+        Self {
+            tx: Arc::new(Mutex::new(log_tx)),
+            stopped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn reader_handles(&self) -> (SharedLogSender, Arc<AtomicBool>) {
+        (Arc::clone(&self.tx), Arc::clone(&self.stopped))
+    }
+
+    fn close(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.tx.lock() {
+            *slot = None;
+        }
+    }
+}
+
+impl Drop for StreamingLogGate {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Signals blocking pipe readers in [`run_cmd`] to stop storing bytes once the
+/// caller stops waiting.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -606,13 +689,15 @@ pub async fn run_cmd(
 
     let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
     let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(Arc::clone(&stopped));
     let stdout_handle = {
-        let sink = stdout_bytes.clone();
-        tokio::task::spawn_blocking(move || read_into(stdout, &sink))
+        let (sink, stopped) = (stdout_bytes.clone(), Arc::clone(&stopped));
+        tokio::task::spawn_blocking(move || read_into(stdout, &sink, &stopped))
     };
     let stderr_handle = {
-        let sink = stderr_bytes.clone();
-        tokio::task::spawn_blocking(move || read_into(stderr, &sink))
+        let (sink, stopped) = (stderr_bytes.clone(), Arc::clone(&stopped));
+        tokio::task::spawn_blocking(move || read_into(stderr, &sink, &stopped))
     };
 
     let status_res = timeout(timeout_duration, child.wait()).await;
@@ -620,6 +705,7 @@ pub async fn run_cmd(
         Ok(Ok(status)) => {
             ended(&job);
             drain_readers(stdout_handle, stderr_handle, PIPE_DRAIN_LIMIT).await;
+            stopped.store(true, Ordering::Release);
             Ok(CmdOutput {
                 success: status.success(),
                 exit_code: status.code(),
@@ -642,6 +728,17 @@ pub async fn run_cmd_streaming(
     log_tx: Option<Sender<String>>,
     timeout_duration: Duration,
 ) -> Result<CmdOutput, String> {
+    run_cmd_streaming_with_drain_limit(program, args, log_tx, timeout_duration, PIPE_DRAIN_LIMIT)
+        .await
+}
+
+async fn run_cmd_streaming_with_drain_limit(
+    program: &str,
+    args: &[&str],
+    log_tx: Option<Sender<String>>,
+    timeout_duration: Duration,
+    drain_limit: Duration,
+) -> Result<CmdOutput, String> {
     let Started {
         mut child,
         stdout,
@@ -652,16 +749,33 @@ pub async fn run_cmd_streaming(
     let page = CodePage::of(program);
     let stdout_lines = Arc::new(Mutex::new(Vec::new()));
     let stderr_lines = Arc::new(Mutex::new(Vec::new()));
+    let gate = StreamingLogGate::new(log_tx);
     let stdout_handle = {
-        let (tx, sink) = (log_tx.clone(), stdout_lines.clone());
+        let (tx, stopped) = gate.reader_handles();
+        let sink = stdout_lines.clone();
         tokio::task::spawn_blocking(move || {
-            forward_lines(stdout, page, |line| send(&tx, line), "", &sink)
+            forward_lines_stoppable(
+                stdout,
+                page,
+                |line| send_shared(&tx, line),
+                "",
+                &sink,
+                &stopped,
+            )
         })
     };
     let stderr_handle = {
-        let (tx, sink) = (log_tx, stderr_lines.clone());
+        let (tx, stopped) = gate.reader_handles();
+        let sink = stderr_lines.clone();
         tokio::task::spawn_blocking(move || {
-            forward_lines(stderr, page, |line| send(&tx, line), "[STDERR] ", &sink)
+            forward_lines_stoppable(
+                stderr,
+                page,
+                |line| send_shared(&tx, line),
+                "[STDERR] ",
+                &sink,
+                &stopped,
+            )
         })
     };
 
@@ -670,7 +784,8 @@ pub async fn run_cmd_streaming(
     // waited for it to finish after all: a DISM run past its limit went on to
     // the end and was then reported as timed out, whatever it had achieved.
     // They are not waited for at all then, in case something the process
-    // started still holds its pipes; a read goes on until they close.
+    // started still holds its pipes; `gate`'s Drop immediately releases
+    // `log_tx` so downstream consumers never hang waiting for a stuck reader.
     let status = match timeout(timeout_duration, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => return Err(format!("Command error: {}", e)),
@@ -681,7 +796,10 @@ pub async fn run_cmd_streaming(
     };
 
     ended(&job);
-    drain_readers(stdout_handle, stderr_handle, PIPE_DRAIN_LIMIT).await;
+    drain_readers(stdout_handle, stderr_handle, drain_limit).await;
+    // Immediately detach and drop `log_tx` even if a background reader thread
+    // is still blocked in kernel `ReadFile` on a descendant-held pipe.
+    gate.close();
     Ok(CmdOutput {
         success: status.success(),
         exit_code: status.code(),
@@ -699,21 +817,40 @@ pub async fn run_cmd_streaming(
 ///
 /// A progress bar the tool is still redrawing goes to `send` as well, each
 /// time it changes; only finished lines become the command's output.
+#[cfg(test)]
 fn forward_lines(
+    pipe: impl Read,
+    page: CodePage,
+    send: impl FnMut(String),
+    prefix: &str,
+    lines: &Mutex<Vec<String>>,
+) {
+    let never = AtomicBool::new(false);
+    forward_lines_stoppable(pipe, page, send, prefix, lines, &never);
+}
+
+fn forward_lines_stoppable(
     mut pipe: impl Read,
     page: CodePage,
     mut send: impl FnMut(String),
     prefix: &str,
     lines: &Mutex<Vec<String>>,
+    stopped: &AtomicBool,
 ) {
     let mut decoder = LineDecoder::with_code_page(page);
     let mut buf = [0u8; 4096];
     let mut sent_progress = None;
     loop {
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
         let read = match pipe.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
         for line in decoder.push(&buf[..read]) {
             send(format!("{prefix}{line}"));
             keep(lines, line);
@@ -727,15 +864,19 @@ fn forward_lines(
             sent_progress = progress;
         }
     }
-    if let Some(line) = decoder.finish() {
+    if !stopped.load(Ordering::Acquire)
+        && let Some(line) = decoder.finish()
+    {
         send(format!("{prefix}{line}"));
         keep(lines, line);
     }
 }
 
-/// Hand a line to the log channel, if there is one. On a reader's blocking
-/// thread, which waits here while the channel is full.
-fn send(tx: &Option<Sender<String>>, line: String) {
+/// Hand a line to the shared log channel, if it is still open. Clones the
+/// sender out of the mutex before `blocking_send` so [`StreamingLogGate::close`]
+/// can never block on a full channel.
+fn send_shared(slot: &Mutex<Option<Sender<String>>>, line: String) {
+    let tx = slot.lock().ok().and_then(|guard| guard.clone());
     if let Some(tx) = tx {
         let _ = tx.blocking_send(line);
     }
@@ -1737,5 +1878,87 @@ mod tests {
             .expect("PowerShell starts");
         assert_eq!(out.stdout, value);
         assert_eq!(powershell_parse_errors(&script).await, 0);
+    }
+
+    /// Regression test for Bug #13: when a descendant process keeps stdout/stderr
+    /// pipes open past the drain limit, `run_cmd_streaming` must release `log_tx`
+    /// immediately once the drain limit expires so downstream receivers (such as
+    /// `console_lines`) observe channel closure instead of hanging forever.
+    /// Loopback only, windowless, bounded shutdown.
+    #[test]
+    fn streamed_command_releases_log_tx_when_descendant_holds_pipes_open() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+
+        let started = std::time::Instant::now();
+        let out = runtime.block_on(async {
+            let out = run_cmd_streaming_with_drain_limit(
+                "cmd.exe",
+                &["/c", "echo verdict& start /b ping -n 4 127.0.0.1 >nul"],
+                Some(tx),
+                Duration::from_secs(30),
+                Duration::from_millis(250),
+            )
+            .await
+            .expect("cmd starts");
+
+            // `log_tx` must ALREADY be dropped even though `ping -n 4` is still
+            // alive holding the inherited pipe open.
+            let mut lines = Vec::new();
+            let drained = tokio::time::timeout(Duration::from_secs(1), async {
+                while let Some(line) = rx.recv().await {
+                    lines.push(line);
+                }
+            })
+            .await;
+            assert!(
+                drained.is_ok(),
+                "log_rx stayed open after run_cmd_streaming returned (leaked log_tx)"
+            );
+            (out, lines)
+        });
+        // Detach the leftover blocking pipe reader just like production exit does.
+        runtime.shutdown_background();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "should finish promptly after drain_limit without waiting for ping: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.0.stdout.trim(), "verdict");
+        assert!(
+            out.1.iter().any(|l| l.trim() == "verdict"),
+            "captured lines: {:?}",
+            out.1
+        );
+    }
+
+    /// Regression test for Bug #14: headless exit must not hang in
+    /// `Runtime::drop` when a detached `spawn_blocking` thread (such as a
+    /// cancelled directory walk or a stuck pipe reader) is still blocked.
+    #[test]
+    fn headless_runtime_shutdown_does_not_hang_on_stuck_blocking_thread() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+
+        let value = block_on_bounded_shutdown(
+            async move {
+                let _stuck = tokio::task::spawn_blocking(move || {
+                    let _ = release_rx.recv();
+                });
+                42u8
+            },
+            Duration::from_millis(100),
+        )
+        .expect("runtime builds and exits cleanly");
+
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+
+        assert_eq!(value, 42);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded shutdown should return promptly even with a stuck blocking thread (took {elapsed:?})"
+        );
     }
 }

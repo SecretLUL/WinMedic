@@ -155,13 +155,18 @@ pub(crate) fn plain(path: &Path) -> PathBuf {
 }
 
 /// What keeps the file at `path` from being changeable by administrators
-/// only: who else can change it or a folder above it, any reparse point
-/// (symlink or junction) along the way, or that it is not on a fixed drive of
-/// this PC. `None` when nothing does.
+/// only: who else can change it or a folder above it, any untrusted reparse
+/// point (symlink or junction) along the way, or that it is not on a fixed
+/// drive of this PC. `None` when nothing does.
 ///
 /// `path` is checked as written and as it resolves; failing to resolve fails
 /// closed. Every component is opened without following reparse points so a
 /// user-owned junction cannot hide behind an admin-only target's permissions.
+/// An admin-owned symlink inside an admin-only folder (such as WinGet's
+/// `--scope machine` `C:\Program Files\WinGet\Links\winmedic.exe`) is allowed
+/// when both the link itself (and every folder above it) and its canonical
+/// target (and every folder above it, with no remaining reparse points) are
+/// changeable by administrators only.
 pub fn admin_only_problem(path: &Path) -> Option<String> {
     let resolved = match std::fs::canonicalize(path) {
         Ok(resolved) => plain(&resolved),
@@ -170,14 +175,16 @@ pub fn admin_only_problem(path: &Path) -> Option<String> {
         }
     };
     let raw = plain(path);
-    let mut ways = vec![raw];
-    if !ways[0]
+    let mut ways: Vec<(PathBuf, bool)> = Vec::with_capacity(2);
+    if !raw
         .to_string_lossy()
         .eq_ignore_ascii_case(&resolved.to_string_lossy())
     {
-        ways.push(resolved);
+        ways.push((raw, false));
     }
-    for way in &ways {
+    ways.push((resolved, true));
+
+    for (way, is_canonical) in &ways {
         let chain = path_chain(way);
         if let Some((root, _)) = chain.last()
             && !on_fixed_drive(root)
@@ -187,16 +194,32 @@ pub fn admin_only_problem(path: &Path) -> Option<String> {
                 way.display()
             ));
         }
-        // Walk from drive root down to the file so an untrusted reparse point
-        // is rejected before anything beneath it is opened.
+        // Walk from drive root down to the file so an untrusted component or
+        // reparse point is rejected before anything beneath it is opened.
         for (item, part) in chain.iter().rev() {
             match inspect_component(item) {
-                Ok(ComponentInspection::ReparsePoint) => {
-                    return Some(format!("{} is a link or junction", item.display()));
+                Ok(ComponentInspection::ReparsePoint(owner, grants)) => {
+                    if let Some(problem) = check_component_security(
+                        item,
+                        *part,
+                        true,
+                        *is_canonical,
+                        &owner,
+                        grants.as_deref(),
+                    ) {
+                        return Some(problem);
+                    }
                 }
                 Ok(ComponentInspection::Security(owner, grants)) => {
-                    if let Some(who) = who_else_can_change(*part, &owner, grants.as_deref()) {
-                        return Some(format!("{who} can change {}", item.display()));
+                    if let Some(problem) = check_component_security(
+                        item,
+                        *part,
+                        false,
+                        *is_canonical,
+                        &owner,
+                        grants.as_deref(),
+                    ) {
+                        return Some(problem);
                     }
                 }
                 Err(e) => {
@@ -211,22 +234,253 @@ pub fn admin_only_problem(path: &Path) -> Option<String> {
     None
 }
 
+/// Evaluate whether a single inspected path component is acceptable.
+///
+/// Reparse points are never accepted on the canonicalized target path. On the
+/// uncanonicalized caller path, a reparse point is accepted only when the
+/// reparse point object itself is strictly owned and writable by
+/// Administrators, SYSTEM, or TrustedInstaller (checked alongside every parent
+/// directory and the canonical target).
+fn check_component_security(
+    item: &Path,
+    part: Part,
+    is_reparse_point: bool,
+    is_canonical_path: bool,
+    owner: &Account,
+    grants: Option<&[Grant]>,
+) -> Option<String> {
+    if is_reparse_point && is_canonical_path {
+        return Some(format!("{} is a link or junction", item.display()));
+    }
+    if let Some(who) = who_else_can_change(part, owner, grants) {
+        if is_reparse_point {
+            return Some(format!(
+                "{who} can change {} (link or junction)",
+                item.display()
+            ));
+        }
+        return Some(format!("{who} can change {}", item.display()));
+    }
+    None
+}
+
 /// Create `dir`, and the folders missing above it, owned by Administrators
 /// and changeable by Administrators and SYSTEM only. A folder that is there
 /// already is left as it is: someone else may have made it, so the caller
 /// checks it.
+///
+/// Walks every component from the root down using non-following metadata and
+/// directory handles so a pre-planted junction or symlink (for example
+/// `%ProgramData%\WinMedic -> C:\Windows\System32`) is rejected before any
+/// child directory is created beneath it.
 pub fn create_admin_only_dir(dir: &Path) -> Result<(), String> {
-    let mut missing = Vec::new();
-    let mut at = Some(dir);
-    while let Some(folder) = at.filter(|folder| !folder.exists()) {
-        missing.push(folder);
-        at = folder.parent();
-    }
-    for folder in missing.into_iter().rev() {
-        create_admin_only(folder)
-            .map_err(|e| format!("{} could not be created: {e}", folder.display()))?;
+    let ancestors: Vec<&Path> = dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let mut pinned: Vec<std::fs::File> = Vec::new();
+    let mut last_pinned: Option<PathBuf> = None;
+
+    for folder in ancestors.into_iter().rev() {
+        match folder.symlink_metadata() {
+            Ok(meta) => {
+                if is_reparse_metadata(&meta) {
+                    return Err(format!("{} is a link or junction", folder.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("{} is not a directory", folder.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Pin the immediate non-root parent without FILE_SHARE_DELETE
+                // before creating a child so it cannot be swapped for a
+                // junction in between checking and CreateDirectoryW.
+                if let Some(parent) = folder.parent().filter(|p| p.parent().is_some())
+                    && last_pinned.as_deref() != Some(parent)
+                {
+                    let handle = open_dir_no_follow_pinned(parent)?;
+                    pinned.push(handle);
+                }
+                create_admin_only(folder)
+                    .map_err(|e| format!("{} could not be created: {e}", folder.display()))?;
+                let handle = open_dir_no_follow_pinned(folder)?;
+                pinned.push(handle);
+                last_pinned = Some(folder.to_path_buf());
+            }
+            Err(e) => {
+                return Err(format!("{} could not be inspected: {e}", folder.display()));
+            }
+        }
     }
     Ok(())
+}
+
+fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Open an existing directory without following reparse points and without
+/// `FILE_SHARE_DELETE`, verifying it is a real directory whose canonical final
+/// path matches `dir` (with no reparse point on any ancestor).
+#[cfg(windows)]
+fn open_dir_no_follow_pinned(dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .map_err(|e| format!("{} could not be opened: {e}", dir.display()))?;
+    let meta = handle
+        .metadata()
+        .map_err(|e| format!("{} could not be inspected: {e}", dir.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("{} is a link or junction", dir.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    let final_path = final_path_of_file(&handle)
+        .map_err(|e| format!("the path of {} could not be read: {e}", dir.display()))?;
+    if !same_final_path(dir, &final_path) {
+        return Err(format!(
+            "{} leads to {} through a link or junction",
+            dir.display(),
+            final_path.display()
+        ));
+    }
+    Ok(handle)
+}
+
+#[cfg(not(windows))]
+fn open_dir_no_follow_pinned(dir: &Path) -> Result<std::fs::File, String> {
+    let meta = dir
+        .symlink_metadata()
+        .map_err(|e| format!("{} could not be inspected: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a link or junction", dir.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    std::fs::File::open(dir).map_err(|e| format!("{} could not be opened: {e}", dir.display()))
+}
+
+/// The normalized final path of an open file or directory handle, without the
+/// `\\?\` verbatim prefix.
+#[cfg(windows)]
+pub(crate) fn final_path_of_file(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        match len {
+            0 => return Err(std::io::Error::last_os_error()),
+            len if len < buffer.len() => {
+                buffer.truncate(len);
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
+                return Ok(plain(&path));
+            }
+            len => buffer.resize(len, 0),
+        }
+    }
+}
+
+/// Expand relative segments and 8.3 short component names (e.g. `RUNNER~1`) on
+/// `path` WITHOUT resolving symlinks or directory junctions.
+#[cfg(windows)]
+pub(crate) fn long_path_no_follow(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetFullPathNameW, GetLongPathNameW};
+
+    let wide_in = wide(path.as_os_str());
+    let mut full_buf = vec![0u16; 512];
+    let full = loop {
+        let len = unsafe {
+            GetFullPathNameW(
+                wide_in.as_ptr(),
+                full_buf.len() as u32,
+                full_buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        } as usize;
+        match len {
+            0 => break plain(path),
+            len if len < full_buf.len() => {
+                full_buf.truncate(len);
+                break plain(&PathBuf::from(std::ffi::OsString::from_wide(&full_buf)));
+            }
+            len => full_buf.resize(len + 1, 0),
+        }
+    };
+
+    let wide_full = wide(full.as_os_str());
+    let mut long_buf = vec![0u16; 512];
+    loop {
+        let len = unsafe {
+            GetLongPathNameW(
+                wide_full.as_ptr(),
+                long_buf.as_mut_ptr(),
+                long_buf.len() as u32,
+            )
+        } as usize;
+        match len {
+            0 => return full,
+            len if len < long_buf.len() => {
+                long_buf.truncate(len);
+                return plain(&PathBuf::from(std::ffi::OsString::from_wide(&long_buf)));
+            }
+            len => long_buf.resize(len + 1, 0),
+        }
+    }
+}
+
+/// Whether `actual_final` (from `GetFinalPathNameByHandleW`) points to the same
+/// location as `expected` without having traversed a symlink or junction.
+///
+/// Expands 8.3 short names (such as `C:\Users\RUNNER~1\...`) on `expected`
+/// without resolving reparse points, so valid temp paths match while any
+/// symlink or junction diversion causes a mismatch.
+#[cfg(windows)]
+pub(crate) fn same_final_path(expected: &Path, actual_final: &Path) -> bool {
+    let normalize = |p: &Path| -> String {
+        let s = plain(p).to_string_lossy().into_owned();
+        if s.len() > 3 {
+            s.trim_end_matches('\\').to_string()
+        } else {
+            s
+        }
+    };
+    let expected_long = normalize(&long_path_no_follow(expected));
+    let actual_norm = normalize(actual_final);
+    expected_long.eq_ignore_ascii_case(&actual_norm)
 }
 
 /// Who besides Administrators, SYSTEM and TrustedInstaller can change the
@@ -318,13 +572,13 @@ fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 enum ComponentInspection {
-    ReparsePoint,
+    ReparsePoint(Account, Option<Vec<Grant>>),
     Security(Account, Option<Vec<Grant>>),
 }
 
 /// Inspect `path` without following reparse points on its final component:
-/// reject any reparse point (junction, symlink, mount point) and otherwise
-/// read the owner and DACL from the same non-following handle.
+/// read the owner and DACL from the non-following handle itself and record
+/// whether the component is a reparse point (junction, symlink, mount point).
 #[cfg(windows)]
 fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
     use windows_sys::Win32::Foundation::{
@@ -371,9 +625,7 @@ fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
     if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Ok(ComponentInspection::ReparsePoint);
-    }
+    let is_reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
 
     let mut owner: PSID = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -397,7 +649,11 @@ fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
     unsafe { LocalFree(descriptor) };
     let (owner, grants) =
         result.ok_or_else(|| "the permission list is not readable".to_string())?;
-    Ok(ComponentInspection::Security(owner, grants))
+    if is_reparse {
+        Ok(ComponentInspection::ReparsePoint(owner, grants))
+    } else {
+        Ok(ComponentInspection::Security(owner, grants))
+    }
 }
 
 /// The account `owner` and the entries of the permission list `dacl` that
@@ -876,7 +1132,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
 
         assert!(
-            matches!(inspected, Ok(ComponentInspection::ReparsePoint)),
+            matches!(inspected, Ok(ComponentInspection::ReparsePoint(_, _))),
             "junction must be flagged as a reparse point"
         );
         let problem = problem.expect("junction to System32 must be rejected");
@@ -898,7 +1154,136 @@ mod tests {
                     None
                 );
             }
-            ComponentInspection::ReparsePoint => panic!("cmd.exe must not be a reparse point"),
+            ComponentInspection::ReparsePoint(_, _) => {
+                panic!("cmd.exe must not be a reparse point")
+            }
         }
+    }
+
+    #[test]
+    fn admin_owned_reparse_point_allowed_on_caller_path_but_user_owned_or_canonical_rejected() {
+        let (admin_owner, admin_grants) = program_files();
+        let user_owner = named(USER, r"PC\Bob");
+        let user_grants = vec![grant(USER, r"PC\Bob", FULL)];
+        let link = Path::new(r"C:\Program Files\WinGet\Links\winmedic.exe");
+
+        // Admin-owned WinGet --scope machine symlink on the caller path passes.
+        assert_eq!(
+            check_component_security(
+                link,
+                Part::File,
+                true,
+                false,
+                &admin_owner,
+                Some(&admin_grants)
+            ),
+            None
+        );
+
+        // A user-owned symlink on the caller path is rejected even if its target is admin-only.
+        let user_err = check_component_security(
+            link,
+            Part::File,
+            true,
+            false,
+            &user_owner,
+            Some(&user_grants),
+        )
+        .expect("user-owned link must be rejected");
+        assert!(user_err.contains("link or junction"), "{user_err}");
+
+        // Any reparse point remaining on the canonicalized target path is rejected unconditionally.
+        let canon_err = check_component_security(
+            link,
+            Part::File,
+            true,
+            true,
+            &admin_owner,
+            Some(&admin_grants),
+        )
+        .expect("reparse point on canonical path must be rejected");
+        assert!(canon_err.contains("link or junction"), "{canon_err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_admin_only_dir_refuses_to_traverse_junction_ancestor() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_acl_create_junction_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let junction = base.join("WinMedic");
+
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("cmd.exe did not start");
+        assert!(
+            made.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+
+        let err = create_admin_only_dir(&junction.join("backups")).unwrap_err();
+        let victim_has_backups = victim.join("backups").exists();
+
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(err.contains("link or junction"), "{err}");
+        assert!(
+            !victim_has_backups,
+            "create_admin_only_dir must never create child dirs through a junction"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_final_path_accepts_direct_dir_and_rejects_junction() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_acl_finalpath_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_dir = base.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let link = base.join("link");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let resolved_real = plain(&std::fs::canonicalize(&real_dir).unwrap());
+        assert!(same_final_path(&real_dir, &resolved_real));
+        assert!(!same_final_path(&link, &resolved_real));
+        assert!(!same_final_path(
+            &link.join("sub"),
+            &resolved_real.join("sub")
+        ));
+
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

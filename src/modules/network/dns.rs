@@ -83,15 +83,44 @@ pub(super) fn server_probe_script(server: &str) -> String {
     )
 }
 
-/// Whether [`server_probe_script`] says nobody answered: `ERROR_TIMEOUT`, the
-/// same in every language. Any other error is an answer (a name the server
-/// does not know, a refusal), and a probe that did not run says nothing.
+/// Whether [`server_probe_script`] says the DNS server could not be reached
+/// (`ERROR_TIMEOUT`, or Winsock transport errors such as `10054`
+/// `WSAECONNRESET` / `10061` `WSAECONNREFUSED` when UDP/TCP port 53 is closed
+/// on a dead loopback or LAN host, or `10051`/`10060`/`10064`/`10065`
+/// unreachable errors).
+///
+/// The error IDs are language-neutral. Any DNS protocol response (such as
+/// `DNS_ERROR_RCODE_NAME_ERROR` or `DNS_ERROR_RCODE_REFUSED`) means a live
+/// server answered and returns `false`, as does a probe that did not run.
 pub fn server_timed_out(out: &CmdOutput) -> bool {
     !out.success
         && out.stdout.lines().any(|line| {
-            line.trim()
-                .strip_prefix("FAILED|")
-                .is_some_and(|rest| rest.starts_with("ERROR_TIMEOUT"))
+            line.trim().strip_prefix("FAILED|").is_some_and(|rest| {
+                let id = rest
+                    .split_once('|')
+                    .map_or(rest, |(id, _)| id)
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                matches!(
+                    id,
+                    "ERROR_TIMEOUT"
+                        | "1460"
+                        | "10051"
+                        | "WSAENETUNREACH"
+                        | "10054"
+                        | "WSAECONNRESET"
+                        | "10060"
+                        | "WSAETIMEDOUT"
+                        | "10061"
+                        | "WSAECONNREFUSED"
+                        | "10064"
+                        | "WSAEHOSTDOWN"
+                        | "10065"
+                        | "WSAEHOSTUNREACH"
+                )
+            })
         })
 }
 

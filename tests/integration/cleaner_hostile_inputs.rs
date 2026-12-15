@@ -558,8 +558,8 @@ async fn adv_test_diagnostic_engine_full_integration_with_system_cleaner() {
     let engine = crate::common::sandboxed_engine_14(&ws, Arc::new(mock.clone()));
     assert_eq!(
         engine.modules().len(),
-        14,
-        "DiagnosticEngine must register exactly 14 modules"
+        17,
+        "DiagnosticEngine must register exactly 17 modules"
     );
 
     let (tx, mut rx) = mpsc::channel::<ScanEvent>(100);

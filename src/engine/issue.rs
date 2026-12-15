@@ -175,9 +175,10 @@ impl RepairPhase {
         let id = issue.id.to_ascii_lowercase();
         let module = issue.module_id.as_str();
 
-        // Phase 4 & Phase 5: DISM must always precede SFC.
+        // Phase 4 & Phase 5: DISM (and offline pending update revert) must always precede SFC.
         if id == "sys_dism_corrupt"
             || id == "offline_dism_corrupt"
+            || id == "offline_pending_updates"
             || (matches!(module, "system_integrity" | "offline") && id.contains("dism"))
         {
             return Self::ComponentStore;
@@ -198,10 +199,11 @@ impl RepairPhase {
         if id.starts_with("tweak_hosts") || id == "clock_offset" {
             return Self::NetworkAndTime;
         }
-        if module == "network" && !issue.requires_reboot {
+        if module == "network" && !issue.requires_reboot && !id.starts_with("net_capi2_") {
             return Self::NetworkAndTime;
         }
         if !issue.requires_reboot
+            && !id.starts_with("net_capi2_")
             && (id.starts_with("net_")
                 || id.contains("nrpt")
                 || id.contains("autoconfig")
@@ -212,19 +214,31 @@ impl RepairPhase {
         }
 
         // Phase 2 explicit overrides (even when requires_reboot = true):
-        // BCD traps, IFEO/Winlogon\Shell/tool unlocks, TLS/Cert/AuthRoot,
-        // policies, and disabled core/update/VSS/BT services (plus any
-        // reboot-requiring network services such as Dnscache).
+        // BCD traps, IFEO/Winlogon\Shell/tool unlocks, TLS/Cert/AuthRoot/CAPI2,
+        // policies, firewall profiles, file associations, shell folders, and
+        // disabled core/update/VSS/BT/audio services (plus any reboot-requiring
+        // network services such as Dnscache).
         if id == "sys_vss_disabled"
             || id.starts_with("wu_svc_")
             || id.starts_with("tweak_svc_")
             || id.starts_with("tweak_policy")
             || id.starts_with("tweak_bcd")
+            || id.starts_with("tweak_hypervisor_")
             || id.starts_with("tweak_ifeo")
             || id.starts_with("tweak_tls")
             || id.starts_with("tweak_authroot")
             || id.starts_with("tweak_winlogon")
             || id.starts_with("tweak_shell")
+            || id.starts_with("tweak_firewall_")
+            || id.starts_with("tweak_file_assoc_")
+            || id.starts_with("tweak_appinit_")
+            || id.starts_with("tweak_msi_")
+            || id.starts_with("tweak_system_path_")
+            || id.starts_with("net_capi2_")
+            || id.starts_with("audio_svc_")
+            || id.starts_with("dev_vulkan_")
+            || id.starts_with("search_index_")
+            || id.starts_with("shell_folder_")
             || id.contains("_bcd_")
             || id.contains("ifeo")
             || id.contains("winlogon")
@@ -239,8 +253,8 @@ impl RepairPhase {
         }
 
         // Phase 3 explicit overrides (cache cleanup inside windows_updates,
-        // stale crash dumps).
-        if id == "wu_cache_bloat" || id == "crash_stale_dumps" {
+        // stale crash dumps, VSS shadow storage expansion).
+        if id == "wu_cache_bloat" || id == "crash_stale_dumps" || id.starts_with("storage_vss_") {
             return Self::StorageAndCleanup;
         }
 
@@ -255,7 +269,7 @@ impl RepairPhase {
         match module {
             "clock_restart" | "network" => Self::NetworkAndTime,
             "tweaks" | "devices" | "windows_updates" | "registry_startup" | "scheduled_tasks"
-            | "system_integrity" => Self::PoliciesAndServices,
+            | "system_integrity" | "search_index" | "shell_folders" => Self::PoliciesAndServices,
             "system_cleaner" | "storage" | "page_file" => Self::StorageAndCleanup,
             "crash_analysis" => {
                 if id.contains("throttle") || id.contains("cpu") || id.contains("power") {
@@ -634,6 +648,14 @@ mod tests {
             RepairPhase::NetworkAndTime
         );
         assert_eq!(
+            mk("net_tcp_autotuning_disabled", "network", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+        assert_eq!(
+            mk("net_stale_route_if12_10_0_0_1", "network", false).effective_repair_phase(),
+            RepairPhase::NetworkAndTime
+        );
+        assert_eq!(
             mk("tweak_hosts_blocks_windows", "tweaks", false).effective_repair_phase(),
             RepairPhase::NetworkAndTime
         );
@@ -746,8 +768,42 @@ mod tests {
             mk("crash_cpu_ac_throttle_limit", "crash_analysis", false).effective_repair_phase(),
             RepairPhase::PoliciesAndServices
         );
+        // New Phase 2 modules/findings (fallback classification even without explicit pin)
+        for (id, module, reboot) in [
+            ("search_index_corrupt", "search_index", false),
+            ("shell_folder_documents", "shell_folders", true),
+            ("tweak_firewall_profiles_disabled", "tweaks", false),
+            ("tweak_firewall_block_all_outbound", "tweaks", false),
+            ("tweak_hypervisor_launch_off", "tweaks", true),
+            ("tweak_winlogon_userinit", "tweaks", true),
+            ("tweak_appinit_dlls", "tweaks", true),
+            ("audio_svc_stopped_audiosrv", "devices", false),
+            ("dev_vulkan_orphan_x64_nv_12345678", "devices", false),
+            ("net_capi2_ctl_corrupt", "network", false),
+            ("offline_bcd_safeboot", "offline", false),
+            ("offline_winlogon_shell", "offline", false),
+            ("offline_winlogon_userinit", "offline", false),
+        ] {
+            assert_eq!(
+                mk(id, module, reboot).effective_repair_phase(),
+                RepairPhase::PoliciesAndServices,
+                "{id} must classify into PoliciesAndServices"
+            );
+        }
 
         // Phase 3: Storage & cache cleanup
+        assert_eq!(
+            mk("storage_vss_shadowstorage_low", "storage", false).effective_repair_phase(),
+            RepairPhase::StorageAndCleanup
+        );
+        assert_eq!(
+            mk("sys_clean_driver_store", "system_cleaner", false).effective_repair_phase(),
+            RepairPhase::StorageAndCleanup
+        );
+        assert_eq!(
+            mk("sys_clean_windows_old", "system_cleaner", false).effective_repair_phase(),
+            RepairPhase::StorageAndCleanup
+        );
         assert_eq!(
             mk("sys_clean_system_temp", "system_cleaner", false).effective_repair_phase(),
             RepairPhase::StorageAndCleanup
@@ -768,6 +824,10 @@ mod tests {
         // Phase 4 & 5: DISM before SFC
         assert_eq!(
             mk("sys_dism_corrupt", "system_integrity", false).effective_repair_phase(),
+            RepairPhase::ComponentStore
+        );
+        assert_eq!(
+            mk("offline_pending_updates", "offline", false).effective_repair_phase(),
             RepairPhase::ComponentStore
         );
         assert_eq!(
