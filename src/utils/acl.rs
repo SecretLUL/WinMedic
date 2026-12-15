@@ -24,8 +24,10 @@ pub enum Part {
     /// The drive's root. Everyone signed in may create folders in `C:\`,
     /// which replaces nothing that is there.
     Root,
-    /// A folder WinMedic writes files into: whoever can add an entry to it
-    /// can also put one in place before WinMedic writes there.
+    /// A folder WinMedic writes files into or the immediate parent directory of
+    /// a verified executable: whoever can add files or subdirectories there
+    /// (or grant write access to new files via inherit-only ACEs) can race
+    /// in-place updates or plant sibling DLL/config/`.local` files.
     Store,
     /// A registry key: whoever can set a value in it, add a key below it or
     /// remove it decides what WinMedic reads from it.
@@ -126,12 +128,25 @@ pub fn who_else_can_change(
 
 /// `path` and every folder above it, with what each one is; the drive's root
 /// comes last.
+///
+/// The immediate parent folder of the file is classified as [`Part::Store`] so
+/// non-admin `FILE_ADD_FILE` (`WD`), `FILE_ADD_SUBDIRECTORY` (`AD`),
+/// `GENERIC_WRITE`, and inherit-only write grants are rejected there (e.g.
+/// `C:\ProgramData\WinMedic` inheriting `C:\ProgramData`'s `Users:(CI)(WD,AD)`
+/// DACL). Higher ancestors stay [`Part::Folder`] (and the drive root
+/// [`Part::Root`]) so legitimate admin-only subdirectories beneath
+/// `C:\ProgramData` or `C:\` (such as a locked-down
+/// `C:\ProgramData\chocolatey\bin`) remain valid.
 fn path_chain(path: &Path) -> Vec<(PathBuf, Part)> {
     let mut chain = vec![(path.to_path_buf(), Part::File)];
     let mut folder = path.parent();
+    let mut direct_parent = true;
     while let Some(dir) = folder {
         folder = dir.parent();
-        let part = if folder.is_some() {
+        let part = if direct_parent {
+            direct_parent = false;
+            Part::Store
+        } else if folder.is_some() {
             Part::Folder
         } else {
             Part::Root
@@ -1040,9 +1055,20 @@ mod tests {
                     r"C:\Program Files\WinMedic\winmedic.exe".to_string(),
                     Part::File
                 ),
-                (r"C:\Program Files\WinMedic".to_string(), Part::Folder),
+                (r"C:\Program Files\WinMedic".to_string(), Part::Store),
                 (r"C:\Program Files".to_string(), Part::Folder),
                 (r"C:\".to_string(), Part::Root),
+            ]
+        );
+        let root_child: Vec<(String, Part)> = path_chain(Path::new(r"C:\winmedic.exe"))
+            .into_iter()
+            .map(|(path, part)| (path.display().to_string(), part))
+            .collect();
+        assert_eq!(
+            root_child,
+            vec![
+                (r"C:\winmedic.exe".to_string(), Part::File),
+                (r"C:\".to_string(), Part::Store),
             ]
         );
         assert_eq!(
@@ -1053,6 +1079,104 @@ mod tests {
             plain(Path::new(r"\\?\UNC\server\share\x.exe")),
             PathBuf::from(r"\\server\share\x.exe")
         );
+    }
+
+    #[test]
+    fn direct_parent_rejects_programdata_default_add_file_while_ancestor_allows_it() {
+        let (pf_owner, pf_grants) = program_files();
+        let mut program_data_grants = pf_grants.clone();
+        // Default C:\ProgramData DACL: BUILTIN\Users:(CI)(WD,AD,WEA,WA)
+        program_data_grants.push(grant(USERS, r"BUILTIN\Users", 0x0116));
+
+        // 1. C:\ProgramData\WinMedic\winmedic.exe inheriting C:\ProgramData's DACL:
+        //    direct parent `WinMedic` is Part::Store -> rejected.
+        let inherited_chain = path_chain(Path::new(r"C:\ProgramData\WinMedic\winmedic.exe"));
+        let inherited_problem = inherited_chain.iter().rev().find_map(|(item, part)| {
+            let grants = match *part {
+                Part::Root => &pf_grants,
+                Part::Folder | Part::Store => &program_data_grants,
+                Part::File => &pf_grants,
+                Part::Key => unreachable!(),
+            };
+            check_component_security(item, *part, false, true, &pf_owner, Some(grants))
+        });
+        assert_eq!(
+            inherited_problem.as_deref(),
+            Some(r"BUILTIN\Users can change C:\ProgramData\WinMedic")
+        );
+
+        // 2. C:\ProgramData\chocolatey\bin\choco.exe where `chocolatey` and `bin`
+        //    are locked down (Users:RX) while ancestor `C:\ProgramData` still has
+        //    its default Users:(CI)(WD,AD,WEA,WA) DACL -> accepted.
+        let choco_chain = path_chain(Path::new(r"C:\ProgramData\chocolatey\bin\choco.exe"));
+        let choco_problem = choco_chain.iter().rev().find_map(|(item, part)| {
+            let grants = if item == Path::new(r"C:\ProgramData") {
+                &program_data_grants
+            } else {
+                &pf_grants
+            };
+            check_component_security(item, *part, false, true, &pf_owner, Some(grants))
+        });
+        assert_eq!(choco_problem, None);
+
+        // 3. Individual non-admin creation rights on the direct parent (WD, AD,
+        //    GENERIC_WRITE) must each be rejected.
+        for right in [FILE_WRITE_DATA, FILE_APPEND_DATA, GENERIC_WRITE] {
+            let mut grants = pf_grants.clone();
+            grants.push(grant(USERS, r"BUILTIN\Users", right));
+            assert_eq!(
+                who_else_can_change(Part::Store, &pf_owner, Some(&grants)).as_deref(),
+                Some(r"BUILTIN\Users"),
+                "direct parent must reject right {right:#x}"
+            );
+        }
+
+        // 4. Standard C:\ DACL passes as an ancestor (Part::Root), but fails if
+        //    an executable is placed directly in C:\ (direct parent is Part::Store).
+        let c_root_owner = named(SYSTEM, r"NT AUTHORITY\SYSTEM");
+        let c_root_grants = vec![
+            grant(ADMINISTRATORS, r"BUILTIN\Administrators", FULL),
+            grant(SYSTEM, r"NT AUTHORITY\SYSTEM", FULL),
+            grant(USERS, r"BUILTIN\Users", READ_EXECUTE),
+            grant(
+                AUTHENTICATED_USERS,
+                r"NT AUTHORITY\Authenticated Users",
+                FILE_APPEND_DATA,
+            ),
+            Grant {
+                inherit_only: true,
+                ..grant(
+                    AUTHENTICATED_USERS,
+                    r"NT AUTHORITY\Authenticated Users",
+                    MODIFY,
+                )
+            },
+        ];
+        assert_eq!(
+            who_else_can_change(Part::Root, &c_root_owner, Some(&c_root_grants)),
+            None
+        );
+        assert_eq!(
+            who_else_can_change(Part::Store, &c_root_owner, Some(&c_root_grants)).as_deref(),
+            Some(r"NT AUTHORITY\Authenticated Users")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_system32_dir_passes_as_direct_parent_store() {
+        let sys32 = crate::utils::cmd::system_dir().expect("System32 dir");
+        match inspect_component(sys32).expect("System32 DACL is readable") {
+            ComponentInspection::Security(owner, grants) => {
+                assert_eq!(
+                    who_else_can_change(Part::Store, &owner, grants.as_deref()),
+                    None
+                );
+            }
+            ComponentInspection::ReparsePoint(_, _) => {
+                panic!("System32 must not be a reparse point")
+            }
+        }
     }
 
     /// A file in the temp folder belongs to the account running the tests,
