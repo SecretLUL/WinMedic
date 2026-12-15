@@ -521,23 +521,21 @@ impl TweaksModule {
         if self.config.auto_backup_registry {
             let backup_dir = self.backup_dir.clone();
             let to_backup = active.clone();
-            let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
             tokio::task::spawn_blocking(move || {
                 let backup = RegBackupManager::with_dir(backup_dir);
                 for (key, val) in to_backup {
-                    let hive = if key.starts_with("HKCU") {
-                        "HKCU"
-                    } else {
-                        "HKLM"
-                    };
-                    let bytes =
-                        registry::format_dword_reg_export(key, "DisableRegistryTools", val);
-                    let file_name = format!("reg_{stamp}_{hive}_DisableRegistryTools.reg");
-                    backup.save_copy(&file_name, &bytes).map_err(|e| {
-                        format!(
-                            "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
+                    backup
+                        .backup_dword_value(
+                            key,
+                            "DisableRegistryTools",
+                            val,
+                            "Before removing the policy behind 'Registry Editor is disabled by policy'",
                         )
-                    })?;
+                        .map_err(|e| {
+                            format!(
+                                "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
+                            )
+                        })?;
                 }
                 Ok::<(), String>(())
             })
@@ -3129,7 +3127,8 @@ mod disable_regedit_tests {
                 .iter()
                 .any(|(k, v)| k == HKLM_SYSTEM_POLICY_KEY && v == "DisableRegistryTools")
         );
-        // Two UTF-16LE .reg backup files written safely into backup_dir without reg.exe export.
+        // Two UTF-16LE .reg backup files written safely into backup_dir without reg.exe export,
+        // anchored so they appear in `list_backups()` and pass `restore_key_with()`.
         let reg_files: Vec<_> = std::fs::read_dir(&backup_dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -3140,6 +3139,27 @@ mod disable_regedit_tests {
             let bytes = std::fs::read(entry.path()).unwrap();
             assert_eq!(&bytes[..2], b"\xFF\xFE", "backup must be UTF-16LE with BOM");
         }
+
+        let mgr = RegBackupManager::with_dir(backup_dir.clone());
+        let records = mgr.list_backups();
+        assert_eq!(
+            records.len(),
+            2,
+            "both DisableRegistryTools backups must be anchored and listed: {records:?}"
+        );
+        assert!(records.iter().any(|r| r.key_path == HKCU_SYSTEM_POLICY_KEY));
+        assert!(records.iter().any(|r| r.key_path == HKLM_SYSTEM_POLICY_KEY));
+
+        let restore_mock = MockCommandRunner::new();
+        restore_mock.add_response("reg.exe", CmdOutput::ok(""));
+        for record in &records {
+            let restored = mgr
+                .restore_key_with(&restore_mock, &record.file_path)
+                .await
+                .unwrap();
+            assert!(restored.contains("Successfully restored"), "{restored}");
+        }
+        assert_eq!(restore_mock.executed().len(), 2);
     }
 
     #[tokio::test]
