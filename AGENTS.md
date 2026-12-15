@@ -17,8 +17,9 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) plus these agent-specific rules.
 - **Commits:** One conventional commit per concern (`feat:`, `fix:`, `docs:`,
   `ci:`, `chore:`, `test:`), explaining *why* and *what was verified*.
 - **Labels & merging:** Pass `--label <label>` when creating a PR
-  (`CONTRIBUTING.md` table); never use `documentation` to skip CI. Merge with a
-  merge commit; never bypass branch protection (`--admin`).
+  (`CONTRIBUTING.md` table); never use `documentation` or `release` to skip CI
+  on unrelated changes. Merge with a merge commit; never bypass branch
+  protection (`--admin`).
 - **History:** Rewrite only unpushed commits, or pushed ones with
   `--force-with-lease` after approval. Fix wrong commit messages before pushing.
 
