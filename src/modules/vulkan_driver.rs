@@ -143,12 +143,23 @@ impl VulkanFs for RealVulkanFs {
     }
 }
 
+/// Injectable UTF-16 registry seam for reading Khronos Vulkan ICD keys and
+/// verifying value existence without `reg.exe` console OEM codepage mangling.
+pub trait VulkanRegistry: Send + Sync {
+    /// Read all `REG_DWORD` values under `key_path` with full UTF-16 fidelity.
+    fn read_dword_values(&self, key_path: &str) -> Result<Vec<RegValue>, String>;
+    /// Check whether a value named `value_name` exists under `key_path` using
+    /// exact UTF-16 lookup.
+    fn value_exists(&self, key_path: &str, value_name: &str) -> Result<bool, String>;
+}
+
 /// Host environment dependencies injected into Vulkan ICD scanning and repair.
 #[derive(Clone)]
 pub struct VulkanEnv {
     pub drive_type: DriveTypeSource,
     pub windows_root: PathBuf,
     pub fs: Arc<dyn VulkanFs>,
+    registry: Option<Arc<dyn VulkanRegistry>>,
 }
 
 impl VulkanEnv {
@@ -159,6 +170,7 @@ impl VulkanEnv {
             drive_type: real_drive_type(),
             windows_root: windows_root(),
             fs: Arc::new(RealVulkanFs),
+            registry: None,
         }
     }
 
@@ -172,7 +184,16 @@ impl VulkanEnv {
             drive_type,
             windows_root,
             fs,
+            registry: None,
         }
+    }
+
+    /// Inject a custom UTF-16 [`VulkanRegistry`] seam (for tests exercising
+    /// native Unicode registry reads and read-back verification without
+    /// touching host HKLM).
+    pub fn with_registry(mut self, registry: Arc<dyn VulkanRegistry>) -> Self {
+        self.registry = Some(registry);
+        self
     }
 }
 
@@ -275,6 +296,115 @@ fn path_has_unjudgeable_chars(raw: &str) -> bool {
     raw.contains(['%', '?', '\0'])
 }
 
+/// Whether a relative path inside `<SystemRoot>\System32` is exempt from
+/// Windows WOW64 file-system redirection.
+///
+/// Per Microsoft's WOW64 File System Redirector rules, 32-bit processes
+/// accessing `%windir%\System32` are redirected to `SysWOW64` except for these
+/// shared subdirectories (notably `DriverStore`, where DCH 32-bit and 64-bit
+/// GPU drivers both live).
+fn is_wow64_exempt_system32_subpath(rest: &[&std::ffi::OsStr]) -> bool {
+    let Some(first) = rest.first().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("driverstore")
+        || first.eq_ignore_ascii_case("catroot")
+        || first.eq_ignore_ascii_case("catroot2")
+        || first.eq_ignore_ascii_case("logfiles")
+        || first.eq_ignore_ascii_case("spool")
+    {
+        return true;
+    }
+    first.eq_ignore_ascii_case("drivers")
+        && rest
+            .get(1)
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("etc"))
+}
+
+fn component_eq_ignore_ascii_case(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            let sa = pa.as_os_str().to_string_lossy();
+            let sb = pb.as_os_str().to_string_lossy();
+            let sa = sa.strip_prefix(r"\\?\").unwrap_or(&sa);
+            let sb = sb.strip_prefix(r"\\?\").unwrap_or(&sb);
+            sa.eq_ignore_ascii_case(sb)
+        }
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::Normal(na), Component::Normal(nb)) => na
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy()),
+        _ => a == b,
+    }
+}
+
+/// Apply Windows WOW64 file-system redirection for 32-bit (`VulkanArch::X86`)
+/// paths under `<SystemRoot>\System32\...` (redirected to `SysWOW64\...`,
+/// excluding WOW64-exempt subdirectories such as `DriverStore`) and
+/// `<SystemRoot>\Sysnative\...` (resolved to `System32\...`).
+///
+/// Returns `None` for 64-bit entries or paths not subject to WOW64 redirection.
+fn wow64_redirected_path(windows_root: &Path, arch: VulkanArch, path: &Path) -> Option<PathBuf> {
+    if arch != VulkanArch::X86 {
+        return None;
+    }
+    let norm_root = normalize_lexical(windows_root);
+    let norm_path = normalize_lexical(path);
+    let root_comps: Vec<Component<'_>> = norm_root.components().collect();
+    let path_comps: Vec<Component<'_>> = norm_path.components().collect();
+
+    if root_comps.is_empty() || path_comps.len() <= root_comps.len() + 1 {
+        return None;
+    }
+    if !root_comps
+        .iter()
+        .zip(&path_comps)
+        .all(|(&rc, &pc)| component_eq_ignore_ascii_case(rc, pc))
+    {
+        return None;
+    }
+
+    let Component::Normal(sys_seg) = path_comps[root_comps.len()] else {
+        return None;
+    };
+    let sys_seg = sys_seg.to_string_lossy();
+    let tail: Vec<&std::ffi::OsStr> = path_comps[root_comps.len() + 1..]
+        .iter()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(*s),
+            _ => None,
+        })
+        .collect();
+    if tail.is_empty() || tail.len() != path_comps.len() - (root_comps.len() + 1) {
+        return None;
+    }
+
+    let target_dir = if sys_seg.eq_ignore_ascii_case("system32") {
+        if is_wow64_exempt_system32_subpath(&tail) {
+            return None;
+        }
+        "SysWOW64"
+    } else if sys_seg.eq_ignore_ascii_case("sysnative") {
+        "System32"
+    } else {
+        return None;
+    };
+
+    let mut redirected = norm_root.join(target_dir);
+    for seg in tail {
+        redirected.push(seg);
+    }
+    Some(redirected)
+}
+
+/// Resolve `path` as seen by a process of `arch`, applying WOW64 redirection
+/// for 32-bit entries referencing `<SystemRoot>\System32\...` or `Sysnative\...`.
+fn effective_icd_path(env: &VulkanEnv, arch: VulkanArch, path: &Path) -> PathBuf {
+    let normalized = normalize_lexical(path);
+    wow64_redirected_path(&env.windows_root, arch, &normalized).unwrap_or(normalized)
+}
+
 /// Inspect a single active (`DWORD == 0`) Khronos Vulkan ICD entry against
 /// `env`. Returns `Some(BrokenReason)` only when the manifest or its target
 /// DLL is provably missing on a local fixed drive.
@@ -291,14 +421,18 @@ pub fn check_icd_entry(
     if !manifest.is_absolute() || !on_fixed_drive(manifest, &*env.drive_type) {
         return None;
     }
+    let effective_manifest = effective_icd_path(env, arch, manifest);
+    if !on_fixed_drive(&effective_manifest, &*env.drive_type) {
+        return None;
+    }
 
-    match env.fs.check_file(manifest) {
+    match env.fs.check_file(&effective_manifest) {
         FileCheck::Missing => return Some(BrokenReason::ManifestMissing),
         FileCheck::Inaccessible => return None,
         FileCheck::Present => {}
     }
 
-    let Ok(json_text) = env.fs.read_to_string(manifest) else {
+    let Ok(json_text) = env.fs.read_to_string(&effective_manifest) else {
         // Locked/unreadable manifest file: never flag as missing.
         return None;
     };
@@ -314,18 +448,21 @@ pub fn check_icd_entry(
         if !on_fixed_drive(lib_as_path, &*env.drive_type) {
             return None;
         }
-        let normalized = normalize_lexical(lib_as_path);
-        return match env.fs.check_file(&normalized) {
+        let effective_lib = effective_icd_path(env, arch, lib_as_path);
+        if !on_fixed_drive(&effective_lib, &*env.drive_type) {
+            return None;
+        }
+        return match env.fs.check_file(&effective_lib) {
             FileCheck::Missing => Some(BrokenReason::LibraryMissing {
                 library_path_raw: library_raw,
-                resolved_path: normalized,
+                resolved_path: effective_lib,
             }),
             FileCheck::Present | FileCheck::Inaccessible => None,
         };
     }
 
-    let manifest_dir = manifest.parent()?;
-    let beside_manifest = normalize_lexical(&manifest_dir.join(&library_raw));
+    let manifest_dir = effective_manifest.parent()?;
+    let beside_manifest = effective_icd_path(env, arch, &manifest_dir.join(&library_raw));
     if !on_fixed_drive(&beside_manifest, &*env.drive_type) {
         return None;
     }
@@ -379,26 +516,12 @@ pub fn active_icd_paths(values: &[RegValue]) -> Vec<String> {
         .collect()
 }
 
-/// Enumerate `REG_DWORD` values directly via `winreg` with full UTF-16 Unicode
-/// fidelity on live Windows.
+/// Enumerate `REG_DWORD` values from an open [`winreg::RegKey`] with full
+/// UTF-16 Unicode fidelity.
 #[cfg(windows)]
-fn read_dword_values_winreg(key_path: &str) -> Result<Vec<RegValue>, String> {
+fn read_dword_values_in_key(key: &winreg::RegKey) -> Vec<RegValue> {
     use winreg::enums::RegType::REG_DWORD;
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
     use winreg::types::FromRegValue;
-
-    let subkey = key_path
-        .strip_prefix(r"HKLM\")
-        .or_else(|| key_path.strip_prefix(r"HKEY_LOCAL_MACHINE\"))
-        .ok_or_else(|| format!("Unsupported registry hive for Vulkan key: {key_path}"))?;
-
-    let key = match winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_64KEY)
-    {
-        Ok(k) => k,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{key_path} could not be read: {e}")),
-    };
 
     let mut out = Vec::new();
     for (name, val) in key.enum_values().flatten() {
@@ -413,16 +536,79 @@ fn read_dword_values_winreg(key_path: &str) -> Result<Vec<RegValue>, String> {
             });
         }
     }
-    Ok(out)
+    out
 }
 
-/// Read all values under one Khronos Vulkan `Drivers` key. Uses `winreg` on a
-/// live runner for full UTF-16 fidelity, and `reg.exe query` on mock runners.
+/// Check whether `value_name` exists in an open [`winreg::RegKey`] using exact
+/// UTF-16 lookup (`RegQueryValueExW`), avoiding console OEM codepage mangling.
+#[cfg(windows)]
+fn value_exists_in_key(
+    key: &winreg::RegKey,
+    key_path: &str,
+    value_name: &str,
+) -> Result<bool, String> {
+    match key.get_raw_value(value_name) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{key_path}\\{value_name} could not be read: {e}")),
+    }
+}
+
+/// Open an HKLM Vulkan registry key in the 64-bit view (`KEY_WOW64_64KEY`),
+/// returning `Ok(None)` when the key does not exist.
+#[cfg(windows)]
+fn open_hklm_key_winreg(key_path: &str) -> Result<Option<winreg::RegKey>, String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+
+    let subkey = key_path
+        .strip_prefix(r"HKLM\")
+        .or_else(|| key_path.strip_prefix(r"HKEY_LOCAL_MACHINE\"))
+        .ok_or_else(|| format!("Unsupported registry hive for Vulkan key: {key_path}"))?;
+
+    match winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_64KEY)
+    {
+        Ok(k) => Ok(Some(k)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{key_path} could not be read: {e}")),
+    }
+}
+
+/// Enumerate `REG_DWORD` values directly via `winreg` with full UTF-16 Unicode
+/// fidelity on live Windows.
+#[cfg(windows)]
+fn read_dword_values_winreg(key_path: &str) -> Result<Vec<RegValue>, String> {
+    Ok(open_hklm_key_winreg(key_path)?
+        .map(|key| read_dword_values_in_key(&key))
+        .unwrap_or_default())
+}
+
+/// Check whether `value_name` exists directly via `winreg` (`RegQueryValueExW`)
+/// with full UTF-16 Unicode fidelity on live Windows.
+#[cfg(windows)]
+fn value_exists_winreg(key_path: &str, value_name: &str) -> Result<bool, String> {
+    let Some(key) = open_hklm_key_winreg(key_path)? else {
+        return Ok(false);
+    };
+    value_exists_in_key(&key, key_path, value_name)
+}
+
+/// Read all values under one Khronos Vulkan `Drivers` key. Prefers an injected
+/// [`VulkanRegistry`], uses `winreg` on a live runner for full UTF-16 fidelity,
+/// and falls back to `reg.exe query` on mock runners.
 async fn read_vulkan_key_values(
     runner: &dyn CommandRunner,
+    env: &VulkanEnv,
     arch: VulkanArch,
 ) -> Result<Vec<RegValue>, String> {
     let key = arch.key();
+    if let Some(reg) = env.registry.clone() {
+        let owned_key = key.to_string();
+        return tokio::task::spawn_blocking(move || reg.read_dword_values(&owned_key))
+            .await
+            .map_err(|e| format!("Vulkan registry read failed: {e}"))?;
+    }
+
     #[cfg(windows)]
     if runner.registry_string_values(key).is_some() {
         let owned_key = key.to_string();
@@ -440,6 +626,38 @@ async fn read_vulkan_key_values(
         .find(|k| registry::expand_hive(&k.key).eq_ignore_ascii_case(&wanted))
         .map(|k| k.values)
         .unwrap_or_default())
+}
+
+/// Check whether `value_name` still exists under `key`. Prefers an injected
+/// [`VulkanRegistry`], uses `winreg` (UTF-16) on a live runner so non-OEM
+/// Unicode paths are never mangled by `reg.exe query`, and falls back to
+/// `registry::query_value` on mock runners.
+async fn vulkan_value_exists(
+    runner: &dyn CommandRunner,
+    env: &VulkanEnv,
+    key: &str,
+    value_name: &str,
+) -> Result<bool, String> {
+    if let Some(reg) = env.registry.clone() {
+        let owned_key = key.to_string();
+        let owned_value = value_name.to_string();
+        return tokio::task::spawn_blocking(move || reg.value_exists(&owned_key, &owned_value))
+            .await
+            .map_err(|e| format!("Vulkan registry read-back failed: {e}"))?;
+    }
+
+    #[cfg(windows)]
+    if runner.registry_string_values(key).is_some() {
+        let owned_key = key.to_string();
+        let owned_value = value_name.to_string();
+        return tokio::task::spawn_blocking(move || value_exists_winreg(&owned_key, &owned_value))
+            .await
+            .map_err(|e| format!("Vulkan registry read-back failed: {e}"))?;
+    }
+
+    Ok(registry::query_value(runner, key, value_name)
+        .await?
+        .is_some())
 }
 
 /// Whether `device` is a connected display adapter (graphics card), regardless
@@ -544,9 +762,21 @@ impl ActiveGpuContext {
         }
     }
 
-    fn owns_broken_icd(&self, broken: &BrokenVulkanIcd) -> bool {
+    fn owns_broken_icd(&self, broken: &BrokenVulkanIcd, windows_root: &Path) -> bool {
+        let canonical_for_arch = |raw: &str| {
+            let trimmed = raw.trim().replace('/', "\\");
+            let path = Path::new(&trimmed);
+            let resolved = wow64_redirected_path(windows_root, broken.arch, path)
+                .unwrap_or_else(|| normalize_lexical(path));
+            resolved.to_string_lossy().to_ascii_lowercase()
+        };
         let manifest_norm = canonical_compare_path(&broken.manifest_path);
-        if self.vulkan_manifests.iter().any(|m| m == &manifest_norm) {
+        let manifest_effective = canonical_for_arch(&broken.manifest_path);
+        if self.vulkan_manifests.iter().any(|m| {
+            m == &manifest_norm
+                || m == &manifest_effective
+                || canonical_for_arch(m) == manifest_effective
+        }) {
             return true;
         }
         if let Some(pkg) = driver_store_package_dir(&broken.manifest_path)
@@ -735,7 +965,7 @@ async fn collect_broken_icds(
 ) -> Result<Vec<BrokenVulkanIcd>, String> {
     let mut broken = Vec::new();
     for arch in [VulkanArch::X64, VulkanArch::X86] {
-        let values = read_vulkan_key_values(runner, arch).await?;
+        let values = read_vulkan_key_values(runner, env, arch).await?;
         for manifest_path in active_icd_paths(&values) {
             if let Some(reason) = check_icd_entry(env, arch, &manifest_path) {
                 broken.push(BrokenVulkanIcd {
@@ -772,7 +1002,7 @@ pub async fn findings(
     for entry in &broken {
         if let Some(gpu_idx) = active_gpus
             .iter()
-            .position(|gpu| gpu.owns_broken_icd(entry))
+            .position(|gpu| gpu.owns_broken_icd(entry, &env.windows_root))
         {
             by_gpu.entry(gpu_idx).or_default().push(entry);
         } else {
@@ -813,7 +1043,7 @@ pub async fn repair_status(
     };
 
     let key = arch.key();
-    let values = read_vulkan_key_values(runner, arch).await?;
+    let values = read_vulkan_key_values(runner, env, arch).await?;
     let Some(manifest_path) = active_icd_paths(&values)
         .into_iter()
         .find(|path| orphan_issue_id(arch, path) == issue_id)
@@ -837,7 +1067,10 @@ pub async fn repair_status(
 
     let devices = runner.connected_devices().await?;
     let active_gpus = load_active_gpus(runner, &devices).await?;
-    if let Some(gpu) = active_gpus.iter().find(|gpu| gpu.owns_broken_icd(&broken)) {
+    if let Some(gpu) = active_gpus
+        .iter()
+        .find(|gpu| gpu.owns_broken_icd(&broken, &env.windows_root))
+    {
         return Err(format!(
             "The Vulkan ICD entry '{manifest_path}' belongs to active graphics card {} now. Reinstall the graphics driver from {} instead. Nothing was changed.",
             gpu.card.label(),
@@ -880,14 +1113,14 @@ pub async fn repair_status(
         ));
     }
 
-    let remaining = registry::query_value(runner, key, &manifest_path)
+    let still_present = vulkan_value_exists(runner, env, key, &manifest_path)
         .await
         .map_err(|e| {
             format!(
                 "Deleted '{manifest_path}' from {key}, but the entry could not be read back: {e}"
             )
         })?;
-    if remaining.is_some() {
+    if still_present {
         return Err(format!(
             "reg delete ran, but '{manifest_path}' is still present under {key}."
         ));
@@ -922,3 +1155,377 @@ pub async fn repair(
 #[cfg(test)]
 #[path = "vulkan_driver_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wow64_and_unicode_tests {
+    use super::*;
+    use crate::modules::opengl_driver::test_support as ogl;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::utils::system_info::DRIVE_FIXED;
+    use crate::utils::test_tmp::TempDir;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct VirtualFs {
+        files: HashMap<String, String>,
+    }
+
+    impl VirtualFs {
+        fn new() -> Self {
+            Self {
+                files: HashMap::new(),
+            }
+        }
+
+        fn add(&mut self, path: &str, contents: &str) {
+            self.files
+                .insert(canonical_compare_path(path), contents.to_string());
+        }
+    }
+
+    impl VulkanFs for VirtualFs {
+        fn check_file(&self, path: &Path) -> FileCheck {
+            if self
+                .files
+                .contains_key(&canonical_compare_path(&path.to_string_lossy()))
+            {
+                FileCheck::Present
+            } else {
+                FileCheck::Missing
+            }
+        }
+
+        fn read_to_string(&self, path: &Path) -> Result<String, String> {
+            self.files
+                .get(&canonical_compare_path(&path.to_string_lossy()))
+                .cloned()
+                .ok_or_else(|| format!("missing: {}", path.display()))
+        }
+    }
+
+    fn fixed_c_only() -> DriveTypeSource {
+        Arc::new(|letter| if letter == 'C' { DRIVE_FIXED } else { 1 })
+    }
+
+    fn env_with_fs(fs: VirtualFs) -> VulkanEnv {
+        VulkanEnv::custom(fixed_c_only(), PathBuf::from(r"C:\Windows"), Arc::new(fs))
+    }
+
+    #[test]
+    fn x86_wow64_redirects_system32_manifest_and_absolute_library_to_syswow64() {
+        let mut fs = VirtualFs::new();
+
+        // 1. 32-bit manifest registered under C:\Windows\System32\nv-vk32.json
+        //    whose real manifest and relative DLL live in C:\Windows\SysWOW64\.
+        fs.add(
+            r"C:\Windows\SysWOW64\nv-vk32.json",
+            r#"{"file_format_version":"1.0.0","ICD":{"library_path":".\\nvoglv32.dll"}}"#,
+        );
+        fs.add(r"C:\Windows\SysWOW64\nvoglv32.dll", "dll32");
+
+        // 2. 32-bit manifest outside System32 whose absolute library_path
+        //    points to C:\WINDOWS\system32\igvk32.dll while the real 32-bit DLL
+        //    lives in C:\Windows\SysWOW64\igvk32.dll.
+        fs.add(
+            r"C:\Drivers\Intel\igvk32.json",
+            r#"{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\WINDOWS\\system32\\igvk32.dll"}}"#,
+        );
+        fs.add(r"C:\Windows\SysWOW64\igvk32.dll", "dll32");
+
+        // 3. 32-bit manifest under System32\DriverStore (WOW64-exempt!) lives
+        //    literally in System32\DriverStore, NOT SysWOW64\DriverStore.
+        fs.add(
+            r"C:\Windows\System32\DriverStore\FileRepository\gpu.inf_amd64_1234\vk32.json",
+            r#"{"file_format_version":"1.0.0","ICD":{"library_path":".\\vk32.dll"}}"#,
+        );
+        fs.add(
+            r"C:\Windows\System32\DriverStore\FileRepository\gpu.inf_amd64_1234\vk32.dll",
+            "dll32",
+        );
+
+        // 4. 32-bit manifest in System32 whose file ONLY exists in native
+        //    System32 (missing in SysWOW64) -> genuinely broken for 32-bit apps.
+        fs.add(
+            r"C:\Windows\System32\only64.json",
+            r#"{"file_format_version":"1.0.0","ICD":{"library_path":".\\only64.dll"}}"#,
+        );
+
+        // 5. 32-bit manifest with absolute System32 library_path missing from
+        //    SysWOW64 (even though a 64-bit DLL exists in System32).
+        fs.add(
+            r"C:\Drivers\Broken32\vk.json",
+            r#"{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\Windows\\System32\\missing32.dll"}}"#,
+        );
+        fs.add(r"C:\Windows\System32\missing32.dll", "dll64");
+
+        let env = env_with_fs(fs);
+
+        // Healthy x86 entries via WOW64 redirection (no false positives)
+        assert_eq!(
+            check_icd_entry(&env, VulkanArch::X86, r"C:\Windows\System32\nv-vk32.json"),
+            None,
+            "x86 manifest in System32 redirected to SysWOW64 must be healthy"
+        );
+        assert_eq!(
+            check_icd_entry(&env, VulkanArch::X86, r"c:\WINDOWS\system32\nv-vk32.json"),
+            None,
+            "case-insensitive System32 path must redirect to SysWOW64"
+        );
+        assert_eq!(
+            check_icd_entry(&env, VulkanArch::X86, r"C:\Drivers\Intel\igvk32.json"),
+            None,
+            "x86 absolute library_path under System32 redirected to SysWOW64 must be healthy"
+        );
+        assert_eq!(
+            check_icd_entry(
+                &env,
+                VulkanArch::X86,
+                r"C:\Windows\System32\DriverStore\FileRepository\gpu.inf_amd64_1234\vk32.json"
+            ),
+            None,
+            "System32\\DriverStore is WOW64-exempt and must resolve literally"
+        );
+
+        // Missing from SysWOW64 -> broken for x86 (with SysWOW64 resolved_path)
+        assert_eq!(
+            check_icd_entry(&env, VulkanArch::X86, r"C:\Windows\System32\only64.json"),
+            Some(BrokenReason::ManifestMissing)
+        );
+        assert_eq!(
+            check_icd_entry(&env, VulkanArch::X86, r"C:\Drivers\Broken32\vk.json"),
+            Some(BrokenReason::LibraryMissing {
+                library_path_raw: r"C:\Windows\System32\missing32.dll".to_string(),
+                resolved_path: PathBuf::from(r"C:\Windows\SysWOW64\missing32.dll"),
+            })
+        );
+
+        // 64-bit entries must NEVER redirect System32 -> SysWOW64
+        assert_eq!(
+            check_icd_entry(&env, VulkanArch::X64, r"C:\Windows\System32\nv-vk32.json"),
+            Some(BrokenReason::ManifestMissing)
+        );
+    }
+
+    #[test]
+    fn active_gpu_ownership_matches_wow64_equivalent_system32_and_syswow64_paths() {
+        let gpu = ActiveGpuContext {
+            card: ogl::card(),
+            driver_key: ogl::KEY.to_string(),
+            provider: "AMD".to_string(),
+            driver_version: "1.0".to_string(),
+            inf_path: "oem.inf".to_string(),
+            vulkan_manifests: vec![canonical_compare_path(r"C:\Windows\SysWOW64\nv-vk32.json")],
+            driver_store_packages: Vec::new(),
+        };
+        let broken_sys32 = BrokenVulkanIcd {
+            arch: VulkanArch::X86,
+            manifest_path: r"C:\Windows\System32\nv-vk32.json".to_string(),
+            reason: BrokenReason::ManifestMissing,
+        };
+        assert!(
+            gpu.owns_broken_icd(&broken_sys32, Path::new(r"C:\Windows")),
+            "active GPU's SysWOW64 VulkanDriverNameWow must match x86 System32 entry"
+        );
+
+        let broken_x64 = BrokenVulkanIcd {
+            arch: VulkanArch::X64,
+            manifest_path: r"C:\Windows\System32\nv-vk32.json".to_string(),
+            reason: BrokenReason::ManifestMissing,
+        };
+        assert!(
+            !gpu.owns_broken_icd(&broken_x64, Path::new(r"C:\Windows")),
+            "64-bit System32 entry must not alias SysWOW64"
+        );
+    }
+
+    struct InMemoryVulkanReg {
+        values: Mutex<HashMap<String, Vec<RegValue>>>,
+    }
+
+    impl InMemoryVulkanReg {
+        fn new(key: &str, entries: Vec<RegValue>) -> Self {
+            let mut map = HashMap::new();
+            map.insert(key.to_ascii_lowercase(), entries);
+            Self {
+                values: Mutex::new(map),
+            }
+        }
+
+        fn remove(&self, key: &str, value_name: &str) {
+            if let Some(list) = self
+                .values
+                .lock()
+                .unwrap()
+                .get_mut(&key.to_ascii_lowercase())
+            {
+                list.retain(|v| v.name != value_name);
+            }
+        }
+    }
+
+    impl VulkanRegistry for InMemoryVulkanReg {
+        fn read_dword_values(&self, key_path: &str) -> Result<Vec<RegValue>, String> {
+            Ok(self
+                .values
+                .lock()
+                .unwrap()
+                .get(&key_path.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        fn value_exists(&self, key_path: &str, value_name: &str) -> Result<bool, String> {
+            Ok(self
+                .values
+                .lock()
+                .unwrap()
+                .get(&key_path.to_ascii_lowercase())
+                .is_some_and(|list| list.iter().any(|v| v.name == value_name)))
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winreg_helpers_preserve_non_oem_unicode_paths_in_isolated_temp_hive() {
+        let dir = TempDir::new("vulkan_unicode_hive");
+        let hive_path = dir.join("vulkan_test.dat");
+        let root = winreg::RegKey::load_app_key(&hive_path, false).expect("load temp app hive");
+        let (drivers_key, _) = root
+            .create_subkey(r"Khronos\Vulkan\Drivers")
+            .expect("create Drivers key");
+
+        let unicode_paths = [
+            r"C:\Users\Łukasz\Drivers\vk_pl.json",
+            r"C:\Драйверы\Вулкан\vk_ru.json",
+            r"C:\ドライバ\火山\vk_jp.json",
+        ];
+        for path in unicode_paths {
+            drivers_key
+                .set_value(path, &0u32)
+                .expect("write unicode DWORD");
+        }
+
+        let read = read_dword_values_in_key(&drivers_key);
+        let active = active_icd_paths(&read);
+        for path in unicode_paths {
+            assert!(
+                active.iter().any(|p| p == path),
+                "UTF-16 winreg read must preserve {path:?}; got {active:?}"
+            );
+            assert!(
+                value_exists_in_key(&drivers_key, VULKAN_DRIVERS_KEY_X64, path).unwrap(),
+                "value_exists_in_key must find {path:?}"
+            );
+        }
+
+        // Delete each Unicode value and verify exact UTF-16 read-back reports false.
+        for path in unicode_paths {
+            drivers_key
+                .delete_value(path)
+                .expect("delete unicode value");
+            assert!(
+                !value_exists_in_key(&drivers_key, VULKAN_DRIVERS_KEY_X64, path).unwrap(),
+                "value_exists_in_key must return false after deleting {path:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_uses_utf16_registry_readback_for_non_oem_unicode_paths() {
+        let unicode_paths = [
+            r"C:\Users\Łukasz\Drivers\vk_pl.json",
+            r"C:\Драйверы\Вулкан\vk_ru.json",
+            r"C:\ドライバ\火山\vk_jp.json",
+        ];
+
+        for unicode_path in unicode_paths {
+            // 1. Delete succeeds, but value actually REMAINS in the UTF-16
+            //    registry while a hypothetical `reg.exe query` would have
+            //    mangled the name and returned None. repair_status MUST catch
+            //    that the entry is still present and MUST NOT call reg.exe query.
+            let reg = Arc::new(InMemoryVulkanReg::new(
+                VULKAN_DRIVERS_KEY_X64,
+                vec![RegValue {
+                    name: unicode_path.to_string(),
+                    kind: "REG_DWORD".to_string(),
+                    data: "0x0".to_string(),
+                }],
+            ));
+            let env = env_with_fs(VirtualFs::new()).with_registry(reg.clone());
+            let mock = MockCommandRunner::new();
+            mock.set_devices(vec![ogl::card()]);
+            ogl::answer_for_the_key(&mock, &[]);
+            mock.add_response("reg.exe delete", CmdOutput::ok(""));
+
+            let id = orphan_issue_id(VulkanArch::X64, unicode_path);
+            let err = repair_status(&mock, &env, &id, None)
+                .await
+                .expect_err("must detect undeleted Unicode value via UTF-16 read-back");
+            assert!(err.contains("still present"), "{err}");
+            assert!(
+                !mock
+                    .executed()
+                    .iter()
+                    .any(|c| c.starts_with(&format!("reg.exe query {VULKAN_DRIVERS_KEY_X64}"))),
+                "must not fall back to OEM-mangling reg.exe query when UTF-16 registry is active: {:?}",
+                mock.executed()
+            );
+
+            // 2. Now actually remove the value from the UTF-16 registry when
+            //    reg delete runs -> repair succeeds cleanly.
+            struct RemovingRunner {
+                inner: MockCommandRunner,
+                reg: Arc<InMemoryVulkanReg>,
+                key: String,
+                value_name: String,
+            }
+
+            #[async_trait::async_trait]
+            impl CommandRunner for RemovingRunner {
+                async fn run(
+                    &self,
+                    program: &str,
+                    args: &[&str],
+                    timeout: Duration,
+                ) -> Result<CmdOutput, String> {
+                    if program == "reg.exe" && args.first() == Some(&"delete") {
+                        self.reg.remove(&self.key, &self.value_name);
+                    }
+                    self.inner.run(program, args, timeout).await
+                }
+
+                async fn run_streaming(
+                    &self,
+                    program: &str,
+                    args: &[&str],
+                    log_tx: Option<tokio::sync::mpsc::Sender<String>>,
+                    timeout: Duration,
+                ) -> Result<CmdOutput, String> {
+                    self.inner
+                        .run_streaming(program, args, log_tx, timeout)
+                        .await
+                }
+
+                async fn connected_devices(&self) -> Result<Vec<PnpDevice>, String> {
+                    self.inner.connected_devices().await
+                }
+            }
+
+            let inner = MockCommandRunner::new();
+            inner.set_devices(vec![ogl::card()]);
+            ogl::answer_for_the_key(&inner, &[]);
+            inner.add_response("reg.exe delete", CmdOutput::ok(""));
+            let runner = RemovingRunner {
+                inner,
+                reg: reg.clone(),
+                key: VULKAN_DRIVERS_KEY_X64.to_string(),
+                value_name: unicode_path.to_string(),
+            };
+
+            let res = repair_status(&runner, &env, &id, None)
+                .await
+                .expect("Unicode orphan repair should succeed");
+            assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+        }
+    }
+}
