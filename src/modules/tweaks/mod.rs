@@ -29,6 +29,7 @@ pub mod secure_boot_ca;
 pub mod service_chain;
 mod services;
 mod shell_tools;
+pub mod system_acls;
 mod tls;
 
 #[cfg(test)]
@@ -125,6 +126,11 @@ pub struct TweaksModule {
     /// subcommand). Enabled automatically for the production runner and kept
     /// `None` in `with_paths` unless a test installs a mock backend.
     direct_reg: Option<Arc<dyn registry::DirectRegistry>>,
+    /// Optional Win32 directory ACL inspector for critical system folders
+    /// (`C:\`, `Windows`, `System32`, `Program Files`, `ProgramData`). Enabled
+    /// automatically for the production runner and kept `None` in `with_paths`
+    /// unless a test injects a mock inspector.
+    acl_inspector: Option<Arc<dyn system_acls::AclInspector>>,
 }
 
 struct PolicyScanOutcome {
@@ -175,7 +181,9 @@ impl TweaksModule {
         )
         .with_user_policy_path(root.join(r"System32\GroupPolicy\User\Registry.pol"));
         if has_real_registry {
-            module.with_direct_registry(Arc::new(registry::Win32DirectRegistry))
+            module
+                .with_direct_registry(Arc::new(registry::Win32DirectRegistry))
+                .with_acl_inspector(Arc::new(system_acls::Win32AclInspector))
         } else {
             module
         }
@@ -205,6 +213,7 @@ impl TweaksModule {
             windows_root: crate::utils::cmd::windows_root(),
             not_checked: Default::default(),
             direct_reg: None,
+            acl_inspector: None,
         }
     }
 
@@ -212,6 +221,13 @@ impl TweaksModule {
     /// for `DisableRegistryTools` so checks and repairs bypass `reg.exe`.
     pub fn with_direct_registry(mut self, direct_reg: Arc<dyn registry::DirectRegistry>) -> Self {
         self.direct_reg = Some(direct_reg);
+        self
+    }
+
+    /// For tests (and production wiring): directory ACL inspector for critical
+    /// Windows system folders.
+    pub fn with_acl_inspector(mut self, acl_inspector: Arc<dyn system_acls::AclInspector>) -> Self {
+        self.acl_inspector = Some(acl_inspector);
         self
     }
 
@@ -2854,18 +2870,22 @@ impl DiagnosticModule for TweaksModule {
             .await,
         );
 
-        // 10. Security diagnostics (Firewall profiles/outbound, Secure Boot 2026 CA, HVCI blockers)
+        // 10. Security diagnostics (Firewall profiles/outbound, Secure Boot 2026 CA, HVCI blockers, critical folder ACLs)
         send_progress(
             &progress_tx,
             self.id(),
             95,
-            "Checking Windows Firewall, Secure Boot 2026 CA, and HVCI blockers...",
-            Some("Checking Defender Firewall profiles, Secure Boot CA rollover, and CodeIntegrity HVCI driver blocks"),
+            "Checking Windows Firewall, Secure Boot 2026 CA, HVCI blockers, and system folder permissions...",
+            Some("Checking Defender Firewall profiles, Secure Boot CA rollover, CodeIntegrity HVCI driver blocks, and critical folder ACLs"),
         )
         .await;
         issues.extend(firewall::scan(&*self.runner, &self.config, &self.not_checked).await);
         issues.extend(secure_boot_ca::scan(&*self.runner, &self.not_checked).await);
         issues.extend(hvci_blockers::scan(&*self.runner, &self.not_checked).await);
+        if let Some(inspector) = &self.acl_inspector {
+            issues
+                .extend(system_acls::scan(inspector, &self.windows_root, &self.not_checked).await);
+        }
 
         // 11. hosts
         send_progress(
@@ -3003,6 +3023,23 @@ impl DiagnosticModule for TweaksModule {
         }
         if firewall::is_firewall_issue(issue_id) {
             return firewall::fix(&*self.runner, &self.config, &self.backup_dir, issue_id).await;
+        }
+        if system_acls::handles_issue(issue_id) {
+            let Some(inspector) = &self.acl_inspector else {
+                return Err(
+                    "System folder ACL inspector is not configured for this tweaks module."
+                        .to_string(),
+                );
+            };
+            return system_acls::fix(
+                issue_id,
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.windows_root,
+                inspector,
+            )
+            .await;
         }
         Err(format!("Unknown tweaks issue id: {issue_id}"))
     }
