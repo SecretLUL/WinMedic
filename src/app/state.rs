@@ -387,7 +387,7 @@ pub struct App {
     /// Cancels whichever scan or repair run is currently active.
     pub(super) cancel_token: Option<CancellationToken>,
     pub(super) helper_sync: HelperSyncState,
-    pub(super) bg_tx: UnboundedSender<BackgroundEvent>,
+    pub(crate) bg_tx: UnboundedSender<BackgroundEvent>,
     pub(super) bg_rx: UnboundedReceiver<BackgroundEvent>,
 }
 
