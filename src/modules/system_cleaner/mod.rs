@@ -855,10 +855,11 @@ impl DiagnosticModule for SystemCleanerModule {
                 ),
                 "System & Cache Cleaner",
                 Severity::Info,
-                // Emptying the bin destroys user documents outright. The VSS
-                // checkpoint taken before a repair run does not restore user
-                // files, so there is no way back from this one.
-                RiskScore::High,
+                // Emptying the bin permanently deletes user files (no restore
+                // point recovers them), so it starts unselected as an opt-in
+                // cleanup without being labeled red High risk (no reboot or
+                // system change is involved, #396).
+                RiskScore::Medium,
                 "Your Recycle Bin holds deleted files on the local drives. Other accounts' Recycle Bins are left alone. WARNING: emptying it is permanent — not even the system restore point brings these files back.",
                 format!(
                     "Recycle Bin contents: {} across {} deleted items on the local drives",
@@ -872,7 +873,8 @@ impl DiagnosticModule for SystemCleanerModule {
                 ],
             )
             .with_reclaimable_bytes(recycle_stats.bytes)
-            .with_deletes_files(true);
+            .with_deletes_files(true)
+            .with_selected(false);
             issues.push(recycle_issue);
         }
 
