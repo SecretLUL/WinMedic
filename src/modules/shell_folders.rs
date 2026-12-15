@@ -23,7 +23,8 @@ use crate::engine::issue::{
     BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity,
 };
 use crate::modules::{
-    DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_fix_step, send_progress,
+    DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, Repaired, send_fix_step,
+    send_progress,
 };
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
@@ -609,7 +610,7 @@ impl ShellFoldersModule {
         &self,
         spec: ShellFolderSpec,
         progress_tx: Option<&Sender<FixProgress>>,
-    ) -> Result<String, String> {
+    ) -> Result<Repaired, String> {
         let Some(default_raw) = spec.canonical_default else {
             return Err(format!(
                 "'{}' has no safe canonical default to restore automatically.",
@@ -622,17 +623,17 @@ impl ShellFoldersModule {
             .iter()
             .find(|v| v.name.eq_ignore_ascii_case(spec.value_name))
         else {
-            return Ok(format!(
+            return Ok(Repaired::NothingToRemove(format!(
                 "'{}' ({}) is not present in User Shell Folders; nothing to change.",
                 spec.display_name, spec.value_name
-            ));
+            )));
         };
 
         if normalize_path_str(&current.data) == normalize_path_str(default_raw) {
-            return Ok(format!(
+            return Ok(Repaired::NothingToRemove(format!(
                 "'{}' already uses Windows' default path ({default_raw}); nothing was changed.",
                 spec.display_name
-            ));
+            )));
         }
 
         let Some(dead) = evaluate_shell_folder(
@@ -642,10 +643,10 @@ impl ShellFoldersModule {
             &*self.drive_type,
             &*self.path_probe,
         ) else {
-            return Ok(format!(
+            return Ok(Repaired::NothingToRemove(format!(
                 "'{}' no longer points to a missing local fixed-drive folder; nothing was changed.",
                 spec.display_name
-            ));
+            )));
         };
         match &dead.eligibility {
             RestoreEligibility::CanRestoreDefault(default_expanded) => {
@@ -738,7 +739,7 @@ impl ShellFoldersModule {
                 if v.kind.eq_ignore_ascii_case("REG_EXPAND_SZ")
                     && normalize_path_str(&v.data) == normalize_path_str(default_raw) =>
             {
-                Ok(format!(
+                Ok(Repaired::Changed(format!(
                     "Restored '{}' ({}) from '{}' to '{}' (REG_EXPAND_SZ verified). Sign out and back in or restart Windows so File Explorer applies the change.{}",
                     spec.display_name,
                     spec.value_name,
@@ -749,7 +750,7 @@ impl ShellFoldersModule {
                     } else {
                         ""
                     }
-                ))
+                )))
             }
             other => Err(format!(
                 "Verification failed: {USER_SHELL_FOLDERS_KEY}\\{} reads back as {} instead of '{}' (REG_EXPAND_SZ).",
@@ -865,6 +866,18 @@ impl DiagnosticModule for ShellFoldersModule {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
+        self.repair(issue_id, progress_tx)
+            .await
+            .map(|repaired| match repaired {
+                Repaired::Changed(msg) | Repaired::NothingToRemove(msg) => msg,
+            })
+    }
+
+    async fn repair(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<Repaired, String> {
         let Some(&spec) = spec_for_issue(issue_id) else {
             return Err(format!("Unknown issue ID: {issue_id}"));
         };
@@ -875,3 +888,189 @@ impl DiagnosticModule for ShellFoldersModule {
 #[cfg(test)]
 #[path = "shell_folders_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod noop_repair_tests {
+    use super::*;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::utils::system_info::DRIVE_FIXED;
+    use std::collections::{HashMap, HashSet};
+
+    fn fixed_c_and_d() -> DriveTypeSource {
+        Arc::new(|letter| match letter.to_ascii_uppercase() {
+            'C' | 'D' => DRIVE_FIXED,
+            _ => 1,
+        })
+    }
+
+    fn env_alice() -> EnvLookup {
+        let mut map = HashMap::new();
+        map.insert("userprofile".to_string(), r"C:\Users\Alice".to_string());
+        Arc::new(move |name| map.get(&name.to_ascii_lowercase()).cloned())
+    }
+
+    fn probe_existing(existing: &[&str]) -> PathProbe {
+        let ok_set: HashSet<String> = existing.iter().map(|s| normalize_path_str(s)).collect();
+        Arc::new(move |path| {
+            if ok_set.contains(&normalize_path_str(&path.to_string_lossy())) {
+                PathState::Exists
+            } else {
+                PathState::Missing
+            }
+        })
+    }
+
+    fn make_repairable_downloads_issue() -> Issue {
+        let spec = spec_for_issue("shell_folder_downloads").unwrap();
+        let dead = DeadShellFolder {
+            spec: *spec,
+            raw_value: r"D:\Old\Downloads".to_string(),
+            expanded_path: PathBuf::from(r"D:\Old\Downloads"),
+            can_restore_default: true,
+            eligibility: RestoreEligibility::CanRestoreDefault(PathBuf::from(
+                r"C:\Users\Alice\Downloads",
+            )),
+        };
+        let issue = dead_shell_folder_issue("shell_folders", &dead, false);
+        assert!(issue.requires_reboot);
+        issue
+    }
+
+    #[tokio::test]
+    async fn repair_noop_cases_return_nothing_to_remove_and_do_not_set_reboot_pending() {
+        let cfg = ModuleConfig {
+            auto_backup_registry: false,
+            ..ModuleConfig::default()
+        };
+
+        // 1. Registry value already restored to canonical default
+        let mock_default = Arc::new(MockCommandRunner::new());
+        mock_default.set_registry_string_values(
+            USER_SHELL_FOLDERS_KEY,
+            Ok(vec![RegValue {
+                name: "{374DE290-123F-4565-9164-39C4925E467B}".to_string(),
+                kind: "REG_EXPAND_SZ".to_string(),
+                data: r"%USERPROFILE%\Downloads".to_string(),
+            }]),
+        );
+        let mod_default = ShellFoldersModule::with_runner(cfg.clone(), mock_default.clone())
+            .with_drive_type(fixed_c_and_d())
+            .with_env_lookup(env_alice())
+            .with_path_probe(probe_existing(&[r"C:\Users\Alice\Downloads"]));
+
+        let res = mod_default
+            .repair("shell_folder_downloads", None)
+            .await
+            .expect("already-default repair succeeds");
+        assert!(
+            matches!(&res, Repaired::NothingToRemove(msg) if msg.contains("nothing was changed")),
+            "{res:?}"
+        );
+        let mut issue = make_repairable_downloads_issue();
+        issue.record_repair(&Ok(res));
+        assert!(issue.is_fixed);
+        assert!(
+            !issue.is_reboot_pending,
+            "no-op repair must not mark reboot pending"
+        );
+        assert!(issue.nothing_to_remove.is_some());
+        assert!(mock_default.executed().is_empty());
+
+        // fix() still returns the descriptive Ok(msg)
+        let fix_msg = mod_default
+            .fix("shell_folder_downloads", None)
+            .await
+            .expect("fix returns descriptive message");
+        assert!(fix_msg.contains("nothing was changed"), "{fix_msg}");
+
+        // 2. Redirected target folder now exists on disk (already healthy)
+        let mock_healthy = Arc::new(MockCommandRunner::new());
+        mock_healthy.set_registry_string_values(
+            USER_SHELL_FOLDERS_KEY,
+            Ok(vec![RegValue {
+                name: "{374DE290-123F-4565-9164-39C4925E467B}".to_string(),
+                kind: "REG_SZ".to_string(),
+                data: r"D:\Old\Downloads".to_string(),
+            }]),
+        );
+        let mod_healthy = ShellFoldersModule::with_runner(cfg.clone(), mock_healthy.clone())
+            .with_drive_type(fixed_c_and_d())
+            .with_env_lookup(env_alice())
+            .with_path_probe(probe_existing(&[
+                r"D:\Old\Downloads",
+                r"C:\Users\Alice\Downloads",
+            ]));
+
+        let res_healthy = mod_healthy
+            .repair("shell_folder_downloads", None)
+            .await
+            .expect("already-healthy repair succeeds");
+        assert!(
+            matches!(&res_healthy, Repaired::NothingToRemove(msg) if msg.contains("nothing was changed")),
+            "{res_healthy:?}"
+        );
+        let mut issue_healthy = make_repairable_downloads_issue();
+        issue_healthy.record_repair(&Ok(res_healthy));
+        assert!(issue_healthy.is_fixed);
+        assert!(!issue_healthy.is_reboot_pending);
+
+        // 3. Registry value absent
+        let mock_absent = Arc::new(MockCommandRunner::new());
+        mock_absent.set_registry_string_values(USER_SHELL_FOLDERS_KEY, Ok(Vec::new()));
+        let mod_absent = ShellFoldersModule::with_runner(cfg, mock_absent)
+            .with_drive_type(fixed_c_and_d())
+            .with_env_lookup(env_alice())
+            .with_path_probe(probe_existing(&[r"C:\Users\Alice\Downloads"]));
+
+        let res_absent = mod_absent
+            .repair("shell_folder_downloads", None)
+            .await
+            .expect("absent value repair succeeds");
+        assert!(
+            matches!(&res_absent, Repaired::NothingToRemove(msg) if msg.contains("nothing to change")),
+            "{res_absent:?}"
+        );
+        let mut issue_absent = make_repairable_downloads_issue();
+        issue_absent.record_repair(&Ok(res_absent));
+        assert!(issue_absent.is_fixed);
+        assert!(!issue_absent.is_reboot_pending);
+    }
+
+    #[tokio::test]
+    async fn repair_actual_change_returns_changed_and_sets_reboot_pending() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.set_registry_string_values(
+            USER_SHELL_FOLDERS_KEY,
+            Ok(vec![RegValue {
+                name: "{374DE290-123F-4565-9164-39C4925E467B}".to_string(),
+                kind: "REG_SZ".to_string(),
+                data: r"D:\Old\Downloads".to_string(),
+            }]),
+        );
+        mock.add_response("reg.exe add", CmdOutput::ok(""));
+        mock.add_response(
+            "reg.exe query",
+            CmdOutput::ok(
+                "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\r\n    {374DE290-123F-4565-9164-39C4925E467B}    REG_EXPAND_SZ    %USERPROFILE%\\Downloads\r\n",
+            ),
+        );
+        let cfg = ModuleConfig {
+            auto_backup_registry: false,
+            ..ModuleConfig::default()
+        };
+        let module = ShellFoldersModule::with_runner(cfg, mock)
+            .with_drive_type(fixed_c_and_d())
+            .with_env_lookup(env_alice())
+            .with_path_probe(probe_existing(&[r"C:\Users\Alice\Downloads"]));
+
+        let res = module
+            .repair("shell_folder_downloads", None)
+            .await
+            .expect("actual repair succeeds");
+        assert!(matches!(&res, Repaired::Changed(_)), "{res:?}");
+        let mut issue = make_repairable_downloads_issue();
+        issue.record_repair(&Ok(res));
+        assert!(!issue.is_fixed);
+        assert!(issue.is_reboot_pending);
+    }
+}
