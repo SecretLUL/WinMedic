@@ -398,7 +398,10 @@ pub enum BcdStoreDiscovery {
 
 fn drive_letter_of(path: &Path) -> Option<u8> {
     let raw = path.to_string_lossy();
-    let plain = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let plain = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(&raw);
     let bytes = plain.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         Some(bytes[0].to_ascii_uppercase())
@@ -407,15 +410,52 @@ fn drive_letter_of(path: &Path) -> Option<u8> {
     }
 }
 
+/// Resolve `path` on disk when possible so junctions, symlinks, relative paths,
+/// and device paths map to their real volume before drive comparison.
+///
+/// Only walks up to non-root existing ancestors when `path` already has an
+/// explicit drive letter (so a junction ancestor like `D:\mnt -> C:\` is
+/// caught even when a child file under it does not exist, whereas a bare
+/// mapped network drive root like `Z:\` for a non-existent sentinel path is
+/// not collapsed to `\\?\UNC\...`, and an un-anchored relative path like
+/// `\Windows.old` that does not exist still has no drive letter and fails
+/// closed).
+fn resolve_for_volume_check(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if drive_letter_of(path).is_some() {
+        let mut cur = path.parent();
+        while let Some(ancestor) = cur {
+            if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+                break;
+            }
+            if let Ok(canon) = std::fs::canonicalize(ancestor) {
+                return canon;
+            }
+            cur = ancestor.parent();
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Whether `candidate` shares the drive letter of the running host's
-/// `live_windows_root` (e.g. `C:\` when `live_windows_root` is `C:\Windows`).
+/// `live_windows_root` (e.g. `C:\` when `live_windows_root` is `C:\Windows`),
+/// or its volume identity cannot be determined safely.
+///
+/// Fails **closed**: returns `true` whenever either path resolves to no clear
+/// drive letter (relative paths, `\Windows.old`, UNC shares, volume GUID
+/// paths) so offline BCD inspection/mutation never touches the live host BCD
+/// store by mistake.
 pub fn is_on_live_system_volume(candidate: &Path, live_windows_root: &Path) -> bool {
+    let resolved_candidate = resolve_for_volume_check(candidate);
+    let resolved_live = resolve_for_volume_check(live_windows_root);
     match (
-        drive_letter_of(candidate),
-        drive_letter_of(live_windows_root),
+        drive_letter_of(&resolved_candidate),
+        drive_letter_of(&resolved_live),
     ) {
         (Some(a), Some(b)) => a == b,
-        _ => false,
+        _ => true,
     }
 }
 
@@ -462,6 +502,9 @@ pub fn discover_offline_bcd_store(
         for rel in [r"EFI\Microsoft\Boot\BCD", r"Boot\BCD"] {
             let candidate = root.join(rel);
             if candidate.is_file() {
+                if is_on_live_system_volume(&candidate, live_windows_root) {
+                    return BcdStoreDiscovery::SkippedLiveVolume(candidate);
+                }
                 return BcdStoreDiscovery::Found(candidate);
             }
         }
@@ -1433,5 +1476,138 @@ Pfad                    \\WINDOWS\\system32\\winload.efi\r\n";
         assert_eq!(hits[0].service_name, "BadBootDrv");
         assert_eq!(hits[0].file_name, "badboot.sys");
         assert_eq!(hits[0].modified, two_days_ago);
+    }
+
+    #[test]
+    fn live_volume_check_handles_device_paths_relative_paths_and_fails_closed() {
+        let live = Path::new(r"C:\Windows");
+
+        // Standard, verbatim, and device-namespace paths on the live volume.
+        assert!(is_on_live_system_volume(Path::new(r"C:\Windows.old"), live));
+        assert!(is_on_live_system_volume(
+            Path::new(r"\\?\C:\Windows.old"),
+            live
+        ));
+        assert!(is_on_live_system_volume(
+            Path::new(r"\\.\C:\Windows.old"),
+            live
+        ));
+        assert!(is_on_live_system_volume(
+            Path::new(r"\\.\c:\Boot\BCD"),
+            live
+        ));
+
+        // Relative, root-relative, UNC, and volume-GUID paths must fail closed.
+        assert!(is_on_live_system_volume(
+            Path::new(r"\WinMedicNonExistentWindowsOld"),
+            live
+        ));
+        assert!(is_on_live_system_volume(
+            Path::new(r".\WinMedicNonExistentWindowsOld"),
+            live
+        ));
+        assert!(is_on_live_system_volume(
+            Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Boot\BCD"),
+            live
+        ));
+        assert!(is_on_live_system_volume(
+            Path::new(r"\\server\share\Boot\BCD"),
+            live
+        ));
+        assert!(is_on_live_system_volume(
+            Path::new(r"D:\Boot\BCD"),
+            Path::new(r"\WinMedicNonExistentLiveWindows")
+        ));
+
+        // Distinct explicit drive letter is allowed.
+        assert!(!is_on_live_system_volume(
+            Path::new(r"Q:\WinMedicOfflineRoot"),
+            live
+        ));
+        assert!(!is_on_live_system_volume(
+            Path::new(r"\\?\Q:\WinMedicOfflineRoot\Boot\BCD"),
+            live
+        ));
+        assert!(!is_on_live_system_volume(
+            Path::new(r"\\.\Q:\WinMedicOfflineRoot\Boot\BCD"),
+            live
+        ));
+
+        // discover_offline_bcd_store must also fail closed on relative / device roots.
+        let device_target = OfflineTarget::from_parts(
+            PathBuf::from(r"\\.\C:\Windows.old"),
+            PathBuf::from(r"\\.\C:\"),
+            PathBuf::from(r"\\.\C:\"),
+        );
+        assert!(matches!(
+            discover_offline_bcd_store(&device_target, None, live),
+            BcdStoreDiscovery::SkippedLiveVolume(_)
+        ));
+
+        let root_rel_target = OfflineTarget::from_parts(
+            PathBuf::from(r"\Windows.old"),
+            PathBuf::from(r"\"),
+            PathBuf::from(r"\"),
+        );
+        assert!(matches!(
+            discover_offline_bcd_store(&root_rel_target, None, live),
+            BcdStoreDiscovery::SkippedLiveVolume(_)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bcd_discovery_follows_junction_and_blocks_live_volume_target() {
+        use crate::utils::test_tmp::TempDir;
+        use std::os::windows::process::CommandExt;
+
+        let dir = TempDir::new("offline_bcd_junction");
+        let real_root = dir.create_dir("real_root");
+        let bcd_dir = real_root.join("Boot");
+        std::fs::create_dir_all(&bcd_dir).unwrap();
+        let bcd_file = bcd_dir.join("BCD");
+        std::fs::write(&bcd_file, b"fake-bcd").unwrap();
+
+        let junction = dir.join("mnt_link");
+        let status =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&real_root)
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("mklink /J");
+        assert!(
+            status.status.success(),
+            "mklink /J failed: {:?}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let target = OfflineTarget::from_parts(
+            junction.join("Windows.old"),
+            junction.clone(),
+            junction.clone(),
+        );
+        // Live Windows root shares the temp directory's drive -> junction must
+        // resolve to the same volume and return SkippedLiveVolume.
+        let temp_drive_live = std::fs::canonicalize(&real_root).unwrap();
+        assert!(matches!(
+            discover_offline_bcd_store(&target, None, &temp_drive_live),
+            BcdStoreDiscovery::SkippedLiveVolume(_)
+        ));
+        assert!(matches!(
+            discover_offline_bcd_store(
+                &target,
+                Some(&junction.join(r"Boot\BCD")),
+                &temp_drive_live
+            ),
+            BcdStoreDiscovery::SkippedLiveVolume(_)
+        ));
+
+        // Against a different live drive sentinel, the junction resolves cleanly.
+        assert!(matches!(
+            discover_offline_bcd_store(&target, None, Path::new(r"Z:\WinMedicLiveTest")),
+            BcdStoreDiscovery::Found(_)
+        ));
     }
 }
