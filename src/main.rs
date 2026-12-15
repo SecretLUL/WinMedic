@@ -154,12 +154,15 @@ fn run(args: CliArgs) -> Result<u8, Box<dyn std::error::Error>> {
         if args.helper {
             utils::console::release_console_if_owned();
         }
-        let runtime = tokio::runtime::Runtime::new()?;
-        runtime.block_on(run_headless(args))
+        utils::cmd::block_on_bounded_shutdown(run_headless(args), HEADLESS_RUNTIME_SHUTDOWN_GRACE)?
     } else {
         run_gui()
     }
 }
+
+/// Grace period given to clean blocking tasks before detaching lingering ones
+/// when headless CLI execution exits.
+const HEADLESS_RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 // --------------------------------------------------------------------- GUI
 
