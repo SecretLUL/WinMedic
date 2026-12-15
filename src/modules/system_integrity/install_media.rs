@@ -41,19 +41,63 @@ pub fn source_missing(out: &CmdOutput) -> bool {
 /// first. Not every ISO there is a Windows one.
 const MAX_ISOS: usize = 3;
 
-/// The ISO files directly in `folder`, the newest first.
+/// Whether `folder` is a local drive-letter directory path (`<Drive>:\...`)
+/// with no control characters, UNC prefix, device prefix, or parent traversal.
+fn is_local_drive_dir(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    if s.chars().any(char::is_control) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// The local `.iso` files directly in `folder`, the newest first.
+///
+/// Rejects UNC / Folder-Redirection shares, symlinks/reparse points, and
+/// parent-traversal paths before touching the filesystem so elevated repairs
+/// never trigger outbound SMB/NTLM requests or mount remote ISOs.
 pub fn isos_in(folder: &Path) -> Vec<PathBuf> {
+    if !is_local_drive_dir(folder) {
+        return Vec::new();
+    }
+    let Ok(canon) = std::fs::canonicalize(folder) else {
+        return Vec::new();
+    };
+    let canon_str = canon.to_string_lossy();
+    let plain_canon = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
+    if !is_local_drive_dir(Path::new(plain_canon)) {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
     let mut isos: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+        .filter(|path| path.to_str().is_some_and(is_valid_iso_path))
+        .filter_map(|path| {
+            let meta = path.symlink_metadata().ok()?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return None;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return None;
+                }
+            }
+            Some((meta.modified().ok()?, path))
         })
-        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
         .collect();
     isos.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     isos.into_iter()
@@ -82,7 +126,14 @@ fn ps_list(isos: &[String]) -> String {
 ///
 /// `Get-WindowsImage` needs elevation, as every repair does.
 pub fn find_script(isos: &[PathBuf]) -> String {
-    let isos: Vec<String> = isos.iter().map(|p| p.display().to_string()).collect();
+    let isos: Vec<String> = isos
+        .iter()
+        .filter_map(|p| {
+            p.to_str()
+                .filter(|s| is_valid_iso_path(s))
+                .map(str::to_string)
+        })
+        .collect();
     format!(
         r#"$clean = {{ param($v) (([string]$v) -replace '[\r\n\t\x00-\x1F]', ' ').Trim() }}
 $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -117,7 +168,14 @@ foreach ($volume in Get-Volume) {{
 /// Prints `ATTACHED  <iso>` for each of `isos` that is mounted already, so
 /// the ones a search mounts can be told apart even when it never reports.
 pub fn attached_script(isos: &[PathBuf]) -> String {
-    let isos: Vec<String> = isos.iter().map(|p| p.display().to_string()).collect();
+    let isos: Vec<String> = isos
+        .iter()
+        .filter_map(|p| {
+            p.to_str()
+                .filter(|s| is_valid_iso_path(s))
+                .map(str::to_string)
+        })
+        .collect();
     format!(
         "foreach ($iso in {}) {{ if ((Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue).Attached) {{ \"ATTACHED`t$iso\" }} }}",
         ps_list(&isos)
@@ -165,7 +223,7 @@ pub fn is_valid_image_file(file: &str) -> bool {
 
 /// Whether `path` looks like a local `.iso` path (drive-letter anchored, no
 /// control characters, no parent traversal).
-fn is_valid_iso_path(path: &str) -> bool {
+pub(crate) fn is_valid_iso_path(path: &str) -> bool {
     if path.chars().any(char::is_control) {
         return false;
     }
@@ -603,5 +661,38 @@ mod tests {
         let new = folder.write_file("new.iso", b"");
         let isos = isos_in(folder.path());
         assert_eq!(isos, vec![new, old]);
+    }
+
+    #[test]
+    fn unc_and_traversal_paths_are_rejected_from_isos_in_and_scripts() {
+        for bad_dir in [
+            Path::new(r"\\fileserver\users\alice\Downloads"),
+            Path::new(r"\\?\UNC\fileserver\users\alice\Downloads"),
+            Path::new(r"C:\Users\alice\..\Downloads"),
+        ] {
+            assert!(
+                isos_in(bad_dir).is_empty(),
+                "must reject non-local/traversal dir: {}",
+                bad_dir.display()
+            );
+        }
+
+        let hostile = vec![
+            PathBuf::from(r"\\fileserver\users\alice\Downloads\win11.iso"),
+            PathBuf::from(r"\\?\UNC\fileserver\share\win11.iso"),
+            PathBuf::from(r"C:\Users\alice\..\win11.iso"),
+            PathBuf::from("C:\\Users\\alice\\bad\n.iso"),
+        ];
+        assert!(find_script(&hostile).contains("foreach ($iso in @())"));
+        assert!(attached_script(&hostile).contains("foreach ($iso in @())"));
+
+        let mut mixed = hostile;
+        mixed.push(PathBuf::from(r"C:\Users\alice\Downloads\local.iso"));
+        let find = find_script(&mixed);
+        assert!(find.contains(r"@('C:\Users\alice\Downloads\local.iso')"));
+        assert!(!find.contains("fileserver"));
+        let attached = attached_script(&mixed);
+        assert!(attached.contains(r"@('C:\Users\alice\Downloads\local.iso')"));
+        assert!(!attached.contains("fileserver"));
     }
 }

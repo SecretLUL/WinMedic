@@ -1731,3 +1731,41 @@ async fn dismount_now_completing_normally_disarms_drop() {
         mock.executed()
     );
 }
+
+#[tokio::test]
+async fn unc_redirected_downloads_folder_never_mounts_or_leaks_remote_iso() {
+    let mock = MockCommandRunner::new();
+    // Initial DISM /RestoreHealth fails with SOURCE_MISSING (0x800f0915).
+    mock.add_response(
+        "/RestoreHealth",
+        CmdOutput::with_output(0x800F_0915u32 as i32, "", "Error: 0x800f0915"),
+    );
+    // Media probe returns no local images.
+    mock.add_response(
+        "Get-WindowsImage",
+        CmdOutput::ok("WINDOWS\tProfessional\t26200\t25H2\r\n"),
+    );
+
+    let module = SystemIntegrityModule::with_runner(Arc::new(mock.clone()))
+        .with_downloads(Some(PathBuf::from(r"\\fileserver\users\alice\Downloads")));
+    let err = module.fix("sys_dism_corrupt", None).await.unwrap_err();
+    assert!(err.contains("0x800F0915"), "{err}");
+
+    let ran = mock.executed();
+    assert!(
+        !ran.iter().any(|cmd| cmd.contains("fileserver")),
+        "UNC Downloads path must never be passed to elevated PowerShell: {ran:?}"
+    );
+    assert!(
+        !ran.iter().any(|cmd| cmd.contains("ATTACHED")),
+        "attached_script must not run when no local ISOs exist: {ran:?}"
+    );
+    assert!(
+        ran.iter().any(|cmd| cmd.contains("foreach ($iso in @())")),
+        "find_script must receive an empty ISO list: {ran:?}"
+    );
+    assert!(
+        !ran.iter().any(|cmd| cmd.contains("Dismount-DiskImage")),
+        "no ISO was mounted so nothing should be dismounted or leaked: {ran:?}"
+    );
+}
