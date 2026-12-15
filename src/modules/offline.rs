@@ -2263,39 +2263,72 @@ fn prepare_offline_sfc_log(
     dir: &Path,
     require_admin_acl: bool,
 ) -> Result<OfflineSfcLogGuard, String> {
-    if require_admin_acl {
-        crate::utils::acl::create_admin_only_dir(dir).map_err(|e| {
-            format!(
-                "Could not create admin-only offline SFC log folder '{}': {e}",
-                dir.display()
-            )
-        })?;
-    } else {
-        std::fs::create_dir_all(dir).map_err(|e| {
-            format!(
-                "Could not create offline SFC log folder '{}': {e}",
-                dir.display()
-            )
-        })?;
+    // Reject any pre-existing junction/symlink anywhere on the ancestor chain
+    // BEFORE creating missing folders so we never create directories beneath a
+    // link.
+    if let Some(existing_ancestor) = dir.ancestors().find(|p| p.exists())
+        && !crate::utils::fs_stats::reached_without_link(existing_ancestor)
+    {
+        return Err(format!(
+            "Refusing to use offline SFC log folder '{}': '{}' is reached through a symlink or junction.",
+            dir.display(),
+            existing_ancestor.display()
+        ));
     }
 
     #[cfg(windows)]
     let (canonical_dir, parent_handle, dir_handle) = {
-        // When using the default `%ProgramData%\WinMedic\offline_sfc` tree,
-        // lock and verify `%ProgramData%\WinMedic` as well so it cannot be
-        // renamed or swapped either.
-        let winmedic_root = crate::safety::reg_backup::program_data().join("WinMedic");
-        let parent_handle =
-            if require_admin_acl && dir.parent().is_some_and(|p| p == winmedic_root.as_path()) {
-                Some(open_locked_sfc_log_dir(
-                    &winmedic_root,
-                    "offline SFC log parent",
-                    true,
-                )?)
-            } else {
-                None
-            };
+        // When admin ACL enforcement is enabled and `dir` sits beneath a
+        // non-root parent folder (such as `%ProgramData%\WinMedic\offline_sfc`),
+        // create, pin (without FILE_SHARE_DELETE), and ACL-verify that parent
+        // BEFORE creating `dir` so an unprivileged user who pre-created the
+        // parent cannot race a reparse swap or own the parent of `dir`.
+        let program_data = crate::safety::reg_backup::program_data();
+        let parent_handle = if require_admin_acl
+            && let Some(parent) = dir.parent()
+            && parent.parent().is_some()
+            && !parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&program_data.to_string_lossy())
+        {
+            crate::utils::acl::create_admin_only_dir(parent).map_err(|e| {
+                format!(
+                    "Could not create admin-only offline SFC log parent '{}': {e}",
+                    parent.display()
+                )
+            })?;
+            Some(open_locked_sfc_log_dir(
+                parent,
+                "offline SFC log parent",
+                true,
+            )?)
+        } else {
+            None
+        };
+
+        if require_admin_acl {
+            crate::utils::acl::create_admin_only_dir(dir).map_err(|e| {
+                format!(
+                    "Could not create admin-only offline SFC log folder '{}': {e}",
+                    dir.display()
+                )
+            })?;
+        } else {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                format!(
+                    "Could not create offline SFC log folder '{}': {e}",
+                    dir.display()
+                )
+            })?;
+        }
+
         let dir_handle = open_locked_sfc_log_dir(dir, "offline SFC log", require_admin_acl)?;
+        if !crate::utils::fs_stats::reached_without_link(dir) {
+            return Err(format!(
+                "Refusing to use offline SFC log folder '{}': an ancestor is a symlink or junction.",
+                dir.display()
+            ));
+        }
         let canonical = final_path_of_handle(&dir_handle).map_err(|e| {
             format!(
                 "Could not resolve canonical path of offline SFC log folder '{}': {e}",
@@ -2306,7 +2339,15 @@ fn prepare_offline_sfc_log(
     };
 
     #[cfg(not(windows))]
-    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical_dir = {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "Could not create offline SFC log folder '{}': {e}",
+                dir.display()
+            )
+        })?;
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    };
 
     // Reserve a fresh, unpredictable filename with `create_new(true)` (and
     // `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) so a pre-planted file or link
@@ -4232,18 +4273,24 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             "sfc.exe must never run when sfc_log_dir is a junction"
         );
 
-        // 2. When admin ACL enforcement is enabled, a user-owned temp dir is rejected.
+        // 2. When admin ACL enforcement is enabled, a user-owned parent dir is
+        // rejected BEFORE creating the child `offline_sfc` subdirectory.
+        let nested_child = real_target_dir.join("offline_sfc");
         let runner2 = Arc::new(OfflineSfcLogRunner {
             sfc_log_bytes: Vec::new(),
             executed: Mutex::new(Vec::new()),
         });
         let module2 = OfflineModule::with_runner(target, runner2.clone(), CancellationToken::new())
-            .with_sfc_log_dir(real_target_dir.clone())
+            .with_sfc_log_dir(nested_child.clone())
             .requiring_admin_sfc_log_dir(true);
         let err2 = module2.fix("offline_sfc_corrupt", None).await.unwrap_err();
         assert!(
             err2.contains("can modify it") || err2.contains("permissions"),
             "{err2}"
+        );
+        assert!(
+            !nested_child.exists(),
+            "child offline_sfc dir must not be created beneath a user-owned parent"
         );
         assert!(
             runner2.executed.lock().unwrap().is_empty(),
