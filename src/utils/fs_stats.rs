@@ -6,12 +6,53 @@
 //! subtrees abort the walk, and where the byte-to-megabyte rounding happens.
 //! One implementation, one set of answers.
 
+use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+thread_local! {
+    /// Active cancellation flag for a `measure_dirs` blocking walk on this thread.
+    static WALK_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+fn walk_cancelled() -> bool {
+    WALK_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+struct ScopedWalkCancel(Option<Arc<AtomicBool>>);
+
+impl ScopedWalkCancel {
+    fn enter(flag: Arc<AtomicBool>) -> Self {
+        let prev = WALK_CANCEL.with(|slot| slot.borrow_mut().replace(flag));
+        Self(prev)
+    }
+}
+
+impl Drop for ScopedWalkCancel {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        WALK_CANCEL.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 /// Format a byte count into a concise human-readable string (`B`, `KB`, `MB`,
 /// or `GB`) using binary (1024-based) units.
@@ -187,9 +228,15 @@ pub fn dir_stats_recursive(path: &Path) -> DirStats {
 
 /// The walk behind [`dir_stats_recursive`], for a folder that is no link.
 fn tree_stats(path: &Path) -> DirStats {
+    if walk_cancelled() {
+        return DirStats::default();
+    }
     let mut stats = DirStats::default();
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
+            if walk_cancelled() {
+                break;
+            }
             let p = entry.path();
             if let Ok(meta) = p.symlink_metadata() {
                 if meta.is_file() || meta.is_symlink() {
@@ -213,15 +260,22 @@ fn tree_stats(path: &Path) -> DirStats {
 /// hundreds of thousands of files. Run inline they would pin a Tokio worker,
 /// and having no await point they would make the calling task un-abortable:
 /// cancelling a scan (`JoinSet::shutdown`) would wait for the whole walk. The
-/// caller awaits the blocking task instead, which can be aborted; the walk runs
-/// to its end on its own thread.
+/// caller awaits the blocking task instead, and dropping this future signals
+/// the blocking thread to stop between directories and between entries of
+/// [`dir_stats_recursive`] so cancelled walks unwind promptly.
 pub async fn measure_dirs<F>(dirs: Vec<PathBuf>, measure: F) -> DirStats
 where
     F: Fn(&Path) -> DirStats + Send + 'static,
 {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     tokio::task::spawn_blocking(move || {
+        let _scope = ScopedWalkCancel::enter(Arc::clone(&cancelled));
         let mut total = DirStats::default();
         for dir in &dirs {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
             let stats = measure(dir);
             total.bytes = total.bytes.saturating_add(stats.bytes);
             total.files = total.files.saturating_add(stats.files);
@@ -382,5 +436,53 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
         assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GB");
+    }
+
+    #[tokio::test]
+    async fn dropping_measure_dirs_stops_remaining_directories_promptly() {
+        use std::sync::atomic::AtomicUsize;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_for_walk = Arc::clone(&started);
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release_for_walk = Arc::clone(&release);
+        let visited = Arc::new(AtomicUsize::new(0));
+        let visited_for_walk = Arc::clone(&visited);
+
+        let dirs = vec![
+            PathBuf::from("dir_1"),
+            PathBuf::from("dir_2"),
+            PathBuf::from("dir_3"),
+        ];
+        let handle = tokio::spawn(measure_dirs(dirs, move |_| {
+            let count = visited_for_walk.fetch_add(1, Ordering::SeqCst);
+            if count == 0 {
+                started_for_walk.notify_one();
+                let (lock, cvar) = &*release_for_walk;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = cvar.wait(ready).unwrap();
+                }
+            }
+            DirStats { bytes: 1, files: 1 }
+        }));
+
+        started.notified().await;
+        // Abort the future while directory 1 is still running; directories 2 & 3
+        // must not be entered once directory 1 returns.
+        handle.abort();
+        let _ = handle.await;
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            visited.load(Ordering::SeqCst),
+            1,
+            "cancelled measure_dirs must stop before starting subsequent directories"
+        );
     }
 }

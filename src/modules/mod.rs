@@ -280,16 +280,27 @@ pub fn console_lines(
     let issue_id = issue_id.to_string();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(100);
     tokio::spawn(async move {
-        while let Some(line) = rx.recv().await {
-            let _ = progress_tx
-                .send(FixProgress {
-                    issue_id: issue_id.clone(),
-                    step_description: String::new(),
-                    is_success: true,
-                    error: None,
-                    console_line: Some(line),
-                })
-                .await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = progress_tx.closed() => break,
+                maybe_line = rx.recv() => {
+                    let Some(line) = maybe_line else { break };
+                    if progress_tx
+                        .send(FixProgress {
+                            issue_id: issue_id.clone(),
+                            step_description: String::new(),
+                            is_success: true,
+                            error: None,
+                            console_line: Some(line),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
         }
     });
     Some(tx)
@@ -573,6 +584,24 @@ mod tests {
             !runner.executed().iter().any(|cmd| cmd.contains("export")),
             "auto_backup_registry = false must skip reg export in NetworkModule: {:?}",
             runner.executed()
+        );
+    }
+
+    #[tokio::test]
+    async fn console_lines_task_exits_when_progress_receiver_closes_even_if_log_tx_is_held() {
+        let (prog_tx, prog_rx) = tokio::sync::mpsc::channel::<FixProgress>(8);
+        let log_tx = console_lines("sys_dism_corrupt", Some(&prog_tx)).expect("log_tx created");
+
+        // Drop the downstream receiver while `log_tx` is still held (simulating
+        // a leaked pipe-reader thread). The forwarding task must exit promptly
+        // and close `log_tx` instead of leaking forever.
+        drop(prog_rx);
+        drop(prog_tx);
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), log_tx.closed()).await;
+        assert!(
+            closed.is_ok(),
+            "console_lines forwarding task should exit once progress_tx closes"
         );
     }
 }
