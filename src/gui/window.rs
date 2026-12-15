@@ -355,7 +355,12 @@ impl WindowLock {
             .or(self.applied.map(|(_, _, scale)| scale))
             .unwrap_or(1.0);
         let work_area = current.and_then(|c| c.work_area_physical);
-        let has_pending_restore = advanced && self.before_lock.is_some() && work_area.is_some();
+        // Only treat `before_lock` as a pending restore when `fits` is true:
+        // on small / high-DPI displays (`!fits`), the `!fits` branch returns
+        // before restoring `before_lock`, so omitting `fits &&` bypassed the
+        // cache guard and re-emitted `Maximized(true)` on every tick/event (#4).
+        let has_pending_restore =
+            fits && advanced && self.before_lock.is_some() && work_area.is_some();
         if self.applied == Some((advanced, fits, scale)) && !has_pending_restore {
             return Vec::new();
         }
@@ -363,6 +368,14 @@ impl WindowLock {
         self.applied = Some((advanced, fits, scale));
 
         if !fits {
+            // In Advanced mode on a small display, discard the startup
+            // `before_lock` once `!fits` is applied so the window does not
+            // unexpectedly snap back to stale coordinates if later dragged onto
+            // a larger display. Keep `before_lock` intact in Easy mode so
+            // closing in Easy mode still preserves the remembered geometry.
+            if advanced {
+                self.before_lock = None;
+            }
             let (wx, wy) = current.and_then(|c| c.monitor).unwrap_or(MIN_SIZE);
             let smallest = (
                 (wx - WINDOW_CHROME.0).clamp(320.0, MIN_SIZE.0),
@@ -1530,5 +1543,73 @@ mod tests {
             );
             let _ = std::fs::remove_dir(&link);
         }
+    }
+
+    #[test]
+    fn small_display_advanced_window_does_not_remaximize_on_subsequent_ticks() {
+        let saved = PersistedGeometry {
+            width: 1400.0,
+            height: 860.0,
+            x: Some(120),
+            y: Some(80),
+            maximized: false,
+        };
+        let mut lock = WindowLock::remembering(Some(saved));
+
+        // High-DPI laptop work area: 1366x728 at 150% -> ~910x485 logical (< 976x680).
+        let small_work_area = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 728,
+        };
+        let small_screen = |maximized: bool, size: (f32, f32)| {
+            Some(Geometry {
+                size,
+                position: Some((0, 0)),
+                maximized,
+                monitor: Some(small_work_area.logical_size(1.5)),
+                work_area_physical: Some(small_work_area),
+                scale: 1.5,
+            })
+        };
+
+        // 1. Initial apply maximizes once and clears stale startup `before_lock`.
+        let first = lock.commands(true, small_screen(false, MIN_SIZE));
+        assert!(first.contains(&WindowCommand::Maximized(true)), "{first:?}");
+        assert_eq!(lock.kept(), None);
+
+        // 2. Subsequent ticks — even after the user unmaximizes and resizes —
+        //    must emit NO commands instead of fighting the user on every tick (#4).
+        assert!(
+            lock.commands(true, small_screen(true, (910.0, 485.0)))
+                .is_empty()
+        );
+        assert!(
+            lock.commands(true, small_screen(false, (800.0, 460.0)))
+                .is_empty()
+        );
+        assert!(
+            lock.commands(true, small_screen(false, (800.0, 460.0)))
+                .is_empty()
+        );
+
+        // 3. Moving to a larger display later unlocks MinInnerSize without
+        //    snapping back to stale startup `before_lock` coordinates.
+        let moved_to_big = lock.commands(true, at(1100.0, 720.0));
+        assert_eq!(moved_to_big, vec![WindowCommand::MinInnerSize(MIN_SIZE)]);
+        assert!(lock.commands(true, at(1100.0, 720.0)).is_empty());
+
+        // 4. Easy mode on a small display still preserves remembered Advanced
+        //    geometry and also emits commands only once.
+        let mut easy_lock = WindowLock::remembering(Some(saved));
+        let easy_first = easy_lock.commands(false, small_screen(false, MIN_SIZE));
+        assert!(easy_first.contains(&WindowCommand::Maximized(true)));
+        assert_eq!(easy_lock.kept(), Some(saved));
+        assert!(
+            easy_lock
+                .commands(false, small_screen(false, (800.0, 460.0)))
+                .is_empty()
+        );
     }
 }
