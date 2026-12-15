@@ -614,7 +614,8 @@ async fn test_tier1_f09_recycle_bin_issue_metadata() {
         .expect("Recycle Bin finding must be raised above the reporting floor");
 
     assert_eq!(issue.severity, Severity::Info);
-    assert_eq!(issue.risk_score, RiskScore::High);
+    assert_eq!(issue.risk_score, RiskScore::Medium);
+    assert!(issue.deletes_files);
     assert!(
         !issue.is_selected,
         "Emptying the Recycle Bin is irreversible and must not be auto-selected"
