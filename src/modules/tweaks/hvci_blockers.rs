@@ -23,7 +23,7 @@ use crate::utils::cmd::{CommandRunner, ps_single_quoted};
 use crate::utils::event_xml::{self, EventRecord};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 pub const HVCI_BLOCKERS_ID: &str = "tweak_hvci_incompatible_drivers";
@@ -116,9 +116,12 @@ pub fn signature_type_label(sig_type: u32) -> &'static str {
     }
 }
 
-/// Normalize a raw `FileNameBuffer` value by stripping NUL bytes and whitespace.
+/// Normalize a raw `FileNameBuffer` or driver `PathName` value by stripping
+/// NUL bytes, whitespace, and surrounding double quotes.
 fn clean_event_path(raw: &str) -> String {
     raw.trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .trim_matches('"')
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
         .to_string()
 }
 
@@ -130,6 +133,18 @@ pub fn extract_driver_filename(path: &str) -> Option<String> {
     }
     let name = cleaned.rsplit(['\\', '/']).next()?.trim();
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Whether `path` refers to a driver whose exact filename matches
+/// `expected_filename` (case-insensitively), trimming quotes and requiring a
+/// path separator boundary so suffix-sharing names like `mouhid.sys` or
+/// `HDAudBus.sys` never match `hid.sys` or `bus.sys`.
+pub fn driver_path_matches_filename(path: &str, expected_filename: &str) -> bool {
+    let expected = clean_event_path(expected_filename);
+    if expected.is_empty() {
+        return false;
+    }
+    extract_driver_filename(path).is_some_and(|name| name.eq_ignore_ascii_case(&expected))
 }
 
 /// Whether `path` points to a kernel driver or driver package artifact
@@ -273,6 +288,10 @@ struct RawBlockEvent {
     signature_type: Option<u32>,
     verification_error: Option<u32>,
     not_valid_after: Option<String>,
+    /// True once at least one Event 3089 matched this block event via exact
+    /// `<Correlation ActivityID=...>` equality, preventing fallback heuristics
+    /// from polluting or overwriting its signature metadata.
+    exact_sig_matched: bool,
 }
 
 impl RawBlockEvent {
@@ -312,6 +331,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
 
     let mut block_events: Vec<RawBlockEvent> = Vec::new();
     let mut sig_events: Vec<SignatureInfo> = Vec::new();
+    let mut discarded_activity_ids: HashSet<String> = HashSet::new();
 
     for (idx, record) in records.iter().enumerate() {
         if !record
@@ -324,12 +344,21 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
         match record.event_id {
             3004 | 3033 => {
                 let Some(path) = non_empty_field(record, &["FileNameBuffer", "FileName"]) else {
+                    if let Some(aid) = activity_id {
+                        discarded_activity_ids.insert(aid.to_ascii_lowercase());
+                    }
                     continue;
                 };
                 if !is_driver_artifact_path(&path) {
+                    if let Some(aid) = activity_id {
+                        discarded_activity_ids.insert(aid.to_ascii_lowercase());
+                    }
                     continue;
                 }
                 let Some(filename) = extract_driver_filename(&path) else {
+                    if let Some(aid) = activity_id {
+                        discarded_activity_ids.insert(aid.to_ascii_lowercase());
+                    }
                     continue;
                 };
                 let filename_lower = filename.to_ascii_lowercase();
@@ -351,6 +380,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                     signature_type: parse_optional_u32(record.data("SignatureType")),
                     verification_error: parse_optional_u32(record.data("VerificationError")),
                     not_valid_after: non_empty_field(record, &["NotValidAfter"]),
+                    exact_sig_matched: false,
                 });
             }
             3089 => {
@@ -361,9 +391,26 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
     }
 
     // Correlate each 3089 signature event with its matching 3004/3033 driver event.
-    for sig in &sig_events {
-        let mut matched = false;
-        // 1. Exact ActivityID correlation.
+    // Pass 1: exact ActivityID correlation (and discard 3089 events known to belong
+    // to filtered-out non-driver .dll/.exe events so they can never pollute drivers).
+    let mut sig_handled = vec![false; sig_events.len()];
+    for (sig_idx, sig) in sig_events.iter().enumerate() {
+        if sig
+            .activity_id
+            .as_deref()
+            .is_some_and(|aid| discarded_activity_ids.contains(&aid.to_ascii_lowercase()))
+        {
+            sig_handled[sig_idx] = true;
+            continue;
+        }
+        if sig
+            .filename_lower
+            .as_deref()
+            .is_some_and(|f| !is_driver_artifact_path(f))
+        {
+            sig_handled[sig_idx] = true;
+            continue;
+        }
         if let Some(ref sig_aid) = sig.activity_id {
             for ev in &mut block_events {
                 if ev
@@ -372,17 +419,26 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                     .is_some_and(|aid| aid.eq_ignore_ascii_case(sig_aid))
                 {
                     ev.apply_signature(sig);
-                    matched = true;
+                    ev.exact_sig_matched = true;
+                    sig_handled[sig_idx] = true;
                 }
             }
         }
-        if matched {
+    }
+
+    // Pass 2: fallback filename / timestamp correlation for unmatched 3089 events.
+    // Never correlate two events carrying different non-empty ActivityIDs and never
+    // overwrite a driver event that already received an exact ActivityID match.
+    for (sig_idx, sig) in sig_events.iter().enumerate() {
+        if sig_handled[sig_idx] {
             continue;
         }
+        let mut matched = false;
         // 2. Direct filename correlation when 3089 carries FileNameBuffer/FileName.
         if let Some(ref sig_file) = sig.filename_lower {
             for ev in &mut block_events {
-                if ev.filename_lower == *sig_file {
+                let conflicting_aid = sig.activity_id.is_some() && ev.activity_id.is_some();
+                if !ev.exact_sig_matched && !conflicting_aid && ev.filename_lower == *sig_file {
                     ev.apply_signature(sig);
                     matched = true;
                 }
@@ -391,12 +447,20 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
         if matched {
             continue;
         }
-        // 3. Fallback: closest 3004/3033 driver event within +/- CORRELATION_WINDOW_SECS.
+        // 3. Fallback: closest 3004/3033 driver event within +/- CORRELATION_WINDOW_SECS,
+        // only when ActivityID is absent on the 3089 event or on the blocker event and
+        // the blocker has no exact ActivityID match yet.
         if let Some(sig_ts) = sig.logged {
             let best_idx = block_events
                 .iter()
                 .enumerate()
                 .filter_map(|(i, ev)| {
+                    if ev.exact_sig_matched {
+                        return None;
+                    }
+                    if sig.activity_id.is_some() && ev.activity_id.is_some() {
+                        return None;
+                    }
                     let delta = (ev.logged? - sig_ts).num_seconds().abs();
                     (delta <= CORRELATION_WINDOW_SECS).then_some((delta, i))
                 })
@@ -511,9 +575,16 @@ $pnpDrivers = @()
 try {{ $pnpDrivers = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop) }} catch {{}}
 $results = foreach ($t in $targets) {{
   $f = $t.file
-  $rawPath = $t.path
-  $lower = $f.ToLowerInvariant()
-  $svc = $sysDrivers | Where-Object {{ $_.PathName -and $_.PathName.ToLowerInvariant().EndsWith($lower) }} | Select-Object -First 1
+  $rawPath = $t.path.Trim().Trim('"').Trim()
+  $svc = $sysDrivers | Where-Object {{
+    if (-not $_.PathName) {{ return $false }}
+    $pn = $_.PathName.Trim().Trim('"').Trim()
+    if (-not $pn) {{ return $false }}
+    if ($pn -match '^\\\?\?\\(.+)$') {{ $pn = $Matches[1] }}
+    elseif ($pn -match '^\\SystemRoot\\(.+)$') {{ $pn = Join-Path $winDir $Matches[1] }}
+    $base = ($pn -split '[\\/]')[-1]
+    $base -and $base.Equals($f, [System.StringComparison]::OrdinalIgnoreCase)
+  }} | Select-Object -First 1
   $pnp = $null
   if ($f.EndsWith('.inf', [System.StringComparison]::OrdinalIgnoreCase)) {{
     $pnp = $pnpDrivers | Where-Object {{ $_.InfName -and $_.InfName.Equals($f, [System.StringComparison]::OrdinalIgnoreCase) }} | Select-Object -First 1
@@ -530,13 +601,15 @@ $results = foreach ($t in $targets) {{
   }} elseif ($rawPath -match '^\\Device\\[^\\]+\\Windows\\(.+)$') {{
     $resolved = Join-Path $winDir $Matches[1]
   }} elseif ($svc -and $svc.PathName) {{
-    $sp = $svc.PathName.Trim('"')
+    $sp = $svc.PathName.Trim().Trim('"').Trim()
     if ($sp -match '^[A-Za-z]:\\') {{
       $resolved = $sp
     }} elseif ($sp -match '^\\\?\?\\([A-Za-z]:\\.+)$') {{
       $resolved = $Matches[1]
     }} elseif ($sp -match '^\\SystemRoot\\(.+)$') {{
       $resolved = Join-Path $winDir $Matches[1]
+    }} elseif ($sp -match '^system32\\(.+)$') {{
+      $resolved = Join-Path $winDir $sp
     }}
   }} elseif (-not ($rawPath -match '[\\/]')) {{
     if ($f.EndsWith('.inf', [System.StringComparison]::OrdinalIgnoreCase)) {{
@@ -1185,5 +1258,269 @@ mod tests {
             "Enrichment must not run when no driver blockers exist: {:?}",
             mock.executed()
         );
+    }
+
+    #[test]
+    fn driver_path_matching_handles_quotes_and_rejects_suffix_collisions() {
+        assert_eq!(
+            extract_driver_filename(r#""C:\Windows\System32\drivers\hid.sys""#).as_deref(),
+            Some("hid.sys")
+        );
+        assert_eq!(
+            extract_driver_filename(r#""\??\C:\Program Files\Vendor\hid.sys""#).as_deref(),
+            Some("hid.sys")
+        );
+        assert!(driver_path_matches_filename(
+            r#""C:\Windows\System32\drivers\hid.sys""#,
+            "hid.sys"
+        ));
+        assert!(driver_path_matches_filename(
+            r"\SystemRoot\System32\drivers\HID.SYS",
+            "hid.sys"
+        ));
+        assert!(driver_path_matches_filename(
+            r#""\??\C:\Windows\System32\drivers\bus.sys""#,
+            "bus.sys"
+        ));
+        // Suffix collisions MUST NOT match.
+        assert!(!driver_path_matches_filename(
+            r"C:\Windows\System32\drivers\mouhid.sys",
+            "hid.sys"
+        ));
+        assert!(!driver_path_matches_filename(
+            r"C:\Windows\System32\drivers\kbdhid.sys",
+            "hid.sys"
+        ));
+        assert!(!driver_path_matches_filename(
+            r"C:\Windows\System32\drivers\HDAudBus.sys",
+            "bus.sys"
+        ));
+    }
+
+    #[tokio::test]
+    async fn enrichment_powershell_filter_matches_quoted_paths_and_rejects_suffix_collisions() {
+        // Run the exact PowerShell matching logic from `build_driver_enrichment_script`
+        // against pure in-memory mock driver objects (no WMI or filesystem side effects).
+        let script = r#"
+$winDir = 'C:\Windows'
+$sysDrivers = @(
+  [PSCustomObject]@{ Name = 'mouhid'; DisplayName = 'Mouse HID'; PathName = 'C:\Windows\System32\drivers\mouhid.sys' },
+  [PSCustomObject]@{ Name = 'kbdhid'; DisplayName = 'Keyboard HID'; PathName = 'C:\Windows\System32\drivers\kbdhid.sys' },
+  [PSCustomObject]@{ Name = 'HDAudBus'; DisplayName = 'HD Audio Bus'; PathName = 'C:\Windows\System32\drivers\HDAudBus.sys' },
+  [PSCustomObject]@{ Name = 'QuotedHid'; DisplayName = 'Quoted HID'; PathName = '"C:\Program Files\Vendor\hid.sys"' },
+  [PSCustomObject]@{ Name = 'NtPrefixDrv'; DisplayName = 'NT Prefix'; PathName = '"\??\C:\Drivers\ntdrv.sys"' }
+)
+$targets = @('hid.sys', 'bus.sys', 'ntdrv.sys')
+$out = foreach ($f in $targets) {
+  $svc = $sysDrivers | Where-Object {
+    if (-not $_.PathName) { return $false }
+    $pn = $_.PathName.Trim().Trim('"').Trim()
+    if (-not $pn) { return $false }
+    if ($pn -match '^\\\?\?\\(.+)$') { $pn = $Matches[1] }
+    elseif ($pn -match '^\\SystemRoot\\(.+)$') { $pn = Join-Path $winDir $Matches[1] }
+    $base = ($pn -split '[\\/]')[-1]
+    $base -and $base.Equals($f, [System.StringComparison]::OrdinalIgnoreCase)
+  } | Select-Object -First 1
+  [PSCustomObject]@{ file = $f; service = $(if ($svc) { $svc.Name } else { '' }) }
+}
+@($out) | ConvertTo-Json -Compress
+"#;
+        let runner = crate::utils::cmd::SystemCommandRunner::new();
+        let out = runner
+            .run_powershell(script, Duration::from_secs(15))
+            .await
+            .unwrap();
+        assert!(out.success, "stderr={}", out.stderr);
+        let parsed: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr[0]["file"], "hid.sys");
+        assert_eq!(arr[0]["service"], "QuotedHid");
+        assert_eq!(arr[1]["file"], "bus.sys");
+        assert_eq!(arr[1]["service"], "");
+        assert_eq!(arr[2]["file"], "ntdrv.sys");
+        assert_eq!(arr[2]["service"], "NtPrefixDrv");
+    }
+
+    #[test]
+    fn unrelated_dll_3089_events_never_pollute_kernel_drivers_via_timestamp_fallback() {
+        // 1. a.sys ({AAA}) without its own 3089 + overlay.dll 3033 & 3089 ({BBB}) 1s later:
+        //    {BBB} must never pollute a.sys.
+        let xml_no_own_sig = r#"
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3004</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
+    <Correlation ActivityID='{aaaaaaaa-1111-1111-1111-111111111111}'/>
+  </System>
+  <EventData>
+    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\a.sys</Data>
+    <Data Name='Status'>0xc0000428</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3033</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:01.000Z'/>
+    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
+  </System>
+  <EventData>
+    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\App\overlay.dll</Data>
+    <Data Name='Status'>0xc0000428</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:01.050Z'/>
+    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
+  </System>
+  <EventData>
+    <Data Name='PageHash'>false</Data>
+    <Data Name='VerificationError'>11</Data>
+    <Data Name='PublisherName'>Unrelated DLL Vendor</Data>
+    <Data Name='IssuerName'>Unrelated DLL CA</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:02.000Z'/>
+    <Correlation ActivityID='{cccccccc-3333-3333-3333-333333333333}'/>
+  </System>
+  <EventData>
+    <Data Name='PageHash'>false</Data>
+    <Data Name='VerificationError'>24</Data>
+    <Data Name='PublisherName'>Orphan Foreign Activity Vendor</Data>
+  </EventData>
+</Event>
+"#;
+        let drivers = parse_hvci_blockers_xml(xml_no_own_sig);
+        assert_eq!(drivers.len(), 1, "{drivers:?}");
+        assert_eq!(drivers[0].filename, "a.sys");
+        assert_eq!(drivers[0].vendor, None);
+        assert_eq!(drivers[0].issuer, None);
+        assert_eq!(drivers[0].page_hash, None);
+        assert_eq!(drivers[0].verification_error, None);
+
+        // 2. a.sys ({AAA}) WITH its own exact-ActivityID 3089 (PageHash=true, VerificationError=0),
+        //    plus an unattributed 3089 (no ActivityID, PageHash=false, VerificationError=99) appearing
+        //    BEFORE {AAA}'s 3089 and a {BBB} .dll 3089 -> exact match wins and is never overwritten.
+        let xml_with_own_sig = r#"
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.500Z'/>
+  </System>
+  <EventData>
+    <Data Name='PageHash'>false</Data>
+    <Data Name='VerificationError'>99</Data>
+    <Data Name='PublisherName'>Noisy Unattributed Vendor</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3004</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
+    <Correlation ActivityID='{aaaaaaaa-1111-1111-1111-111111111111}'/>
+  </System>
+  <EventData>
+    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\a.sys</Data>
+    <Data Name='Status'>0xc0000428</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.010Z'/>
+    <Correlation ActivityID='{aaaaaaaa-1111-1111-1111-111111111111}'/>
+  </System>
+  <EventData>
+    <Data Name='PageHash'>true</Data>
+    <Data Name='VerificationError'>0</Data>
+    <Data Name='PublisherName'>Real Driver Vendor</Data>
+    <Data Name='IssuerName'>Real Driver CA</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3033</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:01.000Z'/>
+    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
+  </System>
+  <EventData>
+    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\App\overlay.dll</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:01.010Z'/>
+    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
+  </System>
+  <EventData>
+    <Data Name='PageHash'>false</Data>
+    <Data Name='VerificationError'>11</Data>
+    <Data Name='PublisherName'>Unrelated DLL Vendor</Data>
+  </EventData>
+</Event>
+"#;
+        let drivers2 = parse_hvci_blockers_xml(xml_with_own_sig);
+        assert_eq!(drivers2.len(), 1, "{drivers2:?}");
+        assert_eq!(drivers2[0].vendor.as_deref(), Some("Real Driver Vendor"));
+        assert_eq!(drivers2[0].issuer.as_deref(), Some("Real Driver CA"));
+        assert_eq!(drivers2[0].page_hash, Some(true));
+        assert_eq!(drivers2[0].verification_error, Some(0));
+
+        // 3. Blocker WITHOUT ActivityID + discarded .dll 3033 & 3089 WITH {BBB} within 1s:
+        //    {BBB} is known to belong to the discarded .dll, so it must NOT pollute the driver.
+        let xml_discarded_aid = r#"
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3033</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
+  </System>
+  <EventData>
+    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\legacy.sys</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3033</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.500Z'/>
+    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
+  </System>
+  <EventData>
+    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\App\overlay.dll</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.600Z'/>
+    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
+  </System>
+  <EventData>
+    <Data Name='PageHash'>false</Data>
+    <Data Name='PublisherName'>Unrelated DLL Vendor</Data>
+  </EventData>
+</Event>
+"#;
+        let drivers3 = parse_hvci_blockers_xml(xml_discarded_aid);
+        assert_eq!(drivers3.len(), 1, "{drivers3:?}");
+        assert_eq!(drivers3[0].filename, "legacy.sys");
+        assert_eq!(drivers3[0].vendor, None);
+        assert_eq!(drivers3[0].page_hash, None);
     }
 }
