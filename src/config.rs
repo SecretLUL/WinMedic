@@ -586,9 +586,9 @@ impl AppConfig {
                 "Experimental preview builds that may be unfinished or unstable. Requires automatic update checks to be on. [Space/Enter] Toggle.",
             ),
             SettingId::TempCleanThresholdMb => (
-                "Temp file threshold",
+                "Cleanup / temp size threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
-                "Temp files are reported as an issue past this total size. [Enter] Custom value, [+/-] ±100 MB.",
+                "Temp files, caches, and logs are reported as an issue past this total size. [Enter] Custom value, [+/-] ±100 MB.",
             ),
             SettingId::MaxEventLogHours => (
                 "Event log analysis window",

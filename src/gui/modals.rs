@@ -311,7 +311,7 @@ mod tests {
         app.overlays.show_help = true;
         app.overlays.setting_input = Some(SettingInput {
             setting_id: SettingId::TempCleanThresholdMb,
-            setting_name: "Temp file threshold".to_string(),
+            setting_name: "Cleanup / temp size threshold".to_string(),
             unit: "MB".to_string(),
             min_value: 0,
             max_value: 1000,

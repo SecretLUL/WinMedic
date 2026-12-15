@@ -197,7 +197,7 @@ fn open_setting_input_opens_dialog_for_numeric_settings() {
     assert!(app.overlays.setting_input.is_some());
     let input = app.overlays.setting_input.as_ref().unwrap();
     assert_eq!(input.setting_id, SettingId::TempCleanThresholdMb);
-    assert_eq!(input.setting_name, "Temp file threshold");
+    assert_eq!(input.setting_name, "Cleanup / temp size threshold");
     assert_eq!(input.buffer, "500");
 
     app.select_setting(SettingId::MaxEventLogHours);
