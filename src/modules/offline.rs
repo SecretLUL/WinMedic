@@ -26,15 +26,15 @@ use crate::modules::system_integrity::{
     ComponentStoreHealth, cbs_unrepaired_corruption, last_sfc_run,
 };
 use crate::modules::{
-    DiagnosticModule, FixProgress, ModuleProgress, SERVICING_TIMEOUT, Unchecked, console_lines,
-    dism_finished, send_progress,
+    DiagnosticModule, FixProgress, ModuleProgress, Repaired, SERVICING_TIMEOUT, Unchecked,
+    console_lines, dism_finished, send_progress,
 };
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegKeyValues};
 use chrono::Local;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -54,52 +54,104 @@ static HIVE_MOUNT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// cleanup.
 static ACTIVE_LIVE_HIVES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Background `reg unload` tasks spawned by [`MountedHiveGuard::drop`] when a
-/// future is cancelled or unwound before explicit async unload completes.
-static PENDING_HIVE_UNLOADS: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Tracks background `reg unload` tasks spawned by [`MountedHiveGuard::drop`]
+/// when a future is cancelled or unwound before explicit async unload completes.
+///
+/// Uses an atomic in-flight counter plus [`tokio::sync::Notify`] instead of a
+/// drained `Vec<JoinHandle<()>>` so concurrent callers of
+/// [`flush_pending_unloads`] all wait until every in-flight unload finishes,
+/// newly dropped guards are counted before `tokio::spawn` executes, and a
+/// timed-out flush never loses track of still-running unloads.
+struct PendingHiveUnloads {
+    in_flight: AtomicUsize,
+    drained: tokio::sync::Notify,
+}
+
+impl PendingHiveUnloads {
+    const fn new() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            drained: tokio::sync::Notify::const_new(),
+        }
+    }
+
+    fn acquire(&self) -> PendingUnloadPermit {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        PendingUnloadPermit
+    }
+
+    async fn wait_all(&self) {
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            // Register as a waiter BEFORE checking `in_flight` so a concurrent
+            // `1 -> 0` transition + `notify_waiters()` cannot be missed.
+            notified.as_mut().enable();
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct PendingUnloadPermit;
+
+impl Drop for PendingUnloadPermit {
+    fn drop(&mut self) {
+        if PENDING_HIVE_UNLOADS
+            .in_flight
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            PENDING_HIVE_UNLOADS.drained.notify_waiters();
+        }
+    }
+}
+
+static PENDING_HIVE_UNLOADS: PendingHiveUnloads = PendingHiveUnloads::new();
 
 /// Wait up to `limit` for any `reg unload` tasks spawned by dropped
-/// [`MountedHiveGuard`] instances.
+/// [`MountedHiveGuard`] instances to complete.
+///
+/// Safe to call concurrently and after both offline scans and offline repairs.
+/// For live OS runs, follow with [`unload_all_live_hives_sync`] so any unload
+/// that timed out or failed asynchronously is still retried synchronously.
 pub async fn flush_pending_unloads(limit: Duration) {
-    let pending = PENDING_HIVE_UNLOADS
-        .lock()
-        .map(|mut pending| std::mem::take(&mut *pending))
-        .unwrap_or_default();
-    if pending.is_empty() {
+    if PENDING_HIVE_UNLOADS.in_flight.load(Ordering::Acquire) == 0 {
         return;
     }
-    let all = async {
-        for task in pending {
-            let _ = task.await;
-        }
-    };
-    let _ = tokio::time::timeout(limit, all).await;
+    let _ = tokio::time::timeout(limit, PENDING_HIVE_UNLOADS.wait_all()).await;
 }
 
 /// Synchronously unload any live offline hives still registered in this
 /// process. Safe no-op when no live hives are mounted (including all unit tests).
 pub fn unload_all_live_hives_sync() {
-    let keys = ACTIVE_LIVE_HIVES
-        .lock()
-        .map(|mut active| std::mem::take(&mut *active))
-        .unwrap_or_default();
+    let keys = {
+        let mut active = ACTIVE_LIVE_HIVES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *active)
+    };
     for key in keys {
         unload_live_key_sync(&key);
     }
 }
 
 fn register_live_hive(mount_key: &str) {
-    if let Ok(mut active) = ACTIVE_LIVE_HIVES.lock()
-        && !active.iter().any(|k| k == mount_key)
-    {
+    let mut active = ACTIVE_LIVE_HIVES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !active.iter().any(|k| k == mount_key) {
         active.push(mount_key.to_string());
     }
 }
 
 fn unregister_live_hive(mount_key: &str) {
-    if let Ok(mut active) = ACTIVE_LIVE_HIVES.lock() {
-        active.retain(|k| k != mount_key);
-    }
+    let mut active = ACTIVE_LIVE_HIVES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    active.retain(|k| k != mount_key);
 }
 
 fn unload_live_key_sync(mount_key: &str) {
@@ -455,16 +507,43 @@ impl MountedHiveGuard {
     /// the `.await` point so an abort mid-unload (e.g. `Ctrl+C` /
     /// `JoinSet::shutdown`) still runs [`Drop`] cleanup and leaves the key
     /// visible to [`unload_all_live_hives_sync`].
-    pub async fn unload(mut self) -> Result<(), String> {
+    pub async fn unload(self) -> Result<(), String> {
+        self.unload_inner(false).await
+    }
+
+    /// Explicitly unload after cancelling an in-flight child command on this
+    /// hive. On live OS runs, briefly retries if the just-terminated `reg.exe`
+    /// is still closing its handle to the hive.
+    async fn unload_after_cancel(self) -> Result<(), String> {
+        self.unload_inner(true).await
+    }
+
+    async fn unload_inner(mut self, retry_on_busy: bool) -> Result<(), String> {
         if !self.loaded {
             return Ok(());
         }
-        let result = self
-            .runner
-            .run("reg.exe", &["unload", &self.mount_key], REG_HIVE_TIMEOUT)
-            .await;
+        let max_attempts = if retry_on_busy && self.allow_sync_fallback {
+            4
+        } else {
+            1
+        };
+        let mut last_result = None;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(50 * (1 << (attempt - 1)))).await;
+            }
+            let result = self
+                .runner
+                .run("reg.exe", &["unload", &self.mount_key], REG_HIVE_TIMEOUT)
+                .await;
+            let succeeded = matches!(&result, Ok(out) if out.success);
+            last_result = Some(result);
+            if succeeded {
+                break;
+            }
+        }
         self.loaded = false;
-        let out = result?;
+        let out = last_result.expect("at least one unload attempt")?;
         if !out.success {
             let detail = out.stderr.trim();
             return Err(format!(
@@ -495,20 +574,29 @@ impl Drop for MountedHiveGuard {
         let allow_sync_fallback = self.allow_sync_fallback;
         let runner = self.runner.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let task = handle.spawn(async move {
-                if let Ok(out) = runner
-                    .run("reg.exe", &["unload", &mount_key], REG_HIVE_TIMEOUT)
-                    .await
-                    && out.success
-                    && allow_sync_fallback
-                {
-                    unregister_live_hive(&mount_key);
+            // Acquire the tracking permit BEFORE spawning so any concurrent
+            // `flush_pending_unloads` call immediately observes the in-flight
+            // unload without a spawn-vs-register race.
+            let permit = PENDING_HIVE_UNLOADS.acquire();
+            handle.spawn(async move {
+                let _permit = permit;
+                let max_attempts = if allow_sync_fallback { 4 } else { 1 };
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(50 * (1 << (attempt - 1)))).await;
+                    }
+                    if let Ok(out) = runner
+                        .run("reg.exe", &["unload", &mount_key], REG_HIVE_TIMEOUT)
+                        .await
+                        && out.success
+                    {
+                        if allow_sync_fallback {
+                            unregister_live_hive(&mount_key);
+                        }
+                        break;
+                    }
                 }
             });
-            if let Ok(mut pending) = PENDING_HIVE_UNLOADS.lock() {
-                pending.retain(|t| !t.is_finished());
-                pending.push(task);
-            }
         } else if allow_sync_fallback {
             unload_live_key_sync(&mount_key);
             unregister_live_hive(&mount_key);
@@ -1178,11 +1266,14 @@ impl OfflineModule {
             res = self.inspect_system_hive_mounted(&mount) => Some(res),
         };
 
-        if let Some(found) = inspect_res {
+        let unload_res = if let Some(found) = inspect_res {
             issues.extend(found);
-        }
+            guard.unload().await
+        } else {
+            guard.unload_after_cancel().await
+        };
 
-        if let Err(err) = guard.unload().await {
+        if let Err(err) = unload_res {
             self.not_checked.push(format!(
                 "Warning: offline SYSTEM hive unload reported an error ({err})."
             ));
@@ -1327,11 +1418,14 @@ impl OfflineModule {
             res = self.inspect_software_hive_mounted(&mount) => Some(res),
         };
 
-        if let Some(found) = inspect_res {
+        let unload_res = if let Some(found) = inspect_res {
             issues.extend(found);
-        }
+            guard.unload().await
+        } else {
+            guard.unload_after_cancel().await
+        };
 
-        if let Err(err) = guard.unload().await {
+        if let Err(err) = unload_res {
             self.not_checked.push(format!(
                 "Warning: offline SOFTWARE hive unload reported an error ({err})."
             ));
@@ -1694,26 +1788,87 @@ impl OfflineModule {
         default_value: &str,
         is_valid: fn(&str) -> bool,
     ) -> Result<String, String> {
+        let cancel = CancellationToken::new();
+        self.fix_offline_winlogon_cancellable(value_name, default_value, is_valid, &cancel)
+            .await
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "Offline Winlogon\\{value_name} repair was cancelled."
+                ))
+            })
+    }
+
+    /// Repair an offline `Winlogon` value while reacting cleanly to `cancel`
+    /// (and `self.cancel`).
+    ///
+    /// Keeps [`MountedHiveGuard`] outside the inner `tokio::select!` so
+    /// cancelling drops the in-flight `reg.exe` future FIRST and then awaits
+    /// `guard.unload_after_cancel().await` inline instead of relying on
+    /// `MountedHiveGuard::drop` racing a still-running `reg.exe`.
+    async fn fix_offline_winlogon_cancellable(
+        &self,
+        value_name: &str,
+        default_value: &str,
+        is_valid: fn(&str) -> bool,
+        cancel: &CancellationToken,
+    ) -> Option<Result<String, String>> {
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return None;
+        }
+
         let hive_path = self.target.software_hive();
-        let guard = self.mount_hive("SOFTWARE", &hive_path).await?;
+        let mounted = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            _ = self.cancel.cancelled() => None,
+            res = self.mount_hive("SOFTWARE", &hive_path) => Some(res),
+        };
+        let guard = match mounted {
+            None => {
+                // `self.mount_hive(...)` was dropped when `select!` exited, so
+                // any Drop-triggered `reg unload` is already registered in
+                // `PENDING_HIVE_UNLOADS`; wait for it before reporting cancel.
+                flush_pending_unloads(Duration::from_secs(5)).await;
+                return None;
+            }
+            Some(Ok(guard)) => guard,
+            Some(Err(err)) => return Some(Err(err)),
+        };
         let mount_key = guard.mount_key().to_string();
 
-        // Capture inner result without `?` so `guard.unload().await` ALWAYS
-        // runs on both Ok and Err paths (and `Drop` still catches panics/aborts).
-        let repair_res = self
-            .repair_mounted_winlogon_value(&mount_key, value_name, default_value, is_valid)
-            .await;
-        let unload_res = guard.unload().await;
+        // Capture inner result without `?` so explicit async unload ALWAYS
+        // runs on Ok, Err, and cancellation (and `Drop` still catches panics/aborts).
+        let repair_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            _ = self.cancel.cancelled() => None,
+            res = self.repair_mounted_winlogon_value(
+                &mount_key,
+                value_name,
+                default_value,
+                is_valid,
+                cancel,
+            ) => res,
+        };
 
-        match (repair_res, unload_res) {
-            (Ok(msg), Ok(())) => Ok(msg),
-            (Ok(msg), Err(uerr)) => Err(format!(
-                "{msg} However, unloading the offline SOFTWARE hive failed ({uerr})."
-            )),
-            (Err(rerr), Ok(())) => Err(rerr),
-            (Err(rerr), Err(uerr)) => Err(format!(
-                "{rerr} (additionally, unloading the offline SOFTWARE hive failed: {uerr})"
-            )),
+        match repair_res {
+            None => {
+                let _ = guard.unload_after_cancel().await;
+                None
+            }
+            Some(res) => {
+                let unload_res = guard.unload().await;
+                Some(match (res, unload_res) {
+                    (Ok(msg), Ok(())) => Ok(msg),
+                    (Ok(msg), Err(uerr)) => Err(format!(
+                        "{msg} However, unloading the offline SOFTWARE hive failed ({uerr})."
+                    )),
+                    (Err(rerr), Ok(())) => Err(rerr),
+                    (Err(rerr), Err(uerr)) => Err(format!(
+                        "{rerr} (additionally, unloading the offline SOFTWARE hive failed: {uerr})"
+                    )),
+                })
+            }
         }
     }
 
@@ -1723,16 +1878,23 @@ impl OfflineModule {
         value_name: &str,
         default_value: &str,
         is_valid: fn(&str) -> bool,
-    ) -> Result<String, String> {
+        cancel: &CancellationToken,
+    ) -> Option<Result<String, String>> {
         let winlogon_key = format!(r"{mount_key}\Microsoft\Windows NT\CurrentVersion\Winlogon");
-        let current = registry::query_value(&*self.runner, &winlogon_key, value_name).await?;
+        let current = match registry::query_value(&*self.runner, &winlogon_key, value_name).await {
+            Ok(val) => val,
+            Err(err) => return Some(Err(err)),
+        };
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return None;
+        }
         if let Some(ref val) = current
             && is_valid(&val.data)
         {
-            return Ok(format!(
+            return Some(Ok(format!(
                 "Offline Winlogon\\{value_name} is already valid ('{}') — nothing to change.",
                 val.data
-            ));
+            )));
         }
 
         // Export the mounted offline Winlogon key to a standalone `.reg` file in
@@ -1746,15 +1908,18 @@ impl OfflineModule {
                 Local::now().format("%Y%m%d_%H%M%S"),
                 value_name.to_ascii_lowercase()
             );
-            let (_folder, backup_path) = RegBackupManager::with_dir(self.backup_dir.clone())
+            let (_folder, backup_path) = match RegBackupManager::with_dir(self.backup_dir.clone())
                 .reserve_file_path(&stem, "reg")
-                .map_err(|e| {
-                    format!(
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return Some(Err(format!(
                         "Aborted: the registry backup folder for offline Winlogon\\{value_name} could not be prepared ({e}). Nothing was changed."
-                    )
-                })?;
+                    )));
+                }
+            };
             let backup_arg = strip_verbatim_prefix(&backup_path.to_string_lossy());
-            let export_out = self
+            let export_out = match self
                 .runner
                 .run(
                     "reg.exe",
@@ -1762,30 +1927,33 @@ impl OfflineModule {
                     Duration::from_secs(15),
                 )
                 .await
-                .map_err(|e| {
+            {
+                Ok(out) => out,
+                Err(e) => {
                     let _ = std::fs::remove_file(&backup_path);
-                    format!(
+                    return Some(Err(format!(
                         "Aborted: the registry backup of offline Winlogon\\{value_name} failed ({e}). Nothing was changed."
-                    )
-                })?;
+                    )));
+                }
+            };
             if !export_out.success {
                 let _ = std::fs::remove_file(&backup_path);
                 let detail = [export_out.stderr.trim(), export_out.stdout.trim()].join(" ");
-                return Err(format!(
+                return Some(Err(format!(
                     "Aborted: the registry backup of offline Winlogon\\{value_name} failed (exit code {:?}): {}. Nothing was changed.",
                     export_out.exit_code,
                     detail.trim()
-                ));
+                )));
             }
             let written_len = std::fs::metadata(&backup_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
             if written_len == 0 {
                 let _ = std::fs::remove_file(&backup_path);
-                return Err(format!(
+                return Some(Err(format!(
                     "Aborted: reg export of offline Winlogon\\{value_name} produced no backup file at {}. Nothing was changed.",
                     backup_path.display()
-                ));
+                )));
             }
             let hive_display = self.target.software_hive().display().to_string();
             let ramdisk_note = if is_winre_ramdisk_path(&backup_path) {
@@ -1803,7 +1971,11 @@ impl OfflineModule {
             String::new()
         };
 
-        let out = self
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return None;
+        }
+
+        let out = match self
             .runner
             .run(
                 "reg.exe",
@@ -1820,27 +1992,36 @@ impl OfflineModule {
                 ],
                 Duration::from_secs(10),
             )
-            .await?;
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => return Some(Err(err)),
+        };
         if !out.success {
             let detail = [out.stderr.trim(), out.stdout.trim()].join(" ");
-            return Err(format!(
+            return Some(Err(format!(
                 "Could not restore offline Winlogon\\{value_name} (exit code {:?}): {}",
                 out.exit_code,
                 detail.trim()
-            ));
+            )));
         }
 
-        match registry::query_value(&*self.runner, &winlogon_key, value_name).await? {
-            Some(after) if is_valid(&after.data) => Ok(format!(
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return None;
+        }
+
+        match registry::query_value(&*self.runner, &winlogon_key, value_name).await {
+            Ok(Some(after)) if is_valid(&after.data) => Some(Ok(format!(
                 "Restored offline Winlogon\\{value_name} to '{default_value}' and verified via read-back.{backup_note}"
-            )),
-            Some(after) => Err(format!(
+            ))),
+            Ok(Some(after)) => Some(Err(format!(
                 "reg add accepted the change, but offline Winlogon\\{value_name} still read back as '{}'.",
                 after.data
-            )),
-            None => Err(format!(
+            ))),
+            Ok(None) => Some(Err(format!(
                 "reg add accepted the change, but offline Winlogon\\{value_name} was missing on read-back."
-            )),
+            ))),
+            Err(err) => Some(Err(err)),
         }
     }
 }
@@ -2131,6 +2312,45 @@ impl DiagnosticModule for OfflineModule {
             other => Err(format!(
                 "Offline finding '{other}' is advisory only and cannot be repaired automatically."
             )),
+        }
+    }
+
+    async fn repair_cancellable(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+        cancel: CancellationToken,
+    ) -> Option<Result<Repaired, String>> {
+        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+            return None;
+        }
+        match issue_id {
+            OFFLINE_WINLOGON_SHELL_ID => self
+                .fix_offline_winlogon_cancellable(
+                    "Shell",
+                    DEFAULT_WINLOGON_SHELL,
+                    is_valid_winlogon_shell,
+                    &cancel,
+                )
+                .await
+                .map(|res| res.map(Repaired::Changed)),
+            OFFLINE_WINLOGON_USERINIT_ID => self
+                .fix_offline_winlogon_cancellable(
+                    "Userinit",
+                    DEFAULT_WINLOGON_USERINIT,
+                    is_valid_winlogon_userinit,
+                    &cancel,
+                )
+                .await
+                .map(|res| res.map(Repaired::Changed)),
+            _ => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    _ = self.cancel.cancelled() => None,
+                    res = self.repair(issue_id, progress_tx) => Some(res),
+                }
+            }
         }
     }
 }
@@ -4392,5 +4612,284 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         // 3. Reading a directory or reparse point through `read_verified_sfc_log` fails closed.
         let dir_err = read_verified_sfc_log(&real_target_dir, false).unwrap_err();
         assert!(!dir_err.is_empty());
+    }
+
+    /// Runner that records exact event ordering (including dropping an
+    /// in-flight `reg add` future vs running `reg unload`) to verify
+    /// `OfflineModule::repair_cancellable` stops `reg.exe` before awaiting
+    /// `guard.unload().await` inline.
+    struct OrderedCancelWinlogonRunner {
+        add_started: tokio::sync::Notify,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for OrderedCancelWinlogonRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            if program == "reg.exe" {
+                match args.first().copied() {
+                    Some("load") => {
+                        let key = args.get(1).copied().unwrap_or_default();
+                        self.events.lock().unwrap().push(format!("load:{key}"));
+                        return Ok(CmdOutput::ok(""));
+                    }
+                    Some("query") => {
+                        let key = args.get(1).copied().unwrap_or_default();
+                        let expanded = key.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
+                        self.events.lock().unwrap().push("query".to_string());
+                        return Ok(CmdOutput::ok(format!(
+                            "{expanded}\r\n    Shell    REG_SZ    cmd.exe\r\n"
+                        )));
+                    }
+                    Some("add") => {
+                        struct RecordDrop(Arc<Mutex<Vec<String>>>);
+                        impl Drop for RecordDrop {
+                            fn drop(&mut self) {
+                                self.0.lock().unwrap().push("add_dropped".to_string());
+                            }
+                        }
+                        self.events.lock().unwrap().push("add_started".to_string());
+                        let _on_drop = RecordDrop(self.events.clone());
+                        self.add_started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Some("unload") => {
+                        let key = args.get(1).copied().unwrap_or_default();
+                        self.events.lock().unwrap().push(format!("unload:{key}"));
+                        return Ok(CmdOutput::ok(""));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_cancellable_cancelling_winlogon_mid_write_unloads_inline_after_stopping_reg() {
+        let dir = TempDir::new("offline_repair_cancel_inline");
+        let win = create_fake_offline_windows(&dir);
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(OrderedCancelWinlogonRunner {
+            add_started: tokio::sync::Notify::new(),
+            events: events.clone(),
+        });
+        let module = OfflineModule::with_runner(target, runner.clone(), CancellationToken::new())
+            .backing_up_registry(false);
+
+        let cancel = CancellationToken::new();
+        let cancel_for_task = cancel.clone();
+        let task = tokio::spawn(async move {
+            module
+                .repair_cancellable(OFFLINE_WINLOGON_SHELL_ID, None, cancel_for_task)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), runner.add_started.notified())
+            .await
+            .expect("reg add should start promptly");
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("repair_cancellable should finish promptly after cancel")
+            .expect("repair task must not panic");
+        assert!(
+            outcome.is_none(),
+            "cancelled repair_cancellable must return None, got {outcome:?}"
+        );
+
+        // Without calling `flush_pending_unloads`, `guard.unload().await` must
+        // ALREADY have run inline strictly AFTER the in-flight `reg add` future
+        // was dropped.
+        let log = events.lock().unwrap().clone();
+        let drop_idx = log
+            .iter()
+            .position(|e| e == "add_dropped")
+            .expect("in-flight reg add future must be dropped on cancel");
+        let unload_idx = log
+            .iter()
+            .position(|e| e.starts_with("unload:"))
+            .expect("guard.unload().await must complete inline before returning None");
+        assert!(
+            drop_idx < unload_idx,
+            "reg add must be stopped before reg unload starts: {log:?}"
+        );
+        let load_key = log
+            .iter()
+            .find_map(|e| e.strip_prefix("load:"))
+            .expect("load event");
+        let unload_key = log
+            .iter()
+            .find_map(|e| e.strip_prefix("unload:"))
+            .expect("unload event");
+        assert_eq!(load_key, unload_key);
+    }
+
+    #[tokio::test]
+    async fn repair_cancellable_pre_cancelled_skips_mount_and_mid_load_cancel_flushes_unload() {
+        let dir = TempDir::new("offline_repair_cancel_load");
+        let win = create_fake_offline_windows(&dir);
+        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+
+        // 1. Pre-cancelled token returns None without mounting any hive.
+        let mock = Arc::new(MockCommandRunner::new());
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let pre_mod =
+            OfflineModule::with_runner(target.clone(), mock.clone(), CancellationToken::new());
+        let pre_res = pre_mod
+            .repair_cancellable(OFFLINE_WINLOGON_USERINIT_ID, None, pre_cancel)
+            .await;
+        assert!(pre_res.is_none());
+        assert!(
+            mock.executed().is_empty(),
+            "pre-cancelled repair must not mount SOFTWARE hive: {:?}",
+            mock.executed()
+        );
+
+        // 2. Cancelling mid-`reg load` flushes the Drop-queued unload before returning None.
+        let stall_runner = Arc::new(StallLoadRunner {
+            load_started: tokio::sync::Notify::new(),
+            loaded_keys: Mutex::new(Vec::new()),
+            unloaded_keys: Mutex::new(Vec::new()),
+        });
+        let mid_mod =
+            OfflineModule::with_runner(target, stall_runner.clone(), CancellationToken::new())
+                .backing_up_registry(false);
+        let cancel = CancellationToken::new();
+        let cancel_for_task = cancel.clone();
+        let task = tokio::spawn(async move {
+            mid_mod
+                .repair_cancellable(OFFLINE_WINLOGON_SHELL_ID, None, cancel_for_task)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), stall_runner.load_started.notified())
+            .await
+            .expect("reg load should start promptly");
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("repair_cancellable should return promptly after mid-load cancel")
+            .expect("task must not panic");
+        assert!(outcome.is_none());
+        let loaded = stall_runner.loaded_keys.lock().unwrap().clone();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            *stall_runner.unloaded_keys.lock().unwrap(),
+            loaded,
+            "mid-load cancel must flush Drop-queued reg unload before returning None"
+        );
+    }
+
+    struct GatedUnloadRunner {
+        unload_started: tokio::sync::Notify,
+        release_unload: tokio::sync::Notify,
+        unloaded_keys: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for GatedUnloadRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            if program == "reg.exe" && args.first() == Some(&"unload") {
+                let key = args.get(1).copied().unwrap_or_default().to_string();
+                let wait = self.release_unload.notified();
+                tokio::pin!(wait);
+                wait.as_mut().enable();
+                self.unload_started.notify_one();
+                wait.await;
+                self.unloaded_keys.lock().unwrap().push(key);
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_pending_unloads_waits_for_concurrent_callers_and_survives_timeout() {
+        let runner = Arc::new(GatedUnloadRunner {
+            unload_started: tokio::sync::Notify::new(),
+            release_unload: tokio::sync::Notify::new(),
+            unloaded_keys: Mutex::new(Vec::new()),
+        });
+
+        let mount_key = {
+            let guard = MountedHiveGuard::load(
+                runner.clone(),
+                "GATED_FLUSH",
+                Path::new(r"D:\Windows\System32\config\SOFTWARE"),
+                false,
+            )
+            .await
+            .expect("load succeeds");
+            guard.mount_key().to_string()
+            // Dropped here -> spawns gated background `reg unload`.
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), runner.unload_started.notified())
+            .await
+            .expect("background reg unload should start");
+
+        // 1. A short timeout must NOT lose track of the still-running unload.
+        flush_pending_unloads(Duration::from_millis(20)).await;
+        assert!(
+            runner.unloaded_keys.lock().unwrap().is_empty(),
+            "gated unload must still be running after short timeout"
+        );
+
+        // 2. Two concurrent callers must BOTH wait until the unload completes
+        //    (neither may steal pending handles from the other).
+        let f1 = tokio::spawn(flush_pending_unloads(Duration::from_secs(5)));
+        let f2 = tokio::spawn(flush_pending_unloads(Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!f1.is_finished(), "first flush must still wait");
+        assert!(!f2.is_finished(), "second concurrent flush must still wait");
+
+        runner.release_unload.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            f1.await.unwrap();
+            f2.await.unwrap();
+        })
+        .await
+        .expect("both concurrent flushes must finish once unload completes");
+
+        assert_eq!(
+            *runner.unloaded_keys.lock().unwrap(),
+            vec![mount_key],
+            "background unload must have completed before either flush returned"
+        );
     }
 }
