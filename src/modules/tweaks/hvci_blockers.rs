@@ -189,21 +189,41 @@ fn find_event_open(text: &str) -> Option<usize> {
     None
 }
 
+fn find_correlation_open(text: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find("<Correlation") {
+        let start = from + at;
+        match text[start + "<Correlation".len()..].chars().next() {
+            Some(' ' | '>' | '/' | '\t' | '\r' | '\n') => return Some(start),
+            _ => from = start + "<Correlation".len(),
+        }
+    }
+    None
+}
+
 fn extract_single_activity_id(event_xml: &str) -> Option<String> {
-    let corr_pos = event_xml.find("<Correlation")?;
+    let corr_pos = find_correlation_open(event_xml)?;
     let corr_slice = &event_xml[corr_pos..];
     let tag_end = corr_slice.find('>')?;
     let tag = &corr_slice[..tag_end];
     for quote in ['\'', '"'] {
         let needle = format!("ActivityID={quote}");
-        if let Some(at) = tag.find(&needle) {
-            let value = &tag[at + needle.len()..];
-            if let Some(end) = value.find(quote) {
-                let id = value[..end].trim();
-                if !id.is_empty() && !id.eq_ignore_ascii_case(ZERO_GUID) {
-                    return Some(id.to_string());
+        let mut from = 0;
+        while let Some(rel) = tag[from..].find(&needle) {
+            let at = from + rel;
+            let preceded_by_ws =
+                at > 0 && matches!(tag.as_bytes()[at - 1], b' ' | b'\t' | b'\r' | b'\n');
+            if preceded_by_ws {
+                let value = &tag[at + needle.len()..];
+                if let Some(end) = value.find(quote) {
+                    let id = value[..end].trim();
+                    if !id.is_empty() && !id.eq_ignore_ascii_case(ZERO_GUID) {
+                        return Some(id.to_string());
+                    }
                 }
+                break;
             }
+            from = at + needle.len();
         }
     }
     None
@@ -1509,5 +1529,102 @@ mod tests {
         assert_eq!(drivers3[0].filename, "legacy.sys");
         assert_eq!(drivers3[0].vendor, None);
         assert_eq!(drivers3[0].page_hash, None);
+    }
+
+    #[test]
+    fn extract_single_activity_id_ignores_related_activity_id_attribute() {
+        let rel = "{11111111-1111-1111-1111-111111111111}";
+        let real = "{22222222-2222-2222-2222-222222222222}";
+
+        // Only RelatedActivityID present (single or double quotes) -> None.
+        assert_eq!(
+            extract_single_activity_id(&format!(
+                "<Event><System><Correlation RelatedActivityID='{rel}'/></System></Event>"
+            )),
+            None
+        );
+        assert_eq!(
+            extract_single_activity_id(&format!(
+                r#"<Event><System><Correlation RelatedActivityID="{rel}"/></System></Event>"#
+            )),
+            None
+        );
+
+        // RelatedActivityID appears BEFORE ActivityID -> returns real ActivityID.
+        assert_eq!(
+            extract_single_activity_id(&format!(
+                "<Event><System><Correlation RelatedActivityID='{rel}' ActivityID='{real}'/></System></Event>"
+            ))
+            .as_deref(),
+            Some(real)
+        );
+        assert_eq!(
+            extract_single_activity_id(&format!(
+                "<Event><System><Correlation\n\tRelatedActivityID='{rel}'\n\tActivityID=\"{real}\"/></System></Event>"
+            ))
+            .as_deref(),
+            Some(real)
+        );
+
+        // ActivityID before RelatedActivityID -> returns real ActivityID.
+        assert_eq!(
+            extract_single_activity_id(&format!(
+                "<Event><System><Correlation ActivityID='{real}' RelatedActivityID='{rel}'/></System></Event>"
+            ))
+            .as_deref(),
+            Some(real)
+        );
+
+        // Zero ActivityID with non-zero RelatedActivityID -> None.
+        assert_eq!(
+            extract_single_activity_id(&format!(
+                "<Event><System><Correlation RelatedActivityID='{rel}' ActivityID='{ZERO_GUID}'/></System></Event>"
+            )),
+            None
+        );
+
+        // End-to-end XML correlation matches real ActivityID, never RelatedActivityID.
+        let xml = format!(
+            r#"
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3004</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
+    <Correlation RelatedActivityID='{rel}' ActivityID='{real}'/>
+  </System>
+  <EventData>
+    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\target.sys</Data>
+    <Data Name='Status'>0xc0000428</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.010Z'/>
+    <Correlation ActivityID='{rel}'/>
+  </System>
+  <EventData>
+    <Data Name='PublisherName'>Wrong Related Vendor</Data>
+  </EventData>
+</Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
+    <EventID>3089</EventID>
+    <TimeCreated SystemTime='2026-12-10T10:00:00.020Z'/>
+    <Correlation ActivityID='{real}'/>
+  </System>
+  <EventData>
+    <Data Name='PublisherName'>Real Activity Vendor</Data>
+  </EventData>
+</Event>
+"#
+        );
+        let drivers = parse_hvci_blockers_xml(&xml);
+        assert_eq!(drivers.len(), 1, "{drivers:?}");
+        assert_eq!(drivers[0].filename, "target.sys");
+        assert_eq!(drivers[0].vendor.as_deref(), Some("Real Activity Vendor"));
     }
 }

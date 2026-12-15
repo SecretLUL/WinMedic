@@ -3,7 +3,7 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegValue};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -54,7 +54,24 @@ fn issue_id(prefix: &str, name: &str) -> String {
 }
 
 pub use crate::utils::system_info::{DRIVE_FIXED, DriveTypeSource};
-pub(crate) use crate::utils::system_info::{is_gone, on_fixed_drive, real_drive_type};
+pub(crate) use crate::utils::system_info::{on_fixed_drive, real_drive_type};
+
+/// Whether Windows says no runnable file exists at `path`.
+///
+/// Confirmed missing paths (`ErrorKind::NotFound`) and confirmed directories
+/// (`meta.is_dir()`) count as absent because Windows `CreateProcessW` skips
+/// directories when probing unquoted space-delimited prefixes (for example
+/// `C:\Program Files` while resolving `C:\Program Files (x86)\OldApp\old.exe`).
+/// Any other metadata error (permission denied, locked BitLocker volume,
+/// damaged file system, invalid path syntax, or an App Execution Alias
+/// reparse point) fails closed (`false`) so working entries are never falsely
+/// deleted.
+fn is_executable_gone(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
 
 /// The file a Run value starts, if it names one by an absolute path on a
 /// fixed drive of this PC and that file is not there.
@@ -78,8 +95,10 @@ fn missing_target(value: &RegValue, drive_type: &dyn Fn(char) -> u32) -> Option<
         return None;
     }
     let candidates = program_candidates(&value.data);
-    let nothing_there =
-        !candidates.is_empty() && candidates.iter().all(|candidate| is_gone(candidate));
+    let nothing_there = !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|candidate| is_executable_gone(candidate));
     (path.is_absolute() && on_fixed_drive(&path, drive_type) && nothing_there).then_some(path)
 }
 

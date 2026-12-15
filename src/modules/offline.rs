@@ -135,8 +135,18 @@ impl OfflineTarget {
     /// Validate `windows_dir` on disk and derive `image_root` and `boot_dir`.
     ///
     /// Rejects missing directories, the currently running Windows directory,
-    /// and paths lacking `System32\config\SYSTEM` or `System32\config\SOFTWARE`.
+    /// non-`Windows` leaf folders (such as `Windows.old`, since `DISM /Image:<root>`
+    /// always targets `<root>\Windows`), paths whose derived image/boot root is
+    /// the live OS root, and paths lacking `System32\config\SYSTEM` or
+    /// `System32\config\SOFTWARE`.
     pub fn from_windows_dir(windows_dir: &Path) -> Result<Self, String> {
+        Self::from_windows_dir_against(windows_dir, &crate::utils::cmd::windows_root())
+    }
+
+    fn from_windows_dir_against(
+        windows_dir: &Path,
+        live_windows_dir: &Path,
+    ) -> Result<Self, String> {
         if windows_dir.as_os_str().is_empty() {
             return Err("Offline Windows directory path cannot be empty.".to_string());
         }
@@ -152,10 +162,41 @@ impl OfflineTarget {
                 windows_dir.display()
             )
         })?;
-        if is_live_windows_dir(&canonical) {
+        if is_live_windows_dir_against(&canonical, live_windows_dir) {
             return Err(format!(
                 "'{}' is the currently running Windows installation. Run WinMedic without --offline to diagnose the live OS.",
                 windows_dir.display()
+            ));
+        }
+
+        let cleaned = trim_trailing_separator(&canonical);
+        let leaf_is_windows = cleaned
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("windows"));
+        if !leaf_is_windows {
+            return Err(format!(
+                "'{}' must point to a 'Windows' directory (for example D:\\Windows); DISM /Image:<root> always targets <root>\\Windows, so folders such as Windows.old cannot be targeted safely.",
+                windows_dir.display()
+            ));
+        }
+
+        let root = cleaned
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && !format_root_arg(p).is_empty())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                format!(
+                    "Could not derive the volume root from '{}'. Pass the Windows folder (for example D:\\Windows).",
+                    windows_dir.display()
+                )
+            })?;
+
+        if is_live_os_root_against(&root, live_windows_dir) {
+            return Err(format!(
+                "'{}' derives image/boot root '{}', which is the currently running Windows installation's root. Target an offline volume instead.",
+                windows_dir.display(),
+                format_root_arg(&root)
             ));
         }
 
@@ -177,18 +218,6 @@ impl OfflineTarget {
                 ));
             }
         }
-
-        let cleaned = trim_trailing_separator(&canonical);
-        let root = cleaned
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty() && !format_root_arg(p).is_empty())
-            .map(Path::to_path_buf)
-            .ok_or_else(|| {
-                format!(
-                    "Could not derive the volume root from '{}'. Pass the Windows folder (for example D:\\Windows).",
-                    windows_dir.display()
-                )
-            })?;
 
         Ok(Self {
             windows_dir: cleaned,
@@ -296,15 +325,29 @@ fn format_root_arg(path: &Path) -> String {
     trimmed.to_string()
 }
 
-fn is_live_windows_dir(candidate: &Path) -> bool {
-    let live = crate::utils::cmd::windows_root();
-    let norm = |p: &Path| {
-        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        strip_verbatim_prefix(&resolved.to_string_lossy())
-            .trim_end_matches(['\\', '/'])
-            .to_ascii_lowercase()
+fn normalize_for_compare(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim_prefix(&resolved.to_string_lossy())
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn is_live_windows_dir_against(candidate: &Path, live_windows_dir: &Path) -> bool {
+    let a = normalize_for_compare(candidate);
+    let b = normalize_for_compare(live_windows_dir);
+    !a.is_empty() && a == b
+}
+
+fn is_live_os_root_against(candidate_root: &Path, live_windows_dir: &Path) -> bool {
+    let resolved_live =
+        std::fs::canonicalize(live_windows_dir).unwrap_or_else(|_| live_windows_dir.to_path_buf());
+    let cleaned_live = trim_trailing_separator(&resolved_live);
+    let Some(live_root) = cleaned_live.parent() else {
+        return false;
     };
-    norm(candidate) == norm(&live)
+    let a = normalize_for_compare(candidate_root);
+    let b = normalize_for_compare(live_root);
+    !a.is_empty() && a == b
 }
 
 /// RAII guard for a temporarily mounted offline registry hive
@@ -2517,7 +2560,7 @@ mod tests {
         let dir = TempDir::new("offline_target_bad");
         assert!(OfflineTarget::from_windows_dir(&dir.join("DoesNotExist")).is_err());
 
-        let incomplete = dir.create_dir("IncompleteWin");
+        let incomplete = dir.create_dir(r"incomplete\Windows");
         let err = OfflineTarget::from_windows_dir(&incomplete).unwrap_err();
         assert!(err.contains("System32\\config"), "{err}");
 
@@ -2525,6 +2568,55 @@ mod tests {
         let live = crate::utils::cmd::windows_root();
         let live_err = OfflineTarget::from_windows_dir(&live).unwrap_err();
         assert!(live_err.contains("currently running Windows"), "{live_err}");
+    }
+
+    #[test]
+    fn offline_target_rejects_non_windows_leaf_and_live_os_root() {
+        let dir = TempDir::new("offline_target_windows_old");
+
+        // Complete fake `Windows.old` tree with valid SYSTEM/SOFTWARE hives must
+        // still be rejected because DISM /Image:<root> targets <root>\Windows.
+        let win_old = dir.create_dir("Windows.old");
+        let old_cfg = dir.create_dir(r"Windows.old\System32\config");
+        std::fs::write(old_cfg.join("SYSTEM"), b"fake-system-hive").unwrap();
+        std::fs::write(old_cfg.join("SOFTWARE"), b"fake-software-hive").unwrap();
+        let err = OfflineTarget::from_windows_dir(&win_old).unwrap_err();
+        assert!(
+            err.contains("'Windows' directory") && err.contains("Windows.old"),
+            "{err}"
+        );
+
+        // Any other arbitrary leaf folder name is also rejected.
+        let custom = dir.create_dir("BackupOS");
+        let custom_cfg = dir.create_dir(r"BackupOS\System32\config");
+        std::fs::write(custom_cfg.join("SYSTEM"), b"fake-system-hive").unwrap();
+        std::fs::write(custom_cfg.join("SOFTWARE"), b"fake-software-hive").unwrap();
+        let custom_err = OfflineTarget::from_windows_dir(&custom).unwrap_err();
+        assert!(custom_err.contains("'Windows' directory"), "{custom_err}");
+
+        // Volume root without a `Windows` leaf folder is rejected.
+        let root_err = OfflineTarget::from_windows_dir(dir.path()).unwrap_err();
+        assert!(root_err.contains("'Windows' directory"), "{root_err}");
+
+        // Case-insensitive `WINDOWS` leaf folder succeeds when outside the live OS root.
+        let upper_dir = TempDir::new("offline_target_upper");
+        let upper_win = upper_dir.create_dir("WINDOWS");
+        let upper_cfg = upper_dir.create_dir(r"WINDOWS\System32\config");
+        std::fs::write(upper_cfg.join("SYSTEM"), b"fake-system-hive").unwrap();
+        std::fs::write(upper_cfg.join("SOFTWARE"), b"fake-software-hive").unwrap();
+        assert!(OfflineTarget::from_windows_dir(&upper_win).is_ok());
+
+        // A `Windows` folder whose parent matches the live OS root (e.g. a sibling
+        // `Windows` folder on the live system volume when live WINDIR is `C:\WinNT`)
+        // must be rejected so DISM / SFC / bcdedit cannot target the live root.
+        let sibling_win = create_fake_offline_windows(&dir);
+        let fake_live_windir = dir.join("WinNT");
+        let root_match_err =
+            OfflineTarget::from_windows_dir_against(&sibling_win, &fake_live_windir).unwrap_err();
+        assert!(
+            root_match_err.contains("currently running Windows installation's root"),
+            "{root_match_err}"
+        );
     }
 
     #[test]

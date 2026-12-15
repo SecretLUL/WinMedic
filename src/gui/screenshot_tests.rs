@@ -644,3 +644,39 @@ fn capture_first_start_and_update_settings_screenshots() {
         assert!(distinct_pixel_colors(&buf) >= 5);
     }
 }
+
+/// Focused visual capture for `ModuleDropdown` popup (scrollbar + keyboard
+/// scroll-into-view) in Dark and Light mode at minimum size (`960x640`).
+#[test]
+#[ignore = "on-demand off-screen PNG screenshot capture"]
+fn capture_module_dropdown_screenshots() {
+    let out_dir = std::env::var("WINMEDIC_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("winmedic_module_dropdown_screenshots"));
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+    for (tag, theme) in [
+        ("dark", ThemePreference::Dark),
+        ("light", ThemePreference::Light),
+    ] {
+        let app = rich_advanced_findings_app(theme);
+        let h = GuiHarness::sized(app, 960, 640);
+        h.render();
+
+        // Focus search box -> Tab 4x to ModuleDropdown -> DownArrow opens popup at top.
+        h.dispatch_text("/");
+        for _ in 0..4 {
+            h.dispatch_key(SlintKey::Tab);
+        }
+        h.dispatch_key(SlintKey::DownArrow);
+        let top_buf = h.save_png(&out_dir.join(format!("module_dropdown_top_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&top_buf) >= 5);
+
+        // End jumps to the bottom option and scrolls the viewport & scrollbar thumb to bottom.
+        h.dispatch_key(SlintKey::End);
+        let bottom_buf =
+            h.save_png(&out_dir.join(format!("module_dropdown_scrolled_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&bottom_buf) >= 5);
+        assert_ne!(top_buf, bottom_buf);
+    }
+}

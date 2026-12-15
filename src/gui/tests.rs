@@ -50,7 +50,7 @@ struct OffscreenTestPlatform {
 
 impl Platform for OffscreenTestPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         window.set_size(PhysicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         LAST_SOFTWARE_WINDOW.with(|slot| {
             *slot.borrow_mut() = Some(Rc::clone(&window));
@@ -3800,4 +3800,109 @@ fn findings_splitter_drag_tracks_pointer_without_oscillating() {
             position: slint::LogicalPosition::new(x0 - 20.0, drag_y),
             button: slint::platform::PointerEventButton::Left,
         });
+}
+
+#[test]
+fn module_dropdown_keyboard_navigation_scrolls_into_view_and_selects_bottom_items() {
+    let mut app = fresh_app();
+    app.config.advanced_mode = true;
+    app.config.theme = ThemePreference::Dark;
+    app.scan.duration = Some(Duration::from_secs(15));
+    app.issues
+        .push(issue("n1", "DNS cache issue", Severity::Warning));
+    app.issues.push(issue("n2", "Second issue", Severity::Info));
+
+    let module_ids: Vec<String> = app
+        .module_statuses
+        .iter()
+        .map(|(id, ..)| id.clone())
+        .collect();
+    assert!(
+        module_ids.len() >= 10,
+        "expected >8 modules so ModuleDropdown overflows and scrolls (got {})",
+        module_ids.len()
+    );
+    let last_idx = module_ids.len() - 1;
+    let last_id = module_ids[last_idx].clone();
+    let prev_id = module_ids[last_idx - 1].clone();
+    let page_down_id = module_ids[7].clone(); // option index 8 (page-step = 8 -> module index 7)
+
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    h.render();
+
+    // Focus search box ('/'), then Tab across Critical, Warning, Info pills to ModuleDropdown.
+    h.dispatch_text("/");
+    assert!(h.window.get_text_input_focused());
+    for _ in 0..4 {
+        h.dispatch_key(SlintKey::Tab);
+    }
+
+    // Open dropdown at top (selected-index == 0).
+    h.dispatch_key(SlintKey::DownArrow);
+    let frame_top = h.render();
+
+    // End jumps to the last module option and scrolls the viewport down.
+    h.dispatch_key(SlintKey::End);
+    let frame_end = h.render();
+    assert_ne!(
+        frame_top, frame_end,
+        "pressing End in ModuleDropdown must visually scroll the popup list"
+    );
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(
+        h.app().module_filter.as_deref(),
+        Some(last_id.as_str()),
+        "Return after End must select the last module"
+    );
+
+    // Reopening while a bottom item (> 7) is selected must scroll it into view immediately.
+    h.dispatch_key(SlintKey::DownArrow);
+    let frame_reopen_bottom = h.render();
+    assert_ne!(
+        frame_top, frame_reopen_bottom,
+        "reopening ModuleDropdown with a bottom selection must scroll it into view"
+    );
+
+    // UpArrow from the last item moves to the penultimate module and selects it cleanly.
+    h.dispatch_key(SlintKey::UpArrow);
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(
+        h.app().module_filter.as_deref(),
+        Some(prev_id.as_str()),
+        "UpArrow from bottom selection must highlight the preceding module"
+    );
+
+    // Home returns to index 0 ("All modules").
+    h.dispatch_key(SlintKey::DownArrow);
+    h.dispatch_key(SlintKey::Home);
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(
+        h.app().module_filter,
+        None,
+        "Home + Return must reset filter back to All modules"
+    );
+
+    // PageDown scrolls into the previously clipped second page; PageUp returns to top.
+    h.dispatch_key(SlintKey::DownArrow);
+    h.dispatch_key(SlintKey::PageDown);
+    let frame_pagedown = h.render();
+    assert_ne!(
+        frame_top, frame_pagedown,
+        "PageDown must scroll the popup viewport"
+    );
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(
+        h.app().module_filter.as_deref(),
+        Some(page_down_id.as_str()),
+        "PageDown from index 0 must reach index 8 (8th module)"
+    );
+
+    h.dispatch_key(SlintKey::DownArrow);
+    h.dispatch_key(SlintKey::PageUp);
+    h.dispatch_key(SlintKey::Return);
+    assert_eq!(
+        h.app().module_filter,
+        None,
+        "PageUp from index 8 must return to All modules"
+    );
 }

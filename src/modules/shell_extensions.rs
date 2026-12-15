@@ -326,51 +326,177 @@ fn expand_variables(path: &str) -> Option<String> {
     Some(out)
 }
 
+/// Strip Windows verbatim/device prefixes (`\\?\UNC\`, `\\?\X:\`, `\\.\X:\`)
+/// so COM registrations such as `\\?\C:\...\ShellExt.dll` normalize to regular
+/// paths instead of triggering `?`-mangled matching.
+fn strip_verbatim_prefix(raw: &str) -> String {
+    if let Some(prefix) = raw.get(..8)
+        && prefix.eq_ignore_ascii_case(r"\\?\UNC\")
+    {
+        return format!(r"\\{}", &raw[8..]);
+    }
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn normalize_module_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    strip_verbatim_prefix(trimmed).replace('/', "\\")
+}
+
+fn segment_matches_mangled(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let mut chars_a = a.chars();
+    let mut chars_b = b.chars();
+    loop {
+        match (chars_a.next(), chars_b.next()) {
+            (None, None) => return true,
+            (Some(ca), Some(cb)) => {
+                let matched = if ca == '?' && cb == '?' {
+                    true
+                } else if ca == '?' {
+                    // Windows code pages preserve 7-bit ASCII verbatim; `?`
+                    // only stands in for an unmappable non-ASCII character.
+                    !cb.is_ascii()
+                } else if cb == '?' {
+                    !ca.is_ascii()
+                } else {
+                    ca.to_lowercase().eq(cb.to_lowercase())
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Bounded segment-wise wildcard match for paths where console/code-page
+/// conversion replaced unmappable non-ASCII characters with `?`.
+///
+/// Never degrades to bare-filename matching: both paths must be rooted drive
+/// paths on the same drive with identical directory depth, every non-`?`
+/// character must match, and `?` only matches a single non-ASCII character
+/// within the same path segment.
+fn matches_mangled_path(a: &str, b: &str) -> bool {
+    if a.starts_with(r"\\?\")
+        || a.starts_with(r"\\.\")
+        || b.starts_with(r"\\?\")
+        || b.starts_with(r"\\.\")
+    {
+        return false;
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let rooted =
+        |bytes: &[u8]| bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
+    if !rooted(ab) || !rooted(bb) || !ab[0].eq_ignore_ascii_case(&bb[0]) {
+        return false;
+    }
+    let segs_a: Vec<&str> = a.split('\\').collect();
+    let segs_b: Vec<&str> = b.split('\\').collect();
+    if segs_a.len() != segs_b.len() || segs_a.len() < 2 {
+        return false;
+    }
+    if segs_a.last().is_some_and(|s| s.chars().all(|c| c == '?'))
+        || segs_b.last().is_some_and(|s| s.chars().all(|c| c == '?'))
+    {
+        return false;
+    }
+    segs_a
+        .iter()
+        .zip(segs_b.iter())
+        .all(|(sa, sb)| segment_matches_mangled(sa, sb))
+}
+
 /// Whether the registry's `data` names the file at `module_path`.
 ///
-/// The registry may hold the path with `%ProgramFiles%`, in other case, in
-/// non-ASCII Unicode, or as a short name, so machine-wide variables are
-/// expanded, Unicode case is ignored, and two spellings that lead to one file
-/// are that file. Only bare filenames (without a folder) or console-mangled
-/// `?` paths fall back to filename matching.
+/// The registry may hold the path with `%ProgramFiles%`, a verbatim `\\?\`
+/// prefix, different case, non-ASCII Unicode, or a short name, so machine-wide
+/// variables are expanded, verbatim prefixes are stripped, Unicode case is
+/// ignored, and two spellings that lead to one file match. Code-page-mangled
+/// `?` paths use bounded segment-wise matching and never fall back to bare
+/// filename matching across directories.
 fn names_module(data: &str, module_path: &str) -> bool {
     let data = data.trim().trim_matches('"');
+    let module_path = normalize_module_path(module_path);
     // Never fall back to filename-only matching for bare filenames: Windows
     // registers core COM DLLs (combase.dll, mscoree.dll, etc.) as bare
     // InprocServer32 values that COM resolves from System32.
     if !data.contains('\\') || !module_path.contains('\\') {
         return false;
     }
-    let by_name = || file_name(data).eq_ignore_ascii_case(file_name(module_path));
-    let Some(registered) = expand_variables(data) else {
+    let Some(expanded) = expand_variables(data) else {
         // Per-user or unknown variable: compare the trailing relative path
         // after the variable only when it includes at least one subfolder
         // segment (so `%USERPROFILE%\ext.dll` cannot match an arbitrary folder).
         if let Some((_, rest)) = data.split_once('%').and_then(|(_, r)| r.split_once('%'))
-            && rest.trim_start_matches('\\').contains('\\')
+            && rest.starts_with('\\')
+            && rest[1..].contains('\\')
         {
-            let suffix = rest.to_lowercase();
+            let suffix = rest.replace('/', "\\").to_lowercase();
             return module_path.to_lowercase().ends_with(&suffix);
         }
         return false;
     };
+    let registered = normalize_module_path(&expanded);
     if registered.contains('?') || module_path.contains('?') {
-        return by_name();
+        return matches_mangled_path(&registered, &module_path);
     }
     registered.to_lowercase() == module_path.to_lowercase()
         || matches!(
-            (std::fs::canonicalize(&registered), std::fs::canonicalize(module_path)),
+            (
+                std::fs::canonicalize(&registered),
+                std::fs::canonicalize(&module_path)
+            ),
             (Ok(a), Ok(b)) if a == b
         )
 }
 
+fn normalized_registered_identity(data: &str) -> String {
+    let trimmed = data.trim().trim_matches('"');
+    match expand_variables(trimmed) {
+        Some(expanded) => normalize_module_path(&expanded).to_lowercase(),
+        None => trimmed.replace('/', "\\").to_lowercase(),
+    }
+}
+
 /// Filter `(clsid, inproc_server_value)` pairs matching `module_path`, sorted
 /// and deduplicated case-insensitively.
+///
+/// When `module_path` contains a code-page replacement `?`, fail closed if
+/// multiple distinct registered DLL paths match so ambiguous wildcards never
+/// block an unrelated shell extension.
 pub(crate) fn clsids_from_pairs(entries: &[(String, String)], module_path: &str) -> Vec<String> {
-    let mut clsids: Vec<String> = entries
+    let matched: Vec<(&str, String)> = entries
         .iter()
         .filter(|(clsid, data)| clsid.starts_with('{') && names_module(data, module_path))
-        .map(|(clsid, _)| clsid.clone())
+        .map(|(clsid, data)| (clsid.as_str(), normalized_registered_identity(data)))
+        .collect();
+    if normalize_module_path(module_path).contains('?')
+        && let Some((_, first_path)) = matched.first()
+        && matched.iter().any(|(_, path)| path != first_path)
+    {
+        return Vec::new();
+    }
+    let mut clsids: Vec<String> = matched
+        .into_iter()
+        .map(|(clsid, _)| clsid.to_string())
         .collect();
     clsids.sort_unstable_by_key(|c| c.to_ascii_uppercase());
     clsids.dedup_by(|a, b| a.eq_ignore_ascii_case(b));

@@ -180,37 +180,54 @@ pub fn install(dir: PathBuf, mode: &'static str) {
 
 /// Write `report` into `dir` and keep the newest [`KEEP`] crash logs there.
 /// `id` tells apart the logs of one second.
+///
+/// Pins `dir` open without `FILE_SHARE_DELETE` across creation, writing, and
+/// pruning so an unprivileged process cannot swap `dir` or an ancestor for a
+/// junction mid-operation, and deletes pruned files by verified open handle.
 pub fn write(dir: &Path, report: &Report, id: &str) -> std::io::Result<PathBuf> {
-    if !crate::utils::fs_stats::reached_without_link(dir) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("{} is or lies behind a link or junction", dir.display()),
-        ));
-    }
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(report.file_name(id));
+    let (_pinned_dir, canonical_dir) = crate::utils::fs_stats::open_pinned_dir(dir, true)?;
+    let file_name = report.file_name(id);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
-    let mut file = crate::utils::fs_stats::open_no_follow(&path, &mut opts)?;
+    let mut file = crate::utils::fs_stats::open_verified_file(
+        &canonical_dir,
+        std::ffi::OsStr::new(&file_name),
+        &mut opts,
+        0,
+    )?;
     std::io::Write::write_all(&mut file, report.render().as_bytes())?;
-    let logs = crash_logs(dir);
+    let logs = crash_logs_in_dir(&canonical_dir);
     for old in &logs[..logs.len().saturating_sub(KEEP)] {
-        let _ = std::fs::remove_file(old);
+        if let Some(name) = old.file_name() {
+            let _ = crate::utils::fs_stats::remove_verified_file(&canonical_dir, name);
+        }
     }
-    Ok(path)
+    Ok(dir.join(file_name))
 }
 
 /// The crash logs in `dir`, oldest first.
 pub fn crash_logs(dir: &Path) -> Vec<PathBuf> {
+    let Ok((_pinned_dir, canonical_dir)) = crate::utils::fs_stats::open_pinned_dir(dir, false)
+    else {
+        return Vec::new();
+    };
+    crash_logs_in_dir(&canonical_dir)
+}
+
+fn crash_logs_in_dir(dir: &Path) -> Vec<PathBuf> {
     let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(FILE_PREFIX) && name.ends_with(FILE_SUFFIX))
+            crate::utils::fs_stats::is_plain_file(path)
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with(FILE_PREFIX) && name.ends_with(FILE_SUFFIX)
+                    })
         })
         .collect();
     logs.sort();
@@ -511,5 +528,86 @@ mod tests {
             "{stack:?}"
         );
         assert!(stack.iter().all(|frame| !frame.contains('\\')), "{stack:?}");
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()
+                .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_rejects_junction_dir_and_junction_ancestor() {
+        let root = TempDir::new("junction_dir");
+        let victim = root.0.join("victim");
+        std::fs::create_dir_all(victim.join("logs")).unwrap();
+        let link = root.0.join("link");
+        make_junction(&link, &victim);
+
+        let err = write(&link, &report(), "1-1").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let err = write(&link.join("logs"), &report(), "1-1").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(crash_logs(&victim).is_empty());
+        assert!(crash_logs(&victim.join("logs")).is_empty());
+        assert!(crash_logs(&link).is_empty());
+
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pruning_ignores_and_does_not_delete_planted_junction_entries() {
+        let root = TempDir::new("junction_prune");
+        let log_dir = root.0.join("logs");
+        let victim = root.0.join("victim");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "precious").unwrap();
+
+        let old_link = log_dir.join("crash-20000101-000000-1-1.log");
+        let new_link = log_dir.join("crash-20991231-235959-1-1.log");
+        make_junction(&old_link, &victim);
+        make_junction(&new_link, &victim);
+
+        let base = report();
+        for second in 0..6 {
+            let report = Report {
+                time: base.time + chrono::Duration::seconds(second),
+                ..base.clone()
+            };
+            write(&log_dir, &report, "4242-1").unwrap();
+        }
+
+        let names: Vec<String> = crash_logs(&log_dir)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "crash-20261012-224108-4242-1.log",
+                "crash-20261012-224109-4242-1.log",
+                "crash-20261012-224110-4242-1.log",
+                "crash-20261012-224111-4242-1.log",
+                "crash-20261012-224112-4242-1.log",
+            ]
+        );
+        assert!(old_link.symlink_metadata().is_ok());
+        assert!(new_link.symlink_metadata().is_ok());
+        assert!(victim.join("keep.txt").exists());
+
+        std::fs::remove_dir(&old_link).unwrap();
+        std::fs::remove_dir(&new_link).unwrap();
     }
 }

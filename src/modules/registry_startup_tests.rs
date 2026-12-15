@@ -585,3 +585,89 @@ fn an_unquoted_path_with_angstrom_and_kelvin_signs_stops_at_its_extension() {
         ))
     );
 }
+
+#[test]
+fn unquoted_orphaned_entry_under_program_files_x86_is_detected_despite_existing_dir_prefix() {
+    let dir = TempDir::new("reg_startup_pf_x86");
+    // Real space-delimited prefix directory (mirrors `C:\Program Files` existing
+    // alongside `C:\Program Files (x86)\OldApp\old.exe`).
+    let _prefix_dir = dir.create_dir("Program Files");
+    let present_dir = dir.create_dir(r"Program Files (x86)\PresentApp");
+    let present_exe = present_dir.join("app.exe");
+    std::fs::write(&present_exe, b"exe").unwrap();
+
+    let missing_exe = dir.join(r"Program Files (x86)\OldApp\old.exe");
+    let fixed = |_: char| DRIVE_FIXED;
+    let value = |data: String| RegValue {
+        name: "Entry".to_string(),
+        kind: "REG_SZ".to_string(),
+        data,
+    };
+
+    assert_eq!(
+        missing_target(&value(format!("{} --tray", missing_exe.display())), &fixed),
+        Some(missing_exe.clone()),
+        "existing directory prefix must not hide an orphaned unquoted executable"
+    );
+    assert_eq!(
+        missing_target(&value(format!("{} --tray", present_exe.display())), &fixed),
+        None,
+        "existing unquoted executable under Program Files (x86) must not be flagged"
+    );
+
+    // If an actual file exists at a CreateProcessW prefix (e.g. `Program Files.exe`),
+    // Windows would execute it, so the entry must NOT be treated as orphaned.
+    let prefix_exe = dir.join("Program Files.exe");
+    std::fs::write(&prefix_exe, b"exe").unwrap();
+    assert_eq!(
+        missing_target(&value(format!("{} --tray", missing_exe.display())), &fixed),
+        None,
+        "an existing executable file at a space-separated prefix must prevent orphan removal"
+    );
+}
+
+#[tokio::test]
+async fn scan_and_remove_orphans_handles_unquoted_program_files_x86_entry() {
+    let dir = TempDir::new("reg_startup_pf_x86_fix");
+    let _prefix_dir = dir.create_dir("Program Files");
+    let missing_exe = dir.join(r"Program Files (x86)\OldApp\old.exe");
+    let unquoted_cmd = format!("{} --tray", missing_exe.display());
+
+    let run_key_with_orphan = format!(
+        "\r\nHKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    OldApp    REG_SZ    {unquoted_cmd}\r\n"
+    );
+    let empty_run_key =
+        "\r\nHKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n";
+
+    let mock = MockCommandRunner::new();
+    mock.add_response("HKLM", CmdOutput::ok(run_key_with_orphan));
+    mock.add_response("HKCU", CmdOutput::with_output(1, "", "not found"));
+    mock.add_response("reg.exe delete", CmdOutput::ok(""));
+    mock.add_response_after("reg.exe delete", "HKLM", CmdOutput::ok(empty_run_key));
+
+    let fixed = Arc::new(|_: char| DRIVE_FIXED);
+    let config = ModuleConfig {
+        auto_backup_registry: false,
+        ..ModuleConfig::default()
+    };
+    let m =
+        RegistryStartupModule::with_runner(config, Arc::new(mock.clone())).with_drive_type(fixed);
+
+    let issues = m.scan(None).await.unwrap();
+    let expected_id = issue_id(RUN_KEYS[1].1, "OldApp");
+    assert!(
+        issues.iter().any(|i| i.id == expected_id),
+        "scan must report unquoted orphaned entry under Program Files (x86): {issues:?}"
+    );
+
+    let msg = m.fix(&expected_id, None).await.unwrap();
+    assert!(msg.contains("'OldApp'"), "{msg}");
+    assert!(
+        mock.executed().contains(
+            &r"reg.exe delete HKLM\Software\Microsoft\Windows\CurrentVersion\Run /v OldApp /f"
+                .to_string()
+        ),
+        "{:?}",
+        mock.executed()
+    );
+}
