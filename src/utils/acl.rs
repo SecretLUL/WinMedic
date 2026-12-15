@@ -89,9 +89,14 @@ fn change_rights(part: Part) -> u32 {
     }
 }
 
-const SYSTEM: &str = "S-1-5-18";
-const ADMINISTRATORS: &str = "S-1-5-32-544";
-const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+pub(crate) const SYSTEM_SID: &str = "S-1-5-18";
+pub(crate) const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+pub(crate) const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+const SYSTEM: &str = SYSTEM_SID;
+const ADMINISTRATORS: &str = ADMINISTRATORS_SID;
+const TRUSTED_INSTALLER: &str = TRUSTED_INSTALLER_SID;
 /// CREATOR OWNER, CREATOR GROUP and OWNER RIGHTS: placeholders that no
 /// account signs in as. OWNER RIGHTS stands for the owner, who is checked on
 /// their own.
@@ -99,6 +104,47 @@ const PLACEHOLDERS: [&str; 3] = ["S-1-3-0", "S-1-3-1", "S-1-3-4"];
 
 fn is_trusted(sid: &str) -> bool {
     matches!(sid, SYSTEM | ADMINISTRATORS | TRUSTED_INSTALLER) || PLACEHOLDERS.contains(&sid)
+}
+
+pub(crate) fn is_trusted_sid(sid: &str) -> bool {
+    is_trusted(sid)
+}
+
+pub(crate) fn part_change_rights(part: Part) -> u32 {
+    change_rights(part)
+}
+
+/// One allow ACE on a directory, including whether it was inherited from a
+/// parent folder (`INHERITED_ACE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirGrant {
+    pub grant: Grant,
+    pub inherited: bool,
+}
+
+/// Read-only security snapshot of a single directory (opened without following
+/// reparse points).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirSecurity {
+    pub exists: bool,
+    pub is_dir: bool,
+    pub is_reparse_point: bool,
+    pub owner: Option<Account>,
+    pub grants: Option<Vec<DirGrant>>,
+    pub sddl: Option<String>,
+}
+
+impl DirSecurity {
+    pub fn missing() -> Self {
+        Self {
+            exists: false,
+            is_dir: false,
+            is_reparse_point: false,
+            owner: None,
+            grants: None,
+            sddl: None,
+        }
+    }
 }
 
 /// Who, besides Administrators, SYSTEM and TrustedInstaller, can change a
@@ -950,20 +996,145 @@ fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
     }
 }
 
-/// The account `owner` and the entries of the permission list `dacl` that
-/// allow something, `None` for a missing list; both from a security
-/// descriptor that is still allocated.
+/// Inspect a single directory's owner, DACL (including `INHERITED_ACE` flags),
+/// and SDDL string without following reparse points.
+///
+/// Missing paths (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`) return
+/// `Ok(DirSecurity::missing())` so callers can distinguish optional folders
+/// (such as `Program Files (x86)`) from permission-read failures.
 #[cfg(windows)]
-unsafe fn read_descriptor(
-    owner: windows_sys::Win32::Security::PSID,
-    dacl: *mut windows_sys::Win32::Security::ACL,
-) -> Option<(Account, Option<Vec<Grant>>)> {
+pub(crate) fn inspect_dir_security(path: &Path) -> Result<DirSecurity, String> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
+    };
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, INHERIT_ONLY_ACE, PSID,
+        ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
     };
 
-    // ACCESS_ALLOWED_CALLBACK_ACE starts like ACCESS_ALLOWED_ACE; the object
-    // variants are for directory objects, not files.
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let name = wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error().map(|c| c as u32),
+            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+        ) {
+            return Ok(DirSecurity::missing());
+        }
+        return Err(err.to_string());
+    }
+    let handle = OwnedHandle(handle);
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let is_reparse_point = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let info_flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            info_flags,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+    }
+
+    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+    let sddl = if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            info_flags,
+            &mut sddl_ptr,
+            std::ptr::null_mut(),
+        )
+    } != 0
+        && !sddl_ptr.is_null()
+    {
+        let len = (0..)
+            .take_while(|&i| unsafe { *sddl_ptr.add(i) } != 0)
+            .count();
+        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sddl_ptr, len) });
+        unsafe { LocalFree(sddl_ptr.cast()) };
+        Some(text)
+    } else {
+        None
+    };
+
+    let result = unsafe { read_descriptor_with_flags(owner, dacl) };
+    unsafe { LocalFree(descriptor) };
+    let (owner, grants) =
+        result.ok_or_else(|| "the permission list is not readable".to_string())?;
+    Ok(DirSecurity {
+        exists: true,
+        is_dir,
+        is_reparse_point,
+        owner: Some(owner),
+        grants,
+        sddl,
+    })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn inspect_dir_security(_path: &Path) -> Result<DirSecurity, String> {
+    Err("permissions are only read on Windows".to_string())
+}
+
+/// The account `owner` and the entries of the permission list `dacl` that
+/// allow something (plus `INHERITED_ACE` flag), `None` for a missing list;
+/// both from a security descriptor that is still allocated.
+#[cfg(windows)]
+unsafe fn read_descriptor_with_flags(
+    owner: windows_sys::Win32::Security::PSID,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+) -> Option<(Account, Option<Vec<DirGrant>>)> {
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, INHERIT_ONLY_ACE, INHERITED_ACE, PSID,
+    };
+
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
 
@@ -986,13 +1157,31 @@ unsafe fn read_descriptor(
         }
         let allowed = ace as *const ACCESS_ALLOWED_ACE;
         let sid = unsafe { std::ptr::addr_of!((*allowed).SidStart) } as PSID;
-        grants.push(Grant {
-            account: account(sid)?,
-            mask: unsafe { (*allowed).Mask },
-            inherit_only: u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
+        grants.push(DirGrant {
+            grant: Grant {
+                account: account(sid)?,
+                mask: unsafe { (*allowed).Mask },
+                inherit_only: u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
+            },
+            inherited: u32::from(header.AceFlags) & INHERITED_ACE != 0,
         });
     }
     Some((owner, Some(grants)))
+}
+
+/// The account `owner` and the entries of the permission list `dacl` that
+/// allow something, `None` for a missing list; both from a security
+/// descriptor that is still allocated.
+#[cfg(windows)]
+unsafe fn read_descriptor(
+    owner: windows_sys::Win32::Security::PSID,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+) -> Option<(Account, Option<Vec<Grant>>)> {
+    let (owner, grants) = unsafe { read_descriptor_with_flags(owner, dacl)? };
+    Some((
+        owner,
+        grants.map(|items| items.into_iter().map(|dg| dg.grant).collect()),
+    ))
 }
 
 #[cfg(not(windows))]
