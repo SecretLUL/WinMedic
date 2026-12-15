@@ -358,10 +358,19 @@ impl DiagnosticModule for WheaLoggerModule {
             ), memory_test, cpu_events.iter().map(|e| e.logged)));
         }
 
-        // 2. PCIe Root Port / Bus Errors (Event 17)
+        // 2. Corrected PCIe Root Port / Bus Errors (Event 17, or other
+        // non-fatal/corrected events with PCIe Bus:Device:Function such as
+        // Event 41). Fatal PCIe errors (Event 16, Event 40, or any Level 1/2
+        // Critical/Error event) must NEVER be downgraded into corrected PCIe
+        // warnings; they are handled in `fatal_events` below.
         let pcie_events: Vec<&WheaEventRecord> = parsed_events
             .iter()
-            .filter(|e| e.event_id == 17 || e.bus_dev_func.is_some())
+            .filter(|e| {
+                e.event_id == 17
+                    || (e.bus_dev_func.is_some()
+                        && !matches!(e.event_id, 1 | 16 | 18 | 19 | 20 | 40 | 46 | 47)
+                        && !matches!(e.level.as_deref(), Some("Critical" | "Error")))
+            })
             .collect();
 
         if !pcie_events.is_empty() {
@@ -530,25 +539,35 @@ impl DiagnosticModule for WheaLoggerModule {
             ), memory_test, mem_events.iter().map(|e| e.logged)));
         }
 
-        // 4. Fatal hardware errors (Event 1, plus any other unclassified Level 1/2
-        // WHEA event). In the provider's manifest event 1 is the generic fatal
-        // error: its only data are `Length` and `RawData`, the error record, so
-        // nothing in it names a component. The specific events (18/19/20 for a
-        // processor/MCA, 46/47 for memory, 17 for PCIe) are separate.
+        // 4. Fatal hardware errors (Event 1 generic fatal, Event 16 fatal PCIe
+        // Root Port error, Event 40 fatal PCI/PCIe device error, plus any other
+        // unclassified Level 1/2 WHEA event — even when `Bus`/`Device`/`Function`
+        // is populated). The specific non-fatal/CPU/memory events (17 for
+        // corrected PCIe, 18/19/20 for processor/MCA, 46/47 for memory) are
+        // classified in their dedicated buckets above.
         // The id is older than this reading and kept, so earlier reports and
         // the history still match.
         let fatal_events: Vec<&WheaEventRecord> = parsed_events
             .iter()
             .filter(|e| {
-                e.event_id == 1
+                matches!(e.event_id, 1 | 16 | 40)
                     || (!matches!(e.event_id, 17 | 18 | 19 | 20 | 46 | 47)
-                        && e.bus_dev_func.is_none()
                         && matches!(e.level.as_deref(), Some("Critical" | "Error")))
             })
             .collect();
 
         if !fatal_events.is_empty() {
             let count = fatal_events.len();
+            let mut fatal_bdfs = BTreeSet::new();
+            let mut fatal_devices = BTreeSet::new();
+            for e in &fatal_events {
+                if let Some(ref bdf) = e.bus_dev_func {
+                    fatal_bdfs.insert(bdf.clone());
+                }
+                if let Some(ref dev) = e.primary_device_name {
+                    fatal_devices.insert(dev.clone());
+                }
+            }
             let sample_snippet = fatal_events
                 .iter()
                 .take(2)
@@ -556,22 +575,65 @@ impl DiagnosticModule for WheaLoggerModule {
                 .collect::<Vec<_>>()
                 .join("\n---\n");
 
-            issues.push(Issue::new(
-                "whea_storage_platform_error",
-                self.id(),
-                format!("WHEA fatal hardware error(s) ({} events)", count),
-                "Hardware & Stability",
-                Severity::Critical,
-                RiskScore::Medium,
-                "Windows logged a fatal hardware error. The event holds only the raw error record, so it does not say which component failed. It usually comes with a WHEA_UNCORRECTABLE_ERROR blue screen; unstable CPU or memory settings are a common cause, a failing component another.",
-                format!("Total Events: {}\n\nEvent Log Excerpt:\n{}", count, sample_snippet),
-                "Run the PC at BIOS defaults and see whether the error comes back",
-                vec![
-                    "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults".to_string(),
-                    "Update the motherboard BIOS/UEFI".to_string(),
-                    "Check CPU temperatures and the power supply under load".to_string(),
-                ],
-            ).with_advice_only());
+            let (description, technical_details, steps) = if !fatal_bdfs.is_empty() {
+                let bdf_str = fatal_bdfs.into_iter().collect::<Vec<_>>().join(", ");
+                let mut detail_lines = vec![
+                    format!("Total Events: {count}"),
+                    format!("Bus:Device:Function: {bdf_str}"),
+                ];
+                if !fatal_devices.is_empty() {
+                    detail_lines.push(format!(
+                        "Device ID: {}",
+                        fatal_devices
+                            .into_iter()
+                            .take(3)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ));
+                }
+                (
+                    format!(
+                        "Windows logged a fatal, uncorrectable PCIe hardware error (Bus:Device:Function {bdf_str}). Unlike corrected PCIe warnings (Event 17), this indicates a serious device, slot, riser cable, or platform stability fault and often accompanies a WHEA_UNCORRECTABLE_ERROR blue screen."
+                    ),
+                    format!(
+                        "{}\n\nEvent Log Excerpt:\n{}",
+                        detail_lines.join("\n"),
+                        sample_snippet
+                    ),
+                    vec![
+                        "Check physical seating and riser cable integrity for the affected PCIe device".to_string(),
+                        "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults".to_string(),
+                        "Update the motherboard BIOS/UEFI, chipset, and device drivers".to_string(),
+                        "Check system temperatures and power delivery under load".to_string(),
+                    ],
+                )
+            } else {
+                (
+                    "Windows logged a fatal hardware error. The event holds only the raw error record, so it does not say which component failed. It usually comes with a WHEA_UNCORRECTABLE_ERROR blue screen; unstable CPU or memory settings are a common cause, a failing component another.".to_string(),
+                    format!("Total Events: {count}\n\nEvent Log Excerpt:\n{sample_snippet}"),
+                    vec![
+                        "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults".to_string(),
+                        "Update the motherboard BIOS/UEFI".to_string(),
+                        "Check CPU temperatures and the power supply under load".to_string(),
+                    ],
+                )
+            };
+
+            issues.push(
+                Issue::new(
+                    "whea_storage_platform_error",
+                    self.id(),
+                    format!("WHEA fatal hardware error(s) ({} events)", count),
+                    "Hardware & Stability",
+                    Severity::Critical,
+                    RiskScore::Medium,
+                    description,
+                    technical_details,
+                    "Run the PC at BIOS defaults and see whether the error comes back",
+                    steps,
+                )
+                .with_advice_only(),
+            );
         }
 
         send_progress(
@@ -718,9 +780,10 @@ const WHEA_PROVIDER: &str = "Microsoft-Windows-WHEA-Logger";
 const WHEA_EVENT_LIMIT: usize = 50;
 
 /// The events that are no corrected PCIe error: a fatal error of an unknown
-/// component (1), a machine check (18, 20), a cache hierarchy error (19), a
-/// memory error (46, 47), or any other Critical/Error WHEA event.
-const SEVERE_EVENT_IDS: &str = "EventID=1 or EventID=18 or EventID=19 or EventID=20 or EventID=46 or EventID=47 or Level=1 or Level=2";
+/// component (1), a fatal PCIe error (16, 40), a machine check (18, 20), a
+/// cache hierarchy error (19), a memory error (46, 47), or any other
+/// Critical/Error WHEA event.
+const SEVERE_EVENT_IDS: &str = "EventID=1 or EventID=16 or EventID=18 or EventID=19 or EventID=20 or EventID=40 or EventID=46 or EventID=47 or Level=1 or Level=2";
 
 /// A week, see [`WheaLoggerModule::window_hours`].
 const MIN_WINDOW_HOURS: u32 = 7 * 24;
