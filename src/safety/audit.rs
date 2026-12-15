@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 use crate::utils::acl;
 use crate::utils::fs_stats;
 use chrono::{DateTime, Local, Utc};
@@ -438,113 +438,24 @@ impl AuditLogger {
     }
 }
 
-/// Create `dir` and missing ancestors without traversing any symlink or
-/// directory junction.
-fn create_dir_all_no_follow(dir: &Path) -> Result<(), ()> {
-    let ancestors: Vec<&Path> = dir
-        .ancestors()
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
-    for folder in ancestors.into_iter().rev() {
-        match folder.symlink_metadata() {
-            Ok(meta) => {
-                if is_reparse_meta(&meta) || !meta.is_dir() {
-                    return Err(());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(err) = std::fs::create_dir(folder)
-                    && err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(());
-                }
-                let Ok(meta) = folder.symlink_metadata() else {
-                    return Err(());
-                };
-                if is_reparse_meta(&meta) || !meta.is_dir() {
-                    return Err(());
-                }
-            }
-            Err(_) => return Err(()),
-        }
-    }
-    Ok(())
-}
-
-fn is_reparse_meta(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
 fn is_reparse_path(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|meta| is_reparse_meta(&meta))
+    fs_stats::is_reparse_path(path)
 }
 
 fn is_plain_file(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|meta| !is_reparse_meta(&meta) && meta.is_file())
+    fs_stats::is_plain_file(path)
 }
 
 fn plain_file_len(path: &Path) -> Option<u64> {
     let meta = path.symlink_metadata().ok()?;
-    (!is_reparse_meta(&meta) && meta.is_file()).then_some(meta.len())
+    (!fs_stats::is_reparse_meta(&meta) && meta.is_file()).then_some(meta.len())
 }
 
 /// Pin `dir` open without `FILE_SHARE_DELETE` (preventing any unprivileged
 /// process from renaming or swapping `dir` or its ancestors into a junction)
 /// and verify its `GetFinalPathNameByHandleW` matches `dir` directly.
 fn open_pinned_log_dir(dir: &Path, create: bool) -> Option<(File, PathBuf)> {
-    if !fs_stats::reached_without_link(dir) {
-        return None;
-    }
-    if create {
-        create_dir_all_no_follow(dir).ok()?;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-
-        let handle = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(dir)
-            .ok()?;
-        let meta = handle.metadata().ok()?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
-            return None;
-        }
-        let canonical = acl::final_path_of_file(&handle).ok()?;
-        if !acl::same_final_path(dir, &canonical) {
-            return None;
-        }
-        Some((handle, canonical))
-    }
-    #[cfg(not(windows))]
-    {
-        let meta = dir.symlink_metadata().ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
-        }
-        let handle = File::open(dir).ok()?;
-        Some((handle, dir.to_path_buf()))
-    }
+    fs_stats::open_pinned_dir(dir, create).ok()
 }
 
 /// Open `canonical_dir.join(name)` without following reparse points and verify
@@ -556,73 +467,14 @@ fn open_verified_file(
     opts: &mut OpenOptions,
     extra_flags: u32,
 ) -> std::io::Result<File> {
-    let path = canonical_dir.join(name);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
-        let file = opts.open(&path)?;
-        let meta = file.metadata()?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or non-file", path.display()),
-            ));
-        }
-        let actual = acl::final_path_of_file(&file)?;
-        if !acl::same_final_path(&path, &actual) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} resolved outside pinned log dir to {}",
-                    path.display(),
-                    actual.display()
-                ),
-            ));
-        }
-        Ok(file)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = extra_flags;
-        let file = fs_stats::open_no_follow(&path, opts)?;
-        if file.metadata()?.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a directory", path.display()),
-            ));
-        }
-        Ok(file)
-    }
+    fs_stats::open_verified_file(canonical_dir, std::ffi::OsStr::new(name), opts, extra_flags)
 }
 
 /// Mark an already-open verified file handle for deletion on close via
 /// `SetFileInformationByHandle(FileDispositionInfo)`.
 #[cfg(windows)]
 fn mark_handle_delete_on_close(file: &File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    fs_stats::mark_handle_delete_on_close(file)
 }
 
 /// Acquire an exclusive non-blocking rotation lock in the pinned `canonical_dir`

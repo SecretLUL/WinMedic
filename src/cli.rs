@@ -409,6 +409,14 @@ pub async fn run_headless_with(
     args: CliArgs,
     env: HeadlessEnv,
 ) -> Result<u8, Box<dyn std::error::Error>> {
+    run_headless_impl(args, env, |json| println!("{json}")).await
+}
+
+async fn run_headless_impl(
+    args: CliArgs,
+    env: HeadlessEnv,
+    mut emit_json: impl FnMut(&str),
+) -> Result<u8, Box<dyn std::error::Error>> {
     // Goes to stderr so it cannot corrupt `--json` output being piped into
     // something. A run using default settings the user did not choose is worth
     // knowing about even in a scripted context.
@@ -574,7 +582,7 @@ pub async fn run_headless_with(
 
     // Before/after scan diff against the previous completed online scan.
     // Incomplete (cancelled or failed-module) runs never overwrite the baseline.
-    let scan_diff: Option<ScanDiff> = if !is_offline && !scan_cancelled {
+    let mut scan_diff: Option<ScanDiff> = if !is_offline && !scan_cancelled {
         let current_snapshot = ScanSnapshot::from_issues(&issues, health_score);
         let diff = env
             .snapshot_store
@@ -659,16 +667,13 @@ pub async fn run_headless_with(
             print_cli_scan_diff(diff);
         }
     } else if !defer_json && !args.helper {
-        println!(
-            "{}",
-            DiagnosticReporter::to_json_with_diff(
-                &issues,
-                health_score,
-                &this_run(),
-                &notes,
-                scan_diff.as_ref(),
-            )
-        );
+        emit_json(&DiagnosticReporter::to_json_with_diff(
+            &issues,
+            health_score,
+            &this_run(),
+            &notes,
+            scan_diff.as_ref(),
+        ));
     }
 
     let mut failed_fixes = 0;
@@ -750,6 +755,13 @@ pub async fn run_headless_with(
         let (fixed_issues, (fixed, failed)) = fix_handle.await?;
         issues = fixed_issues;
         failed_fixes = failed;
+        if !args.dry_run && fixed > 0 {
+            // The pre-repair diff reflects the before-repair score and open
+            // findings; clear it (matching the GUI) so post-repair reports
+            // (--json, --output, --output-ai) do not contradict the updated
+            // issues and health score.
+            scan_diff = None;
+        }
         if !is_offline && env.restart_stopped_services {
             tokio::join!(
                 utils::service::started_again(utils::service::START_AGAIN_LIMIT),
@@ -773,16 +785,13 @@ pub async fn run_headless_with(
     }
 
     if defer_json {
-        println!(
-            "{}",
-            DiagnosticReporter::to_json_with_diff(
-                &issues,
-                DiagnosticEngine::calculate_health_score(&issues),
-                &this_run(),
-                &notes,
-                scan_diff.as_ref(),
-            )
-        );
+        emit_json(&DiagnosticReporter::to_json_with_diff(
+            &issues,
+            DiagnosticEngine::calculate_health_score(&issues),
+            &this_run(),
+            &notes,
+            scan_diff.as_ref(),
+        ));
     }
 
     let mut report_missing = false;
@@ -1704,6 +1713,255 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&preserved).unwrap(),
             "previous ai prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_autofix_clears_stale_scan_diff_after_repairs_but_keeps_on_dry_run_and_scan() {
+        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
+        use tokio::sync::mpsc::Sender;
+
+        struct FakeFixModule {
+            fix_succeeds: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl DiagnosticModule for FakeFixModule {
+            fn id(&self) -> &'static str {
+                "fake_mod"
+            }
+            fn name(&self) -> &'static str {
+                "Fake Module"
+            }
+            fn description(&self) -> &'static str {
+                "Test module"
+            }
+            fn icon(&self) -> &'static str {
+                "*"
+            }
+            async fn scan(
+                &self,
+                _progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                Ok(vec![Issue::new(
+                    "fake_issue_1",
+                    "fake_mod",
+                    "Broken fake setting",
+                    "Tweaks",
+                    Severity::Critical,
+                    RiskScore::Low,
+                    "desc",
+                    "details",
+                    "fix it",
+                    vec!["Apply fake fix".to_string()],
+                )])
+            }
+            async fn fix(
+                &self,
+                _issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                if self.fix_succeeds {
+                    Ok("Fixed fake setting".to_string())
+                } else {
+                    Err("Simulated repair failure".to_string())
+                }
+            }
+        }
+
+        let make_env = |dir: &TempDir, store: ScanSnapshotStore, fix_succeeds: bool| {
+            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+            let engine = Arc::new(
+                DiagnosticEngine::with_modules(vec![Arc::new(FakeFixModule { fix_succeeds })])
+                    .with_audit_log(audit_logger.clone()),
+            );
+            let mut env = test_headless_env_with_mock(
+                dir,
+                AppConfig {
+                    create_vss_before_repair: false,
+                    ..AppConfig::default()
+                },
+                CancellationToken::new(),
+                Arc::new(MockCommandRunner::with_default_success()),
+                store,
+            );
+            env.audit_logger = audit_logger;
+            env.engine = engine;
+            env
+        };
+
+        let seed_baseline = |store: &ScanSnapshotStore| {
+            let prev = ScanSnapshot::from_issues_at(
+                &[Issue::new(
+                    "fake_issue_1",
+                    "fake_mod",
+                    "Broken fake setting",
+                    "Tweaks",
+                    Severity::Critical,
+                    RiskScore::Low,
+                    "desc",
+                    "details",
+                    "fix it",
+                    vec![],
+                )],
+                75,
+                "2026-12-12 08:00:00",
+            );
+            store.save(&prev).unwrap();
+        };
+
+        // 1. Real --auto-fix repairs the issue (fixed == 1) -> stale pre-repair
+        //    scan_diff MUST be omitted from --json stdout, --output, and --output-ai.
+        let dir_fix = TempDir::new("cli_autofix_clear_diff");
+        let store_fix = ScanSnapshotStore::at_path(dir_fix.join("snap.json"));
+        seed_baseline(&store_fix);
+        let out_fix = dir_fix.join("report.json");
+        let ai_fix = dir_fix.join("ai.md");
+        let args_fix = parse(&[
+            "--auto-fix",
+            "--no-vss",
+            "--json",
+            "--output",
+            out_fix.to_str().unwrap(),
+            "--output-ai",
+            ai_fix.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut stdout_json_fix = Vec::new();
+        let code_fix = run_headless_impl(args_fix, make_env(&dir_fix, store_fix, true), |j| {
+            stdout_json_fix.push(j.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(code_fix, exit_code::OK);
+        assert_eq!(stdout_json_fix.len(), 1);
+
+        for (label, raw) in [
+            ("stdout --json", stdout_json_fix[0].as_str()),
+            (
+                "--output report.json",
+                &std::fs::read_to_string(&out_fix).unwrap(),
+            ),
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(doc["health_score"], 100, "{label}: {doc}");
+            assert_eq!(doc["issues"][0]["is_fixed"], true, "{label}: {doc}");
+            assert!(
+                doc.get("scan_diff").is_none(),
+                "{label} must omit stale pre-repair scan_diff after repairs: {doc}"
+            );
+        }
+        let ai_fix_text = std::fs::read_to_string(&ai_fix).unwrap();
+        assert!(
+            !ai_fix_text.contains("## Changes Since Last Scan"),
+            "--output-ai must omit stale pre-repair diff after repairs: {ai_fix_text}"
+        );
+
+        // 2. --auto-fix --dry-run does not mutate anything -> scan_diff MUST be kept.
+        let dir_dry = TempDir::new("cli_dryrun_keep_diff");
+        let store_dry = ScanSnapshotStore::at_path(dir_dry.join("snap.json"));
+        seed_baseline(&store_dry);
+        let out_dry = dir_dry.join("report.json");
+        let ai_dry = dir_dry.join("ai.md");
+        let args_dry = parse(&[
+            "--auto-fix",
+            "--dry-run",
+            "--json",
+            "--output",
+            out_dry.to_str().unwrap(),
+            "--output-ai",
+            ai_dry.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut stdout_json_dry = Vec::new();
+        let _code_dry = run_headless_impl(args_dry, make_env(&dir_dry, store_dry, true), |j| {
+            stdout_json_dry.push(j.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(stdout_json_dry.len(), 1);
+
+        for (label, raw) in [
+            ("dry-run stdout --json", stdout_json_dry[0].as_str()),
+            (
+                "dry-run --output report.json",
+                &std::fs::read_to_string(&out_dry).unwrap(),
+            ),
+        ] {
+            let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(doc["health_score"], 75, "{label}: {doc}");
+            assert_eq!(doc["issues"][0]["is_fixed"], false, "{label}: {doc}");
+            assert!(
+                doc.get("scan_diff").is_some(),
+                "{label} must retain scan_diff during dry-run: {doc}"
+            );
+        }
+        let ai_dry_text = std::fs::read_to_string(&ai_dry).unwrap();
+        assert!(
+            ai_dry_text.contains("## Changes Since Last Scan"),
+            "dry-run --output-ai must retain scan_diff: {ai_dry_text}"
+        );
+
+        // 3. Scan-only (--scan) -> scan_diff MUST be kept.
+        let dir_scan = TempDir::new("cli_scan_keep_diff");
+        let store_scan = ScanSnapshotStore::at_path(dir_scan.join("snap.json"));
+        seed_baseline(&store_scan);
+        let out_scan = dir_scan.join("report.json");
+        let ai_scan = dir_scan.join("ai.md");
+        let args_scan = parse(&[
+            "--scan",
+            "--json",
+            "--output",
+            out_scan.to_str().unwrap(),
+            "--output-ai",
+            ai_scan.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut stdout_json_scan = Vec::new();
+        let _code_scan = run_headless_impl(args_scan, make_env(&dir_scan, store_scan, true), |j| {
+            stdout_json_scan.push(j.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(stdout_json_scan.len(), 1);
+        let scan_doc: serde_json::Value = serde_json::from_str(&stdout_json_scan[0]).unwrap();
+        assert!(scan_doc.get("scan_diff").is_some(), "{scan_doc}");
+        let out_scan_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_scan).unwrap()).unwrap();
+        assert!(out_scan_doc.get("scan_diff").is_some(), "{out_scan_doc}");
+        assert!(
+            std::fs::read_to_string(&ai_scan)
+                .unwrap()
+                .contains("## Changes Since Last Scan")
+        );
+
+        // 4. --auto-fix when every repair fails (fixed == 0) -> issues/score unchanged,
+        //    so scan_diff remains accurate and is kept.
+        let dir_fail = TempDir::new("cli_autofix_fail_keep_diff");
+        let store_fail = ScanSnapshotStore::at_path(dir_fail.join("snap.json"));
+        seed_baseline(&store_fail);
+        let out_fail = dir_fail.join("report.json");
+        let args_fail = parse(&[
+            "--auto-fix",
+            "--no-vss",
+            "--json",
+            "--output",
+            out_fail.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut stdout_json_fail = Vec::new();
+        let code_fail = run_headless_impl(args_fail, make_env(&dir_fail, store_fail, false), |j| {
+            stdout_json_fail.push(j.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(code_fail, exit_code::FIX_FAILED);
+        assert_eq!(stdout_json_fail.len(), 1);
+        let fail_doc: serde_json::Value = serde_json::from_str(&stdout_json_fail[0]).unwrap();
+        assert_eq!(fail_doc["health_score"], 75);
+        assert!(
+            fail_doc.get("scan_diff").is_some(),
+            "scan_diff must remain when fixed == 0: {fail_doc}"
         );
     }
 }

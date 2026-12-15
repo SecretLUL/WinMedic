@@ -2076,3 +2076,249 @@ async fn deferred_self_update_waits_for_open_non_confirm_modals() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn new_scan_and_background_scan_clear_last_repair_while_cancel_restores_it() {
+    let mut app = App::new();
+    let mut fixed = dirty_bit();
+    fixed.is_fixed = true;
+    app.issues = vec![fixed];
+    app.scan.health_score = 100;
+    app.scan.last_timestamp = Some("2026-12-01 09:00:00".to_string());
+    app.scan.duration = Some(std::time::Duration::from_secs(25));
+    app.repair.last_repair = Some((1, 0));
+    app.repair.last_simulation = Some(2);
+
+    // 1. Starting a new scan clears last_repair / last_simulation; cancelling restores them.
+    let (mut app, tx_cancel) = scanning_again(app);
+    assert_eq!(app.repair.last_repair, None);
+    assert_eq!(app.repair.last_simulation, None);
+    tx_cancel
+        .send(ScanEvent::ScanCancelled {
+            completed_modules: 0,
+            total_modules: 17,
+        })
+        .await
+        .unwrap();
+    app.process_background_events();
+    assert_eq!(app.repair.last_repair, Some((1, 0)));
+    assert_eq!(app.repair.last_simulation, Some(2));
+
+    // 2. A completed clean scan leaves last_repair / last_simulation cleared.
+    let (mut app, tx_complete) = scanning_again(app);
+    tx_complete
+        .send(ScanEvent::ScanCompleted {
+            total_issues: 0,
+            health_score: 100,
+        })
+        .await
+        .unwrap();
+    app.process_background_events();
+    assert_eq!(app.repair.last_repair, None);
+    assert_eq!(app.repair.last_simulation, None);
+    assert!(app.issues.is_empty());
+
+    // 3. Loading a background scan also clears stale last_repair / last_simulation.
+    app.repair.last_repair = Some((3, 1));
+    app.repair.last_simulation = Some(4);
+    let bg_scan = crate::app::ScanState {
+        format: 1,
+        timestamp: "2026-12-01 10:00:00".to_string(),
+        issues: Vec::new(),
+        archived_issues: Vec::new(),
+        module_statuses: app
+            .module_statuses
+            .iter()
+            .map(|(id, name, icon, _)| {
+                (id.clone(), name.clone(), icon.clone(), ModuleStatus::Passed)
+            })
+            .collect(),
+        not_checked: Vec::new(),
+        health_score: 100,
+        scan_duration_secs: Some(19),
+        boot_id: None,
+        boot_time_secs: None,
+    };
+    app.take_in_background_scan(bg_scan);
+    assert_eq!(app.repair.last_repair, None);
+    assert_eq!(app.repair.last_simulation, None);
+}
+
+#[tokio::test]
+async fn cancelled_scan_restores_module_progress_list_and_home_view_stays_clean() {
+    use crate::gui::bridge::LogKind;
+    use crate::gui::views::home::build_state as build_home_state;
+    use slint::Model;
+
+    // 1. Complete a clean scan: all modules Passed with clean progress rows.
+    let (mut app, tx1) = scanning_again(App::new());
+    for (id, ..) in app.module_statuses.clone() {
+        tx1.send(ScanEvent::ModuleFinished {
+            module_id: id,
+            issues: Vec::new(),
+            not_checked: Vec::new(),
+        })
+        .await
+        .unwrap();
+        app.process_background_events();
+    }
+    tx1.send(ScanEvent::ScanCompleted {
+        total_issues: 0,
+        health_score: 100,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert!(app.issues.is_empty());
+
+    // 2. Start a second scan where one module fails and another reports a finding,
+    //    then cancel before the remaining modules finish.
+    let (mut app, tx2) = scanning_again(app);
+    tx2.send(ScanEvent::ModuleFailed {
+        module_id: "system_integrity".to_string(),
+        error: "DISM returned 0x800f081f".to_string(),
+    })
+    .await
+    .unwrap();
+    tx2.send(ScanEvent::ModuleFinished {
+        module_id: "storage".to_string(),
+        issues: vec![dirty_bit()],
+        not_checked: Vec::new(),
+    })
+    .await
+    .unwrap();
+    tx2.send(ScanEvent::ScanCancelled {
+        completed_modules: 2,
+        total_modules: app.module_statuses.len(),
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+
+    assert!(!app.scan.is_scanning);
+    assert!(app.issues.is_empty());
+    for module in &app.scan.module_progress_list {
+        assert_eq!(
+            module.failure, None,
+            "cancelled scan must restore clean module_progress_list for {}",
+            module.id
+        );
+        assert_ne!(
+            module.step, "Cancelled",
+            "cancelled scan must not leave Cancelled on restored module {}",
+            module.id
+        );
+        assert!(
+            !module.step.contains("1 finding"),
+            "cancelled scan must not leave partial findings step on {}",
+            module.id
+        );
+    }
+
+    let home = build_home_state(&app, false, LogKind::Scan);
+    assert!(home.show_checks);
+    for idx in 0..home.checks.row_count() {
+        let row = home.checks.row_data(idx).unwrap();
+        assert_eq!(row.status_text.as_str(), "Passed");
+        assert_eq!(row.status_tone, 1);
+        assert!(!row.has_failure);
+        assert!(row.step_text.is_empty());
+    }
+
+    // 3. Channel disconnect during a second scan must also restore module_progress_list.
+    let (mut app, tx3) = scanning_again(app);
+    tx3.send(ScanEvent::ModuleFailed {
+        module_id: "network".to_string(),
+        error: "Network probe aborted".to_string(),
+    })
+    .await
+    .unwrap();
+    drop(tx3);
+    app.process_background_events();
+    assert!(!app.scan.is_scanning);
+    for module in &app.scan.module_progress_list {
+        assert_eq!(module.failure, None);
+        assert_ne!(module.step, "Stopped unexpectedly");
+    }
+}
+
+#[tokio::test]
+async fn background_scan_ingestion_clears_stale_module_progress_failures_and_steps() {
+    use crate::gui::bridge::LogKind;
+    use crate::gui::views::home::build_state as build_home_state;
+    use slint::Model;
+
+    // 1. Run an in-app scan where one module fails and one reports a finding.
+    let (mut app, tx) = scanning_again(App::new());
+    tx.send(ScanEvent::ModuleFailed {
+        module_id: "system_integrity".to_string(),
+        error: "DISM access denied".to_string(),
+    })
+    .await
+    .unwrap();
+    tx.send(ScanEvent::ModuleFinished {
+        module_id: "storage".to_string(),
+        issues: vec![dirty_bit()],
+        not_checked: Vec::new(),
+    })
+    .await
+    .unwrap();
+    tx.send(ScanEvent::ScanCompleted {
+        total_issues: 1,
+        health_score: 75,
+    })
+    .await
+    .unwrap();
+    app.process_background_events();
+    assert!(
+        app.scan
+            .module_progress_list
+            .iter()
+            .any(|m| m.failure.is_some())
+    );
+
+    // 2. Ingest a clean WinMedicHelper background scan.
+    let clean_bg = crate::app::ScanState {
+        format: 1,
+        timestamp: "2026-12-15 11:00:00".to_string(),
+        issues: Vec::new(),
+        archived_issues: Vec::new(),
+        module_statuses: app
+            .module_statuses
+            .iter()
+            .map(|(id, name, icon, _)| {
+                (id.clone(), name.clone(), icon.clone(), ModuleStatus::Passed)
+            })
+            .collect(),
+        not_checked: Vec::new(),
+        health_score: 100,
+        scan_duration_secs: Some(22),
+        boot_id: None,
+        boot_time_secs: None,
+    };
+    app.take_in_background_scan(clean_bg);
+
+    for module in &app.scan.module_progress_list {
+        assert_eq!(
+            module.failure, None,
+            "background scan must clear stale failure for {}",
+            module.id
+        );
+        assert!(
+            module.step.is_empty(),
+            "background scan must clear stale step for {}: {}",
+            module.id,
+            module.step
+        );
+    }
+
+    let home = build_home_state(&app, false, LogKind::Scan);
+    assert!(home.show_checks);
+    for idx in 0..home.checks.row_count() {
+        let row = home.checks.row_data(idx).unwrap();
+        assert_eq!(row.status_text.as_str(), "Passed");
+        assert_eq!(row.status_tone, 1);
+        assert!(!row.has_failure);
+        assert!(row.step_text.is_empty());
+    }
+}

@@ -124,6 +124,65 @@ component SeverityPill inherits Rectangle {
     }
 }
 
+// Lightweight Fluent vertical scrollbar bound strictly to `Theme`.
+component FluentScrollbar inherits Rectangle {
+    in property <length> content-height;
+    in property <length> visible-height;
+    in-out property <length> content-y;
+
+    private property <length> max-scroll: Math.max(0px, root.content-height - root.visible-height);
+    private property <bool> scrollable: root.max-scroll > 1px;
+    private property <length> thumb-height: root.scrollable
+        ? Math.max(28px, root.height * (root.visible-height / Math.max(1px, root.content-height)))
+        : 0px;
+    private property <length> track-travel: Math.max(1px, root.height - root.thumb-height);
+    private property <float> ratio: root.scrollable
+        ? Math.clamp(-root.content-y / Math.max(1px, root.max-scroll), 0.0, 1.0)
+        : 0.0;
+    private property <length> drag-start-y: 0px;
+
+    width: root.scrollable ? 10px : 0px;
+    background: Colors.transparent;
+    visible: root.scrollable;
+
+    Rectangle {
+        x: 2px;
+        y: root.ratio * root.track-travel;
+        width: 6px;
+        height: root.thumb-height;
+        border-radius: 3px;
+        background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.border);
+
+        animate background { duration: Theme.anim-fast; }
+    }
+
+    bar-touch := TouchArea {
+        enabled: root.scrollable;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                let thumb-y = root.ratio * root.track-travel;
+                if (self.mouse-y < thumb-y || self.mouse-y > thumb-y + root.thumb-height) {
+                    let target-ratio = Math.clamp(
+                        (self.mouse-y - root.thumb-height / 2) / root.track-travel,
+                        0.0,
+                        1.0
+                    );
+                    root.content-y = -target-ratio * root.max-scroll;
+                }
+                root.drag-start-y = root.content-y;
+            }
+        }
+        moved => {
+            if (self.pressed && root.scrollable) {
+                let delta = self.mouse-y - self.pressed-y;
+                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
+                root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
+            }
+        }
+    }
+}
+
 // Custom Fluent module filter dropdown bound strictly to `Theme` tokens.
 // Uses a static vector chevron Path (never `rotate()` or `scale()`).
 component ModuleDropdown inherits Rectangle {
@@ -143,6 +202,48 @@ component ModuleDropdown inherits Rectangle {
     };
     private property <bool> is-filtered: root.selected-index > 0;
     private property <int> highlighted-index: root.selected-index;
+    private property <length> item-height: 30px;
+    private property <length> item-spacing: 2px;
+    private property <length> item-stride: root.item-height + root.item-spacing;
+    private property <length> popup-padding: 4px;
+    private property <length> popup-height: Math.min(264px, root.options.length * root.item-stride + root.popup-padding * 2);
+    private property <length> list-content-height: root.options.length > 0
+        ? (root.options.length * root.item-stride - root.item-spacing)
+        : 0px;
+    private property <length> viewport-height: Math.max(0px, root.popup-height - root.popup-padding * 2);
+    private property <length> max-scroll: Math.max(0px, root.list-content-height - root.viewport-height);
+    private property <bool> has-scrollbar: root.max-scroll > 1px;
+    private property <int> page-step: Math.max(1, Math.floor(root.viewport-height / root.item-stride));
+    private property <length> menu-scroll-y: 0px;
+
+    function scroll-into-view(idx: int) {
+        if (root.options.length == 0 || root.max-scroll <= 0px) {
+            root.menu-scroll-y = 0px;
+            return;
+        }
+        let clamped-idx = Math.clamp(idx, 0, root.options.length - 1);
+        let item-top = clamped-idx * root.item-stride;
+        let item-bottom = item-top + root.item-height;
+        let view-top = -root.menu-scroll-y;
+        let view-bottom = view-top + root.viewport-height;
+
+        if (item-top < view-top) {
+            root.menu-scroll-y = Math.clamp(-item-top, -root.max-scroll, 0px);
+        } else if (item-bottom > view-bottom) {
+            root.menu-scroll-y = Math.clamp(-(item-bottom - root.viewport-height), -root.max-scroll, 0px);
+        } else {
+            root.menu-scroll-y = Math.clamp(root.menu-scroll-y, -root.max-scroll, 0px);
+        }
+    }
+
+    function open-menu() {
+        if (root.options.length > 0) {
+            root.highlighted-index = Math.clamp(root.selected-index, 0, root.options.length - 1);
+            root.menu-scroll-y = 0px;
+            root.scroll-into-view(root.highlighted-index);
+            menu-popup.show();
+        }
+    }
 
     height: 32px;
     min-width: 156px;
@@ -164,18 +265,14 @@ component ModuleDropdown inherits Rectangle {
         accessible-value: root.current-label;
         accessible-expandable: true;
         accessible-action-default => {
-            if (root.options.length > 0) {
-                root.highlighted-index = Math.clamp(root.selected-index, 0, root.options.length - 1);
-                menu-popup.show();
-            }
+            root.open-menu();
         }
 
         key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " " || event.text == Key.DownArrow) {
-                if (root.options.length > 0) {
-                    root.highlighted-index = Math.clamp(root.selected-index, 0, root.options.length - 1);
-                    menu-popup.show();
-                }
+            if ((!event.repeat && (event.text == Key.Return || event.text == " "))
+                || event.text == Key.DownArrow
+                || event.text == Key.UpArrow) {
+                root.open-menu();
                 accept
             } else {
                 reject
@@ -187,10 +284,7 @@ component ModuleDropdown inherits Rectangle {
         enabled: !Theme.modal-open;
         mouse-cursor: pointer;
         clicked => {
-            if (root.options.length > 0) {
-                root.highlighted-index = Math.clamp(root.selected-index, 0, root.options.length - 1);
-                menu-popup.show();
-            }
+            root.open-menu();
         }
     }
 
@@ -228,8 +322,8 @@ component ModuleDropdown inherits Rectangle {
     menu-popup := PopupWindow {
         x: 0px;
         y: root.height + 4px;
-        width: Math.max(root.width, 230px);
-        height: Math.min(260px, root.options.length * 32px + 12px);
+        width: Math.max(root.width, 240px);
+        height: root.popup-height;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -244,6 +338,7 @@ component ModuleDropdown inherits Rectangle {
             popup-focus := FocusScope {
                 init => {
                     self.focus();
+                    root.scroll-into-view(root.highlighted-index);
                 }
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
@@ -252,11 +347,29 @@ component ModuleDropdown inherits Rectangle {
                         accept
                     } else if (event.text == Key.DownArrow && root.options.length > 0) {
                         root.highlighted-index = Math.min(root.highlighted-index + 1, root.options.length - 1);
+                        root.scroll-into-view(root.highlighted-index);
                         accept
                     } else if (event.text == Key.UpArrow && root.options.length > 0) {
                         root.highlighted-index = Math.max(root.highlighted-index - 1, 0);
+                        root.scroll-into-view(root.highlighted-index);
                         accept
-                    } else if ((event.text == Key.Return || event.text == " ") && root.options.length > 0) {
+                    } else if (event.text == Key.Home && root.options.length > 0) {
+                        root.highlighted-index = 0;
+                        root.scroll-into-view(0);
+                        accept
+                    } else if (event.text == Key.End && root.options.length > 0) {
+                        root.highlighted-index = root.options.length - 1;
+                        root.scroll-into-view(root.highlighted-index);
+                        accept
+                    } else if (event.text == Key.PageDown && root.options.length > 0) {
+                        root.highlighted-index = Math.min(root.highlighted-index + root.page-step, root.options.length - 1);
+                        root.scroll-into-view(root.highlighted-index);
+                        accept
+                    } else if (event.text == Key.PageUp && root.options.length > 0) {
+                        root.highlighted-index = Math.max(root.highlighted-index - root.page-step, 0);
+                        root.scroll-into-view(root.highlighted-index);
+                        accept
+                    } else if (!event.repeat && (event.text == Key.Return || event.text == " ") && root.options.length > 0) {
                         root.selected(root.highlighted-index);
                         menu-popup.close();
                         focus.focus();
@@ -267,22 +380,25 @@ component ModuleDropdown inherits Rectangle {
                 }
             }
 
-            Flickable {
-                x: 4px;
-                y: 4px;
-                width: parent.width - 8px;
-                height: parent.height - 8px;
-                content-height: menu-list.preferred-height;
+            menu-flick := Flickable {
+                x: root.popup-padding;
+                y: root.popup-padding;
+                width: parent.width - root.popup-padding * 2 - (root.has-scrollbar ? 12px : 0px);
+                height: parent.height - root.popup-padding * 2;
+                content-height: Math.max(menu-list.preferred-height, root.list-content-height);
+                content-y <=> root.menu-scroll-y;
                 interactive: false;
 
                 menu-list := VerticalLayout {
-                    spacing: 2px;
+                    spacing: root.item-spacing;
 
                     for label[idx] in root.options : Rectangle {
                         private property <bool> is-active: idx == root.selected-index;
                         private property <bool> is-highlighted: idx == root.highlighted-index;
-                        height: 30px;
+                        height: root.item-height;
                         border-radius: Theme.radius-sm;
+                        border-width: self.is-highlighted ? 1px : 0px;
+                        border-color: Theme.accent;
                         background: self.is-active
                             ? Theme.selected
                             : ((opt-touch.has-hover || self.is-highlighted) ? Theme.hover : Colors.transparent);
@@ -328,55 +444,14 @@ component ModuleDropdown inherits Rectangle {
                     }
                 }
             }
-        }
-    }
-}
 
-// Lightweight Fluent vertical scrollbar bound strictly to `Theme`.
-component FluentScrollbar inherits Rectangle {
-    in property <length> content-height;
-    in property <length> visible-height;
-    in-out property <length> content-y;
-
-    private property <length> max-scroll: Math.max(0px, root.content-height - root.visible-height);
-    private property <bool> scrollable: root.max-scroll > 1px;
-    private property <length> thumb-height: root.scrollable
-        ? Math.max(28px, root.height * (root.visible-height / Math.max(1px, root.content-height)))
-        : 0px;
-    private property <length> track-travel: Math.max(1px, root.height - root.thumb-height);
-    private property <float> ratio: root.scrollable
-        ? Math.clamp(-root.content-y / Math.max(1px, root.max-scroll), 0.0, 1.0)
-        : 0.0;
-    private property <length> drag-start-y: 0px;
-
-    width: root.scrollable ? 10px : 0px;
-    background: Colors.transparent;
-    visible: root.scrollable;
-
-    Rectangle {
-        x: 2px;
-        y: root.ratio * root.track-travel;
-        width: 6px;
-        height: root.thumb-height;
-        border-radius: 3px;
-        background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.border);
-
-        animate background { duration: Theme.anim-fast; }
-    }
-
-    bar-touch := TouchArea {
-        enabled: root.scrollable;
-        mouse-cursor: pointer;
-        pointer-event(ev) => {
-            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
-                root.drag-start-y = root.content-y;
-            }
-        }
-        moved => {
-            if (self.pressed && root.scrollable) {
-                let delta = self.mouse-y - self.pressed-y;
-                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
-                root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
+            FluentScrollbar {
+                x: parent.width - 12px;
+                y: root.popup-padding;
+                height: parent.height - root.popup-padding * 2;
+                content-height: menu-flick.content-height;
+                visible-height: menu-flick.height;
+                content-y <=> menu-flick.content-y;
             }
         }
     }

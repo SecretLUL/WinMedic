@@ -1499,41 +1499,51 @@ impl TweaksModule {
         // `testsigning` and `nointegritychecks` are part of the default
         // BitLocker BCD validation profile (PCR 11). Suspend BitLocker for one
         // reboot if active so the user is not locked into BitLocker Recovery.
-        let mut bitlocker_note = String::new();
-        if matches!(issue_id, BCD_TEST_SIGNING_ID | BCD_NO_INTEGRITY_CHECKS_ID) {
-            bitlocker_note = suspend_bitlocker_for_bcd_change(
+        let bitlocker = if matches!(issue_id, BCD_TEST_SIGNING_ID | BCD_NO_INTEGRITY_CHECKS_ID) {
+            suspend_bitlocker_for_bcd_change(
                 &*self.runner,
                 &self.windows_root,
                 &format!("removing '{element}'"),
             )
-            .await?;
+            .await?
+        } else {
+            BitLockerSuspension::none()
+        };
+
+        let result: Result<(), String> = async {
+            let out = self
+                .runner
+                .run(
+                    "bcdedit.exe",
+                    &["/deletevalue", "{current}", element],
+                    Duration::from_secs(15),
+                )
+                .await?;
+            if !out.success {
+                return Err(format!(
+                    "bcdedit /deletevalue {{current}} {element} failed (exit code {:?}): {}",
+                    out.exit_code,
+                    [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
+                ));
+            }
+            let after = self.read_bcd_state().await?;
+            if bcd_element_still_active(&after, issue_id) {
+                return Err(format!(
+                    "bcdedit accepted the delete, but '{element}' is still active in {{current}}."
+                ));
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = result {
+            return Err(bitlocker.rollback_on_error(&*self.runner, err).await);
         }
 
-        let out = self
-            .runner
-            .run(
-                "bcdedit.exe",
-                &["/deletevalue", "{current}", element],
-                Duration::from_secs(15),
-            )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "bcdedit /deletevalue {{current}} {element} failed (exit code {:?}): {}",
-                out.exit_code,
-                [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-            ));
-        }
-        let after = self.read_bcd_state().await?;
-        if bcd_element_still_active(&after, issue_id) {
-            return Err(format!(
-                "bcdedit accepted the delete, but '{element}' is still active in {{current}}."
-            ));
-        }
         Ok(format!(
             "Removed '{element}' from the current boot entry ({{current}}). A BCD backup was saved to {}.{} Restart Windows for the change to take effect.",
             backup_path.display(),
-            bitlocker_note
+            bitlocker.note
         ))
     }
 
@@ -2045,17 +2055,82 @@ pub(crate) async fn bitlocker_system_volume_protected(
     }
 }
 
+/// Outcome of preparing BitLocker before modifying a PCR 11 BCD setting.
+pub(crate) struct BitLockerSuspension {
+    /// Informational suffix for the repair success message.
+    pub note: String,
+    /// System drive (e.g. `"C:"`) whose protectors were actually suspended via
+    /// `manage-bde.exe -protectors -disable`, if any.
+    pub suspended_drive: Option<String>,
+}
+
+impl BitLockerSuspension {
+    pub(crate) fn none() -> Self {
+        Self {
+            note: String::new(),
+            suspended_drive: None,
+        }
+    }
+
+    /// Re-enable BitLocker protectors if this preparation actually suspended
+    /// them, and annotate `err` with the rollback result.
+    ///
+    /// If BitLocker was not suspended, `err` is returned unchanged. If
+    /// rollback fails, a prominent warning is appended with the exact
+    /// `manage-bde -protectors -enable <drive>` command so BitLocker never
+    /// stays silently suspended after a failed BCD repair.
+    pub(crate) async fn rollback_on_error(
+        &self,
+        runner: &dyn CommandRunner,
+        err: String,
+    ) -> String {
+        let Some(drive) = self.suspended_drive.as_deref() else {
+            return err;
+        };
+        match runner
+            .run(
+                "manage-bde.exe",
+                &["-protectors", "-enable", drive],
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(out) if out.success => {
+                format!("{err} BitLocker protection on {drive} was re-enabled.")
+            }
+            Ok(out) => {
+                let detail = [out.stderr.trim(), out.stdout.trim()]
+                    .join(" ")
+                    .trim()
+                    .to_string();
+                let reason = if detail.is_empty() {
+                    format!("exit code {:?}", out.exit_code)
+                } else {
+                    format!("exit code {:?}: {detail}", out.exit_code)
+                };
+                format!(
+                    "{err} WARNING: BitLocker protectors remain suspended on {drive} because re-enabling them failed ({reason}). Run `manage-bde -protectors -enable {drive}` from an elevated prompt to restore BitLocker protection."
+                )
+            }
+            Err(resume_err) => format!(
+                "{err} WARNING: BitLocker protectors remain suspended on {drive} because re-enabling them failed ({resume_err}). Run `manage-bde -protectors -enable {drive}` from an elevated prompt to restore BitLocker protection."
+            ),
+        }
+    }
+}
+
 /// Suspend BitLocker protection for one reboot before modifying a PCR 11
 /// BCD boot setting (`testsigning`, `nointegritychecks`, `hypervisorlaunchtype`).
 ///
-/// Returns an informational suffix for the repair result message when safe to
+/// Returns a [`BitLockerSuspension`] (carrying the informational suffix and the
+/// suspended drive letter for rollback on subsequent failure) when safe to
 /// proceed, or `Err(...)` aborting the change when BitLocker is confirmed
 /// active and `manage-bde` fails to suspend protectors.
 pub(crate) async fn suspend_bitlocker_for_bcd_change(
     runner: &dyn CommandRunner,
     windows_root: &std::path::Path,
     action_description: &str,
-) -> Result<String, String> {
+) -> Result<BitLockerSuspension, String> {
     let sys_drive = system_drive_letter(windows_root);
     match bitlocker_system_volume_protected(runner, &sys_drive).await {
         Some(true) => {
@@ -2080,15 +2155,19 @@ pub(crate) async fn suspend_bitlocker_for_bcd_change(
                         .trim()
                 ));
             }
-            Ok(format!(
-                " BitLocker protection on {sys_drive} was suspended for one reboot."
-            ))
+            Ok(BitLockerSuspension {
+                note: format!(
+                    " BitLocker protection on {sys_drive} was suspended for one reboot."
+                ),
+                suspended_drive: Some(sys_drive),
+            })
         }
-        Some(false) => Ok(String::new()),
-        None => Ok(
-            " Note: BitLocker status could not be verified — if BitLocker or Device Encryption is active, keep your 48-digit recovery key handy before restarting."
+        Some(false) => Ok(BitLockerSuspension::none()),
+        None => Ok(BitLockerSuspension {
+            note: " Note: BitLocker status could not be verified — if BitLocker or Device Encryption is active, keep your 48-digit recovery key handy before restarting."
                 .to_string(),
-        ),
+            suspended_drive: None,
+        }),
     }
 }
 
@@ -3226,5 +3305,284 @@ mod disable_regedit_tests {
             .await
             .unwrap_err();
         assert!(err2.contains("still in effect"), "{err2}");
+    }
+}
+
+#[cfg(test)]
+mod bitlocker_rollback_tests {
+    use super::*;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::utils::test_tmp::TempDir;
+
+    fn build_bcd_module(runner: MockCommandRunner, dir: &std::path::Path) -> TweaksModule {
+        TweaksModule::with_paths(
+            ModuleConfig::default(),
+            Arc::new(runner),
+            dir.join("hosts"),
+            dir.join("Registry.pol"),
+            dir.join("backups"),
+        )
+        .with_windows_root(PathBuf::from(r"D:\Windows"))
+    }
+
+    fn testsigning_active_json() -> String {
+        format!(
+            r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn fix_bcd_re_enables_bitlocker_on_bcdedit_failure_and_spawn_error() {
+        let dir = TempDir::new("bcd_bl_rollback_bcdedit");
+        let before = testsigning_active_json();
+
+        // 1. bcdedit /deletevalue exits non-zero -> rollback succeeds.
+        let mock_exit = MockCommandRunner::new();
+        mock_exit.add_response("BcdStore", CmdOutput::ok(&before));
+        mock_exit.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+        mock_exit.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+        mock_exit.add_response(
+            "manage-bde.exe -protectors -disable D: -rc 1",
+            CmdOutput::ok("Protectors suspended."),
+        );
+        mock_exit.add_response(
+            "bcdedit.exe /deletevalue {current} testsigning",
+            CmdOutput::failed(1, "The element data type specified is not recognized."),
+        );
+        mock_exit.add_response(
+            "manage-bde.exe -protectors -enable D:",
+            CmdOutput::ok("Protectors enabled."),
+        );
+
+        let err = build_bcd_module(mock_exit.clone(), &dir.path().join("exit"))
+            .fix(BCD_TEST_SIGNING_ID, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("bcdedit /deletevalue {current} testsigning failed"),
+            "{err}"
+        );
+        assert!(
+            err.contains("BitLocker protection on D: was re-enabled"),
+            "{err}"
+        );
+        let cmds = mock_exit.executed();
+        let disable_pos = cmds
+            .iter()
+            .position(|c| c.contains("manage-bde.exe -protectors -disable D: -rc 1"))
+            .expect("must disable BitLocker first");
+        let del_pos = cmds
+            .iter()
+            .position(|c| c.contains("bcdedit.exe /deletevalue {current} testsigning"))
+            .expect("must run bcdedit /deletevalue");
+        let enable_pos = cmds
+            .iter()
+            .position(|c| c.contains("manage-bde.exe -protectors -enable D:"))
+            .expect("must roll back BitLocker on bcdedit failure");
+        assert!(disable_pos < del_pos && del_pos < enable_pos, "{cmds:?}");
+
+        // 2. bcdedit /deletevalue runner returns Err(...) -> rollback succeeds.
+        let mock_spawn = MockCommandRunner::new();
+        mock_spawn.add_response("BcdStore", CmdOutput::ok(&before));
+        mock_spawn.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+        mock_spawn.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+        mock_spawn.add_response(
+            "manage-bde.exe -protectors -disable D: -rc 1",
+            CmdOutput::ok("Protectors suspended."),
+        );
+        // No response for bcdedit /deletevalue -> MockCommandRunner returns Err(...)
+        mock_spawn.add_response(
+            "manage-bde.exe -protectors -enable D:",
+            CmdOutput::ok("Protectors enabled."),
+        );
+
+        let err_spawn = build_bcd_module(mock_spawn.clone(), &dir.path().join("spawn"))
+            .fix(BCD_TEST_SIGNING_ID, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err_spawn.contains("BitLocker protection on D: was re-enabled"),
+            "{err_spawn}"
+        );
+        assert!(
+            mock_spawn
+                .executed()
+                .iter()
+                .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
+            "{:?}",
+            mock_spawn.executed()
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_bcd_re_enables_bitlocker_on_readback_mismatch_or_error() {
+        let dir = TempDir::new("bcd_bl_rollback_readback");
+        let before = testsigning_active_json();
+
+        // 1. Read-back still shows testsigning active -> rollback succeeds.
+        let mock_mismatch = MockCommandRunner::new();
+        mock_mismatch.add_response("BcdStore", CmdOutput::ok(&before));
+        mock_mismatch.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+        mock_mismatch.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+        mock_mismatch.add_response(
+            "manage-bde.exe -protectors -disable D: -rc 1",
+            CmdOutput::ok("Protectors suspended."),
+        );
+        mock_mismatch.add_response(
+            "bcdedit.exe /deletevalue {current} testsigning",
+            CmdOutput::ok(""),
+        );
+        mock_mismatch.add_response(
+            "manage-bde.exe -protectors -enable D:",
+            CmdOutput::ok("Protectors enabled."),
+        );
+
+        let err = build_bcd_module(mock_mismatch.clone(), &dir.path().join("mismatch"))
+            .fix(BCD_TEST_SIGNING_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("still active"), "{err}");
+        assert!(
+            err.contains("BitLocker protection on D: was re-enabled"),
+            "{err}"
+        );
+        assert!(
+            mock_mismatch
+                .executed()
+                .iter()
+                .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
+            "{:?}",
+            mock_mismatch.executed()
+        );
+
+        // 2. Read-back query fails after bcdedit -> rollback succeeds.
+        let mock_read_err = MockCommandRunner::new();
+        mock_read_err.add_response("BcdStore", CmdOutput::ok(&before));
+        mock_read_err.add_response_after(
+            "/deletevalue {current} testsigning",
+            "BcdStore",
+            CmdOutput::ok(r#"{"ok":false,"error":"WMI unavailable"}"#),
+        );
+        mock_read_err.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+        mock_read_err.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+        mock_read_err.add_response(
+            "manage-bde.exe -protectors -disable D: -rc 1",
+            CmdOutput::ok("Protectors suspended."),
+        );
+        mock_read_err.add_response(
+            "bcdedit.exe /deletevalue {current} testsigning",
+            CmdOutput::ok(""),
+        );
+        mock_read_err.add_response(
+            "manage-bde.exe -protectors -enable D:",
+            CmdOutput::ok("Protectors enabled."),
+        );
+
+        let err2 = build_bcd_module(mock_read_err.clone(), &dir.path().join("read_err"))
+            .fix(BCD_TEST_SIGNING_ID, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err2.contains("BitLocker protection on D: was re-enabled"),
+            "{err2}"
+        );
+        assert!(
+            mock_read_err
+                .executed()
+                .iter()
+                .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
+            "{:?}",
+            mock_read_err.executed()
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_bcd_warns_prominently_when_bitlocker_rollback_also_fails() {
+        let dir = TempDir::new("bcd_bl_rollback_fail");
+        let before = format!(
+            r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_NO_INTEGRITY_CHECKS},"boolean":true}}]}}"#
+        );
+
+        // 1. Rollback exits non-zero.
+        let mock_exit = MockCommandRunner::new();
+        mock_exit.add_response("BcdStore", CmdOutput::ok(&before));
+        mock_exit.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+        mock_exit.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+        mock_exit.add_response(
+            "manage-bde.exe -protectors -disable D: -rc 1",
+            CmdOutput::ok("Protectors suspended."),
+        );
+        mock_exit.add_response(
+            "bcdedit.exe /deletevalue {current} nointegritychecks",
+            CmdOutput::failed(1, "Access is denied."),
+        );
+        mock_exit.add_response(
+            "manage-bde.exe -protectors -enable D:",
+            CmdOutput::failed(1, "TPM error"),
+        );
+
+        let err = build_bcd_module(mock_exit.clone(), &dir.path().join("exit"))
+            .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Access is denied"), "{err}");
+        assert!(
+            err.contains("WARNING: BitLocker protectors remain suspended on D:"),
+            "{err}"
+        );
+        assert!(err.contains("manage-bde -protectors -enable D:"), "{err}");
+        assert!(err.contains("TPM error"), "{err}");
+
+        // 2. Rollback command fails to spawn (runner Err).
+        let mock_spawn = MockCommandRunner::new();
+        mock_spawn.add_response("BcdStore", CmdOutput::ok(&before));
+        mock_spawn.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+        mock_spawn.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+        mock_spawn.add_response(
+            "manage-bde.exe -protectors -disable D: -rc 1",
+            CmdOutput::ok("Protectors suspended."),
+        );
+        mock_spawn.add_response(
+            "bcdedit.exe /deletevalue {current} nointegritychecks",
+            CmdOutput::failed(1, "Access is denied."),
+        );
+        // No mock response for -enable -> runner returns Err(...)
+
+        let err_spawn = build_bcd_module(mock_spawn.clone(), &dir.path().join("spawn"))
+            .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err_spawn.contains("WARNING: BitLocker protectors remain suspended on D:"),
+            "{err_spawn}"
+        );
+        assert!(
+            err_spawn.contains("manage-bde -protectors -enable D:"),
+            "{err_spawn}"
+        );
+
+        // 3. BitLocker OFF -> failure must NOT invoke manage-bde at all.
+        let mock_off = MockCommandRunner::new();
+        mock_off.add_response("BcdStore", CmdOutput::ok(&before));
+        mock_off.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+        mock_off.add_response("Win32_EncryptableVolume", CmdOutput::ok("OFF\n"));
+        mock_off.add_response(
+            "bcdedit.exe /deletevalue {current} nointegritychecks",
+            CmdOutput::failed(1, "Access is denied."),
+        );
+
+        let err_off = build_bcd_module(mock_off.clone(), &dir.path().join("off"))
+            .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
+            .await
+            .unwrap_err();
+        assert!(!err_off.contains("BitLocker"), "{err_off}");
+        assert!(
+            !mock_off
+                .executed()
+                .iter()
+                .any(|c| c.contains("manage-bde.exe")),
+            "{:?}",
+            mock_off.executed()
+        );
     }
 }
