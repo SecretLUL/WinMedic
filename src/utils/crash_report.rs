@@ -558,7 +558,8 @@ fn is_path_prefix_end_boundary(needle: &str, after: &str) -> bool {
             && !PROSE_STOPS
                 .iter()
                 .any(|stop| clean.eq_ignore_ascii_case(stop))
-            && next_token.ends_with([')', ']', '}', '>', '"', '\''])
+            && (after_space.len() == next_token.len()
+                || next_token.ends_with(['.', ':', '!', ')', ']', '}', '>', '"', '\'']))
         {
             return false;
         }
@@ -1338,6 +1339,16 @@ mod tests {
             (
                 r"ProfileImagePath=C:\Users\John Doe)",
                 r"ProfileImagePath=C:\Users\<user>)",
+                "Doe",
+            ),
+            (
+                r"still in C:\Users\John Doe.",
+                r"still in C:\Users\<user>.",
+                "Doe",
+            ),
+            (
+                r"ProfileImagePath=C:\Users\John Doe",
+                r"ProfileImagePath=C:\Users\<user>",
                 "Doe",
             ),
             (
