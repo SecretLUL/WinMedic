@@ -191,10 +191,12 @@ fn checkpoint_script(description: &str) -> String {
             $before = Get-MaxSeq
             # Turns System Protection on for the system drive if it is off.
             Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
-            # Windows reports its rate limit as a *warning*, not an error, so
-            # -ErrorAction cannot catch it and the call still "succeeds". The
-            # only reliable check is whether a new sequence number appeared.
-            Checkpoint-Computer -Description {} -RestorePointType 'MODIFY_SETTINGS' -WarningAction SilentlyContinue
+            # Windows reports its 24h rate limit as a *warning*, not an error,
+            # so -WarningAction SilentlyContinue lets throttling fall through
+            # to the sequence-number comparison, while -ErrorAction Stop turns
+            # real VSS / SRService / GPO / shadow-storage errors into catchable
+            # exceptions instead of misreporting them as Throttled.
+            Checkpoint-Computer -Description {} -RestorePointType 'MODIFY_SETTINGS' -WarningAction SilentlyContinue -ErrorAction Stop
             $after = Get-MaxSeq
             "{}SEQ:" + $before + ":" + $after
         }} catch {{
@@ -260,6 +262,7 @@ impl DailyLimit {
     /// Note the limit and set it to 0. A note that is there already is from a
     /// run that never put the limit back: it holds the real old value, and
     /// the 0 in the registry is that run's.
+    #[cfg(test)]
     fn lift(self) -> std::io::Result<LiftedLimit> {
         if self.note.get_value::<String, _>(FREQUENCY_BEFORE).is_err() {
             let before = match self.limit.get_value::<u32, _>(CREATION_FREQUENCY) {
@@ -269,8 +272,11 @@ impl DailyLimit {
             };
             self.note.set_value(FREQUENCY_BEFORE, &before)?;
         }
-        let lifted = LiftedLimit(self);
-        lifted.0.limit.set_value(CREATION_FREQUENCY, &0u32)?;
+        let lifted = LiftedLimit {
+            limit: self,
+            _lock: None,
+        };
+        lifted.limit.limit.set_value(CREATION_FREQUENCY, &0u32)?;
         Ok(lifted)
     }
 
@@ -291,22 +297,208 @@ impl DailyLimit {
     }
 }
 
-/// The limit while it is lifted; dropped, it is put back.
-struct LiftedLimit(DailyLimit);
+/// Exclusive cross-process lock file inside `%ProgramData%\WinMedic` held
+/// while a WinMedic process has lifted `SystemRestorePointCreationFrequency`.
+///
+/// Uses an exclusive file handle (`share_mode(0)` + `FILE_FLAG_DELETE_ON_CLOSE`
+/// on Windows) rather than a Win32 mutex so it has no thread affinity across
+/// Tokio `.await` points while still being released automatically by the OS
+/// kernel if the process terminates unexpectedly.
+const LIMIT_LOCK_FILE_NAME: &str = ".restore_point_limit.lock";
+
+struct LimitLock {
+    #[cfg(windows)]
+    _dir: std::fs::File,
+    _file: std::fs::File,
+}
+
+impl LimitLock {
+    /// Non-blocking attempt to acquire the restore-point limit lock in `dir`.
+    /// Returns `None` if another WinMedic process currently holds the lock, or
+    /// if `dir` is a link/junction or fails the admin-only ACL check when
+    /// `require_admin_acl` is true.
+    fn try_acquire_in(dir: &std::path::Path, require_admin_acl: bool) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use crate::utils::acl::{self, Part};
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+
+            if require_admin_acl {
+                acl::create_admin_only_dir(dir).ok()?;
+            } else {
+                for ancestor in dir
+                    .ancestors()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    match ancestor.symlink_metadata() {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink()
+                                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                                || !meta.is_dir()
+                            {
+                                return None;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if let Err(err) = std::fs::create_dir(ancestor)
+                                && err.kind() != std::io::ErrorKind::AlreadyExists
+                            {
+                                return None;
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            }
+
+            let dir_handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .ok()?;
+            let dir_meta = dir_handle.metadata().ok()?;
+            if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !dir_meta.is_dir()
+            {
+                return None;
+            }
+            let canonical_dir = acl::final_path_of_file(&dir_handle).ok()?;
+            if !acl::same_final_path(dir, &canonical_dir) {
+                return None;
+            }
+            if require_admin_acl
+                && acl::who_else_can_change_file(&dir_handle, Part::Store)
+                    .ok()?
+                    .is_some()
+            {
+                return None;
+            }
+
+            let lock_path = canonical_dir.join(LIMIT_LOCK_FILE_NAME);
+            if lock_path.symlink_metadata().is_ok_and(|meta| {
+                meta.file_type().is_symlink()
+                    || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            }) {
+                return None;
+            }
+
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&lock_path)
+                .ok()?;
+            let file_meta = file.metadata().ok()?;
+            if file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file_meta.is_dir()
+            {
+                return None;
+            }
+            let actual = acl::final_path_of_file(&file).ok()?;
+            if !acl::same_final_path(&lock_path, &actual) {
+                return None;
+            }
+            Some(Self {
+                _dir: dir_handle,
+                _file: file,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = require_admin_acl;
+            std::fs::create_dir_all(dir).ok()?;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open(dir.join(LIMIT_LOCK_FILE_NAME))
+                .ok()?;
+            Some(Self { _file: file })
+        }
+    }
+}
+
+fn default_limit_lock_dir() -> std::path::PathBuf {
+    crate::safety::reg_backup::program_data().join("WinMedic")
+}
+
+/// The limit while it is lifted; dropped, it is put back before releasing the
+/// cross-process lock.
+struct LiftedLimit {
+    limit: DailyLimit,
+    _lock: Option<LimitLock>,
+}
 
 impl Drop for LiftedLimit {
     fn drop(&mut self) {
-        let _ = self.0.put_back();
+        let _ = self.limit.put_back();
     }
+}
+
+impl DailyLimit {
+    /// Note the limit and set it to 0 while holding `lock` so concurrent
+    /// WinMedic startups (`put_back_daily_limit`) will not restore the throttle
+    /// mid-checkpoint.
+    fn lift_with_lock(self, lock: LimitLock) -> std::io::Result<LiftedLimit> {
+        if self.note.get_value::<String, _>(FREQUENCY_BEFORE).is_err() {
+            let before = match self.limit.get_value::<u32, _>(CREATION_FREQUENCY) {
+                Ok(minutes) => minutes.to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => NOT_SET.to_string(),
+                Err(e) => return Err(e),
+            };
+            self.note.set_value(FREQUENCY_BEFORE, &before)?;
+        }
+        let lifted = LiftedLimit {
+            limit: self,
+            _lock: Some(lock),
+        };
+        lifted.limit.limit.set_value(CREATION_FREQUENCY, &0u32)?;
+        Ok(lifted)
+    }
+
+    fn has_note(&self) -> bool {
+        self.note.get_value::<String, _>(FREQUENCY_BEFORE).is_ok()
+    }
+}
+
+/// Restore the daily limit if a stale note is present AND no other WinMedic
+/// process currently holds the restore-point limit lock in `lock_dir`.
+fn put_back_if_unlocked(
+    lock_dir: &std::path::Path,
+    require_admin_acl: bool,
+    open_limit: impl FnOnce() -> Option<DailyLimit>,
+) {
+    let Some(limit) = open_limit() else {
+        return;
+    };
+    if !limit.has_note() {
+        return;
+    }
+    let Some(_lock) = LimitLock::try_acquire_in(lock_dir, require_admin_acl) else {
+        // Another WinMedic process is actively creating a restore point (or the
+        // lock folder is not trustworthy): do not sabotage its lifted limit.
+        return;
+    };
+    let _ = limit.put_back();
 }
 
 /// Put Windows' once-a-day limit for restore points back if an earlier
 /// WinMedic was ended while it had it lifted. For the start of the program;
 /// see [`DailyLimit`].
+///
+/// Skips restoring the limit if another WinMedic instance currently holds the
+/// cross-process restore-point lock (e.g. a GUI repair running concurrently
+/// with `WinMedicHelper` or `winmedic --scan`).
 pub fn put_back_daily_limit() {
-    if let Some(limit) = DailyLimit::of_this_windows(false) {
-        let _ = limit.put_back();
-    }
+    let lock_dir = default_limit_lock_dir();
+    put_back_if_unlocked(&lock_dir, true, || DailyLimit::of_this_windows(false));
 }
 
 /// Create a Windows System Restore Point (VSS Checkpoint).
@@ -320,8 +512,13 @@ pub fn put_back_daily_limit() {
 /// the machine running the code without saying so out loud.
 async fn create_system_restore_point(description: &str) -> RestorePointResult {
     let script = checkpoint_script(description);
-    // Without the lift Windows may decline, which the result then says.
-    let _lifted = DailyLimit::of_this_windows(true).and_then(|limit| limit.lift().ok());
+    // Hold the cross-process lock for the entire duration of the frequency
+    // override + Checkpoint-Computer call so another WinMedic instance starting
+    // up (`put_back_daily_limit`) cannot restore the 24h throttle mid-flight.
+    let lock_dir = default_limit_lock_dir();
+    let _lifted = LimitLock::try_acquire_in(&lock_dir, true).and_then(|lock| {
+        DailyLimit::of_this_windows(true).and_then(|l| l.lift_with_lock(lock).ok())
+    });
 
     match run_powershell(&script, Duration::from_secs(180)).await {
         Ok(out) => {
@@ -677,8 +874,8 @@ mod tests {
     fn the_daily_limit_is_lifted_for_the_checkpoint_and_put_back() {
         // Not set, as on an untouched Windows.
         let lifted = daily_limit("unset").lift().unwrap();
-        assert_eq!(frequency(&lifted.0), Some(0));
-        assert_eq!(note(&lifted.0).as_deref(), Some(NOT_SET));
+        assert_eq!(frequency(&lifted.limit), Some(0));
+        assert_eq!(note(&lifted.limit).as_deref(), Some(NOT_SET));
         drop(lifted);
         let after = daily_limit("unset");
         assert_eq!(frequency(&after), None, "the value is gone again");
@@ -688,7 +885,7 @@ mod tests {
         let limit = daily_limit("set");
         limit.limit.set_value(CREATION_FREQUENCY, &720u32).unwrap();
         let lifted = limit.lift().unwrap();
-        assert_eq!(frequency(&lifted.0), Some(0));
+        assert_eq!(frequency(&lifted.limit), Some(0));
         drop(lifted);
         let after = daily_limit("set");
         assert_eq!(frequency(&after), Some(720));
@@ -711,7 +908,7 @@ mod tests {
 
         // Another checkpoint first: 0 is not taken for the old value.
         let lifted = left.lift().unwrap();
-        assert_eq!(note(&lifted.0).as_deref(), Some("1440"));
+        assert_eq!(note(&lifted.limit).as_deref(), Some("1440"));
         std::mem::forget(lifted);
 
         let next_start = daily_limit("killed");
@@ -978,5 +1175,85 @@ mod tests {
         assert!(
             parse_restore_points("something else\nx | y | 20261009201051.313055-000").is_empty()
         );
+    }
+
+    #[test]
+    fn checkpoint_script_stops_on_non_terminating_errors_while_silencing_warnings() {
+        let script = checkpoint_script("Before repairs");
+        let call_line = script
+            .lines()
+            .find(|line| line.contains("Checkpoint-Computer"))
+            .expect("script must invoke Checkpoint-Computer");
+        assert!(
+            call_line.contains("-ErrorAction Stop"),
+            "Checkpoint-Computer must use -ErrorAction Stop so VSS/GPO errors enter catch: {call_line}"
+        );
+        assert!(
+            call_line.contains("-WarningAction SilentlyContinue"),
+            "Checkpoint-Computer must still silence 24h throttle warnings: {call_line}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn put_back_if_unlocked_does_not_sabotage_in_flight_restore_point_and_recovers_stale() {
+        let lock_dir = std::env::temp_dir().join(format!(
+            "winmedic_rp_lock_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&lock_dir).unwrap();
+
+        let hive_name = format!("race_{}", std::process::id());
+        let limit = daily_limit(&hive_name);
+        limit.limit.set_value(CREATION_FREQUENCY, &1440u32).unwrap();
+
+        // Instance A acquires the cross-process lock and lifts the limit to 0.
+        let lock = LimitLock::try_acquire_in(&lock_dir, false).expect("initial lock acquisition");
+        let lifted = limit.lift_with_lock(lock).unwrap();
+        assert_eq!(frequency(&lifted.limit), Some(0));
+        assert_eq!(note(&lifted.limit).as_deref(), Some("1440"));
+
+        // Instance B (`WinMedicHelper` or `winmedic --scan`) starts mid-flight
+        // and calls `put_back_if_unlocked`: it MUST leave frequency at 0 and
+        // preserve the note while Instance A holds the lock.
+        put_back_if_unlocked(&lock_dir, false, || Some(daily_limit(&hive_name)));
+        let during = daily_limit(&hive_name);
+        assert_eq!(
+            frequency(&during),
+            Some(0),
+            "startup put_back must not restore throttle while a checkpoint is in flight"
+        );
+        assert_eq!(note(&during).as_deref(), Some("1440"));
+
+        // Dropping Instance A's guard restores the limit and releases the lock.
+        drop(lifted);
+        let after_drop = daily_limit(&hive_name);
+        assert_eq!(frequency(&after_drop), Some(1440));
+        assert_eq!(note(&after_drop), None);
+
+        // Simulate a crashed process that left the limit lifted (0) and note
+        // behind, with nobody holding the lock file anymore (even if a stale
+        // 0-byte lock file survived a power cut).
+        after_drop
+            .limit
+            .set_value(CREATION_FREQUENCY, &0u32)
+            .unwrap();
+        after_drop
+            .note
+            .set_value(FREQUENCY_BEFORE, &"1440")
+            .unwrap();
+        std::fs::write(lock_dir.join(LIMIT_LOCK_FILE_NAME), b"").unwrap();
+
+        // Next startup acquires the lock and cleans up the stale state.
+        put_back_if_unlocked(&lock_dir, false, || Some(daily_limit(&hive_name)));
+        let recovered = daily_limit(&hive_name);
+        assert_eq!(frequency(&recovered), Some(1440));
+        assert_eq!(note(&recovered), None);
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
     }
 }
