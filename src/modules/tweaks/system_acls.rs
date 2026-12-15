@@ -636,7 +636,7 @@ pub fn build_repair_commands(
 
 fn format_backup_snapshot(target: &SystemDirTarget, finding: &SystemAclFinding) -> String {
     let mut lines = vec![
-        format!("# WinMedic ACL backup before non-recursive repair"),
+        "# WinMedic ACL backup before non-recursive repair".to_string(),
         format!("# Timestamp: {}", chrono::Local::now().to_rfc3339()),
         format!("# Path: {}", target.path.display()),
     ];
