@@ -186,6 +186,43 @@ impl RegBackupManager {
                 self.backup_dir.display()
             )
         };
+        // When checking permissions on the real backup tree (`%ProgramData%\WinMedic\backups`),
+        // create, pin, and verify the non-root parent (`%ProgramData%\WinMedic`)
+        // with `Part::Store` BEFORE creating `self.backup_dir`. Otherwise an
+        // unprivileged user who pre-created an empty regular `WinMedic` folder
+        // (permitted by `C:\ProgramData`'s `Users: AD`) could have `backups`
+        // created inside a user-owned folder or race `FSCTL_SET_REPARSE_POINT`.
+        let _parent_guard = if self.checked
+            && let Some(parent) = self.backup_dir.parent().filter(|p| p.parent().is_some())
+        {
+            acl::create_admin_only_dir(parent).map_err(unusable)?;
+            let (parent_handle, parent_real) = open_held(parent, true).map_err(unusable)?;
+            #[cfg(windows)]
+            if !acl::same_final_path(parent, &parent_real) {
+                return Err(unusable(format!(
+                    "its parent {} leads to {} through a link or junction",
+                    parent.display(),
+                    parent_real.display()
+                )));
+            }
+            if let Some(who) =
+                acl::who_else_can_change_file(&parent_handle, Part::Store).map_err(|e| {
+                    unusable(format!(
+                        "the permissions of {} could not be read ({e})",
+                        parent.display()
+                    ))
+                })?
+            {
+                return Err(unusable(format!(
+                    "{who} can change {}; delete that folder, then repair again",
+                    parent.display()
+                )));
+            }
+            Some(parent_handle)
+        } else {
+            None
+        };
+
         let created = if self.checked {
             acl::create_admin_only_dir(&self.backup_dir)
         } else {
@@ -200,38 +237,13 @@ impl RegBackupManager {
                 real.display()
             )));
         }
-        if self.checked {
-            if let Some(who) = acl::who_else_can_change_file(&folder, Part::Store)
+        if self.checked
+            && let Some(who) = acl::who_else_can_change_file(&folder, Part::Store)
                 .map_err(|e| unusable(format!("its permissions could not be read ({e})")))?
-            {
-                return Err(unusable(format!(
-                    "{who} can change it; delete that folder, then repair again"
-                )));
-            }
-            if let Some(parent) = self.backup_dir.parent().filter(|p| p.parent().is_some()) {
-                let (parent_handle, parent_real) = open_held(parent, true).map_err(unusable)?;
-                #[cfg(windows)]
-                if !acl::same_final_path(parent, &parent_real) {
-                    return Err(unusable(format!(
-                        "its parent {} leads to {} through a link or junction",
-                        parent.display(),
-                        parent_real.display()
-                    )));
-                }
-                if let Some(who) = acl::who_else_can_change_file(&parent_handle, Part::Folder)
-                    .map_err(|e| {
-                        unusable(format!(
-                            "the permissions of {} could not be read ({e})",
-                            parent.display()
-                        ))
-                    })?
-                {
-                    return Err(unusable(format!(
-                        "{who} can change {}; delete that folder, then repair again",
-                        parent.display()
-                    )));
-                }
-            }
+        {
+            return Err(unusable(format!(
+                "{who} can change it; delete that folder, then repair again"
+            )));
         }
         Ok((folder, real))
     }
@@ -1078,6 +1090,7 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
     let mut lines = text.split("\r\n");
     let mut header = None;
     let mut first = None;
+    let mut first_rest = None;
     for line in lines.by_ref() {
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if header.is_some() {
@@ -1088,16 +1101,15 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
             }
             continue;
         }
-        let named = line.len() >= starts.len()
-            && line.is_char_boundary(starts.len())
-            && (line[..starts.len()].eq_ignore_ascii_case(&starts)
-                || line[..starts.len()].to_lowercase() == starts.to_lowercase());
-        if header.is_some() && named {
+        if header.is_some()
+            && let Some(rest) = strip_prefix_ignore_case(line, &starts)
+        {
             first = Some(line);
+            first_rest = Some(rest);
             break;
         }
     }
-    let (Some(header), Some(first)) = (header, first) else {
+    let (Some(header), Some(first), Some(first_rest)) = (header, first, first_rest) else {
         return Err(format!(
             "reg export wrote no {value_name} directly under {key_path}"
         ));
@@ -1114,7 +1126,7 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
             }
         }
     }
-    let string = first[starts.len()..].strip_prefix('"');
+    let string = first_rest.strip_prefix('"');
     let unclosed = string.is_some_and(|s| value.len() > 1 || !closes_string(s));
     if unclosed || value.iter().any(|line| line.contains(['\r', '\n', '\0'])) {
         return Err(format!(
@@ -1125,6 +1137,35 @@ fn cut_value(export: &[u8], key_path: &str, value_name: &str) -> Result<Vec<u8>,
         "{REG_EXPORT_SIGNATURE}\r\n\r\n{header}\r\n{}\r\n\r\n",
         value.join("\r\n")
     )))
+}
+
+/// Strip `prefix` from the start of `line` case-insensitively across full
+/// Unicode (including characters like `İ` whose lowercase expansion changes
+/// UTF-8 byte length), returning the remaining slice on a valid char boundary.
+fn strip_prefix_ignore_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    if line.len() >= prefix.len()
+        && line.is_char_boundary(prefix.len())
+        && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        return Some(&line[prefix.len()..]);
+    }
+    let needle: Vec<char> = prefix.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Some(line);
+    }
+    let mut matched = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        for lower in ch.to_lowercase() {
+            if needle.get(matched) != Some(&lower) {
+                return None;
+            }
+            matched += 1;
+        }
+        if matched == needle.len() {
+            return Some(&line[byte_idx + ch.len_utf8()..]);
+        }
+    }
+    None
 }
 
 /// Whether the rest of a `"..."` string line ends with its closing quote: a
@@ -1365,6 +1406,42 @@ mod security_tests {
         // Missing value returns Ok(None).
         assert_eq!(read_value_from_regkey(&key, "NoSuchValue").unwrap(), None);
 
+        // Unicode case-folding that changes UTF-8 byte length (`İ` -> `i\u{307}`).
+        let turkish_export = reg_export_bytes(
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Test]\r\n\"\u{0130}cd\"=\"ok\"\r\n\r\n",
+        );
+        let cut_turkish = cut_value(&turkish_export, r"HKLM\SOFTWARE\Test", "i\u{0307}cd").unwrap();
+        assert!(
+            reg_export_text(&cut_turkish)
+                .unwrap()
+                .contains("\"\u{0130}cd\"=\"ok\"")
+        );
+
         drop((key, root));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn checked_open_folder_rejects_user_owned_parent_before_creating_backups() {
+        let dir = ScopedDir::new("user_owned_parent");
+        let parent = dir.0.join("WinMedic");
+        std::fs::create_dir(&parent).unwrap();
+        let backups = parent.join("backups");
+
+        let mgr = RegBackupManager::checked_at(backups.clone());
+        let runner = MockCommandRunner::new();
+        runner.add_response("reg.exe export", CmdOutput::ok(""));
+
+        let err = mgr
+            .export_key_with(&runner, r"HKLM\SOFTWARE\WinMedicTest", "test")
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot be used"), "{err}");
+        assert!(err.contains("can change"), "{err}");
+        assert!(
+            !backups.exists(),
+            "backups child directory must NOT be created inside a user-owned WinMedic parent"
+        );
+        assert!(runner.executed().is_empty());
     }
 }
