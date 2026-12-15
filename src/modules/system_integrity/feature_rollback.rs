@@ -231,9 +231,10 @@ fn feed_whole(reader: &mut RollbackReader, path: &Path, raw: &mut Vec<u8>) {
 /// The last `tail_bytes` of each log are streamed first: that is where a
 /// start's installers are logged. A rollback found there is then checked
 /// against the logs as a whole, streamed a line at a time, since the
-/// installation that made it good can lie further back in a newer log than
-/// the part read. A rollback only further back than the ends is older than
-/// what they hold, and is left alone.
+/// installation that made it good (or an even newer unresolved rollback of
+/// the same installer) can lie further back in a newer log than the part
+/// read. A rollback only further back than the ends is older than what they
+/// hold, and is left alone.
 pub fn rollbacks_in(logs: &[PathBuf], tail_bytes: u64) -> Vec<Rollback> {
     let mut raw = Vec::new();
     let mut tail_reader = RollbackReader::default();
@@ -251,10 +252,11 @@ pub fn rollbacks_in(logs: &[PathBuf], tail_bytes: u64) -> Vec<Rollback> {
     let whole = whole.rollbacks();
     found
         .into_iter()
-        .filter(|rollback| {
+        .filter_map(|rollback| {
             whole
                 .iter()
-                .any(|still| still.guid == rollback.guid && still.at == rollback.at)
+                .find(|still| still.guid == rollback.guid && still.at >= rollback.at)
+                .cloned()
         })
         .collect()
 }
@@ -464,6 +466,36 @@ mod tests {
             "the ends alone miss the installation"
         );
         assert!(rollbacks_in(&paths, 8192).is_empty());
+    }
+
+    #[test]
+    fn a_newer_rollback_before_the_tail_of_a_later_log_is_kept_and_updated() {
+        // Older log has unresolved rollback (G, t1) within its tail.
+        // Newer log (> tail_bytes) has a second rollback (G, t2) BEFORE its
+        // tail, followed by > tail_bytes of unrelated filler and NO S_OK install.
+        let mut second_log = ROLLED_BACK_AGAIN.to_vec();
+        second_log.extend(filler(200));
+        let logs = make_logs(
+            "repeated_rollback",
+            &[
+                ("CbsPersist_1.log", ROLLED_BACK.to_vec()),
+                ("CbsPersist_2.log", second_log),
+            ],
+        );
+        let paths = [logs.join("CbsPersist_1.log"), logs.join("CbsPersist_2.log")];
+
+        // Sanity check: Pass 1 (tails alone) sees only the older t1 rollback.
+        let ends: Vec<String> = paths.iter().filter_map(|p| tail(p, 8192)).collect();
+        let tail_only = unresolved_rollbacks(&ends.join("\n"));
+        assert_eq!(tail_only.len(), 1);
+        assert_eq!(tail_only[0].at, "2026-10-08 20:55:05");
+
+        // Pass 2 sees the newer t2 rollback and must keep it (returning the
+        // up-to-date t2 record) instead of dropping it due to t2 != t1.
+        let found = rollbacks_in(&paths, 8192);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].guid, CONTAINER_INSTALLER);
+        assert_eq!(found[0].at, "2026-10-08 21:19:36");
     }
 
     #[test]
