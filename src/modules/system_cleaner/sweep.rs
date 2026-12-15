@@ -472,15 +472,13 @@ fn sweep_log_dir_handle(root_dir: HANDLE, dir: HANDLE) -> CleanStats {
     stats
 }
 
-/// The smallest amount of reclaimable data worth raising a cleanup finding for.
-pub const MIN_REPORTABLE_CLEANUP_BYTES: u64 = 10 * 1024 * 1024;
-
-/// The same floor for browser caches, which refill faster than anything else.
-pub const MIN_REPORTABLE_BROWSER_CACHE_BYTES: u64 = 50 * 1024 * 1024;
-
-/// Whether a finding is worth raising for the data actually found.
-pub fn worth_reporting(stats: DirStats, floor_bytes: u64) -> bool {
-    stats.bytes >= floor_bytes
+/// Whether a finding exceeds the configured reclaimable-size threshold.
+///
+/// Matches [`crate::modules::storage::StorageModule`] (`>` rather than `>=`) so
+/// a `0` threshold still requires at least 1 byte and never reports empty
+/// directories.
+pub fn worth_reporting(stats: DirStats, threshold_bytes: u64) -> bool {
+    stats.bytes > threshold_bytes
 }
 
 /// Files Windows writes back the moment they are removed (`desktop.ini`).

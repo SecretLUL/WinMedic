@@ -2,8 +2,11 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// File name of the config file inside the WinMedic config directory.
+/// File name of the config file inside `%ProgramData%\WinMedic`.
 pub const CONFIG_FILE_NAME: &str = "config.json";
+
+/// Maximum accepted `config.json` file size (1 MiB).
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Whether a SemVer string represents a pre-release build (contains a `-` suffix).
 pub fn is_prerelease_version(version: &str) -> bool {
@@ -76,35 +79,85 @@ impl ConfigStatus {
     }
 }
 
+/// Internal error returned by [`AppConfig::parse_file`], separating
+/// quarantinable file corruption from untrusted paths (links, junctions, or
+/// untrusted directory ACLs) that must never be renamed.
+struct ParseError {
+    message: String,
+    quarantinable: bool,
+}
+
 /// Move an unusable config file aside, returning where it was preserved.
 ///
-/// The file is renamed rather than deleted, so whatever the user had in there
-/// is still recoverable by hand.
+/// Pins the parent directory without `FILE_SHARE_DELETE` (going through the
+/// central admin-only gatekeeper when under `%ProgramData%\WinMedic`), opens
+/// the source file non-following with `DELETE` access, and renames that exact
+/// verified handle without replacing an existing destination.
 fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
-    if !crate::utils::fs_stats::reached_without_link(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("{} is or lies behind a link or junction", path.display()),
-        ));
-    }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| CONFIG_FILE_NAME.to_string());
-    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        )
+    })?;
+    let (_pinned_dir, canonical_dir) = crate::utils::fs_stats::open_pinned_dir(dir, false)?;
 
-    let mut dest = dir.join(format!("{}.corrupt-{}", file_name, stamp));
-    // Two failures inside the same second must not overwrite each other.
-    // Use symlink_metadata so dangling symlinks are not overwritten either.
-    let mut counter = 1;
-    while dest.symlink_metadata().is_ok() {
-        dest = dir.join(format!("{}.corrupt-{}-{}", file_name, stamp, counter));
-        counter += 1;
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+        opts.access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0);
     }
+    #[cfg(not(windows))]
+    {
+        opts.read(true);
+    }
+    let source =
+        crate::utils::fs_stats::open_verified_file(&canonical_dir, file_name, &mut opts, 0)?;
 
-    std::fs::rename(path, &dest)?;
-    Ok(dest)
+    let name_str = file_name.to_string_lossy();
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let mut counter: u32 = 0;
+
+    loop {
+        let candidate_name = if counter == 0 {
+            format!("{name_str}.corrupt-{stamp}")
+        } else {
+            format!("{name_str}.corrupt-{stamp}-{counter}")
+        };
+        let dest = canonical_dir.join(&candidate_name);
+        if dest.symlink_metadata().is_ok() {
+            counter = counter.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "too many quarantined config files",
+                )
+            })?;
+            continue;
+        }
+        #[cfg(windows)]
+        let rename_res = crate::utils::fs_stats::rename_open_handle_no_replace(&source, &dest);
+        #[cfg(not(windows))]
+        let rename_res = {
+            drop(source);
+            std::fs::rename(canonical_dir.join(file_name), &dest)
+        };
+        match rename_res {
+            Ok(()) => return Ok(dir.join(candidate_name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter = counter.checked_add(1).ok_or(e)?;
+                #[cfg(not(windows))]
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "quarantine destination already exists",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// A finding the user archived. It stays out of the list, the counts, the
@@ -341,9 +394,9 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Standard path for `config.json`: `%ProgramData%\WinMedic\config.json`.
     pub fn config_path() -> PathBuf {
-        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("WinMedic").join(CONFIG_FILE_NAME)
+        crate::utils::known_folders::app_data_dir().join(CONFIG_FILE_NAME)
     }
 
     /// Load the config, discarding any information about how it went.
@@ -362,24 +415,32 @@ impl AppConfig {
     /// Load the config from an explicit path.
     ///
     /// This is the seam the tests use so they operate on a sandbox rather than
-    /// the real `%APPDATA%\WinMedic\config.json`.
+    /// the real `%ProgramData%\WinMedic\config.json`.
     ///
     /// An unusable file is moved aside before the caller gets a chance to save
     /// over it, so a hand edit with one missing brace costs the user their
-    /// settings for this session but never the file itself.
+    /// settings for this session but never the file itself. Untrusted paths
+    /// (links, junctions, or directories failing the admin-only gatekeeper) are
+    /// never quarantined.
     pub fn load_from(path: &Path) -> (Self, ConfigStatus) {
         match Self::parse_file(path) {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
             Ok(None) => (Self::default(), ConfigStatus::Missing),
-            Err(error) => {
-                let quarantined = if crate::utils::fs_stats::reached_without_link(path) {
+            Err(ParseError {
+                message,
+                quarantinable,
+            }) => {
+                let quarantined = if quarantinable {
                     quarantine(path).ok()
                 } else {
                     None
                 };
                 (
                     Self::default(),
-                    ConfigStatus::Corrupt { error, quarantined },
+                    ConfigStatus::Corrupt {
+                        error: message,
+                        quarantined,
+                    },
                 )
             }
         }
@@ -404,23 +465,34 @@ impl AppConfig {
         match Self::parse_file(path) {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
             Ok(None) => (Self::default(), ConfigStatus::Missing),
-            Err(error) => (Self::default(), ConfigStatus::LeftInPlace { error }),
+            Err(ParseError { message, .. }) => (
+                Self::default(),
+                ConfigStatus::LeftInPlace { error: message },
+            ),
         }
     }
 
     /// The config in `path`; `None` when there is no file, and what was wrong
     /// when there is one that cannot be used.
-    fn parse_file(path: &Path) -> Result<Option<Self>, String> {
-        if !crate::utils::fs_stats::reached_without_link(path) {
-            return Err(format!(
-                "refusing to read {}: path is or lies behind a link or junction",
-                path.display()
-            ));
-        }
-        let data = match std::fs::read_to_string(path) {
+    fn parse_file(path: &Path) -> Result<Option<Self>, ParseError> {
+        let data = match crate::utils::fs_stats::read_to_string_bounded_no_follow(
+            path,
+            MAX_CONFIG_BYTES,
+        ) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("could not read {}: {}", path.display(), e)),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(ParseError {
+                    message: format!("refusing to read {}: {}", path.display(), e),
+                    quarantinable: false,
+                });
+            }
+            Err(e) => {
+                return Err(ParseError {
+                    message: format!("could not read {}: {}", path.display(), e),
+                    quarantinable: e.kind() == std::io::ErrorKind::InvalidData,
+                });
+            }
         };
 
         // PowerShell 5.1's `Set-Content -Encoding UTF8` and Notepad's "UTF-8 with
@@ -441,7 +513,10 @@ impl AppConfig {
                 );
                 Some(cfg)
             })
-            .map_err(|e| format!("{} is malformed: {}", CONFIG_FILE_NAME, e))
+            .map_err(|e| ParseError {
+                message: format!("{} is malformed: {}", CONFIG_FILE_NAME, e),
+                quarantinable: true,
+            })
     }
 
     pub fn save(&self) -> Result<(), std::io::Error> {
@@ -511,9 +586,9 @@ impl AppConfig {
                 "Experimental preview builds that may be unfinished or unstable. Requires automatic update checks to be on. [Space/Enter] Toggle.",
             ),
             SettingId::TempCleanThresholdMb => (
-                "Temp file threshold",
+                "Cleanup / temp size threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
-                "Temp files are reported as an issue past this total size. [Enter] Custom value, [+/-] ±100 MB.",
+                "Temp files, caches, and logs are reported as an issue past this total size. [Enter] Custom value, [+/-] ±100 MB.",
             ),
             SettingId::MaxEventLogHours => (
                 "Event log analysis window",
@@ -1237,5 +1312,37 @@ mod tests {
             "victim config.json behind junction must remain untouched"
         );
         let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn config_path_lives_under_program_data_and_oversized_file_is_rejected() {
+        assert_eq!(
+            AppConfig::config_path(),
+            crate::utils::known_folders::app_data_dir().join(CONFIG_FILE_NAME)
+        );
+
+        let base = crate::utils::test_tmp::TempDir::new("config_oversized");
+        let path = base.join(CONFIG_FILE_NAME);
+        let huge = vec![b' '; (MAX_CONFIG_BYTES as usize) + 64];
+        std::fs::write(&path, huge).unwrap();
+
+        let (_cfg, status) = AppConfig::read_from(&path);
+        assert!(
+            matches!(status, ConfigStatus::LeftInPlace { ref error } if error.contains("exceeds")),
+            "oversized config must fail cleanly: {status:?}"
+        );
+        assert!(path.exists(), "read_from must leave file in place");
+
+        let (_cfg, load_status) = AppConfig::load_from(&path);
+        assert!(
+            matches!(
+                load_status,
+                ConfigStatus::Corrupt {
+                    quarantined: Some(_),
+                    ..
+                }
+            ),
+            "oversized plain config should be quarantined on load_from: {load_status:?}"
+        );
     }
 }

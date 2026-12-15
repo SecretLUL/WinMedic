@@ -37,7 +37,7 @@ pub struct AuditEntry {
 /// [`Default`] is the inert logger, like the other seams in
 /// [`crate::app::SystemActions`]: `cargo test` builds dozens of engines and
 /// apps, and every scan and repair they run used to land in the developer's
-/// own `%APPDATA%\WinMedic\logs\audit.log`. Only the entry points that work
+/// own `%ProgramData%\WinMedic\logs\audit.log`. Only the entry points that work
 /// on the real machine pass [`AuditLogger::real`].
 ///
 /// Building a logger touches no file. The folder is created by the first
@@ -57,7 +57,7 @@ impl Default for AuditLogger {
 }
 
 impl AuditLogger {
-    /// The log in `%APPDATA%\WinMedic\logs`.
+    /// The log in `%ProgramData%\WinMedic\logs`.
     pub fn real() -> Self {
         Self::with_dir_and_size(Self::real_dir(), MAX_LOG_FILE_BYTES)
     }
@@ -78,10 +78,7 @@ impl AuditLogger {
     }
 
     fn real_dir() -> PathBuf {
-        dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("WinMedic")
-            .join("logs")
+        crate::utils::known_folders::app_logs_dir()
     }
 
     /// Whether entries are written anywhere at all.
@@ -454,7 +451,7 @@ fn plain_file_len(path: &Path) -> Option<u64> {
 /// Pin `dir` open without `FILE_SHARE_DELETE` (preventing any unprivileged
 /// process from renaming or swapping `dir` or its ancestors into a junction)
 /// and verify its `GetFinalPathNameByHandleW` matches `dir` directly.
-fn open_pinned_log_dir(dir: &Path, create: bool) -> Option<(File, PathBuf)> {
+fn open_pinned_log_dir(dir: &Path, create: bool) -> Option<(fs_stats::PinnedDir, PathBuf)> {
     fs_stats::open_pinned_dir(dir, create).ok()
 }
 
@@ -664,21 +661,19 @@ mod tests {
     }
 
     #[test]
-    fn the_real_log_lives_in_appdata() {
+    fn the_real_log_lives_in_program_data() {
         // Built, not written to: building touches no file.
         let logger = AuditLogger::real();
 
         assert!(logger.is_live());
-        assert!(
-            logger
-                .log_dir()
-                .unwrap()
-                .ends_with(Path::new("WinMedic").join("logs"))
+        assert_eq!(
+            logger.log_dir().unwrap(),
+            crate::utils::known_folders::app_logs_dir().as_path()
         );
     }
 
     /// No test may write the developer's own audit log. Every scan and
-    /// repair a test ran used to end up in `%APPDATA%\WinMedic\logs`, among
+    /// repair a test ran used to end up in `%ProgramData%\WinMedic\logs`, among
     /// the entries of the real runs the log exists for.
     #[test]
     fn no_test_in_the_tree_writes_the_real_audit_log() {

@@ -1,23 +1,26 @@
 //! Before/after scan snapshot persistence and delta calculation.
 //!
 //! Stores a compact summary of the last completed diagnostic scan in
-//! `%APPDATA%\WinMedic\last_scan_snapshot.json` (kept separate from
+//! `%ProgramData%\WinMedic\last_scan_snapshot.json` (kept separate from
 //! `last_scan.json`, which holds the GUI's full [`crate::app::ScanState`])
 //! behind an inert-by-default [`ScanSnapshotStore`] seam so tests never read
-//! or overwrite the host machine's AppData directory.
+//! or overwrite the host machine's ProgramData directory.
 
 use crate::engine::issue::{Issue, Severity};
-use crate::utils::fs_stats::write_atomic_no_follow;
+use crate::utils::fs_stats::{read_to_string_bounded_no_follow, write_atomic_no_follow};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// File name of the compact scan snapshot inside `%APPDATA%\WinMedic`.
+/// File name of the compact scan snapshot inside `%ProgramData%\WinMedic`.
 ///
 /// Deliberately distinct from `last_scan.json` (`crate::app::ScanState`), so
 /// headless CLI runs and GUI state persistence never overwrite each other.
 pub const SCAN_SNAPSHOT_FILE_NAME: &str = "last_scan_snapshot.json";
+
+/// Maximum accepted `last_scan_snapshot.json` file size (4 MiB).
+pub const MAX_SCAN_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Schema format version for [`ScanSnapshot`].
 const SNAPSHOT_FORMAT: u32 = 1;
@@ -213,9 +216,9 @@ impl ScanSnapshotStore {
         Self { path: None }
     }
 
-    /// Live store pointing to `%APPDATA%\WinMedic\last_scan_snapshot.json`.
+    /// Live store pointing to `%ProgramData%\WinMedic\last_scan_snapshot.json`.
     pub fn real() -> Self {
-        let path = dirs::data_dir().map(|base| base.join("WinMedic").join(SCAN_SNAPSHOT_FILE_NAME));
+        let path = Some(crate::utils::known_folders::app_data_dir().join(SCAN_SNAPSHOT_FILE_NAME));
         Self { path }
     }
 
@@ -238,10 +241,11 @@ impl ScanSnapshotStore {
     }
 
     /// Load the previously persisted snapshot, returning `None` if inert,
-    /// missing, unreadable, corrupt, or from an incompatible schema format.
+    /// missing, unreadable, behind a link/junction, oversized, corrupt, or
+    /// from an incompatible schema format.
     pub fn load(&self) -> Option<ScanSnapshot> {
         let path = self.path.as_deref()?;
-        let raw = std::fs::read_to_string(path).ok()?;
+        let raw = read_to_string_bounded_no_follow(path, MAX_SCAN_SNAPSHOT_BYTES).ok()?;
         let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
         let snapshot: ScanSnapshot = serde_json::from_str(clean).ok()?;
         (snapshot.format == SNAPSHOT_FORMAT).then_some(snapshot)
@@ -319,26 +323,22 @@ mod tests {
     }
 
     #[test]
-    fn real_store_points_into_winmedic_appdata_with_distinct_filename() {
+    fn real_store_points_into_winmedic_program_data_with_distinct_filename() {
         let store = ScanSnapshotStore::real();
         let path = store
             .path()
-            .expect("real store should resolve AppData path");
+            .expect("real store should resolve ProgramData path");
         assert!(store.is_live());
         assert_eq!(
-            path.file_name().and_then(|n| n.to_str()),
-            Some(SCAN_SNAPSHOT_FILE_NAME)
+            path,
+            crate::utils::known_folders::app_data_dir()
+                .join(SCAN_SNAPSHOT_FILE_NAME)
+                .as_path()
         );
         assert_ne!(
             SCAN_SNAPSHOT_FILE_NAME,
             crate::app::scan_state::SCAN_STATE_FILE_NAME,
             "must not collide with GUI ScanState file"
-        );
-        assert_eq!(
-            path.parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str()),
-            Some("WinMedic")
         );
     }
 
@@ -474,5 +474,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.load(), None);
+
+        // Oversized snapshot file is rejected before deserialization (#12).
+        std::fs::write(&path, vec![b' '; (MAX_SCAN_SNAPSHOT_BYTES as usize) + 64]).unwrap();
+        assert_eq!(store.load(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn store_load_refuses_junction_parent() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("scan_diff_junction");
+        let real = dir.create_dir("real");
+        let snap = ScanSnapshot::from_issues_at(&[], 100, "2026-12-12 08:00:00");
+        ScanSnapshotStore::at_path(real.join(SCAN_SNAPSHOT_FILE_NAME))
+            .save(&snap)
+            .unwrap();
+
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let linked_store = ScanSnapshotStore::at_path(link.join(SCAN_SNAPSHOT_FILE_NAME));
+        assert_eq!(linked_store.load(), None);
+
+        let _ = std::fs::remove_dir(&link);
     }
 }

@@ -284,8 +284,39 @@ pub(crate) async fn fix_capi2_cache(
     runner: Arc<dyn CommandRunner>,
     auto_restart_services: bool,
 ) -> Result<String, String> {
-    let temp_dir = std::env::temp_dir();
-    fix_capi2_cache_with_temp_dir(runner, auto_restart_services, &temp_dir).await
+    if !auto_restart_services {
+        return Err(
+            "Skipped: refreshing the CAPI2 certificate cache requires stopping and restarting Cryptographic Services (cryptsvc). Turn on 'Restart services automatically' in the settings, or run 'certutil -urlcache * delete' and restart cryptsvc manually."
+                .to_string(),
+        );
+    }
+    let pinned_tmp = crate::utils::known_folders::open_app_tmp_dir().map_err(|e| {
+        format!(
+            "Could not prepare secure temporary directory {}: {e}",
+            crate::utils::known_folders::app_tmp_dir().display()
+        )
+    })?;
+    fix_capi2_cache_with_temp_dir(runner, auto_restart_services, pinned_tmp.path()).await
+}
+
+/// Testable helper validating a custom `%ProgramData%\WinMedic` root through
+/// the central gatekeeper before invoking [`fix_capi2_cache_with_temp_dir`].
+#[cfg(test)]
+async fn fix_capi2_cache_with_checked_root(
+    runner: Arc<dyn CommandRunner>,
+    auto_restart_services: bool,
+    app_root: &Path,
+    require_admin_acl: bool,
+) -> Result<String, String> {
+    let pinned_tmp = crate::utils::acl::open_app_dir_at(
+        app_root,
+        Some("tmp"),
+        crate::utils::acl::DirAccess::AdminOnly,
+        true,
+        require_admin_acl,
+    )
+    .map_err(|e| format!("Could not prepare secure temporary directory: {e}"))?;
+    fix_capi2_cache_with_temp_dir(runner, auto_restart_services, pinned_tmp.path()).await
 }
 
 async fn fix_capi2_cache_with_temp_dir(
@@ -386,12 +417,14 @@ async fn fix_capi2_cache_with_temp_dir(
     }
 
     // Read-back / refresh verification: fetch the current AuthRoot CTL from
-    // Windows Update into a temporary .sst file and remove it immediately.
-    let sst_path = temp_dir.join(format!(
+    // Windows Update into a temporary .sst file inside the pinned admin-only
+    // `%ProgramData%\WinMedic\tmp` directory and remove it immediately.
+    let sst_name = format!(
         "winmedic_authroot_{}_{}.sst",
         std::process::id(),
         chrono::Local::now().format("%Y%m%d_%H%M%S_%f")
-    ));
+    );
+    let sst_path = temp_dir.join(&sst_name);
     let sst_arg = sst_path.to_string_lossy().into_owned();
     let refresh_res = runner
         .run(
@@ -400,7 +433,7 @@ async fn fix_capi2_cache_with_temp_dir(
             Duration::from_secs(60),
         )
         .await;
-    let _ = std::fs::remove_file(&sst_path);
+    let _ = crate::utils::fs_stats::remove_verified_file(temp_dir, std::ffi::OsStr::new(&sst_name));
 
     match refresh_res {
         Ok(out) if out.success => {
@@ -825,5 +858,73 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("did not return to a running state"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn fix_checked_root_rejects_untrusted_programdata_root_and_uses_tmp_subdir() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // 1. Pre-created user-owned WinMedic root is rejected before running any command (#7).
+        let base = TempDir::new("capi2_gatekeeper");
+        let user_root = base.create_dir("WinMedic_user");
+        let mock = Arc::new(MockCommandRunner::new());
+        let err = fix_capi2_cache_with_checked_root(mock.clone(), true, &user_root, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("can change"), "{err}");
+        assert!(
+            mock.executed().is_empty(),
+            "must not stop cryptsvc or invoke certutil when gatekeeper rejects root"
+        );
+        assert!(!user_root.join("tmp").exists());
+
+        // 2. Junction at WinMedic root is rejected before creating `tmp`.
+        let victim = base.create_dir("victim");
+        let junction = base.join("WinMedic_junc");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let junc_err = fix_capi2_cache_with_checked_root(mock.clone(), true, &junction, false)
+            .await
+            .unwrap_err();
+        assert!(junc_err.contains("link or junction"), "{junc_err}");
+        assert!(!victim.join("tmp").exists());
+        let _ = std::fs::remove_dir(&junction);
+
+        // 3. Valid checked root passes a path inside `<root>\tmp` to certutil (not %TEMP%).
+        let services =
+            ServiceManager::running(&["cryptsvc"]).enumdepend("cryptsvc", enumdepend_cryptsvc());
+        let runner = Arc::new(Capi2TestRunner {
+            services,
+            certutil_clear: CmdOutput::ok("Ok"),
+            certutil_refresh: CmdOutput::ok("Ok"),
+            executed: std::sync::Mutex::new(Vec::new()),
+        });
+        let sandbox_root = base.join("WinMedic_ok");
+        let msg = fix_capi2_cache_with_checked_root(runner.clone(), true, &sandbox_root, false)
+            .await
+            .expect("sandbox repair should succeed");
+        assert!(msg.contains("verified a fresh AuthRoot"), "{msg}");
+        let sst_cmd = runner
+            .executed
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.contains("-generateSSTFromWU"))
+            .cloned()
+            .expect("certutil -generateSSTFromWU must run");
+        let expected_tmp = sandbox_root.join("tmp");
+        assert!(
+            sst_cmd.contains(&expected_tmp.to_string_lossy().into_owned())
+                || sst_cmd.to_ascii_lowercase().contains(r"\winmedic_ok\tmp\"),
+            "SST path must live inside WinMedic\\tmp, got: {sst_cmd}"
+        );
     }
 }

@@ -59,51 +59,234 @@ fn is_local_drive_dir(path: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
+/// Whether `path`'s drive root (`<Drive>:\`) resides on a local volume (fixed,
+/// removable, or RAM disk) rather than a network-mapped (`DRIVE_REMOTE`) share.
+#[cfg(windows)]
+fn is_local_volume_root(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    let root = format!("{}:\\", bytes[0] as char);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+    matches!(drive_type, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
+}
+
+#[cfg(not(windows))]
+fn is_local_volume_root(path: &Path) -> bool {
+    is_local_drive_dir(path)
+}
+
+/// Verified local `.iso` paths in a `Downloads` folder together with pinned
+/// directory and file handles held open without `FILE_SHARE_DELETE`.
+///
+/// Holding these handles across elevated `Get-DiskImage`, `Mount-DiskImage`,
+/// and `Dismount-DiskImage` prevents an unprivileged user from renaming or
+/// deleting `Downloads`, any ancestor directory, or any candidate `.iso` file
+/// to swap in an NTFS junction or symlink pointing at a remote `\??\UNC\...`
+/// share (TOCTOU swap).
+#[derive(Debug, Default)]
+pub struct PinnedIsos {
+    paths: Vec<PathBuf>,
+    _handles: Vec<std::fs::File>,
+}
+
+impl PinnedIsos {
+    /// Final local-volume `.iso` paths verified through the pinned handles,
+    /// ordered newest first.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
+/// Open `folder` without following reparse points and without
+/// `FILE_SHARE_DELETE`, verifying that neither `folder` nor any ancestor is a
+/// symlink/junction and that its kernel-resolved final path resides on a local
+/// drive volume.
+fn pin_local_downloads_dir(folder: &Path) -> Option<(std::fs::File, PathBuf)> {
+    if !is_local_drive_dir(folder) {
+        return None;
+    }
+    if !crate::utils::fs_stats::reached_without_link(folder) {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)
+            .ok()?;
+        let meta = handle.metadata().ok()?;
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return None;
+        }
+        let final_dir = crate::utils::acl::final_path_of_file(&handle).ok()?;
+        if !is_local_drive_dir(&final_dir)
+            || !is_local_volume_root(&final_dir)
+            || !crate::utils::acl::same_final_path(folder, &final_dir)
+        {
+            return None;
+        }
+        Some((handle, final_dir))
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = folder.symlink_metadata().ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(folder).ok()?;
+        let canon_str = canon.to_string_lossy();
+        let plain_canon = PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str));
+        if !is_local_drive_dir(&plain_canon) {
+            return None;
+        }
+        let handle = std::fs::File::open(&plain_canon).ok()?;
+        Some((handle, plain_canon))
+    }
+}
+
+/// Open a direct `.iso` child inside the already-pinned `final_dir` without
+/// following reparse points and without `FILE_SHARE_DELETE`, resolving and
+/// validating its final local-volume path through the open handle.
+fn pin_local_iso_file(
+    final_dir: &Path,
+    entry_name: &std::ffi::OsStr,
+) -> Option<(std::time::SystemTime, PathBuf, std::fs::File)> {
+    let mut comps = Path::new(entry_name).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return None;
+    }
+
+    let candidate = final_dir.join(entry_name);
+    if !candidate.to_str().is_some_and(is_valid_iso_path) {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&candidate)
+            .ok()?;
+        let meta = handle.metadata().ok()?;
+        if !meta.is_file()
+            || meta.file_type().is_symlink()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return None;
+        }
+        let final_iso = crate::utils::acl::final_path_of_file(&handle).ok()?;
+        if !final_iso.to_str().is_some_and(is_valid_iso_path)
+            || !is_local_volume_root(&final_iso)
+            || !crate::utils::acl::same_final_path(&candidate, &final_iso)
+            || !final_iso
+                .parent()
+                .is_some_and(|parent| crate::utils::acl::same_final_path(final_dir, parent))
+        {
+            return None;
+        }
+        Some((meta.modified().ok()?, final_iso, handle))
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = candidate.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return None;
+        }
+        let handle = std::fs::File::open(&candidate).ok()?;
+        Some((meta.modified().ok()?, candidate, handle))
+    }
+}
+
+/// Discover and pin the newest local `.iso` files directly in `folder`.
+///
+/// Rejects UNC / Folder-Redirection shares, mapped network drives,
+/// symlinks/junctions/reparse points on `folder`, any ancestor, or any `.iso`
+/// file, and holds non-`FILE_SHARE_DELETE` handles on both `folder` and every
+/// returned `.iso` until [`PinnedIsos`] is dropped.
+pub fn pin_isos_in(folder: &Path) -> PinnedIsos {
+    let Some((dir_handle, final_dir)) = pin_local_downloads_dir(folder) else {
+        return PinnedIsos::default();
+    };
+    let Ok(entries) = std::fs::read_dir(&final_dir) else {
+        return PinnedIsos::default();
+    };
+    let mut isos: Vec<(std::time::SystemTime, PathBuf, std::fs::File)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| pin_local_iso_file(&final_dir, &entry.file_name()))
+        .collect();
+    isos.sort_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
+    isos.truncate(MAX_ISOS);
+    if isos.is_empty() {
+        return PinnedIsos::default();
+    }
+
+    let mut handles = Vec::with_capacity(1 + isos.len());
+    handles.push(dir_handle);
+    let mut paths = Vec::with_capacity(isos.len());
+    for (_, path, handle) in isos {
+        paths.push(path);
+        handles.push(handle);
+    }
+    PinnedIsos {
+        paths,
+        _handles: handles,
+    }
+}
+
 /// The local `.iso` files directly in `folder`, the newest first.
 ///
 /// Rejects UNC / Folder-Redirection shares, symlinks/reparse points, and
 /// parent-traversal paths before touching the filesystem so elevated repairs
 /// never trigger outbound SMB/NTLM requests or mount remote ISOs.
+///
+/// Callers invoking elevated `Get-DiskImage` / `Mount-DiskImage` should prefer
+/// [`pin_isos_in`] and hold the returned [`PinnedIsos`] guard across those
+/// operations to prevent TOCTOU junction/symlink swaps.
 pub fn isos_in(folder: &Path) -> Vec<PathBuf> {
-    if !is_local_drive_dir(folder) {
-        return Vec::new();
-    }
-    let Ok(canon) = std::fs::canonicalize(folder) else {
-        return Vec::new();
-    };
-    let canon_str = canon.to_string_lossy();
-    let plain_canon = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
-    if !is_local_drive_dir(Path::new(plain_canon)) {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut isos: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.to_str().is_some_and(is_valid_iso_path))
-        .filter_map(|path| {
-            let meta = path.symlink_metadata().ok()?;
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                return None;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return None;
-                }
-            }
-            Some((meta.modified().ok()?, path))
-        })
-        .collect();
-    isos.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    isos.into_iter()
-        .take(MAX_ISOS)
-        .map(|(_, path)| path)
-        .collect()
+    pin_isos_in(folder).paths
 }
 
 fn ps_list(isos: &[String]) -> String {
@@ -655,12 +838,108 @@ mod tests {
     #[test]
     fn only_isos_are_taken_from_downloads_the_newest_first() {
         let folder = TempDir::new("isos_downloads");
-        let old = folder.write_file("old.ISO", b"");
+        let old = crate::utils::acl::plain(
+            &std::fs::canonicalize(folder.write_file("old.ISO", b"")).unwrap(),
+        );
         folder.write_file("notes.txt", b"");
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let new = folder.write_file("new.iso", b"");
+        let new = crate::utils::acl::plain(
+            &std::fs::canonicalize(folder.write_file("new.iso", b"")).unwrap(),
+        );
         let isos = isos_in(folder.path());
         assert_eq!(isos, vec![new, old]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pin_isos_in_rejects_junction_downloads_and_junction_ancestors() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = TempDir::new("isos_junction");
+        let real_downloads = dir.create_dir("real_downloads");
+        std::fs::write(real_downloads.join("win11.iso"), b"fake-iso").unwrap();
+
+        // 1. Downloads itself is an NTFS junction -> must be rejected.
+        let junction_downloads = dir.join("junction_downloads");
+        let status =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&junction_downloads)
+                .arg(&real_downloads)
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("mklink /J");
+        assert!(
+            status.status.success(),
+            "mklink /J failed: {:?}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert!(
+            pin_isos_in(&junction_downloads).is_empty(),
+            "junction Downloads folder must be rejected"
+        );
+        assert!(isos_in(&junction_downloads).is_empty());
+
+        // 2. An ancestor of Downloads is an NTFS junction -> must be rejected.
+        let real_profile = dir.create_dir("real_profile");
+        let nested_downloads = real_profile.join("Downloads");
+        std::fs::create_dir_all(&nested_downloads).unwrap();
+        std::fs::write(nested_downloads.join("win11.iso"), b"fake-iso").unwrap();
+
+        let junction_profile = dir.join("junction_profile");
+        let status =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&junction_profile)
+                .arg(&real_profile)
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("mklink /J");
+        assert!(status.status.success());
+        assert!(
+            pin_isos_in(&junction_profile.join("Downloads")).is_empty(),
+            "Downloads beneath a junction ancestor must be rejected"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pin_isos_in_blocks_downloads_and_iso_swap_while_held() {
+        let dir = TempDir::new("isos_pin_lock");
+        let downloads = dir.create_dir("Downloads");
+        let iso = downloads.join("Win11.iso");
+        std::fs::write(&iso, b"iso-bytes").unwrap();
+        let expected_iso = crate::utils::acl::plain(&std::fs::canonicalize(&iso).unwrap());
+
+        let pinned = pin_isos_in(&downloads);
+        assert_eq!(pinned.paths(), std::slice::from_ref(&expected_iso));
+
+        // While pinned without FILE_SHARE_DELETE, neither Downloads nor the
+        // candidate ISO can be renamed or deleted to swap in a junction/UNC link.
+        let renamed_downloads = dir.join("Downloads_swapped");
+        assert!(
+            std::fs::rename(&downloads, &renamed_downloads).is_err(),
+            "pinned Downloads directory must not be renamable while handles are held"
+        );
+        let renamed_iso = downloads.join("Win11_swapped.iso");
+        assert!(
+            std::fs::rename(&iso, &renamed_iso).is_err(),
+            "pinned ISO file must not be renamable while handles are held"
+        );
+        assert!(
+            std::fs::remove_file(&iso).is_err(),
+            "pinned ISO file must not be deletable while handles are held"
+        );
+
+        // Read access (as used by Get-DiskImage / Mount-DiskImage) remains allowed.
+        let content = std::fs::read(&expected_iso).expect("pinned ISO must remain readable");
+        assert_eq!(content, b"iso-bytes");
+
+        // Once dropped, the handles are released and normal cleanup works.
+        drop(pinned);
+        std::fs::rename(&iso, &renamed_iso).expect("ISO should be renamable after pin drops");
+        std::fs::rename(&downloads, &renamed_downloads)
+            .expect("Downloads should be renamable after pin drops");
     }
 
     #[test]

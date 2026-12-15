@@ -2053,7 +2053,7 @@ async fn deferred_self_update_waits_for_open_non_confirm_modals() {
     app.overlays.crash_report = None;
     app.overlays.setting_input = Some(SettingInput {
         setting_id: SettingId::TempCleanThresholdMb,
-        setting_name: "Temp file threshold".to_string(),
+        setting_name: "Cleanup / temp size threshold".to_string(),
         unit: "MB".to_string(),
         min_value: 100,
         max_value: 100_000,

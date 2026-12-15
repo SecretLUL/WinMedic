@@ -69,13 +69,13 @@ pub struct SystemActions {
     pub reports_dir: fn() -> std::path::PathBuf,
     /// Reboot the machine to finalize repairs that require a system restart.
     pub restart_system: fn() -> Result<(), String>,
-    /// Whether the latest scan may be written back to `%APPDATA%`.
+    /// Whether the latest scan may be written back to `%ProgramData%\WinMedic`.
     ///
     /// Off by default for the same reason as everything above it: `cargo test`
     /// builds dozens of `App`s and ticks their checkboxes, and none of that may
     /// overwrite the scan the developer's own WinMedic left behind.
     pub persist_scan_state: bool,
-    /// Whether settings may be written back to `%APPDATA%`.
+    /// Whether settings may be written back to `%ProgramData%\WinMedic`.
     ///
     /// Off by default for the same reason: a test that changes a setting must
     /// not rewrite the developer's own configuration — least of all the helper
@@ -119,10 +119,7 @@ fn inert_list_restore_points() -> RestorePointsFuture {
 }
 
 fn real_reports_dir() -> std::path::PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("WinMedic")
-        .join("reports")
+    crate::utils::known_folders::app_reports_dir()
 }
 
 /// shutdown.exe returns as soon as Windows has accepted the restart or refused
@@ -453,24 +450,30 @@ impl ConfirmRequest {
             .as_deref()
             .and_then(self_remove::chocolatey_exe)
             .is_some();
+        let config_dir = AppConfig::config_path()
+            .parent()
+            .map(std::path::Path::to_path_buf);
+        let backup_root = crate::safety::reg_backup::default_backup_dir()
+            .parent()
+            .map(std::path::Path::to_path_buf);
         let mut body = vec![
             "WinMedic closes and deletes itself, with everything it keeps on this PC:".to_string(),
             String::new(),
             format!("  • the program: {}", shown(resolved)),
             "  • the background scan task".to_string(),
-            format!(
-                "  • settings, logs and reports: {}",
-                shown(AppConfig::config_path().parent().map(Into::into))
-            ),
-            format!(
-                "  • registry backups: {}",
-                shown(
-                    crate::safety::reg_backup::default_backup_dir()
-                        .parent()
-                        .map(Into::into)
-                )
-            ),
         ];
+        if config_dir == backup_root {
+            body.push(format!(
+                "  • settings, logs, reports and registry backups: {}",
+                shown(config_dir)
+            ));
+        } else {
+            body.push(format!(
+                "  • settings, logs and reports: {}",
+                shown(config_dir)
+            ));
+            body.push(format!("  • registry backups: {}", shown(backup_root)));
+        }
         if from_winget {
             body.push("  • WinGet's entry for WinMedic".to_string());
         }
@@ -562,7 +565,7 @@ impl App {
     /// ([`self_remove`]).
     ///
     /// The window cannot do it itself: on its way out the desktop front end
-    /// persists `window_geometry.json` into `%APPDATA%\WinMedic`, the very
+    /// persists `window_geometry.json` into `%ProgramData%\WinMedic`, the very
     /// folder that has to go.
     fn remove_from_this_pc(&mut self) {
         // Nothing of this window is written back into folders that are

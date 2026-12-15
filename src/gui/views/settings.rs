@@ -38,6 +38,35 @@ fn explorer_command(path: &Path) -> Result<std::process::Command, String> {
     Ok(cmd)
 }
 
+/// Prepare and pin `path` without following reparse points before launching
+/// File Explorer. Routes real `%ProgramData%\WinMedic\logs` paths through the
+/// central admin-only gatekeeper automatically (and allows tests to enforce
+/// `require_admin_acl` on a sandbox directory).
+#[cfg(windows)]
+fn prepare_log_folder_checked(
+    path: &Path,
+    require_admin_acl: bool,
+) -> Result<(crate::utils::fs_stats::PinnedDir, std::path::PathBuf), String> {
+    if require_admin_acl {
+        let (root, sub) = match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            (Some(parent), Some(name)) => (parent, Some(name)),
+            _ => (path, None),
+        };
+        let pinned = crate::utils::acl::open_app_dir_at(
+            root,
+            sub,
+            crate::utils::acl::DirAccess::AdminWriteUsersRead,
+            true,
+            true,
+        )
+        .map_err(|e| format!("Could not prepare log folder: {e}"))?;
+        let canonical = pinned.path().to_path_buf();
+        return Ok((crate::utils::fs_stats::PinnedDir::App(pinned), canonical));
+    }
+    crate::utils::fs_stats::open_pinned_dir(path, true)
+        .map_err(|e| format!("Could not prepare log folder: {e}"))
+}
+
 /// Real Windows Explorer folder opener (`%SystemRoot%\explorer.exe`), intended
 /// only for the live desktop front end when real system actions are enabled.
 #[derive(Debug, Default, Clone, Copy)]
@@ -47,21 +76,11 @@ impl FolderOpener for SystemFolderOpener {
     fn open_folder(&self, path: &Path) -> Result<(), String> {
         #[cfg(windows)]
         {
-            if !crate::utils::fs_stats::reached_without_link(path) {
-                return Err(format!(
-                    "Could not open log folder: {} is or lies behind a link or junction",
-                    path.display()
-                ));
-            }
-            std::fs::create_dir_all(path)
-                .map_err(|e| format!("Could not prepare log folder: {e}"))?;
-            if !crate::utils::fs_stats::reached_without_link(path) {
-                return Err(format!(
-                    "Could not open log folder: {} is or lies behind a link or junction",
-                    path.display()
-                ));
-            }
-            let mut cmd = explorer_command(path)?;
+            // Pin and verify the log folder (enforcing the central admin-only
+            // gatekeeper for `%ProgramData%\WinMedic\logs`) while spawning
+            // Explorer against the verified canonical path (#14).
+            let (_pinned, canonical) = prepare_log_folder_checked(path, false)?;
+            let mut cmd = explorer_command(&canonical)?;
             cmd.spawn()
                 .map(|_| ())
                 .map_err(|e| format!("Could not open log folder: {e}"))
@@ -391,6 +410,29 @@ mod tests {
         assert!(err.contains("link or junction"), "unexpected err: {err}");
 
         std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_log_folder_rejects_user_owned_precreated_root_when_checked() {
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_settings_folder_acl_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let winmedic = root.join("WinMedic");
+        std::fs::create_dir_all(&winmedic).unwrap();
+        let logs = winmedic.join("logs");
+
+        let err = prepare_log_folder_checked(&logs, true)
+            .expect_err("user-owned pre-created WinMedic root must be rejected");
+        assert!(err.contains("can change"), "unexpected err: {err}");
+        assert!(
+            !logs.exists(),
+            "logs subdir must not be created inside an untrusted WinMedic root"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

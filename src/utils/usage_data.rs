@@ -445,21 +445,22 @@ const SENT_LOG_MAX_BYTES: u64 = 512 * 1024;
 pub fn record(dir: &Path, at: DateTime<Utc>, body: &str, outcome: &Result<(), String>) {
     use std::io::Write;
 
-    if !crate::utils::fs_stats::reached_without_link(dir) {
+    let Ok((_pinned_dir, canonical_dir)) = crate::utils::fs_stats::open_pinned_dir(dir, true)
+    else {
         return;
-    }
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let path = dir.join(SENT_LOG);
-    if !crate::utils::fs_stats::reached_without_link(&path) {
-        return;
-    }
-    let full = std::fs::symlink_metadata(&path)
-        .is_ok_and(|file| !file.file_type().is_symlink() && file.len() > SENT_LOG_MAX_BYTES);
+    };
+    let path = canonical_dir.join(SENT_LOG);
+    let full = std::fs::symlink_metadata(&path).is_ok_and(|file| {
+        !crate::utils::fs_stats::is_reparse_meta(&file) && file.len() > SENT_LOG_MAX_BYTES
+    });
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(!full).write(true).truncate(full);
-    let Ok(mut file) = crate::utils::fs_stats::open_no_follow(&path, &mut opts) else {
+    let Ok(mut file) = crate::utils::fs_stats::open_verified_file(
+        &canonical_dir,
+        std::ffi::OsStr::new(SENT_LOG),
+        &mut opts,
+        0,
+    ) else {
         return;
     };
     let outcome = match outcome {

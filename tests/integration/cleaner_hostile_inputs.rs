@@ -689,13 +689,18 @@ fn junction(link: &std::path::Path, target: &std::path::Path) {
 /// nor emptied.
 #[tokio::test]
 async fn adv_test_a_junction_in_place_of_a_swept_folder_is_left_alone() {
-    let (fixture, module) = sandboxed_cleaner(
-        "junction_root",
+    let fixture = TempDirFixture::new("junction_root");
+    let module = SystemCleanerModule::with_runner_and_paths(
+        ModuleConfig {
+            temp_clean_threshold_mb: 1,
+            ..ModuleConfig::default()
+        },
         Arc::new(MockCommandRunner::with_default_success()),
+        CleanerPaths::rooted_at(&fixture.path),
     );
-    // Above the floor a cleanup finding needs, so that only the junction
-    // keeps the finding away.
-    let big = 11 * 1024 * 1024;
+    // Above the configured 1 MiB threshold so that only the junction keeps the
+    // finding away.
+    let big = 2 * 1024 * 1024;
     let document = fixture.create_file("victim/keep.docx", b"");
     let shader = fixture.create_file("elsewhere/ShaderCache/keep.bin", b"");
     for file in [&document, &shader] {

@@ -25,13 +25,15 @@ pub struct CrashOffer {
 /// crashes of the version it replaced are worth offering once too.
 const FIRST_LOOK_BACK_DAYS: i64 = 7;
 
-/// Upper bound on bytes read from any single `%APPDATA%\WinMedic\logs\crash-*.log`
-/// file so a huge or user-tampered log cannot exhaust memory in an elevated process.
+/// Upper bound on bytes read from any single `%ProgramData%\WinMedic\logs\crash-*.log`
+/// file so a huge or corrupt log cannot exhaust memory in an elevated process.
 const MAX_CRASH_LOG_BYTES: u64 = 256 * 1024;
 
 pub(super) fn read_bounded_crash_log(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let file = crate::utils::fs_stats::open_no_follow(path, &mut opts).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_CRASH_LOG_BYTES).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
