@@ -8,10 +8,11 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -104,8 +105,401 @@ pub fn reached_without_link(path: &Path) -> bool {
         })
 }
 
+pub(crate) fn is_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(crate) fn is_reparse_path(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| is_reparse_meta(&meta))
+}
+
+pub(crate) fn is_plain_file(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| !is_reparse_meta(&meta) && meta.is_file())
+}
+
+fn is_single_normal_name(name: &OsStr) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+/// Open an existing directory without following reparse points and without
+/// `FILE_SHARE_DELETE`, verifying it is a real directory whose canonical final
+/// path matches `dir` directly (with no reparse point on any ancestor).
+fn pin_existing_dir(dir: &Path) -> std::io::Result<(File, PathBuf)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+
+        let handle = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)?;
+        let meta = handle.metadata()?;
+        if is_reparse_meta(&meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", dir.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a directory", dir.display()),
+            ));
+        }
+        let canonical = crate::utils::acl::final_path_of_file(&handle)?;
+        if !crate::utils::acl::same_final_path(dir, &canonical) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} leads to {} through a link or junction",
+                    dir.display(),
+                    canonical.display()
+                ),
+            ));
+        }
+        Ok((handle, canonical))
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = dir.symlink_metadata()?;
+        if is_reparse_meta(&meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", dir.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a directory", dir.display()),
+            ));
+        }
+        let handle = File::open(dir)?;
+        Ok((handle, dir.to_path_buf()))
+    }
+}
+
+/// Pin `dir` open without `FILE_SHARE_DELETE` (preventing any unprivileged
+/// process from renaming or swapping `dir` or its ancestors into a junction)
+/// and verify its `GetFinalPathNameByHandleW` matches `dir` directly.
+///
+/// When `create` is true, missing directories along `dir` are created one
+/// component at a time while pinning each existing parent directory before
+/// creating its child.
+pub(crate) fn open_pinned_dir(dir: &Path, create: bool) -> std::io::Result<(File, PathBuf)> {
+    if !reached_without_link(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is or lies behind a link or junction", dir.display()),
+        ));
+    }
+    if !create {
+        return pin_existing_dir(dir);
+    }
+
+    let ancestors: Vec<&Path> = dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let mut pinned: Vec<File> = Vec::new();
+    let mut last_pinned: Option<PathBuf> = None;
+    let mut final_pinned: Option<(File, PathBuf)> = None;
+
+    for folder in ancestors.into_iter().rev() {
+        match folder.symlink_metadata() {
+            Ok(meta) => {
+                if is_reparse_meta(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is a link or junction", folder.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is not a directory", folder.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = folder
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.parent().is_some())
+                    && last_pinned.as_deref() != Some(parent)
+                {
+                    let (handle, _) = pin_existing_dir(parent)?;
+                    pinned.push(handle);
+                }
+                if let Err(err) = std::fs::create_dir(folder)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(err);
+                }
+                let (handle, canonical) = pin_existing_dir(folder)?;
+                if folder == dir {
+                    final_pinned = Some((handle, canonical));
+                } else {
+                    pinned.push(handle);
+                    last_pinned = Some(folder.to_path_buf());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if let Some(result) = final_pinned {
+        return Ok(result);
+    }
+    pin_existing_dir(dir)
+}
+
+/// Open `canonical_dir.join(name)` without following reparse points and verify
+/// the opened handle is a plain file whose final path matches the expected
+/// path inside the pinned directory.
+///
+/// Caller must keep the pinned directory handle returned by [`open_pinned_dir`]
+/// alive across this call.
+pub(crate) fn open_verified_file(
+    canonical_dir: &Path,
+    name: &OsStr,
+    opts: &mut OpenOptions,
+    extra_flags: u32,
+) -> std::io::Result<File> {
+    if !is_single_normal_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a single file name", Path::new(name).display()),
+        ));
+    }
+    let path = canonical_dir.join(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
+        let file = opts.open(&path)?;
+        let meta = file.metadata()?;
+        if is_reparse_meta(&meta) || meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or non-file", path.display()),
+            ));
+        }
+        let actual = crate::utils::acl::final_path_of_file(&file)?;
+        if !crate::utils::acl::same_final_path(&path, &actual) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} resolved outside pinned dir to {}",
+                    path.display(),
+                    actual.display()
+                ),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = extra_flags;
+        if is_reparse_path(&path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", path.display()),
+            ));
+        }
+        let file = opts.open(&path)?;
+        if file.metadata()?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a directory", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Mark an already-open verified file handle for deletion on close via
+/// `SetFileInformationByHandle(FileDispositionInfo)`.
+#[cfg(windows)]
+pub(crate) fn mark_handle_delete_on_close(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Delete a verified plain file inside a pinned directory by opening it without
+/// following reparse points and marking that exact open handle for deletion on
+/// close. Refuses to delete symlinks, junctions, directories, or files whose
+/// final path escapes `canonical_dir`.
+pub(crate) fn remove_verified_file(canonical_dir: &Path, name: &OsStr) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+
+        let mut opts = OpenOptions::new();
+        opts.access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0);
+        let file = open_verified_file(canonical_dir, name, &mut opts, 0)?;
+        mark_handle_delete_on_close(&file)
+    }
+    #[cfg(not(windows))]
+    {
+        if !is_single_normal_name(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a single file name", Path::new(name).display()),
+            ));
+        }
+        let path = canonical_dir.join(name);
+        if !is_plain_file(&path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or non-file", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)
+    }
+}
+
+/// Atomically rename an already-open file handle (opened with `DELETE` access)
+/// to `target` using `SetFileInformationByHandle(FileRenameInfoEx /
+/// FileRenameInfo)`, replacing an existing regular file without closing the
+/// handle first.
+#[cfg(windows)]
+fn rename_open_handle(file: &File, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, FileRenameInfoEx,
+        SetFileInformationByHandle,
+    };
+
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+
+    let wide_name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    if wide_name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rename target path is empty",
+        ));
+    }
+    let name_bytes = wide_name
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "rename target path is too long",
+            )
+        })?;
+
+    let header_len = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = header_len + (wide_name.len() + 1) * std::mem::size_of::<u16>();
+    let total_u64s = total_bytes.div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; total_u64s];
+    let info_ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info_ptr).Anonymous = FILE_RENAME_INFO_0 {
+            Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+        };
+        (*info_ptr).RootDirectory = std::ptr::null_mut();
+        (*info_ptr).FileNameLength = name_bytes;
+        let dst = std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide_name.as_ptr(), dst, wide_name.len());
+        *dst.add(wide_name.len()) = 0;
+    }
+
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfoEx,
+            buf.as_ptr().cast(),
+            total_bytes as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    let fallback = matches!(
+        err.raw_os_error().map(|code| code as u32),
+        Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+    );
+    if !fallback {
+        return Err(err);
+    }
+
+    unsafe {
+        (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: 1 };
+    }
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            buf.as_ptr().cast(),
+            total_bytes as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Open `path` using `opts` without following a symlink or directory junction
 /// anywhere along `path` or on its final component.
+///
+/// Pins the parent directory without `FILE_SHARE_DELETE` and verifies
+/// `GetFinalPathNameByHandleW` on both the parent directory and the opened file
+/// handle so a concurrent parent-directory junction swap cannot redirect the
+/// open.
 pub fn open_no_follow(path: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
     if !reached_without_link(path) {
         return Err(std::io::Error::new(
@@ -113,32 +507,28 @@ pub fn open_no_follow(path: &Path, opts: &mut OpenOptions) -> std::io::Result<Fi
             format!("{} is or lies behind a link or junction", path.display()),
         ));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = opts.open(path)?;
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or junction", path.display()),
-            ));
-        }
-        Ok(file)
-    }
-    #[cfg(not(windows))]
-    {
-        opts.open(path)
-    }
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        ));
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let (_pinned_dir, canonical_dir) = open_pinned_dir(parent, false)?;
+    open_verified_file(&canonical_dir, file_name, opts, 0)
 }
 
 /// Atomically write `bytes` to `path` using a unique sibling temporary file
 /// created with `create_new(true)` and `FILE_FLAG_OPEN_REPARSE_POINT`,
 /// refusing to traverse or overwrite any symlink or directory junction.
+///
+/// Holds the parent directory pinned open without `FILE_SHARE_DELETE` across
+/// directory creation, temp-file creation, write, sync, and handle-based
+/// atomic rename so a concurrent parent-directory junction swap cannot
+/// redirect any step.
 pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if !reached_without_link(path) {
         return Err(std::io::Error::new(
@@ -146,49 +536,81 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
             format!("{} is or lies behind a link or junction", path.display()),
         ));
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if !reached_without_link(parent) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is or lies behind a link or junction", parent.display()),
-            ));
-        }
-        std::fs::create_dir_all(parent)?;
-        if !reached_without_link(parent) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is or lies behind a link or junction", parent.display()),
-            ));
-        }
-    }
-
-    let tmp_path = unique_temp_sibling(path);
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        let mut file = open_no_follow(&tmp_path, &mut opts)?;
-        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    }
-
-    if !reached_without_link(path) {
-        let _ = std::fs::remove_file(&tmp_path);
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        ));
+    };
+    let (parent, create_parent) = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => (p, true),
+        _ => (Path::new("."), false),
+    };
+    let (_pinned_dir, canonical_dir) = open_pinned_dir(parent, create_parent)?;
+    let target_path = canonical_dir.join(file_name);
+    if is_reparse_path(&target_path) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{} is or lies behind a link or junction", path.display()),
+            format!("{} is a link or junction", target_path.display()),
         ));
     }
-    std::fs::rename(&tmp_path, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp_path);
-    })
+
+    let tmp_name = unique_temp_name(file_name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .access_mode(FILE_GENERIC_WRITE | DELETE)
+            .share_mode(0);
+        let mut tmp_file = open_verified_file(&canonical_dir, &tmp_name, &mut opts, 0)?;
+        if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+            let _ = mark_handle_delete_on_close(&tmp_file);
+            return Err(e);
+        }
+        if is_reparse_path(&target_path) {
+            let _ = mark_handle_delete_on_close(&tmp_file);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", target_path.display()),
+            ));
+        }
+        if let Err(e) = rename_open_handle(&tmp_file, &target_path) {
+            let _ = mark_handle_delete_on_close(&tmp_file);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let tmp_path = canonical_dir.join(&tmp_name);
+        {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            let mut file = open_verified_file(&canonical_dir, &tmp_name, &mut opts, 0)?;
+            if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = remove_verified_file(&canonical_dir, &tmp_name);
+                return Err(e);
+            }
+        }
+        if is_reparse_path(&target_path) {
+            let _ = remove_verified_file(&canonical_dir, &tmp_name);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", target_path.display()),
+            ));
+        }
+        std::fs::rename(&tmp_path, &target_path).inspect_err(|_| {
+            let _ = remove_verified_file(&canonical_dir, &tmp_name);
+        })
+    }
 }
 
-fn unique_temp_sibling(path: &Path) -> PathBuf {
+fn unique_temp_name(file_name: &OsStr) -> OsString {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut hasher = RandomState::new().build_hasher();
@@ -197,13 +619,13 @@ fn unique_temp_sibling(path: &Path) -> PathBuf {
     if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         hasher.write_u128(dur.as_nanos());
     }
-    let mut name = path.as_os_str().to_owned();
+    let mut name = file_name.to_owned();
     name.push(format!(
         ".tmp-{}-{:016x}",
         std::process::id(),
         hasher.finish()
     ));
-    PathBuf::from(name)
+    name
 }
 
 /// Recursively total the file count and byte size under `path`.
@@ -425,6 +847,205 @@ mod tests {
         );
 
         std::fs::remove_dir(root.join("link")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_pinned_dir_blocks_dir_and_ancestor_rename_and_rejects_junctions() {
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_fs_stats_pin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("parent");
+        let child = parent.join("child");
+        let victim = root.join("victim");
+        create_dir_all(&child).unwrap();
+        create_dir_all(victim.join("sub")).unwrap();
+        junction(&root.join("link"), &victim);
+
+        {
+            let (_pinned, canonical) = open_pinned_dir(&child, false).unwrap();
+            assert!(crate::utils::acl::same_final_path(&child, &canonical));
+            assert!(
+                std::fs::rename(&child, parent.join("child_swapped")).is_err(),
+                "pinned directory must block rename"
+            );
+            assert!(
+                std::fs::rename(&parent, root.join("parent_swapped")).is_err(),
+                "pinned directory must block ancestor rename"
+            );
+        }
+
+        assert_eq!(
+            open_pinned_dir(&root.join("link"), false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            open_pinned_dir(&root.join("link/sub"), false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            open_pinned_dir(&root.join("link/new_sub"), true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(!victim.join("new_sub").exists());
+
+        std::fs::remove_dir(root.join("link")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_no_follow_verifies_parent_and_rejects_junctions() {
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_fs_stats_open_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let victim = root.join("victim");
+        create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("data.txt"), b"ok").unwrap();
+        junction(&root.join("link"), &victim);
+        junction(&victim.join("reparse_entry"), &victim);
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        assert_eq!(
+            open_no_follow(&root.join("link/data.txt"), &mut opts)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        assert_eq!(
+            open_no_follow(&victim.join("reparse_entry"), &mut opts)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let mut f = open_no_follow(&victim.join("data.txt"), &mut opts).unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut f, &mut content).unwrap();
+        assert_eq!(content, "ok");
+
+        std::fs::remove_dir(victim.join("reparse_entry")).unwrap();
+        std::fs::remove_dir(root.join("link")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_atomic_no_follow_replaces_in_nested_dir_even_with_open_reader_and_rejects_reparse_target()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_fs_stats_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("nested").join("sub");
+        let target = nested.join("state.json");
+
+        write_atomic_no_follow(&target, b"v1").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v1");
+
+        write_atomic_no_follow(&target, b"v2").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+
+        // Replacing while a concurrent reader holds the previous file open must succeed.
+        let _reader = File::open(&target).unwrap();
+        write_atomic_no_follow(&target, b"v3").unwrap();
+        drop(_reader);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v3");
+
+        // Planted reparse point at target must be rejected and leave no temp files behind.
+        let victim = root.join("victim");
+        create_dir_all(&victim).unwrap();
+        let blocked = nested.join("blocked.json");
+        junction(&blocked, &victim);
+        let err = write_atomic_no_follow(&blocked, b"evil").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected temp files: {leftovers:?}");
+
+        std::fs::remove_dir(&blocked).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_verified_file_deletes_plain_file_and_rejects_reparse_or_escape() {
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_fs_stats_rm_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("logs");
+        let victim = root.join("victim");
+        create_dir_all(&dir).unwrap();
+        create_dir_all(&victim).unwrap();
+        std::fs::write(root.join("outside.txt"), b"keep").unwrap();
+        std::fs::write(victim.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(dir.join("old.log"), b"bye").unwrap();
+        junction(&dir.join("link.log"), &victim);
+
+        let (_pinned, canonical) = open_pinned_dir(&dir, false).unwrap();
+
+        remove_verified_file(&canonical, OsStr::new("old.log")).unwrap();
+        assert!(!dir.join("old.log").exists());
+
+        assert_eq!(
+            remove_verified_file(&canonical, OsStr::new("link.log"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(dir.join("link.log").symlink_metadata().is_ok());
+        assert!(victim.join("keep.txt").exists());
+
+        assert_eq!(
+            remove_verified_file(&canonical, OsStr::new(r"..\outside.txt"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(root.join("outside.txt").exists());
+
+        drop(_pinned);
+        std::fs::remove_dir(dir.join("link.log")).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
