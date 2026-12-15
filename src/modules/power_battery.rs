@@ -9,10 +9,14 @@
 //! - Event logs (`Microsoft-Windows-Power-Troubleshooter` Event `1`,
 //!   `Microsoft-Windows-Kernel-Power` Events `506`/`507`) are queried as XML
 //!   (`wevtutil qe ... /f:xml`) and parsed via `utils::event_xml`.
-//! - `powercfg /requests` uses invariant ALL-CAPS section headers (`DISPLAY:`,
-//!   `SYSTEM:`, `AWAYMODE:`, `EXECUTION:`) and invariant bracketed caller tags
-//!   (`[DRIVER]`, `[PROCESS]`, `[SERVICE]`, `[LEGACY KERNEL CALLER]`), never
-//!   matching localized empty-section strings (`None.` / `Keine.`).
+//! - `powercfg /requests` recognizes English ALL-CAPS section headers
+//!   (`DISPLAY:`, `SYSTEM:`, `AWAYMODE:`, `EXECUTION:`, `PERFBOOST:`,
+//!   `ACTIVELOCKSCREEN:`), German `AUSFÜHRUNG:` (`de-DE\powercfg.exe.mui` ID
+//!   1449), and invariant bracketed caller tags (`[DRIVER]`, `[PROCESS]`,
+//!   `[SERVICE]`, `[LEGACY KERNEL CALLER]`), resetting the active section on
+//!   any unrecognized header so localized sections never leak into the previous
+//!   section and never matching localized empty-section strings (`None.` /
+//!   `Keine.`).
 //! - Laptop battery capacity (`root\WMI` `BatteryStaticData` vs.
 //!   `BatteryFullChargedCapacity` + `Win32_Battery`) is queried via PowerShell
 //!   CIM JSON. Desktops and VMs with no battery skip cleanly with zero findings
@@ -155,44 +159,78 @@ pub fn modern_standby_query() -> Vec<String> {
 
 /// Human-readable label for a numeric `Kernel-Power` Event `507` `Reason` code.
 ///
-/// Note: This label table is compiled from documented Windows PDC /
-/// `Kernel-Power` Event 507 exit reasons and has not yet been verified against
-/// live Modern Standby laptop captures; the raw numeric `code` is always
+/// Mapped from the Windows ETW manifest `Pop:MapCsEnterExitReason`
+/// (`Microsoft-Windows-Kernel-Power`). The raw numeric `code` is always
 /// preserved in the returned string so unknown or build-specific codes remain
 /// truthful.
 pub fn modern_standby_exit_reason_label(code: u32) -> String {
     match code {
-        0 => "Power Button (0)".to_string(),
-        1 => "Lid (1)".to_string(),
-        2 => "Input (2)".to_string(),
-        4 => "AC/DC Power Source Change (4)".to_string(),
-        5 => "Low or Critical Battery (5)".to_string(),
-        6 => "Battery Status Change (6)".to_string(),
-        13 => "ACPI / System Wake (13)".to_string(),
-        16 => "Mouse Input (16)".to_string(),
-        17 => "Keyboard Input (17)".to_string(),
-        18 => "Touchpad Input (18)".to_string(),
-        19 => "Touchscreen Input (19)".to_string(),
-        20 => "Pen Input (20)".to_string(),
-        27 => "HID Input (27)".to_string(),
-        32 => "Doze to Hibernate (32)".to_string(),
-        35 => "System Maintenance / Task (35)".to_string(),
-        36 => "Audio (36)".to_string(),
-        37 => "Network / Wake-on-LAN (37)".to_string(),
-        38 => "Notification (38)".to_string(),
-        43 => "RTC Timer / Wake Alarm (43)".to_string(),
-        48 => "Thermal Event (48)".to_string(),
-        50 => "PDC Resiliency / Active Session (50)".to_string(),
-        54 => "User Presence / Biometric (54)".to_string(),
+        0 => "Unknown (0)".to_string(),
+        1 => "Power Button (1)".to_string(),
+        2 => "Remote Connection (2)".to_string(),
+        3 => "Monitor Power (SC_MONITORPOWER) (3)".to_string(),
+        4 => "User Input (4)".to_string(),
+        5 => "AC/DC Display Burst (5)".to_string(),
+        6 => "User Display Burst (6)".to_string(),
+        7 => "PoSetSystemState (7)".to_string(),
+        8 => "SetThreadExecutionState (8)".to_string(),
+        9 => "Full Wake (9)".to_string(),
+        10 => "Session Unlock (10)".to_string(),
+        11 => "Screen Off Request (11)".to_string(),
+        12 => "Idle Timeout (12)".to_string(),
+        13 => "Policy Change (13)".to_string(),
+        14 => "Sleep Button (14)".to_string(),
+        15 => "Lid (15)".to_string(),
+        16 => "Battery Count Change (16)".to_string(),
+        17 => "Grace Period (17)".to_string(),
+        18 => "Graphics PnP Operation (18)".to_string(),
+        19 => "Dynamic Partitioning (19)".to_string(),
+        20 => "Sleep, Hibernate, or Shutdown (20)".to_string(),
+        21 => "System Idle Timeout (21)".to_string(),
+        22 => "Proximity Sensor (22)".to_string(),
+        23 => "Thermal Standby (23)".to_string(),
+        24 => "Resume PDC (24)".to_string(),
+        25 => "Resume from Hibernate (25)".to_string(),
+        26 => "Terminal Arrival/Departure (26)".to_string(),
+        27 => "PDC Signal (27)".to_string(),
+        28 => "AC/DC Display Burst Suppressed (28)".to_string(),
+        29 => "Transition to System Sleep State S4/S5 (29)".to_string(),
+        30 => "WinRT (30)".to_string(),
+        31 => "Input Keyboard (31)".to_string(),
+        32 => "Input Mouse (32)".to_string(),
+        33 => "Input Touchpad (33)".to_string(),
+        34 => "Input Pen (34)".to_string(),
+        35 => "Input Accelerometer (35)".to_string(),
+        36 => "Input HID Device (36)".to_string(),
+        37 => "Input User Present (37)".to_string(),
+        38 => "Input Session Switch (38)".to_string(),
+        39 => "Input Initialization (39)".to_string(),
+        40 => "PDC Signal: Windows Mobile Power Notification (40)".to_string(),
+        41 => "PDC Signal: Windows Mobile Shell (41)".to_string(),
+        42 => "PDC Signal: Hey Cortana (42)".to_string(),
+        43 => "PDC Signal: Holographic Shell (43)".to_string(),
+        44 => "Fingerprint (Windows Biometric Framework) (44)".to_string(),
+        45 => "Directed DRIPS (45)".to_string(),
+        46 => "Monitor Dim (46)".to_string(),
+        47 => "Builtin Panel (47)".to_string(),
+        48 => "Display Required Undim (48)".to_string(),
+        49 => "Battery Count Change Suppressed (49)".to_string(),
+        50 => "Transition From Sleep (50)".to_string(),
+        51 => "Terminal Initialization (51)".to_string(),
+        54 => "Input Touch (54)".to_string(),
+        55 => "Austerity Battery Drain Budget Exceeded (55)".to_string(),
         other => format!("Exit Reason {other}"),
     }
 }
 
-/// Whether a `Kernel-Power` Event `507` numeric exit reason represents normal
-/// direct user interaction (button, lid, keyboard/mouse/touch/pen/HID, user
-/// presence).
+/// Whether a `Kernel-Power` Event `507` numeric exit reason (`Pop:MapCsEnterExitReason`)
+/// represents normal direct user interaction (power/sleep button, lid,
+/// keyboard/mouse/touchpad/pen/HID/touch input, user present, or fingerprint).
 pub fn is_user_standby_exit_reason(code: u32) -> bool {
-    matches!(code, 0 | 1 | 2 | 16 | 17 | 18 | 19 | 20 | 27 | 54)
+    matches!(
+        code,
+        1 | 4 | 14 | 15 | 31 | 32 | 33 | 34 | 36 | 37 | 44 | 54
+    )
 }
 
 /// A paired Modern Standby session (`Kernel-Power` 506 enter -> 507 exit).
@@ -268,19 +306,25 @@ impl WakeRecord {
         if !text.is_empty() && !text.eq_ignore_ascii_case("unknown") {
             return text.to_string();
         }
+        // Mapped from the Windows ETW manifest `pots:mapWakeSource`
+        // (`Microsoft-Windows-Power-Troubleshooter` Event 1).
         match self.wake_source_type {
             Some(0) => "Unknown wake source (type 0)".to_string(),
             Some(1) => "Power Button (type 1)".to_string(),
-            Some(4) => "Lid / Fixed Feature (type 4)".to_string(),
+            Some(2) => "Sleep Button (type 2)".to_string(),
+            Some(3) => "S4 Doze to Hibernate (type 3)".to_string(),
+            Some(4) => "Predicted Presence User Return (type 4)".to_string(),
             Some(5) => "Device wake (type 5)".to_string(),
-            Some(7) => "Wake Timer (type 7)".to_string(),
+            Some(6) => "Wake Timer (type 6)".to_string(),
+            Some(7) => "Wake Timer (Legacy Driver) (type 7)".to_string(),
+            Some(8) => "Unknown, possibly timer (type 8)".to_string(),
             Some(other) => format!("Wake source type {other}"),
             None => "Unknown wake source".to_string(),
         }
     }
 
-    fn is_user_button_or_lid(&self) -> bool {
-        matches!(self.wake_source_type, Some(1 | 4))
+    fn is_user_button(&self) -> bool {
+        matches!(self.wake_source_type, Some(1 | 2))
             && self
                 .wake_timer_owner
                 .as_deref()
@@ -399,7 +443,7 @@ pub fn modern_standby_wake_loop_finding(
         .filter(|w| {
             w.duration_secs
                 .is_some_and(|secs| secs <= SHORT_SLEEP_MAX_SECS)
-                && !w.is_user_button_or_lid()
+                && !w.is_user_button()
         })
         .collect();
 
@@ -522,10 +566,19 @@ pub fn modern_standby_wake_loop_finding(
             "{BY_HAND}Check scheduled wake timers with 'powercfg /waketimers' and review Windows Power Options -> Sleep -> Allow wake timers"
         ),
     ];
-    if top_reason
+    let network_wake = top_reason
         .as_deref()
-        .is_some_and(|r| r.contains("Network") || r.contains("37"))
-    {
+        .is_some_and(|r| r.contains("Remote Connection"))
+        || top_wake_source.as_deref().is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("network")
+                || lower.contains("ethernet")
+                || lower.contains("wi-fi")
+                || lower.contains("wifi")
+                || lower.contains("wireless")
+                || lower.contains("gbe")
+        });
+    if network_wake {
         steps.push(format!(
             "{BY_HAND}Disable Wake-on-LAN / Wake on Pattern Match in your Wi-Fi or Ethernet adapter's Advanced properties in Device Manager"
         ));
@@ -570,7 +623,10 @@ impl PowerRequestSection {
             "DISPLAY" => Some(Self::Display),
             "SYSTEM" => Some(Self::System),
             "AWAYMODE" => Some(Self::AwayMode),
-            "EXECUTION" => Some(Self::Execution),
+            // German Windows (`de-DE\powercfg.exe.mui`, resource ID 1449)
+            // localizes `EXECUTION:` as `AUSFÜHRUNG:` while leaving the other
+            // section headers in English.
+            "EXECUTION" | "AUSFÜHRUNG" => Some(Self::Execution),
             "PERFBOOST" => Some(Self::PerfBoost),
             "ACTIVELOCKSCREEN" => Some(Self::ActiveLockScreen),
             _ => None,
@@ -631,13 +687,41 @@ fn parse_request_caller_line(line: &str) -> Option<(String, String)> {
     Some((kind.to_string(), caller.to_string()))
 }
 
+/// Whether `line` looks like an unrecognized (e.g. localized) `powercfg /requests`
+/// section header such as `EXÉCUTION:` or `実行:`.
+///
+/// Section headers end with `:` (or fullwidth `：`), do not start with `[`,
+/// contain no path separators, and contain at least one letter with no
+/// lowercase letters (covering ALL-CAPS Latin/Cyrillic/Greek headers and
+/// uncased CJK headers while ignoring mixed-case detail lines).
+fn is_unrecognized_section_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with('[') {
+        return false;
+    }
+    let Some(header) = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('：'))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    !header.is_empty()
+        && !header.contains(['\\', '/'])
+        && header.chars().any(char::is_alphabetic)
+        && !header.chars().any(char::is_lowercase)
+}
+
 /// Language-neutral parser for `powercfg /requests` output.
 ///
-/// Recognizes invariant English ALL-CAPS section headers (`DISPLAY:`,
-/// `SYSTEM:`, `AWAYMODE:`, `EXECUTION:`, `PERFBOOST:`, `ACTIVELOCKSCREEN:`)
-/// and invariant bracketed caller tags (`[DRIVER]`, `[PROCESS]`, `[SERVICE]`,
-/// `[LEGACY KERNEL CALLER]`). Localized empty-section words (`None.`,
-/// `Keine.`, `Aucun.`) do not start with `[` and are ignored safely.
+/// Recognizes English ALL-CAPS section headers (`DISPLAY:`, `SYSTEM:`,
+/// `AWAYMODE:`, `EXECUTION:`, `PERFBOOST:`, `ACTIVELOCKSCREEN:`), German
+/// `AUSFÜHRUNG:` (resource ID 1449), and invariant bracketed caller tags
+/// (`[DRIVER]`, `[PROCESS]`, `[SERVICE]`, `[LEGACY KERNEL CALLER]`).
+/// Unrecognized section headers (e.g. localized headers in other languages)
+/// reset the active section so their entries fail safe instead of leaking into
+/// the preceding section. Localized empty-section words (`None.`, `Keine.`,
+/// `Aucun.`) do not start with `[` and are ignored safely.
 ///
 /// Returns `Err` if stdout contains no recognized section headers at all so
 /// error/refused output is never misread as "no blockers".
@@ -656,6 +740,11 @@ pub fn parse_powercfg_requests(output: &str) -> Result<Vec<PowerRequestEntry>, S
         if let Some(sec) = PowerRequestSection::from_header(trimmed) {
             saw_header = true;
             current_section = Some(sec);
+            expecting_detail_for_last = false;
+            continue;
+        }
+        if is_unrecognized_section_header(trimmed) {
+            current_section = None;
             expecting_detail_for_last = false;
             continue;
         }

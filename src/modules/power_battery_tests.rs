@@ -116,25 +116,101 @@ fn powercfg_requests_parser_is_language_neutral_and_rejects_unrecognized_output(
 }
 
 #[test]
+fn powercfg_requests_recognizes_german_ausfuehrung_and_resets_on_unknown_headers() {
+    // Real German Windows (`de-DE\powercfg.exe.mui`, ID 1449) localizes
+    // `EXECUTION:` as `AUSFÜHRUNG:` while keeping the other headers English.
+    let german_ausfuehrung = "\r\n\
+DISPLAY:\r\n\
+Keine.\r\n\
+\r\n\
+SYSTEM:\r\n\
+Keine.\r\n\
+\r\n\
+AWAYMODE:\r\n\
+Keine.\r\n\
+\r\n\
+AUSFÜHRUNG:\r\n\
+[SERVICE] \\Device\\HarddiskVolume3\\Windows\\System32\\svchost.exe (UsoSvc)\r\n\
+Update Orchestrator Service\r\n\
+[SERVICE] \\Device\\HarddiskVolume3\\Windows\\System32\\svchost.exe (BITS)\r\n\
+\r\n\
+PERFBOOST:\r\n\
+Keine.\r\n\
+\r\n\
+ACTIVELOCKSCREEN:\r\n\
+Keine.\r\n";
+
+    let entries = parse_powercfg_requests(german_ausfuehrung).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].section, PowerRequestSection::Execution);
+    assert_eq!(entries[0].caller_kind, "SERVICE");
+    assert!(entries[0].caller.contains("UsoSvc"));
+    assert_eq!(
+        entries[0].detail.as_deref(),
+        Some("Update Orchestrator Service")
+    );
+    assert_eq!(entries[1].section, PowerRequestSection::Execution);
+    assert!(entries[1].caller.contains("BITS"));
+
+    // Entries under AUSFÜHRUNG: (Execution) must be Severity::Info, NOT
+    // escalated to Severity::Warning by leaking into the preceding AWAYMODE:.
+    let issue = sleep_requests_finding("power_battery", &entries)
+        .expect("execution blockers still report Info finding");
+    assert_eq!(issue.severity, Severity::Info);
+    assert!(issue.technical_details.contains("EXECUTION: [SERVICE]"));
+    assert!(!issue.technical_details.contains("AWAYMODE:"));
+
+    // Unknown localized header in another language (e.g. French `EXÉCUTION:`)
+    // must reset `current_section = None` so entries underneath do NOT leak
+    // into `AWAYMODE:` and trigger a false Warning.
+    let french_unknown_header = "\r\n\
+DISPLAY:\r\n\
+Aucun.\r\n\
+\r\n\
+SYSTEM:\r\n\
+Aucun.\r\n\
+\r\n\
+AWAYMODE:\r\n\
+Aucun.\r\n\
+\r\n\
+EXÉCUTION:\r\n\
+[SERVICE] \\Device\\HarddiskVolume3\\Windows\\System32\\svchost.exe (UsoSvc)\r\n\
+\r\n\
+PERFBOOST:\r\n\
+[PROCESS] \\Device\\HarddiskVolume3\\App\\game.exe\r\n\
+\r\n\
+ACTIVELOCKSCREEN:\r\n\
+Aucun.\r\n";
+
+    let fr_entries = parse_powercfg_requests(french_unknown_header).unwrap();
+    assert!(
+        fr_entries.is_empty(),
+        "unknown localized header must fail safe instead of leaking into AWAYMODE: {fr_entries:?}"
+    );
+    assert!(sleep_requests_finding("power_battery", &fr_entries).is_none());
+}
+
+#[test]
 fn modern_standby_pairing_ignores_normal_long_sleep_and_detects_aborted_sessions() {
-    // 3 normal 2-hour sleeps exited by lid -> zero finding.
+    // 3 normal 2-hour sleeps exited by Lid (15) / Power Button (1) -> zero finding.
     let normal_xml = format!(
         "{}{}{}",
-        kp_standby_pair_xml("2026-10-12T00:00:00Z", "2026-10-12T02:00:00Z", 1),
-        kp_standby_pair_xml("2026-10-13T00:00:00Z", "2026-10-13T03:00:00Z", 1),
-        kp_standby_pair_xml("2026-10-14T00:00:00Z", "2026-10-14T02:30:00Z", 0),
+        kp_standby_pair_xml("2026-10-12T00:00:00Z", "2026-10-12T02:00:00Z", 15),
+        kp_standby_pair_xml("2026-10-13T00:00:00Z", "2026-10-13T03:00:00Z", 15),
+        kp_standby_pair_xml("2026-10-14T00:00:00Z", "2026-10-14T02:30:00Z", 1),
     );
     let normal_sessions =
         pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&normal_xml));
     assert_eq!(normal_sessions.len(), 3);
     assert!(modern_standby_wake_loop_finding("power_battery", &normal_sessions, &[]).is_none());
 
-    // 3 aborted 45-second Modern Standby sessions exited by Network (37) -> advice-only finding.
+    // 3 aborted short Modern Standby sessions exited by PDC Signal (27) /
+    // Graphics PnP Operation (18) -> advice-only finding.
     let aborted_xml = format!(
         "{}{}{}",
-        kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:45Z", 37),
-        kp_standby_pair_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:10Z", 37),
-        kp_standby_pair_xml("2026-10-14T03:00:00Z", "2026-10-14T03:00:30Z", 43),
+        kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:45Z", 27),
+        kp_standby_pair_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:10Z", 27),
+        kp_standby_pair_xml("2026-10-14T03:00:00Z", "2026-10-14T03:00:30Z", 18),
     );
     let aborted_sessions =
         pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&aborted_xml));
@@ -144,8 +220,156 @@ fn modern_standby_pairing_ignores_normal_long_sleep_and_detects_aborted_sessions
     assert!(issue.advice_only);
     assert!(!issue.is_selected);
     assert_eq!(issue.severity, Severity::Warning);
-    assert!(issue.description.contains("Network / Wake-on-LAN (37)"));
+    assert!(
+        issue.description.contains("PDC Signal (27)"),
+        "{}",
+        issue.description
+    );
     assert!(issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)));
+}
+
+#[test]
+fn etw_exit_reason_and_wake_source_mappings_match_windows_manifest() {
+    // All direct user wakes in Pop:MapCsEnterExitReason must be filtered out
+    // from non-burst short sleeps (never causing false wake loops).
+    let user_reasons = [1, 4, 14, 15, 31, 32, 33, 34, 36, 37, 44, 54];
+    for code in user_reasons {
+        assert!(
+            is_user_standby_exit_reason(code),
+            "Pop:MapCsEnterExitReason {code} ({}) must be treated as user wake",
+            modern_standby_exit_reason_label(code)
+        );
+        // 3 short sleeps spaced 1 hour apart (not a rapid burst) with this user reason -> None.
+        let xml = format!(
+            "{}{}{}",
+            kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:01:30Z", code),
+            kp_standby_pair_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:30Z", code),
+            kp_standby_pair_xml("2026-10-14T03:00:00Z", "2026-10-14T03:01:30Z", code),
+        );
+        let sessions = pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&xml));
+        assert!(
+            modern_standby_wake_loop_finding("power_battery", &sessions, &[]).is_none(),
+            "user exit reason {code} must not trigger false wake loop"
+        );
+    }
+
+    // Verify 37 is User Present (never Network / Wake-on-LAN).
+    assert_eq!(
+        modern_standby_exit_reason_label(37),
+        "Input User Present (37)"
+    );
+    assert_eq!(modern_standby_exit_reason_label(4), "User Input (4)");
+    assert_eq!(modern_standby_exit_reason_label(14), "Sleep Button (14)");
+    assert_eq!(modern_standby_exit_reason_label(15), "Lid (15)");
+    assert_eq!(
+        modern_standby_exit_reason_label(44),
+        "Fingerprint (Windows Biometric Framework) (44)"
+    );
+
+    // Non-user reasons that used to be wrongly swallowed as user wakes MUST now
+    // be detected as non-user wake loops.
+    for code in [0, 2, 16, 17, 18, 19, 20, 27] {
+        assert!(
+            !is_user_standby_exit_reason(code),
+            "non-user reason {code} ({}) must NOT be classified as user wake",
+            modern_standby_exit_reason_label(code)
+        );
+        let xml = format!(
+            "{}{}{}",
+            kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:01:30Z", code),
+            kp_standby_pair_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:30Z", code),
+            kp_standby_pair_xml("2026-10-14T03:00:00Z", "2026-10-14T03:01:30Z", code),
+        );
+        let sessions = pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&xml));
+        let issue = modern_standby_wake_loop_finding("power_battery", &sessions, &[])
+            .unwrap_or_else(|| panic!("non-user exit reason {code} loop must be detected"));
+        if code == 2 {
+            assert!(
+                issue.fix_steps.iter().any(|s| s.contains("Wake-on-LAN")),
+                "Remote Connection (2) should include WoL step"
+            );
+        } else {
+            assert!(
+                !issue.fix_steps.iter().any(|s| s.contains("Wake-on-LAN")),
+                "non-network reason {code} must not include WoL step"
+            );
+        }
+    }
+
+    // Even in a rapid burst (<60s) of reason 37 (User Present), WoL step must NOT appear.
+    let rapid_37 = format!(
+        "{}{}{}",
+        kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:05:00Z", "2026-10-14T01:05:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:10:00Z", "2026-10-14T01:10:20Z", 37),
+    );
+    let burst_sessions =
+        pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&rapid_37));
+    let burst_issue = modern_standby_wake_loop_finding("power_battery", &burst_sessions, &[])
+        .expect("rapid burst still fires");
+    assert!(burst_issue.description.contains("Input User Present (37)"));
+    assert!(
+        !burst_issue
+            .fix_steps
+            .iter()
+            .any(|s| s.contains("Wake-on-LAN"))
+    );
+
+    // Power-Troubleshooter Event 1 (`pots:mapWakeSource`) labels & Sleep Button handling.
+    let make_wake = |source_type: u32| WakeRecord {
+        sleep_time: None,
+        wake_time: None,
+        duration_secs: Some(90),
+        wake_source_type: Some(source_type),
+        wake_source_text: String::new(),
+        wake_timer_owner: None,
+    };
+    assert_eq!(make_wake(1).source_label(), "Power Button (type 1)");
+    assert_eq!(make_wake(2).source_label(), "Sleep Button (type 2)");
+    assert_eq!(make_wake(3).source_label(), "S4 Doze to Hibernate (type 3)");
+    assert_eq!(
+        make_wake(4).source_label(),
+        "Predicted Presence User Return (type 4)"
+    );
+    assert!(!make_wake(4).source_label().contains("Lid"));
+    assert_eq!(make_wake(5).source_label(), "Device wake (type 5)");
+    assert_eq!(make_wake(6).source_label(), "Wake Timer (type 6)");
+    assert_eq!(
+        make_wake(7).source_label(),
+        "Wake Timer (Legacy Driver) (type 7)"
+    );
+    assert_eq!(
+        make_wake(8).source_label(),
+        "Unknown, possibly timer (type 8)"
+    );
+
+    // 3 non-burst short sleeps woken by Sleep Button (type 2) -> user wake, no false finding.
+    let sleep_btn_xml = format!(
+        "{}{}{}",
+        power_troubleshooter_xml("2026-10-14T01:00:00Z", "2026-10-14T01:01:30Z", 2, "", None),
+        power_troubleshooter_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:30Z", 2, "", None),
+        power_troubleshooter_xml("2026-10-14T03:00:00Z", "2026-10-14T03:01:30Z", 2, "", None),
+    );
+    let sleep_btn_wakes =
+        parse_power_troubleshooter_events(&crate::utils::event_xml::parse_events(&sleep_btn_xml));
+    assert!(modern_standby_wake_loop_finding("power_battery", &[], &sleep_btn_wakes).is_none());
+
+    // 3 short sleeps woken by Timer (type 6, no text/owner) -> detected with mapped label.
+    let timer6_xml = format!(
+        "{}{}{}",
+        power_troubleshooter_xml("2026-10-14T01:00:00Z", "2026-10-14T01:01:30Z", 6, "", None),
+        power_troubleshooter_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:30Z", 6, "", None),
+        power_troubleshooter_xml("2026-10-14T03:00:00Z", "2026-10-14T03:01:30Z", 6, "", None),
+    );
+    let timer6_wakes =
+        parse_power_troubleshooter_events(&crate::utils::event_xml::parse_events(&timer6_xml));
+    let timer_issue = modern_standby_wake_loop_finding("power_battery", &[], &timer6_wakes)
+        .expect("type 6 wake timer loop must be detected");
+    assert!(
+        timer_issue.description.contains("Wake Timer (type 6)"),
+        "{}",
+        timer_issue.description
+    );
 }
 
 #[test]
@@ -341,9 +565,9 @@ async fn scan_reports_all_three_findings_as_advice_only_with_by_hand_steps() {
         "Kernel-Power",
         CmdOutput::ok(format!(
             "{}{}{}",
-            kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:30Z", 37),
-            kp_standby_pair_xml("2026-10-14T02:00:00Z", "2026-10-14T02:00:25Z", 37),
-            kp_standby_pair_xml("2026-10-14T03:00:00Z", "2026-10-14T03:00:40Z", 37),
+            kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:30Z", 27),
+            kp_standby_pair_xml("2026-10-14T02:00:00Z", "2026-10-14T02:00:25Z", 27),
+            kp_standby_pair_xml("2026-10-14T03:00:00Z", "2026-10-14T03:00:40Z", 27),
         )),
     );
     mock.add_response(
