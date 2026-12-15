@@ -2245,7 +2245,12 @@ async fn test_destructive_issues_are_not_auto_selected() {
         .unwrap_or_else(|| panic!("{} should have been detected", id));
     assert_eq!(
         issue.risk_score,
-        RiskScore::High,
+        RiskScore::Medium,
+        "{} uses calm Caution risk rather than alarming red High risk (#396)",
+        id
+    );
+    assert!(
+        issue.deletes_files,
         "{} destroys data that no restore point brings back",
         id
     );
