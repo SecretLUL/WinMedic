@@ -261,11 +261,79 @@ fn an_add_on_is_matched_by_its_whole_path_including_unicode() {
         r"%USERPROFILE%\AppA\ShellExt.dll",
         r"C:\Users\Alice\AppA\ShellExt.dll"
     ));
-    // Console-mangled `?` path still falls back to filename matching.
+    // Code-page-mangled `?` path uses bounded segment-wise matching for
+    // non-ASCII characters and NEVER degrades to bare-filename matching.
     assert!(registered(
         r"C:\Program Files\F?o\ShellExt.dll",
+        r"C:\Program Files\Föo\ShellExt.dll"
+    ));
+    assert!(registered(
+        r"C:\Users\Łukasz\AppA\ShellExt.dll",
+        r"C:\Users\?ukasz\AppA\ShellExt.dll"
+    ));
+    assert!(
+        !registered(
+            r"C:\Program Files\F?o\ShellExt.dll",
+            r"C:\Program Files\Foo\ShellExt.dll"
+        ),
+        "`?` only represents non-ASCII characters, never ASCII letters"
+    );
+    assert!(
+        !registered(
+            r"C:\Users\Łukasz\AppB\ShellExt.dll",
+            r"C:\Users\?ukasz\AppA\ShellExt.dll"
+        ),
+        "mangled `?` path must NOT match a different folder"
+    );
+    assert!(
+        !registered(
+            r"C:\Windows\System32\ShellExt.dll",
+            r"C:\Users\?ukasz\AppA\ShellExt.dll"
+        ),
+        "mangled `?` path must NEVER match System32"
+    );
+    assert!(
+        !registered(
+            r"C:\Program Files\OtherApp\ShellExt.dll",
+            r"C:\Users\?ukasz\AppA\ShellExt.dll"
+        ),
+        "mangled `?` path must NEVER match an unrelated directory"
+    );
+
+    // Verbatim `\\?\` / `\\?\UNC\` registered paths normalize cleanly and must
+    // NOT trigger `?` fallback to bare-filename matching.
+    assert!(registered(
+        r"\\?\C:\Program Files\Foo\ShellExt.dll",
         r"C:\Program Files\Foo\ShellExt.dll"
     ));
+    assert!(
+        !registered(
+            r"\\?\C:\Program Files\OtherApp\ShellExt.dll",
+            r"C:\Program Files\Foo\ShellExt.dll"
+        ),
+        "verbatim prefix must NOT trigger filename-only match across directories"
+    );
+    assert!(
+        !registered(
+            r"\\?\C:\Windows\System32\ShellExt.dll",
+            r"C:\Program Files\Foo\ShellExt.dll"
+        ),
+        "verbatim System32 registration must NEVER match a 3rd-party DLL"
+    );
+    assert!(
+        !registered(
+            r"\\?\UNC\server\share\ShellExt.dll",
+            r"C:\Program Files\Foo\ShellExt.dll"
+        ),
+        "verbatim UNC registration must NOT match a local DLL"
+    );
+    assert!(
+        !registered(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Foo\ShellExt.dll",
+            r"C:\Program Files\Foo\ShellExt.dll"
+        ),
+        "volume-GUID verbatim path must NOT trigger wildcard matching"
+    );
 
     // Bare `ModulePath` in Event 1000 must be ignored by `shell_extension_crashes`.
     let bare_xml = explorer_crashing().replace(VISSHE, "shell32.dll");
@@ -303,6 +371,75 @@ fn clsids_from_pairs_matches_unicode_and_dedups_after_sorting() {
             "{AAAAAAAA-0000-0000-0000-000000000000}",
             "{BBBBBBBB-0000-0000-0000-000000000000}",
         ]
+    );
+}
+
+#[test]
+fn clsids_from_pairs_never_blocks_unrelated_or_ambiguous_mangled_or_verbatim_entries() {
+    // 1. Clean ASCII crashing DLL with an unrelated verbatim `\\?\C:\...` CLSID
+    // and an unrelated System32 CLSID sharing the same DLL name.
+    let entries = vec![
+        (
+            "{11111111-0000-0000-0000-000000000000}".to_string(),
+            r"\\?\C:\Program Files\Foo\ShellExt.dll".to_string(),
+        ),
+        (
+            "{22222222-0000-0000-0000-000000000000}".to_string(),
+            r"\\?\C:\Program Files\Unrelated\ShellExt.dll".to_string(),
+        ),
+        (
+            "{33333333-0000-0000-0000-000000000000}".to_string(),
+            r"\\?\C:\Windows\System32\ShellExt.dll".to_string(),
+        ),
+    ];
+    assert_eq!(
+        clsids_from_pairs(&entries, r"C:\Program Files\Foo\ShellExt.dll"),
+        ["{11111111-0000-0000-0000-000000000000}"]
+    );
+
+    // 2. Non-ASCII `?`-mangled path from wevtutil matches only the unique DLL
+    // in the same directory structure, never System32 or another directory.
+    let non_ascii_entries = vec![
+        (
+            "{AAAAAAAA-0000-0000-0000-000000000000}".to_string(),
+            r"C:\Users\Łukasz\AppA\ShellExt.dll".to_string(),
+        ),
+        (
+            "{BBBBBBBB-0000-0000-0000-000000000000}".to_string(),
+            r"\\?\C:\Users\Łukasz\AppA\ShellExt.dll".to_string(),
+        ),
+        (
+            "{CCCCCCCC-0000-0000-0000-000000000000}".to_string(),
+            r"C:\Windows\System32\ShellExt.dll".to_string(),
+        ),
+        (
+            "{DDDDDDDD-0000-0000-0000-000000000000}".to_string(),
+            r"C:\Program Files\Other\ShellExt.dll".to_string(),
+        ),
+    ];
+    assert_eq!(
+        clsids_from_pairs(&non_ascii_entries, r"C:\Users\?ukasz\AppA\ShellExt.dll"),
+        [
+            "{AAAAAAAA-0000-0000-0000-000000000000}",
+            "{BBBBBBBB-0000-0000-0000-000000000000}",
+        ]
+    );
+
+    // 3. Ambiguous `?`-mangled path matching two distinct non-ASCII directories
+    // fails closed instead of blocking both.
+    let ambiguous_entries = vec![
+        (
+            "{AAAAAAAA-0000-0000-0000-000000000000}".to_string(),
+            r"C:\Users\Łukasz\AppA\ShellExt.dll".to_string(),
+        ),
+        (
+            "{BBBBBBBB-0000-0000-0000-000000000000}".to_string(),
+            r"C:\Users\Žukasz\AppA\ShellExt.dll".to_string(),
+        ),
+    ];
+    assert!(
+        clsids_from_pairs(&ambiguous_entries, r"C:\Users\?ukasz\AppA\ShellExt.dll").is_empty(),
+        "ambiguous `?`-mangled match across distinct directories must fail closed"
     );
 }
 
