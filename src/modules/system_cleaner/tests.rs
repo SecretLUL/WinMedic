@@ -866,10 +866,11 @@ async fn the_note_is_dropped_once_the_store_reports_another_number() {
 #[tokio::test]
 async fn a_damaged_note_hides_nothing() {
     let td = TempDir::new("winsxs_note_damaged");
-    td.write_file(
-        format!("AppData/Roaming/WinMedic/{WINSXS_PACKAGES_LEFT_FILE}"),
-        b"\xff\xfe2",
-    );
+    let data_dir = CleanerPaths::rooted_at(td.path())
+        .data_dir
+        .expect("rooted_at must provide data_dir");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join(WINSXS_PACKAGES_LEFT_FILE), b"\xff\xfe2").unwrap();
 
     assert!(winsxs_finding(&td, 2).await.is_some());
 }
@@ -1677,14 +1678,11 @@ async fn winsxs_cache_reuses_analysis_when_cbs_markers_and_ttl_match() {
         .find(|i| i.id == "sys_clean_winsxs")
         .expect("winsxs finding");
     assert!(first_issue.title.contains("8 reclaimable packages"));
-    assert!(
-        td.path()
-            .join("AppData")
-            .join("Roaming")
-            .join("WinMedic")
-            .join(WINSXS_ANALYSIS_CACHE_FILE)
-            .exists()
-    );
+    let cache_file = CleanerPaths::rooted_at(td.path())
+        .data_dir
+        .expect("rooted_at must provide data_dir")
+        .join(WINSXS_ANALYSIS_CACHE_FILE);
+    assert!(cache_file.exists());
 
     // Second scan 1 hour later with identical CBS markers skips DISM completely.
     now.fetch_add(3600, std::sync::atomic::Ordering::SeqCst);
@@ -1870,11 +1868,9 @@ async fn winsxs_cleanup_drops_cache_when_verification_fails() {
         .with_clock(|| 1_765_000_000);
 
     module.scan(None).await.unwrap();
-    let cache_file = td
-        .path()
-        .join("AppData")
-        .join("Roaming")
-        .join("WinMedic")
+    let cache_file = CleanerPaths::rooted_at(td.path())
+        .data_dir
+        .expect("rooted_at must provide data_dir")
         .join(WINSXS_ANALYSIS_CACHE_FILE);
     assert!(cache_file.exists());
 
@@ -1890,11 +1886,9 @@ async fn winsxs_cleanup_drops_cache_when_verification_fails() {
 #[tokio::test]
 async fn winsxs_cache_not_written_on_dism_3010_or_mid_scan_store_change() {
     let td = TempDir::new("winsxs_cache_no_write");
-    let cache_file = td
-        .path()
-        .join("AppData")
-        .join("Roaming")
-        .join("WinMedic")
+    let cache_file = CleanerPaths::rooted_at(td.path())
+        .data_dir
+        .expect("rooted_at must provide data_dir")
         .join(WINSXS_ANALYSIS_CACHE_FILE);
 
     // 1. DISM exit 3010 (restart pending) must never populate the cache.
