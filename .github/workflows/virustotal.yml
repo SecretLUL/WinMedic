@@ -1,0 +1,68 @@
+name: VirusTotal
+
+# Microsoft flagged v0.6.0 as a trojan, a machine-learning false positive that
+# nobody noticed until the file was uploaded by hand. This uploads every
+# published binary and turns red when any engine flags it, which is what
+# sends the notification.
+#
+# Reusable for the same reason as winget.yml and chocolatey.yml: release.yml
+# publishes with GITHUB_TOKEN, whose events start no further workflows.
+# `workflow_dispatch` is the manual path: re-scanning a published release tag
+# after a scanner fix or after a vendor clears a false positive.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release tag to scan, e.g. v1.1.0
+        required: true
+        type: string
+    secrets:
+      VIRUSTOTAL_API_KEY:
+        description: VirusTotal API key used to upload and poll the scan
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to scan, e.g. v1.1.0 (the release must already be published)'
+        required: true
+        type: string
+
+concurrency:
+  group: virustotal-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan on VirusTotal
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Upload the published binary and wait for the verdict
+        shell: pwsh
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:VIRUSTOTAL_API_KEY) {
+            Write-Host "::notice::No VIRUSTOTAL_API_KEY secret, so this release was not scanned. docs/RELEASING.md says how to add one."
+            exit 0
+          }
+          if (-not $env:TAG) {
+            throw 'No release tag was passed to this workflow.'
+          }
+          $tag = $env:TAG.Trim()
+          if ($tag -notmatch '^[vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$env:TAG'. Expected a SemVer release tag like v1.1.0 or v1.1.0-pre.1."
+          }
+          $normalizedTag = "v$($tag -replace '^[vV]', '')"
+          $name = "winmedic-$normalizedTag.exe"
+          gh release download $normalizedTag --repo $env:GITHUB_REPOSITORY --pattern $name
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/virustotal-scan.ps1 $name

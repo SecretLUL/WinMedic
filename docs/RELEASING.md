@@ -38,7 +38,7 @@ Preview locally: `./scripts/release-notes.ps1 -Tag v0.19.1 -ShowRequest` (no API
 
 ## VirusTotal & crash logs
 
-- **VirusTotal:** Runs after publish and fails if any engine flags the unsigned `.exe`. Report false positives to [Microsoft WDSI](https://www.microsoft.com/en-us/wdsi/filesubmission) (*Software developer → Incorrectly detected*) and [VirusTotal's vendor list](https://docs.virustotal.com/docs/false-positive-contacts). Manual scan: `./scripts/virustotal-scan.ps1 <file>`.
+- **VirusTotal (`virustotal.yml`):** Called after publish (also supports manual `workflow_dispatch` with a release tag) and fails if any engine flags the unsigned `.exe`. Report false positives to [Microsoft WDSI](https://www.microsoft.com/en-us/wdsi/filesubmission) (*Software developer → Incorrectly detected*) and [VirusTotal's vendor list](https://docs.virustotal.com/docs/false-positive-contacts). Manual local scan: `./scripts/virustotal-scan.ps1 <file>`.
 - **Crash logs:** Panics write `%APPDATA%\WinMedic\logs\crash-*.log` (last 5 kept) with offsets. Download the exact run's PDB (`gh run download <run-id> -n winmedic-<tag>-pdb`) and symbolicate with the matching `.exe`:
 
 ```powershell
@@ -57,6 +57,6 @@ Preview locally: `./scripts/release-notes.ps1 -Tag v0.19.1 -ShowRequest` (no API
 | --- | --- | --- |
 | `RELEASE_TOKEN` | Fine-grained PAT (this repo, `Contents: Read and write`, admin bypass) | Pushes version bump to `main`; if missing/expired, leaves `release/<tag>` branch |
 | `GEMINI_API_KEY` | [Google AI Studio](https://aistudio.google.com/apikey) | Isolated `notes` job (never exposed to build); falls back to commit list |
-| `VIRUSTOTAL_API_KEY` | VirusTotal account → *API key* | `virustotal` job; skips scan if unset |
+| `VIRUSTOTAL_API_KEY` | VirusTotal account → *API key* | `virustotal.yml`; skips scan if unset |
 | `WINGET_TOKEN` | Classic PAT (`public_repo`, `workflow`) + `SecretLUL/winget-pkgs` fork | `winget.yml`; fails until renewed and re-run with tag |
 | `CHOCOLATEY_API_KEY` | community.chocolatey.org → *Account → API Keys* (`SecretLUL`) | `chocolatey.yml`; fails until set |
