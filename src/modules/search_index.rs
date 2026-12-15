@@ -26,12 +26,13 @@ use crate::modules::{
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
-use crate::utils::event_xml::{EventRecord, event_query, read_events};
+use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
 use crate::utils::registry;
 use crate::utils::service::{self, SERVICE_DISABLED, StartAgain};
+use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
@@ -77,6 +78,23 @@ const SEARCH_EVENT_LIMIT: usize = 50;
 /// error on shutdown or boot is ignored).
 pub const SEARCH_SERVICE_ERROR_MIN_EVENTS: usize = 3;
 
+/// `Microsoft-Windows-Search` Application log Event IDs emitted when Windows
+/// Search creates or resets the search index:
+/// - `1008`: Windows Search service is creating the new search index
+/// - `1009`: Windows Search service has reset the index
+pub const WSEARCH_REBUILD_EVENT_IDS: [u32; 2] = [1008, 1009];
+
+/// Registry value under `HKLM\SOFTWARE\WinMedic` storing the UTC RFC 3339
+/// timestamp of the last WinMedic-triggered search index rebuild.
+#[cfg(windows)]
+const REBUILD_TIMESTAMP_VALUE: &str = "SearchIndexRebuiltAt";
+
+/// Injectable probe returning the creation time of `Windows.edb`, if known.
+pub type EdbCreatedProbe = Arc<dyn Fn() -> Option<DateTime<Utc>> + Send + Sync>;
+
+/// Injectable UTC clock for deterministic rebuild timestamp recording in tests.
+pub type SearchClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
 const WSEARCH_SERVICE_NOT_CHECKED: &str =
     "Windows Search Index was not checked: the WSearch service start type could not be read.";
 const ESENT_NOT_CHECKED: &str = "Windows Search database corruption events (ESENT) were not checked: the Application event log could not be read.";
@@ -108,6 +126,90 @@ pub fn wsearch_errors_query() -> Vec<String> {
         ),
         SEARCH_EVENT_LIMIT,
     )
+}
+
+/// `wevtutil` arguments for `Windows Search Service` index creation/reset
+/// events (`1008`, `1009`) in the Application log over the last
+/// [`SEARCH_LOOKBACK_DAYS`] days, used to establish a post-rebuild cutoff.
+pub fn wsearch_rebuild_query() -> Vec<String> {
+    let lookback_ms = SEARCH_LOOKBACK_DAYS * 86_400_000;
+    event_query(
+        "Application",
+        &format!(
+            "Provider[@Name='{WSEARCH_EVENT_PROVIDER}'] and (EventID=1008 or EventID=1009) and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"
+        ),
+        10,
+    )
+}
+
+/// Return the newest timestamp among `Microsoft-Windows-Search` index
+/// creation/reset events (`1008` / `1009`).
+pub fn latest_wsearch_rebuild_event(events: &[EventRecord]) -> Option<DateTime<Utc>> {
+    events
+        .iter()
+        .filter(|e| {
+            e.provider.eq_ignore_ascii_case(WSEARCH_EVENT_PROVIDER)
+                && WSEARCH_REBUILD_EVENT_IDS.contains(&e.event_id)
+        })
+        .filter_map(logged_at)
+        .max()
+}
+
+/// Keep only events logged strictly after `cutoff` (preserving events whose
+/// timestamp could not be parsed so untimed errors are never silently dropped).
+pub fn filter_events_after_cutoff(
+    events: Vec<EventRecord>,
+    cutoff: Option<DateTime<Utc>>,
+) -> Vec<EventRecord> {
+    let Some(cutoff) = cutoff else {
+        return events;
+    };
+    events
+        .into_iter()
+        .filter(|ev| logged_at(ev).is_none_or(|ts| ts > cutoff))
+        .collect()
+}
+
+fn default_windows_search_app_dir(data_dir: Option<&str>) -> PathBuf {
+    let program_data = crate::utils::known_folders::program_data()
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let base = data_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            let trimmed = raw.trim_end_matches(['\\', '/']);
+            if !trimmed.contains('%') {
+                return Some(PathBuf::from(trimmed));
+            }
+            let prefix = "%programdata%";
+            if trimmed
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            {
+                let rest = trimmed[prefix.len()..].trim_start_matches(['\\', '/']);
+                if !rest.contains('%') {
+                    return Some(program_data.join(rest));
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| program_data.join(r"Microsoft\Search\Data"));
+    base.join(r"Applications\Windows")
+}
+
+fn windows_edb_created_at(app_dir: &Path) -> Option<DateTime<Utc>> {
+    // Check both legacy ESENT (Windows.edb) and Windows 11 SQLite (Windows.db)
+    // catalog files and take the newest creation timestamp.
+    ["Windows.edb", "Windows.db"]
+        .into_iter()
+        .filter_map(|name| {
+            std::fs::metadata(app_dir.join(name))
+                .ok()?
+                .created()
+                .ok()
+                .map(DateTime::<Utc>::from)
+        })
+        .max()
 }
 
 /// Whether an ESENT `EventRecord` is one of the corruption IDs (`454`, `467`,
@@ -264,6 +366,10 @@ pub struct SearchIndexModule {
     runner: Arc<dyn CommandRunner>,
     backup_dir: PathBuf,
     not_checked: crate::modules::Unchecked,
+    edb_created: Option<EdbCreatedProbe>,
+    clock: SearchClock,
+    last_rebuilt_at: Arc<Mutex<Option<DateTime<Utc>>>>,
+    rebuild_marker_path: Option<PathBuf>,
 }
 
 impl SearchIndexModule {
@@ -277,6 +383,10 @@ impl SearchIndexModule {
             runner,
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             not_checked: Default::default(),
+            edb_created: None,
+            clock: Arc::new(Utc::now),
+            last_rebuilt_at: Arc::new(Mutex::new(None)),
+            rebuild_marker_path: None,
         }
     }
 
@@ -284,6 +394,121 @@ impl SearchIndexModule {
     pub fn with_backup_dir(mut self, dir: PathBuf) -> Self {
         self.backup_dir = dir;
         self
+    }
+
+    /// For tests: override `Windows.edb` creation-time probing without touching
+    /// host files.
+    pub fn with_edb_created(mut self, probe: EdbCreatedProbe) -> Self {
+        self.edb_created = Some(probe);
+        self
+    }
+
+    /// For tests: override the UTC clock used to timestamp triggered rebuilds.
+    pub fn with_clock(mut self, clock: SearchClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// For tests: persist and read the post-rebuild timestamp marker at a
+    /// temporary file path instead of the live admin-only HKLM key.
+    pub fn with_rebuild_marker(mut self, path: PathBuf) -> Self {
+        self.rebuild_marker_path = Some(path);
+        self
+    }
+
+    fn record_rebuild_timestamp(&self, when: DateTime<Utc>) {
+        if let Ok(mut guard) = self.last_rebuilt_at.lock() {
+            *guard = (*guard).max(Some(when));
+        }
+        if let Some(path) = &self.rebuild_marker_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, when.to_rfc3339());
+            return;
+        }
+        #[cfg(windows)]
+        if !cfg!(test)
+            && self
+                .runner
+                .registry_string_values(WINDOWS_SEARCH_KEY)
+                .is_some()
+            && let Ok(key) =
+                crate::utils::acl::create_admin_only_key(crate::safety::reg_backup::MACHINE_KEY)
+        {
+            let _ = key.set_value(REBUILD_TIMESTAMP_VALUE, &when.to_rfc3339());
+        }
+    }
+
+    fn read_persisted_rebuild_timestamp(&self) -> Option<DateTime<Utc>> {
+        if let Some(path) = &self.rebuild_marker_path {
+            let text = std::fs::read_to_string(path).ok()?;
+            return DateTime::parse_from_rfc3339(text.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+        }
+        #[cfg(windows)]
+        if !cfg!(test)
+            && self
+                .runner
+                .registry_string_values(WINDOWS_SEARCH_KEY)
+                .is_some()
+        {
+            use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+            let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey_with_flags(
+                    crate::safety::reg_backup::MACHINE_KEY,
+                    KEY_READ | KEY_WOW64_64KEY,
+                )
+                .ok()?;
+            let text: String = key.get_value(REBUILD_TIMESTAMP_VALUE).ok()?;
+            return DateTime::parse_from_rfc3339(text.trim())
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
+        }
+        None
+    }
+
+    fn probe_edb_created(&self) -> Option<DateTime<Utc>> {
+        if let Some(probe) = &self.edb_created {
+            return (probe)();
+        }
+        if cfg!(test) {
+            return None;
+        }
+        let reg_values = self.runner.registry_string_values(WINDOWS_SEARCH_KEY)?;
+        let data_dir = reg_values.ok().and_then(|vals| {
+            vals.into_iter()
+                .find(|v| v.name.eq_ignore_ascii_case("DataDirectory"))
+                .map(|v| v.data)
+        });
+        windows_edb_created_at(&default_windows_search_app_dir(data_dir.as_deref()))
+    }
+
+    async fn resolve_post_rebuild_cutoff(&self, dbg: &DebugTrace) -> Option<DateTime<Utc>> {
+        let in_memory = self.last_rebuilt_at.lock().ok().and_then(|g| *g);
+        let persisted = self.read_persisted_rebuild_timestamp();
+        let edb_created = self.probe_edb_created();
+
+        let rebuild_query = wsearch_rebuild_query();
+        let rebuild_args: Vec<&str> = rebuild_query.iter().map(String::as_str).collect();
+        let rebuild_event = match read_events(
+            dbg.run(
+                &self.runner,
+                "wevtutil.exe",
+                &rebuild_args,
+                Duration::from_secs(10),
+            )
+            .await,
+        ) {
+            Ok(events) => latest_wsearch_rebuild_event(&events),
+            Err(_) => None,
+        };
+
+        [in_memory, persisted, edb_created, rebuild_event]
+            .into_iter()
+            .flatten()
+            .max()
     }
 
     /// Synchronously restart `WSearch` (and any dependents we stopped) on error
@@ -488,6 +713,8 @@ impl SearchIndexModule {
             ));
         }
 
+        self.record_rebuild_timestamp((self.clock)());
+
         Ok(format!(
             "Triggered a clean Windows Search index rebuild ({WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} = 0 verified) and confirmed WSearch is running. Windows will rebuild Windows.edb in the background.{}",
             if self.config.auto_backup_registry {
@@ -582,6 +809,36 @@ impl DiagnosticModule for SearchIndexModule {
             }
         }
 
+        // If SetupCompletedSuccessfully == 0, Windows Search is actively
+        // rebuilding Windows.edb right now. Do not re-flag pre-rebuild errors
+        // or interrupt the rebuild in progress.
+        if let Ok(Some(val)) =
+            registry::query_value(&*self.runner, WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE).await
+        {
+            if val.number() == Some(0) {
+                dbg.kv(
+                    "setup_completed_successfully",
+                    "0 (index rebuild in progress; skipped)",
+                )
+                .await;
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    100,
+                    "Windows Search index rebuild is currently in progress — check skipped",
+                    Some("SetupCompletedSuccessfully is 0; waiting for Windows Search to finish rebuilding."),
+                )
+                .await;
+                return Ok(Vec::new());
+            }
+            dbg.kv("setup_completed_successfully", val.data).await;
+        }
+
+        let cutoff = self.resolve_post_rebuild_cutoff(&dbg).await;
+        if let Some(ts) = cutoff {
+            dbg.kv("post_rebuild_cutoff_utc", ts.to_rfc3339()).await;
+        }
+
         send_progress(
             &progress_tx,
             self.id(),
@@ -603,7 +860,8 @@ impl DiagnosticModule for SearchIndexModule {
             .await,
         ) {
             Ok(events) => {
-                let filtered = filter_search_esent_events(&events);
+                let filtered =
+                    filter_events_after_cutoff(filter_search_esent_events(&events), cutoff);
                 dbg.kv("search_esent_corruption_events", filtered.len().to_string())
                     .await;
                 filtered
@@ -637,7 +895,8 @@ impl DiagnosticModule for SearchIndexModule {
             .await,
         ) {
             Ok(events) => {
-                let filtered = filter_wsearch_error_events(&events);
+                let filtered =
+                    filter_events_after_cutoff(filter_wsearch_error_events(&events), cutoff);
                 dbg.kv("wsearch_service_errors", filtered.len().to_string())
                     .await;
                 filtered
@@ -687,3 +946,233 @@ impl DiagnosticModule for SearchIndexModule {
 #[cfg(test)]
 #[path = "search_index_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod post_rebuild_cutoff_tests {
+    use super::*;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::utils::service::test_support::{enumdepend_none, sc_qc_output, sc_query_output};
+    use crate::utils::test_tmp::TempDir;
+
+    fn esent_xml(event_id: u32, time: &str) -> String {
+        format!(
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+             <System><Provider Name='ESENT'/><EventID Qualifiers='0'>{event_id}</EventID><Level>2</Level>\
+             <TimeCreated SystemTime='{time}'/></System>\
+             <EventData><Data>SearchIndexer (4012,G,0)</Data><Data>Windows</Data>\
+             <Data>C:\\ProgramData\\Microsoft\\Search\\Data\\Applications\\Windows\\Windows.edb</Data><Data>-1206</Data></EventData>\
+             </Event>"
+        )
+    }
+
+    fn wsearch_xml(event_id: u32, level: u8, time: &str) -> String {
+        format!(
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+             <System><Provider Name='Microsoft-Windows-Search' Guid='{{CA4E628D-8567-4896-AB6B-835B221F373F}}' EventSourceName='Windows Search Service'/>\
+             <EventID>{event_id}</EventID><Level>{level}</Level>\
+             <TimeCreated SystemTime='{time}'/></System>\
+             <EventData><Data Name='ExtraInfo'>Index event</Data></EventData>\
+             </Event>"
+        )
+    }
+
+    fn setup_reg(value: u32) -> String {
+        format!(
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Search\r\n    SetupCompletedSuccessfully    REG_DWORD    0x{value:x}\r\n"
+        )
+    }
+
+    fn parse_utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn scan_skips_reporting_when_rebuild_is_actively_in_progress() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "sc.exe qc WSearch",
+            CmdOutput::ok(sc_qc_output("WSearch", 2)),
+        );
+        mock.add_response(
+            "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
+            CmdOutput::ok(setup_reg(0)),
+        );
+        // Even if old corruption events exist in the log, SetupCompletedSuccessfully == 0
+        // means Windows Search is rebuilding right now and must not be flagged.
+        mock.add_response(
+            "Provider[@Name='ESENT']",
+            CmdOutput::ok(esent_xml(467, "2026-10-14T11:00:00.000Z")),
+        );
+
+        let module = SearchIndexModule::with_runner(ModuleConfig::default(), mock.clone());
+        let issues = module.scan(None).await.expect("scan succeeds");
+        assert!(issues.is_empty(), "must not flag while rebuild in progress");
+        assert!(module.not_checked().is_empty());
+        assert!(
+            !mock.executed().iter().any(|c| c.contains("wevtutil")),
+            "should short-circuit before querying event logs while rebuilding"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebuild_events() {
+        // 1. Pre-rebuild ESENT & WSearch errors older than Windows.edb creation
+        //    time are ignored -> healthy scan (no recurring false positive).
+        let mock_old = Arc::new(MockCommandRunner::new());
+        mock_old.add_response(
+            "sc.exe qc WSearch",
+            CmdOutput::ok(sc_qc_output("WSearch", 2)),
+        );
+        mock_old.add_response(
+            "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
+            CmdOutput::ok(setup_reg(1)),
+        );
+        mock_old.add_response(
+            "Provider[@Name='ESENT']",
+            CmdOutput::ok(esent_xml(467, "2026-10-14T10:00:00.000Z")),
+        );
+        mock_old.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+        mock_old.add_response(
+            "(Level=1 or Level=2)",
+            CmdOutput::ok(format!(
+                "{}{}{}",
+                wsearch_xml(3036, 2, "2026-10-14T08:00:00.000Z"),
+                wsearch_xml(7010, 2, "2026-10-14T09:00:00.000Z"),
+                wsearch_xml(7042, 1, "2026-10-14T11:00:00.000Z"),
+            )),
+        );
+
+        let cutoff = parse_utc("2026-10-14T12:00:00.000Z");
+        let module_old = SearchIndexModule::with_runner(ModuleConfig::default(), mock_old)
+            .with_edb_created(Arc::new(move || Some(cutoff)));
+        let issues_old = module_old.scan(None).await.expect("scan succeeds");
+        assert!(
+            issues_old.is_empty(),
+            "pre-rebuild events <= cutoff must be ignored: {issues_old:?}"
+        );
+
+        // 2. A genuinely NEW post-rebuild ESENT event (> cutoff) IS still detected!
+        let mock_new = Arc::new(MockCommandRunner::new());
+        mock_new.add_response(
+            "sc.exe qc WSearch",
+            CmdOutput::ok(sc_qc_output("WSearch", 2)),
+        );
+        mock_new.add_response(
+            "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
+            CmdOutput::ok(setup_reg(1)),
+        );
+        mock_new.add_response(
+            "Provider[@Name='ESENT']",
+            CmdOutput::ok(format!(
+                "{}{}",
+                esent_xml(467, "2026-10-14T10:00:00.000Z"),
+                esent_xml(474, "2026-10-14T14:30:00.000Z"),
+            )),
+        );
+        mock_new.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+        mock_new.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
+
+        let module_new = SearchIndexModule::with_runner(ModuleConfig::default(), mock_new)
+            .with_edb_created(Arc::new(move || Some(cutoff)));
+        let issues_new = module_new.scan(None).await.expect("scan succeeds");
+        assert_eq!(issues_new.len(), 1);
+        assert_eq!(issues_new[0].id, SEARCH_INDEX_CORRUPT_ID);
+        assert_eq!(issues_new[0].severity, Severity::Critical);
+        assert!(
+            issues_new[0].title.contains("1 ESENT event(s)"),
+            "only the 1 post-rebuild ESENT event should count: {}",
+            issues_new[0].title
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_cutoff() {
+        let dir = TempDir::new("search_index_cutoff_marker");
+        let marker = dir.join("rebuilt_at.txt");
+        let rebuilt_time = parse_utc("2026-10-14T12:00:00.000Z");
+
+        // Run fix() to trigger rebuild and persist the cutoff marker.
+        let mock_fix = Arc::new(MockCommandRunner::new());
+        mock_fix.add_response(
+            "sc.exe qc WSearch",
+            CmdOutput::ok(sc_qc_output("WSearch", 2)),
+        );
+        mock_fix.add_response("enumdepend WSearch", CmdOutput::ok(enumdepend_none()));
+        mock_fix.add_response("net.exe stop WSearch", CmdOutput::ok(""));
+        mock_fix.add_response("net.exe start WSearch", CmdOutput::ok(""));
+        mock_fix.add_sequence(
+            "sc.exe query WSearch",
+            [
+                Ok(CmdOutput::ok(sc_query_output("WSearch", 1))),
+                Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
+            ],
+        );
+        mock_fix.add_response("reg.exe add", CmdOutput::ok(""));
+        mock_fix.add_response(
+            "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
+            CmdOutput::ok(setup_reg(0)),
+        );
+
+        let cfg = ModuleConfig {
+            auto_backup_registry: false,
+            ..ModuleConfig::default()
+        };
+        let module_fix = SearchIndexModule::with_runner(cfg.clone(), mock_fix)
+            .with_clock(Arc::new(move || rebuilt_time))
+            .with_rebuild_marker(marker.clone());
+        module_fix.fix(SEARCH_INDEX_CORRUPT_ID, None).await.unwrap();
+        assert!(marker.exists(), "rebuild timestamp marker must be written");
+
+        // A brand-new SearchIndexModule instance reading the persisted marker
+        // ignores pre-rebuild ESENT errors even after SetupCompletedSuccessfully = 1.
+        let mock_rescan = Arc::new(MockCommandRunner::new());
+        mock_rescan.add_response(
+            "sc.exe qc WSearch",
+            CmdOutput::ok(sc_qc_output("WSearch", 2)),
+        );
+        mock_rescan.add_response(
+            "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
+            CmdOutput::ok(setup_reg(1)),
+        );
+        mock_rescan.add_response(
+            "Provider[@Name='ESENT']",
+            CmdOutput::ok(esent_xml(467, "2026-10-14T11:59:59.000Z")),
+        );
+        mock_rescan.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+        mock_rescan.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
+
+        let module_rescan =
+            SearchIndexModule::with_runner(cfg.clone(), mock_rescan).with_rebuild_marker(marker);
+        assert!(
+            module_rescan.scan(None).await.unwrap().is_empty(),
+            "persisted rebuild marker must suppress pre-rebuild events across module instances"
+        );
+
+        // Windows Search Event 1008 (index recreated externally via Control Panel)
+        // also suppresses earlier corruption events without any WinMedic marker.
+        let mock_evt_rebuild = Arc::new(MockCommandRunner::new());
+        mock_evt_rebuild.add_response(
+            "sc.exe qc WSearch",
+            CmdOutput::ok(sc_qc_output("WSearch", 2)),
+        );
+        mock_evt_rebuild.add_response(
+            "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
+            CmdOutput::ok(setup_reg(1)),
+        );
+        mock_evt_rebuild.add_response(
+            "Provider[@Name='ESENT']",
+            CmdOutput::ok(esent_xml(467, "2026-10-14T10:00:00.000Z")),
+        );
+        mock_evt_rebuild.add_response(
+            "EventID=1008 or EventID=1009",
+            CmdOutput::ok(wsearch_xml(1008, 4, "2026-10-14T13:00:00.000Z")),
+        );
+        mock_evt_rebuild.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
+
+        let module_evt = SearchIndexModule::with_runner(cfg, mock_evt_rebuild);
+        assert!(
+            module_evt.scan(None).await.unwrap().is_empty(),
+            "Event 1008 index rebuild timestamp must filter out earlier ESENT errors"
+        );
+    }
+}
