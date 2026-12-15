@@ -174,6 +174,9 @@ jobs:
           tag="v$version"
           fork="${REPO%%/*}/winget-pkgs"
           synced=true
+          is_auth_error() {
+            printf '%s\n' "$1" | grep -qiE 'GitHub token is invalid|Bad credentials|Requires authentication|401 Unauthorized'
+          }
           if [ "${REHEARSAL:-false}" = "true" ]; then
             mode=--dry-run
           else
@@ -188,9 +191,20 @@ jobs:
             # tries.
             synced=false
             for attempt in 1 2 3; do
-              if komac sync-fork; then
+              set +e
+              sync_out=$(komac sync-fork 2>&1)
+              sync_rc=$?
+              set -e
+              if [ -n "$sync_out" ]; then
+                printf '%s\n' "$sync_out"
+              fi
+              if [ "$sync_rc" -eq 0 ]; then
                 synced=true
                 break
+              fi
+              if is_auth_error "$sync_out"; then
+                echo "::error::WINGET_TOKEN is invalid or expired, so $tag was not submitted to WinGet. Renew the classic PAT (public_repo and workflow scopes) in repository secrets, then re-run winget.yml with tag $tag. See docs/RELEASING.md."
+                exit 1
               fi
               if [ "$attempt" -lt 3 ]; then
                 echo "The winget-pkgs fork was not brought up to date (try $attempt of 3). Trying again in 20 seconds."
@@ -208,12 +222,21 @@ jobs:
           # licence from this repository as it is on main at the time of the
           # run, and takes everything else - portable, the `winmedic` command -
           # from the version already in winget-pkgs.
-          if ! komac update SecretLUL.WinMedic \
+          set +e
+          update_out=$(komac update SecretLUL.WinMedic \
             --version "$version" \
             --urls "https://github.com/$REPO/releases/download/$tag/winmedic-$tag.exe" \
             --release-notes-url "https://github.com/$REPO/releases/tag/$tag" \
-            "$mode"; then
-            if [ "$synced" != "true" ]; then
+            "$mode" 2>&1)
+          update_rc=$?
+          set -e
+          if [ -n "$update_out" ]; then
+            printf '%s\n' "$update_out"
+          fi
+          if [ "$update_rc" -ne 0 ]; then
+            if is_auth_error "$update_out"; then
+              echo "::error::WINGET_TOKEN is invalid or expired, so $tag was not submitted to WinGet. Renew the classic PAT (public_repo and workflow scopes) in repository secrets, then re-run winget.yml with tag $tag. See docs/RELEASING.md."
+            elif [ "$synced" != "true" ]; then
               echo "::error::$tag was not submitted to WinGet, most likely because $fork is behind microsoft/winget-pkgs. Bring it up to date (gh repo sync $fork --branch master, or \"Sync fork\" on its page), then re-run this job."
             fi
             exit 1
