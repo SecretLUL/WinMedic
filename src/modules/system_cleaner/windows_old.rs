@@ -171,6 +171,11 @@ pub fn is_past_rollback_window(age: Option<Duration>, min_age: Duration) -> bool
 
 /// Synchronously inspect `Windows.old` via [`safe_fs::open_dir_no_follow`] so
 /// symlinks and junctions are never followed.
+///
+/// Checks [`is_past_rollback_window`] before measuring directory size so an
+/// active `Windows.old` within Windows' rollback window (or with an unreadable/
+/// future timestamp) skips the expensive recursive `dir_stats_recursive` walk
+/// completely and returns [`DirStats::default()`].
 pub fn inspect_windows_old_blocking(cfg: &WindowsOldConfig) -> WindowsOldInspect {
     let Some(dir) = cfg.dir.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
         return WindowsOldInspect::Absent;
@@ -193,7 +198,11 @@ pub fn inspect_windows_old_blocking(cfg: &WindowsOldConfig) -> WindowsOldInspect
 
     let now = cfg.now.unwrap_or_else(SystemTime::now);
     let age = mtime.and_then(|t| now.duration_since(t).ok());
-    let stats = dir_stats_recursive(dir);
+    let stats = if is_past_rollback_window(age, cfg.min_age) {
+        dir_stats_recursive(dir)
+    } else {
+        DirStats::default()
+    };
 
     WindowsOldInspect::Present { age, stats }
 }
@@ -737,5 +746,95 @@ mod tests {
             .issue
             .expect("real mtime + 11 days injected clock must trigger finding");
         assert_eq!(issue.id, ISSUE_ID);
+    }
+
+    #[test]
+    fn inspect_skips_recursive_dir_stats_within_rollback_window_and_preserves_safety_checks() {
+        let tmp = TempDir::new("windows_old_skip_walk");
+        let win_old = tmp.create_dir("Windows.old");
+        tmp.write_file("Windows.old/Windows/System32/a.bin", vec![0x11u8; 2048]);
+        tmp.write_file("Windows.old/Users/Default/b.bin", vec![0x22u8; 2048]);
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+
+        // 1. Inside rollback window (5 days < 10 days): must skip dir_stats_recursive
+        // completely (0 files / 0 bytes reported despite 2 files / 4096 bytes on disk).
+        let young_age = Duration::from_secs(5 * 86_400);
+        let young_cfg = WindowsOldConfig {
+            dir: Some(win_old.clone()),
+            min_age: WINDOWS_OLD_MIN_AGE,
+            min_bytes: 1,
+            now: Some(now),
+            mtime_override: Some(now - young_age),
+        };
+        assert_eq!(
+            inspect_windows_old_blocking(&young_cfg),
+            WindowsOldInspect::Present {
+                age: Some(young_age),
+                stats: DirStats::default(),
+            },
+            "young Windows.old must skip recursive dir_stats traversal"
+        );
+
+        // 2. Exact boundary (age == min_age): still inside rollback window -> skip walk.
+        let boundary_cfg = WindowsOldConfig {
+            mtime_override: Some(now - WINDOWS_OLD_MIN_AGE),
+            ..young_cfg.clone()
+        };
+        assert_eq!(
+            inspect_windows_old_blocking(&boundary_cfg),
+            WindowsOldInspect::Present {
+                age: Some(WINDOWS_OLD_MIN_AGE),
+                stats: DirStats::default(),
+            },
+            "Windows.old at exact 10-day boundary must skip recursive dir_stats traversal"
+        );
+
+        // 3. Future timestamp (mtime > now -> age is None): fail safe & skip walk.
+        let future_cfg = WindowsOldConfig {
+            mtime_override: Some(now + Duration::from_secs(60)),
+            ..young_cfg.clone()
+        };
+        assert_eq!(
+            inspect_windows_old_blocking(&future_cfg),
+            WindowsOldInspect::Present {
+                age: None,
+                stats: DirStats::default(),
+            },
+            "future timestamp must skip recursive dir_stats traversal"
+        );
+
+        // 4. Past rollback window (10 days + 1s): MUST run dir_stats_recursive.
+        let expired_age = WINDOWS_OLD_MIN_AGE + Duration::from_secs(1);
+        let expired_cfg = WindowsOldConfig {
+            mtime_override: Some(now - expired_age),
+            ..young_cfg.clone()
+        };
+        assert_eq!(
+            inspect_windows_old_blocking(&expired_cfg),
+            WindowsOldInspect::Present {
+                age: Some(expired_age),
+                stats: DirStats {
+                    bytes: 4096,
+                    files: 2,
+                },
+            },
+            "expired Windows.old must measure directory stats normally"
+        );
+
+        // 5. Safety check preserved: a young NTFS junction is still refused before age check.
+        let victim = tmp.create_dir("junction_target");
+        let junction = tmp.join("Windows.old.young_link");
+        make_junction(&junction, &victim);
+        let young_link_cfg = WindowsOldConfig {
+            dir: Some(junction.clone()),
+            ..young_cfg
+        };
+        assert_eq!(
+            inspect_windows_old_blocking(&young_link_cfg),
+            WindowsOldInspect::RefusedLink,
+            "junction check must run even when Windows.old is within rollback window"
+        );
+        let _ = std::fs::remove_dir(&junction);
     }
 }
