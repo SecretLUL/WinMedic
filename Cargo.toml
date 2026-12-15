@@ -1,6 +1,6 @@
 [package]
 name = "winmedic"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 # Minimum supported Rust version: edition 2024 requires at least 1.85, and
 # WinMedic targets 1.95 against the locked Slint 1.19.1 dependency tree.
