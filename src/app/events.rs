@@ -197,23 +197,25 @@ impl App {
                         self.issues = before.issues;
                         self.scan.archived_issues = before.archived_issues;
                         self.module_statuses = before.module_statuses;
+                        self.scan.module_progress_list = before.module_progress_list;
                         self.scan.not_checked = before.not_checked;
                         self.scan.health_score = before.health_score;
                         self.scan.last_diff = before.last_diff;
                         self.repair.last_repair = before.last_repair;
                         self.repair.last_simulation = before.last_simulation;
+                    } else {
+                        // Nothing is running any more, so nothing should still
+                        // be animating a step it will never complete.
+                        for module in &mut self.scan.module_progress_list {
+                            if !module.is_done {
+                                module.is_done = true;
+                                module.set_step("Cancelled");
+                            }
+                        }
                     }
                     for item in &mut self.module_statuses {
                         if item.3 == ModuleStatus::Scanning {
                             item.3 = ModuleStatus::Idle;
-                        }
-                    }
-                    // Nothing is running any more, so nothing should still
-                    // be animating a step it will never complete.
-                    for module in &mut self.scan.module_progress_list {
-                        if !module.is_done {
-                            module.is_done = true;
-                            module.set_step("Cancelled");
                         }
                     }
                     let msg = format!(
@@ -251,21 +253,23 @@ impl App {
                 self.issues = before.issues;
                 self.scan.archived_issues = before.archived_issues;
                 self.module_statuses = before.module_statuses;
+                self.scan.module_progress_list = before.module_progress_list;
                 self.scan.not_checked = before.not_checked;
                 self.scan.health_score = before.health_score;
                 self.scan.last_diff = before.last_diff;
                 self.repair.last_repair = before.last_repair;
                 self.repair.last_simulation = before.last_simulation;
+            } else {
+                for module in &mut self.scan.module_progress_list {
+                    if !module.is_done {
+                        module.is_done = true;
+                        module.set_step("Stopped unexpectedly");
+                    }
+                }
             }
             for item in &mut self.module_statuses {
                 if item.3 == ModuleStatus::Scanning {
                     item.3 = ModuleStatus::Idle;
-                }
-            }
-            for module in &mut self.scan.module_progress_list {
-                if !module.is_done {
-                    module.is_done = true;
-                    module.set_step("Stopped unexpectedly");
                 }
             }
             let msg = "Diagnostic scan stopped unexpectedly.".to_string();

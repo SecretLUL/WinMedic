@@ -367,35 +367,69 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
                 }
             };
 
-            let elapsed_text = module
-                .step_elapsed()
-                .filter(|e| *e >= Duration::from_secs(3))
-                .map(|e| format!("({})", format_duration(e)))
-                .unwrap_or_default();
-
-            let step_text = if let Some(ref err) = module.failure {
-                err.clone()
-            } else if !module.step.is_empty() {
-                module.step.clone()
-            } else if app.scan.is_scanning && module.is_done {
-                "Finished".to_string()
-            } else if app.scan.is_scanning {
-                "Waiting in queue".to_string()
+            let elapsed_text = if app.scan.is_scanning {
+                module
+                    .step_elapsed()
+                    .filter(|e| *e >= Duration::from_secs(3))
+                    .map(|e| format!("({})", format_duration(e)))
+                    .unwrap_or_default()
             } else {
                 String::new()
+            };
+
+            let has_failure = if app.scan.is_scanning {
+                module.failure.is_some() || matches!(status, Some(ModuleStatus::Failed(_)))
+            } else {
+                matches!(status, Some(ModuleStatus::Failed(_)))
+            };
+
+            let step_text = if app.scan.is_scanning {
+                if let Some(ref err) = module.failure {
+                    err.clone()
+                } else if !module.step.is_empty() {
+                    module.step.clone()
+                } else if module.is_done {
+                    "Finished".to_string()
+                } else {
+                    "Waiting in queue".to_string()
+                }
+            } else {
+                match status {
+                    Some(ModuleStatus::Failed(err)) => err.clone(),
+                    _ => String::new(),
+                }
+            };
+
+            let is_done = if app.scan.is_scanning {
+                module.is_done
+            } else {
+                !matches!(
+                    status,
+                    Some(ModuleStatus::Idle | ModuleStatus::Scanning) | None
+                )
+            };
+
+            let percent = if app.scan.is_scanning {
+                if module.is_done && !has_failure {
+                    1.0
+                } else {
+                    f32::from(module.percent) / 100.0
+                }
+            } else if matches!(
+                status,
+                Some(ModuleStatus::Passed | ModuleStatus::Warning(_) | ModuleStatus::Critical(_))
+            ) {
+                1.0
+            } else {
+                0.0
             };
 
             ModuleCheckItem {
                 id: module.id.clone().into(),
                 name: module.name.clone().into(),
-                percent: if module.is_done && module.failure.is_none() {
-                    1.0
-                } else {
-                    f32::from(module.percent) / 100.0
-                },
-                is_done: module.is_done,
-                has_failure: module.failure.is_some()
-                    || matches!(status, Some(ModuleStatus::Failed(_))),
+                percent,
+                is_done,
+                has_failure,
                 step_text: step_text.into(),
                 elapsed_text: elapsed_text.into(),
                 status_text: status_text.into(),
@@ -528,6 +562,44 @@ mod tests {
         assert_eq!(state.checks.row_data(1).unwrap().status_tone, 4);
         assert!(state.checks.row_data(2).unwrap().has_failure);
         assert_eq!(state.checks.row_data(2).unwrap().status_tone, 3);
+    }
+
+    #[test]
+    fn idle_home_checks_follow_module_statuses_not_stale_progress_errors() {
+        let mut app = App::new();
+        app.scan.last_timestamp = Some("2026-12-15 10:00:00".into());
+        app.scan.duration = Some(Duration::from_secs(18));
+        for status in &mut app.module_statuses {
+            status.3 = ModuleStatus::Passed;
+        }
+        // Inject stale progress rows that contradict the authoritative Passed statuses.
+        if let Some(first) = app.scan.module_progress_list.get_mut(0) {
+            first.is_done = true;
+            first.failure = Some("DISM timed out".into());
+            first.step = "Failed - DISM timed out".into();
+        }
+        if let Some(second) = app.scan.module_progress_list.get_mut(1) {
+            second.is_done = true;
+            second.step = "Finished - 3 findings".into();
+        }
+        if let Some(third) = app.scan.module_progress_list.get_mut(2) {
+            third.is_done = true;
+            third.step = "Cancelled".into();
+        }
+
+        let state = build_state(&app, false, LogKind::Scan);
+        assert!(state.show_checks);
+        for idx in 0..state.checks.row_count() {
+            let row = state.checks.row_data(idx).unwrap();
+            assert_eq!(row.status_text.as_str(), "Passed");
+            assert_eq!(row.status_tone, 1);
+            assert!(!row.has_failure, "row {idx} must not show stale failure");
+            assert!(
+                row.step_text.is_empty(),
+                "row {idx} must not show stale step text: {}",
+                row.step_text
+            );
+        }
     }
 
     #[test]
