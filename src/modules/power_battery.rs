@@ -381,31 +381,52 @@ pub fn parse_power_troubleshooter_events(events: &[EventRecord]) -> Vec<WakeReco
         .collect()
 }
 
-/// Whether `timestamps` contains at least `min_count` events within a single
-/// sliding window of `window_secs`.
-fn has_rapid_burst(
-    timestamps: &[DateTime<Utc>],
+/// Return `(max_burst_count, participating_events)` when `items` (paired with
+/// their timestamps) contain at least `min_count` events within a single
+/// sliding window of `window_secs`, or `None` when no rapid burst occurred.
+fn rapid_burst_events<'a, T>(
+    items: &[(&'a T, DateTime<Utc>)],
     window_secs: i64,
     min_count: usize,
-) -> Option<usize> {
-    if timestamps.len() < min_count {
+) -> Option<(usize, Vec<&'a T>)> {
+    if items.len() < min_count {
         return None;
     }
-    let mut sorted = timestamps.to_vec();
-    sorted.sort_unstable();
+    let mut indexed: Vec<(usize, &'a T, DateTime<Utc>)> = items
+        .iter()
+        .enumerate()
+        .map(|(i, &(item, ts))| (i, item, ts))
+        .collect();
+    indexed.sort_by_key(|&(_, _, ts)| ts);
+
     let window = TimeDelta::seconds(window_secs);
+    let mut in_burst = vec![false; indexed.len()];
     let mut best = 0usize;
     let mut left = 0usize;
-    for right in 0..sorted.len() {
-        while sorted[right] - sorted[left] > window {
+    for right in 0..indexed.len() {
+        while indexed[right].2 - indexed[left].2 > window {
             left += 1;
         }
         let count = right - left + 1;
-        if count > best {
-            best = count;
+        if count >= min_count {
+            if count > best {
+                best = count;
+            }
+            for flag in &mut in_burst[left..=right] {
+                *flag = true;
+            }
         }
     }
-    (best >= min_count).then_some(best)
+    if best < min_count {
+        return None;
+    }
+    let mut selected: Vec<(usize, &'a T)> = indexed
+        .into_iter()
+        .zip(in_burst)
+        .filter_map(|((orig_idx, item, _), keep)| keep.then_some((orig_idx, item)))
+        .collect();
+    selected.sort_by_key(|&(orig_idx, _)| orig_idx);
+    Some((best, selected.into_iter().map(|(_, item)| item).collect()))
 }
 
 /// Build an advice-only finding for recurring aborted Modern Standby sessions
@@ -426,13 +447,13 @@ pub fn modern_standby_wake_loop_finding(
         .collect();
 
     // 2. Rapid Modern Standby wake-loop bursts (<= 60s sleep, even if HID/lid).
-    let rapid_standby_times: Vec<DateTime<Utc>> = sessions
+    let rapid_standby: Vec<(&ModernStandbySession, DateTime<Utc>)> = sessions
         .iter()
         .filter(|s| s.duration_secs <= RAPID_BURST_SLEEP_MAX_SECS)
-        .map(|s| s.exited_at)
+        .map(|s| (s, s.exited_at))
         .collect();
-    let standby_burst = has_rapid_burst(
-        &rapid_standby_times,
+    let standby_burst = rapid_burst_events(
+        &rapid_standby,
         RAPID_BURST_WINDOW_SECS,
         MIN_WAKE_LOOP_EVENTS,
     );
@@ -447,19 +468,16 @@ pub fn modern_standby_wake_loop_finding(
         })
         .collect();
 
-    let rapid_wake_times: Vec<DateTime<Utc>> = wakes
+    let rapid_wakes: Vec<(&WakeRecord, DateTime<Utc>)> = wakes
         .iter()
         .filter(|w| {
             w.duration_secs
                 .is_some_and(|secs| secs <= RAPID_BURST_SLEEP_MAX_SECS)
         })
-        .filter_map(|w| w.wake_time)
+        .filter_map(|w| w.wake_time.map(|t| (w, t)))
         .collect();
-    let wake_burst = has_rapid_burst(
-        &rapid_wake_times,
-        RAPID_BURST_WINDOW_SECS,
-        MIN_WAKE_LOOP_EVENTS,
-    );
+    let wake_burst =
+        rapid_burst_events(&rapid_wakes, RAPID_BURST_WINDOW_SECS, MIN_WAKE_LOOP_EVENTS);
 
     let has_standby_loop = aborted_standby.len() >= MIN_WAKE_LOOP_EVENTS || standby_burst.is_some();
     let has_wake_loop = short_wakes.len() >= MIN_WAKE_LOOP_EVENTS || wake_burst.is_some();
@@ -472,11 +490,10 @@ pub fn modern_standby_wake_loop_finding(
     let standby_to_summarize: Vec<&ModernStandbySession> =
         if aborted_standby.len() >= MIN_WAKE_LOOP_EVENTS {
             aborted_standby.clone()
+        } else if let Some((_, ref burst)) = standby_burst {
+            burst.clone()
         } else {
-            sessions
-                .iter()
-                .filter(|s| s.duration_secs <= RAPID_BURST_SLEEP_MAX_SECS)
-                .collect()
+            Vec::new()
         };
     for s in &standby_to_summarize {
         let label = s
@@ -489,14 +506,10 @@ pub fn modern_standby_wake_loop_finding(
     let mut wake_source_counts: BTreeMap<String, usize> = BTreeMap::new();
     let wakes_to_summarize: Vec<&WakeRecord> = if short_wakes.len() >= MIN_WAKE_LOOP_EVENTS {
         short_wakes.clone()
+    } else if let Some((_, ref burst)) = wake_burst {
+        burst.clone()
     } else {
-        wakes
-            .iter()
-            .filter(|w| {
-                w.duration_secs
-                    .is_some_and(|secs| secs <= RAPID_BURST_SLEEP_MAX_SECS)
-            })
-            .collect()
+        Vec::new()
     };
     for w in &wakes_to_summarize {
         *wake_source_counts.entry(w.source_label()).or_insert(0) += 1;
@@ -521,8 +534,8 @@ pub fn modern_standby_wake_loop_finding(
     let incident_count = standby_to_summarize
         .len()
         .max(wakes_to_summarize.len())
-        .max(standby_burst.unwrap_or(0))
-        .max(wake_burst.unwrap_or(0));
+        .max(standby_burst.as_ref().map_or(0, |(c, _)| *c))
+        .max(wake_burst.as_ref().map_or(0, |(c, _)| *c));
 
     let mut details = Vec::new();
     if !standby_to_summarize.is_empty() {
