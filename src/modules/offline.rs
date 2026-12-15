@@ -146,14 +146,20 @@ impl OfflineTarget {
                 windows_dir.display()
             ));
         }
-        if is_live_windows_dir(windows_dir) {
+        let canonical = std::fs::canonicalize(windows_dir).map_err(|e| {
+            format!(
+                "Could not resolve offline Windows directory '{}': {e}",
+                windows_dir.display()
+            )
+        })?;
+        if is_live_windows_dir(&canonical) {
             return Err(format!(
                 "'{}' is the currently running Windows installation. Run WinMedic without --offline to diagnose the live OS.",
                 windows_dir.display()
             ));
         }
 
-        let config_dir = windows_dir.join("System32").join("config");
+        let config_dir = canonical.join("System32").join("config");
         if !config_dir.is_dir() {
             return Err(format!(
                 "'{}' does not look like a Windows installation: '{}' was not found.",
@@ -172,10 +178,10 @@ impl OfflineTarget {
             }
         }
 
-        let cleaned = trim_trailing_separator(windows_dir);
+        let cleaned = trim_trailing_separator(&canonical);
         let root = cleaned
             .parent()
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| !p.as_os_str().is_empty() && !format_root_arg(p).is_empty())
             .map(Path::to_path_buf)
             .ok_or_else(|| {
                 format!(
@@ -244,7 +250,19 @@ impl OfflineTarget {
 }
 
 fn strip_verbatim_prefix(raw: &str) -> String {
-    raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
 }
 
 fn trim_trailing_separator(path: &Path) -> PathBuf {
@@ -260,21 +278,22 @@ fn trim_trailing_separator(path: &Path) -> PathBuf {
 
 /// Normalize a root directory for DISM (`/Image:D:\`) and SFC (`/OFFBOOTDIR=D:\`).
 /// Bare drive specs (`D:`) get a trailing backslash (`D:\`); deeper directories
-/// drop any redundant trailing backslash.
+/// drop any redundant trailing backslash. Never returns an empty string for a
+/// non-empty root path (such as `\` or `/`).
 fn format_root_arg(path: &Path) -> String {
     let raw = strip_verbatim_prefix(&path.to_string_lossy());
-    let bytes = raw.as_bytes();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return format!("{raw}\\");
+        return format!("{trimmed}\\");
     }
-    if bytes.len() == 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return format!("{}:\\", raw.chars().next().unwrap_or('C'));
+    if trimmed.is_empty() {
+        if !raw.is_empty() {
+            return r"\".to_string();
+        }
+        return String::new();
     }
-    raw.trim_end_matches(['\\', '/']).to_string()
+    trimmed.to_string()
 }
 
 fn is_live_windows_dir(candidate: &Path) -> bool {
@@ -635,8 +654,13 @@ pub struct OfflineModule {
     /// headers match the exact mounted key path.
     mount_prefix: Option<String>,
     /// Directory where offline `sfc.exe /OFFLOGFILE=...` writes its temporary
-    /// verification log (defaults to `std::env::temp_dir()`).
+    /// verification log (defaults to `%ProgramData%\WinMedic\offline_sfc` in
+    /// production so non-administrators cannot pre-create or swap log files).
     sfc_log_dir: PathBuf,
+    /// Whether `sfc_log_dir` and the temporary `/OFFLOGFILE` must be owned and
+    /// modifiable by Administrators/SYSTEM only. Enabled in production
+    /// (`OfflineModule::real`), disabled in unit tests using user-owned temp dirs.
+    require_admin_sfc_log_dir: bool,
     /// Whether to back up offline registry values / BCD stores before mutating.
     auto_backup_registry: bool,
     /// Directory used by [`RegBackupManager`] for offline backups.
@@ -662,7 +686,8 @@ impl OfflineModule {
             not_checked: Unchecked::default(),
             cancel,
             mount_prefix: None,
-            sfc_log_dir: std::env::temp_dir(),
+            sfc_log_dir: default_offline_sfc_log_dir(),
+            require_admin_sfc_log_dir: true,
             auto_backup_registry: true,
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             bcd_store_override: None,
@@ -687,6 +712,7 @@ impl OfflineModule {
             cancel,
             mount_prefix: None,
             sfc_log_dir: std::env::temp_dir(),
+            require_admin_sfc_log_dir: false,
             auto_backup_registry: true,
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             bcd_store_override: None,
@@ -702,6 +728,13 @@ impl OfflineModule {
     /// Override the directory used for temporary `/OFFLOGFILE=` logs (tests).
     pub fn with_sfc_log_dir(mut self, dir: PathBuf) -> Self {
         self.sfc_log_dir = dir;
+        self
+    }
+
+    /// Require admin-only ACL checks on `sfc_log_dir` even in tests.
+    #[cfg(test)]
+    pub fn requiring_admin_sfc_log_dir(mut self, enabled: bool) -> Self {
+        self.require_admin_sfc_log_dir = enabled;
         self
     }
 
@@ -1968,22 +2001,10 @@ impl DiagnosticModule for OfflineModule {
                 }
             }
             "offline_sfc_corrupt" => {
-                struct TempLogGuard(PathBuf);
-                impl Drop for TempLogGuard {
-                    fn drop(&mut self) {
-                        let _ = std::fs::remove_file(&self.0);
-                    }
-                }
+                let log_guard =
+                    prepare_offline_sfc_log(&self.sfc_log_dir, self.require_admin_sfc_log_dir)?;
 
-                static OFFLINE_SFC_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
-                let seq = OFFLINE_SFC_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
-                let log_path = self.sfc_log_dir.join(format!(
-                    "winmedic_offline_sfc_{}_{seq}.log",
-                    std::process::id()
-                ));
-                let _log_guard = TempLogGuard(log_path.clone());
-
-                let args = self.sfc_scannow_args_with_log(&log_path);
+                let args = self.sfc_scannow_args_with_log(log_guard.path());
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let out = self
                     .runner
@@ -2003,14 +2024,13 @@ impl DiagnosticModule for OfflineModule {
                     ));
                 }
 
-                let read_path = log_path.clone();
+                let read_path = log_guard.path().to_path_buf();
+                let require_admin_acl = self.require_admin_sfc_log_dir;
                 let run_log = tokio::task::spawn_blocking(move || {
-                    std::fs::read(&read_path)
-                        .map(|bytes| crate::utils::decode::decode_output(&bytes))
-                        .unwrap_or_default()
+                    read_verified_sfc_log(&read_path, require_admin_acl)
                 })
                 .await
-                .unwrap_or_default();
+                .map_err(|e| format!("Could not read offline SFC verification log: {e}"))??;
 
                 use crate::modules::system_integrity::{
                     SfcOutcome, scannow_finished, sfc_message, sfc_outcome,
@@ -2072,6 +2092,345 @@ impl DiagnosticModule for OfflineModule {
     }
 }
 
+/// Default directory for temporary offline `sfc.exe /OFFLOGFILE=...` logs in
+/// production: `%ProgramData%\WinMedic\offline_sfc`, created with an
+/// Administrators/SYSTEM-only ACL so unprivileged users cannot pre-create,
+/// redirect, or swap the log file.
+fn default_offline_sfc_log_dir() -> PathBuf {
+    crate::safety::reg_backup::program_data()
+        .join("WinMedic")
+        .join("offline_sfc")
+}
+
+/// Generate a 128-bit unpredictable hex nonce for temporary `/OFFLOGFILE=` names.
+fn random_sfc_log_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(std::process::id());
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u128(nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    h2.write_u64(seq.wrapping_add(1));
+    h2.write_u32(std::process::id());
+
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+#[cfg(windows)]
+fn handle_file_attributes(file: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.dwFileAttributes)
+}
+
+#[cfg(windows)]
+fn final_path_of_handle(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        match len {
+            0 => return Err(std::io::Error::last_os_error()),
+            len if len < buffer.len() => {
+                buffer.truncate(len);
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
+                return Ok(crate::utils::acl::plain(&path));
+            }
+            len => buffer.resize(len, 0),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_locked_sfc_log_dir(
+    dir: &Path,
+    label: &str,
+    require_admin_acl: bool,
+) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // Omit `FILE_SHARE_DELETE` so nobody can rename or delete `dir` (or any
+    // ancestor) while offline SFC runs and while we read/clean up its log.
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .map_err(|e| format!("Could not open {label} folder '{}': {e}", dir.display()))?;
+
+    let attrs = handle_file_attributes(&handle)
+        .map_err(|e| format!("Could not inspect {label} folder '{}': {e}", dir.display()))?;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "Refusing to use {label} folder '{}': it is a symlink or junction.",
+            dir.display()
+        ));
+    }
+    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(format!(
+            "Refusing to use {label} path '{}': it is not a directory.",
+            dir.display()
+        ));
+    }
+    if require_admin_acl
+        && let Some(who) =
+            crate::utils::acl::who_else_can_change_file(&handle, crate::utils::acl::Part::Store)
+                .map_err(|e| {
+                    format!(
+                        "Could not verify permissions on {label} folder '{}': {e}",
+                        dir.display()
+                    )
+                })?
+    {
+        return Err(format!(
+            "Refusing to use {label} folder '{}': {who} can modify it.",
+            dir.display()
+        ));
+    }
+    Ok(handle)
+}
+
+/// RAII guard for an offline `sfc.exe /OFFLOGFILE=...` path.
+///
+/// Holds the containing directory (and, under `%ProgramData%\WinMedic`, its
+/// parent folder) open without `FILE_SHARE_DELETE` for the duration of the SFC
+/// run so no other process can swap the directory for a junction, and removes
+/// the temporary log file safely on drop without following reparse points.
+struct OfflineSfcLogGuard {
+    path: PathBuf,
+    #[cfg(windows)]
+    _parent_handle: Option<std::fs::File>,
+    #[cfg(windows)]
+    _dir_handle: std::fs::File,
+}
+
+impl OfflineSfcLogGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OfflineSfcLogGuard {
+    fn drop(&mut self) {
+        // Refuse to unlink if something turned the path into a reparse point.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+                && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn prepare_offline_sfc_log(
+    dir: &Path,
+    require_admin_acl: bool,
+) -> Result<OfflineSfcLogGuard, String> {
+    if require_admin_acl {
+        crate::utils::acl::create_admin_only_dir(dir).map_err(|e| {
+            format!(
+                "Could not create admin-only offline SFC log folder '{}': {e}",
+                dir.display()
+            )
+        })?;
+    } else {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "Could not create offline SFC log folder '{}': {e}",
+                dir.display()
+            )
+        })?;
+    }
+
+    #[cfg(windows)]
+    let (canonical_dir, parent_handle, dir_handle) = {
+        // When using the default `%ProgramData%\WinMedic\offline_sfc` tree,
+        // lock and verify `%ProgramData%\WinMedic` as well so it cannot be
+        // renamed or swapped either.
+        let winmedic_root = crate::safety::reg_backup::program_data().join("WinMedic");
+        let parent_handle =
+            if require_admin_acl && dir.parent().is_some_and(|p| p == winmedic_root.as_path()) {
+                Some(open_locked_sfc_log_dir(
+                    &winmedic_root,
+                    "offline SFC log parent",
+                    true,
+                )?)
+            } else {
+                None
+            };
+        let dir_handle = open_locked_sfc_log_dir(dir, "offline SFC log", require_admin_acl)?;
+        let canonical = final_path_of_handle(&dir_handle).map_err(|e| {
+            format!(
+                "Could not resolve canonical path of offline SFC log folder '{}': {e}",
+                dir.display()
+            )
+        })?;
+        (canonical, parent_handle, dir_handle)
+    };
+
+    #[cfg(not(windows))]
+    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+
+    // Reserve a fresh, unpredictable filename with `create_new(true)` (and
+    // `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) so a pre-planted file or link
+    // can never be reused.
+    let mut reserved: Option<PathBuf> = None;
+    for _ in 0..16 {
+        let candidate = canonical_dir.join(format!(
+            "winmedic_offline_sfc_{}.log",
+            random_sfc_log_nonce()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                // Close the handle so `sfc.exe` can write to the reserved file.
+                drop(file);
+                reserved = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Could not create offline SFC log file '{}': {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    let path = reserved.ok_or_else(|| {
+        format!(
+            "Could not allocate a unique offline SFC log file under '{}'.",
+            canonical_dir.display()
+        )
+    })?;
+
+    Ok(OfflineSfcLogGuard {
+        path,
+        #[cfg(windows)]
+        _parent_handle: parent_handle,
+        #[cfg(windows)]
+        _dir_handle: dir_handle,
+    })
+}
+
+/// Read back the temporary `/OFFLOGFILE=` without following reparse points and,
+/// in production, verify that only Administrators/SYSTEM can modify it.
+fn read_verified_sfc_log(path: &Path, require_admin_acl: bool) -> Result<String, String> {
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => {
+            return Err(format!(
+                "Could not open offline SFC log '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let attrs = handle_file_attributes(&file).map_err(|e| {
+            format!(
+                "Could not inspect offline SFC log '{}': {e}",
+                path.display()
+            )
+        })?;
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "Refusing to read offline SFC log '{}': it is a symlink or reparse point.",
+                path.display()
+            ));
+        }
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(format!(
+                "Refusing to read offline SFC log '{}': it is a directory.",
+                path.display()
+            ));
+        }
+        if require_admin_acl
+            && let Some(who) =
+                crate::utils::acl::who_else_can_change_file(&file, crate::utils::acl::Part::File)
+                    .map_err(|e| {
+                        format!(
+                            "Could not verify permissions on offline SFC log '{}': {e}",
+                            path.display()
+                        )
+                    })?
+        {
+            return Err(format!(
+                "Refusing to trust offline SFC log '{}': {who} can modify it.",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = require_admin_acl;
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read offline SFC log '{}': {e}", path.display()))?;
+    Ok(crate::utils::decode::decode_output(&bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2093,10 +2452,13 @@ mod tests {
         let dir = TempDir::new("offline_target_ok");
         let win = create_fake_offline_windows(&dir);
 
+        let expected_win = trim_trailing_separator(&std::fs::canonicalize(&win).unwrap());
+        let expected_root = expected_win.parent().unwrap().to_path_buf();
+
         let target = OfflineTarget::from_windows_dir(&win).expect("valid fake offline Windows");
-        assert_eq!(target.windows_dir, win);
-        assert_eq!(target.image_root, dir.path());
-        assert_eq!(target.boot_dir, dir.path());
+        assert_eq!(target.windows_dir, expected_win);
+        assert_eq!(target.image_root, expected_root);
+        assert_eq!(target.boot_dir, expected_root);
 
         // Drive-root formatting for WinRE paths like D:\Windows -> D:\
         let winre = OfflineTarget::from_parts(
@@ -3730,5 +4092,166 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             loaded,
             "Drop guard must unload SOFTWARE hive when Winlogon repair is aborted mid-write"
         );
+    }
+
+    #[test]
+    fn format_root_arg_never_returns_empty_and_strips_device_prefixes() {
+        assert_eq!(format_root_arg(Path::new(r"\")), r"\");
+        assert_eq!(format_root_arg(Path::new("/")), r"\");
+        assert_eq!(format_root_arg(Path::new(r"D:")), r"D:\");
+        assert_eq!(format_root_arg(Path::new(r"D:\")), r"D:\");
+        assert_eq!(format_root_arg(Path::new(r"D:/")), r"D:\");
+        assert_eq!(format_root_arg(Path::new(r"\\?\D:\")), r"D:\");
+        assert_eq!(format_root_arg(Path::new(r"\\.\D:\")), r"D:\");
+        assert_eq!(format_root_arg(Path::new(r"\\.\C:\Mount\")), r"C:\Mount");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\Volume{1234}\Windows"),
+            r"\\?\Volume{1234}\Windows"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\Windows"),
+            r"\\server\share\Windows"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_target_canonicalizes_device_and_junction_paths() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = TempDir::new("offline_target_canon");
+        let real_win = create_fake_offline_windows(&dir);
+        let expected_win = trim_trailing_separator(&std::fs::canonicalize(&real_win).unwrap());
+        let expected_root = expected_win.parent().unwrap().to_path_buf();
+
+        // Device-namespace path `\\.\C:\...` resolves to clean drive-qualified path.
+        let device_path = PathBuf::from(format!(r"\\.\{}", expected_win.display()));
+        let from_device =
+            OfflineTarget::from_windows_dir(&device_path).expect("device path should resolve");
+        assert_eq!(from_device.windows_dir, expected_win);
+        assert_eq!(from_device.image_root, expected_root);
+        assert_eq!(from_device.boot_dir, expected_root);
+
+        // Junction pointing at the offline image resolves to its canonical target.
+        let link_root = dir.join("junction_mount");
+        let status =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&link_root)
+                .arg(dir.path())
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("mklink /J");
+        assert!(status.status.success());
+
+        let via_junction = OfflineTarget::from_windows_dir(&link_root.join("Windows"))
+            .expect("junction path should resolve");
+        assert_eq!(via_junction.windows_dir, expected_win);
+        assert_eq!(via_junction.image_root, expected_root);
+        assert_eq!(via_junction.boot_dir, expected_root);
+    }
+
+    #[test]
+    fn offline_module_real_uses_programdata_admin_dir_not_temp() {
+        let target = OfflineTarget::from_parts(
+            PathBuf::from(r"D:\Windows"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"D:\"),
+        );
+        let real_mod = OfflineModule::real(target, CancellationToken::new());
+        assert!(real_mod.require_admin_sfc_log_dir);
+        assert_ne!(real_mod.sfc_log_dir, std::env::temp_dir());
+        assert_eq!(real_mod.sfc_log_dir, default_offline_sfc_log_dir());
+    }
+
+    #[test]
+    fn offline_sfc_log_generates_unique_unpredictable_paths_and_cleans_up() {
+        let dir = TempDir::new("offline_sfc_unique");
+        let g1 = prepare_offline_sfc_log(dir.path(), false).expect("first log");
+        let g2 = prepare_offline_sfc_log(dir.path(), false).expect("second log");
+
+        let p1 = g1.path().to_path_buf();
+        let p2 = g2.path().to_path_buf();
+        assert_ne!(p1, p2);
+        assert!(p1.is_file());
+        assert!(p2.is_file());
+        let name1 = p1.file_name().unwrap().to_string_lossy();
+        assert!(name1.starts_with("winmedic_offline_sfc_"));
+        assert!(name1.ends_with(".log"));
+        // 32 hex chars (128-bit nonce) instead of predictable `<pid>_1`.
+        let stem_nonce = name1
+            .strip_prefix("winmedic_offline_sfc_")
+            .unwrap()
+            .strip_suffix(".log")
+            .unwrap();
+        assert_eq!(stem_nonce.len(), 32, "unexpected nonce: {stem_nonce}");
+        assert!(stem_nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        drop(g1);
+        drop(g2);
+        assert!(!p1.exists(), "log file should be removed on drop");
+        assert!(!p2.exists(), "log file should be removed on drop");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn offline_sfc_fix_rejects_junction_log_dir_and_user_writable_dir_when_admin_required() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = TempDir::new("offline_sfc_security");
+        let real_target_dir = dir.create_dir("real_logs");
+        let junction_dir = dir.join("junction_logs");
+        let status =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&junction_dir)
+                .arg(&real_target_dir)
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("mklink /J");
+        assert!(status.status.success());
+
+        let target = OfflineTarget::from_parts(
+            PathBuf::from(r"D:\Windows"),
+            PathBuf::from(r"D:\"),
+            PathBuf::from(r"D:\"),
+        );
+
+        // 1. A junction log directory must be refused before sfc.exe runs.
+        let runner = Arc::new(OfflineSfcLogRunner {
+            sfc_log_bytes: Vec::new(),
+            executed: Mutex::new(Vec::new()),
+        });
+        let module =
+            OfflineModule::with_runner(target.clone(), runner.clone(), CancellationToken::new())
+                .with_sfc_log_dir(junction_dir);
+        let err = module.fix("offline_sfc_corrupt", None).await.unwrap_err();
+        assert!(err.contains("symlink or junction"), "{err}");
+        assert!(
+            runner.executed.lock().unwrap().is_empty(),
+            "sfc.exe must never run when sfc_log_dir is a junction"
+        );
+
+        // 2. When admin ACL enforcement is enabled, a user-owned temp dir is rejected.
+        let runner2 = Arc::new(OfflineSfcLogRunner {
+            sfc_log_bytes: Vec::new(),
+            executed: Mutex::new(Vec::new()),
+        });
+        let module2 = OfflineModule::with_runner(target, runner2.clone(), CancellationToken::new())
+            .with_sfc_log_dir(real_target_dir.clone())
+            .requiring_admin_sfc_log_dir(true);
+        let err2 = module2.fix("offline_sfc_corrupt", None).await.unwrap_err();
+        assert!(
+            err2.contains("can modify it") || err2.contains("permissions"),
+            "{err2}"
+        );
+        assert!(
+            runner2.executed.lock().unwrap().is_empty(),
+            "sfc.exe must never run when admin ACL check fails"
+        );
+
+        // 3. Reading a directory or reparse point through `read_verified_sfc_log` fails closed.
+        let dir_err = read_verified_sfc_log(&real_target_dir, false).unwrap_err();
+        assert!(!dir_err.is_empty());
     }
 }
