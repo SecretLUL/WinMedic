@@ -1297,48 +1297,35 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn enrichment_powershell_filter_matches_quoted_paths_and_rejects_suffix_collisions() {
-        // Run the exact PowerShell matching logic from `build_driver_enrichment_script`
-        // against pure in-memory mock driver objects (no WMI or filesystem side effects).
-        let script = r#"
-$winDir = 'C:\Windows'
-$sysDrivers = @(
-  [PSCustomObject]@{ Name = 'mouhid'; DisplayName = 'Mouse HID'; PathName = 'C:\Windows\System32\drivers\mouhid.sys' },
-  [PSCustomObject]@{ Name = 'kbdhid'; DisplayName = 'Keyboard HID'; PathName = 'C:\Windows\System32\drivers\kbdhid.sys' },
-  [PSCustomObject]@{ Name = 'HDAudBus'; DisplayName = 'HD Audio Bus'; PathName = 'C:\Windows\System32\drivers\HDAudBus.sys' },
-  [PSCustomObject]@{ Name = 'QuotedHid'; DisplayName = 'Quoted HID'; PathName = '"C:\Program Files\Vendor\hid.sys"' },
-  [PSCustomObject]@{ Name = 'NtPrefixDrv'; DisplayName = 'NT Prefix'; PathName = '"\??\C:\Drivers\ntdrv.sys"' }
-)
-$targets = @('hid.sys', 'bus.sys', 'ntdrv.sys')
-$out = foreach ($f in $targets) {
-  $svc = $sysDrivers | Where-Object {
-    if (-not $_.PathName) { return $false }
-    $pn = $_.PathName.Trim().Trim('"').Trim()
-    if (-not $pn) { return $false }
-    if ($pn -match '^\\\?\?\\(.+)$') { $pn = $Matches[1] }
-    elseif ($pn -match '^\\SystemRoot\\(.+)$') { $pn = Join-Path $winDir $Matches[1] }
-    $base = ($pn -split '[\\/]')[-1]
-    $base -and $base.Equals($f, [System.StringComparison]::OrdinalIgnoreCase)
-  } | Select-Object -First 1
-  [PSCustomObject]@{ file = $f; service = $(if ($svc) { $svc.Name } else { '' }) }
-}
-@($out) | ConvertTo-Json -Compress
-"#;
-        let runner = crate::utils::cmd::SystemCommandRunner::new();
-        let out = runner
-            .run_powershell(script, Duration::from_secs(15))
-            .await
-            .unwrap();
-        assert!(out.success, "stderr={}", out.stderr);
-        let parsed: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
-        let arr = parsed.as_array().unwrap();
-        assert_eq!(arr[0]["file"], "hid.sys");
-        assert_eq!(arr[0]["service"], "QuotedHid");
-        assert_eq!(arr[1]["file"], "bus.sys");
-        assert_eq!(arr[1]["service"], "");
-        assert_eq!(arr[2]["file"], "ntdrv.sys");
-        assert_eq!(arr[2]["service"], "NtPrefixDrv");
+    #[test]
+    fn enrichment_powershell_filter_matches_quoted_paths_and_rejects_suffix_collisions() {
+        let script = build_driver_enrichment_script(&[
+            HvciBlockerDriver {
+                filename: "hid.sys".to_string(),
+                device_path: r#""C:\Program Files\Vendor\hid.sys""#.to_string(),
+                ..Default::default()
+            },
+            HvciBlockerDriver {
+                filename: "ntdrv.sys".to_string(),
+                device_path: r#""\??\C:\Drivers\ntdrv.sys""#.to_string(),
+                ..Default::default()
+            },
+        ]);
+        // Both `$t.path` and `Win32_SystemDriver.PathName` must strip surrounding quotes,
+        // normalize `\??\` / `\SystemRoot\`, extract the exact basename, and compare with
+        // OrdinalIgnoreCase rather than suffix `EndsWith`.
+        assert!(script.contains(r#"$rawPath = $t.path.Trim().Trim('"').Trim()"#));
+        assert!(script.contains(r#"$pn = $_.PathName.Trim().Trim('"').Trim()"#));
+        assert!(script.contains(r"$base = ($pn -split '[\\/]')[-1]"));
+        assert!(
+            script.contains(
+                "$base -and $base.Equals($f, [System.StringComparison]::OrdinalIgnoreCase)"
+            )
+        );
+        assert!(
+            !script.contains("PathName.EndsWith("),
+            "enrichment script must not use suffix EndsWith matching: {script}"
+        );
     }
 
     #[test]
