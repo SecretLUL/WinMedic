@@ -2349,7 +2349,10 @@ fn settings_all_five_pages_surface_isolation_and_keyboard_navigation() {
     assert!(r0.iter().any(|l| l.contains("Back up the registry")));
     assert!(r0.iter().any(|l| l.contains("Restart services")));
     // Page isolation: Scans/General settings are NOT in Repairs rows.
-    assert!(!r0.iter().any(|l| l.contains("Temp file threshold")));
+    assert!(
+        !r0.iter()
+            .any(|l| l.contains("Cleanup / temp size threshold"))
+    );
     assert!(!r0.iter().any(|l| l.contains("Check for updates")));
 
     // Page 1: Undo
@@ -2376,7 +2379,10 @@ fn settings_all_five_pages_surface_isolation_and_keyboard_navigation() {
     let r2: Vec<String> = (0..s2.settings.row_count())
         .map(|i| s2.settings.row_data(i).unwrap().label.to_string())
         .collect();
-    assert!(r2.iter().any(|l| l.contains("Temp file threshold")));
+    assert!(
+        r2.iter()
+            .any(|l| l.contains("Cleanup / temp size threshold"))
+    );
     assert!(r2.iter().any(|l| l.contains("WinMedicHelper")));
 
     // Page 3: Logs
