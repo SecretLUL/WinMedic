@@ -1170,12 +1170,27 @@ fn install_from_held(
 /// attempt still in flight holds its staging file open, so a concurrent update
 /// is protected by the OS rather than by a guess about timing.
 ///
+/// Pins `exe`'s parent directory open without `FILE_SHARE_DELETE` (rejecting
+/// symlinks/junctions on `dir` or any ancestor) and deletes each matching plain
+/// file via its verified non-following handle (`remove_verified_file`), so an
+/// unprivileged process in an unlocked folder such as `WinGet\Links` cannot
+/// race a junction swap during elevated startup cleanup (#11).
+///
 /// Returns how many files were removed. Every failure is ignored: leftover junk
 /// is untidy, not a reason to refuse to start.
 pub fn clean_leftovers(exe: &Path) -> usize {
-    leftovers(exe, &[STAGING_INFIX, RETIRED_INFIX])
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else {
+        return 0;
+    };
+    let Ok((_pinned_dir, canonical_dir)) = crate::utils::fs_stats::open_pinned_dir(dir, false)
+    else {
+        return 0;
+    };
+    leftover_names_in_pinned_dir(&canonical_dir, name, &[STAGING_INFIX, RETIRED_INFIX])
         .iter()
-        .filter(|path| fs::remove_file(path).is_ok())
+        .filter(|file_name| {
+            crate::utils::fs_stats::remove_verified_file(&canonical_dir, file_name).is_ok()
+        })
         .count()
 }
 
@@ -1185,24 +1200,42 @@ pub fn update_leftovers(exe: &Path) -> Vec<PathBuf> {
     leftovers(exe, &[STAGING_INFIX, RETIRED_INFIX])
 }
 
-/// The files beside `exe` that an update wrote under one of `infixes`.
+/// The plain (non-reparse) files beside `exe` that an update wrote under one
+/// of `infixes`, verified inside a pinned non-following directory handle.
 fn leftovers(exe: &Path, infixes: &[&str]) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else {
         return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok((_pinned_dir, canonical_dir)) = crate::utils::fs_stats::open_pinned_dir(dir, false)
+    else {
         return Vec::new();
     };
+    leftover_names_in_pinned_dir(&canonical_dir, name, infixes)
+        .into_iter()
+        .map(|file_name| canonical_dir.join(file_name))
+        .collect()
+}
 
+/// File names of plain (non-reparse) update leftovers inside an already-pinned
+/// `canonical_dir`.
+fn leftover_names_in_pinned_dir(
+    canonical_dir: &Path,
+    own_name: &str,
+    infixes: &[&str],
+) -> Vec<std::ffi::OsString> {
+    let Ok(entries) = fs::read_dir(canonical_dir) else {
+        return Vec::new();
+    };
     entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|candidate| is_update_leftover(candidate, name, infixes))
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !crate::utils::fs_stats::is_plain_file(&path) {
+                return None;
+            }
+            let file_name = entry.file_name();
+            let candidate = file_name.to_str()?;
+            is_update_leftover(candidate, own_name, infixes).then_some(file_name)
         })
         .collect()
 }
@@ -1267,13 +1300,25 @@ pub fn sweep_leftovers_beside_current_exe() {
 
 /// Try up to `attempts` times, `interval` apart, to delete the replaced
 /// binaries beside `exe`. Returns whether none is left.
+///
+/// Keeps `exe`'s parent directory pinned open without `FILE_SHARE_DELETE`
+/// across the entire retry loop and deletes via `remove_verified_file` so an
+/// unlocked user folder (such as `WinGet\Links` or `Downloads`) cannot be
+/// swapped for a junction between retry attempts (#11).
 fn delete_retired(exe: &Path, attempts: u32, interval: Duration) -> bool {
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else {
+        return true;
+    };
+    let Ok((_pinned_dir, canonical_dir)) = crate::utils::fs_stats::open_pinned_dir(dir, false)
+    else {
+        return false;
+    };
     for _ in 0..attempts {
         std::thread::sleep(interval);
-        if leftovers(exe, &[RETIRED_INFIX])
-            .iter()
-            .all(|path| fs::remove_file(path).is_ok())
-        {
+        let remaining = leftover_names_in_pinned_dir(&canonical_dir, name, &[RETIRED_INFIX]);
+        if remaining.iter().all(|file_name| {
+            crate::utils::fs_stats::remove_verified_file(&canonical_dir, file_name).is_ok()
+        }) {
             return true;
         }
     }
@@ -2890,5 +2935,71 @@ mod tests {
         assert!(pkg_exe.exists(), "active binary must remain");
 
         let _ = fs::remove_dir(&link_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_leftovers_and_delete_retired_reject_junction_parent_and_planted_reparse_entries() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("leftovers_junction_hardening");
+        let victim = dir.path.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let victim_file = victim.join("winmedic.exe.old-v0.19.0");
+        fs::write(&victim_file, "must-survive").unwrap();
+
+        // 1. Junction at parent dir (`WinGet\Links -> victim`): both `clean_leftovers`
+        //    and `delete_retired` must refuse to traverse or delete anything in `victim` (#11).
+        let fake_links = dir.path.join(r"WinGet\Links");
+        fs::create_dir_all(fake_links.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&fake_links)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let via_junction = fake_links.join("winmedic.exe");
+        assert_eq!(clean_leftovers(&via_junction), 0);
+        assert!(update_leftovers(&via_junction).is_empty());
+        assert!(!delete_retired(&via_junction, 1, Duration::from_millis(1)));
+        assert!(
+            victim_file.exists(),
+            "victim file behind junctioned parent must never be deleted"
+        );
+        let _ = fs::remove_dir(&fake_links);
+
+        // 2. Planted reparse point named `winmedic.exe.old-v0.19.0` inside a real
+        //    directory must be ignored and never deleted.
+        let real_links = dir.path.join(r"WinGet\RealLinks");
+        fs::create_dir_all(&real_links).unwrap();
+        let exe = real_links.join("winmedic.exe");
+        fs::write(&exe, "bin").unwrap();
+        let planted_junction = real_links.join("winmedic.exe.old-v0.19.0");
+        let made2 = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&planted_junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made2.status.success());
+
+        assert_eq!(clean_leftovers(&exe), 0);
+        assert!(update_leftovers(&exe).is_empty());
+        assert!(delete_retired(&exe, 1, Duration::from_millis(1)));
+        assert!(
+            planted_junction.symlink_metadata().is_ok(),
+            "planted reparse entry must not be removed"
+        );
+        assert!(
+            victim_file.exists(),
+            "victim directory behind planted reparse entry must stay untouched"
+        );
+
+        let _ = fs::remove_dir(&planted_junction);
     }
 }
