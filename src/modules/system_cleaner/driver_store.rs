@@ -351,10 +351,10 @@ fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> 
         }
 
         if let Some(guid) = normalize_braced_guid(val) {
-            if key_lower.contains("class guid") || key_lower.contains("klassen-guid") {
-                class_guid = Some(guid);
-                class_guid_idx = Some(idx);
-            } else if class_guid.is_none() {
+            if key_lower.contains("class guid")
+                || key_lower.contains("klassen-guid")
+                || class_guid.is_none()
+            {
                 class_guid = Some(guid);
                 class_guid_idx = Some(idx);
             } else if extension_id.is_none() {
@@ -642,14 +642,20 @@ fn read_inf_text_no_follow(path: &Path) -> Option<String> {
     file.take(MAX_INF_READ_BYTES).read_to_end(&mut bytes).ok()?;
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         Some(String::from_utf16_lossy(&u16s))
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
             .collect();
         Some(String::from_utf16_lossy(&u16s))
     } else {
@@ -680,9 +686,11 @@ pub fn measure_driver_packages_in_repo(
         return sizes;
     };
 
+    type RepoPackageKey = (String, DriverVersion);
+    type DatedFolderSize = (Option<String>, u64);
+
     // Group package directories by `(original_name_lower, version)`.
-    let mut folder_sizes: HashMap<(String, DriverVersion), Vec<(Option<String>, u64)>> =
-        HashMap::new();
+    let mut folder_sizes: HashMap<RepoPackageKey, Vec<DatedFolderSize>> = HashMap::new();
 
     for entry in entries.flatten() {
         let folder = entry.path();
@@ -1416,7 +1424,7 @@ display.inf|Microsoft|{4d36e968-e325-11ce-bfc1-08002be10318}|10.0.22621.1|ROOT\\
         let measured = measure_driver_packages_in_repo(&repo, &[old_pkg]);
         let expected_old_size = dir_stats_recursive(&old_dir).bytes;
         assert_eq!(measured.get("oem4.inf").copied(), Some(expected_old_size));
-        assert!(expected_old_size >= 4096 && expected_old_size < 10_000);
+        assert!((4096..10_000).contains(&expected_old_size));
     }
 
     #[test]
