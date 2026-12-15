@@ -1510,7 +1510,7 @@ impl TweaksModule {
             BitLockerSuspension::none()
         };
 
-        let result: Result<(), String> = async {
+        let bcd_result: Result<(), String> = async {
             let out = self
                 .runner
                 .run(
@@ -1526,18 +1526,26 @@ impl TweaksModule {
                     [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
                 ));
             }
-            let after = self.read_bcd_state().await?;
-            if bcd_element_still_active(&after, issue_id) {
-                return Err(format!(
-                    "bcdedit accepted the delete, but '{element}' is still active in {{current}}."
-                ));
-            }
             Ok(())
         }
         .await;
 
-        if let Err(err) = result {
+        if let Err(err) = bcd_result {
             return Err(bitlocker.rollback_on_error(&*self.runner, err).await);
+        }
+
+        // `bcdedit` already succeeded, so the BCD store may have been modified.
+        // Never re-enable BitLocker protectors on verification read-back errors
+        // or mismatches: re-arming PCR 11 after a BCD change risks triggering
+        // the 48-digit BitLocker recovery screen on the next reboot.
+        let after = match self.read_bcd_state().await {
+            Ok(state) => state,
+            Err(err) => return Err(bitlocker.keep_suspended_on_verify_error(err)),
+        };
+        if bcd_element_still_active(&after, issue_id) {
+            return Err(bitlocker.keep_suspended_on_verify_error(format!(
+                "bcdedit accepted the delete, but '{element}' is still active in {{current}}."
+            )));
         }
 
         Ok(format!(
@@ -2075,6 +2083,12 @@ impl BitLockerSuspension {
     /// Re-enable BitLocker protectors if this preparation actually suspended
     /// them, and annotate `err` with the rollback result.
     ///
+    /// Call this ONLY when the mutating `bcdedit.exe` command itself failed
+    /// (so the BCD store is unchanged). Never call it after `bcdedit.exe`
+    /// already succeeded and only read-back verification failed: re-enabling
+    /// protectors after a PCR-11 BCD change risks triggering the 48-digit
+    /// BitLocker recovery screen on the next reboot.
+    ///
     /// If BitLocker was not suspended, `err` is returned unchanged. If
     /// rollback fails, a prominent warning is appended with the exact
     /// `manage-bde -protectors -enable <drive>` command so BitLocker never
@@ -2115,6 +2129,20 @@ impl BitLockerSuspension {
             Err(resume_err) => format!(
                 "{err} WARNING: BitLocker protectors remain suspended on {drive} because re-enabling them failed ({resume_err}). Run `manage-bde -protectors -enable {drive}` from an elevated prompt to restore BitLocker protection."
             ),
+        }
+    }
+
+    /// Annotate a post-`bcdedit` verification error without re-enabling
+    /// BitLocker protectors. Because `bcdedit.exe` already succeeded, leaving
+    /// the one-reboot suspension (`-rc 1`) in place avoids a PCR-11 BitLocker
+    /// recovery screen on the next reboot.
+    pub(crate) fn keep_suspended_on_verify_error(&self, err: String) -> String {
+        if let Some(drive) = self.suspended_drive.as_deref() {
+            format!(
+                "{err} BitLocker protection on {drive} remains suspended for one reboot because bcdedit already succeeded (re-enabling it after a BCD change can trigger BitLocker recovery)."
+            )
+        } else {
+            format!("{err}{}", self.note)
         }
     }
 }
@@ -3415,11 +3443,12 @@ mod bitlocker_rollback_tests {
     }
 
     #[tokio::test]
-    async fn fix_bcd_re_enables_bitlocker_on_readback_mismatch_or_error() {
-        let dir = TempDir::new("bcd_bl_rollback_readback");
+    async fn fix_bcd_keeps_bitlocker_suspended_on_readback_mismatch_or_error() {
+        let dir = TempDir::new("bcd_bl_no_rollback_readback");
         let before = testsigning_active_json();
 
-        // 1. Read-back still shows testsigning active -> rollback succeeds.
+        // 1. bcdedit /deletevalue succeeds, then read-back still shows testsigning active
+        // -> MUST NOT re-enable BitLocker (BCD may already have been mutated; PCR 11).
         let mock_mismatch = MockCommandRunner::new();
         mock_mismatch.add_response("BcdStore", CmdOutput::ok(&before));
         mock_mismatch.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
@@ -3432,10 +3461,6 @@ mod bitlocker_rollback_tests {
             "bcdedit.exe /deletevalue {current} testsigning",
             CmdOutput::ok(""),
         );
-        mock_mismatch.add_response(
-            "manage-bde.exe -protectors -enable D:",
-            CmdOutput::ok("Protectors enabled."),
-        );
 
         let err = build_bcd_module(mock_mismatch.clone(), &dir.path().join("mismatch"))
             .fix(BCD_TEST_SIGNING_ID, None)
@@ -3443,19 +3468,20 @@ mod bitlocker_rollback_tests {
             .unwrap_err();
         assert!(err.contains("still active"), "{err}");
         assert!(
-            err.contains("BitLocker protection on D: was re-enabled"),
+            err.contains("BitLocker protection on D: remains suspended for one reboot"),
             "{err}"
         );
         assert!(
-            mock_mismatch
+            !mock_mismatch
                 .executed()
                 .iter()
-                .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
-            "{:?}",
+                .any(|c| c.contains("manage-bde.exe -protectors -enable")),
+            "must NOT re-enable BitLocker after bcdedit succeeded: {:?}",
             mock_mismatch.executed()
         );
 
-        // 2. Read-back query fails after bcdedit -> rollback succeeds.
+        // 2. bcdedit /deletevalue succeeds, then read-back query fails
+        // -> MUST NOT re-enable BitLocker.
         let mock_read_err = MockCommandRunner::new();
         mock_read_err.add_response("BcdStore", CmdOutput::ok(&before));
         mock_read_err.add_response_after(
@@ -3473,25 +3499,21 @@ mod bitlocker_rollback_tests {
             "bcdedit.exe /deletevalue {current} testsigning",
             CmdOutput::ok(""),
         );
-        mock_read_err.add_response(
-            "manage-bde.exe -protectors -enable D:",
-            CmdOutput::ok("Protectors enabled."),
-        );
 
         let err2 = build_bcd_module(mock_read_err.clone(), &dir.path().join("read_err"))
             .fix(BCD_TEST_SIGNING_ID, None)
             .await
             .unwrap_err();
         assert!(
-            err2.contains("BitLocker protection on D: was re-enabled"),
+            err2.contains("BitLocker protection on D: remains suspended for one reboot"),
             "{err2}"
         );
         assert!(
-            mock_read_err
+            !mock_read_err
                 .executed()
                 .iter()
-                .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
-            "{:?}",
+                .any(|c| c.contains("manage-bde.exe -protectors -enable")),
+            "must NOT re-enable BitLocker on read-back error after bcdedit succeeded: {:?}",
             mock_read_err.executed()
         );
     }
