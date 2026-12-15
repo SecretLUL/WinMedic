@@ -604,9 +604,14 @@ impl ScheduledTasksModule {
         let folder = com_folder_path(&task.path);
         format!(
             concat!(
+                "$ErrorActionPreference = 'Stop'; ",
                 "$states = @{{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }}; ",
                 "$service = New-Object -ComObject Schedule.Service; $service.Connect(); ",
-                "try {{ $t = $service.GetFolder({0}).GetTask({1}) }} catch {{ exit 0 }}; ",
+                "try {{ $t = $service.GetFolder({0}).GetTask({1}) }} catch {{ ",
+                "$e = $_.Exception; while ($e.InnerException) {{ $e = $e.InnerException }}; ",
+                "if ($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException] ",
+                "-or $e.HResult -eq -2147024894 -or $e.HResult -eq -2147024893) {{ exit 0 }}; ",
+                "[Console]::Error.WriteLine($e.Message); exit 1 }}; ",
                 "$path = {2}; $exec = $null; $state = ''; $result = ''; $missed = ''; ",
                 "try {{ foreach ($a in $t.Definition.Actions) {{ if ($a.Type -eq 0 -and $a.Path) {{ $exec = $a.Path; break }} }} }} catch {{ }} ",
                 "try {{ $s = $t.State; if ($null -ne $s) {{ $state = $states[[int]$s] }} }} catch {{ }} ",
@@ -629,10 +634,11 @@ impl ScheduledTasksModule {
             .query_powershell(&script, Duration::from_secs(20))
             .await
             .map_err(|e| format!("The task could not be read again ({e}). Nothing was changed."))?;
-        if !out.success && out.stdout.trim().is_empty() {
+        if !out.success {
+            let detail = out.stderr.trim();
+            let detail = if detail.is_empty() { NO_DETAIL } else { detail };
             return Err(format!(
-                "The task could not be read again ({}). Nothing was changed.",
-                out.stderr.trim()
+                "The task could not be read again ({detail}). Nothing was changed."
             ));
         }
         Ok(out
