@@ -24,9 +24,13 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
-fn risk_detail_text(risk: RiskScore) -> &'static str {
-    match risk {
+fn risk_detail_text(issue: &Issue) -> &'static str {
+    if issue.advice_only {
+        return "Manual / Advice only";
+    }
+    match issue.risk_score {
         RiskScore::Low => "Safe to repair",
+        RiskScore::Medium if issue.id == "sys_clean_recycle_bin" => "Caution · permanent cleanup",
         RiskScore::Medium => "Caution · may restart a service",
         RiskScore::High => "High risk · reboot or system change",
     }
@@ -246,11 +250,7 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
             category_line: format_category_line(&issue.category, module_name).into(),
             severity: severity_int(issue.severity),
             severity_label: severity_label(issue.severity).into(),
-            risk_label: if issue.advice_only {
-                "Manual / Advice only".into()
-            } else {
-                risk_detail_text(issue.risk_score).into()
-            },
+            risk_label: risk_detail_text(issue).into(),
             risk_is_high: !issue.advice_only && issue.risk_score == RiskScore::High,
             can_archive: !issue.is_fixed && !app.is_busy(),
             description: issue.description.clone().into(),
@@ -446,6 +446,42 @@ mod tests {
             .collect();
         assert!(steps.iter().any(|s| s.contains("Frees about")));
         assert!(steps.iter().any(|s| s.contains("Windows restart")));
+        assert!(steps.iter().any(|s| s.contains("Deletes files")));
+    }
+
+    #[test]
+    fn recycle_bin_renders_caution_permanent_cleanup_not_red_high_risk() {
+        let mut app = App::new();
+        let recycle = Issue::new(
+            "sys_clean_recycle_bin",
+            "system_cleaner",
+            "Windows Recycle Bin (500 MB, 12 items)",
+            "System & Cache Cleaner",
+            Severity::Info,
+            RiskScore::Medium,
+            "Emptying is permanent.",
+            "Recycle Bin contents",
+            "Permanently empty your Recycle Bin",
+            vec!["Run Clear-RecycleBin -Force".into()],
+        )
+        .with_deletes_files(true)
+        .with_selected(false);
+        app.issues = vec![recycle];
+
+        let state = build_state(&app, 0);
+        let row = state.items.row_data(0).unwrap();
+        assert_eq!(row.status_badge.as_str(), "Caution");
+        assert_eq!(row.status_badge_tone, 3);
+        assert!(!row.is_selected);
+
+        assert_eq!(
+            state.detail.risk_label.as_str(),
+            "Caution · permanent cleanup"
+        );
+        assert!(!state.detail.risk_is_high);
+        let steps: Vec<String> = (0..state.detail.fix_steps.row_count())
+            .filter_map(|i| state.detail.fix_steps.row_data(i).map(|s| s.to_string()))
+            .collect();
         assert!(steps.iter().any(|s| s.contains("Deletes files")));
     }
 }

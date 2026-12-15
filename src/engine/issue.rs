@@ -508,6 +508,14 @@ impl Issue {
         self
     }
 
+    /// Set whether this finding starts selected for repair. Opt-in findings
+    /// (such as emptying the Recycle Bin) can start unselected without needing
+    /// [`RiskScore::High`]. Advice-only findings always remain unselected.
+    pub fn with_selected(mut self, is_selected: bool) -> Self {
+        self.is_selected = is_selected && !self.advice_only;
+        self
+    }
+
     /// Pin this finding to a specific [`RepairPhase`] during repair runs.
     pub fn with_repair_phase(mut self, phase: RepairPhase) -> Self {
         self.repair_phase = Some(phase);
@@ -558,6 +566,19 @@ mod tests {
         let no_reboot = sample(RiskScore::Low).with_requires_reboot(false);
         assert!(!no_reboot.requires_reboot);
         assert!(no_reboot.is_selected);
+    }
+
+    #[test]
+    fn with_selected_decouples_opt_in_default_from_high_risk() {
+        let opt_in = sample(RiskScore::Medium).with_selected(false);
+        assert_eq!(opt_in.risk_score, RiskScore::Medium);
+        assert!(!opt_in.is_selected);
+
+        let advice = sample(RiskScore::Low)
+            .with_advice_only()
+            .with_selected(true);
+        assert!(advice.advice_only);
+        assert!(!advice.is_selected);
     }
 
     #[test]
