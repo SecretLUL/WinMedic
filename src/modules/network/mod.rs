@@ -222,7 +222,8 @@ impl NetworkModule {
     }
 
     /// Probe every DNS server listed by an NRPT rule; returns `Some(log)` only
-    /// when every server timed out (`ERROR_TIMEOUT`).
+    /// when every server is unreachable (`ERROR_TIMEOUT`, `10054`
+    /// `WSAECONNRESET`, `10061` `WSAECONNREFUSED`, etc.).
     async fn nrpt_servers_all_dead(&self, servers: &[String]) -> Option<Vec<String>> {
         if servers.is_empty() {
             return None;
@@ -1196,7 +1197,7 @@ impl DiagnosticModule for NetworkModule {
                             let active = ip_reachable == Some(true);
                             (
                                 format!(
-                                    "All loopback DNS servers on this rule timed out ({}).",
+                                    "All loopback DNS servers on this rule did not answer ({}).",
                                     servers.join(", ")
                                 ),
                                 log,
@@ -1212,7 +1213,7 @@ impl DiagnosticModule for NetworkModule {
                             };
                             (
                                 format!(
-                                    "All DNS servers on this rule timed out while IP connectivity works ({}).",
+                                    "All DNS servers on this rule did not answer while IP connectivity works ({}).",
                                     servers.join(", ")
                                 ),
                                 log,

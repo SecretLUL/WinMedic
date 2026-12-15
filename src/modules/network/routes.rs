@@ -73,12 +73,13 @@ pub enum IpConnectionState {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetAdapterInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub interface_index: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub interface_description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
     #[serde(default)]
     pub virtual_adapter: Option<bool>,
@@ -133,8 +134,9 @@ impl NetAdapterInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetIpInterfaceInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub interface_index: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub interface_alias: String,
     #[serde(default, deserialize_with = "deserialize_ip_conn_state")]
     pub connection_state: Option<IpConnectionState>,
@@ -146,14 +148,15 @@ pub struct NetIpInterfaceInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct NetRouteInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub destination_prefix: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub next_hop: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub interface_index: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub interface_alias: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub route_metric: u32,
     #[serde(default)]
     pub interface_metric: Option<u32>,
@@ -217,6 +220,7 @@ pub struct StaleRouteFinding {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawNetAdapterInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     interface_index: u32,
     #[serde(default)]
     name: Option<String>,
@@ -468,10 +472,19 @@ pub fn route_issue_id(adapter_guid: Option<&str>, interface_index: u32, next_hop
 /// Build the safe PowerShell script that removes ONLY one specific IPv4
 /// `0.0.0.0/0` route on `interface_index` via `next_hop` (active and
 /// persistent store).
+///
+/// The ActiveStore removal uses `-ErrorAction Stop` so genuine errors abort
+/// with a non-zero exit code. The follow-up PersistentStore cleanup ignores
+/// `ObjectNotFound` (standard for dynamic VPN/tunnel routes that only exist in
+/// `ActiveStore`) and finishes with `exit 0` so Windows PowerShell 5.1 does not
+/// exit with code 1 when `$?` was set to `$false` by a missing persistent entry.
 pub(crate) fn remove_route_script(interface_index: u32, next_hop: &str) -> String {
     let quoted_hop = ps_single_quoted(next_hop);
     format!(
-        "Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {interface_index} -NextHop {quoted_hop} -AddressFamily IPv4 -Confirm:$false -ErrorAction Stop; Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {interface_index} -NextHop {quoted_hop} -AddressFamily IPv4 -PolicyStore PersistentStore -Confirm:$false -ErrorAction SilentlyContinue"
+        "Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {interface_index} -NextHop {quoted_hop} -AddressFamily IPv4 -Confirm:$false -ErrorAction Stop; \
+         try {{ Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex {interface_index} -NextHop {quoted_hop} -AddressFamily IPv4 -PolicyStore PersistentStore -Confirm:$false -ErrorAction Stop }} \
+         catch {{ if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {{ throw }} }}; \
+         exit 0"
     )
 }
 
@@ -738,6 +751,14 @@ fn looks_like_vpn_or_virtual(description: &str, name: &str) -> bool {
         "hyper-v",
     ];
     KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn deserialize_one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -1140,5 +1161,142 @@ mod tests {
         assert!(script.contains("-InterfaceIndex 22"));
         assert!(script.contains("-NextHop '10.8.0.1'"));
         assert!(script.contains("-DestinationPrefix '0.0.0.0/0'"));
+    }
+
+    #[test]
+    fn remove_route_script_handles_active_store_only_routes_cleanly() {
+        let script = remove_route_script(22, "10.8.0.1");
+        // ActiveStore removal must remain terminating so real errors fail.
+        assert!(
+            script.starts_with(
+                "Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex 22 -NextHop '10.8.0.1' -AddressFamily IPv4 -Confirm:$false -ErrorAction Stop;"
+            ),
+            "{script}"
+        );
+        // PersistentStore cleanup must catch ObjectNotFound and rethrow other
+        // errors, ending with `exit 0` so PowerShell 5.1 exits cleanly when no
+        // persistent route exists.
+        assert!(script.contains("-PolicyStore PersistentStore -Confirm:$false -ErrorAction Stop"));
+        assert!(script.contains("ObjectNotFound"));
+        assert!(script.contains("throw"));
+        assert!(script.ends_with("exit 0"), "{script}");
+        assert!(
+            !script.contains("-ErrorAction SilentlyContinue"),
+            "SilentlyContinue as final statement exits 1 in PowerShell 5.1: {script}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_handles_active_store_only_route_and_propagates_active_store_failure() {
+        let active_store_only = STALE_HIJACKING_VPN_JSON.replace(
+            r#""NextHop":"10.8.0.1","InterfaceIndex":22,"InterfaceAlias":"OldVPN","RouteMetric":0,"InterfaceMetric":5"#,
+            r#""NextHop":"10.8.0.1","InterfaceIndex":22,"InterfaceAlias":"OldVPN","RouteMetric":0,"InterfaceMetric":5,"Store":1"#,
+        );
+        let issue_id = route_issue_id(
+            Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"),
+            22,
+            "10.8.0.1",
+        );
+
+        // ActiveStore-only route removed cleanly with exit 0 -> read-back confirms gone.
+        let mock_ok = MockCommandRunner::new();
+        mock_ok.add_response("Get-NetRoute", CmdOutput::ok(&active_store_only));
+        mock_ok.add_response("Remove-NetRoute", CmdOutput::ok(""));
+        mock_ok.add_response_after(
+            "Remove-NetRoute",
+            "Get-NetRoute",
+            CmdOutput::ok(HEALTHY_JSON),
+        );
+        let msg = fix_stale_route(&mock_ok, &issue_id)
+            .await
+            .expect("ActiveStore-only removal succeeds");
+        assert!(msg.contains("Removed the stale 0.0.0.0/0"), "{msg}");
+        assert!(
+            mock_ok
+                .executed()
+                .iter()
+                .any(|c| c.contains("ObjectNotFound") && c.ends_with("exit 0")),
+            "{:?}",
+            mock_ok.executed()
+        );
+
+        // Genuine ActiveStore failure (exit 1) must still fail honestly.
+        let mock_fail = MockCommandRunner::new();
+        mock_fail.add_response("Get-NetRoute", CmdOutput::ok(&active_store_only));
+        mock_fail.add_response("Remove-NetRoute", CmdOutput::failed(1, "Access is denied."));
+        let err = fix_stale_route(&mock_fail, &issue_id)
+            .await
+            .expect_err("genuine ActiveStore failure must return Err");
+        assert!(err.contains("Remove-NetRoute failed"), "{err}");
+        assert!(err.contains("Access is denied."), "{err}");
+    }
+
+    #[test]
+    fn parse_route_snapshot_tolerates_json_null_properties_from_convert_to_json() {
+        // PowerShell `Select-Object ... | ConvertTo-Json` emits explicit JSON `null`
+        // for missing CIM properties (especially `InterfaceAlias` on orphaned routes).
+        let json_with_nulls = r#"{
+            "Adapters": [
+                {"InterfaceIndex":16,"Name":"Ethernet","InterfaceDescription":"Realtek","Status":"Up","Virtual":false,"HardwareInterface":true,"MediaConnectionState":1,"InterfaceGuid":"{E9CE66A4-C563-4C8B-B099-1206C25056CE}"},
+                {"InterfaceIndex":40,"Name":null,"InterfaceDescription":null,"Status":null,"Virtual":null,"HardwareInterface":null,"MediaConnectionState":null,"InterfaceGuid":null}
+            ],
+            "Interfaces": [
+                {"InterfaceIndex":16,"InterfaceAlias":"Ethernet","ConnectionState":1,"InterfaceMetric":25},
+                {"InterfaceIndex":99,"InterfaceAlias":null,"ConnectionState":0,"InterfaceMetric":null}
+            ],
+            "Routes": [
+                {"DestinationPrefix":"0.0.0.0/0","NextHop":"192.168.1.1","InterfaceIndex":16,"InterfaceAlias":"Ethernet","RouteMetric":0,"InterfaceMetric":25,"Store":null},
+                {"DestinationPrefix":"0.0.0.0/0","NextHop":"10.99.0.1","InterfaceIndex":99,"InterfaceAlias":null,"RouteMetric":null,"InterfaceMetric":null,"Store":null},
+                {"DestinationPrefix":null,"NextHop":null,"InterfaceIndex":null,"InterfaceAlias":null,"RouteMetric":null,"InterfaceMetric":null,"Store":null}
+            ]
+        }"#;
+        let snap = parse_route_snapshot(json_with_nulls)
+            .expect("explicit JSON nulls must not abort route snapshot parsing");
+        assert_eq!(snap.adapters.len(), 2);
+        assert_eq!(snap.interfaces.len(), 2);
+        assert_eq!(snap.interfaces[1].interface_alias, "");
+        assert_eq!(snap.routes.len(), 3);
+        assert_eq!(snap.routes[1].interface_alias, "");
+        assert_eq!(snap.routes[1].route_metric, 0);
+
+        let findings = detect_stale_routes(&snap);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].interface_index, 99);
+        assert_eq!(findings[0].adapter_name, "Interface #99");
+        assert!(findings[0].ambiguous);
+    }
+
+    #[tokio::test]
+    async fn scan_routes_handles_null_interface_alias_without_reporting_not_checked() {
+        let json_with_null_alias = r#"{
+            "Adapters": [
+                {"InterfaceIndex":16,"Name":"Ethernet","InterfaceDescription":"Realtek","Status":"Up","Virtual":false,"HardwareInterface":true,"MediaConnectionState":1}
+            ],
+            "Interfaces": [
+                {"InterfaceIndex":16,"InterfaceAlias":"Ethernet","ConnectionState":1,"InterfaceMetric":25},
+                {"InterfaceIndex":99,"InterfaceAlias":null,"ConnectionState":0,"InterfaceMetric":1}
+            ],
+            "Routes": [
+                {"DestinationPrefix":"0.0.0.0/0","NextHop":"192.168.1.1","InterfaceIndex":16,"InterfaceAlias":"Ethernet","RouteMetric":0,"InterfaceMetric":25},
+                {"DestinationPrefix":"0.0.0.0/0","NextHop":"10.99.0.1","InterfaceIndex":99,"InterfaceAlias":null,"RouteMetric":0,"InterfaceMetric":1}
+            ]
+        }"#;
+        let mock = MockCommandRunner::new();
+        mock.add_response("Get-NetRoute", CmdOutput::ok(json_with_null_alias));
+        let unchecked = Unchecked::default();
+
+        let issues = scan_routes(&mock, &unchecked).await;
+        assert!(
+            unchecked.notes().is_empty(),
+            "null InterfaceAlias must not mark routes NOT_CHECKED: {:?}",
+            unchecked.notes()
+        );
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].advice_only);
+        assert!(
+            issues[0].title.contains("Interface #99"),
+            "{}",
+            issues[0].title
+        );
     }
 }
