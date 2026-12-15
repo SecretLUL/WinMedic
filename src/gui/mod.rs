@@ -115,18 +115,32 @@ impl WinMedicRuntime {
                 return;
             };
             let mut rt = rt.borrow_mut();
-            rt.tick_logic();
-
             let minimized = window::is_minimized(win.window(), rt.hwnd);
-            let restored = rt.was_minimized && !minimized;
-            rt.was_minimized = minimized;
-
-            if !minimized || restored {
-                let WinMedicRuntime { app, ui, .. } = &mut *rt;
-                bridge::sync_to_window(&win, app, ui);
-            }
-            rt.sync_platform_state(&win);
+            rt.poll_tick_with_minimized(&win, minimized);
         });
+    }
+
+    /// Execute one poll tick with an explicit `minimized` state (used by both
+    /// the live polling timer and off-screen tests).
+    pub(crate) fn poll_tick_with_minimized(&mut self, window: &MainWindow, minimized: bool) {
+        self.tick_logic();
+
+        let restored = self.was_minimized && !minimized;
+        self.was_minimized = minimized;
+
+        // Skip 40 ms progress repaints only while iconic AND actively polling.
+        // Idle ticks (such as WinMedicHelper external scan updates) and the
+        // tick where a scan/repair/restore/update finishes still sync to
+        // Slint immediately so restored windows never display frozen busy
+        // state, miss modals, or fire callbacks with stale issue indices.
+        let skip_sync = minimized && self.is_polling_active();
+        if !skip_sync || restored {
+            let WinMedicRuntime { app, ui, .. } = self;
+            bridge::sync_to_window(window, app, ui);
+        } else {
+            self.ui.sync_pending = true;
+        }
+        self.sync_platform_state(window);
     }
 
     /// Stop and release the polling timer on shutdown so `WinMedicRuntime`
@@ -390,6 +404,195 @@ mod platform_tests {
                 Some(saved),
                 "pre-HWND sync must not consume saved geometry before monitor clamping"
             );
+        }
+    }
+
+    fn sample_gui_issue(id: &str, title: &str) -> crate::engine::issue::Issue {
+        crate::engine::issue::Issue::new(
+            id,
+            "network",
+            title,
+            "Network",
+            crate::engine::issue::Severity::Warning,
+            crate::engine::issue::RiskScore::Low,
+            "Description",
+            "Details",
+            "Fix",
+            vec!["Step".into()],
+        )
+    }
+
+    #[test]
+    fn minimized_idle_external_scan_syncs_window_immediately() {
+        use crate::app::{BackgroundEvent, ScanState};
+        use slint::Model;
+
+        let mut app = App::new();
+        app.config.advanced_mode = true;
+        app.scan.duration = Some(Duration::from_secs(5));
+        app.scan.last_timestamp = Some("2026-12-15 10:00:00".to_string());
+        app.issues = vec![
+            sample_gui_issue("old_a", "Old Finding A"),
+            sample_gui_issue("old_b", "Old Finding B"),
+        ];
+
+        let harness = crate::gui::tests::GuiHarness::new(app);
+        assert_eq!(harness.window.get_findings().items.row_count(), 2);
+
+        // Simulate WinMedicHelper writing a newer last_scan.json while minimized.
+        let mut incoming = ScanState::new(
+            85,
+            vec![sample_gui_issue("new_c", "New Finding C")],
+            Vec::new(),
+            None,
+        );
+        incoming.timestamp = "2026-12-15 10:05:00".to_string();
+        {
+            let mut rt = harness.runtime.borrow_mut();
+            rt.app
+                .bg_tx
+                .send(BackgroundEvent::ExternalScanChecked {
+                    stamp: None,
+                    state: Some(incoming),
+                })
+                .unwrap();
+            rt.poll_tick_with_minimized(&harness.window, true);
+            assert!(
+                !rt.ui.sync_pending,
+                "idle minimized tick must sync immediately"
+            );
+        }
+
+        // Slint's Findings model must already reflect `[New Finding C]` before restore.
+        let items = harness.window.get_findings().items;
+        assert_eq!(items.row_count(), 1);
+        assert_eq!(items.row_data(0).unwrap().title.as_str(), "New Finding C");
+        assert_eq!(items.row_data(0).unwrap().issue_index, 0);
+
+        // Archiving index 0 right after restore acts on `new_c`, not stale `old_a`.
+        harness.window.invoke_archive_issue(0);
+        let rt = harness.runtime.borrow();
+        assert_eq!(rt.app.scan.archived_issues.len(), 1);
+        assert_eq!(rt.app.scan.archived_issues[0].id, "new_c");
+    }
+
+    #[test]
+    fn minimized_scan_skips_busy_repaints_then_syncs_on_completion() {
+        use crate::engine::runner::ScanEvent;
+        use slint::Model;
+
+        let mut app = App::new();
+        app.config.advanced_mode = true;
+        let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(8);
+        app.scan.event_rx = Some(rx);
+        app.scan.is_scanning = true;
+        app.scan.started_at = Some(Instant::now());
+
+        let harness = crate::gui::tests::GuiHarness::new(app);
+        assert!(harness.window.get_is_busy());
+
+        // While scanning & minimized, sync is skipped and `sync_pending` is set.
+        {
+            let mut rt = harness.runtime.borrow_mut();
+            rt.poll_tick_with_minimized(&harness.window, true);
+            assert!(rt.ui.sync_pending);
+            assert!(harness.window.get_is_busy());
+        }
+
+        // Scan completes while still minimized -> finishing tick must sync immediately.
+        tx.try_send(ScanEvent::ModuleFinished {
+            module_id: "network".to_string(),
+            issues: vec![sample_gui_issue("done_1", "Completed Finding")],
+            not_checked: Vec::new(),
+        })
+        .unwrap();
+        tx.try_send(ScanEvent::ScanCompleted {
+            total_issues: 1,
+            health_score: 90,
+        })
+        .unwrap();
+        {
+            let mut rt = harness.runtime.borrow_mut();
+            rt.poll_tick_with_minimized(&harness.window, true);
+            assert!(!rt.is_polling_active());
+            assert!(
+                !rt.ui.sync_pending,
+                "finishing tick must clear sync_pending even while minimized"
+            );
+        }
+
+        assert!(
+            !harness.window.get_is_busy(),
+            "UI must not remain frozen in busy state after minimized completion"
+        );
+        let items = harness.window.get_findings().items;
+        assert_eq!(items.row_count(), 1);
+        assert_eq!(
+            items.row_data(0).unwrap().title.as_str(),
+            "Completed Finding"
+        );
+    }
+
+    #[test]
+    fn stale_issue_callbacks_are_ignored_and_resync_when_sync_pending() {
+        use slint::Model;
+
+        let mut app = App::new();
+        app.config.advanced_mode = true;
+        app.scan.duration = Some(Duration::from_secs(5));
+        app.issues = vec![
+            sample_gui_issue("old_a", "Old A"),
+            sample_gui_issue("old_b", "Old B"),
+        ];
+        let harness = crate::gui::tests::GuiHarness::new(app);
+
+        // Simulate `App::issues` changing while `ui.sync_pending` is true.
+        {
+            let mut rt = harness.runtime.borrow_mut();
+            rt.app.issues = vec![
+                sample_gui_issue("new_c", "New C"),
+                sample_gui_issue("new_d", "New D"),
+            ];
+            rt.ui.sync_pending = true;
+        }
+
+        // Stale archive click must NOT archive `new_c`; it must resync the window instead.
+        harness.window.invoke_archive_issue(0);
+        {
+            let rt = harness.runtime.borrow();
+            assert!(
+                rt.app.scan.archived_issues.is_empty(),
+                "stale archive click must not archive the wrong finding"
+            );
+            assert_eq!(rt.app.issues.len(), 2);
+            assert!(!rt.ui.sync_pending, "callback must resync and clear flag");
+        }
+        assert_eq!(
+            harness
+                .window
+                .get_findings()
+                .items
+                .row_data(0)
+                .unwrap()
+                .title
+                .as_str(),
+            "New C"
+        );
+
+        // Same protection for `on_toggle_issue` when `sync_pending` is true.
+        let initial_selected = {
+            let mut rt = harness.runtime.borrow_mut();
+            rt.ui.sync_pending = true;
+            rt.app.issues[0].is_selected
+        };
+        harness.window.invoke_toggle_issue(0, 0);
+        {
+            let rt = harness.runtime.borrow();
+            assert_eq!(
+                rt.app.issues[0].is_selected, initial_selected,
+                "stale toggle click must not flip the wrong finding"
+            );
+            assert!(!rt.ui.sync_pending);
         }
     }
 }

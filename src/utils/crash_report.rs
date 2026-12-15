@@ -316,7 +316,11 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
             let rest = &text[prefix_end..];
             // Preserve already-redacted `<user>` placeholders so repeated
             // calls stay idempotent even though `>` is a delimiter below.
-            if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("<user>") {
+            if rest
+                .as_bytes()
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<user>"))
+            {
                 out.push_str(&text[i..prefix_end + 6]);
                 i = prefix_end + 6;
                 continue;
@@ -1377,5 +1381,44 @@ mod tests {
             id.scrub(r"C:\Users\JohnSmith\AppData and C:\Users\john\AppData"),
             r"C:\Users\JohnSmith\AppData and %USERPROFILE%\AppData"
         );
+    }
+
+    #[test]
+    fn scrub_generic_user_paths_handles_multibyte_utf8_across_byte_six() {
+        // Multi-byte UTF-8 chars straddling byte index 6 (`ä` at 5..7, `á` at 5..7)
+        // must never panic on the `<user>` idempotency prefix check.
+        for (input, expected) in [
+            (r"C:\Users\Matthäus\AppData", r"C:\Users\<user>\AppData"),
+            (r"C:\Users\Nicolás\Desktop", r"C:\Users\<user>\Desktop"),
+            (
+                r"C:\Users\Matthäus.bak\AppData",
+                r"C:\Users\<user>.bak\AppData",
+            ),
+            ("C:/Users/Matthäus/file", "C:/Users/<user>/file"),
+            (
+                r#""C:\\Users\\Nicolás\\file""#,
+                r#""C:\\Users\\<user>\\file""#,
+            ),
+        ] {
+            let scrubbed = scrub_generic_user_paths(input);
+            assert_eq!(scrubbed, expected, "input: {input}");
+            assert_eq!(
+                scrub_generic_user_paths(&scrubbed),
+                expected,
+                "not idempotent: {scrubbed}"
+            );
+        }
+
+        let id = Identity {
+            profile: r"C:\Users\Matthäus".to_string(),
+            user: "Matthäus".to_string(),
+            computer: "DEV-BOX".to_string(),
+            domain: String::new(),
+        };
+        let raw = r"Active C:\Users\Matthäus\AppData and temp C:\Users\Matthäus.bak\AppData";
+        let expected = r"Active %USERPROFILE%\AppData and temp C:\Users\<user>.bak\AppData";
+        let scrubbed = id.scrub_for_sharing(raw);
+        assert_eq!(scrubbed, expected);
+        assert_eq!(id.scrub_for_sharing(&scrubbed), expected);
     }
 }
