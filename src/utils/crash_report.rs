@@ -167,26 +167,35 @@ impl Identity {
 
     /// `text` with the profile folder, the user name and the computer name
     /// replaced. A name counts only as a whole word, so that a user called
-    /// "Win" leaves "Windows" alone.
+    /// "Win" leaves "Windows" alone, and the profile path matches only on a
+    /// path boundary so `C:\Users\john` never corrupts `C:\Users\JohnSmith`
+    /// or `C:\Users\john.surname`.
     pub fn scrub(&self, text: &str) -> String {
-        let mut text = replace_ignoring_case(text, &self.profile, "%USERPROFILE%", false);
+        let mut text = replace_path_prefix_ignoring_case(text, &self.profile, "%USERPROFILE%");
         text = replace_ignoring_case(&text, &self.computer, "<computer>", true);
         replace_ignoring_case(&text, &self.user, "<user>", true)
     }
 
     /// Strict privacy redaction for sharing scan summaries and public crash
-    /// reports: applies [`Self::scrub`] plus forward-slash and escaped
-    /// double-backslash (`{:?}`) profile variants, AD `USERDOMAIN` names,
-    /// generic `<Drive>:\Users\<account>` paths, Windows domain/machine SIDs
-    /// (`S-1-5-21-...`), and embedded URL credentials/query tokens.
+    /// reports: replaces the profile path (including forward-slash and escaped
+    /// double-backslash `{:?}` variants) on path boundaries, then redacts any
+    /// other `<Drive>:\Users\<account>` paths, then scrubs computer name, AD
+    /// `USERDOMAIN`, username, Windows domain/machine SIDs (`S-1-5-21-...`),
+    /// and embedded URL credentials/query tokens.
     pub fn scrub_for_sharing(&self, text: &str) -> String {
-        let mut out = self.scrub(text);
+        let mut out = replace_path_prefix_ignoring_case(text, &self.profile, "%USERPROFILE%");
         if self.profile.contains('\\') {
             let forward = self.profile.replace('\\', "/");
-            out = replace_ignoring_case(&out, &forward, "%USERPROFILE%", false);
+            out = replace_path_prefix_ignoring_case(&out, &forward, "%USERPROFILE%");
             let escaped = self.profile.replace('\\', r"\\");
-            out = replace_ignoring_case(&out, &escaped, "%USERPROFILE%", false);
+            out = replace_path_prefix_ignoring_case(&out, &escaped, "%USERPROFILE%");
         }
+        // Scrub generic `<Drive>:\Users\<account>` paths BEFORE replacing the
+        // bare username token so another account whose name starts with our
+        // username (e.g. `C:\Users\john.surname\...` when user is `john`) is
+        // redacted as a single `<user>` segment rather than `<user>.surname`.
+        out = scrub_generic_user_paths(&out);
+        out = replace_ignoring_case(&out, &self.computer, "<computer>", true);
         let domain = self.domain.trim();
         if domain.len() >= 2
             && !domain.eq_ignore_ascii_case(&self.computer)
@@ -196,7 +205,7 @@ impl Identity {
         {
             out = replace_ignoring_case(&out, domain, "<domain>", true);
         }
-        out = scrub_generic_user_paths(&out);
+        out = replace_ignoring_case(&out, &self.user, "<user>", true);
         out = scrub_sids(&out);
         scrub_url_secrets(&out)
     }
@@ -245,16 +254,19 @@ fn match_users_prefix(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// Prose words that commonly follow a profile path in sentences without
+/// being part of a multi-word Windows username folder.
+const PROSE_STOPS: &[&str] = &[
+    "on", "in", "at", "to", "for", "from", "with", "by", "of", "and", "or", "is", "was", "are",
+    "has", "have", "when", "while", "after", "before", "still", "because", "that", "which",
+    "cannot", "could", "did", "does", "failed", "not", "uses", "using", "found", "detected",
+];
+
 /// Extract the user folder segment from `raw_seg` when no path separator
 /// immediately follows it (e.g. `ProfileImagePath=C:\Users\John Doe)` or
 /// `... still in C:\Users\John Doe.`), while avoiding swallowing prose words
 /// like `on`, `in`, `at`, `when` that follow a single-word folder name.
 fn trailing_user_segment(raw_seg: &str) -> &str {
-    const PROSE_STOPS: &[&str] = &[
-        "on", "in", "at", "to", "for", "from", "with", "by", "of", "and", "or", "is", "was", "are",
-        "has", "have", "when", "while", "after", "before", "still", "because", "that", "which",
-        "cannot", "could", "did", "does", "failed", "not", "uses", "using", "found", "detected",
-    ];
     let trimmed = raw_seg.trim_end_matches(['.', ':', '!', ' ']);
     if !trimmed.contains(char::is_whitespace) {
         return trimmed;
@@ -302,6 +314,13 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
         if let Some(prefix_end) = match_users_prefix(bytes, i) {
             // Read the account folder segment until separator or path delimiter.
             let rest = &text[prefix_end..];
+            // Preserve already-redacted `<user>` placeholders so repeated
+            // calls stay idempotent even though `>` is a delimiter below.
+            if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("<user>") {
+                out.push_str(&text[i..prefix_end + 6]);
+                i = prefix_end + 6;
+                continue;
+            }
             let seg_len = rest
                 .char_indices()
                 .find(|&(_, ch)| {
@@ -478,6 +497,107 @@ pub fn scrub_url_secrets(text: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
+    out
+}
+
+/// Whether `after` begins at a path boundary after matching a profile path
+/// such as `C:\Users\john` (so `C:\Users\john\AppData` matches while
+/// `C:\Users\JohnSmith\AppData`, `C:\Users\john.surname\file`,
+/// `C:\Users\john-admin\file`, and `C:\Users\John Doe\Desktop` do not).
+fn is_path_prefix_end_boundary(needle: &str, after: &str) -> bool {
+    if needle.ends_with(['\\', '/']) {
+        return true;
+    }
+    let Some(next) = after.chars().next() else {
+        return true;
+    };
+    if matches!(
+        next,
+        '\\' | '/'
+            | '"'
+            | '\''
+            | '`'
+            | '\n'
+            | '\r'
+            | '\t'
+            | ','
+            | ';'
+            | ':'
+            | ')'
+            | ']'
+            | '}'
+            | '>'
+    ) {
+        return true;
+    }
+    if next == '.' {
+        // Sentence-ending period (`... in C:\Users\john.`) is a boundary,
+        // whereas `C:\Users\john.surname` or `C:\Users\john.bak` continues the
+        // folder name.
+        return after[1..].chars().next().is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}' | '>')
+        });
+    }
+    if next == ' ' {
+        // Distinguish prose (`C:\Users\john on DEV-BOX`) from a multi-word
+        // folder name (`C:\Users\John Doe\Desktop` or `C:\Users\John Doe)`).
+        let after_space = after.trim_start_matches(' ');
+        if after_space.is_empty() {
+            return true;
+        }
+        let next_token = after_space
+            .split(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if next_token.contains(['\\', '/']) {
+            return false;
+        }
+        let clean = next_token
+            .trim_end_matches(['.', ':', '!', '?', ',', ';', ')', ']', '}', '>', '"', '\'']);
+        if !clean.is_empty()
+            && !PROSE_STOPS
+                .iter()
+                .any(|stop| clean.eq_ignore_ascii_case(stop))
+            && next_token.ends_with([')', ']', '}', '>', '"', '\''])
+        {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Replace every case-insensitive occurrence of profile path `needle` with
+/// `with`, requiring a start word boundary and a path boundary at the end.
+fn replace_path_prefix_ignoring_case(text: &str, needle: &str, with: &str) -> String {
+    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_lower.is_empty() {
+        return text.to_string();
+    }
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while at < chars.len() {
+        if let Some(length) = matches_at(&chars[at..], &needle_lower) {
+            let start = chars[at].0;
+            let end = chars
+                .get(at + length)
+                .map_or(text.len(), |(offset, _)| *offset);
+            let start_ok = !word(text[..start].chars().last());
+            let end_ok = is_path_prefix_end_boundary(needle, &text[end..]);
+            if start_ok && end_ok {
+                out.push_str(&text[copied..start]);
+                out.push_str(with);
+                copied = end;
+                at += length;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -1160,5 +1280,91 @@ mod tests {
         assert!(!report.title.contains("OtherPerson"), "{}", report.title);
         assert!(!report.log.contains("AnotherUser"), "{}", report.log);
         assert!(!report.log.contains("S-1-5-21-111"), "{}", report.log);
+    }
+
+    #[test]
+    fn profile_replacement_respects_path_boundaries_and_does_not_leak_other_usernames() {
+        let id = Identity {
+            profile: r"C:\Users\john".to_string(),
+            user: "john".to_string(),
+            computer: "WORKSTATION-1".to_string(),
+            domain: String::new(),
+        };
+
+        // Exact profile match is replaced cleanly.
+        assert_eq!(
+            id.scrub_for_sharing(r"C:\Users\john\AppData\Local\Temp\file.log"),
+            r"%USERPROFILE%\AppData\Local\Temp\file.log"
+        );
+        assert_eq!(
+            id.scrub_for_sharing(r"Profile is C:\Users\john."),
+            r"Profile is %USERPROFILE%."
+        );
+
+        // Other usernames sharing the `john` prefix must NOT become
+        // `%USERPROFILE%Smith` or `<user>.surname`, which previously leaked
+        // `Smith` / `.surname`.
+        for (input, expected, forbidden) in [
+            (
+                r"C:\Users\JohnSmith\AppData\Local\Temp",
+                r"C:\Users\<user>\AppData\Local\Temp",
+                "Smith",
+            ),
+            (
+                r"C:\Users\john.surname\Documents\notes.txt",
+                r"C:\Users\<user>\Documents\notes.txt",
+                "surname",
+            ),
+            (
+                r"C:\Users\john-admin\Desktop\tool.exe",
+                r"C:\Users\<user>\Desktop\tool.exe",
+                "admin",
+            ),
+            (
+                r"C:/Users/JohnSmith/AppData/file",
+                r"C:/Users/<user>/AppData/file",
+                "Smith",
+            ),
+            (
+                r#""C:\\Users\\john.surname\\file""#,
+                r#""C:\\Users\\<user>\\file""#,
+                "surname",
+            ),
+            (
+                r"C:\Users\John Doe\Desktop\x",
+                r"C:\Users\<user>\Desktop\x",
+                "Doe",
+            ),
+            (
+                r"ProfileImagePath=C:\Users\John Doe)",
+                r"ProfileImagePath=C:\Users\<user>)",
+                "Doe",
+            ),
+            (
+                r"C:\Users\john.bak\AppData",
+                r"C:\Users\<user>.bak\AppData",
+                "john",
+            ),
+        ] {
+            let scrubbed = id.scrub_for_sharing(input);
+            assert_eq!(scrubbed, expected, "input: {input}");
+            assert!(
+                !scrubbed.contains(forbidden),
+                "leaked {forbidden} in {scrubbed}"
+            );
+            // Idempotency check.
+            assert_eq!(
+                id.scrub_for_sharing(&scrubbed),
+                expected,
+                "not idempotent: {scrubbed}"
+            );
+        }
+
+        // Plain `scrub` also leaves `C:\Users\JohnSmith\AppData` intact rather
+        // than corrupting it into `%USERPROFILE%Smith\AppData`.
+        assert_eq!(
+            id.scrub(r"C:\Users\JohnSmith\AppData and C:\Users\john\AppData"),
+            r"C:\Users\JohnSmith\AppData and %USERPROFILE%\AppData"
+        );
     }
 }
