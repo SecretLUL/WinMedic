@@ -520,7 +520,6 @@ export component FindingsView inherits Rectangle {
 
     // Resizable split ratio (clamped so neither pane clips at 960x640 or 1280x820).
     private property <float> split-ratio: 0.48;
-    private property <length> drag-start-master-width: 0px;
 
     VerticalLayout {
         spacing: 8px;
@@ -984,14 +983,9 @@ export component FindingsView inherits Rectangle {
 
                 splitter-touch := TouchArea {
                     mouse-cursor: col-resize;
-                    pointer-event(ev) => {
-                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
-                            root.drag-start-master-width = split-area.master-width;
-                        }
-                    }
                     moved => {
                         if (self.pressed && split-area.width > 1px) {
-                            let target = root.drag-start-master-width + (self.mouse-x - self.pressed-x);
+                            let target = split-area.master-width + (self.mouse-x - self.pressed-x);
                             let clamped = Math.clamp(target, split-area.min-master-width, split-area.max-master-width);
                             root.split-ratio = Math.clamp(clamped / split-area.width, 0.25, 0.75);
                         }

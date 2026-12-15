@@ -3671,3 +3671,133 @@ fn slint_controls_ignore_key_repeat_for_space_and_enter() {
         "SeverityPill must toggle on non-repeated Space"
     );
 }
+
+#[test]
+fn findings_splitter_drag_tracks_pointer_without_oscillating() {
+    let mut app = fresh_app();
+    app.config.advanced_mode = true;
+    app.config.theme = ThemePreference::Light;
+    app.scan.duration = Some(Duration::from_secs(12));
+    app.issues
+        .push(issue("s1", "First finding", Severity::Warning));
+    app.issues
+        .push(issue("s2", "Second finding", Severity::Info));
+
+    let h = GuiHarness::sized(app, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+
+    // In Light mode both master and detail `Theme.card` interiors are `#ffffff`
+    // (`r == 255`), while the 12px splitter band between them (1px `#d5dfe4`
+    // border + 10px `#f3f6f8` canvas handle + 1px `#d5dfe4` border) has
+    // `r < 250`, making detection immune to RGB565 quantization.
+    let probe_y = (DEFAULT_HEIGHT - 80) as usize;
+    let find_gap_center = |pixels: &[Rgb8Pixel]| -> f32 {
+        let row = &pixels[probe_y * DEFAULT_WIDTH as usize..(probe_y + 1) * DEFAULT_WIDTH as usize];
+        let mut best_start = None;
+        let mut best_len = 0usize;
+        let mut cur_start = None;
+        for (x, &px) in row.iter().enumerate().take(1050).skip(250) {
+            if px.r < 250 {
+                if cur_start.is_none() {
+                    cur_start = Some(x);
+                }
+            } else if let Some(s) = cur_start.take() {
+                let len = x - s;
+                if (8..=18).contains(&len) && len > best_len {
+                    best_len = len;
+                    best_start = Some(s);
+                }
+            }
+        }
+        let s = best_start.expect("splitter canvas gap must be visible between panes");
+        s as f32 + (best_len as f32) / 2.0
+    };
+
+    let mut frame = vec![Rgb8Pixel::new(0, 0, 0); (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+    let render_into = |buf: &mut [Rgb8Pixel]| {
+        slint::platform::update_timers_and_animations();
+        h.sw.request_redraw();
+        let drawn = h.sw.draw_if_needed(|renderer| {
+            renderer.render(buf, DEFAULT_WIDTH as usize);
+        });
+        assert!(drawn, "SoftwareRenderer must draw the requested frame");
+    };
+
+    render_into(&mut frame);
+    let x0 = find_gap_center(&frame);
+    let drag_y = probe_y as f32;
+
+    let move_to = |x: f32| {
+        h.window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, drag_y),
+        });
+    };
+
+    move_to(x0);
+    h.window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x0, drag_y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+
+    let mut prev = x0;
+    for delta in [40.0f32, 80.0, 120.0, 140.0] {
+        move_to(x0 + delta);
+        render_into(&mut frame);
+        let next = find_gap_center(&frame);
+        assert!(
+            next > prev + 10.0,
+            "splitter must advance monotonically right at +{delta}px (prev={prev}, next={next}, x0={x0})"
+        );
+        assert!(
+            (next - (x0 + delta)).abs() <= 6.0,
+            "splitter center must track pointer without oscillating (expected ~{}, got {next})",
+            x0 + delta
+        );
+        prev = next;
+    }
+
+    // Releasing on an even move event must keep the dragged width (no snap-back).
+    h.window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(x0 + 140.0, drag_y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+    render_into(&mut frame);
+    let after_release = find_gap_center(&frame);
+    assert!(
+        (after_release - prev).abs() <= 2.0,
+        "splitter must not snap back on release (before={prev}, after={after_release})"
+    );
+
+    // Dragging back left must also move monotonically without oscillating.
+    move_to(after_release);
+    h.window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(after_release, drag_y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+    let mut left_prev = after_release;
+    for target in [x0 + 60.0, x0 - 20.0] {
+        move_to(target);
+        render_into(&mut frame);
+        let next = find_gap_center(&frame);
+        assert!(
+            next < left_prev - 10.0,
+            "splitter must move monotonically left to {target} (prev={left_prev}, next={next})"
+        );
+        assert!(
+            (next - target).abs() <= 6.0,
+            "splitter center must track leftward pointer (expected ~{target}, got {next})"
+        );
+        left_prev = next;
+    }
+    h.window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(x0 - 20.0, drag_y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+}
