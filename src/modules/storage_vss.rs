@@ -481,8 +481,10 @@ fn effective_cap_percent(
 /// Compute a safe, strictly larger target percentage for
 /// `vssadmin resize shadowstorage /maxsize=<target>%`.
 ///
-/// Returns `None` when shadow storage is already `Unbounded` or already at or
-/// above [`MAX_AUTO_RESIZE_PERCENT`].
+/// Returns `None` when shadow storage is already `Unbounded`, when neither
+/// `volume_total_bytes` nor a reported `percent` is known (refusing to guess
+/// and risk shrinking shadow storage), or when the current cap is already at
+/// or above [`MAX_AUTO_RESIZE_PERCENT`].
 pub fn recommended_resize_percent(
     max_space: ShadowMaxSpace,
     volume_total_bytes: Option<u64>,
@@ -493,15 +495,19 @@ pub fn recommended_resize_percent(
 
     // Use ceiling when computing current % from volume bytes so a 4.6% cap
     // steps up to 10% instead of risking a no-op or shrink at 5%.
+    // When `volume_total_bytes` is unavailable, `vssadmin`'s reported integer
+    // percentage is truncated (e.g. 4.6% prints as 4%), so add 1 to avoid
+    // shrinking or no-oping at a tier boundary. If `percent` is also absent,
+    // refuse to guess a percentage target.
     let current_pct = if let Some(total) = volume_total_bytes.filter(|&t| t > 0) {
         let exact = (bytes as f64 / total as f64) * 100.0;
         let ceil = exact.ceil().clamp(0.0, 100.0) as u8;
         percent.map_or(ceil, |p| p.max(ceil))
     } else {
-        percent.unwrap_or(0)
+        percent?.saturating_add(1)
     };
 
-    if current_pct < 5 {
+    let target = if current_pct < 5 {
         Some(5)
     } else if current_pct < 10 {
         Some(10)
@@ -511,7 +517,18 @@ pub fn recommended_resize_percent(
         Some(MAX_AUTO_RESIZE_PERCENT)
     } else {
         None
+    }?;
+
+    // Final invariant: when the volume size is known, never recommend a target
+    // whose byte size fails to strictly exceed the current cap.
+    if let Some(total) = volume_total_bytes.filter(|&t| t > 0) {
+        let estimated_target_bytes = ((total as u128) * (target as u128) / 100) as u64;
+        if estimated_target_bytes <= bytes {
+            return None;
+        }
     }
+
+    Some(target)
 }
 
 /// Pick the association matching `target_drive` (e.g. `"C:"`), or the single
@@ -630,7 +647,16 @@ pub fn evaluate_vss_shadow_storage(
     };
 
     let Some(target_pct) = recommended_resize_percent(info.max_space, volume_total_bytes) else {
-        // Already >= 20% capped yet volsnap Event 36 still fired: advice only.
+        // Already >= 20% capped (or percentage cannot be determined safely): advice only.
+        let skip_reason = if eff_pct.is_none() {
+            format!(
+                "{reason_sentence} The current percentage of {drive} could not be determined, so automatic percentage-based expansion is skipped to avoid shrinking shadow storage."
+            )
+        } else {
+            format!(
+                "{reason_sentence} Shadow storage is already capped at {MAX_AUTO_RESIZE_PERCENT}% or more, so automatic expansion is skipped to avoid filling the drive."
+            )
+        };
         return Some(
             Issue::new(
                 ISSUE_ID,
@@ -639,9 +665,7 @@ pub fn evaluate_vss_shadow_storage(
                 "Storage & File System",
                 severity,
                 RiskScore::High,
-                format!(
-                    "{reason_sentence} Shadow storage is already capped at {MAX_AUTO_RESIZE_PERCENT}% or more, so automatic expansion is skipped to avoid filling the drive."
-                ),
+                skip_reason,
                 technical_details,
                 format!(
                     "Review free space and shadow storage usage on {drive} manually via vssadmin"
@@ -843,13 +867,33 @@ pub async fn fix_vss_shadow_storage(
 
     let target_pct = recommended_resize_percent(before.max_space, volume_total_bytes).ok_or_else(
         || {
-            format!(
-                "VSS shadow storage on {drive} is already capped at {} ({}%), which is at or above the automatic resize limit of {MAX_AUTO_RESIZE_PERCENT}%.",
-                format_bytes(before_bytes),
-                before_pct.unwrap_or(MAX_AUTO_RESIZE_PERCENT)
-            )
+            if volume_total_bytes.filter(|&t| t > 0).is_none() && before_pct.is_none() {
+                format!(
+                    "Could not determine the current VSS shadow storage percentage on {drive} (current cap is {}, volume size unavailable and vssadmin omitted the percentage), so automatic resize was skipped to avoid shrinking shadow storage.",
+                    format_bytes(before_bytes),
+                )
+            } else {
+                let eff = effective_cap_percent(before_bytes, before_pct, volume_total_bytes)
+                    .or(before_pct)
+                    .unwrap_or(MAX_AUTO_RESIZE_PERCENT);
+                format!(
+                    "VSS shadow storage on {drive} is already capped at {} ({eff}%), which is at or above the automatic resize limit of {MAX_AUTO_RESIZE_PERCENT}%.",
+                    format_bytes(before_bytes),
+                )
+            }
         },
     )?;
+
+    if let Some(total) = volume_total_bytes.filter(|&t| t > 0) {
+        let estimated_target_bytes = ((total as u128) * (target_pct as u128) / 100) as u64;
+        if estimated_target_bytes <= before_bytes {
+            return Err(format!(
+                "Refusing to resize VSS shadow storage on {drive} to {target_pct}% ({}): target would not exceed the current limit of {}.",
+                format_bytes(estimated_target_bytes),
+                format_bytes(before_bytes),
+            ));
+        }
+    }
 
     let on_drive = before.on_drive(&drive).to_string();
     let for_arg = format!("/for={drive}");
@@ -1441,6 +1485,107 @@ Shadow Copy Storage association
                 .any(|c| c.contains("/for=C: /on=D: /maxsize=5%")),
             "must target actual /on=D: storage volume: {:?}",
             runner.executed()
+        );
+    }
+
+    #[test]
+    fn recommended_resize_percent_handles_truncated_percent_and_missing_percent_safely() {
+        // 23 GiB on 500 GiB = 4.6%, which vssadmin prints truncated as "(4%)".
+        // Both with volume size and without, target must step up to 10% (never 5%).
+        let truncated_4_pct = ShadowMaxSpace::Bounded {
+            bytes: 23 * GIB,
+            percent: Some(4),
+        };
+        assert_eq!(
+            recommended_resize_percent(truncated_4_pct, Some(500 * GIB)),
+            Some(10)
+        );
+        assert_eq!(recommended_resize_percent(truncated_4_pct, None), Some(10));
+
+        // 50 GiB with omitted "(N%)" suffix:
+        // - Without volume size, must refuse (None) instead of defaulting to 0% -> 5%.
+        // - With 500 GiB volume size (10%), steps up to 15%.
+        // - With 200 GiB volume size (25%), already >= 20% -> None.
+        let omitted_pct = ShadowMaxSpace::Bounded {
+            bytes: 50 * GIB,
+            percent: None,
+        };
+        assert_eq!(recommended_resize_percent(omitted_pct, None), None);
+        assert_eq!(
+            recommended_resize_percent(omitted_pct, Some(500 * GIB)),
+            Some(15)
+        );
+        assert_eq!(
+            recommended_resize_percent(omitted_pct, Some(200 * GIB)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_refuses_to_shrink_when_percent_and_volume_size_are_both_absent() {
+        let no_pct_output = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Used Shadow Copy Storage space: 12.00 GB
+   Allocated Shadow Copy Storage space: 15.00 GB
+   Maximum Shadow Copy Storage space: 50.00 GB
+";
+        let runner = Arc::new(MockCommandRunner::new());
+        runner.add_response("list shadowstorage", CmdOutput::ok(no_pct_output));
+
+        let err = fix_vss_shadow_storage(
+            &(runner.clone() as Arc<dyn CommandRunner>),
+            "C:",
+            None,
+            &DebugTrace::disabled(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("could not determine") || err.contains("Could not determine"),
+            "expected unknown-percentage refusal, got: {err}"
+        );
+        assert!(
+            !runner
+                .executed()
+                .iter()
+                .any(|c| c.contains("resize shadowstorage")),
+            "must never invoke vssadmin resize when volume size and percent are both unknown: {:?}",
+            runner.executed()
+        );
+    }
+
+    #[test]
+    fn evaluate_marks_unknown_percentage_as_advice_only_without_claiming_20_percent() {
+        let info = ShadowStorageInfo {
+            for_volume: "C:".to_string(),
+            for_drive: Some("C:".to_string()),
+            storage_volume: "C:".to_string(),
+            storage_drive: Some("C:".to_string()),
+            used_bytes: 12 * GIB,
+            used_percent: None,
+            allocated_bytes: 15 * GIB,
+            allocated_percent: None,
+            max_space: ShadowMaxSpace::Bounded {
+                bytes: 50 * GIB,
+                percent: None,
+            },
+        };
+        let events = crate::utils::event_xml::parse_events(VOLSNAP_36_XML_C_CONSTRUCTED);
+        let issue = evaluate_vss_shadow_storage("storage", "C:", &info, None, &events)
+            .expect("volsnap Event 36 should still surface an advice-only issue");
+        assert!(issue.advice_only);
+        assert!(
+            issue.description.contains("could not be determined"),
+            "unexpected description: {}",
+            issue.description
+        );
+        assert!(
+            !issue.description.contains("20%"),
+            "must not falsely claim >= 20% when percentage is unknown: {}",
+            issue.description
         );
     }
 }

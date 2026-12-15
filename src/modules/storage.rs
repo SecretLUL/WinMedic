@@ -1047,11 +1047,20 @@ impl DiagnosticModule for StorageModule {
 
                 let mut freed: u64 = 0;
                 let mut left: usize = 0;
+                let mut reparse_tampered = false;
                 for attempt in 0..ICON_CACHE_DELETE_ATTEMPTS {
+                    if !safe_fs::is_verified_non_reparse_dir(dir_handle.as_raw()) {
+                        reparse_tampered = true;
+                        break;
+                    }
                     let stats =
                         safe_fs::clean_matching_files_in_handle(&dir_handle, &is_icon_cache_file);
                     freed = freed.saturating_add(stats.freed_bytes);
                     left = stats.skipped_locked;
+                    if !safe_fs::is_verified_non_reparse_dir(dir_handle.as_raw()) {
+                        reparse_tampered = true;
+                        break;
+                    }
                     if left == 0 {
                         break;
                     }
@@ -1075,6 +1084,13 @@ impl DiagnosticModule for StorageModule {
                     return Err(format!(
                         "Icon cache files were processed ({} deleted), but Explorer could not be restarted: {err}",
                         format_bytes(freed)
+                    ));
+                }
+
+                if reparse_tampered {
+                    return Err(format!(
+                        "{} became a reparse point while rebuilding the icon cache, so deletion was aborted.",
+                        dir.display()
                     ));
                 }
 
@@ -1126,16 +1142,10 @@ impl DiagnosticModule for StorageModule {
                     ),
                 }
             }
-            crate::modules::storage_vss::ISSUE_ID => {
-                crate::modules::storage_vss::fix_vss_shadow_storage(
-                    &self.runner,
-                    &self.system_drive,
-                    None,
-                    &dbg,
-                )
+            crate::modules::storage_vss::ISSUE_ID => self
+                .fix_vss_shadow_storage(&dbg)
                 .await
-                .map(|repaired| repaired.message())
-            }
+                .map(|repaired| repaired.message()),
             // A SMART warning is hardware wear and advice only: only a drive
             // replacement clears it, so a repair run never asks.
             _ => Err(format!("Unknown issue ID: {}", issue_id)),
@@ -1149,13 +1159,7 @@ impl DiagnosticModule for StorageModule {
     ) -> Result<crate::modules::Repaired, String> {
         if issue_id == crate::modules::storage_vss::ISSUE_ID {
             let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
-            crate::modules::storage_vss::fix_vss_shadow_storage(
-                &self.runner,
-                &self.system_drive,
-                None,
-                &dbg,
-            )
-            .await
+            self.fix_vss_shadow_storage(&dbg).await
         } else {
             self.fix(issue_id, progress_tx)
                 .await
@@ -1165,6 +1169,30 @@ impl DiagnosticModule for StorageModule {
 }
 
 impl StorageModule {
+    /// Query the real system-drive size (matching `scan()`) and delegate to
+    /// [`crate::modules::storage_vss::fix_vss_shadow_storage`].
+    async fn fix_vss_shadow_storage(
+        &self,
+        dbg: &DebugTrace,
+    ) -> Result<crate::modules::Repaired, String> {
+        let volume_total_bytes = match self.system_drive_space(dbg).await {
+            Ok(space) => Some(space.total_bytes),
+            Err(err) => {
+                dbg.warn(format!(
+                    "System drive total size could not be read before VSS resize: {err}"
+                ))
+                .await;
+                None
+            }
+        };
+        crate::modules::storage_vss::fix_vss_shadow_storage(
+            &self.runner,
+            &self.system_drive,
+            volume_total_bytes,
+            dbg,
+        )
+        .await
+    }
     /// The data-loss events, read on their own when the storage error query
     /// stopped at its limit: below it, every one of them is among `events`
     /// already. Unread, the finding decides on `events` alone.
@@ -2280,3 +2308,171 @@ fn chkdsk_exit_meaning(code: i32) -> &'static str {
 #[cfg(test)]
 #[path = "storage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod vss_resize_regression_tests {
+    use super::*;
+    use crate::modules::Repaired;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use std::sync::Arc;
+
+    const FIVE_HUNDRED_GIB: u64 = 500 * 1024 * 1024 * 1024;
+
+    const VSS_TRUNCATED_4_PCT_BEFORE: &str = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Used Shadow Copy Storage space: 20.00 GB (4%)
+   Allocated Shadow Copy Storage space: 22.00 GB (4%)
+   Maximum Shadow Copy Storage space: 23.00 GB (4%)
+";
+
+    const VSS_RESIZED_10_PCT_AFTER: &str = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Used Shadow Copy Storage space: 20.00 GB (4%)
+   Allocated Shadow Copy Storage space: 22.00 GB (4%)
+   Maximum Shadow Copy Storage space: 50.00 GB (10%)
+";
+
+    const VSS_NO_PERCENT_50_GB: &str = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Used Shadow Copy Storage space: 12.00 GB
+   Allocated Shadow Copy Storage space: 15.00 GB
+   Maximum Shadow Copy Storage space: 50.00 GB
+";
+
+    const VSS_NO_PERCENT_75_GB_AFTER: &str = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Used Shadow Copy Storage space: 12.00 GB
+   Allocated Shadow Copy Storage space: 15.00 GB
+   Maximum Shadow Copy Storage space: 75.00 GB
+";
+
+    #[tokio::test]
+    async fn fix_and_repair_pass_volume_total_bytes_for_truncated_percentage() {
+        for via_repair in [false, true] {
+            let mock = Arc::new(MockCommandRunner::new());
+            mock.add_response(
+                "Win32_LogicalDisk",
+                CmdOutput::ok(format!("C:|200000000000|{FIVE_HUNDRED_GIB}")),
+            );
+            mock.add_response(
+                "list shadowstorage",
+                CmdOutput::ok(VSS_TRUNCATED_4_PCT_BEFORE),
+            );
+            mock.add_response(
+                "resize shadowstorage",
+                CmdOutput::ok("Successfully resized the shadow copy storage association."),
+            );
+            mock.add_response_after(
+                "resize shadowstorage",
+                "list shadowstorage",
+                CmdOutput::ok(VSS_RESIZED_10_PCT_AFTER),
+            );
+
+            let module = StorageModule::with_runner(
+                ModuleConfig::default(),
+                mock.clone() as Arc<dyn CommandRunner>,
+            )
+            .with_system_drive("C:");
+
+            if via_repair {
+                let res = module
+                    .repair(crate::modules::storage_vss::ISSUE_ID, None)
+                    .await
+                    .expect("repair should match scan and succeed");
+                assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+            } else {
+                let msg = module
+                    .fix(crate::modules::storage_vss::ISSUE_ID, None)
+                    .await
+                    .expect("fix should match scan and succeed");
+                assert!(msg.contains("verified"), "{msg}");
+            }
+
+            let cmds = mock.executed();
+            assert!(
+                cmds.iter()
+                    .any(|c| c.contains("/for=C: /on=C: /maxsize=10%")),
+                "expected /maxsize=10% matching scan() for 23 GB (4%) on 500 GiB, got: {cmds:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_with_omitted_percent_uses_volume_size_and_never_shrinks() {
+        // Case 1: Win32_LogicalDisk succeeds -> 50 GiB on 500 GiB (10%) steps up to 15% (75 GiB).
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "Win32_LogicalDisk",
+            CmdOutput::ok(format!("C:|200000000000|{FIVE_HUNDRED_GIB}")),
+        );
+        mock.add_response("list shadowstorage", CmdOutput::ok(VSS_NO_PERCENT_50_GB));
+        mock.add_response(
+            "resize shadowstorage",
+            CmdOutput::ok("Successfully resized the shadow copy storage association."),
+        );
+        mock.add_response_after(
+            "resize shadowstorage",
+            "list shadowstorage",
+            CmdOutput::ok(VSS_NO_PERCENT_75_GB_AFTER),
+        );
+
+        let module = StorageModule::with_runner(
+            ModuleConfig::default(),
+            mock.clone() as Arc<dyn CommandRunner>,
+        )
+        .with_system_drive("C:");
+
+        let res = module
+            .repair(crate::modules::storage_vss::ISSUE_ID, None)
+            .await
+            .expect("repair with known volume size should expand 50 GB -> 15%");
+        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+        assert!(
+            mock.executed()
+                .iter()
+                .any(|c| c.contains("/for=C: /on=C: /maxsize=15%")),
+            "expected /maxsize=15%, got: {:?}",
+            mock.executed()
+        );
+
+        // Case 2: Win32_LogicalDisk fails AND vssadmin omits "(N%)" -> refuse to resize.
+        let mock_fail = Arc::new(MockCommandRunner::new());
+        mock_fail.add_response("Win32_LogicalDisk", CmdOutput::failed(1, "WMI unavailable"));
+        mock_fail.add_response("list shadowstorage", CmdOutput::ok(VSS_NO_PERCENT_50_GB));
+
+        let module_fail = StorageModule::with_runner(
+            ModuleConfig::default(),
+            mock_fail.clone() as Arc<dyn CommandRunner>,
+        )
+        .with_system_drive("C:");
+
+        let err = module_fail
+            .repair(crate::modules::storage_vss::ISSUE_ID, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Could not determine"),
+            "expected refusal when both volume size and percent are absent, got: {err}"
+        );
+        assert!(
+            !mock_fail
+                .executed()
+                .iter()
+                .any(|c| c.contains("resize shadowstorage")),
+            "must never shrink VSS storage when volume size and percent are unavailable: {:?}",
+            mock_fail.executed()
+        );
+    }
+}
