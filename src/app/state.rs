@@ -147,6 +147,7 @@ pub(super) struct BeforeScan {
     pub issues: Vec<Issue>,
     pub archived_issues: Vec<Issue>,
     pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
+    pub module_progress_list: Vec<ModuleScanProgress>,
     pub not_checked: Vec<NotChecked>,
     pub health_score: u8,
     pub last_diff: Option<ScanDiff>,
@@ -1146,9 +1147,10 @@ impl App {
         keep_waiting(&mut all, &known);
         let (shown, archived) = split_archived(all, &self.config.archived_findings);
 
-        let (_, default_statuses) = Self::module_lists(&self.engine);
+        let (module_progress_list, default_statuses) = Self::module_lists(&self.engine);
         self.module_statuses =
             Self::reconcile_module_statuses(&default_statuses, &saved.module_statuses);
+        self.scan.module_progress_list = module_progress_list;
         self.scan.not_checked = std::mem::take(&mut saved.not_checked);
         self.scan.health_score = DiagnosticEngine::calculate_health_score(&shown);
         self.scan.last_diff = None;

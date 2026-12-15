@@ -58,6 +58,7 @@ impl App {
             issues: self.issues.clone(),
             archived_issues: self.scan.archived_issues.clone(),
             module_statuses: self.module_statuses.clone(),
+            module_progress_list: self.scan.module_progress_list.clone(),
             not_checked: std::mem::take(&mut self.scan.not_checked),
             health_score: self.scan.health_score,
             last_diff: self.scan.last_diff.clone(),
