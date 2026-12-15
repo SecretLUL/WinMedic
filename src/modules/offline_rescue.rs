@@ -410,31 +410,31 @@ fn drive_letter_of(path: &Path) -> Option<u8> {
     }
 }
 
-/// Resolve `path` on disk when possible so junctions, symlinks, relative paths,
-/// and device paths map to their real volume before drive comparison.
+/// Resolve `path` on disk when it already carries an explicit drive letter so
+/// junctions, symlinks, and device paths (`\\.\C:\...`) map to their real
+/// volume before drive comparison.
 ///
-/// Only walks up to non-root existing ancestors when `path` already has an
-/// explicit drive letter (so a junction ancestor like `D:\mnt -> C:\` is
-/// caught even when a child file under it does not exist, whereas a bare
-/// mapped network drive root like `Z:\` for a non-existent sentinel path is
-/// not collapsed to `\\?\UNC\...`, and an un-anchored relative path like
-/// `\Windows.old` that does not exist still has no drive letter and fails
-/// closed).
+/// Paths without an explicit drive letter (relative paths, `.`, `\`,
+/// `\Windows.old`, UNC shares, volume GUID paths) are returned as-is without
+/// consulting the ambient current working directory so
+/// [`is_on_live_system_volume`] fails closed regardless of which drive the
+/// process happens to run from.
 fn resolve_for_volume_check(path: &Path) -> PathBuf {
+    if drive_letter_of(path).is_none() {
+        return path.to_path_buf();
+    }
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    if drive_letter_of(path).is_some() {
-        let mut cur = path.parent();
-        while let Some(ancestor) = cur {
-            if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
-                break;
-            }
-            if let Ok(canon) = std::fs::canonicalize(ancestor) {
-                return canon;
-            }
-            cur = ancestor.parent();
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            break;
         }
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            return canon;
+        }
+        cur = ancestor.parent();
     }
     path.to_path_buf()
 }
@@ -1497,7 +1497,10 @@ Pfad                    \\WINDOWS\\system32\\winload.efi\r\n";
             live
         ));
 
-        // Relative, root-relative, UNC, and volume-GUID paths must fail closed.
+        // Relative, root-relative (including existing `\` and `.` regardless of
+        // CWD drive), UNC, and volume-GUID paths must fail closed.
+        assert!(is_on_live_system_volume(Path::new(r"\"), live));
+        assert!(is_on_live_system_volume(Path::new("."), live));
         assert!(is_on_live_system_volume(
             Path::new(r"\WinMedicNonExistentWindowsOld"),
             live
