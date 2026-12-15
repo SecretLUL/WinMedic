@@ -371,7 +371,7 @@ impl SystemIntegrityModule {
             isos: isos
                 .iter()
                 .map(|p| p.display().to_string())
-                .filter(|iso| !attached_before.contains(iso))
+                .filter(|iso| !attached_before.iter().any(|a| a.eq_ignore_ascii_case(iso)))
                 .collect(),
         };
         let found = match self

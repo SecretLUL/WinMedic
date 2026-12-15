@@ -139,6 +139,10 @@ pub struct UiState {
     pub prev_update_has_button: Option<bool>,
     pub prev_is_busy: Option<bool>,
     pub prev_restore_points_loading: Option<bool>,
+    /// True when a minimized poll tick skipped `sync_to_window`; cleared on the
+    /// next `sync_to_window`. While set, index-bearing UI callbacks refuse to
+    /// mutate `App` using stale view-model indices and instead resync first.
+    pub sync_pending: bool,
     pub models: UiModels,
 }
 
@@ -263,6 +267,7 @@ pub(crate) fn effective_status_message(app: &App) -> String {
 
 /// Push all relevant [`App`] and [`UiState`] fields into Slint's [`MainWindow`].
 pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
+    ui.sync_pending = false;
     if app.scan.is_scanning {
         ui.not_checked_expanded = false;
     }
@@ -685,12 +690,14 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.toggle_severity_filter(severity);
     });
     on_bg!(on_select_module_filter, |rt, _win, idx| {
-        rt.app.module_filter = usize::try_from(idx)
-            .ok()
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| rt.app.module_statuses.get(i))
-            .map(|(id, ..)| id.clone());
-        rt.app.clamp_filtered_selection();
+        if !rt.ui.sync_pending {
+            rt.app.module_filter = usize::try_from(idx)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| rt.app.module_statuses.get(i))
+                .map(|(id, ..)| id.clone());
+            rt.app.clamp_filtered_selection();
+        }
     });
     on_bg!(on_clear_filters, |rt, _win| {
         rt.app.clear_filters();
@@ -702,13 +709,16 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.deselect_all_issues();
     });
     on_bg!(on_select_row, |rt, _win, pos| {
-        if let Ok(position) = usize::try_from(pos) {
+        if !rt.ui.sync_pending
+            && let Ok(position) = usize::try_from(pos)
+        {
             rt.app.selected_filtered_index = position;
             rt.app.clamp_filtered_selection();
         }
     });
     on_bg!(on_toggle_issue, |rt, _win, pos, issue_index| {
-        if !rt.app.selection_locked()
+        if !rt.ui.sync_pending
+            && !rt.app.selection_locked()
             && let (Ok(position), Ok(idx)) = (usize::try_from(pos), usize::try_from(issue_index))
             && let Some(issue) = rt.app.issues.get_mut(idx)
             && !issue.is_fixed
@@ -721,7 +731,9 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         }
     });
     on_bg!(on_archive_issue, |rt, _win, issue_index| {
-        if let Ok(idx) = usize::try_from(issue_index) {
+        if !rt.ui.sync_pending
+            && let Ok(idx) = usize::try_from(issue_index)
+        {
             rt.app.archive_issue(idx);
         }
     });
@@ -764,13 +776,17 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.open_usage_preview();
     });
     on_bg!(on_select_backup, |rt, _win, pos| {
-        if let Ok(position) = usize::try_from(pos) {
+        if !rt.ui.sync_pending
+            && let Ok(position) = usize::try_from(pos)
+        {
             rt.app.safety.focus = SafetyFocus::Backups;
             rt.app.safety.selected_backup_index = position;
         }
     });
     on_bg!(on_restore_backup, |rt, _win| {
-        rt.app.request_rollback();
+        if !rt.ui.sync_pending {
+            rt.app.request_rollback();
+        }
     });
     on_bg!(on_refresh_restore_points, |rt, _win| {
         rt.app.refresh_restore_points();

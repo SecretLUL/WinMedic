@@ -598,3 +598,126 @@ async fn scan_reports_all_three_findings_as_advice_only_with_by_hand_steps() {
     let err = module.fix(BATTERY_WEAR_ID, None).await.unwrap_err();
     assert!(err.contains("advice-only"), "{err}");
 }
+
+#[test]
+fn spaced_normal_short_user_sleeps_do_not_corrupt_wake_loop_summary() {
+    // Case A: 3 Wake Timer (type 6) wakes with 90s sleep + 4 normal Lid (15)
+    // Modern Standby sessions with 45s sleep spaced 1 day apart.
+    let wakes_xml = format!(
+        "{}{}{}",
+        power_troubleshooter_xml("2026-10-14T01:00:00Z", "2026-10-14T01:01:30Z", 6, "", None),
+        power_troubleshooter_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:30Z", 6, "", None),
+        power_troubleshooter_xml("2026-10-14T03:00:00Z", "2026-10-14T03:01:30Z", 6, "", None),
+    );
+    let spaced_lid_xml = format!(
+        "{}{}{}{}",
+        kp_standby_pair_xml("2026-10-10T08:00:00Z", "2026-10-10T08:00:45Z", 15),
+        kp_standby_pair_xml("2026-10-11T08:00:00Z", "2026-10-11T08:00:45Z", 15),
+        kp_standby_pair_xml("2026-10-12T08:00:00Z", "2026-10-12T08:00:45Z", 15),
+        kp_standby_pair_xml("2026-10-13T08:00:00Z", "2026-10-13T08:00:45Z", 15),
+    );
+    let wakes =
+        parse_power_troubleshooter_events(&crate::utils::event_xml::parse_events(&wakes_xml));
+    let spaced_lid =
+        pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&spaced_lid_xml));
+    let issue_a = modern_standby_wake_loop_finding("power_battery", &spaced_lid, &wakes)
+        .expect("wake timer loop must still fire");
+    assert!(issue_a.title.contains("(3 "), "{}", issue_a.title);
+    assert!(
+        issue_a.description.contains("Wake Timer (type 6)"),
+        "{}",
+        issue_a.description
+    );
+    assert!(
+        !issue_a.description.contains("Lid (15)"),
+        "{}",
+        issue_a.description
+    );
+    assert!(
+        !issue_a.technical_details.contains("Lid (15)"),
+        "{}",
+        issue_a.technical_details
+    );
+    assert!(
+        !issue_a
+            .technical_details
+            .contains("Aborted/short Modern Standby sessions"),
+        "{}",
+        issue_a.technical_details
+    );
+
+    // Case B: 3 aborted PDC Signal (27) sessions with 90s sleep + 4 spaced normal
+    // Power Button (type 1) wakes with 45s sleep.
+    let standby_xml = format!(
+        "{}{}{}",
+        kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:01:30Z", 27),
+        kp_standby_pair_xml("2026-10-14T02:00:00Z", "2026-10-14T02:01:30Z", 27),
+        kp_standby_pair_xml("2026-10-14T03:00:00Z", "2026-10-14T03:01:30Z", 27),
+    );
+    let spaced_btn_xml = format!(
+        "{}{}{}{}",
+        power_troubleshooter_xml("2026-10-10T08:00:00Z", "2026-10-10T08:00:45Z", 1, "", None),
+        power_troubleshooter_xml("2026-10-11T08:00:00Z", "2026-10-11T08:00:45Z", 1, "", None),
+        power_troubleshooter_xml("2026-10-12T08:00:00Z", "2026-10-12T08:00:45Z", 1, "", None),
+        power_troubleshooter_xml("2026-10-13T08:00:00Z", "2026-10-13T08:00:45Z", 1, "", None),
+    );
+    let standby =
+        pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&standby_xml));
+    let spaced_btn =
+        parse_power_troubleshooter_events(&crate::utils::event_xml::parse_events(&spaced_btn_xml));
+    let issue_b = modern_standby_wake_loop_finding("power_battery", &standby, &spaced_btn)
+        .expect("standby loop must still fire");
+    assert!(issue_b.title.contains("(3 "), "{}", issue_b.title);
+    assert!(
+        issue_b.description.contains("PDC Signal (27)"),
+        "{}",
+        issue_b.description
+    );
+    assert!(
+        !issue_b.description.contains("Power Button"),
+        "{}",
+        issue_b.description
+    );
+    assert!(
+        !issue_b.technical_details.contains("Power Button"),
+        "{}",
+        issue_b.technical_details
+    );
+    assert!(
+        !issue_b
+            .technical_details
+            .contains("Short sleep/wake resumes"),
+        "{}",
+        issue_b.technical_details
+    );
+
+    // Case C: 1 rapid burst of 3 Input User Present (37) sessions within 10 minutes
+    // + 4 spaced normal Lid (15) sessions (45s sleep, 1 day apart).
+    let burst_plus_spaced_xml = format!(
+        "{spaced_lid_xml}{}{}{}",
+        kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:05:00Z", "2026-10-14T01:05:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:10:00Z", "2026-10-14T01:10:20Z", 37),
+    );
+    let burst_plus_spaced = pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(
+        &burst_plus_spaced_xml,
+    ));
+    let issue_c = modern_standby_wake_loop_finding("power_battery", &burst_plus_spaced, &[])
+        .expect("rapid burst must fire");
+    assert!(issue_c.title.contains("(3 "), "{}", issue_c.title);
+    assert!(
+        issue_c.description.contains("Input User Present (37)"),
+        "{}",
+        issue_c.description
+    );
+    assert!(
+        !issue_c.description.contains("Lid (15)"),
+        "{}",
+        issue_c.description
+    );
+    assert!(
+        !issue_c.technical_details.contains("Lid (15)"),
+        "{}",
+        issue_c.technical_details
+    );
+}

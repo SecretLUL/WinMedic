@@ -1384,3 +1384,117 @@ async fn the_com_scripts_parse_whatever_the_task_is_called() {
         );
     }
 }
+
+#[test]
+fn single_task_script_only_treats_not_found_as_missing_and_fails_on_other_com_errors() {
+    let task = TaskRef {
+        path: r"\Vendor\".to_string(),
+        name: "ProtectedTask".to_string(),
+    };
+    let script = ScheduledTasksModule::single_task_script(&task);
+    assert!(
+        !script.contains("catch { exit 0 }"),
+        "blanket catch {{ exit 0 }} swallows E_ACCESSDENIED and COM/RPC errors: {script}"
+    );
+    assert!(
+        script.contains("$ErrorActionPreference = 'Stop'"),
+        "{script}"
+    );
+    assert!(
+        script.contains("[System.IO.FileNotFoundException]")
+            && script.contains("[System.IO.DirectoryNotFoundException]")
+            && script.contains("-2147024894")
+            && script.contains("-2147024893"),
+        "{script}"
+    );
+    assert!(
+        script.contains("[Console]::Error.WriteLine($e.Message); exit 1"),
+        "{script}"
+    );
+}
+
+#[tokio::test]
+async fn com_access_or_rpc_errors_during_recheck_return_err_across_all_repair_paths() {
+    let failures = [
+        (
+            CmdOutput::failed(1, "Access is denied. (0x80070005)"),
+            "Access is denied. (0x80070005)",
+        ),
+        (
+            CmdOutput::with_output(
+                1,
+                "WARNING: stray stdout",
+                "The RPC server is unavailable. (0x800706BA)",
+            ),
+            "The RPC server is unavailable. (0x800706BA)",
+        ),
+    ];
+
+    for (failure, expected_detail) in failures {
+        // 1. Orphaned task path (`settled_since_the_scan`)
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "$folders.Enqueue",
+            inventory(vec![format!(r"\Vendor\|Orphan|Ready|0|0|{MISSING_EXE}")]),
+        );
+        mock.add_response("$t = $service.GetFolder", failure.clone());
+        let module = ScheduledTasksModule::with_runner(Arc::new(mock.clone()));
+        let issues = module.scan(None).await.unwrap();
+        let err = module.fix(&issues[0].id, None).await.unwrap_err();
+        assert!(
+            err.contains("The task could not be read again") && err.contains(expected_detail),
+            "{err}"
+        );
+        assert!(
+            !mock
+                .executed()
+                .iter()
+                .any(|c| c.contains("$task.Enabled ="))
+        );
+
+        // 2. Failing task path (`failing_settled_since_the_scan`)
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "$folders.Enqueue",
+            inventory(vec![format!(
+                r"\Vendor\|Flaky|Ready|2147942402|2|{}",
+                live_exe()
+            )]),
+        );
+        mock.add_response("$t = $service.GetFolder", failure.clone());
+        let module = ScheduledTasksModule::with_runner(Arc::new(mock.clone()));
+        let issues = module.scan(None).await.unwrap();
+        let err = module.fix(&issues[0].id, None).await.unwrap_err();
+        assert!(
+            err.contains("The task could not be read again") && err.contains(expected_detail),
+            "{err}"
+        );
+        assert!(
+            !mock
+                .executed()
+                .iter()
+                .any(|c| c.contains("$task.Enabled ="))
+        );
+
+        // 3. Re-enable path (`switch_back_on`)
+        let (module, mock, _dir) =
+            module_with_history("reenable_com_err", vec![secure_boot_update("Disabled")]);
+        mock.add_response_after(
+            "$folders.Enqueue",
+            "$t = $service.GetFolder",
+            failure.clone(),
+        );
+        let issues = module.scan(None).await.unwrap();
+        let err = module.fix(&issues[0].id, None).await.unwrap_err();
+        assert!(
+            err.contains("The task could not be read again") && err.contains(expected_detail),
+            "{err}"
+        );
+        assert!(
+            !mock
+                .executed()
+                .iter()
+                .any(|c| c.contains("$task.Enabled ="))
+        );
+    }
+}

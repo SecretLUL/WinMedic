@@ -390,6 +390,37 @@ impl RegBackupManager {
         self.keep(&real, name, key_path, description, now)
     }
 
+    /// Back up one already-read `REG_DWORD` value directly into an anchored
+    /// `.reg` file without invoking `reg.exe` (used when `DisableRegistryTools`
+    /// prevents `reg.exe` from running).
+    pub fn backup_dword_value(
+        &self,
+        key_path: &str,
+        value_name: &str,
+        value: u32,
+        description: &str,
+    ) -> Result<BackupRecord, String> {
+        let key_path = key_path.trim_end_matches('\\');
+        let export = registry::format_dword_reg_export(key_path, value_name, value);
+        let now = Local::now();
+        let safe_key = sanitize_filename_part(key_path, 100);
+        let safe_value = sanitize_filename_part(value_name, 40);
+        let (_folder, real) = self.open_folder_to_write()?;
+        let name = free_name(
+            &real,
+            &format!(
+                "reg_{}_{safe_key}_{safe_value}",
+                now.format("%Y%m%d_%H%M%S")
+            ),
+            "reg",
+        );
+        let file = real.join(&name);
+        if let Err(e) = write_new(&file, &export) {
+            return Err(format!("{} could not be written: {e}", file.display()));
+        }
+        self.keep(&real, name, key_path, description, now)
+    }
+
     /// `value_name` of `key_path` as `reg export` writes it, cut from an export
     /// of the key into `folder` (the backup folder, held) that is deleted
     /// again whatever happens.
@@ -1443,5 +1474,43 @@ mod security_tests {
             "backups child directory must NOT be created inside a user-owned WinMedic parent"
         );
         assert!(runner.executed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn backup_dword_value_anchors_and_restores_without_reg_export() {
+        let dir = ScopedDir::new("backup_dword_value");
+        let mgr = RegBackupManager::with_dir(dir.0.join("backups"));
+        let key = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+
+        let record = mgr
+            .backup_dword_value(
+                key,
+                "DisableRegistryTools",
+                2,
+                "Before removing DisableRegistryTools",
+            )
+            .unwrap();
+        assert_eq!(record.key_path, key);
+        assert_eq!(record.description, "Before removing DisableRegistryTools");
+
+        let bytes = std::fs::read(&record.file_path).unwrap();
+        assert_eq!(&bytes[..2], b"\xFF\xFE");
+        let text = reg_export_text(&bytes).unwrap();
+        assert!(
+            text.contains(r#""DisableRegistryTools"=dword:00000002"#),
+            "{text}"
+        );
+
+        let listed = mgr.list_backups();
+        assert_eq!(listed, vec![record.clone()]);
+
+        let runner = MockCommandRunner::new();
+        runner.add_response("reg.exe import", CmdOutput::ok(""));
+        let restored = mgr
+            .restore_key_with(&runner, &record.file_path)
+            .await
+            .unwrap();
+        assert!(restored.contains("Successfully restored"), "{restored}");
+        assert_eq!(runner.executed().len(), 1);
     }
 }
