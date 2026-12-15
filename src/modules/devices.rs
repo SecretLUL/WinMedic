@@ -10,7 +10,9 @@
 //! from the device manager itself, see [`crate::utils::pnp`].
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::modules::audio_health;
 use crate::modules::opengl_driver::{self, DriverStore};
+use crate::modules::vulkan_driver::{self, VulkanEnv};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, Repaired, send_progress};
 use crate::safety::reg_backup::default_backup_dir;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
@@ -174,6 +176,8 @@ pub struct DevicesModule {
     backup_dir: PathBuf,
     /// Where the graphics cards' driver files are.
     driver_store: DriverStore,
+    /// Where Vulkan ICD manifests and DLLs are probed.
+    vulkan_env: VulkanEnv,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
@@ -205,6 +209,7 @@ impl DevicesModule {
             backup_registry: true,
             backup_dir: default_backup_dir(),
             driver_store: DriverStore::of_this_windows(),
+            vulkan_env: VulkanEnv::for_this_pc(),
             not_checked: Default::default(),
         }
     }
@@ -238,6 +243,12 @@ impl DevicesModule {
     /// For tests: the driver store is this one.
     pub fn with_driver_store(mut self, store: DriverStore) -> Self {
         self.driver_store = store;
+        self
+    }
+
+    /// For tests: inject a synthetic Vulkan ICD filesystem environment.
+    pub fn with_vulkan_env(mut self, env: VulkanEnv) -> Self {
+        self.vulkan_env = env;
         self
     }
 
@@ -629,7 +640,7 @@ impl DiagnosticModule for DevicesModule {
     }
 
     fn description(&self) -> &'static str {
-        "Finds devices that stopped working or have no driver, the warning signs in Device Manager, and restarts them; points a graphics card's OpenGL driver entry back at its own files; clears a stuck print queue"
+        "Finds devices that stopped working or have no driver, checks OpenGL and Vulkan graphics drivers, verifies core Windows audio services, and clears a stuck print queue"
     }
 
     fn icon(&self) -> &'static str {
@@ -757,7 +768,52 @@ impl DiagnosticModule for DevicesModule {
         send_progress(
             &progress_tx,
             self.id(),
-            80,
+            70,
+            "Checking Vulkan ICD driver manifests...",
+            Some("Checking Khronos Vulkan ExplicitLayers/Drivers registry entries..."),
+        )
+        .await;
+        match vulkan_driver::findings(
+            &*self.runner,
+            &self.vulkan_env,
+            &connected,
+            self.id(),
+            self.backup_registry,
+        )
+        .await
+        {
+            Ok(found) => issues.extend(found),
+            Err(why) => {
+                self.not_checked.push(vulkan_driver::VULKAN_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    72,
+                    "Vulkan ICD drivers not checked",
+                    Some(&format!("Vulkan ICD check skipped: {why}")),
+                )
+                .await;
+            }
+        }
+
+        send_progress(
+            &progress_tx,
+            self.id(),
+            76,
+            "Checking core Windows audio services...",
+            Some("sc qc / sc query Audiosrv and AudioEndpointBuilder..."),
+        )
+        .await;
+        let audio_res = audio_health::service_findings(&*self.runner, self.id()).await;
+        issues.extend(audio_res.issues);
+        for note in audio_res.unchecked {
+            self.not_checked.push(note);
+        }
+
+        send_progress(
+            &progress_tx,
+            self.id(),
+            85,
             "Checking the print queue...",
             Some("sc qc / sc query spooler, print jobs older than an hour"),
         )
@@ -794,6 +850,16 @@ impl DiagnosticModule for DevicesModule {
                 self.backup_registry.then_some(self.backup_dir.as_path()),
             )
             .await
+        } else if issue_id.starts_with(audio_health::AUDIO_SVC_ID_PREFIX) {
+            audio_health::repair_service(&*self.runner, issue_id, self.restart_services).await
+        } else if issue_id.starts_with(vulkan_driver::ORPHAN_ID_PREFIX) {
+            vulkan_driver::repair(
+                &*self.runner,
+                &self.vulkan_env,
+                issue_id,
+                self.backup_registry.then_some(self.backup_dir.as_path()),
+            )
+            .await
         } else {
             Err(format!("Unknown device issue id: {issue_id}"))
         }
@@ -808,6 +874,17 @@ impl DiagnosticModule for DevicesModule {
             opengl_driver::repair_status(
                 &*self.runner,
                 &self.driver_store,
+                issue_id,
+                self.backup_registry.then_some(self.backup_dir.as_path()),
+            )
+            .await
+        } else if issue_id.starts_with(audio_health::AUDIO_SVC_ID_PREFIX) {
+            audio_health::repair_service_status(&*self.runner, issue_id, self.restart_services)
+                .await
+        } else if issue_id.starts_with(vulkan_driver::ORPHAN_ID_PREFIX) {
+            vulkan_driver::repair_status(
+                &*self.runner,
+                &self.vulkan_env,
                 issue_id,
                 self.backup_registry.then_some(self.backup_dir.as_path()),
             )

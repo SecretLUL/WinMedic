@@ -160,15 +160,29 @@ impl SignatureStatus {
 }
 
 /// Map the Authenticode script's marker line onto a status.
+///
+/// Rejects output containing more than one `WINMEDIC_SIG:` marker line as
+/// [`SignatureStatus::Invalid`] so an untrusted certificate whose X.509
+/// Subject embeds a newline and a forged `WINMEDIC_SIG:Valid|...` line can
+/// never spoof a valid signature.
 pub fn parse_signature_output(output: &str) -> SignatureStatus {
-    let Some(line) = output
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().strip_prefix(SIGNATURE_MARKER))
-    else {
-        return SignatureStatus::Unknown(
-            "Get-AuthenticodeSignature printed no recognisable status".to_string(),
-        );
+    let markers: Vec<&str> = output
+        .split(['\r', '\n'])
+        .filter_map(|line| line.trim().strip_prefix(SIGNATURE_MARKER))
+        .collect();
+
+    let line = match markers.as_slice() {
+        [] => {
+            return SignatureStatus::Unknown(
+                "Get-AuthenticodeSignature printed no recognisable status".to_string(),
+            );
+        }
+        [only] => *only,
+        _ => {
+            return SignatureStatus::Invalid(
+                "multiple signature markers in Authenticode output".to_string(),
+            );
+        }
     };
 
     let (status, subject) = line.split_once('|').unwrap_or((line, ""));
@@ -502,7 +516,7 @@ fn random_nonce() -> String {
 }
 
 #[cfg(windows)]
-fn open_locked_admin_dir(dir: &Path, label: &str) -> Result<fs::File, UpdateFailure> {
+fn open_locked_admin_dir(dir: &Path, label: &str) -> Result<(fs::File, PathBuf), UpdateFailure> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -527,6 +541,19 @@ fn open_locked_admin_dir(dir: &Path, label: &str) -> Result<fs::File, UpdateFail
             dir.display()
         )));
     }
+    let canonical = acl::final_path_of_file(&handle).map_err(|e| {
+        UpdateFailure::Environment(format!(
+            "could not resolve canonical path of {label} folder {}: {e}",
+            dir.display()
+        ))
+    })?;
+    if !acl::same_final_path(dir, &canonical) {
+        return Err(UpdateFailure::Verification(format!(
+            "{label} folder {} leads to {} through a link or junction",
+            dir.display(),
+            canonical.display()
+        )));
+    }
     if let Some(who) =
         acl::who_else_can_change_file(&handle, Part::Store).map_err(UpdateFailure::Environment)?
     {
@@ -535,52 +562,31 @@ fn open_locked_admin_dir(dir: &Path, label: &str) -> Result<fs::File, UpdateFail
             dir.display()
         )));
     }
-    Ok(handle)
-}
-
-#[cfg(windows)]
-fn final_path_of_handle(file: &fs::File) -> std::io::Result<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-
-    let mut buffer = vec![0u16; 512];
-    loop {
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                0,
-            )
-        } as usize;
-        match len {
-            0 => return Err(std::io::Error::last_os_error()),
-            len if len < buffer.len() => {
-                buffer.truncate(len);
-                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
-                return Ok(acl::plain(&path));
-            }
-            len => buffer.resize(len, 0),
-        }
-    }
+    Ok((handle, canonical))
 }
 
 #[cfg(windows)]
 fn ensure_admin_staging_dir() -> Result<(PathBuf, StagingGuard), UpdateFailure> {
     let program_data = crate::safety::reg_backup::program_data();
+    ensure_admin_staging_dir_at(&program_data)
+}
+
+#[cfg(windows)]
+fn ensure_admin_staging_dir_at(
+    program_data: &Path,
+) -> Result<(PathBuf, StagingGuard), UpdateFailure> {
     let parent = program_data.join("WinMedic");
     let dir = parent.join("staging");
-    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
 
-    let parent_handle = open_locked_admin_dir(&parent, "staging parent")?;
-    let dir_handle = open_locked_admin_dir(&dir, "staging")?;
-    let canonical = final_path_of_handle(&dir_handle).map_err(|e| {
-        UpdateFailure::Environment(format!(
-            "could not resolve canonical path of staging folder {}: {e}",
-            dir.display()
-        ))
-    })?;
+    // Create, pin, and verify `WinMedic` BEFORE creating `staging` so a
+    // pre-planted junction or user-owned `%ProgramData%\WinMedic` can never
+    // redirect `CreateDirectoryW` into another location.
+    acl::create_admin_only_dir(&parent).map_err(UpdateFailure::Environment)?;
+    let (parent_handle, _parent_canonical) = open_locked_admin_dir(&parent, "staging parent")?;
+
+    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
+    let (dir_handle, canonical) = open_locked_admin_dir(&dir, "staging")?;
+
     Ok((
         canonical,
         StagingGuard {
@@ -931,6 +937,22 @@ fn sha256_reader(reader: &mut impl Read) -> std::io::Result<String> {
     Ok(hex)
 }
 
+fn authenticode_script(path_str: &str) -> String {
+    // Single-quoted throughout: PowerShell interpolates nothing inside those,
+    // and the one metacharacter left is handled by `ps_single_quoted`.
+    // Strip CR/LF/NUL from Status and SignerCertificate.Subject so a crafted
+    // X.509 Distinguished Name with an embedded newline cannot forge a second
+    // `WINMEDIC_SIG:` line.
+    format!(
+        "$sig = Get-AuthenticodeSignature -LiteralPath {path}; \
+         $st = if ($sig) {{ [string]$sig.Status -replace '[\\r\\n\\0]+', ' ' }} else {{ '' }}; \
+         $sub = if ($sig -and $sig.SignerCertificate) {{ [string]$sig.SignerCertificate.Subject -replace '[\\r\\n\\0]+', ' ' }} else {{ '' }}; \
+         Write-Output ('{marker}' + $st + '|' + $sub)",
+        path = ps_single_quoted(path_str),
+        marker = SIGNATURE_MARKER,
+    )
+}
+
 /// Ask Windows what it thinks of the signature on `path`.
 pub async fn authenticode_status(
     runner: &dyn CommandRunner,
@@ -941,14 +963,7 @@ pub async fn authenticode_status(
         return SignatureStatus::Unknown("the staged path is not valid UTF-8".to_string());
     };
 
-    // Single-quoted throughout: PowerShell interpolates nothing inside those,
-    // and the one metacharacter left is handled by `ps_single_quoted`.
-    let script = format!(
-        "$sig = Get-AuthenticodeSignature -LiteralPath {path}; \
-         Write-Output ('{marker}' + $sig.Status + '|' + $sig.SignerCertificate.Subject)",
-        path = ps_single_quoted(path_str),
-        marker = SIGNATURE_MARKER,
-    );
+    let script = authenticode_script(path_str);
 
     match runner.run_powershell(&script, timeout).await {
         Ok(output) => parse_signature_output(&output.stdout),
@@ -1194,12 +1209,16 @@ fn leftovers(exe: &Path, infixes: &[&str]) -> Vec<PathBuf> {
 
 /// `<name><infix><tag>` for the running executable's own name, or for a
 /// release's name: an update that renamed the file left the replaced binary
-/// under the name it had before.
+/// under the name it had before. Matched case-insensitively to match Windows'
+/// NTFS filename semantics.
 fn is_update_leftover(candidate: &str, own_name: &str, infixes: &[&str]) -> bool {
+    let candidate_lower = candidate.to_ascii_lowercase();
+    let own_lower = own_name.to_ascii_lowercase();
     infixes.iter().any(|infix| {
-        candidate.starts_with(&format!("{own_name}{infix}"))
-            || candidate
-                .split_once(infix)
+        let infix_lower = infix.to_ascii_lowercase();
+        candidate_lower.starts_with(&format!("{own_lower}{infix_lower}"))
+            || candidate_lower
+                .split_once(&infix_lower)
                 .is_some_and(|(name, _)| is_release_file_name(name))
     })
 }
@@ -1208,6 +1227,20 @@ fn is_update_leftover(candidate: &str, own_name: &str, infixes: &[&str]) -> bool
 /// its update replaced. Five seconds is far longer than closing a window takes.
 const RETIRED_ATTEMPTS: u32 = 10;
 const RETIRED_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Canonicalize `raw_exe` (resolving WinGet links to their package directory)
+/// and clean update leftovers beside it (and beside `raw_exe` if different).
+fn clean_leftovers_resolved(raw_exe: &Path) -> (PathBuf, usize) {
+    let resolved = canonicalize_install_exe(raw_exe);
+    let mut removed = clean_leftovers(&resolved);
+    if !resolved
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&raw_exe.to_string_lossy())
+    {
+        removed += clean_leftovers(raw_exe);
+    }
+    (resolved, removed)
+}
 
 /// [`clean_leftovers`] for the running executable, plus more tries at a
 /// replaced binary that is still in use.
@@ -1222,10 +1255,10 @@ const RETIRED_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// file name, or a release's `winmedic-v<version>.exe`, plus an update infix
 /// this module writes.
 pub fn sweep_leftovers_beside_current_exe() {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(raw_exe) = std::env::current_exe() else {
         return;
     };
-    clean_leftovers(&exe);
+    let (exe, _) = clean_leftovers_resolved(&raw_exe);
     if leftovers(&exe, &[RETIRED_INFIX]).is_empty() {
         return;
     }
@@ -2683,5 +2716,179 @@ mod tests {
             "retired binary must roll back cleanly to exe"
         );
         assert!(!retired.exists(), "retired path should be restored to exe");
+    }
+
+    #[test]
+    fn newline_injected_subject_cannot_spoof_valid_signature() {
+        // Untrusted cert whose Subject CN embeds a literal LF/CRLF + forged WINMEDIC_SIG:Valid line.
+        for forged in [
+            "WINMEDIC_SIG:UnknownError|CN=Evil\nWINMEDIC_SIG:Valid|CN=Trusted",
+            "WINMEDIC_SIG:UnknownError|CN=Evil\r\nWINMEDIC_SIG:Valid|CN=Trusted",
+            "WINMEDIC_SIG:NotTrusted|CN=Attacker\nWINMEDIC_SIG:NotSigned|",
+            "WINMEDIC_SIG:HashMismatch|CN=Bad\rWINMEDIC_SIG:Valid|CN=Good",
+        ] {
+            assert!(
+                matches!(parse_signature_output(forged), SignatureStatus::Invalid(_)),
+                "forged output must fail closed as Invalid: {forged:?}"
+            );
+        }
+
+        // After the PowerShell script flattens CR/LF to spaces, the real status
+        // before the first `|` still governs the verdict.
+        assert_eq!(
+            parse_signature_output(
+                "WINMEDIC_SIG:UnknownError|CN=Evil WINMEDIC_SIG:Valid|CN=Trusted"
+            ),
+            SignatureStatus::Invalid(
+                "UnknownError, signed by CN=Evil WINMEDIC_SIG:Valid|CN=Trusted".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticode_script_strips_newlines_and_parses_cleanly() {
+        let script = authenticode_script(r"C:\ProgramData\WinMedic\staging\winmedic.new");
+        assert!(script.contains("-replace '[\\r\\n\\0]+', ' '"), "{script}");
+        assert_eq!(
+            crate::utils::cmd::powershell_parse_errors(&script).await,
+            0,
+            "{script}"
+        );
+    }
+
+    #[tokio::test]
+    async fn newline_injected_signature_blocks_install() {
+        let dir = TempDir::new("install_sig_inject");
+        fs::write(dir.path.join("winmedic.exe"), "the old build").unwrap();
+        let plan = plan_for(&dir, "siginject");
+
+        let payload = b"self-signed with newline subject";
+        serve(&plan.download.binary_url, payload);
+        let probe = dir.file("probe", "");
+        fs::write(&probe, payload).unwrap();
+        let digest = sha256_file(&probe).unwrap();
+        fs::remove_file(&probe).unwrap();
+        serve(
+            &plan.download.checksum_url,
+            format!("{}  {}\n", digest, plan.download.binary_name).as_bytes(),
+        );
+
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "powershell",
+            CmdOutput::ok("WINMEDIC_SIG:UnknownError|CN=Evil\nWINMEDIC_SIG:Valid|CN=Trusted"),
+        );
+
+        let err = install(stub_fetcher(), &mock, &plan, None)
+            .await
+            .unwrap_err();
+        assert!(err.is_verification_failure(), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path.join("winmedic.exe")).unwrap(),
+            "the old build"
+        );
+        assert_eq!(dir.names(), vec!["winmedic.exe"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_admin_staging_dir_rejects_junction_parent_before_creating_staging() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("staging_junction");
+        let fake_program_data = dir.path.join("ProgramData");
+        let victim = dir.path.join("victim");
+        fs::create_dir_all(&fake_program_data).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        let junction = fake_program_data.join("WinMedic");
+
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let err = ensure_admin_staging_dir_at(&fake_program_data)
+            .err()
+            .expect("junction at WinMedic must be rejected");
+        assert!(
+            err.reason().contains("link or junction"),
+            "{}",
+            err.reason()
+        );
+        assert!(
+            !victim.join("staging").exists(),
+            "staging directory must never be created inside junction target"
+        );
+
+        let _ = fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn is_update_leftover_matches_case_insensitively() {
+        assert!(is_update_leftover(
+            "winmedic.exe.old-v0.19.0",
+            "WinMedic.EXE",
+            &[STAGING_INFIX, RETIRED_INFIX]
+        ));
+        assert!(is_update_leftover(
+            "WINMEDIC.EXE.OLD-v0.19.0",
+            "winmedic.exe",
+            &[STAGING_INFIX, RETIRED_INFIX]
+        ));
+        assert!(is_update_leftover(
+            "WinMedic-V0.4.1.EXE.NEW-v0.5.0",
+            "winmedic.exe",
+            &[STAGING_INFIX, RETIRED_INFIX]
+        ));
+        assert!(!is_update_leftover(
+            "other.exe.old-v0.19.0",
+            "WinMedic.exe",
+            &[STAGING_INFIX, RETIRED_INFIX]
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_leftovers_resolved_sweeps_winget_package_dir_through_link() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("winget_sweep");
+        let pkg_dir = dir
+            .path
+            .join(r"WinGet\Packages\SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let pkg_exe = pkg_dir.join("winmedic.exe");
+        let retired = pkg_dir.join("winmedic.exe.old-v0.19.0");
+        fs::write(&pkg_exe, "new").unwrap();
+        fs::write(&retired, "old 16MB binary").unwrap();
+
+        let link_dir = dir.path.join(r"WinGet\Links");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&pkg_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        // Simulate launching through WinGet\Links\WinMedic.exe (different casing too).
+        let via_link = link_dir.join("WinMedic.exe");
+        let (resolved, removed) = clean_leftovers_resolved(&via_link);
+        assert!(is_winget_install(&resolved), "{}", resolved.display());
+        assert_eq!(removed, 1);
+        assert!(
+            !retired.exists(),
+            "retired .old-* binary inside WinGet Packages dir must be cleaned"
+        );
+        assert!(pkg_exe.exists(), "active binary must remain");
+
+        let _ = fs::remove_dir(&link_dir);
     }
 }

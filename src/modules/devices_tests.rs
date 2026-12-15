@@ -303,7 +303,7 @@ async fn the_policy_is_only_read_when_a_device_has_no_driver() {
     assert!(executed.iter().any(|c| c.starts_with("reg.exe")));
     assert!(none.is_empty(), "{none:?}");
     assert!(
-        !executed_none.iter().any(|c| c.starts_with("reg.exe")),
+        !executed_none.iter().any(|c| c.contains(WU_POLICY_KEY)),
         "{executed_none:?}"
     );
 }
@@ -584,6 +584,20 @@ fn disable_spooler(mock: &MockCommandRunner) {
     mock.add_response("qc spooler", CmdOutput::ok(disabled));
 }
 
+fn disable_audio_and_vulkan(mock: &MockCommandRunner) {
+    let disabled = decode_output(QC_SPOOLER).replace("2   AUTO_START", "4   DISABLED");
+    mock.add_response("qc Audiosrv", CmdOutput::ok(disabled.clone()));
+    mock.add_response("qc AudioEndpointBuilder", CmdOutput::ok(disabled));
+    mock.add_response(
+        r"Khronos\Vulkan\Drivers",
+        CmdOutput::with_output(
+            1,
+            "",
+            "ERROR: The system was unable to find the specified registry key or value.",
+        ),
+    );
+}
+
 /// A spool folder in the temp directory, removed when the test ends.
 struct Spool(TempDir);
 
@@ -680,12 +694,14 @@ async fn a_stopped_spooler_that_should_run_is_a_finding() {
 #[tokio::test]
 async fn unreadable_spooler_or_folder_is_reported_in_not_checked() {
     let mock = MockCommandRunner::new();
+    disable_audio_and_vulkan(&mock);
     let m = module(&mock);
     let _ = m.scan(None).await.unwrap();
     assert_eq!(m.not_checked(), [PRINT_QUEUE_NOT_CHECKED]);
 
     let spool = Spool::new("missing_dir");
     let mock = MockCommandRunner::new();
+    disable_audio_and_vulkan(&mock);
     mock.add_response("qc spooler", CmdOutput::ok(decode_output(QC_SPOOLER)));
     mock.add_response("query spooler", spooler_state("4  RUNNING"));
     let m = module(&mock).with_spool_dir(spool.path().join("does_not_exist"));
@@ -987,6 +1003,7 @@ async fn the_scan_finds_a_graphics_card_whose_opengl_driver_is_gone() {
     // the last scan's back.
     let in_order = pc(&[]);
     disable_spooler(&in_order);
+    disable_audio_and_vulkan(&in_order);
     let module = module(&in_order).with_driver_store(store.store());
     module.not_checked.push("From the scan before.");
     let issues = module.scan(None).await.unwrap();
@@ -1001,6 +1018,7 @@ async fn a_graphics_card_whose_key_cannot_be_read_is_not_checked() {
     let mock = MockCommandRunner::new();
     mock.set_devices(vec![card()]);
     disable_spooler(&mock);
+    disable_audio_and_vulkan(&mock);
     mock.add_response(
         format!("query {KEY}"),
         CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert"),

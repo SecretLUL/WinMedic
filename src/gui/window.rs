@@ -34,6 +34,16 @@ const MAX_DIMENSION: f32 = 16384.0;
 /// Upper/lower sanity bound for restored physical window coordinates.
 const MAX_COORD: i32 = 32768;
 
+/// Threshold at or below which a Win32 coordinate is treated as Windows'
+/// minimized/iconic sentinel (`-32000, -32000`).
+const MINIMIZED_COORD_THRESHOLD: i32 = -30000;
+
+/// Whether a physical window coordinate is within sane desktop bounds and not
+/// Windows' minimized/iconic sentinel (`-32000`).
+fn is_sane_coord(v: i32) -> bool {
+    v > MINIMIZED_COORD_THRESHOLD && (-MAX_COORD..=MAX_COORD).contains(&v)
+}
+
 /// Embedded multi-resolution Petrol/Teal Windows icon (`assets/icon.ico`).
 const EMBEDDED_ICON_ICO: &[u8] = include_bytes!("../../assets/icon.ico");
 
@@ -94,9 +104,7 @@ impl PersistedGeometry {
     pub fn is_valid(&self) -> bool {
         let sane_dim = |v: f32, least: f32| v.is_finite() && (least..=MAX_DIMENSION).contains(&v);
         let sane_pos = match (self.x, self.y) {
-            (Some(x), Some(y)) => {
-                (-MAX_COORD..=MAX_COORD).contains(&x) && (-MAX_COORD..=MAX_COORD).contains(&y)
-            }
+            (Some(x), Some(y)) => is_sane_coord(x) && is_sane_coord(y),
             (None, None) => true,
             _ => false,
         };
@@ -345,7 +353,9 @@ impl WindowLock {
             .map(|c| sanitize_scale(c.scale))
             .or(self.applied.map(|(_, _, scale)| scale))
             .unwrap_or(1.0);
-        if self.applied == Some((advanced, fits, scale)) {
+        let work_area = current.and_then(|c| c.work_area_physical);
+        let has_pending_restore = advanced && self.before_lock.is_some() && work_area.is_some();
+        if self.applied == Some((advanced, fits, scale)) && !has_pending_restore {
             return Vec::new();
         }
         let was_advanced = self.applied.map(|(mode, _, _)| mode);
@@ -366,7 +376,7 @@ impl WindowLock {
         }
 
         if advanced {
-            if was_advanced == Some(true) {
+            if was_advanced == Some(true) && !has_pending_restore {
                 return vec![WindowCommand::MinInnerSize(MIN_SIZE)];
             }
             let mut commands = vec![
@@ -374,11 +384,14 @@ impl WindowLock {
                 WindowCommand::Resizable(true),
                 WindowCommand::EnableMaximizeButton(true),
             ];
-            if let Some(before) = self.before_lock.take() {
-                let restored = match current.and_then(|c| c.work_area_physical) {
-                    Some(work_area) => before.clamped_to(work_area, scale),
-                    None => before,
-                };
+            // Wait until the monitor's physical work area is known (after the
+            // native Win32 HWND exists) before consuming `before_lock`, so
+            // saved off-screen or oversized geometry is always clamped onto the
+            // active monitor instead of being dropped during pre-HWND sync.
+            if let Some(work_area) = work_area
+                && let Some(before) = self.before_lock.take()
+            {
+                let restored = before.clamped_to(work_area, scale);
                 commands.push(WindowCommand::InnerSize((restored.width, restored.height)));
                 if let (Some(x), Some(y)) = (restored.x, restored.y) {
                     commands.push(WindowCommand::Position((x, y)));
@@ -389,8 +402,8 @@ impl WindowLock {
             }
             commands
         } else {
-            if (was_advanced == Some(true)
-                || (was_advanced.is_none() && self.before_lock.is_none()))
+            if self.before_lock.is_none()
+                && (was_advanced == Some(true) || was_advanced.is_none())
                 && let Some(persisted) = current.and_then(|c| c.to_persisted())
             {
                 self.before_lock = Some(persisted);
@@ -617,39 +630,66 @@ pub fn is_minimized(window: &slint::Window, hwnd: Option<isize>) -> bool {
     window.is_minimized()
 }
 
-/// Read the live window geometry and active monitor work area.
-pub fn current_geometry(window: &slint::Window, hwnd: Option<isize>) -> Option<Geometry> {
-    let scale = sanitize_scale(window.scale_factor());
-    let phys_size = window.size();
-    let mut inner_w = (phys_size.width as f32) / scale;
-    let mut inner_h = (phys_size.height as f32) / scale;
-    let phys_pos = window.position();
-    let mut position = Some((phys_pos.x, phys_pos.y));
-    let mut maximized = window.is_maximized();
-    let mut work_area_physical = None;
+/// Native Win32 `GetWindowPlacement` snapshot needed to recover normal bounds
+/// when a window is maximized or minimized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowPlacement {
+    normal_rect: PhysicalRect,
+    is_maximized: bool,
+    is_minimized: bool,
+}
 
-    #[cfg(windows)]
-    if let Some(hwnd) = hwnd
-        && hwnd != 0
-    {
-        work_area_physical = win32::monitor_work_area(hwnd);
-        if let Some((normal_rect, is_max)) = win32::window_placement(hwnd) {
-            maximized = is_max;
-            if is_max {
-                // Preserve the normal (un-maximized) bounds so closing while
-                // maximized restores cleanly when unmaximized later.
-                position = Some((normal_rect.left, normal_rect.top));
-                let normal_w = (normal_rect.width() as f32) / scale - WINDOW_CHROME.0;
-                let normal_h = (normal_rect.height() as f32) / scale - WINDOW_CHROME.1;
-                if normal_w >= MIN_SIZE.0 && normal_h >= MIN_SIZE.1 {
-                    inner_w = normal_w;
-                    inner_h = normal_h;
-                }
+/// Pure geometry resolver shared by [`current_geometry`] and unit tests.
+///
+/// Substitutes `rcNormalPosition` when maximized OR minimized (so closing while
+/// minimized never persists Windows' `(-32000, -32000)` sentinel), and drops or
+/// rejects sentinel coordinates when no valid placement is available.
+fn resolve_geometry(
+    phys_size: (u32, u32),
+    phys_pos: (i32, i32),
+    window_maximized: bool,
+    window_minimized: bool,
+    scale: f32,
+    work_area_physical: Option<PhysicalRect>,
+    placement: Option<WindowPlacement>,
+) -> Option<Geometry> {
+    let scale = sanitize_scale(scale);
+    let mut inner_w = (phys_size.0 as f32) / scale;
+    let mut inner_h = (phys_size.1 as f32) / scale;
+    let mut position = Some(phys_pos);
+    let mut maximized = window_maximized;
+    let mut minimized = window_minimized;
+
+    if let Some(wp) = placement {
+        maximized = wp.is_maximized;
+        minimized = wp.is_minimized;
+        if wp.is_maximized || wp.is_minimized {
+            // Preserve the normal (restored) bounds so closing while maximized
+            // or minimized restores cleanly instead of recording maximized size
+            // or Windows' iconic `(-32000, -32000)` sentinel coordinates.
+            position = (is_sane_coord(wp.normal_rect.left) && is_sane_coord(wp.normal_rect.top))
+                .then_some((wp.normal_rect.left, wp.normal_rect.top));
+            let normal_w = (wp.normal_rect.width() as f32) / scale - WINDOW_CHROME.0;
+            let normal_h = (wp.normal_rect.height() as f32) / scale - WINDOW_CHROME.1;
+            if normal_w >= 320.0 && normal_h >= 240.0 {
+                inner_w = normal_w;
+                inner_h = normal_h;
+            } else if wp.is_minimized {
+                return None;
             }
         }
+    } else if minimized {
+        // Without a Win32 WINDOWPLACEMENT, minimized window bounds/position are
+        // unreliable (e.g. Windows' `(-32000, -32000)` sentinel).
+        return None;
     }
-    #[cfg(not(windows))]
-    let _ = hwnd;
+
+    if position.is_some_and(|(x, y)| !is_sane_coord(x) || !is_sane_coord(y)) {
+        if minimized {
+            return None;
+        }
+        position = None;
+    }
 
     let monitor = work_area_physical.map(|rect| rect.logical_size(scale));
 
@@ -665,6 +705,35 @@ pub fn current_geometry(window: &slint::Window, hwnd: Option<isize>) -> Option<G
         work_area_physical,
         scale,
     })
+}
+
+/// Read the live window geometry and active monitor work area.
+pub fn current_geometry(window: &slint::Window, hwnd: Option<isize>) -> Option<Geometry> {
+    let scale = sanitize_scale(window.scale_factor());
+    let phys_size = window.size();
+    let phys_pos = window.position();
+    let mut work_area_physical = None;
+    let mut placement = None;
+
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd
+        && hwnd != 0
+    {
+        work_area_physical = win32::monitor_work_area(hwnd);
+        placement = win32::window_placement(hwnd);
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+
+    resolve_geometry(
+        (phys_size.width, phys_size.height),
+        (phys_pos.x, phys_pos.y),
+        window.is_maximized(),
+        is_minimized(window, hwnd),
+        scale,
+        work_area_physical,
+        placement,
+    )
 }
 
 /// Seam used by [`apply_commands`] so Win32 frame-flag ordering relative to
@@ -766,12 +835,13 @@ pub fn apply_commands(window: &slint::Window, hwnd: Option<isize>, commands: &[W
 
 #[cfg(windows)]
 mod win32 {
-    use super::PhysicalRect;
+    use super::{PhysicalRect, WindowPlacement};
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongW, GetWindowPlacement, IsZoomed, SW_SHOWMAXIMIZED,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
-        SetWindowPos, WINDOWPLACEMENT, WS_MAXIMIZEBOX, WS_THICKFRAME,
+        GWL_STYLE, GetWindowLongW, GetWindowPlacement, IsIconic, IsZoomed, SW_MINIMIZE,
+        SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPLACEMENT,
+        WPF_RESTORETOMAXIMIZED, WS_MAXIMIZEBOX, WS_THICKFRAME,
     };
 
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -825,26 +895,32 @@ mod win32 {
         })
     }
 
-    /// Return the window's normal (un-maximized) rect and maximized state.
-    pub(super) fn window_placement(hwnd: isize) -> Option<(PhysicalRect, bool)> {
+    /// Return the window's normal (restored) rect alongside its maximized and
+    /// minimized states.
+    pub(super) fn window_placement(hwnd: isize) -> Option<WindowPlacement> {
         let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
         wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
         let ok = unsafe { GetWindowPlacement(hwnd as HWND, &raw mut wp) };
         if ok == 0 {
             return None;
         }
-        let is_max =
-            wp.showCmd == SW_SHOWMAXIMIZED as u32 || unsafe { IsZoomed(hwnd as HWND) != 0 };
+        let is_minimized = wp.showCmd == SW_SHOWMINIMIZED as u32
+            || wp.showCmd == SW_MINIMIZE as u32
+            || unsafe { IsIconic(hwnd as HWND) != 0 };
+        let is_maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32
+            || unsafe { IsZoomed(hwnd as HWND) != 0 }
+            || (is_minimized && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
         let r = wp.rcNormalPosition;
-        Some((
-            PhysicalRect {
+        Some(WindowPlacement {
+            normal_rect: PhysicalRect {
                 left: r.left,
                 top: r.top,
                 right: r.right,
                 bottom: r.bottom,
             },
-            is_max,
-        ))
+            is_maximized,
+            is_minimized,
+        })
     }
 
     /// Toggle `WS_THICKFRAME` (resizable border) and `WS_MAXIMIZEBOX` (titlebar
@@ -1200,5 +1276,213 @@ mod tests {
                 RecordedCall::FrameFlags(Some(false), Some(false)),
             ]
         );
+    }
+
+    #[test]
+    fn persisted_geometry_rejects_minimized_sentinel_coordinates() {
+        let dir = TempDir::new("sentinel");
+        let path = dir.path.join(GEOMETRY_FILE_NAME);
+
+        for (x, y) in [(-32000, -32000), (-32000, 100), (100, -32000), (-30000, 0)] {
+            let bad = PersistedGeometry {
+                width: 1280.0,
+                height: 820.0,
+                x: Some(x),
+                y: Some(y),
+                maximized: false,
+            };
+            assert!(
+                !bad.is_valid(),
+                "sentinel coord ({x}, {y}) must be rejected"
+            );
+            assert!(bad.save_to(&path).is_err());
+
+            // Pre-existing corrupted JSON on disk must also be rejected on load.
+            std::fs::write(&path, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+            assert_eq!(PersistedGeometry::load_from(&path), None);
+        }
+
+        // Legitimate negative multi-monitor coordinates remain valid.
+        let left_monitor = PersistedGeometry {
+            width: 1280.0,
+            height: 820.0,
+            x: Some(-1920),
+            y: Some(100),
+            maximized: false,
+        };
+        assert!(left_monitor.is_valid());
+        left_monitor.save_to(&path).unwrap();
+        assert_eq!(PersistedGeometry::load_from(&path), Some(left_monitor));
+    }
+
+    #[test]
+    fn resolve_geometry_substitutes_normal_rect_when_minimized() {
+        let work_area = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Closing while minimized: winit reports (-32000, -32000), Win32
+        // GetWindowPlacement provides rcNormalPosition and WPF_RESTORETOMAXIMIZED.
+        let placement = WindowPlacement {
+            normal_rect: PhysicalRect {
+                left: 160,
+                top: 90,
+                right: 160 + 1416,
+                bottom: 90 + 900,
+            },
+            is_maximized: true,
+            is_minimized: true,
+        };
+        let geom = resolve_geometry(
+            (1280, 820),
+            (-32000, -32000),
+            false,
+            true,
+            1.0,
+            Some(work_area),
+            Some(placement),
+        )
+        .expect("minimized window with placement must resolve to normal rect");
+
+        assert_eq!(geom.position, Some((160, 90)));
+        assert_eq!(geom.size, (1400.0, 860.0));
+        assert!(geom.maximized);
+        let persisted = geom.to_persisted().expect("valid persisted geometry");
+        assert_eq!(persisted.x, Some(160));
+        assert_eq!(persisted.y, Some(90));
+        assert_eq!(persisted.width, 1400.0);
+        assert_eq!(persisted.height, 860.0);
+        assert!(persisted.maximized);
+
+        // Minimized without Win32 placement returns None rather than saving (-32000, -32000).
+        assert_eq!(
+            resolve_geometry((1280, 820), (-32000, -32000), false, true, 1.0, None, None),
+            None
+        );
+
+        // Non-minimized snapshot that still carries sentinel coordinates strips the bogus position.
+        let stripped = resolve_geometry(
+            (1280, 820),
+            (-32000, -32000),
+            false,
+            false,
+            1.0,
+            Some(work_area),
+            None,
+        )
+        .expect("valid size remains usable");
+        assert_eq!(stripped.position, None);
+    }
+
+    #[test]
+    fn window_lock_retains_saved_geometry_until_work_area_known_then_clamps() {
+        // Saved off-screen on a disconnected monitor and oversized for 1920x1040.
+        let saved = PersistedGeometry {
+            width: 2400.0,
+            height: 1400.0,
+            x: Some(3200),
+            y: Some(-400),
+            maximized: false,
+        };
+        let mut lock = WindowLock::remembering(Some(saved));
+
+        // 1. Pre-HWND call: work_area_physical is None. Must NOT consume
+        //    before_lock or emit unclamped InnerSize/Position.
+        let pre_hwnd = Some(Geometry {
+            size: MIN_SIZE,
+            position: Some((0, 0)),
+            maximized: false,
+            monitor: None,
+            work_area_physical: None,
+            scale: 1.0,
+        });
+        let first = lock.commands(true, pre_hwnd);
+        assert_eq!(lock.kept(), Some(saved));
+        assert!(
+            !first.iter().any(|c| matches!(
+                c,
+                WindowCommand::InnerSize(_)
+                    | WindowCommand::Position(_)
+                    | WindowCommand::Maximized(_)
+            )),
+            "pre-HWND commands must not emit unclamped saved geometry: {first:?}"
+        );
+
+        // 2. Post-HWND call (even without explicit invalidate): work_area_physical
+        //    is now available -> consumes before_lock and clamps strictly inside work area.
+        let work_area = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let post_hwnd = Some(Geometry {
+            size: MIN_SIZE,
+            position: Some((100, 100)),
+            maximized: false,
+            monitor: Some((1920.0, 1040.0)),
+            work_area_physical: Some(work_area),
+            scale: 1.0,
+        });
+        let second = lock.commands(true, post_hwnd);
+        assert_eq!(lock.kept(), None);
+
+        let expected = saved.clamped_to(work_area, 1.0);
+        assert!(second.contains(&WindowCommand::InnerSize((expected.width, expected.height))));
+        assert!(second.contains(&WindowCommand::Position((
+            expected.x.unwrap(),
+            expected.y.unwrap()
+        ))));
+        assert!(expected.width <= 1920.0 - WINDOW_CHROME.0);
+        assert!(expected.height <= 1040.0 - WINDOW_CHROME.1);
+        assert!(expected.x.unwrap() >= work_area.left && expected.x.unwrap() <= work_area.right);
+        assert!(expected.y.unwrap() >= work_area.top && expected.y.unwrap() <= work_area.bottom);
+
+        // 3. Subsequent identical call emits nothing.
+        assert!(lock.commands(true, post_hwnd).is_empty());
+    }
+
+    #[test]
+    fn window_lock_clamps_after_invalidate_following_pre_hwnd_sync() {
+        let saved = PersistedGeometry {
+            width: 2200.0,
+            height: 1300.0,
+            x: Some(2800),
+            y: Some(1500),
+            maximized: true,
+        };
+        let mut lock = WindowLock::remembering(Some(saved));
+
+        // Pre-HWND sync in run_native()
+        let _ = lock.commands(true, None);
+        assert_eq!(lock.kept(), Some(saved));
+
+        // attach_native_window() invalidates lock once HWND exists
+        lock.invalidate();
+        let work_area = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let post_hwnd = Some(Geometry {
+            size: MIN_SIZE,
+            position: Some((50, 50)),
+            maximized: false,
+            monitor: Some((1920.0, 1040.0)),
+            work_area_physical: Some(work_area),
+            scale: 1.0,
+        });
+        let cmds = lock.commands(true, post_hwnd);
+        assert_eq!(lock.kept(), None);
+        let expected = saved.clamped_to(work_area, 1.0);
+        assert!(cmds.contains(&WindowCommand::InnerSize((expected.width, expected.height))));
+        assert!(cmds.contains(&WindowCommand::Position((
+            expected.x.unwrap(),
+            expected.y.unwrap()
+        ))));
+        assert!(cmds.contains(&WindowCommand::Maximized(true)));
     }
 }

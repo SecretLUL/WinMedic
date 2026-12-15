@@ -13,11 +13,18 @@
 //! network, no sound, no updates — are ticked by default.
 
 mod bcd;
+pub mod bcd_hypervisor;
 mod defender;
 mod devices;
+pub mod file_assoc_logon;
+pub mod firewall;
 mod hosts;
+pub mod hvci_blockers;
+pub mod installer_lock;
+pub mod path_env;
 mod policies;
 mod profiles;
+pub mod secure_boot_ca;
 /// Why a service cannot start, down to the device, for the tweaks check.
 pub mod service_chain;
 mod services;
@@ -79,7 +86,7 @@ use services::{
 use shell_tools::{
     APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
     HKLM_SYSTEM_POLICY_KEY, HKLM_WINDOWS_SYSTEM_POLICY_KEY, IFEO_CORE_TOOLS, WINLOGON_KEY,
-    ifeo_tool_for_issue, is_winlogon_shell_missing_target,
+    disable_regedit_policy_hit, ifeo_tool_for_issue, is_winlogon_shell_missing_target,
 };
 use tls::{AUTH_ROOT_POLICY_KEY, TLS12_CLIENT_KEY};
 
@@ -113,6 +120,16 @@ pub struct TweaksModule {
     windows_root: PathBuf,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
+    /// Optional direct Win32 registry seam bypassing `reg.exe` for reading and
+    /// removing `DisableRegistryTools` (which causes `reg.exe` to refuse every
+    /// subcommand). Enabled automatically for the production runner and kept
+    /// `None` in `with_paths` unless a test installs a mock backend.
+    direct_reg: Option<Arc<dyn registry::DirectRegistry>>,
+}
+
+struct PolicyScanOutcome {
+    hits: Vec<PolicyHit>,
+    error: Option<String>,
 }
 
 // What the window says after a scan that gave a part of this check up
@@ -148,14 +165,20 @@ impl TweaksModule {
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
         let root = crate::utils::cmd::windows_root();
-        Self::with_paths(
+        let has_real_registry = runner.registry_string_values("").is_some();
+        let module = Self::with_paths(
             config,
             runner,
             root.join(r"System32\drivers\etc\hosts"),
             root.join(r"System32\GroupPolicy\Machine\Registry.pol"),
             RegBackupManager::new().backup_dir().to_path_buf(),
         )
-        .with_user_policy_path(root.join(r"System32\GroupPolicy\User\Registry.pol"))
+        .with_user_policy_path(root.join(r"System32\GroupPolicy\User\Registry.pol"));
+        if has_real_registry {
+            module.with_direct_registry(Arc::new(registry::Win32DirectRegistry))
+        } else {
+            module
+        }
     }
 
     /// For tests: a hosts file, a local policy file and a backup directory
@@ -181,7 +204,15 @@ impl TweaksModule {
             cpu_count: real_cpu_count(),
             windows_root: crate::utils::cmd::windows_root(),
             not_checked: Default::default(),
+            direct_reg: None,
         }
+    }
+
+    /// For tests (and production wiring): direct Win32 registry backend used
+    /// for `DisableRegistryTools` so checks and repairs bypass `reg.exe`.
+    pub fn with_direct_registry(mut self, direct_reg: Arc<dyn registry::DirectRegistry>) -> Self {
+        self.direct_reg = Some(direct_reg);
+        self
     }
 
     /// For tests: override the local user Group Policy `User\Registry.pol` path.
@@ -294,7 +325,31 @@ impl TweaksModule {
         parse_entra_joined(&out.stdout)
     }
 
-    async fn current_policy_hits(&self) -> Result<Vec<PolicyHit>, String> {
+    /// Read active `DisableRegistryTools` values directly via Win32 (`winreg`),
+    /// bypassing `reg.exe`. Returns `None` when no direct registry backend is
+    /// configured (i.e. `MockCommandRunner` tests without `with_direct_registry`).
+    async fn read_disable_regedit_direct(
+        &self,
+    ) -> Option<Result<Vec<(&'static str, u32)>, String>> {
+        let reg = self.direct_reg.clone()?;
+        let res = tokio::task::spawn_blocking(move || {
+            let mut active = Vec::new();
+            for key in [HKCU_SYSTEM_POLICY_KEY, HKLM_SYSTEM_POLICY_KEY] {
+                if let Some(val) = reg.read_dword(key, "DisableRegistryTools")?
+                    && val != 0
+                {
+                    active.push((key, val));
+                }
+            }
+            Ok(active)
+        })
+        .await
+        .map_err(|e| format!("Direct registry read task failed: {e}"))
+        .and_then(|inner| inner);
+        Some(res)
+    }
+
+    async fn query_reg_policy_hits(&self) -> Result<Vec<PolicyHit>, String> {
         let wu = registry::query(&*self.runner, WU_POLICY_KEY, true)
             .await?
             .unwrap_or_default();
@@ -346,6 +401,49 @@ impl TweaksModule {
         Ok(hits)
     }
 
+    async fn scan_policy_hits(&self) -> PolicyScanOutcome {
+        let mut hits = Vec::new();
+        let mut error = None;
+
+        // Check `DisableRegistryTools` directly via Win32 first so that when
+        // it blocks `reg.exe`, WinMedic still surfaces `tweak_policy_disable_regedit`
+        // for one-click repair instead of silently failing the entire policy scan.
+        let direct_checked = if let Some(direct_res) = self.read_disable_regedit_direct().await {
+            match direct_res {
+                Ok(active) => {
+                    let keys: Vec<&'static str> = active.into_iter().map(|(k, _)| k).collect();
+                    if let Some(hit) = disable_regedit_policy_hit(&keys) {
+                        hits.push(hit);
+                    }
+                }
+                Err(e) => {
+                    error = Some(e);
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        match self.query_reg_policy_hits().await {
+            Ok(reg_hits) => {
+                for hit in reg_hits {
+                    if direct_checked && hit.id == POLICY_DISABLE_REGEDIT_ID {
+                        continue;
+                    }
+                    hits.push(hit);
+                }
+            }
+            Err(e) => {
+                if error.is_none() {
+                    error = Some(e);
+                }
+            }
+        }
+
+        PolicyScanOutcome { hits, error }
+    }
+
     /// Whether a `(key, value)` pair is actively set in the local Group Policy
     /// `Machine\Registry.pol` (for `HKLM`) or `User\Registry.pol` (for `HKCU`)
     /// file, which re-applies policies on the next policy refresh however often
@@ -394,9 +492,107 @@ impl TweaksModule {
         None
     }
 
+    /// Unlock `DisableRegistryTools` directly via Win32 (`winreg`), bypassing
+    /// `reg.exe` (which refuses both `reg export` and `reg delete` while
+    /// `DisableRegistryTools` is active).
+    async fn fix_disable_regedit_direct(
+        &self,
+        reg: Arc<dyn registry::DirectRegistry>,
+    ) -> Result<String, String> {
+        let active = self
+            .read_disable_regedit_direct()
+            .await
+            .transpose()?
+            .unwrap_or_default();
+        if active.is_empty() {
+            return Err("The policy is no longer set - nothing to change.".to_string());
+        }
+
+        let values: Vec<(&'static str, &'static str)> = active
+            .iter()
+            .map(|&(key, _)| (key, "DisableRegistryTools"))
+            .collect();
+        if let Some(name) = self.first_local_policy_value(&values).await {
+            return Err(format!(
+                "'{name}' is set in the local Group Policy, which would put it back at the next policy refresh. Nothing was changed; change the setting in gpedit.msc instead."
+            ));
+        }
+
+        if self.config.auto_backup_registry {
+            let backup_dir = self.backup_dir.clone();
+            let to_backup = active.clone();
+            let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+            tokio::task::spawn_blocking(move || {
+                let backup = RegBackupManager::with_dir(backup_dir);
+                for (key, val) in to_backup {
+                    let hive = if key.starts_with("HKCU") {
+                        "HKCU"
+                    } else {
+                        "HKLM"
+                    };
+                    let bytes =
+                        registry::format_dword_reg_export(key, "DisableRegistryTools", val);
+                    let file_name = format!("reg_{stamp}_{hive}_DisableRegistryTools.reg");
+                    backup.save_copy(&file_name, &bytes).map_err(|e| {
+                        format!(
+                            "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
+                        )
+                    })?;
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| format!("Aborted: registry backup task failed ({e}). Nothing was changed."))??;
+        }
+
+        let keys_to_delete: Vec<&'static str> = active.iter().map(|&(key, _)| key).collect();
+        tokio::task::spawn_blocking(move || {
+            for key in keys_to_delete {
+                reg.delete_value(key, "DisableRegistryTools")
+                    .map_err(|e| format!("Could not delete {key}\\DisableRegistryTools: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("Registry delete task failed: {e}"))??;
+
+        let remaining = self
+            .read_disable_regedit_direct()
+            .await
+            .transpose()?
+            .unwrap_or_default();
+        if !remaining.is_empty() {
+            return Err(
+                "The values were deleted but the policy is still in effect - something re-applies it."
+                    .to_string(),
+            );
+        }
+
+        Ok(format!(
+            "Removed {} policy value(s): {}.{}",
+            values.len(),
+            values
+                .iter()
+                .map(|(_, name)| *name)
+                .collect::<Vec<_>>()
+                .join(", "),
+            if self.config.auto_backup_registry {
+                " A registry backup was taken first."
+            } else {
+                ""
+            }
+        ))
+    }
+
     async fn fix_policy(&self, issue_id: &str) -> Result<String, String> {
+        if issue_id == POLICY_DISABLE_REGEDIT_ID
+            && let Some(reg) = self.direct_reg.clone()
+        {
+            return self.fix_disable_regedit_direct(reg).await;
+        }
+
         let hit = self
-            .current_policy_hits()
+            .query_reg_policy_hits()
             .await?
             .into_iter()
             .find(|hit| hit.id == issue_id)
@@ -447,7 +643,7 @@ impl TweaksModule {
         }
 
         if self
-            .current_policy_hits()
+            .query_reg_policy_hits()
             .await?
             .iter()
             .any(|still| still.id == issue_id)
@@ -1263,23 +1459,6 @@ impl TweaksModule {
         issue
     }
 
-    async fn bitlocker_system_volume_protected(&self, drive: &str) -> Option<bool> {
-        let script = format!(
-            "try {{ $v = Get-CimInstance -Namespace root/CIMV2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter \"DriveLetter='{}'\" -ErrorAction Stop; if ($null -eq $v) {{ 'OFF' }} elseif ([int]$v.ProtectionStatus -eq 1) {{ 'PROTECTED' }} else {{ 'OFF' }} }} catch {{ 'UNKNOWN' }}",
-            drive
-        );
-        let out = self
-            .runner
-            .query_powershell(&script, Duration::from_secs(15))
-            .await
-            .ok()?;
-        match out.stdout.trim() {
-            "PROTECTED" => Some(true),
-            "OFF" => Some(false),
-            _ => None,
-        }
-    }
-
     async fn fix_bcd(&self, issue_id: &str) -> Result<String, String> {
         let element = bcd_element_for_issue(issue_id)
             .ok_or_else(|| format!("Unknown BCD issue id: {issue_id}"))?;
@@ -1324,41 +1503,12 @@ impl TweaksModule {
         // reboot if active so the user is not locked into BitLocker Recovery.
         let mut bitlocker_note = String::new();
         if matches!(issue_id, BCD_TEST_SIGNING_ID | BCD_NO_INTEGRITY_CHECKS_ID) {
-            let sys_drive = self
-                .windows_root
-                .to_string_lossy()
-                .get(..2)
-                .filter(|d| d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':')
-                .unwrap_or("C:")
-                .to_ascii_uppercase();
-            match self.bitlocker_system_volume_protected(&sys_drive).await {
-                Some(true) => {
-                    let suspend = self
-                        .runner
-                        .run(
-                            "manage-bde.exe",
-                            &["-protectors", "-disable", &sys_drive, "-rc", "1"],
-                            Duration::from_secs(15),
-                        )
-                        .await?;
-                    if !suspend.success {
-                        return Err(format!(
-                            "Aborted: BitLocker protection is active on {sys_drive} and could not be suspended for one reboot (exit code {:?}): {}. Suspend BitLocker or have your 48-digit recovery key ready before removing '{element}'. Nothing was changed.",
-                            suspend.exit_code,
-                            [suspend.stderr.trim(), suspend.stdout.trim()]
-                                .join(" ")
-                                .trim()
-                        ));
-                    }
-                    bitlocker_note = format!(
-                        " BitLocker protection on {sys_drive} was suspended for one reboot."
-                    );
-                }
-                Some(false) => {}
-                None => {
-                    bitlocker_note = " Note: BitLocker status could not be verified — if BitLocker or Device Encryption is active, keep your 48-digit recovery key handy before restarting.".to_string();
-                }
-            }
+            bitlocker_note = suspend_bitlocker_for_bcd_change(
+                &*self.runner,
+                &self.windows_root,
+                &format!("removing '{element}'"),
+            )
+            .await?;
         }
 
         let out = self
@@ -1865,6 +2015,85 @@ impl TweaksModule {
     }
 }
 
+/// Extract the uppercase drive letter (`"C:"`) from `windows_root`, defaulting
+/// to `"C:"`.
+pub(crate) fn system_drive_letter(windows_root: &std::path::Path) -> String {
+    windows_root
+        .to_string_lossy()
+        .get(..2)
+        .filter(|d| d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':')
+        .unwrap_or("C:")
+        .to_ascii_uppercase()
+}
+
+/// Query whether BitLocker / Device Encryption protection is currently active
+/// (`ProtectionStatus == 1`) on `drive` (e.g. `"C:"`).
+pub(crate) async fn bitlocker_system_volume_protected(
+    runner: &dyn CommandRunner,
+    drive: &str,
+) -> Option<bool> {
+    let script = format!(
+        "try {{ $v = Get-CimInstance -Namespace root/CIMV2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter \"DriveLetter='{}'\" -ErrorAction Stop; if ($null -eq $v) {{ 'OFF' }} elseif ([int]$v.ProtectionStatus -eq 1) {{ 'PROTECTED' }} else {{ 'OFF' }} }} catch {{ 'UNKNOWN' }}",
+        drive
+    );
+    let out = runner
+        .query_powershell(&script, Duration::from_secs(15))
+        .await
+        .ok()?;
+    match out.stdout.trim() {
+        "PROTECTED" => Some(true),
+        "OFF" => Some(false),
+        _ => None,
+    }
+}
+
+/// Suspend BitLocker protection for one reboot before modifying a PCR 11
+/// BCD boot setting (`testsigning`, `nointegritychecks`, `hypervisorlaunchtype`).
+///
+/// Returns an informational suffix for the repair result message when safe to
+/// proceed, or `Err(...)` aborting the change when BitLocker is confirmed
+/// active and `manage-bde` fails to suspend protectors.
+pub(crate) async fn suspend_bitlocker_for_bcd_change(
+    runner: &dyn CommandRunner,
+    windows_root: &std::path::Path,
+    action_description: &str,
+) -> Result<String, String> {
+    let sys_drive = system_drive_letter(windows_root);
+    match bitlocker_system_volume_protected(runner, &sys_drive).await {
+        Some(true) => {
+            let suspend = runner
+                .run(
+                    "manage-bde.exe",
+                    &["-protectors", "-disable", &sys_drive, "-rc", "1"],
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Aborted: BitLocker protection is active on {sys_drive} and could not be suspended for one reboot ({e}). Suspend BitLocker or have your 48-digit recovery key ready before {action_description}. Nothing was changed."
+                    )
+                })?;
+            if !suspend.success {
+                return Err(format!(
+                    "Aborted: BitLocker protection is active on {sys_drive} and could not be suspended for one reboot (exit code {:?}): {}. Suspend BitLocker or have your 48-digit recovery key ready before {action_description}. Nothing was changed.",
+                    suspend.exit_code,
+                    [suspend.stderr.trim(), suspend.stdout.trim()]
+                        .join(" ")
+                        .trim()
+                ));
+            }
+            Ok(format!(
+                " BitLocker protection on {sys_drive} was suspended for one reboot."
+            ))
+        }
+        Some(false) => Ok(String::new()),
+        None => Ok(
+            " Note: BitLocker status could not be verified — if BitLocker or Device Encryption is active, keep your 48-digit recovery key handy before restarting."
+                .to_string(),
+        ),
+    }
+}
+
 fn fix_hosts_blocking(
     hosts_path: &std::path::Path,
     backup_dir: &std::path::Path,
@@ -2166,148 +2395,143 @@ impl DiagnosticModule for TweaksModule {
             )
             .await;
         } else {
-            match self.current_policy_hits().await {
-                Ok(hits) => {
-                    for hit in hits {
-                        // Defender switched off by policy is only a fault
-                        // while nothing else protects the PC.
-                        // Set when Windows Security did not list the
-                        // antivirus products: Defender is off, and whether
-                        // anything else protects the PC is not known.
-                        let mut antivirus_unknown = false;
-                        if hit.id == DEFENDER_OFF {
-                            match self.defender_status().await {
-                                // Neither query answered (WMI or the Security
-                                // Center service is down). That read as
-                                // "protection off, no other antivirus" and
-                                // raised "this PC is unprotected" with
-                                // Defender or another product running.
-                                Some(status)
-                                    if status.realtime_failed && status.antivirus_failed =>
-                                {
-                                    self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
-                                    send_progress(
-                                        &progress_tx,
-                                        self.id(),
-                                        70,
-                                        "Defender policy not judged",
-                                        Some("A policy switches Defender off, but neither Defender nor Windows Security answered, so whether this PC is protected is not known."),
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                                Some(status)
-                                    if !status.realtime_on && status.other_antivirus.is_empty() =>
-                                {
-                                    antivirus_unknown = status.antivirus_failed;
-                                }
-                                Some(status) => {
-                                    let why = if status.realtime_on {
-                                        "its real-time protection runs anyway".to_string()
-                                    } else {
-                                        format!(
-                                            "{} protects this PC",
-                                            status.other_antivirus.join(", ")
-                                        )
-                                    };
-                                    send_progress(
-                                        &progress_tx,
-                                        self.id(),
-                                        70,
-                                        "Defender policy left alone",
-                                        Some(&format!(
-                                            "A policy switches Defender off, but {why}."
-                                        )),
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                                None => {
-                                    self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
-                                    send_progress(
-                                        &progress_tx,
-                                        self.id(),
-                                        70,
-                                        "Defender policy not judged",
-                                        Some("A policy switches Defender off, but the Defender status check could not be run."),
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                            }
-                        }
-                        let evidence = hit
-                            .values
-                            .iter()
-                            .map(|(key, name)| format!("{key}\\{name}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let (severity, description) = if antivirus_unknown {
-                            (
-                                Severity::Warning,
-                                "A policy switches Microsoft Defender's protection off. Windows Security did not answer, so whether another antivirus protects this PC is not known. Debloat tools set this policy.",
+            let outcome = self.scan_policy_hits().await;
+            for hit in outcome.hits {
+                // Defender switched off by policy is only a fault
+                // while nothing else protects the PC.
+                // Set when Windows Security did not list the
+                // antivirus products: Defender is off, and whether
+                // anything else protects the PC is not known.
+                let mut antivirus_unknown = false;
+                if hit.id == DEFENDER_OFF {
+                    match self.defender_status().await {
+                        // Neither query answered (WMI or the Security
+                        // Center service is down). That read as
+                        // "protection off, no other antivirus" and
+                        // raised "this PC is unprotected" with
+                        // Defender or another product running.
+                        Some(status) if status.realtime_failed && status.antivirus_failed => {
+                            self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
+                            send_progress(
+                                &progress_tx,
+                                self.id(),
+                                70,
+                                "Defender policy not judged",
+                                Some("A policy switches Defender off, but neither Defender nor Windows Security answered, so whether this PC is protected is not known."),
                             )
-                        } else {
-                            (hit.severity, hit.description)
-                        };
-                        let mut steps = Vec::new();
-                        if self.config.auto_backup_registry {
-                            let mut keys: Vec<&str> =
-                                hit.values.iter().map(|(key, _)| *key).collect();
-                            keys.sort_unstable();
-                            keys.dedup();
-                            for key in keys {
-                                steps.push(format!("Back up {key} to the registry backups"));
-                            }
+                            .await;
+                            continue;
                         }
-                        steps.extend(
-                            hit.values
-                                .iter()
-                                .map(|(key, name)| format!("reg delete \"{key}\" /v {name} /f")),
-                        );
-                        if hit.id == DEFENDER_OFF {
-                            steps.push(format!("gpupdate {}", POLICY_REFRESH_ARGS.join(" ")));
-                            steps.push(
-                                "Check that Defender's real-time protection is on".to_string(),
-                            );
+                        Some(status)
+                            if !status.realtime_on && status.other_antivirus.is_empty() =>
+                        {
+                            antivirus_unknown = status.antivirus_failed;
                         }
-                        let recommended_fix = if self.config.auto_backup_registry {
-                            "Remove the policy values after a registry backup"
-                        } else {
-                            "Remove the policy values"
-                        };
-                        let mut issue = Issue::new(
-                            hit.id,
-                            self.id(),
-                            hit.title,
-                            "Tweaks & Policies",
-                            severity,
-                            RiskScore::Medium,
-                            format!(
-                                "{description} If this PC belongs to an organisation, ask its IT before changing it."
-                            ),
-                            evidence,
-                            recommended_fix,
-                            steps,
-                        );
-                        if let Some(benefit) = policy_benefit(hit.id) {
-                            issue = issue.with_benefit(benefit);
+                        Some(status) => {
+                            let why = if status.realtime_on {
+                                "its real-time protection runs anyway".to_string()
+                            } else {
+                                format!("{} protects this PC", status.other_antivirus.join(", "))
+                            };
+                            send_progress(
+                                &progress_tx,
+                                self.id(),
+                                70,
+                                "Defender policy left alone",
+                                Some(&format!("A policy switches Defender off, but {why}.")),
+                            )
+                            .await;
+                            continue;
                         }
-                        issue.is_selected = false;
-                        issues.push(issue);
+                        None => {
+                            self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
+                            send_progress(
+                                &progress_tx,
+                                self.id(),
+                                70,
+                                "Defender policy not judged",
+                                Some("A policy switches Defender off, but the Defender status check could not be run."),
+                            )
+                            .await;
+                            continue;
+                        }
                     }
                 }
-                Err(e) => {
-                    self.not_checked.push(POLICIES_NOT_CHECKED);
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        70,
-                        "Policies not checked",
-                        Some(&e),
+                let evidence = hit
+                    .values
+                    .iter()
+                    .map(|(key, name)| format!("{key}\\{name}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (severity, description) = if antivirus_unknown {
+                    (
+                        Severity::Warning,
+                        "A policy switches Microsoft Defender's protection off. Windows Security did not answer, so whether another antivirus protects this PC is not known. Debloat tools set this policy.",
                     )
-                    .await;
+                } else {
+                    (hit.severity, hit.description)
+                };
+                let mut steps = Vec::new();
+                if self.config.auto_backup_registry {
+                    let mut keys: Vec<&str> = hit.values.iter().map(|(key, _)| *key).collect();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    for key in keys {
+                        steps.push(format!("Back up {key} to the registry backups"));
+                    }
                 }
+                if hit.id == POLICY_DISABLE_REGEDIT_ID {
+                    steps.extend(hit.values.iter().map(|(key, name)| {
+                        format!(
+                            "Delete {key}\\{name} via the Windows Registry API (bypasses reg.exe lock)"
+                        )
+                    }));
+                } else {
+                    steps.extend(
+                        hit.values
+                            .iter()
+                            .map(|(key, name)| format!("reg delete \"{key}\" /v {name} /f")),
+                    );
+                }
+                if hit.id == DEFENDER_OFF {
+                    steps.push(format!("gpupdate {}", POLICY_REFRESH_ARGS.join(" ")));
+                    steps.push("Check that Defender's real-time protection is on".to_string());
+                }
+                let recommended_fix = if self.config.auto_backup_registry {
+                    "Remove the policy values after a registry backup"
+                } else {
+                    "Remove the policy values"
+                };
+                let mut issue = Issue::new(
+                    hit.id,
+                    self.id(),
+                    hit.title,
+                    "Tweaks & Policies",
+                    severity,
+                    RiskScore::Medium,
+                    format!(
+                        "{description} If this PC belongs to an organisation, ask its IT before changing it."
+                    ),
+                    evidence,
+                    recommended_fix,
+                    steps,
+                );
+                if let Some(benefit) = policy_benefit(hit.id) {
+                    issue = issue.with_benefit(benefit);
+                }
+                issue.is_selected = false;
+                issues.push(issue);
+            }
+            if let Some(e) = outcome.error {
+                self.not_checked.push(POLICIES_NOT_CHECKED);
+                send_progress(
+                    &progress_tx,
+                    self.id(),
+                    70,
+                    "Policies not checked",
+                    Some(&e),
+                )
+                .await;
             }
         }
 
@@ -2486,11 +2710,63 @@ impl DiagnosticModule for TweaksModule {
             }
         }
 
-        // 9. hosts
+        // 9. Windows traps & core environment (MSI lock, System PATH, file assoc/Winlogon/AppInit, Hypervisor BCD)
         send_progress(
             &progress_tx,
             self.id(),
-            94,
+            92,
+            "Checking Windows installer lock, System PATH, file associations, and hypervisor BCD...",
+            Some("Checking Installer\\InProgress, System Path, .lnk/exefile/Userinit/AppInit_DLLs, and hypervisorlaunchtype"),
+        )
+        .await;
+        issues.extend(installer_lock::scan(&*self.runner, &self.config, &self.not_checked).await);
+        issues.extend(
+            path_env::scan(
+                &*self.runner,
+                &self.config,
+                &self.windows_root,
+                &self.not_checked,
+            )
+            .await,
+        );
+        issues.extend(
+            file_assoc_logon::scan(
+                &*self.runner,
+                &self.config,
+                &self.windows_root,
+                &*self.drive_type,
+                &self.not_checked,
+            )
+            .await,
+        );
+        issues.extend(
+            bcd_hypervisor::scan(
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.not_checked,
+            )
+            .await,
+        );
+
+        // 10. Security diagnostics (Firewall profiles/outbound, Secure Boot 2026 CA, HVCI blockers)
+        send_progress(
+            &progress_tx,
+            self.id(),
+            95,
+            "Checking Windows Firewall, Secure Boot 2026 CA, and HVCI blockers...",
+            Some("Checking Defender Firewall profiles, Secure Boot CA rollover, and CodeIntegrity HVCI driver blocks"),
+        )
+        .await;
+        issues.extend(firewall::scan(&*self.runner, &self.config, &self.not_checked).await);
+        issues.extend(secure_boot_ca::scan(&*self.runner, &self.not_checked).await);
+        issues.extend(hvci_blockers::scan(&*self.runner, &self.not_checked).await);
+
+        // 11. hosts
+        send_progress(
+            &progress_tx,
+            self.id(),
+            97,
             "Checking the hosts file...",
             Some(&format!("Reading {}...", self.hosts_path.display())),
         )
@@ -2588,6 +2864,347 @@ impl DiagnosticModule for TweaksModule {
                 .await;
             return Ok(message);
         }
+        if installer_lock::handles_issue(issue_id) {
+            return installer_lock::fix(&*self.runner, &self.config, &self.backup_dir).await;
+        }
+        if path_env::handles_issue(issue_id) {
+            return path_env::fix(
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.windows_root,
+            )
+            .await;
+        }
+        if file_assoc_logon::handles_issue(issue_id) {
+            return file_assoc_logon::fix(
+                issue_id,
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.windows_root,
+                &*self.drive_type,
+            )
+            .await;
+        }
+        if bcd_hypervisor::handles_issue(issue_id) {
+            return bcd_hypervisor::fix(
+                &*self.runner,
+                &self.config,
+                &self.backup_dir,
+                &self.windows_root,
+            )
+            .await;
+        }
+        if firewall::is_firewall_issue(issue_id) {
+            return firewall::fix(&*self.runner, &self.config, &self.backup_dir, issue_id).await;
+        }
         Err(format!("Unknown tweaks issue id: {issue_id}"))
+    }
+}
+
+#[cfg(test)]
+mod disable_regedit_tests {
+    use super::*;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::utils::test_tmp::TempDir;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// In-memory [`registry::DirectRegistry`] test double (zero host registry access).
+    struct MockDirectRegistry {
+        dwords: Mutex<HashMap<(String, String), u32>>,
+        deleted: Mutex<Vec<(String, String)>>,
+        reapply_on_delete: bool,
+    }
+
+    impl MockDirectRegistry {
+        fn new(entries: &[(&str, &str, u32)]) -> Self {
+            let mut map = HashMap::new();
+            for &(k, n, v) in entries {
+                map.insert((k.to_ascii_lowercase(), n.to_ascii_lowercase()), v);
+            }
+            Self {
+                dwords: Mutex::new(map),
+                deleted: Mutex::new(Vec::new()),
+                reapply_on_delete: false,
+            }
+        }
+
+        fn reapplying(entries: &[(&str, &str, u32)]) -> Self {
+            Self {
+                reapply_on_delete: true,
+                ..Self::new(entries)
+            }
+        }
+
+        fn deleted(&self) -> Vec<(String, String)> {
+            self.deleted.lock().unwrap().clone()
+        }
+    }
+
+    impl registry::DirectRegistry for MockDirectRegistry {
+        fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String> {
+            Ok(self
+                .dwords
+                .lock()
+                .unwrap()
+                .get(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()))
+                .copied())
+        }
+
+        fn delete_value(&self, key: &str, name: &str) -> Result<bool, String> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((key.to_string(), name.to_string()));
+            if self.reapply_on_delete {
+                return Ok(true);
+            }
+            Ok(self
+                .dwords
+                .lock()
+                .unwrap()
+                .remove(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()))
+                .is_some())
+        }
+    }
+
+    fn build_preg_dword(subkey: &str, value_name: &str, data: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PReg");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        let push_u16 = |buf: &mut Vec<u8>, s: &str| {
+            for u in s.encode_utf16() {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        };
+        let push_sz = |buf: &mut Vec<u8>, s: &str| {
+            push_u16(buf, s);
+            buf.extend_from_slice(&0u16.to_le_bytes());
+        };
+        let bytes = data.to_le_bytes();
+        push_u16(&mut out, "[");
+        push_sz(&mut out, subkey);
+        push_u16(&mut out, ";");
+        push_sz(&mut out, value_name);
+        push_u16(&mut out, ";");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        push_u16(&mut out, ";");
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        push_u16(&mut out, ";");
+        out.extend_from_slice(&bytes);
+        push_u16(&mut out, "]");
+        out
+    }
+
+    #[tokio::test]
+    async fn scan_detects_disable_regedit_and_marks_blocked_checks_unchecked_when_reg_exe_disabled()
+    {
+        for blocked_err in [
+            "ERROR: Registry editing has been disabled by your administrator.",
+            "FEHLER: Das Bearbeiten der Registrierung wurde durch den Administrator deaktiviert.",
+        ] {
+            let dir = TempDir::new("disable_regedit_scan");
+            let hosts = dir.path().join("hosts");
+            std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+            let pol = dir.path().join("Registry.pol");
+
+            let mock = MockCommandRunner::new();
+            // Standalone PC
+            mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+            mock.add_response(
+                "dsregcmd.exe",
+                CmdOutput::ok("AzureAdJoined : NO\r\nDomainJoined : NO\r\n"),
+            );
+            // Every reg.exe call fails with exit 1 + DisableRegistryTools error!
+            mock.add_response("reg.exe", CmdOutput::with_output(1, "", blocked_err));
+            // Keep non-reg checks clean/healthy
+            mock.add_response(
+                "sc.exe",
+                CmdOutput::ok("        START_TYPE         : 3   DEMAND_START\r\n"),
+            );
+            mock.add_response(
+                "BcdStore",
+                CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
+            );
+            mock.add_response(
+                "Get-MpPreference",
+                CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
+            );
+            mock.add_response("Get-NetFirewallProfile", CmdOutput::ok("[]"));
+            mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+
+            let direct = Arc::new(MockDirectRegistry::new(&[(
+                HKCU_SYSTEM_POLICY_KEY,
+                "DisableRegistryTools",
+                2,
+            )]));
+
+            let module = TweaksModule::with_paths(
+                ModuleConfig::default(),
+                Arc::new(mock),
+                hosts,
+                pol,
+                dir.path().join("backups"),
+            )
+            .with_direct_registry(direct);
+
+            let issues = module.scan(None).await.unwrap();
+            let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+            assert!(
+                ids.contains(&POLICY_DISABLE_REGEDIT_ID),
+                "must detect DisableRegistryTools via Win32 even while reg.exe is blocked ({blocked_err}): {ids:?}"
+            );
+            assert!(
+                !ids.contains(&file_assoc_logon::EXEFILE_OPEN_ID),
+                "must NOT emit false-positive Critical exefile finding when reg.exe is blocked ({blocked_err}): {ids:?}"
+            );
+            let notes = module.not_checked();
+            assert!(
+                notes.iter().any(|n| n == POLICIES_NOT_CHECKED),
+                "other reg.exe policies must be marked unchecked: {notes:?}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n == file_assoc_logon::FILE_ASSOC_LOGON_NOT_CHECKED),
+                "file_assoc_logon must be marked unchecked: {notes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_disable_regedit_backs_up_and_deletes_via_direct_registry_without_reg_exe() {
+        let dir = TempDir::new("disable_regedit_fix");
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, "").unwrap();
+        let backup_dir = dir.path().join("backups");
+
+        // `reg.exe` fails every command with DisableRegistryTools error.
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "reg.exe",
+            CmdOutput::with_output(
+                1,
+                "",
+                "ERROR: Registry editing has been disabled by your administrator.",
+            ),
+        );
+
+        let direct = Arc::new(MockDirectRegistry::new(&[
+            (HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1),
+            (HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2),
+        ]));
+
+        let module = TweaksModule::with_paths(
+            ModuleConfig::default(),
+            Arc::new(mock.clone()),
+            hosts,
+            dir.path().join("Machine.pol"),
+            backup_dir.clone(),
+        )
+        .with_user_policy_path(dir.path().join("User.pol"))
+        .with_direct_registry(direct.clone());
+
+        let msg = module.fix(POLICY_DISABLE_REGEDIT_ID, None).await.unwrap();
+        assert!(msg.contains("Removed 2 policy value(s)"), "{msg}");
+        assert!(msg.contains("registry backup"), "{msg}");
+        // Must NEVER invoke reg.exe at all!
+        assert!(
+            mock.executed().is_empty(),
+            "direct DisableRegistryTools repair must not invoke reg.exe: {:?}",
+            mock.executed()
+        );
+        // Both HKCU and HKLM values deleted via DirectRegistry.
+        let deleted = direct.deleted();
+        assert_eq!(deleted.len(), 2, "{deleted:?}");
+        assert!(
+            deleted
+                .iter()
+                .any(|(k, v)| k == HKCU_SYSTEM_POLICY_KEY && v == "DisableRegistryTools")
+        );
+        assert!(
+            deleted
+                .iter()
+                .any(|(k, v)| k == HKLM_SYSTEM_POLICY_KEY && v == "DisableRegistryTools")
+        );
+        // Two UTF-16LE .reg backup files written safely into backup_dir without reg.exe export.
+        let reg_files: Vec<_> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "reg"))
+            .collect();
+        assert_eq!(reg_files.len(), 2, "expected 2 .reg backup files");
+        for entry in reg_files {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            assert_eq!(&bytes[..2], b"\xFF\xFE", "backup must be UTF-16LE with BOM");
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_disable_regedit_direct_respects_local_gpo_and_fails_on_reapply() {
+        let dir = TempDir::new("disable_regedit_gpo_reapply");
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, "").unwrap();
+
+        // 1. Local User\Registry.pol enforces DisableRegistryTools -> must refuse!
+        let user_pol = dir.path().join("User.pol");
+        std::fs::write(
+            &user_pol,
+            build_preg_dword(
+                r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+                "DisableRegistryTools",
+                1,
+            ),
+        )
+        .unwrap();
+        let direct_gpo = Arc::new(MockDirectRegistry::new(&[(
+            HKCU_SYSTEM_POLICY_KEY,
+            "DisableRegistryTools",
+            1,
+        )]));
+        let mod_gpo = TweaksModule::with_paths(
+            ModuleConfig::default(),
+            Arc::new(MockCommandRunner::new()),
+            hosts.clone(),
+            dir.path().join("Machine.pol"),
+            dir.path().join("b1"),
+        )
+        .with_user_policy_path(user_pol)
+        .with_direct_registry(direct_gpo.clone());
+        let err = mod_gpo
+            .fix(POLICY_DISABLE_REGEDIT_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("local Group Policy"), "{err}");
+        assert!(
+            direct_gpo.deleted().is_empty(),
+            "must not delete when managed by User\\Registry.pol"
+        );
+
+        // 2. Something re-applies DisableRegistryTools immediately -> honest Err.
+        let direct_sticky = Arc::new(MockDirectRegistry::reapplying(&[(
+            HKCU_SYSTEM_POLICY_KEY,
+            "DisableRegistryTools",
+            1,
+        )]));
+        let mod_sticky = TweaksModule::with_paths(
+            ModuleConfig {
+                auto_backup_registry: false,
+                ..ModuleConfig::default()
+            },
+            Arc::new(MockCommandRunner::new()),
+            hosts,
+            dir.path().join("Machine2.pol"),
+            dir.path().join("b2"),
+        )
+        .with_user_policy_path(dir.path().join("User2.pol"))
+        .with_direct_registry(direct_sticky);
+        let err2 = mod_sticky
+            .fix(POLICY_DISABLE_REGEDIT_ID, None)
+            .await
+            .unwrap_err();
+        assert!(err2.contains("still in effect"), "{err2}");
     }
 }

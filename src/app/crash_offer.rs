@@ -146,7 +146,7 @@ impl App {
             chrono::Local::now().format("%Y%m%d_%H%M%S")
         ));
         let written =
-            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, report.preview()));
+            crate::utils::fs_stats::write_atomic_no_follow(&path, report.preview().as_bytes());
         self.status_message = Some(match written {
             Ok(()) => format!("Crash report saved: {}", path.display()),
             Err(e) => format!("The crash report could not be saved: {e}"),
@@ -266,5 +266,56 @@ mod tests {
         assert_eq!(read.len(), MAX_CRASH_LOG_BYTES as usize);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_crash_report_rejects_ntfs_junction_reports_dir() {
+        use std::os::windows::process::CommandExt;
+
+        fn junction_reports_dir() -> std::path::PathBuf {
+            std::env::temp_dir()
+                .join(format!("winmedic_crash_offer_junc_{}", std::process::id()))
+                .join("reports_link")
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("winmedic_crash_offer_junc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let victim = root.join("victim");
+        let link = junction_reports_dir();
+        std::fs::create_dir_all(&victim).unwrap();
+
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&victim)
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()
+                .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let mut app = App::new();
+        app.offer_crashes(&[], &own_crash(), a_day_after_it());
+        app.open_crash_report();
+        app.system_actions.reports_dir = junction_reports_dir;
+        app.save_crash_report();
+
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("The crash report could not be saved:")),
+            "unexpected status message: {:?}",
+            app.status_message
+        );
+        let victim_entries: Vec<_> = std::fs::read_dir(&victim).unwrap().flatten().collect();
+        assert!(
+            victim_entries.is_empty(),
+            "junction target must not receive any files"
+        );
+
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

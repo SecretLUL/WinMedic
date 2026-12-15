@@ -489,7 +489,7 @@ async fn a_healthy_adapter_is_not_a_finding() {
     let queries = mock
         .executed()
         .iter()
-        .filter(|c| c.contains("Get-NetAdapter"))
+        .filter(|c| c.contains("Get-NetAdapter -Physical"))
         .count();
     assert_eq!(queries, 1, "{:?}", mock.executed());
 }
@@ -1508,13 +1508,76 @@ fn static_dns_servers_are_read_per_interface() {
     assert!(static_dns_servers(&two, "{185843A9-23F8-4934-A3C7-D269404861F5}").is_empty());
 }
 
+/// Real Windows 11 `Resolve-DnsName` failure when probing a dead IPv4 loopback
+/// (`127.0.0.1` / `127.0.0.53`) or LAN host with closed UDP port 53 (`WSAECONNRESET`).
+fn server_conn_reset() -> CmdOutput {
+    CmdOutput::with_output(
+        1,
+        "FAILED|10054,Microsoft.DnsClient.Commands.ResolveDnsName|dns.google : Eine vorhandene Verbindung wurde vom Remotehost geschlossen\r\n",
+        "",
+    )
+}
+
 #[test]
 fn only_a_timeout_means_a_server_is_dead() {
     assert!(server_timed_out(&server_timeout()));
+    assert!(server_timed_out(&server_conn_reset()));
+    assert!(server_timed_out(&CmdOutput::with_output(
+        1,
+        "FAILED|10061,Microsoft.DnsClient.Commands.ResolveDnsName|dns.google : Connection refused\r\n",
+        "",
+    )));
+    assert!(server_timed_out(&CmdOutput::with_output(
+        1,
+        "FAILED|10065,Microsoft.DnsClient.Commands.ResolveDnsName|dns.google : No route to host\r\n",
+        "",
+    )));
     assert!(!server_timed_out(&server_answers()));
-    // The server answered that the name does not exist.
+    // The server answered that the name does not exist or refused the query.
     assert!(!server_timed_out(&not_resolved()));
+    assert!(!server_timed_out(&CmdOutput::with_output(
+        1,
+        "FAILED|DNS_ERROR_RCODE_REFUSED,Microsoft.DnsClient.Commands.ResolveDnsName|dns.google : DNS server refused\r\n",
+        "",
+    )));
+    assert!(!server_timed_out(&CmdOutput::with_output(
+        1,
+        "FAILED|DNS_ERROR_RCODE_SERVER_FAILURE,Microsoft.DnsClient.Commands.ResolveDnsName|dns.google : Server failure\r\n",
+        "",
+    )));
     assert!(!server_timed_out(&CmdOutput::failed(1, "")));
+}
+
+#[tokio::test]
+async fn dead_loopback_static_dns_returning_wsaeconnreset_10054_is_detected() {
+    let mock = static_dns_mock(
+        tcpip_with_static_dns("127.0.0.1"),
+        server_conn_reset(),
+        ping_answers(),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(mock))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == ethernet_dead_dns_id())
+        .expect("dead loopback static DNS returning 10054 must be detected");
+    assert!(issue.is_selected);
+    assert!(
+        issue.technical_details.contains("NameServer: 127.0.0.1"),
+        "{}",
+        issue.technical_details
+    );
+    assert!(
+        issue.technical_details.contains("10054:"),
+        "{}",
+        issue.technical_details
+    );
+    assert!(
+        !issues.iter().any(|i| i.id == "net_dns_failure"),
+        "dead static DNS must suppress generic flushdns fallback: {issues:?}"
+    );
 }
 
 /// Online by address, the wired adapter up with `tcpip`, every server
@@ -1802,6 +1865,15 @@ async fn notes_after(runner: impl CommandRunner + 'static) -> Vec<String> {
 
 /// #338: what could not be asked was a step text, gone when the check
 /// finished. The window is told, once per part.
+fn add_healthy_network_extras(mock: &MockCommandRunner) {
+    mock.add_response("Get-NetTCPSetting", CmdOutput::ok("3|Normal\r\n"));
+    mock.add_response(
+        "Get-NetRoute",
+        CmdOutput::ok(r#"{"adapters":[],"interfaces":[],"routes":[]}"#),
+    );
+    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+}
+
 #[tokio::test]
 async fn what_could_not_be_asked_is_told_to_the_window() {
     let refused = || CmdOutput::failed(5, "Access is denied.");
@@ -1820,7 +1892,10 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
             PROXY_NOT_CHECKED,
             WINHTTP_NOT_CHECKED,
             NCSI_NOT_CHECKED,
-            WINSOCK_NOT_CHECKED
+            WINSOCK_NOT_CHECKED,
+            tcp_tuning::NOT_CHECKED,
+            routes::NOT_CHECKED,
+            capi2::NOT_CHECKED,
         ]
     );
 
@@ -1828,19 +1903,21 @@ async fn what_could_not_be_asked_is_told_to_the_window() {
     // cannot be read.
     let mock = MockCommandRunner::new();
     mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(PROBE, not_resolved());
     mock.add_response("ping.exe", ping_answers());
     mock.add_response(r"Tcpip\Parameters\Interfaces", refused());
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    add_healthy_network_extras(&mock);
     assert_eq!(notes_after(mock).await, [DNS_SERVERS_NOT_CHECKED]);
 
     // A catalog that does not come back in time.
     let mock = MockCommandRunner::new();
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(PROBE, resolved());
     mock.add_response("ping.exe", ping_answers());
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    add_healthy_network_extras(&mock);
     assert_eq!(
         notes_after(CatalogTimesOut(mock.clone())).await,
         [WINSOCK_NOT_CHECKED]
@@ -1900,22 +1977,24 @@ impl CommandRunner for CatalogTimesOut {
 async fn a_check_that_got_through_everything_leaves_no_note() {
     let mock = MockCommandRunner::new();
     mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(PROBE, resolved());
     mock.add_response("ping.exe", ping_answers());
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
+    add_healthy_network_extras(&mock);
     let notes = notes_after(mock).await;
     assert!(notes.is_empty(), "{notes:?}");
 
     let mock = MockCommandRunner::new();
     mock.add_response(CATALOG, CmdOutput::ok(real_catalog()));
-    mock.add_response("Get-NetAdapter", CmdOutput::ok(real_adapters()));
+    mock.add_response(PHYSICAL, CmdOutput::ok(real_adapters()));
     mock.add_response(
         "reg.exe",
         CmdOutput::ok(internet_settings_with_proxy("proxy.school:3128")),
     );
     mock.add_response(PROBE, not_resolved());
     mock.add_response("ping.exe", CmdOutput::failed(1, ""));
+    add_healthy_network_extras(&mock);
     let notes = notes_after(mock).await;
     assert!(notes.is_empty(), "{notes:?}");
 }
@@ -2415,6 +2494,63 @@ async fn nrpt_loopback_rule_distinguishes_working_vs_dead_and_offline() {
         not_resolved(),
         CmdOutput::failed(1, ""),
         Some(server_timeout()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(dead_offline))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+        .expect("dead loopback NRPT rule while offline");
+    assert_eq!(issue.severity, Severity::Warning);
+    assert!(!issue.is_selected);
+}
+
+#[tokio::test]
+async fn nrpt_loopback_rule_detects_dead_stub_returning_wsaeconnreset_10054() {
+    let nrpt = nrpt_query_output(&[nrpt_subkey_block(
+        NRPT_RULE_GUID,
+        r".\0",
+        0x8,
+        Some("127.0.0.53"),
+        Some("Uninstalled Local Stub"),
+    )]);
+
+    // Online + dead IPv4 loopback returning WSAECONNRESET (10054) -> Critical,
+    // selected, and suppresses generic net_dns_failure.
+    let dead_online = nrpt_scan_mock(
+        CmdOutput::ok(nrpt.clone()),
+        not_resolved(),
+        ping_answers(),
+        Some(server_conn_reset()),
+    );
+    let issues = NetworkModule::with_runner(Arc::new(dead_online))
+        .scan(None)
+        .await
+        .unwrap();
+    let issue = issues
+        .iter()
+        .find(|i| i.id == nrpt_issue_id_for(NRPT_RULE_GUID))
+        .expect("dead loopback NRPT rule returning 10054 must be detected");
+    assert_eq!(issue.severity, Severity::Critical);
+    assert!(issue.is_selected);
+    assert!(
+        issue.technical_details.contains("127.0.0.53: 10054:"),
+        "{}",
+        issue.technical_details
+    );
+    assert!(
+        !issues.iter().any(|i| i.id == "net_dns_failure"),
+        "dead loopback NRPT rule must suppress generic flushdns fallback: {issues:?}"
+    );
+
+    // Offline + dead IPv4 loopback returning 10054 -> unselected Warning.
+    let dead_offline = nrpt_scan_mock(
+        CmdOutput::ok(nrpt),
+        not_resolved(),
+        CmdOutput::failed(1, ""),
+        Some(server_conn_reset()),
     );
     let issues = NetworkModule::with_runner(Arc::new(dead_offline))
         .scan(None)
@@ -3101,6 +3237,7 @@ async fn scan_ncsi(ncsi_response: CmdOutput) -> (Vec<Issue>, Vec<String>) {
     mock.add_response(NCSI_ACTIVE_PROBING_VALUE, ncsi_response);
     mock.add_response("reg.exe", CmdOutput::ok(real_internet_settings()));
     mock.add_response(PROBE, resolved());
+    add_healthy_network_extras(&mock);
     let module = NetworkModule::with_runner(Arc::new(mock));
     let issues = module.scan(None).await.unwrap();
     (issues, module.not_checked())

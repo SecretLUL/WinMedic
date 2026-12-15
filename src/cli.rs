@@ -453,8 +453,10 @@ pub async fn run_headless_with(
         };
         let offline_mod = if env.offline_live {
             OfflineModule::real(target, env.cancel.clone())
+                .backing_up_registry(env.config.auto_backup_registry)
         } else {
             OfflineModule::with_runner(target, env.offline_runner.clone(), env.cancel.clone())
+                .backing_up_registry(env.config.auto_backup_registry)
         };
         let mut engine = DiagnosticEngine::with_modules(vec![Arc::new(offline_mod)])
             .with_audit_log(env.audit_logger.clone());

@@ -151,20 +151,24 @@ fn clean_filtered_with_min_age(
     let Ok(root) = safe_fs::open_dir_no_follow(path, true) else {
         return CleanStats::default();
     };
-    sweep_dir_handle(root.as_raw(), path, skip, min_age)
+    sweep_dir_handle(root.as_raw(), root.as_raw(), path, skip, min_age)
 }
 
 /// The handle-based walk behind [`clean_filtered`], for an already-opened,
 /// non-reparse directory handle held without `FILE_SHARE_DELETE`.
 fn sweep_dir_handle(
+    root_dir: HANDLE,
     dir: HANDLE,
     dir_path: &Path,
     skip: &dyn Fn(&Path) -> bool,
     min_age: Duration,
 ) -> CleanStats {
     let mut stats = CleanStats::default();
+    if !safe_fs::is_verified_non_reparse_dir(dir) {
+        return stats;
+    }
     for entry in safe_fs::DirEntries::new(dir) {
-        if sweep_cancelled() {
+        if sweep_cancelled() || !safe_fs::is_verified_non_reparse_dir(dir) {
             break;
         }
         let child_name = OsString::from_wide(&entry.name_utf16);
@@ -185,6 +189,9 @@ fn sweep_dir_handle(
             // point itself via a FILE_OPEN_REPARSE_POINT handle.
             match safe_fs::open_child_for_delete(dir, &entry.name_utf16) {
                 Ok(handle) => {
+                    if !safe_fs::is_handle_within_root(root_dir, handle.as_raw()) {
+                        break;
+                    }
                     let Some(info) = safe_fs::file_info(handle.as_raw()) else {
                         stats.skipped_locked += 1;
                         continue;
@@ -197,45 +204,66 @@ fn sweep_dir_handle(
                         }
                     }
                 }
+                Err(status) if safe_fs::is_reparse_abort_status(status) => break,
                 Err(status) if safe_fs::is_gone_status(status) => {}
                 Err(_) => {
                     stats.skipped_locked += 1;
                 }
             }
         } else if is_real_dir {
-            if let Ok((sub_handle, can_delete)) = safe_fs::open_child_dir(dir, &entry.name_utf16) {
-                let Some(info) = safe_fs::file_info(sub_handle.as_raw()) else {
-                    continue;
-                };
-                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    // Replaced with a junction/symlink between enumeration and
-                    // open: never recurse into its target.
-                    if can_delete
-                        && safe_fs::delete_by_handle(sub_handle.as_raw(), info.dwFileAttributes)
-                    {
-                        stats.deleted_files += 1;
-                    } else {
-                        stats.skipped_locked += 1;
+            match safe_fs::open_child_dir(dir, &entry.name_utf16) {
+                Ok((sub_handle, can_delete)) => {
+                    if !safe_fs::is_handle_within_root(root_dir, sub_handle.as_raw()) {
+                        break;
                     }
-                    continue;
+                    let Some(info) = safe_fs::file_info(sub_handle.as_raw()) else {
+                        continue;
+                    };
+                    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        // Replaced with a junction/symlink between enumeration and
+                        // open: never recurse into its target.
+                        if can_delete
+                            && safe_fs::delete_by_handle(sub_handle.as_raw(), info.dwFileAttributes)
+                        {
+                            stats.deleted_files += 1;
+                        } else {
+                            stats.skipped_locked += 1;
+                        }
+                        continue;
+                    }
+                    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                        continue;
+                    }
+                    let sub =
+                        sweep_dir_handle(root_dir, sub_handle.as_raw(), &child_path, skip, min_age);
+                    stats.freed_bytes += sub.freed_bytes;
+                    stats.deleted_files += sub.deleted_files;
+                    stats.skipped_locked += sub.skipped_locked;
+                    stats.locked_bytes += sub.locked_bytes;
+                    // Fails harmlessly on a folder that is not empty, a cancelled
+                    // sweep's included. Re-verify the subdirectory handle was not
+                    // converted into a reparse point during the walk before unlinking.
+                    if !sweep_cancelled()
+                        && can_delete
+                        && safe_fs::is_verified_non_reparse_dir(sub_handle.as_raw())
+                        && safe_fs::is_handle_within_root(root_dir, sub_handle.as_raw())
+                        && let Some(fresh_info) = safe_fs::file_info(sub_handle.as_raw())
+                    {
+                        let _ = safe_fs::delete_by_handle(
+                            sub_handle.as_raw(),
+                            fresh_info.dwFileAttributes,
+                        );
+                    }
                 }
-                if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-                    continue;
-                }
-                let sub = sweep_dir_handle(sub_handle.as_raw(), &child_path, skip, min_age);
-                stats.freed_bytes += sub.freed_bytes;
-                stats.deleted_files += sub.deleted_files;
-                stats.skipped_locked += sub.skipped_locked;
-                stats.locked_bytes += sub.locked_bytes;
-                // Fails harmlessly on a folder that is not empty, a cancelled
-                // sweep's included.
-                if !sweep_cancelled() && can_delete {
-                    let _ = safe_fs::delete_by_handle(sub_handle.as_raw(), info.dwFileAttributes);
-                }
+                Err(status) if safe_fs::is_reparse_abort_status(status) => break,
+                Err(_) => {}
             }
         } else {
             match safe_fs::open_child_for_delete(dir, &entry.name_utf16) {
                 Ok(handle) => {
+                    if !safe_fs::is_handle_within_root(root_dir, handle.as_raw()) {
+                        break;
+                    }
                     let Some(info) = safe_fs::file_info(handle.as_raw()) else {
                         stats.skipped_locked += 1;
                         stats.locked_bytes += entry.file_size;
@@ -270,6 +298,7 @@ fn sweep_dir_handle(
                         stats.locked_bytes += len;
                     }
                 }
+                Err(status) if safe_fs::is_reparse_abort_status(status) => break,
                 Err(status) if safe_fs::is_gone_status(status) => {}
                 Err(_) => {
                     stats.skipped_locked += 1;
@@ -367,35 +396,45 @@ pub fn clean_log_dir_files(path: &Path) -> CleanStats {
     let Ok(root) = safe_fs::open_dir_no_follow(path, true) else {
         return CleanStats::default();
     };
-    sweep_log_dir_handle(root.as_raw())
+    sweep_log_dir_handle(root.as_raw(), root.as_raw())
 }
 
 /// The handle-based walk behind [`clean_log_dir_files`], for an already-opened,
 /// non-reparse directory handle held without `FILE_SHARE_DELETE`.
-fn sweep_log_dir_handle(dir: HANDLE) -> CleanStats {
+fn sweep_log_dir_handle(root_dir: HANDLE, dir: HANDLE) -> CleanStats {
     let mut stats = CleanStats::default();
+    if !safe_fs::is_verified_non_reparse_dir(dir) {
+        return stats;
+    }
     for entry in safe_fs::DirEntries::new(dir) {
-        if sweep_cancelled() {
+        if sweep_cancelled() || !safe_fs::is_verified_non_reparse_dir(dir) {
             break;
         }
         if entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             continue;
         }
         if entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            if let Ok(sub_handle) = safe_fs::open_child_dir_readonly(dir, &entry.name_utf16) {
-                let Some(info) = safe_fs::file_info(sub_handle.as_raw()) else {
-                    continue;
-                };
-                if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                    || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-                {
-                    continue;
+            match safe_fs::open_child_dir_readonly(dir, &entry.name_utf16) {
+                Ok(sub_handle) => {
+                    if !safe_fs::is_handle_within_root(root_dir, sub_handle.as_raw()) {
+                        break;
+                    }
+                    let Some(info) = safe_fs::file_info(sub_handle.as_raw()) else {
+                        continue;
+                    };
+                    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                    {
+                        continue;
+                    }
+                    let sub = sweep_log_dir_handle(root_dir, sub_handle.as_raw());
+                    stats.freed_bytes += sub.freed_bytes;
+                    stats.deleted_files += sub.deleted_files;
+                    stats.skipped_locked += sub.skipped_locked;
+                    stats.locked_bytes += sub.locked_bytes;
                 }
-                let sub = sweep_log_dir_handle(sub_handle.as_raw());
-                stats.freed_bytes += sub.freed_bytes;
-                stats.deleted_files += sub.deleted_files;
-                stats.skipped_locked += sub.skipped_locked;
-                stats.locked_bytes += sub.locked_bytes;
+                Err(status) if safe_fs::is_reparse_abort_status(status) => break,
+                Err(_) => {}
             }
             continue;
         }
@@ -407,9 +446,14 @@ fn sweep_log_dir_handle(dir: HANDLE) -> CleanStats {
         // Opening with `DELETE` access atomically checks whether a service
         // holds the log open without a path-based TOCTOU window. Logs held open
         // by a service are deliberately left alone (not counted as failed).
-        let Ok(handle) = safe_fs::open_child_for_delete(dir, &entry.name_utf16) else {
-            continue;
+        let handle = match safe_fs::open_child_for_delete(dir, &entry.name_utf16) {
+            Ok(h) => h,
+            Err(status) if safe_fs::is_reparse_abort_status(status) => break,
+            Err(_) => continue,
         };
+        if !safe_fs::is_handle_within_root(root_dir, handle.as_raw()) {
+            break;
+        }
         let Some(info) = safe_fs::file_info(handle.as_raw()) else {
             continue;
         };

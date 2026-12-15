@@ -22,8 +22,24 @@ impl FolderOpener for InertFolderOpener {
     }
 }
 
-/// Real Windows Explorer folder opener (`explorer.exe`), intended only for the
-/// live desktop front end when real system actions are enabled.
+/// Build the Windows File Explorer command using the OS-reported Windows
+/// directory (`GetSystemWindowsDirectoryW`) so an elevated portable executable
+/// never resolves a rogue `explorer.exe` placed next to `winmedic.exe`.
+#[cfg(windows)]
+fn explorer_command(path: &Path) -> Result<std::process::Command, String> {
+    use std::process::{Command, Stdio};
+    let program = crate::utils::cmd::system_program("explorer.exe")
+        .map_err(|e| format!("Could not open log folder: {e}"))?;
+    let mut cmd = Command::new(program);
+    cmd.arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+/// Real Windows Explorer folder opener (`%SystemRoot%\explorer.exe`), intended
+/// only for the live desktop front end when real system actions are enabled.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemFolderOpener;
 
@@ -31,14 +47,21 @@ impl FolderOpener for SystemFolderOpener {
     fn open_folder(&self, path: &Path) -> Result<(), String> {
         #[cfg(windows)]
         {
-            use std::process::{Command, Stdio};
+            if !crate::utils::fs_stats::reached_without_link(path) {
+                return Err(format!(
+                    "Could not open log folder: {} is or lies behind a link or junction",
+                    path.display()
+                ));
+            }
             std::fs::create_dir_all(path)
                 .map_err(|e| format!("Could not prepare log folder: {e}"))?;
-            let mut cmd = Command::new("explorer.exe");
-            cmd.arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            if !crate::utils::fs_stats::reached_without_link(path) {
+                return Err(format!(
+                    "Could not open log folder: {} is or lies behind a link or junction",
+                    path.display()
+                ));
+            }
+            let mut cmd = explorer_command(path)?;
             cmd.spawn()
                 .map(|_| ())
                 .map_err(|e| format!("Could not open log folder: {e}"))
@@ -308,5 +331,66 @@ mod tests {
                 .as_deref()
                 .is_some_and(|m| m.contains("Opened log folder"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_command_uses_absolute_windows_explorer_path() {
+        let dir = std::env::temp_dir().join("winmedic_explorer_cmd_test");
+        let cmd = explorer_command(&dir).expect("resolve explorer.exe");
+        let program = Path::new(cmd.get_program());
+
+        assert!(
+            program.is_absolute(),
+            "explorer.exe path must be absolute, got {}",
+            program.display()
+        );
+        assert_eq!(
+            program
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase),
+            Some("explorer.exe".to_string())
+        );
+        assert_eq!(
+            program.parent(),
+            Some(crate::utils::cmd::windows_root().as_path()),
+            "explorer.exe must resolve inside the Windows directory, not System32 or app dir"
+        );
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec![dir.as_os_str()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_folder_opener_rejects_ntfs_junction_without_spawning_explorer() {
+        use std::os::windows::process::CommandExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_settings_folder_junc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let victim = root.join("victim");
+        let link = root.join("logs_link");
+        std::fs::create_dir_all(&victim).unwrap();
+
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&victim)
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()
+                .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let err = SystemFolderOpener
+            .open_folder(&link)
+            .expect_err("junction log folder must be rejected before spawning explorer");
+        assert!(err.contains("link or junction"), "unexpected err: {err}");
+
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

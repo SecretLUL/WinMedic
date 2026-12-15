@@ -11,11 +11,50 @@ use crate::utils::crash_log::Running;
 use crate::utils::debug_log::{
     DebugTag, extract_os_error_code, render_debug_kv, render_debug_line,
 };
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+/// Maximum time to wait for a progress-forwarding task to drain once all
+/// producer futures have finished. Normal runs close their senders and drain
+/// in under a millisecond; this bound prevents an infinite hang if a module or
+/// detached thread ever leaks a `Sender` clone.
+const PROGRESS_DRAIN_LIMIT: Duration = Duration::from_millis(500);
+
+/// Maximum time to wait for a per-module progress flush barrier before
+/// emitting `ModuleFinished` / `ModuleFailed`.
+const SCAN_FLUSH_LIMIT: Duration = Duration::from_millis(250);
+
+async fn drain_forward_handle(mut handle: tokio::task::JoinHandle<()>, limit: Duration) {
+    if tokio::time::timeout(limit, &mut handle).await.is_err() {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+async fn forward_scan_progress(
+    prog: ModuleProgress,
+    steps: &std::collections::HashMap<String, Running>,
+    finished: &Mutex<HashSet<String>>,
+    event_tx: &Sender<ScanEvent>,
+) {
+    let already_done = finished
+        .lock()
+        .is_ok_and(|set| set.contains(&prog.module_id));
+    if already_done && !prog.is_log_only() {
+        return;
+    }
+    if !prog.is_log_only()
+        && let Some(running) = steps.get(&prog.module_id)
+    {
+        running.set_step(&prog.current_step);
+    }
+    let _ = event_tx.send(ScanEvent::ModuleProgressUpdate(prog)).await;
+}
 
 #[derive(Debug, Clone)]
 pub enum ScanEvent {
@@ -383,16 +422,51 @@ impl DiagnosticEngine {
             })
             .collect();
         let steps = running.clone();
+        let finished_modules = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let finished_for_fwd = Arc::clone(&finished_modules);
+        let (flush_tx, mut flush_rx) = channel::<oneshot::Sender<()>>(total_modules.max(1));
         let forward_handle = tokio::spawn(async move {
-            while let Some(prog) = prog_rx.recv().await {
-                if !prog.is_log_only()
-                    && let Some(running) = steps.get(&prog.module_id)
-                {
-                    running.set_step(&prog.current_step);
+            let mut flush_closed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_prog = prog_rx.recv() => {
+                        match maybe_prog {
+                            Some(prog) => {
+                                forward_scan_progress(
+                                    prog,
+                                    &steps,
+                                    &finished_for_fwd,
+                                    &evt_tx_clone,
+                                )
+                                .await;
+                            }
+                            None => {
+                                while let Ok(ack) = flush_rx.try_recv() {
+                                    let _ = ack.send(());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    maybe_ack = flush_rx.recv(), if !flush_closed => {
+                        match maybe_ack {
+                            Some(ack) => {
+                                while let Ok(prog) = prog_rx.try_recv() {
+                                    forward_scan_progress(
+                                        prog,
+                                        &steps,
+                                        &finished_for_fwd,
+                                        &evt_tx_clone,
+                                    )
+                                    .await;
+                                }
+                                let _ = ack.send(());
+                            }
+                            None => flush_closed = true,
+                        }
+                    }
                 }
-                let _ = evt_tx_clone
-                    .send(ScanEvent::ModuleProgressUpdate(prog))
-                    .await;
             }
         });
 
@@ -446,7 +520,8 @@ impl DiagnosticEngine {
                 biased;
                 _ = cancel.cancelled() => {
                     set.shutdown().await;
-                    let _ = forward_handle.await;
+                    drop(flush_tx);
+                    drain_forward_handle(forward_handle, PROGRESS_DRAIN_LIMIT).await;
                     self.audit_logger.log(
                         "SCAN",
                         "all",
@@ -464,8 +539,18 @@ impl DiagnosticEngine {
                 res = set.join_next() => {
                     let Some(join_result) = res else { break };
                     completed_modules += 1;
+                    // Flush any progress updates already queued in `prog_rx`
+                    // before emitting `ModuleFinished` / `ModuleFailed` so
+                    // late progress events cannot arrive after completion.
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    if flush_tx.send(ack_tx).await.is_ok() {
+                        let _ = tokio::time::timeout(SCAN_FLUSH_LIMIT, ack_rx).await;
+                    }
                     match join_result {
                         Ok((mod_id, mod_name, scan_result, elapsed)) => {
+                            if let Ok(mut done) = finished_modules.lock() {
+                                done.insert(mod_id.clone());
+                            }
                             match scan_result {
                                 Ok((issues, not_checked)) => {
                                     if self.verbose_logging {
@@ -592,6 +677,9 @@ impl DiagnosticEngine {
                                 eprintln!("Scan task was aborted or failed: {}", join_err);
                                 continue;
                             };
+                            if let Ok(mut done) = finished_modules.lock() {
+                                done.insert(mod_id.clone());
+                            }
                             let err = format!("The check stopped unexpectedly: {}", join_err);
                             let _ = event_tx
                                 .send(ScanEvent::ModuleFailed {
@@ -612,7 +700,8 @@ impl DiagnosticEngine {
             }
         }
 
-        let _ = forward_handle.await;
+        drop(flush_tx);
+        drain_forward_handle(forward_handle, PROGRESS_DRAIN_LIMIT).await;
 
         let total = all_issues.len();
         let health = Self::calculate_health_score(&all_issues);
@@ -730,19 +819,21 @@ impl DiagnosticEngine {
             }
 
             // Special case: if the Volume Shadow Copy (VSS) service itself is
-            // disabled and selected for repair in this run, re-enable it first
-            // so Windows can actually create the restore point. Never silently
-            // bypass restore-point protection if enabling VSS fails.
+            // disabled or VSS shadow storage is cramped and selected for repair
+            // in this run, repair them first (in phase order: VSS service
+            // before shadow storage resize) so Windows can actually create the
+            // restore point. Never silently bypass restore-point protection if
+            // a prerequisite fails.
             let (vss_indices, remaining_order): (Vec<usize>, Vec<usize>) = order
                 .into_iter()
-                .partition(|&idx| is_vss_service_repair(&issues[idx]));
+                .partition(|&idx| is_vss_prerequisite_repair(&issues[idx]));
             order = remaining_order;
 
-            let mut vss_repair_error: Option<String> = None;
+            let mut vss_repair_error: Option<(bool, String)> = None;
             if !vss_indices.is_empty() {
                 run_trace
                     .hint(
-                        "VSS is disabled and selected for repair; enabling VSS before creating the restore point",
+                        "VSS prerequisite repair selected; preparing VSS before creating the restore point",
                     )
                     .await;
                 for idx in vss_indices {
@@ -767,6 +858,9 @@ impl DiagnosticEngine {
                         return (fixed_count, failed_count);
                     }
                     processed += 1;
+                    let is_shadow_storage = issues[idx]
+                        .id
+                        .eq_ignore_ascii_case("storage_vss_shadowstorage_low");
                     match self
                         .execute_single_repair(
                             &mut issues[idx],
@@ -782,7 +876,7 @@ impl DiagnosticEngine {
                         SingleRepairOutcome::Failed(err) => {
                             failed_count += 1;
                             if vss_repair_error.is_none() {
-                                vss_repair_error = Some(err);
+                                vss_repair_error = Some((is_shadow_storage, err));
                             }
                         }
                         SingleRepairOutcome::Cancelled => {
@@ -799,11 +893,17 @@ impl DiagnosticEngine {
                 }
             }
 
-            if let Some(vss_err) = vss_repair_error {
+            if let Some((is_shadow_storage, vss_err)) = vss_repair_error {
                 if !order.is_empty() {
-                    let message = format!(
-                        "Volume Shadow Copy (VSS) could not be enabled ({vss_err}), so no restore point could be created."
-                    );
+                    let message = if is_shadow_storage {
+                        format!(
+                            "VSS shadow storage could not be expanded ({vss_err}), so no restore point could be created."
+                        )
+                    } else {
+                        format!(
+                            "Volume Shadow Copy (VSS) could not be enabled ({vss_err}), so no restore point could be created."
+                        )
+                    };
                     run_trace
                         .hint("no remaining repair runs without a new restore point unless the user says so")
                         .await;
@@ -1108,7 +1208,7 @@ impl DiagnosticEngine {
             Err(panicked) => Some(Err(format!("The repair stopped unexpectedly: {panicked}"))),
         };
 
-        let _ = forward_handle.await;
+        drain_forward_handle(forward_handle, PROGRESS_DRAIN_LIMIT).await;
 
         let fix_elapsed = fix_started.elapsed();
         trace
@@ -1230,11 +1330,15 @@ pub(crate) fn repair_order(issues: &[Issue]) -> Vec<usize> {
     order
 }
 
-/// Whether `issue` re-enables the Volume Shadow Copy (`VSS`) service, which
-/// Windows System Restore depends on to create a pre-repair checkpoint.
-fn is_vss_service_repair(issue: &Issue) -> bool {
+/// Whether `issue` prepares Volume Shadow Copy (`VSS`) or its shadow storage
+/// allocation, which Windows System Restore depends on to create a pre-repair
+/// checkpoint.
+fn is_vss_prerequisite_repair(issue: &Issue) -> bool {
     issue.id.eq_ignore_ascii_case("sys_vss_disabled")
         || issue.id.eq_ignore_ascii_case("tweak_svc_disabled_vss")
+        || issue
+            .id
+            .eq_ignore_ascii_case("storage_vss_shadowstorage_low")
 }
 
 /// The last line of a simulated repair: how many of its steps the repair
@@ -1267,7 +1371,7 @@ mod tests {
     /// Deliberately a literal rather than `get_all_modules().len()`: derived
     /// from the registry these assertions would be tautologies, and would stop
     /// noticing a module that quietly fell out of it.
-    const MODULE_COUNT: usize = 14;
+    const MODULE_COUNT: usize = 17;
 
     fn sample_issues() -> Vec<Issue> {
         vec![
@@ -2743,5 +2847,210 @@ mod tests {
                 "unexpected restore point event when VSS was the only repair: {evt:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn vss_shadow_storage_is_expanded_after_vss_service_and_before_restore_point() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = DiagnosticEngine::with_modules(vec![
+            Arc::new(RecordingModule::new("system_integrity", log.clone())),
+            Arc::new(RecordingModule::new("storage", log.clone())),
+            Arc::new(RecordingModule::new("network", log.clone())),
+        ])
+        .with_restore_points(RestorePointService::created());
+
+        let mut issues = vec![
+            phase_issue("storage_vss_shadowstorage_low", "storage", false),
+            phase_issue("net_dns_failure", "network", false),
+            phase_issue("sys_vss_disabled", "system_integrity", false),
+        ];
+
+        let (tx, mut rx) = channel::<RepairEvent>(100);
+        let options = RepairOptions {
+            create_vss: true,
+            ..LIVE
+        };
+        let (fixed, failed) = engine
+            .run_repairs(&mut issues, options, tx, CancellationToken::new())
+            .await;
+
+        assert_eq!((fixed, failed), (3, 0));
+
+        let mut timeline = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                RepairEvent::FixStarted { issue_id, .. } => {
+                    timeline.push(format!("fix:{issue_id}"));
+                }
+                RepairEvent::VssStarted => timeline.push("vss:start".to_string()),
+                RepairEvent::VssCompleted { success, .. } => {
+                    timeline.push(format!("vss:done:{success}"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            timeline,
+            vec![
+                "fix:sys_vss_disabled",
+                "fix:storage_vss_shadowstorage_low",
+                "vss:start",
+                "vss:done:true",
+                "fix:net_dns_failure",
+            ]
+        );
+    }
+
+    /// Regression test for Bug #13: even if a repair module leaks `log_tx`
+    /// (from `console_lines`) or a `prog_tx` clone after returning,
+    /// `execute_single_repair` must not hang forever awaiting `forward_handle`.
+    #[tokio::test]
+    async fn streaming_repair_completes_even_when_log_tx_is_leaked() {
+        struct LeakingLogModule {
+            leaked: Mutex<Option<Sender<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DiagnosticModule for LeakingLogModule {
+            fn id(&self) -> &'static str {
+                "leaker"
+            }
+            fn name(&self) -> &'static str {
+                "Leaking Repair"
+            }
+            fn description(&self) -> &'static str {
+                "Test module that leaks console_lines sender"
+            }
+            fn icon(&self) -> &'static str {
+                "[L]"
+            }
+            async fn scan(
+                &self,
+                _progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                Ok(Vec::new())
+            }
+            async fn fix(
+                &self,
+                issue_id: &str,
+                progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                let log_tx = crate::modules::console_lines(issue_id, progress_tx.as_ref())
+                    .expect("console_lines sender");
+                let _ = log_tx.send("Streaming output line".to_string()).await;
+                // Intentionally keep `log_tx` alive past `fix()` return to
+                // simulate a pipe-reader thread stuck in kernel ReadFile.
+                *self.leaked.lock().unwrap() = Some(log_tx);
+                Ok("Repaired despite leaked pipe".to_string())
+            }
+        }
+
+        let module = Arc::new(LeakingLogModule {
+            leaked: Mutex::new(None),
+        });
+        let engine = DiagnosticEngine::with_modules(vec![module.clone()]);
+        let mut issues = vec![phase_issue("sys_dism_corrupt", "leaker", false)];
+        let (tx, mut rx) = channel::<RepairEvent>(64);
+
+        let completed = tokio::time::timeout(
+            Duration::from_secs(3),
+            engine.run_repairs(&mut issues, LIVE, tx, CancellationToken::new()),
+        )
+        .await
+        .expect("run_repairs must not hang when log_tx is leaked");
+
+        assert_eq!(completed, (1, 0));
+        assert!(issues[0].is_fixed);
+
+        let mut saw_output = false;
+        let mut saw_finished = false;
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                RepairEvent::FixOutput { line, .. } if line == "Streaming output line" => {
+                    saw_output = true;
+                }
+                RepairEvent::FixFinished { issue_id, result } if issue_id == "sys_dism_corrupt" => {
+                    assert!(result.is_ok());
+                    saw_finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_output, "buffered console output should be delivered");
+        assert!(saw_finished, "FixFinished must be emitted");
+    }
+
+    /// Regression test for Bug #15 (runner side): progress updates sent by a
+    /// module right before returning must be flushed BEFORE `ModuleFinished`,
+    /// never delivered asynchronously afterwards.
+    #[tokio::test]
+    async fn scan_flushes_module_progress_before_emitting_module_finished() {
+        struct BurstProgressModule;
+
+        #[async_trait::async_trait]
+        impl DiagnosticModule for BurstProgressModule {
+            fn id(&self) -> &'static str {
+                "burst"
+            }
+            fn name(&self) -> &'static str {
+                "Burst Module"
+            }
+            fn description(&self) -> &'static str {
+                "Test module that emits burst progress before returning"
+            }
+            fn icon(&self) -> &'static str {
+                "[B]"
+            }
+            async fn scan(
+                &self,
+                progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                if let Some(tx) = progress_tx {
+                    for pct in [10u8, 40, 85] {
+                        let _ = tx
+                            .send(ModuleProgress {
+                                module_id: "burst".to_string(),
+                                progress_percent: pct,
+                                current_step: format!("Step {pct}%"),
+                                log_message: None,
+                            })
+                            .await;
+                    }
+                }
+                Ok(Vec::new())
+            }
+            async fn fix(
+                &self,
+                _issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let engine = DiagnosticEngine::with_modules(vec![Arc::new(BurstProgressModule)]);
+        let (tx, mut rx) = channel::<ScanEvent>(64);
+        let _ = engine.run_scan(tx, CancellationToken::new()).await;
+
+        let mut saw_finished = false;
+        let mut progress_before_finish = 0usize;
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                ScanEvent::ModuleProgressUpdate(p) if p.module_id == "burst" => {
+                    assert!(
+                        !saw_finished,
+                        "late ModuleProgressUpdate ({:?}) arrived after ModuleFinished",
+                        p
+                    );
+                    progress_before_finish += 1;
+                }
+                ScanEvent::ModuleFinished { module_id, .. } if module_id == "burst" => {
+                    saw_finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_finished);
+        assert_eq!(progress_before_finish, 3);
     }
 }

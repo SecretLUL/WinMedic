@@ -26,7 +26,7 @@ pub fn helper_task_name() -> String {
     if let Some(sid) = crate::utils::admin::current_user_sid() {
         return helper_task_name_for_sid(&sid);
     }
-    legacy_helper_task_name()
+    legacy_helper_task_name().unwrap_or_else(|| HELPER_TASK_NAME.to_string())
 }
 
 fn helper_task_name_for_sid(sid: &str) -> String {
@@ -43,16 +43,39 @@ fn helper_task_name_for_sid(sid: &str) -> String {
     format!("{HELPER_TASK_NAME}-{clean}")
 }
 
-/// The older env-based task name (`WinMedicHelper-DOMAIN-USER`), kept only
-/// for cleaning up pre-existing tasks registered by older releases or as a
-/// fallback if the token SID cannot be read.
-fn legacy_helper_task_name() -> String {
-    let account = format!(
-        "{}-{}",
-        std::env::var("USERDOMAIN").unwrap_or_default(),
-        std::env::var("USERNAME").unwrap_or_default()
-    );
-    let account: String = account
+/// Whether `text` has the syntax of a Windows SID (`S-<rev>-<auth>[-<subauth>...]`).
+fn looks_like_sid(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("S-").or_else(|| text.strip_prefix("s-")) else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(revision) = parts.next() else {
+        return false;
+    };
+    let mut count = 0usize;
+    if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 1
+}
+
+/// Build the older env-based task name (`WinMedicHelper-DOMAIN-USER`), kept
+/// only for cleaning up pre-existing tasks registered by older releases.
+///
+/// Returns `None` when either variable is empty or when the combined suffix
+/// looks like a Windows SID (`S-1-...`), preventing manipulated `USERDOMAIN` /
+/// `USERNAME` env vars from colliding with another user's SID-named task.
+fn legacy_helper_task_name_for(domain: &str, user: &str) -> Option<String> {
+    if domain.trim().is_empty() || user.trim().is_empty() {
+        return None;
+    }
+    let account: String = format!("{domain}-{user}")
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -62,7 +85,16 @@ fn legacy_helper_task_name() -> String {
             }
         })
         .collect();
-    format!("{HELPER_TASK_NAME}-{account}")
+    if looks_like_sid(&account) {
+        return None;
+    }
+    Some(format!("{HELPER_TASK_NAME}-{account}"))
+}
+
+fn legacy_helper_task_name() -> Option<String> {
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    legacy_helper_task_name_for(&domain, &user)
 }
 
 /// The `/SC` schedule and `/MO` modifier for a helper frequency, if schtasks
@@ -177,15 +209,33 @@ fn location_advice(problem: &str) -> String {
     )
 }
 
+/// Resolve `exe` to its canonical target after verifying both the caller path
+/// (allowing an admin-owned WinGet `--scope machine` link in `Program Files`)
+/// and the canonical target are changeable by administrators only.
+fn resolve_verified_helper_exe(exe: &Path) -> Result<std::path::PathBuf, String> {
+    resolve_verified_helper_exe_with(exe, helper_location_problem)
+}
+
+fn resolve_verified_helper_exe_with(
+    exe: &Path,
+    location_problem: impl Fn(&Path) -> Option<String>,
+) -> Result<std::path::PathBuf, String> {
+    let canonical = std::fs::canonicalize(exe)
+        .map(|resolved| crate::utils::acl::plain(&resolved))
+        .map_err(|e| location_advice(&format!("{} could not be resolved ({e})", exe.display())))?;
+    if let Some(problem) = location_problem(exe) {
+        return Err(problem);
+    }
+    if let Some(problem) = location_problem(&canonical) {
+        return Err(problem);
+    }
+    Ok(canonical)
+}
+
 /// Create or replace the helper task so that it runs the canonicalized `exe`.
 #[cfg(windows)]
 fn register_helper_task(exe: &Path, frequency_hours: u32) -> Result<(), String> {
-    if let Some(problem) = helper_location_problem(exe) {
-        return Err(problem);
-    }
-    let canonical = std::fs::canonicalize(exe)
-        .map(|resolved| crate::utils::acl::plain(&resolved))
-        .map_err(|e| format!("{} could not be resolved ({e})", exe.display()))?;
+    let canonical = resolve_verified_helper_exe(exe)?;
     let (schedule, modifier) = helper_schedule(frequency_hours).ok_or_else(|| {
         format!(
             "Task Scheduler cannot repeat every {frequency_hours} h: use 1-23 hours or whole days"
@@ -209,27 +259,34 @@ fn register_helper_task(exe: &Path, frequency_hours: u32) -> Result<(), String> 
         "/f",
     ])?;
     check(output, "Could not create the scheduled task")?;
-    let legacy = legacy_helper_task_name();
-    if legacy != name && query_helper_task(&legacy).is_some() {
+    if let Some(legacy) = legacy_helper_task_name()
+        && legacy != name
+        && query_helper_task(&legacy).is_some_and(|xml| task_owned_by_current_user(&xml))
+    {
         let _ = schtasks(&["/delete", "/tn", &legacy, "/f"]);
     }
     Ok(())
 }
 
-/// Delete the helper task, if there is one (including any legacy env-named task).
+/// Delete the helper task, if there is one owned by the current user
+/// (including any legacy env-named task whose `<UserId>` matches the current
+/// token SID).
 #[cfg(windows)]
 fn delete_helper_task() -> Result<(), String> {
     let name = helper_task_name();
-    let legacy = legacy_helper_task_name();
-    if query_helper_task(&name).is_some() {
-        // Only a task that exists is deleted, so a failure here is a real
-        // one (access denied, say) rather than "there was nothing to delete".
+    if query_helper_task(&name).is_some_and(|xml| task_owned_by_current_user(&xml)) {
+        // Only a task that exists and belongs to this account is deleted, so a
+        // failure here is a real one (access denied, say) rather than "there
+        // was nothing to delete".
         check(
             schtasks(&["/delete", "/tn", &name, "/f"])?,
             "Could not delete the scheduled task",
         )?;
     }
-    if legacy != name && query_helper_task(&legacy).is_some() {
+    if let Some(legacy) = legacy_helper_task_name()
+        && legacy != name
+        && query_helper_task(&legacy).is_some_and(|xml| task_owned_by_current_user(&xml))
+    {
         check(
             schtasks(&["/delete", "/tn", &legacy, "/f"])?,
             "Could not delete the scheduled task",
@@ -238,7 +295,8 @@ fn delete_helper_task() -> Result<(), String> {
     Ok(())
 }
 
-/// End the background scan the task is running right now, if it is one.
+/// End the background scan the task is running right now, if it is one owned
+/// by the current user.
 ///
 /// It runs from the same winmedic.exe, which cannot be deleted while it
 /// does: for [`crate::utils::self_remove`]. Best effort, since a task that
@@ -247,11 +305,13 @@ pub fn end_running_helper() {
     #[cfg(windows)]
     {
         let name = helper_task_name();
-        if query_helper_task(&name).is_some() {
+        if query_helper_task(&name).is_some_and(|xml| task_owned_by_current_user(&xml)) {
             let _ = schtasks(&["/end", "/tn", &name]);
         }
-        let legacy = legacy_helper_task_name();
-        if legacy != name && query_helper_task(&legacy).is_some() {
+        if let Some(legacy) = legacy_helper_task_name()
+            && legacy != name
+            && query_helper_task(&legacy).is_some_and(|xml| task_owned_by_current_user(&xml))
+        {
             let _ = schtasks(&["/end", "/tn", &legacy]);
         }
     }
@@ -284,6 +344,105 @@ fn helper_task_is_current(exe: &Path) -> bool {
         .map(|resolved| crate::utils::acl::plain(&resolved))
         .unwrap_or_else(|_| exe.to_path_buf());
     query_helper_task(&helper_task_name()).is_some_and(|xml| task_runs(&xml, &conhost, &canonical))
+}
+
+/// Extract the `<UserId>` inside `<Principals>...</Principals>` from a
+/// scheduled task's XML definition.
+fn principal_user_id(xml: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open = "<principals>";
+    let close = "</principals>";
+    let start = lower.find(open)? + open.len();
+    let end = lower[start..].find(close)? + start;
+    let principals = &xml[start..end];
+    let uid = xml_tag_value(principals, "UserId")?;
+    (!uid.is_empty()).then_some(uid)
+}
+
+/// Whether the task XML's `<Principals>/<UserId>` belongs to `current_sid`
+/// (or to `current_account` in `DOMAIN\User` form when `<UserId>` is not a
+/// SID). Never matches a task owned by a different SID or missing `<UserId>`.
+fn task_owned_by_user(xml: &str, current_sid: &str, current_account: Option<&str>) -> bool {
+    let Some(user_id) = principal_user_id(xml) else {
+        return false;
+    };
+    if user_id.eq_ignore_ascii_case(current_sid) {
+        return true;
+    }
+    if looks_like_sid(&user_id) {
+        return false;
+    }
+    current_account.is_some_and(|account| user_id.eq_ignore_ascii_case(account))
+}
+
+/// Resolve the current process token's `DOMAIN\User` account name directly
+/// from Windows (never from mutable environment variables).
+#[cfg(windows)]
+fn current_user_account_from_token() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = core::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == FALSE {
+            return None;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, core::ptr::null_mut(), 0, &mut needed);
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == FALSE {
+            return None;
+        }
+        let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let mut name = [0u16; 256];
+        let mut domain = [0u16; 256];
+        let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+        let mut kind: SID_NAME_USE = 0;
+        if LookupAccountSidW(
+            core::ptr::null(),
+            user.User.Sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        ) == FALSE
+        {
+            return None;
+        }
+        let name = String::from_utf16_lossy(&name[..name_len as usize]);
+        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        if name.is_empty() {
+            return None;
+        }
+        if domain.is_empty() {
+            Some(name)
+        } else {
+            Some(format!(r"{domain}\{name}"))
+        }
+    }
+}
+
+/// Whether `xml` describes a task owned by the signed-in token user. Fails
+/// closed if the token SID cannot be read.
+#[cfg(windows)]
+fn task_owned_by_current_user(xml: &str) -> bool {
+    let Some(sid) = crate::utils::admin::current_user_sid() else {
+        return false;
+    };
+    let account = current_user_account_from_token();
+    task_owned_by_user(xml, &sid, account.as_deref())
 }
 
 /// Extract the trimmed inner text of `<tag>...</tag>` from XML, matching the
@@ -637,5 +796,119 @@ mod tests {
         assert!(!is_legacy_autostart(
             r#""C:\Program Files\Other\app.exe" /min"#
         ));
+    }
+
+    #[test]
+    fn legacy_task_name_cannot_collide_with_sid_named_tasks() {
+        // Manipulated env vars attempting to forge another user's SID task name.
+        assert_eq!(
+            legacy_helper_task_name_for("S-1-5-21-1111111111-2222222222-3333333333", "1002"),
+            None
+        );
+        assert_eq!(legacy_helper_task_name_for("s-1-5", "18"), None);
+        assert_eq!(legacy_helper_task_name_for("", "alice"), None);
+        assert_eq!(legacy_helper_task_name_for("CORP", ""), None);
+
+        // Normal domain + username still yields the legacy cleanup name.
+        assert_eq!(
+            legacy_helper_task_name_for("CORP", "alice").as_deref(),
+            Some("WinMedicHelper-CORP-alice")
+        );
+    }
+
+    #[test]
+    fn task_ownership_requires_matching_principal_sid_or_token_account() {
+        let xml = captured_task(TASK);
+        let owner_sid = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+        let other_sid = "S-1-5-21-1111111111-2222222222-3333333333-1002";
+
+        // Matching SID passes.
+        assert!(task_owned_by_user(&xml, owner_sid, Some(r"PC\User")));
+        // Different user's SID (e.g. hyphen-colliding CORP-EU\alice vs CORP\eu-alice) is rejected.
+        assert!(!task_owned_by_user(&xml, other_sid, Some(r"PC\User")));
+
+        // A task whose <UserId> is a legacy DOMAIN\User string matches only the
+        // token-derived account, never a different account or missing account.
+        let named_xml = xml.replace(owner_sid, r"CORP-EU\alice");
+        assert!(task_owned_by_user(
+            &named_xml,
+            owner_sid,
+            Some(r"CORP-EU\alice")
+        ));
+        assert!(!task_owned_by_user(
+            &named_xml,
+            other_sid,
+            Some(r"CORP\eu-alice")
+        ));
+        assert!(!task_owned_by_user(&named_xml, owner_sid, None));
+
+        // Missing <UserId> fails closed, even if another element mentions the SID.
+        let no_uid = xml
+            .replace(&format!("<UserId>{owner_sid}</UserId>"), "")
+            .replace(
+                "<Author>PC\\User</Author>",
+                &format!("<Author><UserId>{owner_sid}</UserId></Author>"),
+            );
+        assert!(!task_owned_by_user(&no_uid, owner_sid, Some(r"PC\User")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_verified_helper_exe_resolves_trusted_link_and_rejects_untrusted() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_bg_link_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pkg_dir = base.join(r"WinGet\Packages\SecretLUL.WinMedic_test");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let pkg_exe = pkg_dir.join("winmedic.exe");
+        std::fs::write(&pkg_exe, b"MZ").unwrap();
+
+        let link_dir = base.join(r"WinGet\Links");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&pkg_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let via_link = link_dir.join("winmedic.exe");
+        // Production check rejects user-writable temp link/binary.
+        let err = resolve_verified_helper_exe(&via_link).unwrap_err();
+        assert!(err.contains("Copy winmedic.exe"), "{err}");
+
+        // When both link and canonical target pass the admin-only ACL check
+        // (as under `C:\Program Files\WinGet\Links` -> `Packages`), resolves
+        // to the canonical package binary.
+        let resolved = resolve_verified_helper_exe_with(&via_link, |_| None)
+            .expect("trusted link and target must resolve");
+        assert_eq!(
+            resolved.to_string_lossy().to_ascii_lowercase(),
+            crate::utils::acl::plain(&std::fs::canonicalize(&pkg_exe).unwrap())
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        );
+
+        // If the link itself fails ACL check, must fail even if target passes.
+        let link_err = resolve_verified_helper_exe_with(&via_link, |p| {
+            p.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("links")
+                .then(|| "user can change link".to_string())
+        })
+        .unwrap_err();
+        assert!(link_err.contains("user can change link"), "{link_err}");
+
+        let _ = std::fs::remove_dir(&link_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

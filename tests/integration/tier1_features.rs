@@ -810,11 +810,11 @@ async fn test_tier1_f11_triage_navigation_bounds() {
 // ============================================================================
 
 #[test]
-fn test_tier1_f12_all_modules_count_equals_fourteen() {
+fn test_tier1_f12_all_modules_count_equals_seventeen() {
     let cfg = ModuleConfig::default();
     let runner = Arc::new(ProgrammableMockRunner::new());
     let modules = get_all_modules_with_runner(&cfg, runner);
-    assert_eq!(modules.len(), 14);
+    assert_eq!(modules.len(), 17);
 }
 
 #[test]
@@ -873,17 +873,17 @@ fn test_tier1_f12_system_cleaner_metadata() {
 }
 
 #[test]
-fn test_tier1_f12_diagnostic_engine_contains_all_fourteen_modules() {
+fn test_tier1_f12_diagnostic_engine_contains_all_seventeen_modules() {
     let config = AppConfig::default();
     let runner = Arc::new(ProgrammableMockRunner::new());
     let engine = DiagnosticEngine::with_runner(&config, runner);
-    assert_eq!(engine.modules().len(), 14);
+    assert_eq!(engine.modules().len(), 17);
 }
 
 #[tokio::test]
-async fn test_tier1_f12_app_initializes_with_fourteen_module_statuses() {
+async fn test_tier1_f12_app_initializes_with_seventeen_module_statuses() {
     let app = App::new();
-    assert_eq!(app.module_statuses.len(), 14);
+    assert_eq!(app.module_statuses.len(), 17);
     assert!(
         app.module_statuses
             .iter()
@@ -893,6 +893,21 @@ async fn test_tier1_f12_app_initializes_with_fourteen_module_statuses() {
         app.module_statuses
             .iter()
             .any(|(id, ..)| id == "whea_logger")
+    );
+    assert!(
+        app.module_statuses
+            .iter()
+            .any(|(id, ..)| id == "search_index")
+    );
+    assert!(
+        app.module_statuses
+            .iter()
+            .any(|(id, ..)| id == "shell_folders")
+    );
+    assert!(
+        app.module_statuses
+            .iter()
+            .any(|(id, ..)| id == "power_battery")
     );
 }
 

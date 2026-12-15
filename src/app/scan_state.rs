@@ -178,24 +178,17 @@ impl ScanState {
         Self::save_to(self, &Self::file_path())
     }
 
-    /// Write atomically, through a temp file renamed over the target.
+    /// Write atomically without following symlinks or directory junctions.
     ///
     /// The window and the WinMedicHelper task both write this file, and the
-    /// window re-reads it every second. A plain write let either of them read,
-    /// or leave behind, half a file.
+    /// window re-reads it every second. Using `write_atomic_no_follow` avoids
+    /// partial reads and prevents an unprivileged NTFS junction in
+    /// `%APPDATA%\WinMedic` (or a predictable temp path) from redirecting an
+    /// elevated write.
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-        // Per process, so the two writers never share a temp file.
-        let tmp_path = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp_path, json)?;
-        std::fs::rename(&tmp_path, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-        })
+        crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
     }
 }
 
@@ -503,5 +496,68 @@ mod tests {
     #[test]
     fn this_machine_knows_when_it_started() {
         assert!(current_boot_time().is_some_and(|secs| secs > 1_700_000_000));
+    }
+
+    #[test]
+    fn save_to_creates_missing_parent_and_leaves_no_temp_files() {
+        let root =
+            std::env::temp_dir().join(format!("winmedic_scan_state_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("nested").join(SCAN_STATE_FILE_NAME);
+        let state = ScanState::new(88, Vec::new(), Vec::new(), Some(4));
+
+        state.save_to(&target).expect("save into nested dir");
+        assert_eq!(ScanState::load_from(&target).unwrap().health_score, 88);
+
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name(), SCAN_STATE_FILE_NAME);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_to_rejects_ntfs_junction_parent_and_ancestor() {
+        use std::os::windows::process::CommandExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "winmedic_scan_state_junction_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let victim = root.join("victim");
+        let link = root.join("link");
+        std::fs::create_dir_all(&victim).unwrap();
+
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&victim)
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()
+                .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let state = ScanState::new(92, Vec::new(), Vec::new(), Some(5));
+
+        let direct_err = state
+            .save_to(&link.join(SCAN_STATE_FILE_NAME))
+            .expect_err("junction parent must be rejected");
+        assert_eq!(direct_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!victim.join(SCAN_STATE_FILE_NAME).exists());
+
+        let nested_err = state
+            .save_to(&link.join("sub").join(SCAN_STATE_FILE_NAME))
+            .expect_err("junction ancestor must be rejected");
+        assert_eq!(nested_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!victim.join("sub").exists());
+
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

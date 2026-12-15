@@ -125,6 +125,38 @@ fn md_code_block(content: &str) -> String {
     format!("{fence}\n{content}\n{fence}")
 }
 
+/// A CommonMark/GFM inline code span holding `content`.
+///
+/// Backslashes are literal inside code spans, so characters like `_` must NOT
+/// be backslash-escaped. Instead, line breaks are flattened to spaces, the
+/// opening/closing backtick fence is chosen one backtick longer than the
+/// longest consecutive run of backticks in `content`, and a single padding
+/// space is added on both sides whenever `content` starts or ends with a
+/// backtick or both starts and ends with a space (CommonMark 0.31.2 §6.1).
+fn md_inline_code(content: &str) -> String {
+    let flat = content
+        .split(is_line_break)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in flat.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let starts_or_ends_with_backtick = flat.starts_with('`') || flat.ends_with('`');
+    let all_spaces = !flat.is_empty() && flat.bytes().all(|b| b == b' ');
+    let needs_pad = starts_or_ends_with_backtick
+        || (flat.starts_with(' ') && flat.ends_with(' ') && !all_spaces);
+    if needs_pad {
+        format!("{fence} {flat} {fence}")
+    } else {
+        format!("{fence}{flat}{fence}")
+    }
+}
+
 impl DiagnosticReporter {
     /// Print a styled banner in CLI mode
     pub fn print_banner() {
@@ -355,9 +387,9 @@ impl DiagnosticReporter {
                 md.push_str("**Resolved:**\n");
                 for item in &diff.resolved {
                     md.push_str(&format!(
-                        "- {} (`{}`)\n",
+                        "- {} ({})\n",
                         escape_md(&item.title),
-                        escape_md(&item.id)
+                        md_inline_code(&item.id)
                     ));
                 }
                 md.push('\n');
@@ -366,9 +398,9 @@ impl DiagnosticReporter {
                 md.push_str("**New findings:**\n");
                 for item in &diff.new {
                     md.push_str(&format!(
-                        "- {} (`{}`)\n",
+                        "- {} ({})\n",
                         escape_md(&item.title),
-                        escape_md(&item.id)
+                        md_inline_code(&item.id)
                     ));
                 }
                 md.push('\n');
@@ -1110,5 +1142,50 @@ mod tests {
         assert!(
             !DiagnosticReporter::to_html(&[], 100, &[], 0, &[]).contains("Changes Since Last Scan")
         );
+    }
+
+    /// Regression test for Bug #40: inline code spans in Markdown diff reports
+    /// must not backslash-escape underscores and must pick a safe backtick
+    /// fence when an ID contains backticks.
+    #[test]
+    fn md_inline_code_and_diff_issue_ids_follow_commonmark_rules() {
+        use crate::engine::scan_diff::ScanSnapshot;
+
+        assert_eq!(md_inline_code("sys_sfc_corrupt"), "`sys_sfc_corrupt`");
+        assert_eq!(md_inline_code("net_dns_failure"), "`net_dns_failure`");
+        assert_eq!(md_inline_code("a`b"), "``a`b``");
+        assert_eq!(md_inline_code("`lead`"), "`` `lead` ``");
+        assert_eq!(md_inline_code("``double``"), "``` ``double`` ```");
+        assert_eq!(md_inline_code(" padded "), "`  padded  `");
+        assert_eq!(md_inline_code("line1\nline2"), "`line1 line2`");
+
+        let mut resolved = finding("Corrupt system files", "sfc");
+        resolved.id = "sys_sfc_corrupt".to_string();
+        let mut added = finding("Broken DNS", "dns");
+        added.id = "net_dns_failure".to_string();
+        let mut ticky = finding("Backtick ID", "tick");
+        ticky.id = "`weird_id`".to_string();
+
+        let prev = ScanSnapshot::from_issues_at(&[resolved], 70, "2026-12-12 08:00:00");
+        let curr = ScanSnapshot::from_issues_at(
+            &[added.clone(), ticky.clone()],
+            60,
+            "2026-12-12 09:00:00",
+        );
+        let diff = prev.diff_against(&curr);
+
+        let md = DiagnosticReporter::to_markdown_with_diff(
+            &[added, ticky],
+            60,
+            &[],
+            0,
+            &[],
+            Some(&diff),
+        );
+        assert!(md.contains("(`sys_sfc_corrupt`)"), "{md}");
+        assert!(md.contains("(`net_dns_failure`)"), "{md}");
+        assert!(md.contains("(`` `weird_id` ``)"), "{md}");
+        assert!(!md.contains(r"sys\_sfc\_corrupt"), "{md}");
+        assert!(!md.contains(r"net\_dns\_failure"), "{md}");
     }
 }

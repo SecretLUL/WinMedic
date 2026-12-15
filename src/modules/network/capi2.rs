@@ -1,0 +1,829 @@
+//! CAPI2 Event 4107 (corrupted/expired CTL / AuthRoot cache) check and repair.
+//!
+//! Windows' Cryptographic Services (`cryptsvc`) automatically downloads the
+//! third-party root Certificate Trust List (`authrootstl.cab`) from Windows
+//! Update. When the Cryptnet URL cache holds a corrupted or expired cabinet
+//! file, Windows logs `Microsoft-Windows-CAPI2` Event 4107 in the `Application`
+//! event log ("Failed extract of third-party root list from auto update cab"),
+//! which can break HTTPS/TLS certificate validation, Windows Update, Microsoft
+//! Store, and code-signature verification.
+//!
+//! Detection queries the `Application` event log via language-neutral
+//! `wevtutil qe ... /f:xml` ([`crate::utils::event_xml`]) over the last 30 days
+//! for failure Event `4107` and its direct success counterparts (`4098` —
+//! successful auto-update retrieval of the third-party root list CAB; `4111` —
+//! successful auto-update of the third-party root list, verified against the
+//! Windows `Microsoft-Windows-CAPI2` manifest). Only Event `4107` occurrences
+//! strictly newer than the most recent `4098`/`4111` success count, and at
+//! least [`MIN_OCCURRENCES`] (2) are required to avoid one-off transient
+//! network hiccups. Failed or refused queries record [`NOT_CHECKED`] in
+//! [`Unchecked`] instead of reporting healthy.
+//!
+//! Repair strictly respects `auto_restart_services`:
+//! - When `auto_restart_services` is `true`, the finding is offered as an
+//!   opt-in `RiskScore::High` repair (unticked by default, no reboot required,
+//!   pinned to [`RepairPhase::PoliciesAndServices`] so Phase 1 network/DNS/
+//!   proxy/clock repairs complete before fetching fresh AuthRoot data). It
+//!   stops `cryptsvc` (and running dependents via [`StartAgain`]), clears the
+//!   Cryptnet URL cache (`certutil -urlcache * delete`), restarts `cryptsvc`
+//!   and verifies its running state via `sc query`, and verifies a fresh
+//!   AuthRoot CTL download via `certutil -generateSSTFromWU` into a temporary
+//!   file that is removed immediately afterward.
+//! - When `auto_restart_services` is `false`, the scan emits clear advice-only
+//!   ([`BY_HAND`]) remediation instructions, and calling [`fix_capi2_cache`]
+//!   refuses cleanly without stopping any service.
+
+use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::modules::Unchecked;
+use crate::utils::cmd::CommandRunner;
+use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
+use crate::utils::service::{self, SERVICE_DISABLED, StartAgain};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Stable issue ID for recurring CAPI2 Event 4107 CTL/AuthRoot failures.
+pub const ISSUE_ID: &str = "net_capi2_ctl_corrupt";
+
+/// User-facing `not_checked` note when the Application event log could not be
+/// queried for CAPI2 Event 4107.
+pub const NOT_CHECKED: &str = "CAPI2 certificate cache errors (Event 4107) were not checked: the Application event log could not be read.";
+
+/// Windows Event Log provider name for CAPI2 Event 4107 (logged on the
+/// `Application` channel).
+pub const CAPI2_PROVIDER: &str = "Microsoft-Windows-CAPI2";
+
+/// Event ID for "Failed extract of third-party root list from auto update cab".
+pub const CAPI2_CTL_EVENT_ID: u32 = 4107;
+
+/// Event IDs logged on the `Application` channel when Windows successfully
+/// retrieves (`4098`) or updates (`4111`) the third-party root list CAB
+/// (verified via `wevtutil gp Microsoft-Windows-CAPI2 /ge:true /gm:true`).
+/// Any Event `4107` older than or equal to the newest of these is resolved.
+pub const CAPI2_CTL_SUCCESS_EVENT_IDS: [u32; 2] = [4098, 4111];
+
+/// Lookback window in days.
+pub const LOOKBACK_DAYS: u64 = 30;
+
+/// Lookback window in milliseconds for `wevtutil` XPath `timediff(@SystemTime)`.
+pub const LOOKBACK_MS: u64 = LOOKBACK_DAYS * 24 * 3_600_000;
+
+/// Minimum recurring occurrences within [`LOOKBACK_DAYS`] required before
+/// raising a finding (filters out one-off transient network hiccups).
+pub const MIN_OCCURRENCES: usize = 2;
+
+/// Maximum events requested from `wevtutil` (newest first).
+const MAX_EVENTS: usize = 200;
+
+/// Windows service owning the cryptographic catalog and certificate caches.
+const CRYPTSVC: &str = "cryptsvc";
+
+/// Build the language-neutral `wevtutil` arguments querying `Application` for
+/// `Microsoft-Windows-CAPI2` failure Event `4107` and success Events `4098` /
+/// `4111` within the last 30 days.
+pub fn capi2_events_query() -> Vec<String> {
+    event_query(
+        "Application",
+        &format!(
+            "Provider[@Name='{CAPI2_PROVIDER}'] and (EventID={CAPI2_CTL_EVENT_ID} or EventID=4098 or EventID=4111) and TimeCreated[timediff(@SystemTime) <= {LOOKBACK_MS}]"
+        ),
+        MAX_EVENTS,
+    )
+}
+
+/// Summary of recurring CAPI2 Event 4107 occurrences parsed from XML events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capi2Summary {
+    pub count: usize,
+    pub newest_summary: Option<String>,
+    pub oldest_summary: Option<String>,
+    pub cab_urls: Vec<String>,
+    pub recent_lines: Vec<String>,
+}
+
+/// Filter `events` to `Microsoft-Windows-CAPI2` Event 4107 failures that
+/// occurred strictly after the newest Event `4098` / `4111` success, and
+/// summarize them when at least [`MIN_OCCURRENCES`] unresolved failures exist.
+pub fn summarize_capi2_4107(events: &[EventRecord]) -> Option<Capi2Summary> {
+    let capi2: Vec<&EventRecord> = events
+        .iter()
+        .filter(|e| e.provider.eq_ignore_ascii_case(CAPI2_PROVIDER))
+        .collect();
+
+    let last_success = capi2
+        .iter()
+        .filter(|e| CAPI2_CTL_SUCCESS_EVENT_IDS.contains(&e.event_id))
+        .filter_map(|e| logged_at(e))
+        .max();
+
+    let matching: Vec<&EventRecord> = capi2
+        .into_iter()
+        .filter(|e| e.event_id == CAPI2_CTL_EVENT_ID)
+        .filter(|e| match last_success {
+            Some(recovered_at) => logged_at(e).is_some_and(|when| when > recovered_at),
+            None => true,
+        })
+        .collect();
+    if matching.len() < MIN_OCCURRENCES {
+        return None;
+    }
+
+    let mut cab_urls: Vec<String> = Vec::new();
+    for event in &matching {
+        for (_, value) in &event.data {
+            let trimmed = value.trim();
+            if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                && !cab_urls.iter().any(|u| u.eq_ignore_ascii_case(trimmed))
+            {
+                cab_urls.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let recent_lines: Vec<String> = matching
+        .iter()
+        .take(5)
+        .map(|event| event.summary())
+        .collect();
+
+    Some(Capi2Summary {
+        count: matching.len(),
+        newest_summary: matching.first().map(|e| e.summary()),
+        oldest_summary: matching.last().map(|e| e.summary()),
+        cab_urls,
+        recent_lines,
+    })
+}
+
+/// Scan entry point for `@integrator` inside `NetworkModule::scan`.
+///
+/// Queries the Application event log for recurring CAPI2 Event 4107 failures
+/// over the last 30 days. When `auto_restart_services` is `false`, returns an
+/// advice-only finding instead of an automated service-restarting repair.
+pub(crate) async fn scan_capi2(
+    runner: &dyn CommandRunner,
+    auto_restart_services: bool,
+    not_checked: &Unchecked,
+) -> Vec<Issue> {
+    let query = capi2_events_query();
+    let args: Vec<&str> = query.iter().map(String::as_str).collect();
+    let output = runner
+        .run("wevtutil.exe", &args, Duration::from_secs(15))
+        .await;
+
+    let events = match read_events(output) {
+        Ok(events) => events,
+        Err(_) => {
+            not_checked.push(NOT_CHECKED);
+            return Vec::new();
+        }
+    };
+
+    let Some(summary) = summarize_capi2_4107(&events) else {
+        return Vec::new();
+    };
+
+    vec![build_capi2_issue(&summary, auto_restart_services)]
+}
+
+fn build_capi2_issue(summary: &Capi2Summary, auto_restart_services: bool) -> Issue {
+    let mut details = vec![
+        format!("Event Log: Application ({CAPI2_PROVIDER}, Event ID {CAPI2_CTL_EVENT_ID})"),
+        format!(
+            "Unresolved occurrences since last successful AuthRoot update (4098/4111) in last {LOOKBACK_DAYS} days: {}",
+            summary.count
+        ),
+        "Cache scope note: certutil -urlcache * delete clears the elevated user CryptnetUrlCache; WinMedic also attempts certutil -sid 22 -urlcache * delete for the LocalSystem cache used by cryptsvc."
+            .to_string(),
+    ];
+    if !summary.cab_urls.is_empty() {
+        details.push(format!(
+            "Failing CTL URL(s): {}",
+            summary.cab_urls.join(", ")
+        ));
+    }
+    if !summary.recent_lines.is_empty() {
+        details.push("Recent events:".to_string());
+        for line in &summary.recent_lines {
+            details.push(format!("  {line}"));
+        }
+    }
+
+    let description = format!(
+        "Windows logged {} CAPI2 Event 4107 failures in the last {LOOKBACK_DAYS} days while extracting the third-party root Certificate Trust List (AuthRoot CTL) from Windows Update. A corrupted or stale Cryptnet URL cache causes repeated certificate chain validation errors affecting HTTPS websites, Windows Update, the Microsoft Store, and signed installers.",
+        summary.count
+    );
+
+    if !auto_restart_services {
+        return Issue::new(
+            ISSUE_ID,
+            "network",
+            format!(
+                "Recurring CAPI2 certificate cache errors ({}x Event 4107)",
+                summary.count
+            ),
+            "Network & DNS",
+            Severity::Warning,
+            RiskScore::High,
+            format!(
+                "{description} Automatic service restarts are currently turned off in WinMedic settings, so WinMedic will not stop and restart Cryptographic Services (cryptsvc) automatically."
+            ),
+            details.join("\n"),
+            "Clear the Cryptnet URL cache, restart Cryptographic Services (cryptsvc), and refresh the AuthRoot CTL",
+            vec![
+                format!(
+                    "{BY_HAND}Either turn on 'Restart services automatically' in WinMedic Settings and rescan, or run these steps in an elevated terminal:"
+                ),
+                format!(
+                    "{BY_HAND}Stop cryptsvc (net stop cryptsvc), clear the URL cache (certutil -urlcache * delete), and start cryptsvc again (net start cryptsvc)"
+                ),
+                format!(
+                    "{BY_HAND}Verify AuthRoot downloads cleanly (certutil -generateSSTFromWU %TEMP%\\roots.sst) and confirm no firewall or proxy blocks Windows Update"
+                ),
+            ],
+        )
+        .with_advice_only()
+        .with_repair_phase(RepairPhase::PoliciesAndServices)
+        .with_benefit(RepairBenefit::Internet);
+    }
+
+    let mut issue = Issue::new(
+        ISSUE_ID,
+        "network",
+        format!(
+            "Recurring CAPI2 certificate cache errors ({}x Event 4107)",
+            summary.count
+        ),
+        "Network & DNS",
+        Severity::Warning,
+        RiskScore::High,
+        format!(
+            "{description} Clearing the Cryptnet URL cache, restarting Cryptographic Services (cryptsvc), and verifying a fresh AuthRoot download resolves stale cache corruption. Left unselected because restarting cryptsvc (and any running dependent services) briefly interrupts certificate validation."
+        ),
+        details.join("\n"),
+        "Clear the Cryptnet URL cache, restart Cryptographic Services (cryptsvc), and verify AuthRoot CTL refresh",
+        vec![
+            "Verify Cryptographic Services (cryptsvc) is not disabled".to_string(),
+            "Stop cryptsvc (after any running dependent services)".to_string(),
+            "Clear the Cryptnet URL cache (certutil -urlcache * delete)".to_string(),
+            "Start cryptsvc (and any stopped dependent services) and verify running state"
+                .to_string(),
+            "Verify a fresh AuthRoot certificate list download from Windows Update (certutil -generateSSTFromWU)"
+                .to_string(),
+        ],
+    )
+    .with_repair_phase(RepairPhase::PoliciesAndServices)
+    .with_benefit(RepairBenefit::Internet);
+    issue.is_selected = false;
+    issue
+}
+
+/// Repair entry point for `@integrator` inside `NetworkModule::fix` for
+/// [`ISSUE_ID`].
+pub(crate) async fn fix_capi2_cache(
+    runner: Arc<dyn CommandRunner>,
+    auto_restart_services: bool,
+) -> Result<String, String> {
+    let temp_dir = std::env::temp_dir();
+    fix_capi2_cache_with_temp_dir(runner, auto_restart_services, &temp_dir).await
+}
+
+async fn fix_capi2_cache_with_temp_dir(
+    runner: Arc<dyn CommandRunner>,
+    auto_restart_services: bool,
+    temp_dir: &Path,
+) -> Result<String, String> {
+    if !auto_restart_services {
+        return Err(
+            "Skipped: refreshing the CAPI2 certificate cache requires stopping and restarting Cryptographic Services (cryptsvc). Turn on 'Restart services automatically' in the settings, or run 'certutil -urlcache * delete' and restart cryptsvc manually."
+                .to_string(),
+        );
+    }
+
+    match service::start_type(&*runner, CRYPTSVC).await {
+        Ok(Some(SERVICE_DISABLED)) => {
+            return Err(
+                "Cryptographic Services (cryptsvc) is disabled. Re-enable cryptsvc first before refreshing the CAPI2 certificate cache."
+                    .to_string(),
+            );
+        }
+        Ok(None) => {
+            return Err(
+                "Cryptographic Services (cryptsvc) is not installed on this system.".to_string(),
+            );
+        }
+        Ok(Some(_)) => {}
+        Err(err) => {
+            return Err(format!(
+                "Could not read Cryptographic Services (cryptsvc) configuration before repair: {err}"
+            ));
+        }
+    }
+
+    let mut guard = StartAgain::new(runner.clone());
+    if let Err(err) = guard.stop(CRYPTSVC).await {
+        let restart_note = restart_after_error(guard).await;
+        return Err(format!(
+            "{err}, so the Cryptnet URL cache was not cleared. {restart_note}"
+        ));
+    }
+
+    let clear_res = runner
+        .run(
+            "certutil.exe",
+            &["-urlcache", "*", "delete"],
+            Duration::from_secs(30),
+        )
+        .await;
+
+    let clear_err = match clear_res {
+        Ok(out) if out.success => None,
+        Ok(out) => Some(format!(
+            "certutil -urlcache * delete failed (exit code {:?}): {}",
+            out.exit_code,
+            first_non_empty(&out.stderr, &out.stdout)
+        )),
+        Err(err) => Some(format!(
+            "certutil -urlcache * delete could not be run: {err}"
+        )),
+    };
+
+    if let Some(err) = clear_err {
+        let restart_note = restart_after_error(guard).await;
+        return Err(format!("{err}. {restart_note}"));
+    }
+
+    // Best-effort LocalSystem CryptnetUrlCache cleanup (SID 22) used by
+    // cryptsvc for machine-wide AuthRoot retrieval.
+    let system_cache_cleared = runner
+        .run(
+            "certutil.exe",
+            &["-sid", "22", "-urlcache", "*", "delete"],
+            Duration::from_secs(30),
+        )
+        .await
+        .is_ok_and(|out| out.success);
+
+    // Start cryptsvc (and any stopped dependent services) back up and verify
+    // each one reaches SERVICE_RUNNING / SERVICE_START_PENDING via `sc query`.
+    match guard.start().await {
+        Ok(not_running) if not_running.is_empty() => {}
+        Ok(not_running) => {
+            let list = not_running
+                .into_iter()
+                .map(|(svc, state)| format!("{svc} (state {state:?})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Cleared the Cryptnet URL cache, but these services did not return to a running state: {list}. Restart Windows to start them."
+            ));
+        }
+        Err(err) => {
+            return Err(format!(
+                "Cleared the Cryptnet URL cache, but could not verify that Cryptographic Services (cryptsvc) started again: {err}"
+            ));
+        }
+    }
+
+    // Read-back / refresh verification: fetch the current AuthRoot CTL from
+    // Windows Update into a temporary .sst file and remove it immediately.
+    let sst_path = temp_dir.join(format!(
+        "winmedic_authroot_{}_{}.sst",
+        std::process::id(),
+        chrono::Local::now().format("%Y%m%d_%H%M%S_%f")
+    ));
+    let sst_arg = sst_path.to_string_lossy().into_owned();
+    let refresh_res = runner
+        .run(
+            "certutil.exe",
+            &["-generateSSTFromWU", &sst_arg],
+            Duration::from_secs(60),
+        )
+        .await;
+    let _ = std::fs::remove_file(&sst_path);
+
+    match refresh_res {
+        Ok(out) if out.success => {
+            let scope_note = if system_cache_cleared {
+                "Cleared both the elevated user and LocalSystem (-sid 22) Cryptnet URL caches"
+            } else {
+                "Cleared the elevated user Cryptnet URL cache (LocalSystem -sid 22 cache cleanup was not available on this host)"
+            };
+            Ok(format!(
+                "{scope_note}, restarted Cryptographic Services (cryptsvc), and verified a fresh AuthRoot certificate list download from Windows Update. Once Windows records a successful AuthRoot update (Event 4098/4111), older Event 4107 entries are ignored on subsequent scans."
+            ))
+        }
+        Ok(out) => Err(format!(
+            "Cleared the Cryptnet URL cache and verified Cryptographic Services (cryptsvc) is running again, but refreshing the AuthRoot certificate list from Windows Update failed (certutil -generateSSTFromWU exit code {:?}): {}. Check internet connectivity, proxy settings, or whether AuthRoot auto-update is disabled by policy.",
+            out.exit_code,
+            first_non_empty(&out.stderr, &out.stdout)
+        )),
+        Err(err) => Err(format!(
+            "Cleared the Cryptnet URL cache and verified Cryptographic Services (cryptsvc) is running again, but certutil -generateSSTFromWU could not be run: {err}"
+        )),
+    }
+}
+
+async fn restart_after_error(guard: StartAgain) -> String {
+    match guard.start().await {
+        Ok(not_running) if not_running.is_empty() => {
+            "Cryptographic Services (cryptsvc) and its dependent services were started again."
+                .to_string()
+        }
+        Ok(not_running) => {
+            let list = not_running
+                .into_iter()
+                .map(|(svc, state)| format!("{svc} (state {state:?})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "These services could not be started again: {list}. Restart Windows to start them."
+            )
+        }
+        Err(err) => format!(
+            "Could not confirm that stopped services started again ({err}). Restart Windows if certificate validation fails."
+        ),
+    }
+}
+
+fn first_non_empty<'a>(primary: &'a str, secondary: &'a str) -> &'a str {
+    primary
+        .lines()
+        .chain(secondary.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("(no output)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::utils::service::test_support::{
+        ServiceManager, enumdepend_cryptsvc, enumdepend_cryptsvc_running, sc_qc_output,
+        sc_query_output,
+    };
+    use crate::utils::test_tmp::TempDir;
+
+    const ONE_CAPI2_4107_XML: &str = "\
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+  <System>\
+    <Provider Name='Microsoft-Windows-CAPI2'/>\
+    <EventID>4107</EventID>\
+    <Level>2</Level>\
+    <TimeCreated SystemTime='2026-12-10T14:22:01.1234567Z'/>\
+    <Channel>Application</Channel>\
+  </System>\
+  <EventData>\
+    <Data>http://www.download.windowsupdate.com/msdownload/update/v3/static/trustedr/en/authrootstl.cab</Data>\
+    <Data>A required certificate is not within its validity period when verifying against the current system clock or the timestamp in the signed file.</Data>\
+  </EventData>\
+</Event>";
+
+    const TWO_CAPI2_4107_XML: &str =
+        include_str!("../../../tests/fixtures/events/capi2_4107_constructed.xml");
+
+    #[test]
+    fn query_targets_application_log_with_30_day_xml_xpath() {
+        let args = capi2_events_query();
+        assert_eq!(&args[..2], ["qe", "Application"]);
+        assert!(
+            args[2].contains("Provider[@Name='Microsoft-Windows-CAPI2']")
+                && args[2].contains("EventID=4107")
+                && args[2].contains("EventID=4098")
+                && args[2].contains("EventID=4111")
+                && args[2].contains("timediff(@SystemTime) <= 2592000000"),
+            "{}",
+            args[2]
+        );
+        assert!(args.contains(&"/f:xml".to_string()));
+        assert!(args.contains(&"/rd:true".to_string()));
+    }
+
+    #[tokio::test]
+    async fn scan_clears_finding_when_4107s_are_older_than_success_event_4098_or_4111() {
+        for success_id in CAPI2_CTL_SUCCESS_EVENT_IDS {
+            let xml = format!(
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+                  <System>\
+                    <Provider Name='Microsoft-Windows-CAPI2'/>\
+                    <EventID>{success_id}</EventID>\
+                    <Level>4</Level>\
+                    <TimeCreated SystemTime='2026-12-13T10:00:00.0000000Z'/>\
+                    <Channel>Application</Channel>\
+                  </System>\
+                  <EventData/>\
+                </Event>{TWO_CAPI2_4107_XML}"
+            );
+            let mock = MockCommandRunner::new();
+            mock.add_response("wevtutil.exe", CmdOutput::ok(xml));
+            let unchecked = Unchecked::default();
+
+            let issues = scan_capi2(&mock, true, &unchecked).await;
+            assert!(
+                issues.is_empty(),
+                "Event {success_id} newer than 4107s must clear the finding"
+            );
+            assert!(unchecked.notes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_flags_only_when_two_or_more_4107s_are_newer_than_last_success() {
+        // Older success (2026-12-09) followed by 2 newer 4107s (Dec 10 & Dec 12) -> finding (2x).
+        let xml_two_newer = format!(
+            "{TWO_CAPI2_4107_XML}\
+            <Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+              <System>\
+                <Provider Name='Microsoft-Windows-CAPI2'/>\
+                <EventID>4111</EventID>\
+                <Level>4</Level>\
+                <TimeCreated SystemTime='2026-12-09T08:00:00.0000000Z'/>\
+                <Channel>Application</Channel>\
+              </System>\
+              <EventData/>\
+            </Event>"
+        );
+        let mock = MockCommandRunner::new();
+        mock.add_response("wevtutil.exe", CmdOutput::ok(xml_two_newer));
+        let unchecked = Unchecked::default();
+
+        let issues = scan_capi2(&mock, true, &unchecked).await;
+        assert_eq!(issues.len(), 1);
+        assert!(
+            issues[0].title.contains("2x Event 4107"),
+            "{}",
+            issues[0].title
+        );
+
+        // Success between the two 4107s (Dec 11) -> only 1 unresolved 4107 (Dec 12) -> no finding.
+        let xml_one_newer = format!(
+            "{TWO_CAPI2_4107_XML}\
+            <Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+              <System>\
+                <Provider Name='Microsoft-Windows-CAPI2'/>\
+                <EventID>4098</EventID>\
+                <Level>4</Level>\
+                <TimeCreated SystemTime='2026-12-11T08:00:00.0000000Z'/>\
+                <Channel>Application</Channel>\
+              </System>\
+              <EventData/>\
+            </Event>"
+        );
+        let mock_one = MockCommandRunner::new();
+        mock_one.add_response("wevtutil.exe", CmdOutput::ok(xml_one_newer));
+        let unchecked_one = Unchecked::default();
+        assert!(scan_capi2(&mock_one, true, &unchecked_one).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_ignores_empty_log_and_single_transient_event() {
+        for xml in ["", ONE_CAPI2_4107_XML] {
+            let mock = MockCommandRunner::new();
+            mock.add_response("wevtutil.exe", CmdOutput::ok(xml));
+            let unchecked = Unchecked::default();
+
+            let issues = scan_capi2(&mock, true, &unchecked).await;
+            assert!(issues.is_empty(), "must not flag < 2 events");
+            assert!(unchecked.notes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_marks_unchecked_when_wevtutil_fails_or_log_disabled() {
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "wevtutil.exe",
+            CmdOutput::failed(15007, "The specified channel could not be found."),
+        );
+        let unchecked = Unchecked::default();
+
+        let issues = scan_capi2(&mock, true, &unchecked).await;
+        assert!(issues.is_empty());
+        assert_eq!(unchecked.notes(), vec![NOT_CHECKED.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn scan_flags_recurring_4107_as_high_risk_unticked_when_restart_allowed() {
+        let mock = MockCommandRunner::new();
+        mock.add_response("wevtutil.exe", CmdOutput::ok(TWO_CAPI2_4107_XML));
+        let unchecked = Unchecked::default();
+
+        let issues = scan_capi2(&mock, true, &unchecked).await;
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.id, ISSUE_ID);
+        assert_eq!(issue.module_id, "network");
+        assert_eq!(issue.severity, Severity::Warning);
+        assert_eq!(issue.risk_score, RiskScore::High);
+        assert!(!issue.is_selected);
+        assert!(!issue.requires_reboot);
+        assert!(!issue.advice_only);
+        assert_eq!(
+            issue.effective_repair_phase(),
+            RepairPhase::PoliciesAndServices
+        );
+        assert!(issue.technical_details.contains("authrootstl.cab"));
+        assert!(unchecked.notes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_emits_advice_only_when_auto_restart_services_is_disabled() {
+        let mock = MockCommandRunner::new();
+        mock.add_response("wevtutil.exe", CmdOutput::ok(TWO_CAPI2_4107_XML));
+        let unchecked = Unchecked::default();
+
+        let issues = scan_capi2(&mock, false, &unchecked).await;
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.id, ISSUE_ID);
+        assert!(issue.advice_only);
+        assert!(!issue.is_selected);
+        assert!(issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)));
+    }
+
+    #[tokio::test]
+    async fn fix_refuses_when_auto_restart_services_is_disabled() {
+        let mock = Arc::new(MockCommandRunner::new());
+
+        let err = fix_capi2_cache(mock.clone(), false).await.unwrap_err();
+        assert!(err.contains("Restart services automatically"), "{err}");
+        assert!(
+            mock.executed().is_empty(),
+            "must execute no commands when auto_restart_services is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_refuses_when_cryptsvc_is_disabled() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "sc.exe qc cryptsvc",
+            CmdOutput::ok(sc_qc_output("cryptsvc", 4)),
+        );
+        let tmp = TempDir::new("capi2_svc_disabled");
+
+        let err = fix_capi2_cache_with_temp_dir(mock.clone(), true, tmp.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("cryptsvc) is disabled"), "{err}");
+        assert!(!mock.executed().iter().any(|c| c.contains("net.exe stop")));
+    }
+
+    /// Composite runner forwarding `sc`/`net` to the realistic `ServiceManager`
+    /// fixture and answering `sc qc` / `certutil` calls cleanly.
+    struct Capi2TestRunner {
+        services: ServiceManager,
+        certutil_clear: CmdOutput,
+        certutil_refresh: CmdOutput,
+        executed: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for Capi2TestRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            let cmd = format!("{program} {}", args.join(" "));
+            self.executed.lock().unwrap().push(cmd);
+            match (program, args) {
+                ("sc.exe", ["qc", "cryptsvc"]) => Ok(CmdOutput::ok(sc_qc_output("cryptsvc", 2))),
+                ("certutil.exe", ["-urlcache", "*", "delete"]) => Ok(self.certutil_clear.clone()),
+                ("certutil.exe", ["-sid", "22", "-urlcache", "*", "delete"]) => {
+                    Ok(self.certutil_clear.clone())
+                }
+                ("certutil.exe", ["-generateSSTFromWU", _]) => Ok(self.certutil_refresh.clone()),
+                _ => self.services.run(program, args, timeout).await,
+            }
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<tokio::sync::mpsc::Sender<String>>,
+            timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout).await
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_stops_dependents_and_cryptsvc_clears_cache_restarts_and_verifies_sst() {
+        let services =
+            ServiceManager::running(&["cryptsvc", "AppIDSvc", "applockerfltr", "IsolationSession"])
+                .depends(
+                    "cryptsvc",
+                    &["AppIDSvc", "applockerfltr", "IsolationSession"],
+                )
+                .enumdepend("cryptsvc", enumdepend_cryptsvc_running());
+
+        let runner = Arc::new(Capi2TestRunner {
+            services,
+            certutil_clear: CmdOutput::ok("CertUtil: -URLCache command completed successfully."),
+            certutil_refresh: CmdOutput::ok(
+                "CertUtil: -generateSSTFromWU command completed successfully.",
+            ),
+            executed: std::sync::Mutex::new(Vec::new()),
+        });
+        let tmp = TempDir::new("capi2_ok");
+
+        let msg = fix_capi2_cache_with_temp_dir(runner.clone(), true, tmp.path())
+            .await
+            .expect("repair succeeds");
+        assert!(msg.contains("verified a fresh AuthRoot"), "{msg}");
+        assert!(runner.services.runs("cryptsvc"));
+        assert!(runner.services.runs("AppIDSvc"));
+        assert!(runner.services.runs("applockerfltr"));
+        assert!(runner.services.runs("IsolationSession"));
+        assert_eq!(
+            runner.services.net_commands(),
+            [
+                "net.exe stop IsolationSession",
+                "net.exe stop applockerfltr",
+                "net.exe stop AppIDSvc",
+                "net.exe stop cryptsvc",
+                "net.exe start cryptsvc",
+                "net.exe start AppIDSvc",
+                "net.exe start applockerfltr",
+                "net.exe start IsolationSession",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_restarts_cryptsvc_when_certutil_clear_fails() {
+        let services =
+            ServiceManager::running(&["cryptsvc"]).enumdepend("cryptsvc", enumdepend_cryptsvc());
+
+        let runner = Arc::new(Capi2TestRunner {
+            services,
+            certutil_clear: CmdOutput::failed(5, "Access is denied."),
+            certutil_refresh: CmdOutput::ok(""),
+            executed: std::sync::Mutex::new(Vec::new()),
+        });
+        let tmp = TempDir::new("capi2_clear_fail");
+
+        let err = fix_capi2_cache_with_temp_dir(runner.clone(), true, tmp.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("Access is denied."), "{err}");
+        assert!(
+            runner.services.runs("cryptsvc"),
+            "cryptsvc must be restarted even when certutil fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_fails_honestly_when_authroot_refresh_fails() {
+        let services =
+            ServiceManager::running(&["cryptsvc"]).enumdepend("cryptsvc", enumdepend_cryptsvc());
+
+        let runner = Arc::new(Capi2TestRunner {
+            services,
+            certutil_clear: CmdOutput::ok("Ok"),
+            certutil_refresh: CmdOutput::failed(
+                -2147012889,
+                "The server name or address could not be resolved",
+            ),
+            executed: std::sync::Mutex::new(Vec::new()),
+        });
+        let tmp = TempDir::new("capi2_wu_fail");
+
+        let err = fix_capi2_cache_with_temp_dir(runner.clone(), true, tmp.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("certutil -generateSSTFromWU"), "{err}");
+        assert!(runner.services.runs("cryptsvc"));
+    }
+
+    #[tokio::test]
+    async fn fix_fails_honestly_if_cryptsvc_does_not_restart() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "sc.exe qc cryptsvc",
+            CmdOutput::ok(sc_qc_output("cryptsvc", 2)),
+        );
+        mock.add_response(
+            "sc.exe enumdepend cryptsvc",
+            CmdOutput::ok(enumdepend_cryptsvc()),
+        );
+        mock.add_response("net.exe stop cryptsvc", CmdOutput::ok(""));
+        mock.add_response("net.exe start cryptsvc", CmdOutput::failed(2, "failed"));
+        // Always reports STOPPED on sc query -> stop succeeds, start read-back fails.
+        mock.add_response(
+            "sc.exe query cryptsvc",
+            CmdOutput::ok(sc_query_output("cryptsvc", 1)),
+        );
+        mock.add_response("certutil.exe -urlcache * delete", CmdOutput::ok("Ok"));
+
+        let tmp = TempDir::new("capi2_start_fail");
+        let err = fix_capi2_cache_with_temp_dir(mock, true, tmp.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("did not return to a running state"), "{err}");
+    }
+}

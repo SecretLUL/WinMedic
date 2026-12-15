@@ -1,9 +1,11 @@
+#[cfg(windows)]
+use crate::utils::acl;
 use crate::utils::fs_stats;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Default maximum size in bytes before rotating log files (5 MB).
@@ -99,66 +101,59 @@ impl AuditLogger {
     /// ...
     /// history.jsonl -> history.1.jsonl
     ///
+    /// Caller must hold `canonical_dir` pinned open without `FILE_SHARE_DELETE`
+    /// so no ancestor can be swapped for a junction during rotation.
+    ///
     /// Serialized with an exclusive lock file (`share_mode(0)` +
     /// `FILE_FLAG_DELETE_ON_CLOSE` on Windows) so concurrent GUI and
     /// WinMedicHelper processes cannot shift generations twice and drop a
     /// rotated file.
-    fn rotate_if_needed(&self, dir: &Path, filename: &str, ext: &str) {
-        if !fs_stats::reached_without_link(dir) {
-            return;
-        }
-        let base_path = dir.join(format!("{}.{}", filename, ext));
-        let aside = dir.join(format!("{}.0.{}", filename, ext));
-        let needs_rotate = std::fs::symlink_metadata(&base_path)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.len() >= self.max_file_size)
-            || aside
-                .symlink_metadata()
-                .is_ok_and(|m| !m.file_type().is_symlink());
+    fn rotate_if_needed(&self, canonical_dir: &Path, filename: &str, ext: &str) {
+        let base_path = canonical_dir.join(format!("{}.{}", filename, ext));
+        let aside = canonical_dir.join(format!("{}.0.{}", filename, ext));
+        let needs_rotate = plain_file_len(&base_path).is_some_and(|len| len >= self.max_file_size)
+            || is_plain_file(&aside);
         if !needs_rotate {
             return;
         }
 
-        let Some(_lock) = acquire_rotation_lock(dir, filename, ext) else {
+        let Some(_lock) = acquire_rotation_lock(canonical_dir, filename, ext) else {
             return;
         };
 
         // Re-check under the exclusive lock so a second writer that raced on
         // the size check does not rotate a freshly created file.
-        if !aside.exists() {
-            let still_over = std::fs::symlink_metadata(&base_path).is_ok_and(|meta| {
-                !meta.file_type().is_symlink() && meta.len() >= self.max_file_size
-            });
+        if aside.symlink_metadata().is_err() {
+            let still_over =
+                plain_file_len(&base_path).is_some_and(|len| len >= self.max_file_size);
             if !still_over || std::fs::rename(&base_path, &aside).is_err() {
                 return;
             }
-        } else if aside
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
+        } else if !is_plain_file(&aside) {
             return;
         }
 
         // Delete the oldest rotated file if it exceeds the max backup count.
-        let oldest = dir.join(format!("{}.{}.{}", filename, MAX_ROTATED_FILES, ext));
-        if oldest.symlink_metadata().is_ok() {
+        let oldest = canonical_dir.join(format!("{}.{}.{}", filename, MAX_ROTATED_FILES, ext));
+        if is_plain_file(&oldest) {
             let _ = std::fs::remove_file(oldest);
         }
 
-        // Shift existing rotated files downwards.
+        // Shift existing rotated files downwards, refusing to touch or
+        // overwrite any planted symlink or reparse point.
         for i in (1..MAX_ROTATED_FILES).rev() {
-            let src = dir.join(format!("{}.{}.{}", filename, i, ext));
-            let dst = dir.join(format!("{}.{}.{}", filename, i + 1, ext));
-            if src
-                .symlink_metadata()
-                .is_ok_and(|m| !m.file_type().is_symlink())
-            {
+            let src = canonical_dir.join(format!("{}.{}.{}", filename, i, ext));
+            let dst = canonical_dir.join(format!("{}.{}.{}", filename, i + 1, ext));
+            if is_plain_file(&src) && !is_reparse_path(&dst) {
                 let _ = std::fs::rename(src, dst);
             }
         }
 
         // What was the active log file becomes .1.
-        let first_backup = dir.join(format!("{}.1.{}", filename, ext));
-        let _ = std::fs::rename(&aside, first_backup);
+        let first_backup = canonical_dir.join(format!("{}.1.{}", filename, ext));
+        if is_plain_file(&aside) && !is_reparse_path(&first_backup) {
+            let _ = std::fs::rename(&aside, first_backup);
+        }
     }
 
     /// Append an entry in O(1) time to append-only JSONL and formatted text log.
@@ -200,13 +195,13 @@ impl AuditLogger {
         let Some(dir) = self.log_dir.as_deref() else {
             return;
         };
-        if !fs_stats::reached_without_link(dir) {
+        // Hold the log directory open without FILE_SHARE_DELETE for the whole
+        // write + rotation sequence and verify GetFinalPathNameByHandleW so no
+        // unprivileged process can swap `logs` (or an ancestor) for a junction.
+        let Some((_pinned_dir, canonical_dir)) = open_pinned_log_dir(dir, true) else {
             return;
-        }
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        Self::migrate_legacy_json_if_needed(dir);
+        };
+        Self::migrate_legacy_json_pinned(&canonical_dir);
 
         let entry = AuditEntry {
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -219,8 +214,7 @@ impl AuditLogger {
         };
 
         // 1. Text log (audit.log)
-        self.rotate_if_needed(dir, "audit", "log");
-        let log_file = dir.join("audit.log");
+        self.rotate_if_needed(&canonical_dir, "audit", "log");
         let took = duration_ms
             .map(|ms| format!(" ({})", format_audit_duration(ms)))
             .unwrap_or_default();
@@ -237,16 +231,15 @@ impl AuditLogger {
 
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
-        if let Ok(mut f) = fs_stats::open_no_follow(&log_file, &mut opts) {
+        if let Ok(mut f) = open_verified_file(&canonical_dir, "audit.log", &mut opts, 0) {
             let _ = f.write_all(line.as_bytes());
         }
 
         // 2. Append-only JSONL log (history.jsonl)
-        self.rotate_if_needed(dir, "history", "jsonl");
-        let history_file = dir.join("history.jsonl");
+        self.rotate_if_needed(&canonical_dir, "history", "jsonl");
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
-        if let Ok(mut f) = fs_stats::open_no_follow(&history_file, &mut opts) {
+        if let Ok(mut f) = open_verified_file(&canonical_dir, "history.jsonl", &mut opts, 0) {
             append_entry(&mut f, &entry);
         }
     }
@@ -362,57 +355,297 @@ impl AuditLogger {
         entries
     }
 
-    /// Migrate legacy history.json to history.jsonl if present.
+    /// Migrate legacy history.json to history.jsonl if present, verifying
+    /// through pinned non-following handles that neither `dir` nor
+    /// `history.json` is a symlink or junction before reading or deleting it.
     fn migrate_legacy_json_if_needed(dir: &Path) {
-        if !fs_stats::reached_without_link(dir) {
+        let Some((_pinned_dir, canonical_dir)) = open_pinned_log_dir(dir, false) else {
+            return;
+        };
+        Self::migrate_legacy_json_pinned(&canonical_dir);
+    }
+
+    fn migrate_legacy_json_pinned(canonical_dir: &Path) {
+        let jsonl_file = canonical_dir.join("history.jsonl");
+        if jsonl_file.symlink_metadata().is_ok() {
             return;
         }
-        let legacy_file = dir.join("history.json");
-        let jsonl_file = dir.join("history.jsonl");
+        let legacy_path = canonical_dir.join("history.json");
+        if !is_plain_file(&legacy_path) {
+            return;
+        }
 
-        if legacy_file.exists() && !jsonl_file.exists() {
-            if let Ok(content) = std::fs::read_to_string(&legacy_file)
-                && let Ok(legacy_entries) = serde_json::from_str::<Vec<AuditEntry>>(&content)
-            {
-                let mut opts = OpenOptions::new();
-                opts.create(true).append(true);
-                if let Ok(mut f) = fs_stats::open_no_follow(&jsonl_file, &mut opts) {
-                    for entry in &legacy_entries {
-                        append_entry(&mut f, entry);
-                    }
+        let mut read_opts = OpenOptions::new();
+        read_opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
+            // Request DELETE on the exact handle we read and exclude concurrent
+            // openers so `history.json` cannot be swapped before disposal.
+            read_opts
+                .access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(0);
+        }
+        let Ok(mut legacy_file) =
+            open_verified_file(canonical_dir, "history.json", &mut read_opts, 0)
+        else {
+            return;
+        };
+
+        let mut content = String::new();
+        if legacy_file.read_to_string(&mut content).is_ok()
+            && let Ok(legacy_entries) = serde_json::from_str::<Vec<AuditEntry>>(&content)
+        {
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            if let Ok(mut f) = open_verified_file(canonical_dir, "history.jsonl", &mut opts, 0) {
+                for entry in &legacy_entries {
+                    append_entry(&mut f, entry);
                 }
             }
-            let _ = std::fs::remove_file(legacy_file);
+        }
+
+        // Delete the exact verified legacy handle (zero TOCTOU).
+        #[cfg(windows)]
+        {
+            let _ = mark_handle_delete_on_close(&legacy_file);
+        }
+        #[cfg(not(windows))]
+        {
+            drop(legacy_file);
+            if is_plain_file(&legacy_path) {
+                let _ = std::fs::remove_file(&legacy_path);
+            }
         }
     }
 
     pub fn get_raw_log(&self) -> String {
-        self.log_dir
-            .as_deref()
-            .and_then(|dir| std::fs::read_to_string(dir.join("audit.log")).ok())
-            .unwrap_or_default()
+        let Some(dir) = self.log_dir.as_deref() else {
+            return String::new();
+        };
+        let Some((_pinned_dir, canonical_dir)) = open_pinned_log_dir(dir, false) else {
+            return String::new();
+        };
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let Ok(mut f) = open_verified_file(&canonical_dir, "audit.log", &mut opts, 0) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        let _ = f.read_to_string(&mut out);
+        out
     }
 }
 
-/// Acquire an exclusive non-blocking rotation lock in `dir` for
-/// `<filename>.<ext>`. Returns `None` if another writer holds the lock.
-fn acquire_rotation_lock(dir: &Path, filename: &str, ext: &str) -> Option<File> {
-    let lock_path = dir.join(format!(".{filename}.{ext}.rotate.lock"));
-    if !fs_stats::reached_without_link(&lock_path) {
+/// Create `dir` and missing ancestors without traversing any symlink or
+/// directory junction.
+fn create_dir_all_no_follow(dir: &Path) -> Result<(), ()> {
+    let ancestors: Vec<&Path> = dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for folder in ancestors.into_iter().rev() {
+        match folder.symlink_metadata() {
+            Ok(meta) => {
+                if is_reparse_meta(&meta) || !meta.is_dir() {
+                    return Err(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(err) = std::fs::create_dir(folder)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(());
+                }
+                let Ok(meta) = folder.symlink_metadata() else {
+                    return Err(());
+                };
+                if is_reparse_meta(&meta) || !meta.is_dir() {
+                    return Err(());
+                }
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_meta(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_reparse_path(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| is_reparse_meta(&meta))
+}
+
+fn is_plain_file(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| !is_reparse_meta(&meta) && meta.is_file())
+}
+
+fn plain_file_len(path: &Path) -> Option<u64> {
+    let meta = path.symlink_metadata().ok()?;
+    (!is_reparse_meta(&meta) && meta.is_file()).then_some(meta.len())
+}
+
+/// Pin `dir` open without `FILE_SHARE_DELETE` (preventing any unprivileged
+/// process from renaming or swapping `dir` or its ancestors into a junction)
+/// and verify its `GetFinalPathNameByHandleW` matches `dir` directly.
+fn open_pinned_log_dir(dir: &Path, create: bool) -> Option<(File, PathBuf)> {
+    if !fs_stats::reached_without_link(dir) {
+        return None;
+    }
+    if create {
+        create_dir_all_no_follow(dir).ok()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let handle = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .ok()?;
+        let meta = handle.metadata().ok()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return None;
+        }
+        let canonical = acl::final_path_of_file(&handle).ok()?;
+        if !acl::same_final_path(dir, &canonical) {
+            return None;
+        }
+        Some((handle, canonical))
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = dir.symlink_metadata().ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        let handle = File::open(dir).ok()?;
+        Some((handle, dir.to_path_buf()))
+    }
+}
+
+/// Open `canonical_dir.join(name)` without following reparse points and verify
+/// the opened handle is a plain file whose final path matches the expected
+/// path inside the pinned directory.
+fn open_verified_file(
+    canonical_dir: &Path,
+    name: &str,
+    opts: &mut OpenOptions,
+    extra_flags: u32,
+) -> std::io::Result<File> {
+    let path = canonical_dir.join(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
+        let file = opts.open(&path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or non-file", path.display()),
+            ));
+        }
+        let actual = acl::final_path_of_file(&file)?;
+        if !acl::same_final_path(&path, &actual) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} resolved outside pinned log dir to {}",
+                    path.display(),
+                    actual.display()
+                ),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = extra_flags;
+        let file = fs_stats::open_no_follow(&path, opts)?;
+        if file.metadata()?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a directory", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Mark an already-open verified file handle for deletion on close via
+/// `SetFileInformationByHandle(FileDispositionInfo)`.
+#[cfg(windows)]
+fn mark_handle_delete_on_close(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Acquire an exclusive non-blocking rotation lock in the pinned `canonical_dir`
+/// for `<filename>.<ext>`. Returns `None` if another writer holds the lock or
+/// if a symlink/reparse point is present at the lock path.
+fn acquire_rotation_lock(canonical_dir: &Path, filename: &str, ext: &str) -> Option<File> {
+    let lock_name = format!(".{filename}.{ext}.rotate.lock");
+    if is_reparse_path(&canonical_dir.join(&lock_name)) {
         return None;
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create(true);
     #[cfg(windows)]
-    {
+    let extra_flags = {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        opts.share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE);
-    }
-    opts.open(&lock_path).ok()
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        opts.share_mode(0);
+        FILE_FLAG_DELETE_ON_CLOSE
+    };
+    #[cfg(not(windows))]
+    let extra_flags = 0;
+
+    open_verified_file(canonical_dir, &lock_name, &mut opts, extra_flags).ok()
 }
 
 /// Read the tail of one JSONL file, growing the window until `enough` holds or
@@ -449,9 +682,17 @@ fn parse_utc_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 
 /// Add the entries of the JSONL file `path` to `entries`, in the file's
 /// order; with a `needle`, only those on a line that holds it. A file that
-/// is not there adds nothing.
+/// is not there, or is a link/junction, adds nothing.
 fn read_entries(path: &Path, needle: Option<&str>, entries: &mut Vec<AuditEntry>) {
-    if let Ok(file) = File::open(path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Some((_pinned, canonical_dir)) = open_pinned_log_dir(dir, false) else {
+        return;
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if let Ok(file) = open_verified_file(&canonical_dir, name, &mut opts, 0) {
         entries_from(BufReader::new(file), needle, entries);
     }
 }
@@ -464,7 +705,15 @@ fn read_entries(path: &Path, needle: Option<&str>, entries: &mut Vec<AuditEntry>
 /// A window that starts inside the file starts inside a line, so what comes
 /// before the first line break is left out.
 fn read_end(path: &Path, window: u64, entries: &mut Vec<AuditEntry>) -> bool {
-    let Ok(mut file) = File::open(path) else {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return true;
+    };
+    let Some((_pinned, canonical_dir)) = open_pinned_log_dir(dir, false) else {
+        return true;
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let Ok(mut file) = open_verified_file(&canonical_dir, name, &mut opts, 0) else {
         return true;
     };
     let Ok(len) = file.metadata().map(|meta| meta.len()) else {
@@ -1119,5 +1368,98 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_log_dir_and_parent_junction_are_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_audit_junction_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+
+        // 1. Direct junction as the log dir.
+        let direct_link = base.join("logs_link");
+        make_junction(&direct_link, &victim);
+        let logger = AuditLogger::with_dir_and_size(direct_link.clone(), 64);
+        logger.log("FIX", "storage", "ShouldNotWrite", "SUCCESS", "payload");
+        assert!(logger.get_history().is_empty());
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+        let _ = std::fs::remove_dir(&direct_link);
+
+        // 2. Parent directory is a junction (`WinMedic -> victim`, log dir `WinMedic\logs`).
+        let parent_link = base.join("WinMedic");
+        make_junction(&parent_link, &victim);
+        let nested_logger = AuditLogger::with_dir_and_size(parent_link.join("logs"), 64);
+        nested_logger.log("FIX", "storage", "ShouldNotCreate", "SUCCESS", "payload");
+        assert!(!victim.join("logs").exists());
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir(&parent_link);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_log_dir_blocks_concurrent_rename_and_rejects_reparse_history_json() {
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_audit_pin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log_dir = base.join("logs");
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "precious").unwrap();
+
+        // While pinned, renaming or removing `log_dir` must fail (blocks parent-swap TOCTOU).
+        {
+            let (_pinned, canonical) = open_pinned_log_dir(&log_dir, false).unwrap();
+            assert!(
+                std::fs::rename(&log_dir, base.join("logs_swapped")).is_err(),
+                "pinned log directory must block rename"
+            );
+            assert!(acl::same_final_path(&log_dir, &canonical));
+        }
+
+        // Planting a reparse point (junction) at `history.json` must NOT be
+        // read or deleted by legacy migration, and `victim` stays intact.
+        let planted_legacy = log_dir.join("history.json");
+        make_junction(&planted_legacy, &victim);
+        let logger = AuditLogger::with_dir_and_size(log_dir.clone(), MAX_LOG_FILE_BYTES);
+        assert!(logger.get_history().is_empty());
+        assert!(
+            planted_legacy.symlink_metadata().is_ok(),
+            "reparse point at history.json must not be unlinked/followed"
+        );
+        assert!(victim.join("keep.txt").exists());
+        assert!(!log_dir.join("history.jsonl").exists());
+
+        let _ = std::fs::remove_dir(&planted_legacy);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

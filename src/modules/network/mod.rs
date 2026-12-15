@@ -1,8 +1,11 @@
 mod adapters;
+pub mod capi2;
 mod dns;
 mod ncsi;
 mod nrpt;
 mod proxy;
+pub mod routes;
+pub mod tcp_tuning;
 mod winsock;
 
 #[cfg(test)]
@@ -52,6 +55,8 @@ pub struct NetworkModule {
     backup_dir: PathBuf,
     /// Whether repairs back up touched registry keys before changing them.
     auto_backup_registry: bool,
+    /// Whether repairs may stop and restart Windows services (e.g. `cryptsvc` for CAPI2 cache refresh).
+    auto_restart_services: bool,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
@@ -93,6 +98,7 @@ impl NetworkModule {
             proxy_probe: real_proxy_probe(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             auto_backup_registry: true,
+            auto_restart_services: true,
             not_checked: Default::default(),
         }
     }
@@ -100,6 +106,12 @@ impl NetworkModule {
     /// Control whether registry-editing repairs back up their target key first.
     pub fn backing_up_registry(mut self, enabled: bool) -> Self {
         self.auto_backup_registry = enabled;
+        self
+    }
+
+    /// Control whether repairs may stop and restart Windows services.
+    pub fn restarting_services(mut self, enabled: bool) -> Self {
+        self.auto_restart_services = enabled;
         self
     }
 
@@ -210,7 +222,8 @@ impl NetworkModule {
     }
 
     /// Probe every DNS server listed by an NRPT rule; returns `Some(log)` only
-    /// when every server timed out (`ERROR_TIMEOUT`).
+    /// when every server is unreachable (`ERROR_TIMEOUT`, `10054`
+    /// `WSAECONNRESET`, `10061` `WSAECONNREFUSED`, etc.).
     async fn nrpt_servers_all_dead(&self, servers: &[String]) -> Option<Vec<String>> {
         if servers.is_empty() {
             return None;
@@ -1184,7 +1197,7 @@ impl DiagnosticModule for NetworkModule {
                             let active = ip_reachable == Some(true);
                             (
                                 format!(
-                                    "All loopback DNS servers on this rule timed out ({}).",
+                                    "All loopback DNS servers on this rule did not answer ({}).",
                                     servers.join(", ")
                                 ),
                                 log,
@@ -1200,7 +1213,7 @@ impl DiagnosticModule for NetworkModule {
                             };
                             (
                                 format!(
-                                    "All DNS servers on this rule timed out while IP connectivity works ({}).",
+                                    "All DNS servers on this rule did not answer while IP connectivity works ({}).",
                                     servers.join(", ")
                                 ),
                                 log,
@@ -1769,6 +1782,21 @@ impl DiagnosticModule for NetworkModule {
             }
         }
 
+        // 7. TCP Receive Window Auto-Tuning, stale default routes, and CAPI2 certificate cache
+        send_progress(
+            &progress_tx,
+            self.id(),
+            96,
+            "Checking TCP auto-tuning, default routes, and CAPI2 certificate cache...",
+            Some("Get-NetTCPSetting, Get-NetRoute, and Application log CAPI2 Event 4107..."),
+        )
+        .await;
+        issues.extend(tcp_tuning::scan_tcp_tuning(&*self.runner, &self.not_checked).await);
+        issues.extend(routes::scan_routes(&*self.runner, &self.not_checked).await);
+        issues.extend(
+            capi2::scan_capi2(&*self.runner, self.auto_restart_services, &self.not_checked).await,
+        );
+
         send_progress(
             &progress_tx,
             self.id(),
@@ -1855,6 +1883,13 @@ impl DiagnosticModule for NetworkModule {
                 }
             }
             "net_proxy_active" => self.fix_user_proxy().await,
+            tcp_tuning::ISSUE_ID => tcp_tuning::fix_tcp_autotuning(&*self.runner).await,
+            id if id.starts_with(routes::ISSUE_PREFIX) => {
+                routes::fix_stale_route(&*self.runner, id).await
+            }
+            capi2::ISSUE_ID => {
+                capi2::fix_capi2_cache(self.runner.clone(), self.auto_restart_services).await
+            }
             _ => Err(format!("Unknown issue id: {}", issue_id)),
         }
     }

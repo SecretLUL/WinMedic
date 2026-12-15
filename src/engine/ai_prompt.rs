@@ -81,9 +81,11 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
     // 1. Clear prompt header for the AI assistant.
     out.push_str(
         "Help me diagnose and fix this Windows PC based on this WinMedic scan.\n\
-         Focus on root causes, prioritize open manual/advice-only and hardware/stability \
-         findings (stop codes, WHEA, SMART/storage, GPU TDR, CPU throttling, crash timeline), \
-         and give concise step-by-step instructions.\n\n",
+         Focus on root causes, prioritize open manual/advice-only and hardware/stability/security \
+         findings (stop codes, WHEA, SMART/storage, GPU TDR, Vulkan ICD, Audio APO crashes, \
+         CPU throttling, Modern Standby wake loops, active sleep blockers, battery wear, \
+         Secure Boot 2026 CA rollover, HVCI driver blockers, firewall lockouts, offline recent \
+         boot drivers, and crash timeline), and give concise step-by-step instructions.\n\n",
     );
 
     // Categorize findings without mutating the caller's slice.
@@ -308,20 +310,35 @@ fn finding_priority_key(issue: &Issue) -> (u8, u8) {
 }
 
 /// Whether `issue` carries rich diagnostic signals (stop codes, WHEA, SMART,
-/// storage space, GPU TDR, CPU throttle, crash timeline, or manual advice)
-/// that deserve the larger technical-details budget.
+/// storage/VSS, GPU TDR, Vulkan ICD, Audio APO crashes, CPU throttle, Modern
+/// Standby/battery, Secure Boot 2026 CA, HVCI blockers, firewall lockouts,
+/// offline rescue, crash timeline, or manual advice) that deserve the larger
+/// technical-details budget.
 fn is_high_signal_diagnostic(issue: &Issue) -> bool {
     if issue.advice_only || issue.fix_error.is_some() {
         return true;
     }
     matches!(
         issue.module_id.as_str(),
-        "crash_analysis" | "whea" | "memory" | "storage" | "system_integrity"
+        "crash_analysis"
+            | "whea"
+            | "memory"
+            | "storage"
+            | "system_integrity"
+            | "power_battery"
+            | "offline"
     ) || issue.id.starts_with("crash_")
         || issue.id.starts_with("whea_")
         || issue.id.starts_with("storage_")
+        || issue.id.starts_with("audio_apo_crash_")
+        || issue.id.starts_with("dev_vulkan_")
+        || issue.id.starts_with("power_")
         || issue.id.starts_with("tweak_temp_user_profile")
         || issue.id.starts_with("tweak_bcd_")
+        || issue.id.starts_with("tweak_secure_boot_")
+        || issue.id.starts_with("tweak_hvci_")
+        || issue.id.starts_with("tweak_firewall_")
+        || issue.id.starts_with("offline_")
 }
 
 /// Extract clean, compact, non-empty technical detail lines within a bounded
@@ -653,5 +670,165 @@ mod tests {
         assert!(prompt.contains("## Already Handled in This Session"));
         assert!(prompt.contains("Fixed (1): NCSI active probing disabled"));
         assert!(!prompt.contains("EnableActiveProbing = 0"));
+    }
+
+    #[test]
+    fn prompt_surfaces_new_high_signal_diagnostics_with_full_detail_budget() {
+        let long_fw_details = (1..=12)
+            .map(|i| {
+                format!("Firewall evidence line {i}: Profile=Public DefaultOutboundAction=Block")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let firewall = issue(
+            "tweak_firewall_block_all_outbound",
+            "tweaks",
+            "Windows Firewall blocks all outbound traffic on Public profile",
+            Severity::Critical,
+            &long_fw_details,
+        );
+        let secure_boot = issue(
+            "tweak_secure_boot_ca_rollover",
+            "tweaks",
+            "Secure Boot 2026 CA rollover failed (TPM-WMI 1796)",
+            Severity::Critical,
+            "UEFICA2023Status = InProgress\nUEFICA2023Error = 0x80070005\nTPM-WMI Event 1796",
+        )
+        .with_advice_only();
+        let hvci = issue(
+            "tweak_hvci_incompatible_drivers",
+            "tweaks",
+            "Memory Integrity (HVCI) blocked by incompatible driver",
+            Severity::Warning,
+            "Driver: oldguard.sys (oem42.inf) blocked by CodeIntegrity Event 3033",
+        )
+        .with_advice_only();
+        let apo = issue(
+            "audio_apo_crash_nahimicapo_12345678",
+            "crash_analysis",
+            "Audio enhancement driver NahimicAPO.dll crashed audiodg.exe 5 times",
+            Severity::Warning,
+            "Faulting process: audiodg.exe\nFaulting module: C:\\Program Files\\Vendor\\NahimicAPO.dll (v2.1.0.0)",
+        )
+        .with_advice_only();
+        let vulkan = issue(
+            "dev_vulkan_driver_rtx4080",
+            "devices",
+            "Active GPU Vulkan driver manifest is missing",
+            Severity::Warning,
+            "GPU: NVIDIA GeForce RTX 4080\nMissing ICD: nv-vk64.json",
+        )
+        .with_advice_only();
+        let standby = issue(
+            "power_modern_standby_wake_loop",
+            "power_battery",
+            "Modern Standby wake loop detected",
+            Severity::Warning,
+            "Kernel-Power 507 ExitReason=32\nPower-Troubleshooter Event 1 WakeSource=USB4 Root Router",
+        )
+        .with_advice_only();
+        let battery = issue(
+            "power_battery_wear",
+            "power_battery",
+            "Laptop battery wear is high (54% wear)",
+            Severity::Critical,
+            "DesignedCapacity: 60000 mWh\nFullChargedCapacity: 27600 mWh (54% wear)",
+        )
+        .with_advice_only();
+        let offline_drv = issue(
+            "offline_recent_boot_drivers",
+            "offline",
+            "Recently modified third-party boot-start driver(s) found",
+            Severity::Critical,
+            "Service: BadBootDrv (Start=0)\nImagePath: System32\\drivers\\badboot.sys",
+        )
+        .with_advice_only();
+
+        let prompt = build_ai_prompt(
+            &AiPromptInput {
+                issues: &[
+                    firewall,
+                    secure_boot,
+                    hvci,
+                    apo,
+                    vulkan,
+                    standby,
+                    battery,
+                    offline_drv,
+                ],
+                health_score: 25,
+                scan_diff: None,
+                not_checked: &[],
+                archived_count: 0,
+            },
+            &test_ctx(),
+        );
+
+        // Prompt header names the new diagnostic classes.
+        assert!(prompt.contains("Vulkan ICD"));
+        assert!(prompt.contains("Audio APO crashes"));
+        assert!(prompt.contains("Secure Boot 2026 CA rollover"));
+        assert!(prompt.contains("HVCI driver blockers"));
+        assert!(prompt.contains("Modern Standby wake loops"));
+        assert!(prompt.contains("battery wear"));
+
+        // Non-advice firewall lockout still receives the 18-line high-signal budget (line 12 kept).
+        assert!(prompt.contains("Firewall evidence line 12"));
+        assert!(prompt.contains("TPM-WMI Event 1796"));
+        assert!(prompt.contains("oldguard.sys (oem42.inf)"));
+        assert!(prompt.contains("NahimicAPO.dll (v2.1.0.0)"));
+        assert!(prompt.contains("nv-vk64.json"));
+        assert!(prompt.contains("WakeSource=USB4 Root Router"));
+        assert!(prompt.contains("FullChargedCapacity: 27600 mWh"));
+        assert!(prompt.contains("badboot.sys"));
+    }
+
+    #[test]
+    fn prompt_redacts_pii_in_power_requests_shell_folders_and_apo_paths() {
+        let sleep_req = issue(
+            "power_sleep_requests_active",
+            "power_battery",
+            "Active sleep blocker prevents idle sleep",
+            Severity::Warning,
+            "SYSTEM:\n[PROCESS] \\Device\\HarddiskVolume3\\Users\\AliceDev\\AppData\\Local\\SyncTool\\sync.exe\n[DRIVER] Realtek Audio on WORKSTATION-99",
+        )
+        .with_advice_only();
+        let shell_folder = issue(
+            "shell_folder_documents",
+            "shell_folders",
+            "Documents folder points to a missing path",
+            Severity::Warning,
+            "HKCU\\...\\User Shell Folders\\Personal = C:\\Users\\AliceDev\\OneDrive\\Documents\nOther user: D:\\Users\\BobAdmin\\Documents",
+        );
+        let apo = issue(
+            "audio_apo_crash_customapo_abcdef01",
+            "crash_analysis",
+            "Custom APO crashed audiodg.exe",
+            Severity::Warning,
+            "Faulting module: C:\\Users\\AliceDev\\AppData\\Local\\AudioApp\\CustomAPO.dll on WORKSTATION-99",
+        )
+        .with_advice_only();
+
+        let prompt = build_ai_prompt(
+            &AiPromptInput {
+                issues: &[sleep_req, shell_folder, apo],
+                health_score: 70,
+                scan_diff: None,
+                not_checked: &[],
+                archived_count: 0,
+            },
+            &test_ctx(),
+        );
+
+        let lower = prompt.to_lowercase();
+        assert!(!lower.contains("alicedev"), "username leaked:\n{prompt}");
+        assert!(!lower.contains("bobadmin"), "other user leaked:\n{prompt}");
+        assert!(
+            !lower.contains("workstation-99"),
+            "computer name leaked:\n{prompt}"
+        );
+        assert!(prompt.contains("%USERPROFILE%"), "{prompt}");
+        assert!(prompt.contains("<user>"), "{prompt}");
+        assert!(prompt.contains("<computer>"), "{prompt}");
     }
 }

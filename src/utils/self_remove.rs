@@ -129,11 +129,27 @@ impl Removal {
 
     /// A removal of `exe` and `folders`, refused when a path is not plainly
     /// WinMedic's own.
+    ///
+    /// Package-manager executables (`winget.exe`, `choco.exe`) are included in
+    /// the elevated cleanup script ONLY when their full path chain is strictly
+    /// admin-only (`acl::admin_only_problem(path).is_none()`), eliminating
+    /// elevated TOCTOU code execution through user-writable directories such
+    /// as `%LOCALAPPDATA%\Microsoft\WindowsApps` or non-admin Chocolatey roots.
     pub fn of(
         exe: &Path,
         folders: Vec<PathBuf>,
         pid: u32,
         winget_exe: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::of_with_trust(exe, folders, pid, winget_exe, is_admin_only_exe)
+    }
+
+    fn of_with_trust(
+        exe: &Path,
+        folders: Vec<PathBuf>,
+        pid: u32,
+        winget_exe: Option<PathBuf>,
+        is_trusted_exe: impl Fn(&Path) -> bool,
     ) -> Result<Self, String> {
         // Started through WinGet's link, the running file is the link; the
         // program is where it points, and both go.
@@ -181,8 +197,10 @@ impl Removal {
 
         // Chocolatey removes its package folder itself. Should it leave
         // the folder behind, it goes here once it is empty: `tools`, then
-        // the folder it is in.
-        let chocolatey = chocolatey_exe(&target)
+        // the folder it is in. Never execute a user-writable `choco.exe` from
+        // the elevated cleanup PowerShell.
+        let chocolatey = chocolatey_exe_candidate(&target)
+            .filter(|choco| is_trusted_exe(choco))
             .zip(target.parent())
             .map(|(choco_exe, tools)| ChocolateyInstall {
                 choco_exe,
@@ -195,15 +213,13 @@ impl Removal {
             }
         }
 
+        // Regardless of whether WinMedic itself is a per-user or machine-scope
+        // WinGet install, the cleanup PowerShell runs elevated: never invoke a
+        // user-writable `winget.exe` (including `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`,
+        // which a medium-integrity process could swap during `Wait-Process`).
         let winget = winget_exe.and_then(|winget_exe| {
             let product_code = winget_product_code(&target)?;
-            // For machine-scope installs (under Program Files or any admin-only
-            // path), require `winget_exe` itself to be strictly admin-only.
-            // Executing `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` from
-            // elevated PowerShell is vulnerable to a TOCTOU swap by a
-            // medium-integrity process even if it was an AppExecLink at check
-            // time.
-            if is_machine_scope_winget(&target) && !is_admin_only_winget_exe(&winget_exe) {
+            if !is_trusted_exe(&winget_exe) {
                 return None;
             }
             Some(WingetInstall {
@@ -410,14 +426,20 @@ pub fn winget_product_code(exe: &Path) -> Option<String> {
 
 /// `choco.exe` of the Chocolatey that installed `exe`: the one beside the
 /// `lib` of `...\lib\winmedic\tools\winmedic.exe`, where the package in
-/// `packaging/chocolatey/` puts the program. `None` for a file anywhere else, and
-/// when no `choco.exe` is there.
+/// `packaging/chocolatey/` puts the program. `None` for a file anywhere else,
+/// when no `choco.exe` is there, or when `choco.exe` is modifiable by a
+/// non-administrator (or sits behind an untrusted link/junction).
 ///
 /// Only from the program's own path, never through `PATH` or
 /// `%ChocolateyInstall%`: the last step runs as Administrator, and a
-/// variable is the user's to set. Who can change this `choco.exe` can change
-/// the winmedic.exe below it as well.
+/// variable is the user's to set.
 pub fn chocolatey_exe(exe: &Path) -> Option<PathBuf> {
+    chocolatey_exe_candidate(exe).filter(|choco| is_admin_only_exe(choco))
+}
+
+/// Structural path lookup for `choco.exe` beside `...\lib\winmedic\tools\winmedic.exe`,
+/// before ACL verification.
+fn chocolatey_exe_candidate(exe: &Path) -> Option<PathBuf> {
     let choco = chocolatey_root(exe)?.join("choco.exe");
     (choco.is_absolute() && choco.to_str().is_some() && choco.is_file()).then_some(choco)
 }
@@ -440,49 +462,46 @@ fn chocolatey_root(exe: &Path) -> Option<PathBuf> {
     lib.parent().map(Path::to_path_buf)
 }
 
-/// Whether a WinGet package path is a machine-scope installation (such as
-/// `C:\Program Files\WinGet\Packages\...`) rather than a per-user install.
-fn is_machine_scope_winget(target: &Path) -> bool {
-    let under_program_files = target.components().any(|part| {
-        let s = part.as_os_str().to_string_lossy();
-        s.eq_ignore_ascii_case("Program Files") || s.eq_ignore_ascii_case("Program Files (x86)")
-    });
-    under_program_files || acl::admin_only_problem(target).is_none()
-}
-
-/// `winget.exe` of the account WinMedic runs as, when it is verified to be
-/// either an authentic Windows App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`)
-/// resolving to an admin-protected `Program Files\WindowsApps` binary or an
-/// admin-only executable.
+/// `winget.exe` at an admin-only path that elevated PowerShell can execute
+/// without a TOCTOU swap window.
+///
+/// Never returns the user-writable `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`
+/// alias directly: if that alias is an authentic `IO_REPARSE_TAG_APPEXECLINK`,
+/// resolves it to its target under `Program Files\WindowsApps` and returns that
+/// target ONLY if it passes [`is_admin_only_exe`]. Otherwise returns `None` so
+/// elevated self-removal skips invoking `winget.exe` rather than risking
+/// medium-to-high privilege escalation.
 fn winget_exe() -> Option<PathBuf> {
     let exe = dirs::data_local_dir()?
         .join("Microsoft")
         .join("WindowsApps")
         .join("winget.exe");
-    is_trusted_winget_exe(&exe).then_some(exe)
+    resolve_trusted_winget_exe(&exe)
 }
 
-/// Whether `winget_exe` itself (and its parent chain) can only be modified by
-/// Administrators/SYSTEM — required before running it from elevated PowerShell
-/// for a machine-scope installation without any TOCTOU window.
-fn is_admin_only_winget_exe(winget_exe: &Path) -> bool {
-    acl::admin_only_problem(winget_exe).is_none()
-}
-
-/// Whether `winget_exe` is safe to execute for a per-user installation:
-/// either it passes `acl::admin_only_problem`, or it is an authentic Windows
-/// `IO_REPARSE_TAG_APPEXECLINK` pointing into `Program Files\WindowsApps`.
-fn is_trusted_winget_exe(winget_exe: &Path) -> bool {
-    if is_admin_only_winget_exe(winget_exe) {
-        return true;
+/// Resolve `candidate` to an admin-only `winget.exe` path, or `None` if no
+/// admin-only executable can be verified.
+fn resolve_trusted_winget_exe(candidate: &Path) -> Option<PathBuf> {
+    if is_admin_only_exe(candidate) {
+        return Some(candidate.to_path_buf());
     }
     #[cfg(windows)]
     {
-        if let Some(target) = read_app_exec_link_target(winget_exe) {
-            return is_admin_windows_apps_target(&target);
+        if let Some(target) = read_app_exec_link_target(candidate)
+            && is_admin_windows_apps_target(&target)
+            && is_admin_only_exe(&target)
+        {
+            return Some(target);
         }
     }
-    false
+    None
+}
+
+/// Whether `exe` (and its entire parent chain) can only be modified by
+/// Administrators, SYSTEM, or TrustedInstaller — required before executing any
+/// package-manager binary from elevated PowerShell.
+fn is_admin_only_exe(exe: &Path) -> bool {
+    acl::admin_only_problem(exe).is_none()
 }
 
 /// Whether `target` (the resolved target path stored inside an AppExecLink
@@ -988,9 +1007,12 @@ mod tests {
         let code = "SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe";
         let own = dir.file(&format!(r"WinGet\Packages\{code}\winmedic.exe"));
         let downloaded = dir.file(r"Downloads\winmedic.exe");
-        let winget = dir.path.join("winget.exe");
+        let winget = dir.file("winget.exe");
 
-        let from_winget = Removal::of(&own, vec![], 1, Some(winget.clone())).unwrap();
+        // With a trusted package-manager binary, WinGet is invoked only for
+        // packages inside WinGet\Packages.
+        let from_winget =
+            Removal::of_with_trust(&own, vec![], 1, Some(winget.clone()), |_| true).unwrap();
         assert_eq!(
             from_winget.winget.as_ref().map(|w| w.product_code.as_str()),
             Some(code)
@@ -999,13 +1021,20 @@ mod tests {
             "uninstall --product-code '{code}' --force --silent --disable-interactivity"
         )));
 
-        let by_hand = Removal::of(&downloaded, vec![], 1, Some(winget)).unwrap();
+        let by_hand =
+            Removal::of_with_trust(&downloaded, vec![], 1, Some(winget.clone()), |_| true).unwrap();
         assert_eq!(by_hand.winget, None);
         assert!(!by_hand.cleanup_script().contains("uninstall"));
 
         // Without a winget.exe there is nobody to ask.
         let no_winget = Removal::of(&own, vec![], 1, None).unwrap();
         assert_eq!(no_winget.winget, None);
+
+        // Production Removal::of must NEVER invoke a user-writable winget.exe,
+        // even for a per-user WinGet install.
+        let untrusted_per_user = Removal::of(&own, vec![], 1, Some(winget)).unwrap();
+        assert_eq!(untrusted_per_user.winget, None);
+        assert!(!untrusted_per_user.cleanup_script().contains("uninstall"));
     }
 
     // ----------------------------------------------------------- Chocolatey
@@ -1060,7 +1089,10 @@ mod tests {
         let dir = TempDir::new("chocodetect");
         let (choco, exe) = chocolatey_with_winmedic(&dir);
 
-        assert_eq!(chocolatey_exe(&exe), Some(choco));
+        assert_eq!(chocolatey_exe_candidate(&exe), Some(choco));
+        // A user-writable choco.exe in a temp directory fails the admin-only
+        // ACL check and must never be returned by `chocolatey_exe`.
+        assert_eq!(chocolatey_exe(&exe), None);
 
         // Another package's folder, another file, another place.
         for other in [
@@ -1070,11 +1102,13 @@ mod tests {
             r"chocolatey\winmedic\tools\winmedic.exe",
             r"Downloads\winmedic.exe",
         ] {
+            assert_eq!(chocolatey_exe_candidate(&dir.file(other)), None, "{other}");
             assert_eq!(chocolatey_exe(&dir.file(other)), None, "{other}");
         }
 
         // A folder that only looks like one: no `choco.exe` to ask.
         let lookalike = dir.file(r"elsewhere\lib\winmedic\tools\winmedic.exe");
+        assert_eq!(chocolatey_exe_candidate(&lookalike), None);
         assert_eq!(chocolatey_exe(&lookalike), None);
     }
 
@@ -1084,8 +1118,16 @@ mod tests {
         let (_, exe) = chocolatey_with_winmedic(&dir);
         let downloaded = dir.file(r"Downloads\winmedic.exe");
 
+        // Production Removal::of refuses to invoke a user-writable choco.exe.
+        let untrusted = Removal::of(&exe, vec![], 1, None).unwrap();
+        assert_eq!(
+            untrusted.chocolatey, None,
+            "user-writable choco.exe must never be invoked from elevated cleanup"
+        );
+        assert!(!untrusted.cleanup_script().contains("choco.exe"));
+
         // Only the plan and the script's text: the script is never run.
-        let removal = Removal::of(&exe, vec![], 1, None).unwrap();
+        let removal = Removal::of_with_trust(&exe, vec![], 1, None, |_| true).unwrap();
         let chocolatey = removal.chocolatey.as_ref().expect("no Chocolatey install");
         assert!(chocolatey.choco_exe.ends_with(r"chocolatey\choco.exe"));
         assert!(chocolatey.tools.ends_with(r"chocolatey\lib\winmedic\tools"));
@@ -1108,7 +1150,7 @@ mod tests {
         assert!(removal.program_folders[0].ends_with(r"lib\winmedic\tools"));
         assert!(removal.program_folders[1].ends_with(r"lib\winmedic"));
 
-        let by_hand = Removal::of(&downloaded, vec![], 1, None).unwrap();
+        let by_hand = Removal::of_with_trust(&downloaded, vec![], 1, None, |_| true).unwrap();
         assert_eq!(by_hand.chocolatey, None);
         assert!(!by_hand.cleanup_script().contains("uninstall"));
     }
@@ -1346,41 +1388,103 @@ mod tests {
     }
 
     #[test]
-    fn machine_scope_winget_skips_untrusted_user_writable_winget_exe() {
-        let dir = TempDir::new("winget_machine_untrusted");
+    fn per_user_and_machine_scope_winget_both_reject_user_writable_winget_exe() {
+        let dir = TempDir::new("winget_untrusted_both_scopes");
         let fake_winget = dir.file("winget.exe");
         let code = "SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe";
+        let per_user_exe = dir.file(&format!(r"WinGet\Packages\{code}\winmedic.exe"));
         let machine_exe = PathBuf::from(format!(
             r"C:\Program Files\WinGet\Packages\{code}\winmedic.exe"
         ));
 
-        assert!(is_machine_scope_winget(&machine_exe));
-        assert!(!is_admin_only_winget_exe(&fake_winget));
-        assert!(!is_trusted_winget_exe(&fake_winget));
+        assert!(!is_admin_only_exe(&fake_winget));
+        assert_eq!(resolve_trusted_winget_exe(&fake_winget), None);
 
-        let removal = Removal::of(&machine_exe, vec![], 1, Some(fake_winget)).unwrap();
-        assert_eq!(
-            removal.winget, None,
-            "user-writable winget.exe must be skipped for machine-scope installs"
-        );
-        assert!(!removal.cleanup_script().contains("uninstall"));
+        for target in [&per_user_exe, &machine_exe] {
+            let removal = Removal::of(target, vec![], 1, Some(fake_winget.clone())).unwrap();
+            assert_eq!(
+                removal.winget,
+                None,
+                "user-writable winget.exe must be skipped for {}",
+                target.display()
+            );
+            assert!(!removal.cleanup_script().contains("uninstall"));
+        }
 
         // Even the real user-writable `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`
-        // AppExecLink (if present on the test machine) must be skipped for
-        // machine-scope installs to eliminate the elevated TOCTOU swap window.
+        // AppExecLink (if present on the test machine) must NEVER be embedded
+        // directly in the elevated cleanup script for either install scope.
         if let Some(local_alias) = dirs::data_local_dir()
             .map(|d| d.join("Microsoft").join("WindowsApps").join("winget.exe"))
             .filter(|p| p.symlink_metadata().is_ok())
         {
             assert!(
-                !is_admin_only_winget_exe(&local_alias),
+                !is_admin_only_exe(&local_alias),
                 "WindowsApps alias is in a user-writable directory"
             );
-            let removal_alias = Removal::of(&machine_exe, vec![], 1, Some(local_alias)).unwrap();
+            for target in [&per_user_exe, &machine_exe] {
+                let removal_alias =
+                    Removal::of(target, vec![], 1, Some(local_alias.clone())).unwrap();
+                assert_eq!(
+                    removal_alias.winget,
+                    None,
+                    "elevated cleanup must not invoke user-writable WindowsApps alias for {}",
+                    target.display()
+                );
+            }
+            // If `resolve_trusted_winget_exe` resolves it at all, it must point
+            // to the protected `Program Files\WindowsApps` target, never the alias.
+            if let Some(resolved) = resolve_trusted_winget_exe(&local_alias) {
+                assert!(is_admin_windows_apps_target(&resolved));
+                assert!(is_admin_only_exe(&resolved));
+                assert_ne!(resolved, local_alias);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removal_of_respects_admin_only_check_for_winget_and_choco() {
+        let dir = TempDir::new("winget_admin_ok");
+        let code = "SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe";
+        let per_user_exe = dir.file(&format!(r"WinGet\Packages\{code}\winmedic.exe"));
+        let fake_winget = dir.file("winget.exe");
+
+        // Rejects when the trust check says not admin-only, accepts when it says admin-only.
+        let denied =
+            Removal::of_with_trust(&per_user_exe, vec![], 1, Some(fake_winget.clone()), |_| {
+                false
+            })
+            .unwrap();
+        assert_eq!(denied.winget, None);
+
+        let allowed =
+            Removal::of_with_trust(&per_user_exe, vec![], 1, Some(fake_winget.clone()), |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            allowed.winget,
+            Some(WingetInstall {
+                winget_exe: fake_winget,
+                product_code: code.to_string(),
+            })
+        );
+
+        // On hosts where System32's full chain (including C:\) is strictly
+        // admin-only, production `Removal::of` accepts an admin-only binary.
+        let admin_bin = crate::utils::cmd::system_program("cmd.exe").expect("cmd.exe");
+        let prod = Removal::of(&per_user_exe, vec![], 1, Some(admin_bin.clone())).unwrap();
+        if is_admin_only_exe(&admin_bin) {
             assert_eq!(
-                removal_alias.winget, None,
-                "machine-scope install must not invoke user-writable WindowsApps alias"
+                prod.winget,
+                Some(WingetInstall {
+                    winget_exe: admin_bin,
+                    product_code: code.to_string(),
+                })
             );
+        } else {
+            assert_eq!(prod.winget, None);
         }
     }
 }
