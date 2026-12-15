@@ -775,6 +775,14 @@ async fn run_headless_impl(
             // issues and health score.
             scan_diff = None;
         }
+        if is_offline {
+            // Ensure any Drop-triggered hive unload from offline repairs (e.g.
+            // cancelled Winlogon hive edits) completes before exiting (#5).
+            flush_pending_unloads(Duration::from_secs(10)).await;
+            if env.offline_live {
+                unload_all_live_hives_sync();
+            }
+        }
         if !is_offline && env.restart_stopped_services {
             tokio::join!(
                 utils::service::started_again(utils::service::START_AGAIN_LIMIT),
@@ -1975,6 +1983,111 @@ mod tests {
         assert!(
             fail_doc.get("scan_diff").is_some(),
             "scan_diff must remain when fixed == 0: {fail_doc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_offline_autofix_flushes_pending_hive_unloads_after_repairs() {
+        use crate::utils::cmd::CmdOutput;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc::Sender;
+
+        struct DelayedUnloadCancelRunner {
+            cancel: CancellationToken,
+            loads: AtomicUsize,
+            unloads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for DelayedUnloadCancelRunner {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> Result<CmdOutput, String> {
+                let cmd = format!("{program} {}", args.join(" "));
+                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"load") {
+                    self.loads.fetch_add(1, Ordering::SeqCst);
+                    return Ok(CmdOutput::ok(""));
+                }
+                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"unload") {
+                    // Simulate a slow `reg.exe unload` so returning before
+                    // `flush_pending_unloads` finishes would miss this unload (#5).
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    self.unloads.fetch_add(1, Ordering::SeqCst);
+                    return Ok(CmdOutput::ok(""));
+                }
+                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"add") {
+                    // Cancel mid-repair while the offline SOFTWARE hive is loaded.
+                    self.cancel.cancel();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    return Ok(CmdOutput::ok(""));
+                }
+                if cmd.contains("Winlogon") && cmd.contains("/v Shell") {
+                    return Ok(CmdOutput::ok(
+                        "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    hijack.exe\r\n",
+                    ));
+                }
+                if cmd.contains("Winlogon") && cmd.contains("/v Userinit") {
+                    return Ok(CmdOutput::ok(
+                        "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
+                    ));
+                }
+                if cmd.contains("/CheckHealth") {
+                    return Ok(CmdOutput::ok("No component store corruption detected."));
+                }
+                Ok(CmdOutput::with_output(
+                    1,
+                    "",
+                    "ERROR: The system was unable to find the specified registry key or value.",
+                ))
+            }
+
+            async fn run_streaming(
+                &self,
+                program: &str,
+                args: &[&str],
+                _log_tx: Option<Sender<String>>,
+                timeout: Duration,
+            ) -> Result<CmdOutput, String> {
+                self.run(program, args, timeout).await
+            }
+        }
+
+        let dir = TempDir::new("cli_offline_repair_flush");
+        let win = make_fake_offline_dir(&dir);
+        let cancel = CancellationToken::new();
+        let runner = Arc::new(DelayedUnloadCancelRunner {
+            cancel: cancel.clone(),
+            loads: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+
+        let mut env = test_headless_env_with_mock(
+            &dir,
+            AppConfig {
+                auto_backup_registry: false,
+                ..AppConfig::default()
+            },
+            cancel,
+            Arc::new(MockCommandRunner::new()),
+            ScanSnapshotStore::inert(),
+        );
+        env.offline_runner = runner.clone();
+
+        let args = parse(&["--offline", win.to_str().unwrap(), "--auto-fix", "--json"]).unwrap();
+        let _code = run_headless_impl(args, env, |_| ()).await.unwrap();
+
+        let loads = runner.loads.load(Ordering::SeqCst);
+        let unloads = runner.unloads.load(Ordering::SeqCst);
+        assert!(
+            loads >= 2,
+            "expected hive load during scan and repair, got {loads}"
+        );
+        assert_eq!(
+            unloads, loads,
+            "CLI must flush pending offline hive unloads after run_repairs (loads={loads}, unloads={unloads})"
         );
     }
 }
