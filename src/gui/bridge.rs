@@ -118,6 +118,27 @@ pub struct UiState {
     pub prev_show_checks: Option<bool>,
     pub prev_settings_page: Option<i32>,
     pub prev_modal: i32,
+    // Conditional/repeater widget state tracked to recover root keyboard focus
+    // whenever a focused `if`-gated or Repeater control disappears.
+    pub prev_log_open: Option<bool>,
+    pub prev_has_search_query: Option<bool>,
+    pub prev_has_active_filters: Option<bool>,
+    pub prev_findings_count: Option<usize>,
+    pub prev_selected_finding: Option<(usize, i32, i32)>,
+    pub prev_detail_has_selection: Option<bool>,
+    pub prev_home_has_open: Option<bool>,
+    pub prev_easy_dry_run: Option<bool>,
+    pub prev_easy_can_repair: Option<bool>,
+    pub prev_easy_show_copy_for_ai: Option<bool>,
+    pub prev_archived_count: Option<usize>,
+    pub prev_show_crash: Option<bool>,
+    pub prev_show_restart: Option<bool>,
+    pub prev_show_not_checked: Option<bool>,
+    pub prev_not_checked_has_button: Option<bool>,
+    pub prev_show_update: Option<bool>,
+    pub prev_update_has_button: Option<bool>,
+    pub prev_is_busy: Option<bool>,
+    pub prev_restore_points_loading: Option<bool>,
     pub models: UiModels,
 }
 
@@ -312,9 +333,33 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
 
     let active_modal = modal_state.active_modal;
     let easy_stage = easy_state.stage;
+    let easy_dry_run = easy_state.dry_run;
+    let easy_can_repair = easy_state.can_repair;
+    let easy_show_copy_for_ai = easy_state.show_copy_for_ai;
     let home_stage = home_state.stage;
     let show_checks = home_state.show_checks;
+    let home_log_open = home_state.log_open;
+    let home_has_open = home_state.open_count > 0;
     let settings_page = settings_state.active_page;
+    let restore_points_loading = settings_state.restore_points_loading;
+    let archived_count = ui.models.archived.row_count();
+    let has_search_query = !findings_state.search_query.is_empty();
+    let has_active_filters = findings_state.has_active_filters;
+    let findings_count = ui.models.findings_items.row_count();
+    let selected_finding = ui
+        .models
+        .findings_items
+        .iter()
+        .enumerate()
+        .find(|(_, item)| item.highlighted)
+        .map(|(pos, item)| (pos, item.issue_index, item.row_mode));
+    let detail_has_selection = findings_state.detail.has_selection;
+    let show_crash = banners_state.show_crash;
+    let show_restart = banners_state.show_restart;
+    let show_not_checked = banners_state.show_not_checked;
+    let not_checked_has_button = show_not_checked && !banners_state.not_checked_single;
+    let show_update = banners_state.show_update;
+    let update_has_button = show_update && !banners_state.is_updating;
 
     let active_tab = app.active_tab as i32;
     if window.get_active_tab() != active_tab {
@@ -355,8 +400,8 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
         window.set_modals(modal_state);
     }
 
-    // Recover keyboard focus whenever a modal opens/closes or a view/stage
-    // transition tears down a previously focused `if`-gated widget.
+    // Recover keyboard focus whenever a modal opens/closes or a view/stage/
+    // conditional-control transition tears down a previously focused widget.
     let modal_changed = ui.prev_modal != active_modal;
     let tab_changed = ui.prev_tab != Some(app.active_tab);
     let mode_changed = ui.prev_advanced != Some(app.config.advanced_mode);
@@ -372,6 +417,54 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     let settings_page_changed =
         app.active_tab == TAB_SETTINGS && ui.prev_settings_page != Some(settings_page);
 
+    let log_closed = ui.prev_log_open == Some(true) && !home_log_open;
+    let search_clear_hidden = ui.prev_has_search_query == Some(true) && !has_search_query;
+    let filter_clear_hidden = ui.prev_has_active_filters == Some(true) && !has_active_filters;
+    let findings_shrank = ui
+        .prev_findings_count
+        .is_some_and(|prev| findings_count < prev);
+    let findings_emptiness_changed = ui
+        .prev_findings_count
+        .is_some_and(|prev| (prev == 0) != (findings_count == 0));
+    let selected_finding_changed =
+        ui.prev_selected_finding.is_some() && ui.prev_selected_finding != selected_finding;
+    let detail_selection_lost = ui.prev_detail_has_selection == Some(true) && !detail_has_selection;
+    let home_repair_hidden = ui.prev_home_has_open == Some(true) && !home_has_open;
+    let easy_dry_run_hidden =
+        !app.config.advanced_mode && ui.prev_easy_dry_run == Some(true) && !easy_dry_run;
+    let easy_cta_changed = !app.config.advanced_mode
+        && (ui
+            .prev_easy_can_repair
+            .is_some_and(|prev| prev != easy_can_repair)
+            || ui
+                .prev_easy_show_copy_for_ai
+                .is_some_and(|prev| prev != easy_show_copy_for_ai));
+    let archived_shrank = ui
+        .prev_archived_count
+        .is_some_and(|prev| archived_count < prev);
+    let banner_control_hidden = (ui.prev_show_crash == Some(true) && !show_crash)
+        || (ui.prev_show_restart == Some(true) && !show_restart)
+        || (ui.prev_show_not_checked == Some(true) && !show_not_checked)
+        || (ui.prev_not_checked_has_button == Some(true) && !not_checked_has_button)
+        || (ui.prev_show_update == Some(true) && !show_update)
+        || (ui.prev_update_has_button == Some(true) && !update_has_button);
+    let control_disabled = (ui.prev_is_busy == Some(false) && is_busy)
+        || (ui.prev_restore_points_loading == Some(false) && restore_points_loading);
+
+    let conditional_control_removed = log_closed
+        || search_clear_hidden
+        || filter_clear_hidden
+        || findings_shrank
+        || findings_emptiness_changed
+        || selected_finding_changed
+        || detail_selection_lost
+        || home_repair_hidden
+        || easy_dry_run_hidden
+        || easy_cta_changed
+        || archived_shrank
+        || banner_control_hidden
+        || control_disabled;
+
     ui.prev_modal = active_modal;
     ui.prev_tab = Some(app.active_tab);
     ui.prev_advanced = Some(app.config.advanced_mode);
@@ -379,6 +472,25 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     ui.prev_home_stage = Some(home_stage);
     ui.prev_show_checks = Some(show_checks);
     ui.prev_settings_page = Some(settings_page);
+    ui.prev_log_open = Some(home_log_open);
+    ui.prev_has_search_query = Some(has_search_query);
+    ui.prev_has_active_filters = Some(has_active_filters);
+    ui.prev_findings_count = Some(findings_count);
+    ui.prev_selected_finding = selected_finding;
+    ui.prev_detail_has_selection = Some(detail_has_selection);
+    ui.prev_home_has_open = Some(home_has_open);
+    ui.prev_easy_dry_run = Some(easy_dry_run);
+    ui.prev_easy_can_repair = Some(easy_can_repair);
+    ui.prev_easy_show_copy_for_ai = Some(easy_show_copy_for_ai);
+    ui.prev_archived_count = Some(archived_count);
+    ui.prev_show_crash = Some(show_crash);
+    ui.prev_show_restart = Some(show_restart);
+    ui.prev_show_not_checked = Some(show_not_checked);
+    ui.prev_not_checked_has_button = Some(not_checked_has_button);
+    ui.prev_show_update = Some(show_update);
+    ui.prev_update_has_button = Some(update_has_button);
+    ui.prev_is_busy = Some(is_busy);
+    ui.prev_restore_points_loading = Some(restore_points_loading);
 
     if modal_changed {
         if active_modal == modals::MODAL_NONE {
@@ -388,16 +500,19 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
             window.set_text_input_focused(false);
             window.invoke_focus_modal();
         }
-    } else if active_modal == modals::MODAL_NONE
-        && (tab_changed
+    } else if active_modal == modals::MODAL_NONE {
+        if tab_changed
             || mode_changed
             || easy_stage_changed
             || home_stage_changed
             || show_checks_changed
-            || settings_page_changed)
-    {
-        window.set_text_input_focused(false);
-        window.invoke_focus_root();
+            || settings_page_changed
+        {
+            window.set_text_input_focused(false);
+            window.invoke_focus_root();
+        } else if conditional_control_removed && !window.get_text_input_focused() {
+            window.invoke_focus_root();
+        }
     }
 }
 
@@ -884,5 +999,281 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
         update_fraction: update_fraction_opt.unwrap_or(0.0),
         update_show_shortcut: app.active_tab != TAB_SETTINGS,
         show_crash: app.overlays.crash_offer.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{SettingsPage, TAB_HOME, TAB_SETTINGS};
+    use crate::config::ArchivedFinding;
+    use crate::engine::issue::{Issue, RiskScore, Severity};
+    use crate::gui::tests::{GuiHarness, MIN_HEIGHT, MIN_WIDTH};
+    use crate::utils::crash_report::Crash;
+    use chrono::Utc;
+    use slint::platform::Key as SlintKey;
+    use std::time::Duration;
+
+    fn sample_issue(id: &str, title: &str) -> Issue {
+        let mut issue = Issue::new(
+            id,
+            "network",
+            title,
+            "Network",
+            Severity::Warning,
+            RiskScore::Low,
+            "Description",
+            "Details",
+            "Fix",
+            vec!["Step 1".into()],
+        );
+        issue.is_selected = true;
+        issue
+    }
+
+    fn scanned_advanced_app() -> App {
+        let mut app = App::new();
+        app.config.advanced_mode = true;
+        app.usage.question = false;
+        app.active_tab = TAB_HOME;
+        app.scan.duration = Some(Duration::from_secs(5));
+        app.issues = vec![
+            sample_issue("net_dns", "DNS cache stale"),
+            sample_issue("net_winsock", "Winsock reset recommended"),
+        ];
+        app
+    }
+
+    fn assert_help_shortcut_works(h: &GuiHarness, context: &str) {
+        h.dispatch_text("?");
+        assert_eq!(
+            h.window.get_modals().active_modal,
+            modals::MODAL_HELP,
+            "? must open Help immediately after {context}"
+        );
+        h.dispatch_key(SlintKey::Escape);
+        assert_eq!(
+            h.window.get_modals().active_modal,
+            modals::MODAL_NONE,
+            "Escape must close Help after {context}"
+        );
+    }
+
+    #[test]
+    fn dismissing_log_drawer_via_keyboard_preserves_global_shortcuts() {
+        let h = GuiHarness::sized(scanned_advanced_app(), MIN_WIDTH, MIN_HEIGHT);
+        h.ui_mut().log_open = true;
+        h.sync();
+        h.render();
+        assert!(h.ui().log_open);
+
+        // Tab backwards from root into the log drawer's "Hide" button (the last
+        // focusable control in HomeView) and activate it via Return.
+        let mut closed = false;
+        for _ in 0..8 {
+            h.dispatch_shift_tab();
+            if h.ui().log_open {
+                h.dispatch_key(SlintKey::Return);
+                if !h.ui().log_open {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            closed,
+            "Shift+Tab + Return must reach and activate Hide button"
+        );
+        assert_help_shortcut_works(&h, "closing log drawer via Hide button");
+    }
+
+    #[test]
+    fn clearing_search_via_x_and_clear_filters_preserves_shortcuts_and_typing_focus() {
+        let h = GuiHarness::sized(scanned_advanced_app(), MIN_WIDTH, MIN_HEIGHT);
+        h.render();
+
+        // 1. Typing and backspacing to empty must NOT steal focus from search-input.
+        h.dispatch_text("/");
+        assert!(h.window.get_text_input_focused());
+        h.dispatch_text("d");
+        assert_eq!(h.app().search_query, "d");
+        h.dispatch_key(SlintKey::Backspace);
+        assert_eq!(h.app().search_query, "");
+        assert!(
+            h.window.get_text_input_focused(),
+            "backspacing search query to empty must keep TextInput focused"
+        );
+
+        // 2. Typing a query, Tabbing to the conditional `×` clear button, and
+        //    pressing Return must clear the query and restore root shortcuts.
+        h.dispatch_text("d");
+        assert_eq!(h.app().search_query, "d");
+        h.dispatch_key(SlintKey::Tab);
+        assert!(
+            !h.window.get_text_input_focused(),
+            "Tab from search-input must move focus onto the clear `×` button"
+        );
+        h.dispatch_key(SlintKey::Return);
+        assert_eq!(
+            h.app().search_query,
+            "",
+            "Return on clear `×` button must clear search_query"
+        );
+        assert_help_shortcut_works(&h, "activating search clear `×` button");
+
+        // 3. Filter-bar "Clear" button (when a severity filter is active and
+        //    findings still match): focus search-input via `/`, then Tab 5 times
+        //    across Critical / Warning / Info / ModuleDropdown to "Clear".
+        h.dispatch_text("w");
+        assert!(h.window.get_findings().has_active_filters);
+        assert_eq!(h.window.get_findings().items.row_count(), 2);
+        h.dispatch_text("/");
+        assert!(h.window.get_text_input_focused());
+        for _ in 0..5 {
+            h.dispatch_key(SlintKey::Tab);
+        }
+        assert!(!h.window.get_text_input_focused());
+        h.dispatch_key(SlintKey::Return);
+        assert!(
+            !h.window.get_findings().has_active_filters,
+            "Tab x5 from empty search-input + Return must activate filter-bar Clear button"
+        );
+        assert_help_shortcut_works(&h, "activating filter-bar Clear button");
+
+        // 4. Empty-list "Clear filters" button (when search matches 0 findings):
+        //    it is the last focusable control in the window, so Shift+Tab lands on it.
+        h.dispatch_text("/");
+        h.dispatch_text("z");
+        h.dispatch_text("z");
+        h.dispatch_key(SlintKey::Escape);
+        assert!(h.window.get_findings().has_active_filters);
+        assert_eq!(h.window.get_findings().items.row_count(), 0);
+
+        h.dispatch_shift_tab();
+        h.dispatch_key(SlintKey::Return);
+        assert!(
+            !h.window.get_findings().has_active_filters,
+            "Shift+Tab + Return must activate empty-list Clear filters button"
+        );
+        assert_help_shortcut_works(&h, "activating empty-list Clear filters button");
+    }
+
+    #[test]
+    fn dismissing_crash_banner_via_keyboard_preserves_global_shortcuts() {
+        let mut app = scanned_advanced_app();
+        app.overlays.crash_offer = Some(crate::app::crash_offer::CrashOffer {
+            crash: Crash {
+                when: Utc::now(),
+                summary: "Test crash".into(),
+                version: "1.0.0".into(),
+                windows: None,
+                mode: None,
+                log: "Test crash log".into(),
+            },
+            earlier: 0,
+        });
+        let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+        h.render();
+        assert!(h.window.get_banners().show_crash);
+
+        // TopNavigation has 5 focusable controls (2 tabs + 3 buttons), followed
+        // by BannerStack's crash banner ("Review & send", then "Dismiss").
+        for _ in 0..7 {
+            h.dispatch_key(SlintKey::Tab);
+        }
+        h.dispatch_key(SlintKey::Return);
+        assert!(
+            h.app().overlays.crash_offer.is_none(),
+            "7th Tab stop must be crash banner Dismiss button"
+        );
+        assert_help_shortcut_works(&h, "dismissing crash banner via keyboard");
+    }
+
+    #[test]
+    fn turning_off_simulation_in_easy_mode_via_keyboard_preserves_global_shortcuts() {
+        let mut app = App::new();
+        app.config.advanced_mode = false;
+        app.usage.question = false;
+        app.active_tab = TAB_HOME;
+        app.dry_run = true;
+        app.scan.duration = Some(Duration::from_secs(5));
+        app.issues = vec![sample_issue("net_dns", "DNS cache stale")];
+
+        let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+        h.render();
+        assert!(h.app().dry_run);
+        assert!(h.window.get_easy().dry_run);
+
+        // Bottom utility links in EasyView are "Turn off simulation" followed
+        // by "Review details in Advanced mode (F7)", so Shift+Tab twice lands
+        // squarely on "Turn off simulation".
+        h.dispatch_shift_tab();
+        h.dispatch_shift_tab();
+        h.dispatch_key(SlintKey::Return);
+        assert!(
+            !h.app().dry_run,
+            "Shift+Tab x2 + Return must activate 'Turn off simulation' in Easy mode"
+        );
+        assert_help_shortcut_works(&h, "turning off simulation in Easy mode");
+    }
+
+    #[test]
+    fn restoring_archived_finding_via_keyboard_preserves_global_shortcuts() {
+        let mut app = scanned_advanced_app();
+        app.active_tab = TAB_SETTINGS;
+        app.open_settings_page(SettingsPage::Undo);
+        app.config.archived_findings.push(ArchivedFinding {
+            id: "net_dns".into(),
+            title: "DNS cache stale".into(),
+            archived_at: "2026-12-12".into(),
+        });
+
+        let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+        h.render();
+        assert_eq!(h.window.get_settings().archived.row_count(), 1);
+
+        // "Show again" is the last focusable button on Settings > Undo.
+        h.dispatch_shift_tab();
+        h.dispatch_key(SlintKey::Return);
+        assert!(
+            h.app().config.archived_findings.is_empty(),
+            "Shift+Tab + Return on Settings > Undo must activate 'Show again'"
+        );
+        assert_help_shortcut_works(&h, "restoring archived finding via Show again");
+    }
+
+    #[test]
+    fn navigating_findings_while_focused_on_detail_checkbox_preserves_shortcuts() {
+        let h = GuiHarness::sized(scanned_advanced_app(), MIN_WIDTH, MIN_HEIGHT);
+        h.render();
+        assert_eq!(h.app().selected_filtered_index, 0);
+
+        // In FindingsView, the last two focusable controls are the Detail
+        // footer's "Selected for repair" checkbox and the "Archive" button.
+        // Shift+Tab twice lands squarely on the Detail footer checkbox.
+        h.dispatch_shift_tab(); // Archive button
+        h.dispatch_shift_tab(); // Detail footer checkbox for item 0
+
+        let before_selected = h.app().issues[0].is_selected;
+        h.dispatch_text(" ");
+        assert_eq!(
+            h.app().issues[0].is_selected,
+            !before_selected,
+            "Space must toggle item 0 via the focused Detail footer checkbox"
+        );
+
+        // Pressing DownArrow moves selection 0 -> 1, destroying item 0's
+        // `if item.highlighted && item.row-mode == 0` checkbox.
+        h.dispatch_key(SlintKey::DownArrow);
+        assert_eq!(h.app().selected_filtered_index, 1);
+
+        // Subsequent arrow navigation and global shortcuts must keep working.
+        h.dispatch_key(SlintKey::UpArrow);
+        assert_eq!(
+            h.app().selected_filtered_index,
+            0,
+            "UpArrow must still work immediately after detail checkbox teardown"
+        );
+        assert_help_shortcut_works(&h, "navigating away from focused detail checkbox");
     }
 }
