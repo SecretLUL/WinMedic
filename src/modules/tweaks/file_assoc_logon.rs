@@ -98,46 +98,17 @@ async fn query_default_value(
             };
             Ok(Some(k.values.into_iter().next()))
         }
-        Some(1) if !is_reg_fatal_stderr(&out.stderr) => Ok(None),
+        Some(1)
+            if !registry::is_reg_fatal_error(&out.stderr)
+                && !registry::is_reg_fatal_error(&out.stdout) =>
+        {
+            Ok(None)
+        }
         code => Err(format!(
             "reg query {key} /ve failed (exit code {code:?}): {}",
-            out.stderr.trim()
+            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
         )),
     }
-}
-
-/// Mirror `registry::is_reg_fatal_error` for `/ve` queries (access denied,
-/// invalid syntax, corrupt hive).
-fn is_reg_fatal_stderr(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    const PATTERNS: &[&str] = &[
-        "access is denied",
-        "access denied",
-        "zugriff verweigert",
-        "zugriff wurde verweigert",
-        "accès refusé",
-        "acceso denegado",
-        "accesso negato",
-        "acesso negado",
-        "odmowa dostępu",
-        "toegang geweigerd",
-        "отказано в доступе",
-        "アクセスが拒否されました",
-        "拒绝访问",
-        "액세스가 거부",
-        "invalid syntax",
-        "ungültige syntax",
-        "invalid key name",
-        "ungültiger schlüsselname",
-        "invalid parameter",
-        "ungültiger parameter",
-        "the parameter is incorrect",
-        "corrupt",
-        "beschädigt",
-        "out of memory",
-        "not enough storage",
-    ];
-    PATTERNS.iter().any(|p| lower.contains(p))
 }
 
 fn expand_system_root(raw: &str, windows_root: &Path) -> String {
@@ -1225,19 +1196,19 @@ mod tests {
         let mock_hijacked = MockCommandRunner::new();
         mock_hijacked.add_response(LNK_USERCHOICE_KEY, reg_missing());
         mock_hijacked.add_response(
-            &format!("query {HKLM_EXEFILE_OPEN_KEY} /ve"),
+            format!("query {HKLM_EXEFILE_OPEN_KEY} /ve"),
             CmdOutput::ok(decode_output_in(
                 REG_EXEFILE_OPEN_REAL,
                 CodePage::of("reg.exe"),
             )),
         );
         mock_hijacked.add_response(
-            &format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"),
+            format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"),
             CmdOutput::ok(HKCU_EXEFILE_OPEN_EMPTY_CONSTRUCTED),
         );
         mock_hijacked.add_response_after(
             "reg.exe delete",
-            &format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"),
+            format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"),
             reg_missing(),
         );
         mock_hijacked.add_response(
@@ -1340,14 +1311,14 @@ mod tests {
             ),
         );
         mock.add_response(
-            &format!("{APPINIT_KEY} /v AppInit_DLLs"),
+            format!("{APPINIT_KEY} /v AppInit_DLLs"),
             CmdOutput::ok(format!(
                 "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows\r\n    AppInit_DLLs    REG_SZ    {}\r\n\r\n",
                 missing_native.display()
             )),
         );
         mock.add_response(
-            &format!("{APPINIT_WOW64_KEY} /v AppInit_DLLs"),
+            format!("{APPINIT_WOW64_KEY} /v AppInit_DLLs"),
             CmdOutput::ok(format!(
                 "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows\r\n    AppInit_DLLs    REG_SZ    {}\r\n\r\n",
                 missing_wow64.display()
@@ -1408,19 +1379,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_records_unchecked_without_false_positive_exefile_when_disable_registry_tools_blocks_reg_exe()
+     {
+        for blocked_stderr in [
+            "ERROR: Registry editing has been disabled by your administrator.",
+            "FEHLER: Das Bearbeiten der Registrierung wurde durch den Administrator deaktiviert.",
+        ] {
+            let mock = MockCommandRunner::new();
+            mock.add_response("reg.exe", CmdOutput::with_output(1, "", blocked_stderr));
+            let err = read_exefile_open_state(&mock).await.unwrap_err();
+            assert!(
+                err.contains("failed"),
+                "read_exefile_open_state must propagate error for '{blocked_stderr}': {err}"
+            );
+
+            let win = PathBuf::from(r"C:\Windows");
+            let unchecked = Unchecked::default();
+            let issues = scan(
+                &mock,
+                &ModuleConfig::default(),
+                &win,
+                &|_| DRIVE_FIXED,
+                &unchecked,
+            )
+            .await;
+            assert!(
+                issues.is_empty(),
+                "must NOT emit false-positive Critical exefile finding for '{blocked_stderr}': {issues:?}"
+            );
+            assert_eq!(unchecked.notes(), vec![FILE_ASSOC_LOGON_NOT_CHECKED]);
+        }
+    }
+
+    #[tokio::test]
     async fn fix_lnk_userchoice_backs_up_deletes_and_verifies() {
         let dir = TempDir::new("fix_lnk_ok");
         let backup_dir = dir.path().join("backups");
         let mock = MockCommandRunner::new();
         mock.add_response(
-            &format!("query {LNK_USERCHOICE_KEY}"),
+            format!("query {LNK_USERCHOICE_KEY}"),
             CmdOutput::ok(
                 "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.lnk\\UserChoice\r\n    ProgId    REG_SZ    txtfile\r\n\r\n",
             ),
         );
         mock.add_response_after(
             "reg.exe delete",
-            &format!("query {LNK_USERCHOICE_KEY}"),
+            format!("query {LNK_USERCHOICE_KEY}"),
             reg_missing(),
         );
         mock.add_written_file(
@@ -1458,19 +1462,19 @@ mod tests {
         let backup_dir = dir.path().join("backups");
         let mock = MockCommandRunner::new();
         mock.add_response(
-            &format!("query {HKLM_EXEFILE_OPEN_KEY} /ve"),
+            format!("query {HKLM_EXEFILE_OPEN_KEY} /ve"),
             CmdOutput::ok(
                 "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    bad.exe \"%1\"\r\n\r\n",
             ),
         );
         mock.add_response_after(
             "reg.exe add",
-            &format!("query {HKLM_EXEFILE_OPEN_KEY} /ve"),
+            format!("query {HKLM_EXEFILE_OPEN_KEY} /ve"),
             CmdOutput::ok(
                 "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    \"%1\" %*\r\n\r\n",
             ),
         );
-        mock.add_response(&format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"), reg_missing());
+        mock.add_response(format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"), reg_missing());
         mock.add_written_file(
             "reg.exe export",
             2,

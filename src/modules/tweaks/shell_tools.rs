@@ -214,6 +214,19 @@ fn is_dword_eq(keys: &[RegKeyValues], key: &str, name: &str, expected: u64) -> b
     registry::find(keys, key, name).and_then(|v| v.number()) == Some(expected)
 }
 
+pub(super) fn disable_regedit_policy_hit(keys: &[&'static str]) -> Option<PolicyHit> {
+    if keys.is_empty() {
+        return None;
+    }
+    Some(PolicyHit {
+        id: POLICY_DISABLE_REGEDIT_ID,
+        title: "Registry Editor is disabled by policy",
+        severity: Severity::Warning,
+        description: "A registry policy (DisableRegistryTools) blocks regedit and registry editing tools. Malware and lockdown tools commonly set this on standalone PCs.",
+        values: keys.iter().map(|&k| (k, "DisableRegistryTools")).collect(),
+    })
+}
+
 /// Non-domain policy locks restricting core tools (`DisableTaskMgr`,
 /// `DisableRegistryTools`, `DisableCMD`) and `AppPrivacy` microphone/camera
 /// hard-deny (`== 2`).
@@ -243,21 +256,15 @@ pub fn tool_and_privacy_policy_hits(
         });
     }
 
-    let mut regedit_vals = Vec::new();
+    let mut regedit_keys = Vec::new();
     if is_nonzero_dword(hkcu_sys, HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools") {
-        regedit_vals.push((HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools"));
+        regedit_keys.push(HKCU_SYSTEM_POLICY_KEY);
     }
     if is_nonzero_dword(hklm_sys, HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools") {
-        regedit_vals.push((HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools"));
+        regedit_keys.push(HKLM_SYSTEM_POLICY_KEY);
     }
-    if !regedit_vals.is_empty() {
-        hits.push(PolicyHit {
-            id: POLICY_DISABLE_REGEDIT_ID,
-            title: "Registry Editor is disabled by policy",
-            severity: Severity::Warning,
-            description: "A registry policy (DisableRegistryTools) blocks regedit and registry editing tools. Malware and lockdown tools commonly set this on standalone PCs.",
-            values: regedit_vals,
-        });
+    if let Some(hit) = disable_regedit_policy_hit(&regedit_keys) {
+        hits.push(hit);
     }
 
     let mut cmd_vals = Vec::new();
