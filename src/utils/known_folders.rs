@@ -228,6 +228,18 @@ pub fn validated_temp_dir() -> Option<PathBuf> {
 /// 8.3 short names such as `PROGRA~1`) before checking forbidden subtrees,
 /// failing closed if the path cannot be canonicalized.
 pub fn validate_temp_dir(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let elevated = crate::utils::admin::is_admin();
+    #[cfg(not(windows))]
+    let elevated = false;
+    validate_temp_dir_with(path, elevated, crate::utils::acl::is_admin_only_dir)
+}
+
+fn validate_temp_dir_with(
+    path: &Path,
+    elevated: bool,
+    is_admin_only_dir: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
@@ -280,14 +292,16 @@ pub fn validate_temp_dir(path: &Path) -> Option<PathBuf> {
         }
     }
     // When running elevated, a user's `%TEMP%` must never point to an
-    // admin-only system folder (`C:\Windows\Temp` is added separately).
+    // admin-only folder (`C:\Windows\Temp` is added separately). Inspect the
+    // directory itself rather than `acl::admin_only_problem` (which treats the
+    // immediate parent as `Part::Store` and would fail open for top-level
+    // admin-only dirs under `C:\` or nested dirs under user-appendable parents).
     #[cfg(windows)]
-    if crate::utils::admin::is_admin()
-        && !is_windows_temp(&normalized)
-        && crate::utils::acl::admin_only_problem(&canonical).is_none()
-    {
+    if elevated && !is_windows_temp(&normalized) && is_admin_only_dir(&canonical) {
         return None;
     }
+    #[cfg(not(windows))]
+    let _ = (elevated, is_admin_only_dir);
     Some(canonical)
 }
 
@@ -414,6 +428,142 @@ mod tests {
     #[test]
     fn validate_temp_dir_accepts_normal_temp_dir() {
         assert!(validated_temp_dir().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_temp_dir_elevated_rejects_admin_only_dirs_and_allows_user_temp() {
+        let dir = crate::utils::test_tmp::TempDir::new("known_folders_elevated_temp");
+        let user_temp = dir.create_dir("user_temp");
+        let top_level_admin_sim = dir.create_dir("AdminOnlyTopLevel");
+        let nested_admin_sim = dir.create_dir(r"SharedParent\AdminOnlyNested");
+
+        // Standard admin-only directory security descriptor (e.g. C:\inetpub,
+        // C:\Recovery, or a locked-down subdir under a user-appendable parent).
+        let admin_owner = acl::Account {
+            sid: "S-1-5-32-544".to_string(),
+            name: r"BUILTIN\Administrators".to_string(),
+        };
+        let admin_only_grants = vec![
+            acl::Grant {
+                account: acl::Account {
+                    sid: "S-1-5-18".to_string(),
+                    name: r"NT AUTHORITY\SYSTEM".to_string(),
+                },
+                mask: 0x001F_01FF,
+                inherit_only: false,
+            },
+            acl::Grant {
+                account: admin_owner.clone(),
+                mask: 0x001F_01FF,
+                inherit_only: false,
+            },
+            acl::Grant {
+                account: acl::Account {
+                    sid: "S-1-5-32-545".to_string(),
+                    name: r"BUILTIN\Users".to_string(),
+                },
+                mask: 0x0012_00A9, // Read & Execute only
+                inherit_only: false,
+            },
+        ];
+
+        // Default C:\ DACL grants Authenticated Users FILE_APPEND_DATA (0x0004)
+        // and inherit-only MODIFY — previously causing `admin_only_problem` to
+        // reject C:\ as Part::Store and fail open for C:\<AdminDir>.
+        let c_root_owner = acl::Account {
+            sid: "S-1-5-18".to_string(),
+            name: r"NT AUTHORITY\SYSTEM".to_string(),
+        };
+        let c_root_grants = vec![
+            acl::Grant {
+                account: c_root_owner.clone(),
+                mask: 0x001F_01FF,
+                inherit_only: false,
+            },
+            acl::Grant {
+                account: admin_owner.clone(),
+                mask: 0x001F_01FF,
+                inherit_only: false,
+            },
+            acl::Grant {
+                account: acl::Account {
+                    sid: "S-1-5-11".to_string(),
+                    name: r"NT AUTHORITY\Authenticated Users".to_string(),
+                },
+                mask: 0x0004, // FILE_APPEND_DATA
+                inherit_only: false,
+            },
+            acl::Grant {
+                account: acl::Account {
+                    sid: "S-1-5-11".to_string(),
+                    name: r"NT AUTHORITY\Authenticated Users".to_string(),
+                },
+                mask: 0x0013_01BF, // MODIFY (inherit-only)
+                inherit_only: true,
+            },
+        ];
+        // Confirm the parent alone WOULD fail `Part::Store`, while the
+        // directory itself is strictly admin-only.
+        assert!(
+            acl::who_else_can_change(acl::Part::Store, &c_root_owner, Some(&c_root_grants))
+                .is_some()
+        );
+        assert!(acl::is_admin_only_dir_security(
+            &admin_owner,
+            Some(&admin_only_grants)
+        ));
+
+        // 1. Top-level admin-only dir under C:\ is rejected when elevated.
+        assert_eq!(
+            validate_temp_dir_with(&top_level_admin_sim, true, |_| {
+                acl::is_admin_only_dir_security(&admin_owner, Some(&admin_only_grants))
+            }),
+            None,
+            "elevated validate_temp_dir must reject top-level admin-only dirs under C:\\"
+        );
+
+        // 2. Nested admin-only dir under a user-appendable parent is rejected when elevated.
+        let mut user_appendable_parent_grants = admin_only_grants.clone();
+        user_appendable_parent_grants.push(acl::Grant {
+            account: acl::Account {
+                sid: "S-1-5-32-545".to_string(),
+                name: r"BUILTIN\Users".to_string(),
+            },
+            mask: 0x0006, // FILE_WRITE_DATA | FILE_APPEND_DATA
+            inherit_only: false,
+        });
+        assert!(
+            acl::who_else_can_change(
+                acl::Part::Store,
+                &admin_owner,
+                Some(&user_appendable_parent_grants)
+            )
+            .is_some()
+        );
+        assert_eq!(
+            validate_temp_dir_with(&nested_admin_sim, true, |_| {
+                acl::is_admin_only_dir_security(&admin_owner, Some(&admin_only_grants))
+            }),
+            None,
+            "elevated validate_temp_dir must reject nested admin-only dirs under user-appendable parents"
+        );
+
+        // 3. Normal user-writable temp dir is still allowed when elevated,
+        //    using the real Win32 `acl::is_admin_only_dir` check.
+        assert!(
+            validate_temp_dir_with(&user_temp, true, acl::is_admin_only_dir).is_some(),
+            "normal user-writable temp dir must remain allowed when elevated"
+        );
+
+        // 4. `C:\Windows\Temp` remains exempt (handled separately by StorageModule).
+        let win_temp = crate::utils::cmd::windows_root().join("Temp");
+        if win_temp.is_dir() && fs_stats::reached_without_link(&win_temp) {
+            assert!(
+                validate_temp_dir_with(&win_temp, true, |_| true).is_some(),
+                "Windows\\Temp must remain exempted from the elevated admin-only rejection"
+            );
+        }
     }
 
     #[test]

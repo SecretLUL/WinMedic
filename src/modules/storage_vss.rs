@@ -108,11 +108,20 @@ pub struct ShadowStorageInfo {
 }
 
 impl ShadowStorageInfo {
-    /// Drive argument suitable for `vssadmin resize shadowstorage /on=<drive>`.
-    /// Falls back to `fallback_drive` when the storage volume has no parsed
-    /// drive letter.
+    /// Target volume argument suitable for `vssadmin resize shadowstorage /on=<spec>`.
+    ///
+    /// Prefers the parsed storage drive letter (e.g. `"D:"`), then a validated
+    /// `\\?\Volume{<guid>}\` device path extracted from `storage_volume` (for
+    /// letterless or folder-mounted diff-area volumes), and falls back to
+    /// `fallback_drive` only when neither is available.
     pub fn on_drive<'a>(&'a self, fallback_drive: &'a str) -> &'a str {
-        self.storage_drive.as_deref().unwrap_or(fallback_drive)
+        if let Some(drive) = self.storage_drive.as_deref() {
+            return drive;
+        }
+        if let Some(guid_path) = extract_volume_guid_path(&self.storage_volume) {
+            return guid_path;
+        }
+        fallback_drive
     }
 }
 
@@ -300,11 +309,17 @@ fn contains_volume_guid(line: &str) -> bool {
 }
 
 /// Extract `(Option<"C:">, volume_display)` from a `vssadmin` volume line like
-/// `   For volume: (C:)\\?\Volume{...}\`.
+/// `   For volume: (C:)\\?\Volume{...}\`,
+/// `   Shadow Copy Storage volume: \\?\Volume{...}\`,
+/// `   Shadow Copy Storage volume: (\\?\Volume{...}\)\\?\Volume{...}\`, or
+/// `   Shadow Copy Storage volume: (C:\ShadowMount\)\\?\Volume{...}\`.
 fn extract_volume_spec(line: &str) -> (Option<String>, String) {
     let rhs = line.split_once(':').map_or(line, |(_, rest)| rest).trim();
     let drive = extract_parenthesized_drive(rhs);
-    let display = drive.clone().unwrap_or_else(|| rhs.to_string());
+    let display = drive
+        .clone()
+        .or_else(|| extract_volume_guid_path(rhs).map(str::to_string))
+        .unwrap_or_else(|| rhs.to_string());
     (drive, display)
 }
 
@@ -313,6 +328,48 @@ fn extract_parenthesized_drive(text: &str) -> Option<String> {
     let rest = &text[open + 1..];
     let close = rest.find(')')?;
     normalize_drive(&rest[..close])
+}
+
+/// Extract and strictly validate a canonical Windows volume GUID path
+/// (`\\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\`) from `text`.
+///
+/// Accepts either a bare volume GUID path or one preceded by a parenthesized
+/// display prefix such as `(C:\ShadowMount\)\\?\Volume{...}\` or Windows'
+/// letterless `(\\?\Volume{...}\)\\?\Volume{...}\` format, rejecting any
+/// trailing text, non-hex characters, missing trailing backslash, or
+/// unparenthesized prefix.
+fn extract_volume_guid_path(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let start = lower.rfind(r"\\?\volume{")?;
+    let before = trimmed[..start].trim();
+    if !before.is_empty() && !(before.starts_with('(') && before.ends_with(')')) {
+        return None;
+    }
+    let candidate = &trimmed[start..];
+    is_valid_volume_guid_path(candidate).then_some(candidate)
+}
+
+fn is_valid_volume_guid_path(candidate: &str) -> bool {
+    const PREFIX_LEN: usize = r"\\?\Volume{".len();
+    const GUID_LEN: usize = 36;
+    const TOTAL_LEN: usize = PREFIX_LEN + GUID_LEN + 2;
+
+    let bytes = candidate.as_bytes();
+    if bytes.len() != TOTAL_LEN {
+        return false;
+    }
+    if !bytes[..PREFIX_LEN].eq_ignore_ascii_case(br"\\?\Volume{")
+        || bytes[TOTAL_LEN - 2] != b'}'
+        || bytes[TOTAL_LEN - 1] != b'\\'
+    {
+        return false;
+    }
+    let guid = &bytes[PREFIX_LEN..PREFIX_LEN + GUID_LEN];
+    guid.iter().enumerate().all(|(idx, b)| match idx {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
 }
 
 fn is_known_no_association_message(stdout: &str) -> bool {
@@ -1587,5 +1644,308 @@ Shadow Copy Storage association
             "must not falsely claim >= 20% when percentage is unknown: {}",
             issue.description
         );
+    }
+
+    #[tokio::test]
+    async fn letterless_storage_volume_uses_guid_path_for_evaluate_and_fix() {
+        const STORAGE_GUID: &str = r"\\?\Volume{22222222-3333-4444-5555-666666666666}\";
+        let before_output = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: \\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
+   Used Shadow Copy Storage space: 100.00 MB (0%)
+   Allocated Shadow Copy Storage space: 200.00 MB (0%)
+   Maximum Shadow Copy Storage space: 300.00 MB (0%)
+";
+        let after_output = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: \\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
+   Used Shadow Copy Storage space: 100.00 MB (0%)
+   Allocated Shadow Copy Storage space: 200.00 MB (0%)
+   Maximum Shadow Copy Storage space: 25.00 GB (5%)
+";
+
+        let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(before_output) else {
+            panic!("expected letterless association to parse");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].for_drive.as_deref(), Some("C:"));
+        assert_eq!(list[0].storage_drive, None);
+        assert_eq!(list[0].storage_volume, STORAGE_GUID);
+        assert_eq!(list[0].on_drive("C:"), STORAGE_GUID);
+
+        let issue = evaluate_vss_shadow_storage("storage", "C:", &list[0], Some(500 * GIB), &[])
+            .expect("cramped letterless shadow storage should raise issue");
+        assert!(
+            issue.fix_steps[0].contains(&format!("/for=C: /on={STORAGE_GUID} /maxsize=5%")),
+            "fix step must target the letterless storage GUID: {:?}",
+            issue.fix_steps
+        );
+
+        let runner = Arc::new(MockCommandRunner::new());
+        runner.add_response("list shadowstorage", CmdOutput::ok(before_output));
+        runner.add_response(
+            "resize shadowstorage",
+            CmdOutput::ok("Successfully resized."),
+        );
+        runner.add_response_after(
+            "resize shadowstorage",
+            "list shadowstorage",
+            CmdOutput::ok(after_output),
+        );
+
+        let res = fix_vss_shadow_storage(
+            &(runner.clone() as Arc<dyn CommandRunner>),
+            "C:",
+            Some(500 * GIB),
+            &DebugTrace::disabled(),
+        )
+        .await
+        .expect("resize on letterless storage volume should succeed");
+        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+        assert!(
+            runner.executed().iter().any(|c| c.contains(&format!(
+                "vssadmin.exe resize shadowstorage /for=C: /on={STORAGE_GUID} /maxsize=5%"
+            ))),
+            "expected /on={STORAGE_GUID} in executed commands: {:?}",
+            runner.executed()
+        );
+    }
+
+    #[tokio::test]
+    async fn parenthesized_letterless_storage_volume_uses_guid_path_for_evaluate_and_fix() {
+        // Real `vssadmin list shadowstorage` formats letterless volumes as
+        // `(<display_name>)<guid_path>`, repeating the GUID inside parentheses.
+        const STORAGE_GUID: &str = r"\\?\Volume{22222222-3333-4444-5555-666666666666}\";
+        let before_output = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\)\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
+   Used Shadow Copy Storage space: 100.00 MB (0%)
+   Allocated Shadow Copy Storage space: 200.00 MB (0%)
+   Maximum Shadow Copy Storage space: 300.00 MB (0%)
+";
+        let after_output = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\)\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
+   Used Shadow Copy Storage space: 100.00 MB (0%)
+   Allocated Shadow Copy Storage space: 200.00 MB (0%)
+   Maximum Shadow Copy Storage space: 25.00 GB (5%)
+";
+
+        let raw_line = r"   Shadow Copy Storage volume: (\\?\Volume{22222222-3333-4444-5555-666666666666}\)\\?\Volume{22222222-3333-4444-5555-666666666666}\";
+        let (drive, display) = extract_volume_spec(raw_line);
+        assert_eq!(drive, None);
+        assert_eq!(display, STORAGE_GUID);
+
+        let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(before_output) else {
+            panic!("expected parenthesized letterless association to parse");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].for_drive.as_deref(), Some("C:"));
+        assert_eq!(list[0].storage_drive, None);
+        assert_eq!(list[0].storage_volume, STORAGE_GUID);
+        assert_eq!(list[0].on_drive("C:"), STORAGE_GUID);
+
+        let issue = evaluate_vss_shadow_storage("storage", "C:", &list[0], Some(500 * GIB), &[])
+            .expect("cramped parenthesized letterless shadow storage should raise issue");
+        assert!(
+            issue.fix_steps[0].contains(&format!("/for=C: /on={STORAGE_GUID} /maxsize=5%")),
+            "fix step must target clean storage GUID: {:?}",
+            issue.fix_steps
+        );
+
+        let runner = Arc::new(MockCommandRunner::new());
+        runner.add_response("list shadowstorage", CmdOutput::ok(before_output));
+        runner.add_response(
+            "resize shadowstorage",
+            CmdOutput::ok("Successfully resized."),
+        );
+        runner.add_response_after(
+            "resize shadowstorage",
+            "list shadowstorage",
+            CmdOutput::ok(after_output),
+        );
+
+        let res = fix_vss_shadow_storage(
+            &(runner.clone() as Arc<dyn CommandRunner>),
+            "C:",
+            Some(500 * GIB),
+            &DebugTrace::disabled(),
+        )
+        .await
+        .expect("resize on parenthesized letterless storage volume should succeed");
+        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+        assert!(
+            runner.executed().iter().any(|c| c.contains(&format!(
+                "vssadmin.exe resize shadowstorage /for=C: /on={STORAGE_GUID} /maxsize=5%"
+            ))),
+            "expected clean /on={STORAGE_GUID} in executed commands: {:?}",
+            runner.executed()
+        );
+    }
+
+    #[tokio::test]
+    async fn folder_mounted_storage_volume_strips_mount_prefix_and_uses_guid_path() {
+        const STORAGE_GUID: &str = r"\\?\Volume{33333333-4444-5555-6666-777777777777}\";
+        let before_output = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (C:\\ShadowMount\\)\\\\?\\Volume{33333333-4444-5555-6666-777777777777}\\
+   Used Shadow Copy Storage space: 100.00 MB (0%)
+   Allocated Shadow Copy Storage space: 200.00 MB (0%)
+   Maximum Shadow Copy Storage space: 300.00 MB (0%)
+";
+        let after_output = "\
+vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
+Shadow Copy Storage association
+   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
+   Shadow Copy Storage volume: (C:\\ShadowMount\\)\\\\?\\Volume{33333333-4444-5555-6666-777777777777}\\
+   Used Shadow Copy Storage space: 100.00 MB (0%)
+   Allocated Shadow Copy Storage space: 200.00 MB (0%)
+   Maximum Shadow Copy Storage space: 25.00 GB (5%)
+";
+
+        let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(before_output) else {
+            panic!("expected folder-mounted association to parse");
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].storage_drive, None);
+        assert_eq!(
+            list[0].storage_volume, STORAGE_GUID,
+            "mount-point prefix must be stripped from storage_volume"
+        );
+        assert_eq!(list[0].on_drive("C:"), STORAGE_GUID);
+
+        // Non-ASCII folder mount point with nested parentheses must also parse cleanly.
+        let unicode_line = r"   Schattenkopie-Speichervolume: (C:\Program Files (x86)\Übung\)\\?\Volume{33333333-4444-5555-6666-777777777777}\";
+        let (drive, display) = extract_volume_spec(unicode_line);
+        assert_eq!(drive, None);
+        assert_eq!(display, STORAGE_GUID);
+
+        let issue = evaluate_vss_shadow_storage("storage", "C:", &list[0], Some(500 * GIB), &[])
+            .expect("cramped folder-mounted shadow storage should raise issue");
+        assert!(
+            issue.fix_steps[0].contains(&format!("/for=C: /on={STORAGE_GUID} /maxsize=5%")),
+            "fix step must use clean GUID without mount prefix: {:?}",
+            issue.fix_steps
+        );
+        assert!(
+            !issue.fix_steps[0].contains("ShadowMount"),
+            "mount prefix must not leak into vssadmin /on= argument: {:?}",
+            issue.fix_steps
+        );
+
+        let runner = Arc::new(MockCommandRunner::new());
+        runner.add_response("list shadowstorage", CmdOutput::ok(before_output));
+        runner.add_response(
+            "resize shadowstorage",
+            CmdOutput::ok("Successfully resized."),
+        );
+        runner.add_response_after(
+            "resize shadowstorage",
+            "list shadowstorage",
+            CmdOutput::ok(after_output),
+        );
+
+        let res = fix_vss_shadow_storage(
+            &(runner.clone() as Arc<dyn CommandRunner>),
+            "C:",
+            Some(500 * GIB),
+            &DebugTrace::disabled(),
+        )
+        .await
+        .expect("resize on folder-mounted storage volume should succeed");
+        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+        assert!(
+            runner.executed().iter().any(|c| c.contains(&format!(
+                "vssadmin.exe resize shadowstorage /for=C: /on={STORAGE_GUID} /maxsize=5%"
+            ))),
+            "expected clean /on={STORAGE_GUID}: {:?}",
+            runner.executed()
+        );
+    }
+
+    #[test]
+    fn on_drive_preserves_drive_letters_and_falls_back_safely_on_malformed_guid() {
+        let make_info = |storage_drive: Option<&str>, storage_volume: &str| ShadowStorageInfo {
+            for_volume: "C:".to_string(),
+            for_drive: Some("C:".to_string()),
+            storage_volume: storage_volume.to_string(),
+            storage_drive: storage_drive.map(str::to_string),
+            used_bytes: 100 * MIB,
+            used_percent: Some(0),
+            allocated_bytes: 200 * MIB,
+            allocated_percent: Some(0),
+            max_space: ShadowMaxSpace::Bounded {
+                bytes: 300 * MIB,
+                percent: Some(0),
+            },
+        };
+
+        // Normal same-drive and distinct drive-letter associations remain unchanged.
+        assert_eq!(make_info(Some("C:"), "C:").on_drive("C:"), "C:");
+        assert_eq!(make_info(Some("D:"), "D:").on_drive("C:"), "D:");
+        // Even if storage_volume holds a raw GUID, an explicit drive letter takes precedence.
+        assert_eq!(
+            make_info(
+                Some("D:"),
+                r"\\?\Volume{66666666-7777-8888-9999-aaaaaaaaaaaa}\"
+            )
+            .on_drive("C:"),
+            "D:"
+        );
+
+        // Manually constructed struct with folder-mount or repeated-GUID prefix still extracts clean GUID.
+        assert_eq!(
+            make_info(
+                None,
+                r"(C:\ShadowMount\)\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
+            )
+            .on_drive("C:"),
+            r"\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
+        );
+        assert_eq!(
+            make_info(
+                None,
+                r"(\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\)\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
+            )
+            .on_drive("C:"),
+            r"\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
+        );
+
+        // Malformed, injected, or missing GUID tokens must fall back safely to fallback_drive.
+        for bad in [
+            "",
+            "C:\\ShadowMount\\",
+            r"\\?\Volume{not-a-valid-guid}\",
+            r"\\?\Volume{22222222-3333-4444-5555-666666666666}",
+            r"\\?\Volume{22222222-3333-4444-5555-66666666666}\",
+            r"\\?\Volume{gggggggg-3333-4444-5555-666666666666}\",
+            r"\\?\Volume{22222222-3333-4444-5555-666666666666}\ & calc.exe",
+            r"\\?\Volume{22222222-3333-4444-5555-666666666666}\extra",
+            r"evil \\?\Volume{22222222-3333-4444-5555-666666666666}\",
+            r"\\?\Volume{22222222-3333-4444-5555-666666666666}\ /maxsize=UNBOUNDED",
+            r"(\\?\Volume{22222222-3333-4444-5555-666666666666}\)",
+            r"\\?\Volume{22222222-3333-4444-5555-666666666666}\\\?\Volume{33333333-4444-5555-6666-777777777777}\",
+        ] {
+            assert_eq!(
+                extract_volume_guid_path(bad),
+                None,
+                "must reject malformed/injected volume spec: {bad:?}"
+            );
+            assert_eq!(
+                make_info(None, bad).on_drive("C:"),
+                "C:",
+                "must fall back safely for malformed/missing GUID: {bad:?}"
+            );
+        }
     }
 }

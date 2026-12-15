@@ -126,6 +126,27 @@ pub fn who_else_can_change(
         .map(|grant| grant.account.name.clone())
 }
 
+/// Whether a directory with `owner` and `grants` is changeable only by
+/// Administrators, SYSTEM, and TrustedInstaller.
+///
+/// Evaluates effective rights on the directory itself (`Part::Store` rights
+/// without `INHERIT_ONLY_ACE` entries): an inherit-only ACE grants no access
+/// on the directory object itself, so it does not make an otherwise
+/// admin-only directory writable by non-administrators.
+pub fn is_admin_only_dir_security(owner: &Account, grants: Option<&[Grant]>) -> bool {
+    if !is_trusted(&owner.sid) {
+        return false;
+    }
+    let Some(grants) = grants else {
+        return false;
+    };
+    !grants.iter().any(|grant| {
+        !grant.inherit_only
+            && grant.mask & change_rights(Part::Store) != 0
+            && !is_trusted(&grant.account.sid)
+    })
+}
+
 /// `path` and every folder above it, with what each one is; the drive's root
 /// comes last.
 ///
@@ -247,6 +268,28 @@ pub fn admin_only_problem(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether the directory at `dir` is changeable only by Administrators,
+/// SYSTEM, and TrustedInstaller (failing closed on reparse points or
+/// unreadable permissions).
+///
+/// Unlike [`admin_only_problem`] — which validates an executable file and
+/// treats its immediate parent as [`Part::Store`] — this inspects the
+/// directory object itself without following reparse points. A top-level
+/// admin-only directory directly under `C:\` (such as `C:\inetpub` or
+/// `C:\Recovery`) or a nested admin-only directory under a user-appendable
+/// parent is therefore still recognized as admin-only even though its parent
+/// grants non-admins `FILE_APPEND_DATA` or inherit-only `MODIFY`.
+pub fn is_admin_only_dir(dir: &Path) -> bool {
+    match inspect_component(dir) {
+        Ok(ComponentInspection::Security(owner, grants)) => {
+            is_admin_only_dir_security(&owner, grants.as_deref())
+        }
+        // Fail closed: reparse points or unreadable security descriptors must
+        // never be treated as user-writable when guarding elevated cleanup.
+        Ok(ComponentInspection::ReparsePoint(_, _)) | Err(_) => true,
+    }
 }
 
 /// Evaluate whether a single inspected path component is acceptable.
@@ -1827,5 +1870,113 @@ mod tests {
         let _ = std::fs::remove_dir(&root_junc);
         let _ = std::fs::remove_dir(&child_junc);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_admin_only_dir_security_evaluates_effective_directory_rights() {
+        let (admin_owner, admin_grants) = program_files();
+        assert!(is_admin_only_dir_security(
+            &admin_owner,
+            Some(&admin_grants)
+        ));
+
+        // Empty DACL with a trusted owner grants no non-admin rights.
+        assert!(is_admin_only_dir_security(&admin_owner, Some(&[])));
+
+        // An inherit-only non-admin write ACE gives no access on the directory
+        // itself, so the directory remains admin-only.
+        let mut with_inherit_only = admin_grants.clone();
+        with_inherit_only.push(Grant {
+            inherit_only: true,
+            ..grant(
+                AUTHENTICATED_USERS,
+                r"NT AUTHORITY\Authenticated Users",
+                MODIFY,
+            )
+        });
+        assert!(is_admin_only_dir_security(
+            &admin_owner,
+            Some(&with_inherit_only)
+        ));
+
+        // Untrusted owner or NULL DACL (Everyone full control) is not admin-only.
+        let user_owner = named(USER, r"PC\Bob");
+        assert!(!is_admin_only_dir_security(
+            &user_owner,
+            Some(&admin_grants)
+        ));
+        assert!(!is_admin_only_dir_security(&admin_owner, None));
+
+        // Any effective non-admin directory modification right makes it writable.
+        for right in [
+            FILE_WRITE_DATA,
+            FILE_APPEND_DATA,
+            FILE_DELETE_CHILD,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+            GENERIC_WRITE,
+            GENERIC_ALL,
+        ] {
+            let mut grants = admin_grants.clone();
+            grants.push(grant(USERS, r"BUILTIN\Users", right));
+            assert!(
+                !is_admin_only_dir_security(&admin_owner, Some(&grants)),
+                "effective non-admin right {right:#x} must mark directory non-admin-only"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_admin_only_dir_handles_top_level_admin_dirs_user_dirs_and_fails_closed() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // Top-level admin-only directory directly under `C:\` must be
+        // recognized as admin-only despite `C:\` granting Authenticated Users
+        // append / inherit-only modify rights.
+        let program_files_dir = Path::new(r"C:\Program Files");
+        if program_files_dir.is_dir() {
+            assert!(
+                is_admin_only_dir(program_files_dir),
+                "C:\\Program Files must be recognized as admin-only"
+            );
+        }
+
+        let sys32 = crate::utils::cmd::system_dir().expect("System32 dir");
+        assert!(
+            is_admin_only_dir(sys32),
+            "System32 must be recognized as admin-only"
+        );
+
+        let dir = crate::utils::test_tmp::TempDir::new("acl_admin_only_dir");
+        let user_dir = dir.create_dir("user_temp");
+        assert!(
+            !is_admin_only_dir(&user_dir),
+            "user-writable temp directory must not be classified as admin-only"
+        );
+
+        // Missing path fails closed (treated as admin-only / unsafe).
+        assert!(
+            is_admin_only_dir(&dir.join("does_not_exist")),
+            "missing path must fail closed"
+        );
+
+        // Reparse point (junction) fails closed even if its target is user-writable.
+        let junction = dir.join("junction_to_user");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&user_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(
+            is_admin_only_dir(&junction),
+            "junction must fail closed in is_admin_only_dir"
+        );
+        let _ = std::fs::remove_dir(&junction);
     }
 }
