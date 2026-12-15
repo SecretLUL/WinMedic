@@ -89,7 +89,7 @@ pub struct Removal {
     /// winmedic.exe, the file a WinGet link to it points at, and what
     /// updates left beside them.
     pub files: Vec<PathBuf>,
-    /// `%APPDATA%\WinMedic` and `%ProgramData%\WinMedic`.
+    /// `%ProgramData%\WinMedic` (settings, logs, reports, cache, tmp, backups).
     pub folders: Vec<PathBuf>,
     /// The folder winmedic.exe is in, when it is one made for it, such as
     /// the `C:\Program Files\WinMedic` the background scan asks for, or
@@ -106,6 +106,7 @@ impl Removal {
         let exe = std::env::current_exe()
             .map_err(|e| format!("could not work out where winmedic.exe is: {e}"))?;
         let folders = [
+            Some(crate::utils::known_folders::app_data_dir()),
             AppConfig::config_path().parent().map(Path::to_path_buf),
             crate::gui::window::geometry_path()
                 .parent()
@@ -114,7 +115,6 @@ impl Removal {
                 .path()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
-            dirs::data_dir().map(|dir| dir.join(OWN_FOLDER)),
             reg_backup::default_backup_dir()
                 .parent()
                 .map(Path::to_path_buf),
@@ -240,22 +240,17 @@ impl Removal {
 
     /// Delete the folders, with everything in them.
     ///
-    /// `remove_dir_all` removes a link it meets, not what the link points
-    /// at: `%APPDATA%\WinMedic` can be written by every program of the
-    /// user, and this runs as Administrator.
+    /// Refuses folders behind ancestor links/junctions, removes a direct
+    /// reparse point only as a link (never traversing its target), and
+    /// verifies the real `%ProgramData%\WinMedic` root through the central
+    /// admin-only gatekeeper before recursively deleting its contents (#10).
     pub fn delete_folders(&self) -> Result<(), String> {
         for folder in &self.folders {
-            if !is_own_folder(folder) {
-                return Err(format!(
-                    "refusing to delete {}: it is not a folder of WinMedic",
-                    folder.display()
-                ));
-            }
-            match std::fs::remove_dir_all(folder) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("could not delete {}: {e}", folder.display())),
-            }
+            let require_admin_acl = matches!(
+                crate::utils::known_folders::classify_app_dir(folder),
+                crate::utils::known_folders::AppDirMatch::Root(_)
+            );
+            remove_own_folder_checked(folder, require_admin_acl)?;
         }
         Ok(())
     }
@@ -383,12 +378,74 @@ pub fn remove_this_installation() -> Result<(), String> {
     removal.start_cleanup()
 }
 
+/// Safely delete one WinMedic-owned data folder (`is_own_folder`).
+///
+/// Returns `Ok(true)` if the folder (or a direct link at that path) was
+/// removed, `Ok(false)` if nothing existed there, or `Err` if the path is not
+/// WinMedic's own, lies behind an ancestor link/junction, or fails the
+/// admin-only gatekeeper check when `require_admin_acl` is `true` (#10).
+pub fn remove_own_folder_checked(folder: &Path, require_admin_acl: bool) -> Result<bool, String> {
+    if !is_own_folder(folder) {
+        return Err(format!(
+            "refusing to delete {}: it is not a folder of WinMedic",
+            folder.display()
+        ));
+    }
+    if let Some(parent) = folder.parent()
+        && !crate::utils::fs_stats::reached_without_link(parent)
+    {
+        return Err(format!(
+            "refusing to delete {}: parent {} is or lies behind a link or junction",
+            folder.display(),
+            parent.display()
+        ));
+    }
+    let meta = match folder.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("could not inspect {}: {e}", folder.display())),
+    };
+    if crate::utils::fs_stats::is_reparse_meta(&meta) {
+        #[cfg(windows)]
+        let is_dir_link = {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+            meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+        };
+        #[cfg(not(windows))]
+        let is_dir_link = meta.is_dir();
+
+        let removed = if is_dir_link {
+            std::fs::remove_dir(folder)
+        } else {
+            std::fs::remove_file(folder)
+        };
+        return match removed {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("could not delete link {}: {e}", folder.display())),
+        };
+    }
+    if require_admin_acl {
+        // Verify Owner = Administrators/SYSTEM and no non-admin write/delete
+        // ACE before running elevated recursive removal on `%ProgramData%\WinMedic`.
+        let verified = acl::open_app_dir_at(folder, None, acl::DirAccess::AdminOnly, false, true)
+            .map_err(|e| format!("refusing to delete {}: {e}", folder.display()))?;
+        drop(verified);
+    }
+    match std::fs::remove_dir_all(folder) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("could not delete {}: {e}", folder.display())),
+    }
+}
+
 /// Whether `path` is a folder WinMedic keeps for itself: a full path whose
 /// last part is `WinMedic`, inside another folder.
 ///
-/// The folders come from where Windows says `%APPDATA%` and `%ProgramData%`
-/// are. Should that ever answer with something else, the parent or a
-/// relative path, deleting it with everything in it is not an option.
+/// The folders come from where Windows says `%ProgramData%` is. Should that
+/// ever answer with something else, the parent or a relative path, deleting it
+/// with everything in it is not an option.
 pub fn is_own_folder(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -867,6 +924,49 @@ mod tests {
 
         assert!(!own.exists());
         assert!(precious.exists(), "the deletion followed the junction");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_own_folder_checked_rejects_ancestor_junction_and_untrusted_root() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("delete_folders_hardening");
+        let victim = dir.path.join("victim");
+        std::fs::create_dir_all(victim.join("WinMedic")).unwrap();
+        let victim_file = victim.join(r"WinMedic\keep.txt");
+        std::fs::write(&victim_file, "do-not-delete").unwrap();
+
+        // 1. Ancestor junction (`parent_link -> victim`) must be refused before deleting `WinMedic`.
+        let parent_link = dir.path.join("parent_link");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&parent_link)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let err = remove_own_folder_checked(&parent_link.join("WinMedic"), false)
+            .expect_err("ancestor junction must be rejected");
+        assert!(err.contains("link or junction"), "{err}");
+        assert!(
+            victim_file.exists(),
+            "ancestor junction target must remain untouched"
+        );
+        std::fs::remove_dir(&parent_link).unwrap();
+
+        // 2. Pre-created user-owned WinMedic root must be refused when require_admin_acl=true.
+        let user_root = dir.path.join(r"ProgramData\WinMedic");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let keep = user_root.join("note.txt");
+        std::fs::write(&keep, "keep").unwrap();
+        let acl_err = remove_own_folder_checked(&user_root, true)
+            .expect_err("user-owned WinMedic root must be refused when admin ACL required");
+        assert!(acl_err.contains("can change"), "{acl_err}");
+        assert!(keep.exists(), "untrusted folder must not be deleted");
     }
 
     // ---------------------------------------------------------------- files

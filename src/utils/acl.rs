@@ -279,6 +279,174 @@ fn check_component_security(
     None
 }
 
+/// SDDL for directories that only `SYSTEM` and `BUILTIN\Administrators` may
+/// access or modify, owned by Administrators with inheritance from parent
+/// directories blocked (`D:P`).
+#[cfg(windows)]
+pub const SDDL_ADMIN_ONLY: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// SDDL for WinMedic log and report directories: owned by Administrators with
+/// inheritance blocked (`D:P`), `SYSTEM` and `BUILTIN\Administrators` Full
+/// Control, and `BUILTIN\Users` Read & Execute only (`FRFX`) so unelevated
+/// File Explorer or a browser can inspect logs and exported HTML reports while
+/// non-admins remain completely unable to write, delete, or plant links.
+#[cfg(windows)]
+pub const SDDL_ADMIN_WRITE_USERS_READ: &str =
+    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+
+/// Access policy applied when creating a directory inside `%ProgramData%\WinMedic`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirAccess {
+    /// `SYSTEM` + `Administrators` Full Control only, protected DACL.
+    AdminOnly,
+    /// `SYSTEM` + `Administrators` Full Control, `Users` Read-Only (`FRFX`),
+    /// protected DACL.
+    AdminWriteUsersRead,
+}
+
+impl DirAccess {
+    #[cfg(windows)]
+    fn sddl(self) -> &'static str {
+        match self {
+            Self::AdminOnly => SDDL_ADMIN_ONLY,
+            Self::AdminWriteUsersRead => SDDL_ADMIN_WRITE_USERS_READ,
+        }
+    }
+}
+
+/// Pinned handle(s) keeping `%ProgramData%\WinMedic` (and an optional child
+/// directory such as `tmp`, `logs`, `reports`, `backups`, or `staging`) open
+/// without `FILE_SHARE_DELETE` after reparse-point and ACL verification.
+#[derive(Debug)]
+pub struct PinnedAppDir {
+    _root: std::fs::File,
+    _child: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl PinnedAppDir {
+    /// Verified canonical path of the pinned target directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Central gatekeeper for WinMedic's `%ProgramData%\WinMedic` tree (and its
+/// immediate subdirectories such as `tmp`, `logs`, `reports`, `backups`, and
+/// `staging`).
+///
+/// - When `create` is `true` and `root` does not exist: creates `root` directly
+///   with a protected admin-only DACL (`SYSTEM` + `Administrators` Full
+///   Control, inheritance from `C:\ProgramData` blocked).
+/// - When `root` already exists (for both `create = true` and `create = false`):
+///   opens it without following reparse points and without `FILE_SHARE_DELETE`,
+///   verifies it is a real directory whose canonical final path matches `root`
+///   (ruling out reparse points on `root` or any ancestor), and — when
+///   `require_admin_acl` is `true` — verifies via the open handle that Owner is
+///   Administrators/SYSTEM/TrustedInstaller and no non-admin ACE grants write,
+///   delete, write-DAC, write-owner, generic-write, or generic-all rights
+///   (`Part::Store`).
+/// - When `sub` is `Some(name)`: while still holding the pinned handle to
+///   `root`, creates `root\name` (if `create` is `true`) with `access`, then
+///   pins and verifies `root\name` with the same reparse-point and `Part::Store`
+///   checks.
+///
+/// Returns `ErrorKind::NotFound` when `create` is `false` and the target does
+/// not exist yet, and `ErrorKind::PermissionDenied` when a reparse point or
+/// untrusted ACL is detected.
+pub fn open_app_dir_at(
+    root: &Path,
+    sub: Option<&str>,
+    access: DirAccess,
+    create: bool,
+    require_admin_acl: bool,
+) -> std::io::Result<PinnedAppDir> {
+    if let Some(name) = sub {
+        let mut comps = Path::new(name).components();
+        let valid = matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if !valid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{name} is not a single subdirectory name"),
+            ));
+        }
+    }
+
+    if create {
+        if require_admin_acl {
+            create_dir_with_sddl_io(root, DirAccess::AdminOnly)?;
+        } else {
+            create_dir_plain_no_follow(root)?;
+        }
+    }
+
+    let (root_handle, root_canonical) = open_dir_no_follow_pinned_io(root)?;
+    if require_admin_acl {
+        verify_store_acl(&root_handle, root)?;
+    }
+
+    let Some(sub_name) = sub else {
+        return Ok(PinnedAppDir {
+            _root: root_handle,
+            _child: None,
+            path: root_canonical,
+        });
+    };
+
+    let child = root_canonical.join(sub_name);
+    if create {
+        if require_admin_acl {
+            create_single_dir_with_access(&child, access)?;
+        } else if let Err(err) = std::fs::create_dir(&child)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(err);
+        }
+    }
+
+    let (child_handle, child_canonical) = open_dir_no_follow_pinned_io(&child)?;
+    if require_admin_acl {
+        verify_store_acl(&child_handle, &child)?;
+    }
+
+    Ok(PinnedAppDir {
+        _root: root_handle,
+        _child: Some(child_handle),
+        path: child_canonical,
+    })
+}
+
+fn verify_store_acl(handle: &std::fs::File, display_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        match who_else_can_change_file(handle, Part::Store) {
+            Ok(None) => Ok(()),
+            Ok(Some(who)) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{who} can change {}; delete that folder and try again",
+                    display_path.display()
+                ),
+            )),
+            Err(e) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the permissions of {} could not be read ({e})",
+                    display_path.display()
+                ),
+            )),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (handle, display_path);
+        Ok(())
+    }
+}
+
 /// Create `dir`, and the folders missing above it, owned by Administrators
 /// and changeable by Administrators and SYSTEM only. A folder that is there
 /// already is left as it is: someone else may have made it, so the caller
@@ -289,6 +457,10 @@ fn check_component_security(
 /// `%ProgramData%\WinMedic -> C:\Windows\System32`) is rejected before any
 /// child directory is created beneath it.
 pub fn create_admin_only_dir(dir: &Path) -> Result<(), String> {
+    create_dir_with_sddl_io(dir, DirAccess::AdminOnly).map_err(|e| e.to_string())
+}
+
+fn create_dir_with_sddl_io(dir: &Path, leaf_access: DirAccess) -> std::io::Result<()> {
     let ancestors: Vec<&Path> = dir
         .ancestors()
         .filter(|p| !p.as_os_str().is_empty())
@@ -300,10 +472,16 @@ pub fn create_admin_only_dir(dir: &Path) -> Result<(), String> {
         match folder.symlink_metadata() {
             Ok(meta) => {
                 if is_reparse_metadata(&meta) {
-                    return Err(format!("{} is a link or junction", folder.display()));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is a link or junction", folder.display()),
+                    ));
                 }
                 if !meta.is_dir() {
-                    return Err(format!("{} is not a directory", folder.display()));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is not a directory", folder.display()),
+                    ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -313,18 +491,66 @@ pub fn create_admin_only_dir(dir: &Path) -> Result<(), String> {
                 if let Some(parent) = folder.parent().filter(|p| p.parent().is_some())
                     && last_pinned.as_deref() != Some(parent)
                 {
-                    let handle = open_dir_no_follow_pinned(parent)?;
+                    let (handle, _) = open_dir_no_follow_pinned_io(parent)?;
                     pinned.push(handle);
                 }
-                create_admin_only(folder)
-                    .map_err(|e| format!("{} could not be created: {e}", folder.display()))?;
-                let handle = open_dir_no_follow_pinned(folder)?;
+                let access = if folder == dir {
+                    leaf_access
+                } else {
+                    DirAccess::AdminOnly
+                };
+                create_single_dir_with_access(folder, access)?;
+                let (handle, _) = open_dir_no_follow_pinned_io(folder)?;
                 pinned.push(handle);
                 last_pinned = Some(folder.to_path_buf());
             }
-            Err(e) => {
-                return Err(format!("{} could not be inspected: {e}", folder.display()));
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_plain_no_follow(dir: &Path) -> std::io::Result<()> {
+    let ancestors: Vec<&Path> = dir
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let mut pinned: Vec<std::fs::File> = Vec::new();
+    let mut last_pinned: Option<PathBuf> = None;
+
+    for folder in ancestors.into_iter().rev() {
+        match folder.symlink_metadata() {
+            Ok(meta) => {
+                if is_reparse_metadata(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is a link or junction", folder.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is not a directory", folder.display()),
+                    ));
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = folder.parent().filter(|p| p.parent().is_some())
+                    && last_pinned.as_deref() != Some(parent)
+                {
+                    let (handle, _) = open_dir_no_follow_pinned_io(parent)?;
+                    pinned.push(handle);
+                }
+                if let Err(err) = std::fs::create_dir(folder)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(err);
+                }
+                let (handle, _) = open_dir_no_follow_pinned_io(folder)?;
+                pinned.push(handle);
+                last_pinned = Some(folder.to_path_buf());
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -350,7 +576,7 @@ fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
 /// `FILE_SHARE_DELETE`, verifying it is a real directory whose canonical final
 /// path matches `dir` (with no reparse point on any ancestor).
 #[cfg(windows)]
-fn open_dir_no_follow_pinned(dir: &Path) -> Result<std::fs::File, String> {
+fn open_dir_no_follow_pinned_io(dir: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -361,41 +587,51 @@ fn open_dir_no_follow_pinned(dir: &Path) -> Result<std::fs::File, String> {
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .map_err(|e| format!("{} could not be opened: {e}", dir.display()))?;
-    let meta = handle
-        .metadata()
-        .map_err(|e| format!("{} could not be inspected: {e}", dir.display()))?;
+        .open(dir)?;
+    let meta = handle.metadata()?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!("{} is a link or junction", dir.display()));
-    }
-    if !meta.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    let final_path = final_path_of_file(&handle)
-        .map_err(|e| format!("the path of {} could not be read: {e}", dir.display()))?;
-    if !same_final_path(dir, &final_path) {
-        return Err(format!(
-            "{} leads to {} through a link or junction",
-            dir.display(),
-            final_path.display()
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a link or junction", dir.display()),
         ));
     }
-    Ok(handle)
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    let final_path = final_path_of_file(&handle)?;
+    if !same_final_path(dir, &final_path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} leads to {} through a link or junction",
+                dir.display(),
+                final_path.display()
+            ),
+        ));
+    }
+    Ok((handle, final_path))
 }
 
 #[cfg(not(windows))]
-fn open_dir_no_follow_pinned(dir: &Path) -> Result<std::fs::File, String> {
-    let meta = dir
-        .symlink_metadata()
-        .map_err(|e| format!("{} could not be inspected: {e}", dir.display()))?;
+fn open_dir_no_follow_pinned_io(dir: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let meta = dir.symlink_metadata()?;
     if meta.file_type().is_symlink() {
-        return Err(format!("{} is a link or junction", dir.display()));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a link or junction", dir.display()),
+        ));
     }
     if !meta.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a directory", dir.display()),
+        ));
     }
-    std::fs::File::open(dir).map_err(|e| format!("{} could not be opened: {e}", dir.display()))
+    let handle = std::fs::File::open(dir)?;
+    Ok((handle, dir.to_path_buf()))
 }
 
 /// The normalized final path of an open file or directory handle, without the
@@ -804,18 +1040,15 @@ fn with_attributes<T>(
     result
 }
 
-/// Create one folder owned by Administrators, whose permissions let only
-/// SYSTEM and Administrators in, inherited by everything created inside, and
-/// not inherited from above.
+/// Create one folder owned by Administrators with the protected DACL for
+/// `access` (`AdminOnly` or `AdminWriteUsersRead`), blocking inheritance from
+/// above. A folder that already exists keeps its existing permissions; the
+/// caller verifies it.
 #[cfg(windows)]
-fn create_admin_only(folder: &Path) -> std::io::Result<()> {
+fn create_single_dir_with_access(folder: &Path, access: DirAccess) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
-    // An owner can always rewrite the permissions, so it is set too: the
-    // account that runs WinMedic must not become it.
-    const ADMINS_AND_SYSTEM_ONLY: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
-
-    with_attributes(ADMINS_AND_SYSTEM_ONLY, |attributes| {
+    with_attributes(access.sddl(), |attributes| {
         if unsafe { CreateDirectoryW(wide(folder.as_os_str()).as_ptr(), attributes) } != 0 {
             return Ok(());
         }
@@ -831,8 +1064,12 @@ fn create_admin_only(folder: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn create_admin_only(folder: &Path) -> std::io::Result<()> {
-    std::fs::create_dir(folder)
+fn create_single_dir_with_access(folder: &Path, _access: DirAccess) -> std::io::Result<()> {
+    match std::fs::create_dir(folder) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Open `HKEY_LOCAL_MACHINE\<path>`, creating it, if it is missing, owned by
@@ -1408,6 +1645,187 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_dir_sddl_descriptors_parse_and_pass_store_acl_check() {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{
+            ACL, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, PSECURITY_DESCRIPTOR, PSID,
+        };
+
+        for (label, sddl) in [
+            ("AdminOnly", SDDL_ADMIN_ONLY),
+            ("AdminWriteUsersRead", SDDL_ADMIN_WRITE_USERS_READ),
+        ] {
+            let wide_sddl = wide(std::ffi::OsStr::new(sddl));
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{label} SDDL must convert cleanly: {sddl}");
+
+            let mut owner: PSID = std::ptr::null_mut();
+            let mut owner_defaulted = 0;
+            assert_ne!(
+                unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted) },
+                0
+            );
+            let mut dacl_present = 0;
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut dacl_defaulted = 0;
+            assert_ne!(
+                unsafe {
+                    GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+                },
+                0
+            );
+            assert_ne!(dacl_present, 0, "{label} SDDL must include a DACL");
+            let (owner_acct, grants) =
+                unsafe { read_descriptor(owner, dacl) }.expect("SDDL descriptor must be readable");
+            unsafe { LocalFree(sd) };
+
+            assert_eq!(
+                owner_acct.sid, ADMINISTRATORS,
+                "{label} must be owned by BUILTIN\\Administrators"
+            );
+            assert_eq!(
+                who_else_can_change(Part::Store, &owner_acct, grants.as_deref()),
+                None,
+                "{label} must grant no non-admin write/delete/DACL rights: {grants:?}"
+            );
+            if label == "AdminWriteUsersRead" {
+                let grants = grants.as_ref().expect("DACL present");
+                assert!(
+                    grants
+                        .iter()
+                        .any(|g| g.account.sid == USERS && g.mask == READ_EXECUTE),
+                    "{label} must grant BUILTIN\\Users read-only (RX): {grants:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gatekeeper_rejects_precreated_user_owned_root_and_junctions() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_gatekeeper_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Pre-created user-owned WinMedic root is rejected BEFORE creating `tmp`.
+        let user_root = base.join("WinMedic_user");
+        std::fs::create_dir(&user_root).unwrap();
+        let err = open_app_dir_at(&user_root, Some("tmp"), DirAccess::AdminOnly, true, true)
+            .expect_err("user-owned pre-created root must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains("can change"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !user_root.join("tmp").exists(),
+            "gatekeeper must not create child dir inside untrusted pre-created root"
+        );
+
+        // 2. Junction planted at root is rejected BEFORE creating `tmp`.
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let root_junc = base.join("WinMedic_junc");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&root_junc)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let junc_err = open_app_dir_at(&root_junc, Some("tmp"), DirAccess::AdminOnly, true, true)
+            .expect_err("junction root must be rejected");
+        assert_eq!(junc_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            junc_err.to_string().contains("link or junction"),
+            "unexpected error: {junc_err}"
+        );
+        assert!(
+            !victim.join("tmp").exists(),
+            "gatekeeper must never create child dir through root junction"
+        );
+
+        // 3. Junction planted at child (`tmp`) is rejected even when require_admin_acl is false.
+        let sandbox_root = base.join("WinMedic_sandbox");
+        std::fs::create_dir(&sandbox_root).unwrap();
+        let child_junc = sandbox_root.join("tmp");
+        let made_child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&child_junc)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made_child.status.success());
+
+        let child_err = open_app_dir_at(
+            &sandbox_root,
+            Some("tmp"),
+            DirAccess::AdminOnly,
+            false,
+            false,
+        )
+        .expect_err("junction child dir must be rejected");
+        assert_eq!(child_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 4. Missing root with create=false returns NotFound cleanly.
+        let missing = base.join("WinMedic_missing");
+        let missing_err = open_app_dir_at(&missing, None, DirAccess::AdminOnly, false, true)
+            .expect_err("missing dir must return NotFound");
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+        // 5. Traversal or multi-segment sub names are rejected.
+        let bad_sub = open_app_dir_at(
+            &sandbox_root,
+            Some(r"..\victim"),
+            DirAccess::AdminOnly,
+            true,
+            false,
+        )
+        .expect_err("traversal sub name must be rejected");
+        assert_eq!(bad_sub.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 6. Valid sandbox root + subdir pins and returns canonical path.
+        let pinned = open_app_dir_at(
+            &sandbox_root,
+            Some("logs"),
+            DirAccess::AdminWriteUsersRead,
+            true,
+            false,
+        )
+        .expect("sandbox logs dir should open and pin");
+        assert!(pinned.path().ends_with("logs"));
+        drop(pinned);
+
+        let _ = std::fs::remove_dir(&root_junc);
+        let _ = std::fs::remove_dir(&child_junc);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

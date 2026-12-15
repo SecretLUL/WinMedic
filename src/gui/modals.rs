@@ -131,7 +131,7 @@ pub fn build_state(app: &mut App) -> ModalState {
                 .map_or(0, |offer| offer.earlier);
             if earlier > 0 {
                 state.crash_earlier_note = format!(
-                    "This is the newest of {} crashes; the crash logs are in %APPDATA%\\WinMedic\\logs.",
+                    "This is the newest of {} crashes; the crash logs are in %ProgramData%\\WinMedic\\logs.",
                     earlier + 1
                 )
                 .into();
