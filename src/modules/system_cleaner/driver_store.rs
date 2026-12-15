@@ -207,17 +207,53 @@ pub fn parse_driver_version(input: &str) -> Option<DriverVersion> {
     Some(DriverVersion(nums[0], nums[1], nums[2], nums[3]))
 }
 
-/// Parse a `pnputil` Driver Version value such as `"03/15/2026 32.0.15.6636"`
-/// (or `"2026-03-15 32.0.15.6636"`) into `(Option<date>, DriverVersion)`.
-fn parse_pnputil_date_and_version(value: &str) -> Option<(Option<String>, DriverVersion)> {
+/// Parse a strictly 4-part dotted numeric Windows driver version (`a.b.c.d`).
+///
+/// Used as an undated language-neutral fallback in `parse_pnputil_block` so
+/// 2-part metadata fields such as `Class Version: 4.0` / `Klassenversion: 4.0`
+/// are never mistaken for `Driver Version`.
+fn parse_four_part_driver_version(input: &str) -> Option<DriverVersion> {
+    let trimmed = input.trim();
+    if trimmed.split('.').count() != 4 {
+        return None;
+    }
+    parse_driver_version(trimmed)
+}
+
+/// Parse a dated `pnputil` Driver Version value such as
+/// `"03/15/2026 32.0.15.6636"` (or `"2026-03-15 32.0.15.6636"`).
+fn parse_pnputil_dated_version(value: &str) -> Option<(String, DriverVersion)> {
     let tokens: Vec<&str> = value.split_whitespace().collect();
     match tokens.as_slice() {
         [date, ver] if looks_like_date(date) => {
-            Some((Some((*date).to_string()), parse_driver_version(ver)?))
+            Some(((*date).to_string(), parse_driver_version(ver)?))
         }
+        _ => None,
+    }
+}
+
+/// Parse a `pnputil` Driver Version value such as `"03/15/2026 32.0.15.6636"`
+/// (or `"2026-03-15 32.0.15.6636"`, or a bare version on a known Driver Version
+/// field) into `(Option<date>, DriverVersion)`.
+fn parse_pnputil_date_and_version(value: &str) -> Option<(Option<String>, DriverVersion)> {
+    if let Some((date, ver)) = parse_pnputil_dated_version(value) {
+        return Some((Some(date), ver));
+    }
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    match tokens.as_slice() {
         [ver] => Some((None, parse_driver_version(ver)?)),
         _ => None,
     }
+}
+
+fn is_class_or_whcp_version_key(key_lower: &str) -> bool {
+    key_lower.contains("class version")
+        || key_lower.contains("klassenversion")
+        || key_lower.contains("whcp")
+}
+
+fn is_driver_version_key(key_lower: &str) -> bool {
+    key_lower.contains("driver version") || key_lower.contains("treiberversion")
 }
 
 fn looks_like_date(token: &str) -> bool {
@@ -334,6 +370,7 @@ fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> 
     let mut extension_id: Option<String> = None;
     let mut driver_date: Option<String> = None;
     let mut version: Option<DriverVersion> = None;
+    let mut undated_version_fallback: Option<DriverVersion> = None;
 
     for (idx, (key, val)) in fields.iter().enumerate() {
         let key_lower = key.to_lowercase();
@@ -363,11 +400,38 @@ fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> 
             continue;
         }
 
+        // Skip non-driver version lines (`Class Version` / `Klassenversion`,
+        // `WHCP Version` / `WHCP-Version`) so e.g. `Klassenversion: 4.0` is
+        // never consumed before `Treiberversion: 06/21/2006 10.0.26100.1`.
+        if is_class_or_whcp_version_key(&key_lower) {
+            continue;
+        }
+
+        if is_driver_version_key(&key_lower) {
+            if let Some((date, ver)) = parse_pnputil_date_and_version(val) {
+                driver_date = date;
+                version = Some(ver);
+            }
+            continue;
+        }
+
+        // Language-neutral match: `pnputil /enum-drivers` prints Driver Version
+        // as `<date> <version>`, whereas Class Version (in any locale) is a
+        // bare 2-part version (`4.0`, `2.0`). Require a dated version here and
+        // only fall back to a bare 4-part version if no dated version appears.
         if version.is_none()
-            && let Some((date, ver)) = parse_pnputil_date_and_version(val)
+            && let Some((date, ver)) = parse_pnputil_dated_version(val)
         {
-            driver_date = date;
+            driver_date = Some(date);
             version = Some(ver);
+            continue;
+        }
+
+        if version.is_none()
+            && undated_version_fallback.is_none()
+            && let Some(ver) = parse_four_part_driver_version(val)
+        {
+            undated_version_fallback = Some(ver);
             continue;
         }
 
@@ -424,7 +488,7 @@ fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> 
         class_guid: class_guid?,
         extension_id,
         driver_date,
-        version: version?,
+        version: version.or(undated_version_fallback)?,
     })
 }
 
@@ -1782,6 +1846,112 @@ Signer Name:        Microsoft Windows Hardware Compatibility Publisher\n"
                 item.package.published_name
             );
         }
+    }
+
+    #[test]
+    fn class_version_is_never_parsed_as_driver_version_in_real_de_fixture_or_localized_blocks() {
+        use crate::utils::decode::{CodePage, decode_output_in};
+
+        // Real German pnputil capture contains multiple Printer/Display entries
+        // where `Klassenversion: 4.0` / `2.0` appears BEFORE `Treiberversion`.
+        let pnp_raw = include_bytes!("../../../tests/fixtures/console/pnputil_enum_drivers_de.bin");
+        let pnp_text = decode_output_in(pnp_raw, CodePage::of("pnputil.exe"));
+        let parsed = parse_pnputil_enum_drivers(&pnp_text).expect("real DE pnputil fixture parses");
+
+        for (inf, expected_orig, expected_date, expected_ver) in [
+            (
+                "oem103.inf",
+                "prnms001.inf",
+                "06/21/2006",
+                DriverVersion(10, 0, 26100, 1),
+            ),
+            (
+                "oem78.inf",
+                "prnms006.inf",
+                "11/29/2016",
+                DriverVersion(16, 0, 7629, 4000),
+            ),
+            (
+                "oem102.inf",
+                "prnms009.inf",
+                "06/21/2006",
+                DriverVersion(10, 0, 26100, 4484),
+            ),
+            (
+                "oem64.inf",
+                "usbmmidd.inf",
+                "08/31/2021",
+                DriverVersion(2, 0, 0, 1),
+            ),
+        ] {
+            let pkg = parsed
+                .iter()
+                .find(|p| p.published_name == inf)
+                .unwrap_or_else(|| panic!("{inf} must be present in real DE fixture"));
+            assert_eq!(pkg.original_name, expected_orig, "{inf} original_name");
+            assert_eq!(
+                pkg.driver_date.as_deref(),
+                Some(expected_date),
+                "{inf} must keep Treiberversion date instead of Klassenversion"
+            );
+            assert_eq!(
+                pkg.version, expected_ver,
+                "{inf} must parse Treiberversion instead of Klassenversion"
+            );
+        }
+
+        // Every single block in the real DE capture has a dated Treiberversion;
+        // none may have fallen back to an undated metadata field.
+        for pkg in &parsed {
+            assert!(
+                pkg.driver_date.is_some(),
+                "{} lost its driver_date (parsed version {})",
+                pkg.published_name,
+                pkg.version
+            );
+        }
+
+        // English (`Class Version: 4.0`) and French (`Version de classe : 4.0`,
+        // unknown localized key) must likewise ignore Class Version.
+        let en_and_fr = "\
+Microsoft PnP Utility
+
+Published Name:     oem103.inf
+Original Name:      prnms001.inf
+Provider Name:      Microsoft
+Class Name:         Printer
+Class GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Class Version:      4.0
+Driver Version:     06/21/2006 10.0.26100.1
+Signer Name:        Microsoft Windows
+
+Nom publié :        oem78.inf
+Nom d'origine :     prnms006.inf
+Nom du fournisseur : Microsoft
+Nom de la classe :  Printer
+GUID de classe :    {4d36e979-e325-11ce-bfc1-08002be10318}
+Version de classe : 4.0
+Version du pilote : 11/29/2016 16.0.7629.4000
+Nom du signataire : Microsoft Windows
+";
+        let pkgs = parse_pnputil_enum_drivers(en_and_fr).expect("EN+FR parse");
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].driver_date.as_deref(), Some("06/21/2006"));
+        assert_eq!(pkgs[0].version, DriverVersion(10, 0, 26100, 1));
+        assert_eq!(pkgs[1].driver_date.as_deref(), Some("11/29/2016"));
+        assert_eq!(pkgs[1].version, DriverVersion(16, 0, 7629, 4000));
+
+        // A truncated block that only has `Class Version: 4.0` and lacks
+        // `Driver Version` must be rejected instead of fabricating `4.0.0.0`.
+        let only_class_ver = "\
+Published Name:     oem103.inf
+Original Name:      prnms001.inf
+Provider Name:      Microsoft
+Class Name:         Printer
+Class GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Class Version:      4.0
+";
+        assert!(parse_pnputil_enum_drivers(only_class_ver).is_none());
     }
 
     #[tokio::test]
