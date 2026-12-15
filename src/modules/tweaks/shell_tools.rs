@@ -16,7 +16,7 @@ use super::policies::{PolicyHit, is_on};
 use crate::engine::issue::Severity;
 use crate::utils::pnp::slug;
 use crate::utils::registry::{self, RegKeyValues};
-use crate::utils::system_info::{is_gone, on_fixed_drive};
+use crate::utils::system_info::on_fixed_drive;
 use std::path::{Path, PathBuf};
 
 pub(super) const IFEO_BASE_KEY: &str =
@@ -72,6 +72,26 @@ pub fn ifeo_tool_for_issue(issue_id: &str) -> Option<&'static str> {
 /// Extensions Windows tries when an executable path omits its extension.
 const IMPLICIT_EXTENSIONS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
 
+/// Extensions used to recognize the executable prefix in an unquoted command.
+const PROGRAM_EXTENSIONS: [&str; 5] = [".exe", ".com", ".bat", ".cmd", ".vbs"];
+
+/// Whether Windows says no runnable file exists at `path`.
+///
+/// Confirmed missing paths (`ErrorKind::NotFound`) and confirmed directories
+/// (`meta.is_dir()`) count as absent because Windows `CreateProcessW` skips
+/// directories when probing unquoted space-delimited prefixes (for example
+/// `C:\Program Files` while resolving `C:\Program Files (x86)\OldApp\old.exe`).
+/// Any other metadata error (permission denied, locked BitLocker volume,
+/// damaged file system, invalid path syntax, or an App Execution Alias
+/// reparse point) fails closed (`false`) so working entries are never falsely
+/// flagged.
+fn is_executable_gone(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn has_illegal_path_char(token: &str) -> bool {
     token
         .chars()
@@ -111,14 +131,21 @@ fn expand_system_root(raw: &str, windows_root: &Path) -> String {
     trimmed.to_string()
 }
 
-/// Candidate executable paths Windows could invoke for a command line.
-fn debugger_candidates(command: &str, windows_root: &Path) -> Vec<PathBuf> {
+/// Primary target path and every candidate executable path Windows could invoke
+/// for a command line.
+fn debugger_candidates(command: &str, windows_root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     let trimmed = command.trim();
-    let named: Vec<String> = match trimmed
+    let (primary, named): (String, Vec<String>) = match trimmed
         .strip_prefix('"')
         .and_then(|rest| rest.split_once('"'))
     {
-        Some((quoted, _)) => vec![expand_system_root(quoted, windows_root)],
+        Some((quoted, _)) => {
+            let expanded = expand_system_root(quoted, windows_root);
+            if expanded.is_empty() {
+                return None;
+            }
+            (expanded.clone(), vec![expanded])
+        }
         None => {
             let expanded = expand_system_root(trimmed, windows_root);
             let mut prefixes = Vec::new();
@@ -127,14 +154,32 @@ fn debugger_candidates(command: &str, windows_root: &Path) -> Vec<PathBuf> {
                 if idx > 0 && has_illegal_path_char(&expanded[prev_end..end]) {
                     break;
                 }
-                prefixes.push(expanded[..end].to_string());
+                let prefix = expanded[..end].to_string();
+                if !prefix.is_empty() {
+                    prefixes.push(prefix);
+                }
                 prev_end = end;
             }
-            prefixes
+            if prefixes.is_empty() {
+                return None;
+            }
+            // Prefer the first word-delimited prefix ending in a program
+            // extension so unquoted paths with spaces and arguments report the
+            // actual missing binary (e.g. `C:\Program Files (x86)\Old\app.exe`)
+            // rather than the first whitespace-split token (`C:\Program`).
+            let primary = prefixes
+                .iter()
+                .find(|p| {
+                    let lower = p.to_ascii_lowercase();
+                    PROGRAM_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+                })
+                .or_else(|| prefixes.last())
+                .cloned()?;
+            (primary, prefixes)
         }
     };
 
-    named
+    let candidates: Vec<PathBuf> = named
         .into_iter()
         .filter(|name| !name.is_empty())
         .flat_map(|name| {
@@ -147,7 +192,9 @@ fn debugger_candidates(command: &str, windows_root: &Path) -> Vec<PathBuf> {
             }
             out
         })
-        .collect()
+        .collect();
+
+    (!candidates.is_empty()).then(|| (PathBuf::from(primary), candidates))
 }
 
 /// Return the missing target path if `debugger_value` is an orphaned IFEO
@@ -164,18 +211,24 @@ pub fn orphaned_debugger_target(
     if trimmed.is_empty() {
         return None;
     }
-    let candidates = debugger_candidates(trimmed, windows_root);
-    let primary = candidates.first()?;
-    // Unknown environment variables cannot be resolved reliably from an
-    // elevated session; fail safe rather than producing a false positive.
-    if primary.to_string_lossy().contains('%') {
+    let (primary, candidates) = debugger_candidates(trimmed, windows_root)?;
+    // Unknown environment variables anywhere in the candidate path(s) cannot be
+    // resolved reliably from an elevated session; fail safe rather than
+    // producing a false positive (checking all candidates catches `%VAR%` after
+    // spaces in unquoted paths such as `C:\Program Files\%MYAPP%\tool.exe`).
+    if candidates
+        .iter()
+        .any(|candidate| candidate.to_string_lossy().contains('%'))
+    {
         return None;
     }
-    if !primary.is_absolute() || !on_fixed_drive(primary, drive_type) {
+    if !primary.is_absolute() || !on_fixed_drive(&primary, drive_type) {
         return None;
     }
-    let all_gone = candidates.iter().all(|candidate| is_gone(candidate));
-    all_gone.then(|| primary.clone())
+    let all_gone = candidates
+        .iter()
+        .all(|candidate| is_executable_gone(candidate));
+    all_gone.then_some(primary)
 }
 
 /// Whether `shell_value` is Windows' standard `explorer.exe` desktop shell.
@@ -315,4 +368,145 @@ pub fn tool_and_privacy_policy_hits(
     }
 
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::system_info::DRIVE_FIXED;
+    use crate::utils::test_tmp::TempDir;
+
+    #[test]
+    fn unquoted_orphaned_debugger_and_winlogon_shell_ignore_existing_dir_prefixes() {
+        let dir = TempDir::new("shell_tools_dir_prefix");
+        let win_root = dir.create_dir("Windows");
+        // Mirrors `C:\Program Files` existing as a directory alongside
+        // `C:\Program Files (x86)\OldApp\old.exe`.
+        let _prefix_dir = dir.create_dir("Program Files");
+        let present_dir = dir.create_dir(r"Program Files (x86)\PresentApp");
+        let present_exe = present_dir.join("app.exe");
+        std::fs::write(&present_exe, b"MZ").unwrap();
+
+        let missing_exe = dir.join(r"Program Files (x86)\OldApp\old.exe");
+        let fixed = |_: char| DRIVE_FIXED;
+
+        let missing_cmd = format!("{} --tray", missing_exe.display());
+        let present_cmd = format!("{} --tray", present_exe.display());
+
+        assert_eq!(
+            orphaned_debugger_target(&missing_cmd, &win_root, &fixed),
+            Some(missing_exe.clone()),
+            "existing directory prefix must not hide an orphaned unquoted IFEO debugger"
+        );
+        assert!(
+            is_winlogon_shell_missing_target(&missing_cmd, &win_root, &fixed),
+            "existing directory prefix must not hide a missing unquoted Winlogon\\Shell"
+        );
+
+        assert_eq!(
+            orphaned_debugger_target(&present_cmd, &win_root, &fixed),
+            None,
+            "existing unquoted executable under Program Files (x86) must not be flagged"
+        );
+        assert!(
+            !is_winlogon_shell_missing_target(&present_cmd, &win_root, &fixed),
+            "existing unquoted Winlogon\\Shell must not be treated as missing"
+        );
+
+        // If an actual file exists at a CreateProcessW space prefix (e.g.
+        // `Program Files.exe`), Windows would execute it, so it is NOT orphaned.
+        let prefix_exe = dir.join("Program Files.exe");
+        std::fs::write(&prefix_exe, b"MZ").unwrap();
+        assert_eq!(
+            orphaned_debugger_target(&missing_cmd, &win_root, &fixed),
+            None,
+            "an existing executable file at a space-separated prefix must prevent false orphan detection"
+        );
+        assert!(
+            !is_winlogon_shell_missing_target(&missing_cmd, &win_root, &fixed),
+            "an existing executable file at a space-separated prefix must prevent missing-shell classification"
+        );
+    }
+
+    #[test]
+    fn env_var_failsafe_applies_to_entire_unquoted_path_not_only_first_candidate() {
+        let dir = TempDir::new("shell_tools_env_var");
+        let win_root = dir.create_dir("Windows");
+        let _prefix_dir = dir.create_dir("Program Files");
+        let fixed = |_: char| DRIVE_FIXED;
+
+        // `%VAR%` appears AFTER a space so `candidates.first()` (`...\Program`)
+        // does not contain `%` — fail-safe must still inspect the full path.
+        let unquoted_mid_var = format!(
+            r"{}\Program Files\%CUSTOM_APP%\debugger.exe",
+            dir.path().display()
+        );
+        assert_eq!(
+            orphaned_debugger_target(&unquoted_mid_var, &win_root, &fixed),
+            None,
+            "unquoted path with %VAR% after spaces must fail safe"
+        );
+        assert!(
+            !is_winlogon_shell_missing_target(&unquoted_mid_var, &win_root, &fixed),
+            "unquoted Winlogon\\Shell with %VAR% after spaces must fail safe"
+        );
+
+        let unquoted_with_args = format!(
+            r"{}\Program Files (x86)\My Tools\%LOCALAPPDATA%\shell.exe --minimized",
+            dir.path().display()
+        );
+        assert_eq!(
+            orphaned_debugger_target(&unquoted_with_args, &win_root, &fixed),
+            None
+        );
+        assert!(!is_winlogon_shell_missing_target(
+            &unquoted_with_args,
+            &win_root,
+            &fixed
+        ));
+
+        // Known `%SystemRoot%` prefix is expanded, while a later unknown `%VAR%`
+        // still triggers the fail-safe.
+        assert_eq!(
+            orphaned_debugger_target(
+                r"%SystemRoot%\System32\%CUSTOM%\missing.exe",
+                &win_root,
+                &fixed
+            ),
+            None
+        );
+        assert_eq!(
+            orphaned_debugger_target(r"%LOCALAPPDATA%\My App\missing.exe", &win_root, &fixed),
+            None
+        );
+
+        // Quoted path with `%VAR%` inside quotes fails safe, whereas `%1` outside
+        // quotes is an argument and still detects the missing executable.
+        let quoted_var = format!(
+            r#""{}\Program Files\%CUSTOM%\debugger.exe" /t"#,
+            dir.path().display()
+        );
+        assert_eq!(
+            orphaned_debugger_target(&quoted_var, &win_root, &fixed),
+            None
+        );
+
+        let missing_quoted_target = dir.join(r"Program Files\OldApp\missing.exe");
+        let quoted_with_arg_pct = format!(r#""{}" %1"#, missing_quoted_target.display());
+        assert_eq!(
+            orphaned_debugger_target(&quoted_with_arg_pct, &win_root, &fixed),
+            Some(missing_quoted_target)
+        );
+
+        // Known `%SystemRoot%` without any remaining `%VAR%` still detects missing targets.
+        let expected_sysroot_target = win_root.join(r"System32\missing_debugger.exe");
+        assert_eq!(
+            orphaned_debugger_target(
+                r"%SystemRoot%\System32\missing_debugger.exe",
+                &win_root,
+                &fixed
+            ),
+            Some(expected_sysroot_target)
+        );
+    }
 }
