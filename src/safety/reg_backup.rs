@@ -50,34 +50,13 @@ const HIVE_FILE: &str = "anchors.dat";
 /// can write to. Nothing anchors those, so they are neither listed nor
 /// imported.
 pub fn default_backup_dir() -> PathBuf {
-    program_data().join("WinMedic").join("backups")
+    crate::utils::known_folders::app_data_dir().join("backups")
 }
 
 /// `C:\ProgramData`, wherever this Windows keeps it. Asked from Windows rather
 /// than read from `%ProgramData%`, which each account can set for itself.
-#[cfg(windows)]
 pub(crate) fn program_data() -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
-
-    let mut path: *mut u16 = std::ptr::null_mut();
-    let status =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut path) };
-    let found = (status >= 0 && !path.is_null()).then(|| {
-        let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
-        PathBuf::from(std::ffi::OsString::from_wide(unsafe {
-            std::slice::from_raw_parts(path, len)
-        }))
-    });
-    // Freed even after a failure, as the documentation asks.
-    unsafe { CoTaskMemFree(path as *const std::ffi::c_void) };
-    found.unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn program_data() -> PathBuf {
-    PathBuf::from(r"C:\ProgramData")
+    crate::utils::known_folders::program_data().unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
 /// A backup, as its anchor records it.

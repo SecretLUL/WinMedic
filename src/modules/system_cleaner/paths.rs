@@ -5,12 +5,15 @@ use crate::modules::system_cleaner::winsxs::{
     CachedWinSxSAnalysis, WINSXS_ANALYSIS_CACHE_FILE, WINSXS_ANALYSIS_SECONDS_FILE,
     WINSXS_PACKAGES_LEFT_FILE,
 };
-use crate::utils::fs_stats::{open_no_follow, reached_without_link, write_atomic_no_follow};
+use crate::utils::fs_stats::{
+    reached_without_link, read_to_string_bounded_no_follow, write_atomic_no_follow,
+};
 use crate::utils::known_folders;
-use std::fs::OpenOptions;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Maximum accepted size for small WinSxS cache/note files (64 KiB).
+const MAX_WINSXS_NOTE_BYTES: u64 = 64 * 1024;
 
 /// Whether [`CleanerPaths`] permits validating cached `DISM /AnalyzeComponentStore`
 /// results against the live Windows Component Based Servicing registry (#279).
@@ -363,12 +366,12 @@ impl CleanerPaths {
         )
     }
 
-    /// [`Self::from_env`], remembering in `%APPDATA%\WinMedic`, where the
+    /// [`Self::from_env`], remembering in `%ProgramData%\WinMedic`, where the
     /// settings and logs are. Only for a module that runs the machine's own
     /// DISM.
     pub fn from_env_remembering() -> Self {
         Self {
-            data_dir: known_folders::roaming_app_data().map(|dir| dir.join("WinMedic")),
+            data_dir: Some(known_folders::app_data_dir()),
             winsxs_cache: WinSxSCachePolicy::LiveRegistry,
             ..Self::from_env()
         }
@@ -403,7 +406,7 @@ impl CleanerPaths {
             app_data: base.join("AppData").join("Roaming"),
             user_profile: base.join("UserProfile"),
             recycle_bins: vec![base.join("$Recycle.Bin")],
-            data_dir: Some(base.join("AppData").join("Roaming").join("WinMedic")),
+            data_dir: Some(base.join("ProgramData").join("WinMedic")),
             temp_min_age: Duration::ZERO,
             winsxs_cache: WinSxSCachePolicy::Disabled,
         }
@@ -415,22 +418,14 @@ impl CleanerPaths {
     /// as it was before anything was remembered.
     pub(super) fn packages_left_by_last_cleanup(&self) -> Option<u32> {
         let file = self.data_dir.as_ref()?.join(WINSXS_PACKAGES_LEFT_FILE);
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let mut handle = open_no_follow(&file, &mut opts).ok()?;
-        let mut text = String::new();
-        handle.read_to_string(&mut text).ok()?;
+        let text = read_to_string_bounded_no_follow(&file, MAX_WINSXS_NOTE_BYTES).ok()?;
         text.trim().parse().ok()
     }
 
     /// How long the last finished analysis took, if remembered.
     pub(super) fn last_analysis_duration(&self) -> Option<Duration> {
         let file = self.data_dir.as_ref()?.join(WINSXS_ANALYSIS_SECONDS_FILE);
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let mut handle = open_no_follow(&file, &mut opts).ok()?;
-        let mut text = String::new();
-        handle.read_to_string(&mut text).ok()?;
+        let text = read_to_string_bounded_no_follow(&file, MAX_WINSXS_NOTE_BYTES).ok()?;
         let seconds: u64 = text.trim().parse().ok()?;
         Some(Duration::from_secs(seconds))
     }
@@ -477,11 +472,7 @@ impl CleanerPaths {
     /// `None` if absent, symlinked, unreadable, or malformed.
     pub(super) fn load_winsxs_analysis_cache(&self) -> Option<CachedWinSxSAnalysis> {
         let file = self.data_dir.as_ref()?.join(WINSXS_ANALYSIS_CACHE_FILE);
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let mut handle = open_no_follow(&file, &mut opts).ok()?;
-        let mut text = String::new();
-        handle.read_to_string(&mut text).ok()?;
+        let text = read_to_string_bounded_no_follow(&file, MAX_WINSXS_NOTE_BYTES).ok()?;
         serde_json::from_str(&text).ok()
     }
 
@@ -491,13 +482,9 @@ impl CleanerPaths {
         let Some(dir) = &self.data_dir else {
             return;
         };
-        if !reached_without_link(dir) {
-            return;
-        }
         let Ok(bytes) = serde_json::to_vec_pretty(entry) else {
             return;
         };
-        let _ = std::fs::create_dir_all(dir);
         let _ = write_atomic_no_follow(&dir.join(WINSXS_ANALYSIS_CACHE_FILE), &bytes);
     }
 
@@ -571,5 +558,18 @@ mod tests {
         assert_eq!(paths.packages_left_by_last_cleanup(), None);
 
         let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn from_env_remembering_uses_program_data_winmedic() {
+        let paths = CleanerPaths::from_env_remembering();
+        assert_eq!(paths.data_dir, Some(known_folders::app_data_dir()));
+
+        let base = Path::new(r"C:\sandbox");
+        let rooted = CleanerPaths::rooted_at(base);
+        assert_eq!(
+            rooted.data_dir,
+            Some(base.join("ProgramData").join("WinMedic"))
+        );
     }
 }

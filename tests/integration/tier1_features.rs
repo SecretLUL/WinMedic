@@ -598,20 +598,28 @@ fn test_tier1_f09_recycle_bin_empty_directory() {
 #[tokio::test]
 async fn test_tier1_f09_recycle_bin_issue_metadata() {
     let runner = Arc::new(ProgrammableMockRunner::new());
-    let (ws, module) = sandboxed_cleaner("recycle_bin_metadata", runner);
+    let ws = TempWorkspace::new("recycle_bin_metadata");
+    let module = winmedic::modules::system_cleaner::SystemCleanerModule::with_runner_and_paths(
+        ModuleConfig {
+            temp_clean_threshold_mb: 1,
+            ..ModuleConfig::default()
+        },
+        runner,
+        winmedic::modules::system_cleaner::CleanerPaths::rooted_at(ws.path()),
+    );
     let deleted = ws.create_file("$Recycle.Bin/S-1-5-21/$RTEST.bin", b"");
     std::fs::File::options()
         .write(true)
         .open(&deleted)
         .unwrap()
-        .set_len(11 * 1024 * 1024)
+        .set_len(2 * 1024 * 1024)
         .unwrap();
 
     let issues = module.scan(None).await.expect("scan failed");
     let issue = issues
         .iter()
         .find(|i| i.id == "sys_clean_recycle_bin")
-        .expect("Recycle Bin finding must be raised above the reporting floor");
+        .expect("Recycle Bin finding must be raised above the configured threshold");
 
     assert_eq!(issue.severity, Severity::Info);
     assert_eq!(issue.risk_score, RiskScore::Medium);

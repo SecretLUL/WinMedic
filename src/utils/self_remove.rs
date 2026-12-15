@@ -89,7 +89,12 @@ pub struct Removal {
     /// winmedic.exe, the file a WinGet link to it points at, and what
     /// updates left beside them.
     pub files: Vec<PathBuf>,
-    /// `%APPDATA%\WinMedic` and `%ProgramData%\WinMedic`.
+    /// Subset of `files` that were observed to be file symlinks (such as
+    /// WinGet's `Links\winmedic.exe`). Only these entries may be deleted as
+    /// file reparse points in the post-exit script; all other entries must
+    /// remain regular non-reparse files.
+    pub link_files: Vec<PathBuf>,
+    /// `%ProgramData%\WinMedic` (settings, logs, reports, cache, tmp, backups).
     pub folders: Vec<PathBuf>,
     /// The folder winmedic.exe is in, when it is one made for it, such as
     /// the `C:\Program Files\WinMedic` the background scan asks for, or
@@ -106,6 +111,7 @@ impl Removal {
         let exe = std::env::current_exe()
             .map_err(|e| format!("could not work out where winmedic.exe is: {e}"))?;
         let folders = [
+            Some(crate::utils::known_folders::app_data_dir()),
             AppConfig::config_path().parent().map(Path::to_path_buf),
             crate::gui::window::geometry_path()
                 .parent()
@@ -114,7 +120,6 @@ impl Removal {
                 .path()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
-            dirs::data_dir().map(|dir| dir.join(OWN_FOLDER)),
             reg_backup::default_backup_dir()
                 .parent()
                 .map(Path::to_path_buf),
@@ -168,17 +173,34 @@ impl Removal {
         };
 
         let mut files = Vec::new();
+        let mut link_files = Vec::new();
         let mut program_folders = Vec::new();
-        for file in named {
+        for (idx, file) in named.into_iter().enumerate() {
+            let entry_is_link = is_link && idx == 0;
+            if let Some(parent) = file.parent()
+                && !crate::utils::fs_stats::reached_without_link(parent)
+            {
+                return Err(format!(
+                    "refusing to delete {}: parent {} is or lies behind a link or junction",
+                    file.display(),
+                    parent.display()
+                ));
+            }
             if let Some(folder) = file.parent().filter(|folder| is_own_folder(folder)) {
                 push_once(&mut program_folders, folder.to_path_buf());
             }
-            for path in std::iter::once(file.to_path_buf()).chain(update_leftovers(file)) {
+            for (path_idx, path) in std::iter::once(file.to_path_buf())
+                .chain(update_leftovers(file))
+                .enumerate()
+            {
                 if !path.is_absolute() || path.to_str().is_none() {
                     return Err(format!(
                         "refusing to delete {}: not a full path",
                         path.display()
                     ));
+                }
+                if entry_is_link && path_idx == 0 {
+                    push_once(&mut link_files, path.clone());
                 }
                 push_once(&mut files, path);
             }
@@ -231,6 +253,7 @@ impl Removal {
         Ok(Self {
             pid,
             files,
+            link_files,
             folders: own,
             program_folders,
             winget,
@@ -240,22 +263,17 @@ impl Removal {
 
     /// Delete the folders, with everything in them.
     ///
-    /// `remove_dir_all` removes a link it meets, not what the link points
-    /// at: `%APPDATA%\WinMedic` can be written by every program of the
-    /// user, and this runs as Administrator.
+    /// Refuses folders behind ancestor links/junctions, removes a direct
+    /// reparse point only as a link (never traversing its target), and
+    /// verifies the real `%ProgramData%\WinMedic` root through the central
+    /// admin-only gatekeeper before recursively deleting its contents (#10).
     pub fn delete_folders(&self) -> Result<(), String> {
         for folder in &self.folders {
-            if !is_own_folder(folder) {
-                return Err(format!(
-                    "refusing to delete {}: it is not a folder of WinMedic",
-                    folder.display()
-                ));
-            }
-            match std::fs::remove_dir_all(folder) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("could not delete {}: {e}", folder.display())),
-            }
+            let require_admin_acl = matches!(
+                crate::utils::known_folders::classify_app_dir(folder),
+                crate::utils::known_folders::AppDirMatch::Root(_)
+            );
+            remove_own_folder_checked(folder, require_admin_acl)?;
         }
         Ok(())
     }
@@ -263,14 +281,56 @@ impl Removal {
     /// The PowerShell script of the last step: wait for this process, have
     /// WinGet or Chocolatey remove its entry, delete the files.
     ///
-    /// Every path is a single-quoted literal. Errors are silent, because
-    /// nobody is left to read them: a file that cannot be deleted stays.
+    /// Every path is a single-quoted literal. Uses pure-.NET `[System.IO.File]`
+    /// and `[System.IO.Directory]` (never `Remove-Item -LiteralPath`) with
+    /// explicit ancestor and target reparse-point checks so an unprivileged
+    /// directory junction, mount point, or symlink swap cannot hijack elevated
+    /// deletion (#9). Errors are silent because nobody is left to read them.
     pub fn cleanup_script(&self) -> String {
+        self.cleanup_script_with_pins(false)
+    }
+
+    fn cleanup_script_with_pins(&self, release_pins_from_stdin: bool) -> String {
         let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'; ");
+        if release_pins_from_stdin {
+            // Read the comma-separated duplicated directory HANDLE values that
+            // belong to `program_folders` so we keep them pinned across
+            // `Wait-Process` and file deletion, then close only those handles
+            // right before `[System.IO.Directory]::Delete(..., $false)`.
+            script.push_str("$_rh = [Console]::In.ReadLine(); ");
+        }
         let _ = write!(
             script,
             "Wait-Process -Id {} -Timeout {WAIT_SECONDS}; ",
             self.pid
+        );
+        // `_nr($p)`: returns `$true` only if `$p` and every ancestor directory
+        // down to the drive root exists and has NO `ReparsePoint` attribute.
+        // `_rm($p, $al)`: verifies the parent chain via `_nr`, refuses
+        // directories/junctions, refuses unexpected file reparse points unless
+        // `$al` (`allowLink`) is `$true`, clears ReadOnly only on verified
+        // regular files, and deletes via `[System.IO.File]::Delete` (`DeleteFileW`),
+        // returning `$true` only if the file still exists and should be retried.
+        script.push_str(
+            "function _nr($p) { \
+             $c = $p; \
+             while ($c) { \
+             try { if (([System.IO.File]::GetAttributes($c) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false } } catch { return $false }; \
+             $n = [System.IO.Path]::GetDirectoryName($c); \
+             if (-not $n -or $n -eq $c) { break }; \
+             $c = $n }; \
+             return $true }; \
+             function _rm($p, $al) { \
+             $d = [System.IO.Path]::GetDirectoryName($p); \
+             if (-not $d -or -not (_nr $d)) { return $false }; \
+             try { $a = [System.IO.File]::GetAttributes($p) } catch { return $false }; \
+             if (($a -band [System.IO.FileAttributes]::Directory) -ne 0) { return $false }; \
+             $rp = ($a -band [System.IO.FileAttributes]::ReparsePoint) -ne 0; \
+             if ($rp -and (-not $al)) { return $false }; \
+             if ((-not $rp) -and (($a -band [System.IO.FileAttributes]::ReadOnly) -ne 0)) { \
+             [System.IO.File]::SetAttributes($p, ($a -band (-bnot [System.IO.FileAttributes]::ReadOnly))) }; \
+             try { [System.IO.File]::Delete($p) } catch { }; \
+             try { $null = [System.IO.File]::GetAttributes($p); return $true } catch { return $false } }; ",
         );
         if let Some(winget) = &self.winget {
             // `--force`: an update WinMedic installed itself changed the
@@ -291,50 +351,151 @@ impl Removal {
             // after an update WinMedic installed itself that is
             // winmedic.exe, as `winmedic.exe.0.17.0`. The copy goes here,
             // the program with the other files below.
+            let tools = ps_single_quoted(&chocolatey.tools.to_string_lossy());
             let _ = write!(
                 script,
                 "& {} uninstall {CHOCOLATEY_PACKAGE} -y --limit-output --no-progress | Out-Null; \
-                 Get-ChildItem -LiteralPath {} -Filter '{PROGRAM}.*' -File -Force | Remove-Item -Force; ",
+                 if (_nr {tools}) {{ foreach ($c in [System.IO.Directory]::GetFiles({tools}, '{PROGRAM}.*')) {{ $null = _rm $c $false }} }}; ",
                 ps_single_quoted(&chocolatey.choco_exe.to_string_lossy()),
-                ps_single_quoted(&chocolatey.tools.to_string_lossy()),
             );
         }
-        let files: Vec<String> = self
+        let entries: Vec<String> = self
             .files
             .iter()
-            .map(|file| ps_single_quoted(&file.to_string_lossy()))
+            .map(|file| {
+                let is_expected_link = self.link_files.iter().any(|link| {
+                    link.to_string_lossy()
+                        .eq_ignore_ascii_case(&file.to_string_lossy())
+                });
+                let flag = if is_expected_link { "$true" } else { "$false" };
+                format!(
+                    "@{{p={};l={flag}}}",
+                    ps_single_quoted(&file.to_string_lossy())
+                )
+            })
             .collect();
         let _ = write!(
             script,
             "$files = @({}); \
              foreach ($try in 1..{DELETE_TRIES}) {{ \
              $left = $false; \
-             foreach ($file in $files) {{ \
-             Remove-Item -LiteralPath $file -Force; \
-             if (Test-Path -LiteralPath $file) {{ $left = $true }} }}; \
+             foreach ($entry in $files) {{ \
+             if (_rm $entry.p $entry.l) {{ $left = $true }} }}; \
              if (-not $left) {{ break }}; \
              Start-Sleep -Milliseconds 500 }}",
-            files.join(", ")
+            entries.join(", ")
         );
+        if release_pins_from_stdin {
+            // All files inside the pinned `program_folders` are now deleted;
+            // close the duplicated handles for those folders (while any
+            // non-program-folder ancestor pins remain held until exit) so
+            // non-recursive `[System.IO.Directory]::Delete` can remove the
+            // emptied folder even when running elevated.
+            script.push_str(
+                "; if ($_rh) { foreach ($h in ($_rh -split ',')) { \
+                 if ($h -match '^\\d+$') { \
+                 try { (New-Object Microsoft.Win32.SafeHandles.SafeFileHandle ([IntPtr][Int64]$h, $true)).Dispose() } catch { } \
+                 } } }",
+            );
+        }
         // Not recursive: .NET refuses a folder that still holds something,
         // and whatever that is, it is not WinMedic's to delete.
         for folder in &self.program_folders {
+            let quoted = ps_single_quoted(&folder.to_string_lossy());
             let _ = write!(
                 script,
-                "; try {{ [System.IO.Directory]::Delete({}) }} catch {{ }}",
-                ps_single_quoted(&folder.to_string_lossy())
+                "; try {{ if (_nr {quoted}) {{ [System.IO.Directory]::Delete({quoted}, $false) }} }} catch {{ }}",
             );
         }
         script
     }
 
+    /// Directories whose handles are pinned without `FILE_SHARE_DELETE` and
+    /// duplicated into the spawned PowerShell cleanup process so an
+    /// unprivileged user cannot rename or swap a user-writable parent folder
+    /// (Downloads, Desktop, per-user WinGet) into a junction/mount point while
+    /// elevated cleanup waits for WinMedic to exit (#9).
+    ///
+    /// Returns `(permanent, releasable)`:
+    /// - `permanent`: held in PowerShell until exit (non-`program_folders`
+    ///   parents and user-writable grandparents of `program_folders`).
+    /// - `releasable`: `program_folders` that are user-writable; kept pinned
+    ///   across `Wait-Process` and file deletion, then released via
+    ///   `SafeFileHandle::Dispose()` immediately before removing the emptied
+    ///   folder so deletion works identically both unelevated and elevated.
+    #[cfg(windows)]
+    fn dirs_to_pin_for_cleanup(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let is_program_folder = |dir: &Path| {
+            self.program_folders.iter().any(|pf| {
+                pf.to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            })
+        };
+        let mut permanent = Vec::new();
+        let mut releasable = Vec::new();
+        for file in &self.files {
+            let Some(parent) = file.parent() else {
+                continue;
+            };
+            // Admin-only parents (e.g. `C:\Program Files\WinMedic`) cannot be
+            // swapped by non-admins, and leaving them unpinned lets
+            // `[System.IO.Directory]::Delete` remove empty admin folders.
+            if acl::admin_only_problem(parent).is_none() {
+                continue;
+            }
+            if is_program_folder(parent) {
+                push_once(&mut releasable, parent.to_path_buf());
+                if let Some(grandparent) = parent.parent()
+                    && grandparent.file_name().is_some()
+                    && acl::admin_only_problem(grandparent).is_some()
+                {
+                    if is_program_folder(grandparent) {
+                        push_once(&mut releasable, grandparent.to_path_buf());
+                    } else {
+                        push_once(&mut permanent, grandparent.to_path_buf());
+                    }
+                }
+            } else {
+                push_once(&mut permanent, parent.to_path_buf());
+            }
+        }
+        (permanent, releasable)
+    }
+
     /// Start the last step. It outlives this process: nothing waits for it,
     /// and it is in no job of WinMedic's.
+    ///
+    /// Pins every user-writable parent directory without `FILE_SHARE_DELETE`,
+    /// verifies it is a real non-reparse directory, and duplicates those
+    /// handles into the spawned PowerShell process so no unprivileged process
+    /// can swap the parent or any ancestor for a junction/mount point during
+    /// `Wait-Process` or deletion (#9).
     ///
     /// Hidden, as every command WinMedic starts, and from the Windows
     /// folder, so it does not keep a folder open that is about to go.
     pub fn start_cleanup(&self) -> Result<(), String> {
         use std::process::Stdio;
+
+        #[cfg(windows)]
+        let (permanent_handles, releasable_handles): (
+            Vec<std::fs::File>,
+            Vec<std::fs::File>,
+        ) = {
+            let (permanent_dirs, releasable_dirs) = self.dirs_to_pin_for_cleanup();
+            let permanent = permanent_dirs
+                .into_iter()
+                .map(|dir| pin_dir_no_delete(&dir))
+                .collect::<Result<Vec<_>, _>>()?;
+            let releasable = releasable_dirs
+                .into_iter()
+                .map(|dir| pin_dir_no_delete(&dir))
+                .collect::<Result<Vec<_>, _>>()?;
+            (permanent, releasable)
+        };
+        #[cfg(windows)]
+        let has_releasable = !releasable_handles.is_empty();
+        #[cfg(not(windows))]
+        let has_releasable = false;
 
         let powershell = system_program("powershell.exe")?;
         let mut cmd = std::process::Command::new(&powershell);
@@ -342,9 +503,13 @@ impl Removal {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &self.cleanup_script(),
+            &self.cleanup_script_with_pins(has_releasable),
         ])
-        .stdin(Stdio::null())
+        .stdin(if has_releasable {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
         if let Some(modules) = powershell_module_path(&powershell) {
@@ -359,10 +524,131 @@ impl Removal {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| format!("could not start the step that deletes winmedic.exe: {e}"))
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not start the step that deletes winmedic.exe: {e}"))?;
+
+        #[cfg(windows)]
+        {
+            let transfer =
+                duplicate_handles_into_child(&child, &permanent_handles).and_then(|_| {
+                    let releasable_dups =
+                        duplicate_handles_into_child(&child, &releasable_handles)?;
+                    if has_releasable {
+                        use std::io::Write as _;
+                        let Some(mut stdin) = child.stdin.take() else {
+                            return Err("cleanup process stdin was not piped".to_string());
+                        };
+                        let line = releasable_dups
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        writeln!(stdin, "{line}")
+                            .and_then(|()| stdin.flush())
+                            .map_err(|e| {
+                                format!("could not send pinned handles to cleanup process: {e}")
+                            })?;
+                    }
+                    Ok(())
+                });
+            if let Err(err) = transfer {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+
+        // `permanent_handles` and `releasable_handles` are dropped here; the
+        // child process now owns live kernel references to every pinned
+        // directory (releasing only `program_folders` pins right before
+        // deleting those emptied folders).
+        Ok(())
     }
+}
+
+/// Open `dir` without following reparse points and without `FILE_SHARE_DELETE`,
+/// verifying it is a real directory whose canonical final path matches `dir`
+/// (no reparse point on `dir` or any ancestor).
+#[cfg(windows)]
+fn pin_dir_no_delete(dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .map_err(|e| format!("could not pin {}: {e}", dir.display()))?;
+    let meta = handle
+        .metadata()
+        .map_err(|e| format!("could not inspect {}: {e}", dir.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "refusing to clean {}: it is a link or junction",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "refusing to clean {}: it is not a directory",
+            dir.display()
+        ));
+    }
+    let final_path = acl::final_path_of_file(&handle)
+        .map_err(|e| format!("could not resolve {}: {e}", dir.display()))?;
+    if !acl::same_final_path(dir, &final_path) {
+        return Err(format!(
+            "refusing to clean {}: it leads to {} through a link or junction",
+            dir.display(),
+            final_path.display()
+        ));
+    }
+    Ok(handle)
+}
+
+/// Duplicate each handle in `handles` into `child`'s kernel handle table so
+/// the spawned PowerShell process keeps those directories pinned without
+/// `FILE_SHARE_DELETE` even after WinMedic exits. Returns the child's numeric
+/// `HANDLE` values in matching order.
+#[cfg(windows)]
+fn duplicate_handles_into_child(
+    child: &std::process::Child,
+    handles: &[std::fs::File],
+) -> Result<Vec<usize>, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let current = unsafe { GetCurrentProcess() };
+    let target = child.as_raw_handle() as HANDLE;
+    let mut duplicated = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let mut dup: HANDLE = std::ptr::null_mut();
+        let ok = unsafe {
+            DuplicateHandle(
+                current,
+                handle.as_raw_handle() as HANDLE,
+                target,
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "could not transfer directory pin to cleanup process: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        duplicated.push(dup as usize);
+    }
+    Ok(duplicated)
 }
 
 /// Remove the running WinMedic from this PC. Called by `main` once the
@@ -383,12 +669,74 @@ pub fn remove_this_installation() -> Result<(), String> {
     removal.start_cleanup()
 }
 
+/// Safely delete one WinMedic-owned data folder (`is_own_folder`).
+///
+/// Returns `Ok(true)` if the folder (or a direct link at that path) was
+/// removed, `Ok(false)` if nothing existed there, or `Err` if the path is not
+/// WinMedic's own, lies behind an ancestor link/junction, or fails the
+/// admin-only gatekeeper check when `require_admin_acl` is `true` (#10).
+pub fn remove_own_folder_checked(folder: &Path, require_admin_acl: bool) -> Result<bool, String> {
+    if !is_own_folder(folder) {
+        return Err(format!(
+            "refusing to delete {}: it is not a folder of WinMedic",
+            folder.display()
+        ));
+    }
+    if let Some(parent) = folder.parent()
+        && !crate::utils::fs_stats::reached_without_link(parent)
+    {
+        return Err(format!(
+            "refusing to delete {}: parent {} is or lies behind a link or junction",
+            folder.display(),
+            parent.display()
+        ));
+    }
+    let meta = match folder.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("could not inspect {}: {e}", folder.display())),
+    };
+    if crate::utils::fs_stats::is_reparse_meta(&meta) {
+        #[cfg(windows)]
+        let is_dir_link = {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+            meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+        };
+        #[cfg(not(windows))]
+        let is_dir_link = meta.is_dir();
+
+        let removed = if is_dir_link {
+            std::fs::remove_dir(folder)
+        } else {
+            std::fs::remove_file(folder)
+        };
+        return match removed {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("could not delete link {}: {e}", folder.display())),
+        };
+    }
+    if require_admin_acl {
+        // Verify Owner = Administrators/SYSTEM and no non-admin write/delete
+        // ACE before running elevated recursive removal on `%ProgramData%\WinMedic`.
+        let verified = acl::open_app_dir_at(folder, None, acl::DirAccess::AdminOnly, false, true)
+            .map_err(|e| format!("refusing to delete {}: {e}", folder.display()))?;
+        drop(verified);
+    }
+    match std::fs::remove_dir_all(folder) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("could not delete {}: {e}", folder.display())),
+    }
+}
+
 /// Whether `path` is a folder WinMedic keeps for itself: a full path whose
 /// last part is `WinMedic`, inside another folder.
 ///
-/// The folders come from where Windows says `%APPDATA%` and `%ProgramData%`
-/// are. Should that ever answer with something else, the parent or a
-/// relative path, deleting it with everything in it is not an option.
+/// The folders come from where Windows says `%ProgramData%` is. Should that
+/// ever answer with something else, the parent or a relative path, deleting it
+/// with everything in it is not an option.
 pub fn is_own_folder(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -756,6 +1104,7 @@ mod tests {
         let forced = Removal {
             pid: 1,
             files: vec![],
+            link_files: vec![],
             folders: vec![other.clone()],
             program_folders: vec![],
             winget: None,
@@ -869,6 +1218,49 @@ mod tests {
         assert!(precious.exists(), "the deletion followed the junction");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn remove_own_folder_checked_rejects_ancestor_junction_and_untrusted_root() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("delete_folders_hardening");
+        let victim = dir.path.join("victim");
+        std::fs::create_dir_all(victim.join("WinMedic")).unwrap();
+        let victim_file = victim.join(r"WinMedic\keep.txt");
+        std::fs::write(&victim_file, "do-not-delete").unwrap();
+
+        // 1. Ancestor junction (`parent_link -> victim`) must be refused before deleting `WinMedic`.
+        let parent_link = dir.path.join("parent_link");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&parent_link)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let err = remove_own_folder_checked(&parent_link.join("WinMedic"), false)
+            .expect_err("ancestor junction must be rejected");
+        assert!(err.contains("link or junction"), "{err}");
+        assert!(
+            victim_file.exists(),
+            "ancestor junction target must remain untouched"
+        );
+        std::fs::remove_dir(&parent_link).unwrap();
+
+        // 2. Pre-created user-owned WinMedic root must be refused when require_admin_acl=true.
+        let user_root = dir.path.join(r"ProgramData\WinMedic");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let keep = user_root.join("note.txt");
+        std::fs::write(&keep, "keep").unwrap();
+        let acl_err = remove_own_folder_checked(&user_root, true)
+            .expect_err("user-owned WinMedic root must be refused when admin ACL required");
+        assert!(acl_err.contains("can change"), "{acl_err}");
+        assert!(keep.exists(), "untrusted folder must not be deleted");
+    }
+
     // ---------------------------------------------------------------- files
 
     #[test]
@@ -920,7 +1312,11 @@ mod tests {
 
         let in_downloads = Removal::of(&downloaded, vec![], 1, None).unwrap();
         assert!(in_downloads.program_folders.is_empty(), "{in_downloads:?}");
-        assert!(!in_downloads.cleanup_script().contains("Directory"));
+        assert!(
+            !in_downloads
+                .cleanup_script()
+                .contains("[System.IO.Directory]::Delete")
+        );
     }
 
     #[test]
@@ -1137,10 +1533,11 @@ mod tests {
             .find("choco.exe' uninstall winmedic -y --limit-output --no-progress | Out-Null; ")
             .unwrap_or_else(|| panic!("Chocolatey is not asked: {script}"));
         let copies = script
-            .find(r"tools' -Filter 'winmedic.exe.*' -File -Force | Remove-Item -Force; ")
+            .find("GetFiles(")
             .unwrap_or_else(|| panic!("the copy Chocolatey leaves stays: {script}"));
         let files = script.find("$files = @(").unwrap();
         assert!(asked < copies && copies < files, "{script}");
+        assert!(!script.contains("Remove-Item"), "{script}");
         assert!(!script.contains('"'), "{script}");
         assert!(!script.contains("-Recurse"), "{script}");
 
@@ -1165,6 +1562,7 @@ mod tests {
                 PathBuf::from(r"C:\Users\O'Brien\Downloads\winmedic.exe"),
                 PathBuf::from(r"C:\Users\O'Brien\Downloads\winmedic.exe.old-v0.15.0"),
             ],
+            link_files: vec![],
             folders: vec![],
             program_folders: vec![PathBuf::from(r"C:\Program Files\WinMedic")],
             winget: None,
@@ -1182,23 +1580,23 @@ mod tests {
         // The apostrophe doubled, or it would end the literal.
         assert!(
             script.contains(
-                r"$files = @('C:\Users\O''Brien\Downloads\winmedic.exe', 'C:\Users\O''Brien\Downloads\winmedic.exe.old-v0.15.0');"
+                r"$files = @(@{p='C:\Users\O''Brien\Downloads\winmedic.exe';l=$false}, @{p='C:\Users\O''Brien\Downloads\winmedic.exe.old-v0.15.0';l=$false});"
             ),
             "{script}"
         );
-        assert!(
-            script.contains("Remove-Item -LiteralPath $file -Force"),
-            "{script}"
-        );
+        // Never uses blind PowerShell `Remove-Item -LiteralPath` (#9).
+        assert!(!script.contains("Remove-Item"), "{script}");
+        assert!(script.contains("[System.IO.File]::Delete($p)"), "{script}");
+        assert!(script.contains("ReparsePoint"), "{script}");
         // Rust quotes the argument for PowerShell; a double quote in it
         // would end that.
         assert!(!script.contains('"'), "{script}");
         // The folders are not this step's: PowerShell 5.1 follows links.
         assert!(!script.contains("-Recurse"), "{script}");
-        // The program's own folder goes last, and only when it is empty.
+        // The program's own folder goes last, guarded by `_nr` and non-recursive.
         assert!(
             script.ends_with(
-                r"; try { [System.IO.Directory]::Delete('C:\Program Files\WinMedic') } catch { }"
+                r"; try { if (_nr 'C:\Program Files\WinMedic') { [System.IO.Directory]::Delete('C:\Program Files\WinMedic', $false) } } catch { }"
             ),
             "{script}"
         );
@@ -1231,6 +1629,16 @@ mod tests {
 
         let removal = Removal::of(&exe, vec![], waited_for.id(), None).unwrap();
         removal.start_cleanup().unwrap();
+
+        // While the process is still running, the user-writable `WinMedic`
+        // folder itself must be pinned against rename/junction swaps, yet
+        // PowerShell must release that pin right after file deletion so the
+        // emptied folder still gets removed (both unelevated and elevated).
+        let folder = exe.parent().unwrap();
+        assert!(
+            std::fs::rename(folder, dir.path.join("WinMedic_moved")).is_err(),
+            "user-writable WinMedic folder must stay pinned during Wait-Process"
+        );
 
         // PowerShell needs a moment to start; the files outlast it.
         std::thread::sleep(Duration::from_millis(1500));
@@ -1283,6 +1691,129 @@ mod tests {
         // Long enough for the step after the files to have run.
         std::thread::sleep(Duration::from_secs(2));
         assert!(kept.exists(), "a file that is not WinMedic's was deleted");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_cleanup_pins_user_writable_parent_against_rename_swap_and_script_refuses_junctions() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("pin_and_junction");
+
+        // 1. Live pin test: spawn cleanup for a user-writable `Downloads\winmedic.exe`
+        //    while a harmless `ping.exe` stands in for WinMedic. While the spawned
+        //    PowerShell process is waiting, attempting to rename `Downloads` to swap
+        //    in a junction MUST fail because PowerShell holds the duplicated
+        //    non-FILE_SHARE_DELETE directory pin (#9).
+        let exe = dir.file(r"Downloads\winmedic.exe");
+        let downloads = exe.parent().unwrap().to_path_buf();
+        let moved = dir.path.join("Downloads_moved");
+
+        let mut waited_for = std::process::Command::new("ping.exe")
+            .args(["-n", "5", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("ping.exe did not start");
+
+        let removal = Removal::of(&exe, vec![], waited_for.id(), None).unwrap();
+        removal.start_cleanup().unwrap();
+
+        let rename_while_waiting = std::fs::rename(&downloads, &moved);
+        assert!(
+            rename_while_waiting.is_err(),
+            "user-writable Downloads folder must be pinned against rename/junction swap while cleanup runs"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while exe.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = waited_for.kill();
+        let _ = waited_for.wait();
+        assert!(!exe.exists(), "winmedic.exe must be deleted after exit");
+
+        // 2. Junction defense: if a parent directory is already a junction,
+        //    `start_cleanup` refuses to spawn AND executing the script directly
+        //    never deletes a file through a junction or deletes a junction target.
+        let victim_dir = dir.path.join("victim");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let victim_file = victim_dir.join("winmedic.exe");
+        std::fs::write(&victim_file, "protected").unwrap();
+
+        let fake_downloads = dir.path.join("FakeDownloads");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&fake_downloads)
+            .arg(&victim_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        // Also place a directory junction at a target file path inside a real dir.
+        let real_dir = dir.path.join("RealDir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let file_as_junction = real_dir.join("winmedic.exe");
+        let made2 = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&file_as_junction)
+            .arg(&victim_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made2.status.success());
+
+        let hostile = Removal {
+            pid: u32::MAX - 1,
+            files: vec![
+                fake_downloads.join("winmedic.exe"),
+                file_as_junction.clone(),
+            ],
+            link_files: vec![],
+            folders: vec![],
+            program_folders: vec![],
+            winget: None,
+            chocolatey: None,
+        };
+        assert!(
+            hostile.start_cleanup().is_err(),
+            "start_cleanup must reject junctioned parent before spawning PowerShell"
+        );
+
+        // Execute the generated script directly to prove the PowerShell layer
+        // ALSO refuses both the junctioned parent and the junction-as-file.
+        let ps = system_program("powershell.exe").unwrap();
+        let status = std::process::Command::new(&ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &hostile.cleanup_script(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            victim_file.exists(),
+            "cleanup_script must never delete victim file behind a junction"
+        );
+        assert!(
+            file_as_junction.symlink_metadata().is_ok(),
+            "cleanup_script must never delete a directory junction planted at the exe path"
+        );
+
+        let _ = std::fs::remove_dir(&fake_downloads);
+        let _ = std::fs::remove_dir(&file_as_junction);
     }
 
     /// No test may remove the real WinMedic: its folders hold the

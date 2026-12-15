@@ -131,7 +131,7 @@ pub fn build_state(app: &mut App) -> ModalState {
                 .map_or(0, |offer| offer.earlier);
             if earlier > 0 {
                 state.crash_earlier_note = format!(
-                    "This is the newest of {} crashes; the crash logs are in %APPDATA%\\WinMedic\\logs.",
+                    "This is the newest of {} crashes; the crash logs are in %ProgramData%\\WinMedic\\logs.",
                     earlier + 1
                 )
                 .into();
@@ -311,7 +311,7 @@ mod tests {
         app.overlays.show_help = true;
         app.overlays.setting_input = Some(SettingInput {
             setting_id: SettingId::TempCleanThresholdMb,
-            setting_name: "Temp file threshold".to_string(),
+            setting_name: "Cleanup / temp size threshold".to_string(),
             unit: "MB".to_string(),
             min_value: 0,
             max_value: 1000,

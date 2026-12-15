@@ -269,7 +269,7 @@ impl App {
             SettingId::TempCleanThresholdMb => {
                 self.overlays.setting_input = Some(SettingInput {
                     setting_id: SettingId::TempCleanThresholdMb,
-                    setting_name: "Temp file threshold".to_string(),
+                    setting_name: "Cleanup / temp size threshold".to_string(),
                     unit: "MB".to_string(),
                     min_value: AppConfig::TEMP_CLEAN_THRESHOLD_MIN_MB,
                     max_value: AppConfig::TEMP_CLEAN_THRESHOLD_MAX_MB,

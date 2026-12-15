@@ -346,11 +346,16 @@ impl SystemIntegrityModule {
                 ))
                 .await;
         }
-        let isos = self
+        // Pin `Downloads` and each candidate `.iso` without `FILE_SHARE_DELETE`
+        // across elevated `Get-DiskImage` / `Mount-DiskImage` / `Dismount-DiskImage`
+        // so an unprivileged user cannot swap `Downloads` or an ISO for a
+        // junction/symlink to `\??\UNC\...` between discovery and mount.
+        let pinned_isos = self
             .downloads
             .as_deref()
-            .map(install_media::isos_in)
+            .map(install_media::pin_isos_in)
             .unwrap_or_default();
+        let isos = pinned_isos.paths();
         // Which ISOs are mounted already: gate on `out.success` so a failed
         // probe never yields an empty list that would dismount user-premounted ISOs.
         let attached_before = if isos.is_empty() {
@@ -358,7 +363,7 @@ impl SystemIntegrityModule {
         } else {
             match self
                 .runner
-                .run_powershell(&install_media::attached_script(&isos), MEDIA_TIMEOUT)
+                .run_powershell(&install_media::attached_script(isos), MEDIA_TIMEOUT)
                 .await
             {
                 Ok(out) if out.success => install_media::attached(&out.stdout),
@@ -376,7 +381,7 @@ impl SystemIntegrityModule {
         };
         let found = match self
             .runner
-            .run_powershell(&install_media::find_script(&isos), MEDIA_TIMEOUT)
+            .run_powershell(&install_media::find_script(isos), MEDIA_TIMEOUT)
             .await
         {
             Ok(found) if found.success => found,
@@ -384,13 +389,14 @@ impl SystemIntegrityModule {
                 // PowerShell exited non-zero: dismount any ISO that may have
                 // been mounted before failure and report the real error.
                 let mut partial = Media::parse(&found.stdout);
-                partial.retain_mounted_from(&isos);
+                partial.retain_mounted_from(isos);
                 for iso in partial.mounted {
                     if !mounted.isos.iter().any(|m| m.eq_ignore_ascii_case(&iso)) {
                         mounted.isos.push(iso);
                     }
                 }
                 mounted.now().await;
+                drop(pinned_isos);
                 let detail = found
                     .stderr
                     .lines()
@@ -404,11 +410,12 @@ impl SystemIntegrityModule {
             }
             Err(err) => {
                 mounted.now().await;
+                drop(pinned_isos);
                 return Err(err);
             }
         };
         let mut media = Media::parse(&found.stdout);
-        media.retain_mounted_from(&isos);
+        media.retain_mounted_from(isos);
         mounted.isos = media.mounted.clone();
         if let Some(tx) = &log_tx {
             for failure in &media.failed {
@@ -418,6 +425,7 @@ impl SystemIntegrityModule {
 
         let result = self.repair_from(&media, first_run, log_tx).await;
         mounted.now().await;
+        drop(pinned_isos);
         result
     }
 

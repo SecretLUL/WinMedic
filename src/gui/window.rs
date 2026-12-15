@@ -21,8 +21,11 @@ use std::path::{Path, PathBuf};
 pub const MIN_SIZE: (f32, f32) = (960.0, 640.0);
 
 /// File name of the persisted Advanced-Mode window geometry inside WinMedic's
-/// configuration folder (`%APPDATA%\WinMedic\window_geometry.json`).
+/// configuration folder (`%ProgramData%\WinMedic\window_geometry.json`).
 pub const GEOMETRY_FILE_NAME: &str = "window_geometry.json";
+
+/// Maximum accepted `window_geometry.json` file size (64 KiB).
+pub const MAX_GEOMETRY_BYTES: u64 = 64 * 1024;
 
 /// Non-client frame & native Windows title bar allowance around the client
 /// area, in logical pixels (work area already excludes the taskbar).
@@ -111,10 +114,13 @@ impl PersistedGeometry {
         sane_dim(self.width, MIN_SIZE.0) && sane_dim(self.height, MIN_SIZE.1) && sane_pos
     }
 
-    /// Load and validate geometry from `path`. Missing, unreadable, corrupt,
-    /// or out-of-range files return `None` cleanly.
+    /// Load and validate geometry from `path`. Missing, unreadable,
+    /// symlinked/junctioned, oversized, corrupt, or out-of-range files return
+    /// `None` cleanly.
     pub fn load_from(path: &Path) -> Option<Self> {
-        let raw = std::fs::read_to_string(path).ok()?;
+        let raw =
+            crate::utils::fs_stats::read_to_string_bounded_no_follow(path, MAX_GEOMETRY_BYTES)
+                .ok()?;
         let parsed: Self =
             serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).ok()?;
         parsed.is_valid().then_some(parsed)
@@ -199,17 +205,12 @@ impl PersistedGeometry {
 }
 
 /// Standard on-disk path for persisted window geometry
-/// (`%APPDATA%\WinMedic\window_geometry.json`).
+/// (`%ProgramData%\WinMedic\window_geometry.json`).
 pub fn geometry_path() -> PathBuf {
     AppConfig::config_path()
         .parent()
         .map(|dir| dir.join(GEOMETRY_FILE_NAME))
-        .unwrap_or_else(|| {
-            dirs::config_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("WinMedic")
-                .join(GEOMETRY_FILE_NAME)
-        })
+        .unwrap_or_else(|| crate::utils::known_folders::app_data_dir().join(GEOMETRY_FILE_NAME))
 }
 
 /// Live window geometry snapshot used by [`WindowLock`].
@@ -354,7 +355,12 @@ impl WindowLock {
             .or(self.applied.map(|(_, _, scale)| scale))
             .unwrap_or(1.0);
         let work_area = current.and_then(|c| c.work_area_physical);
-        let has_pending_restore = advanced && self.before_lock.is_some() && work_area.is_some();
+        // Only treat `before_lock` as a pending restore when `fits` is true:
+        // on small / high-DPI displays (`!fits`), the `!fits` branch returns
+        // before restoring `before_lock`, so omitting `fits &&` bypassed the
+        // cache guard and re-emitted `Maximized(true)` on every tick/event (#4).
+        let has_pending_restore =
+            fits && advanced && self.before_lock.is_some() && work_area.is_some();
         if self.applied == Some((advanced, fits, scale)) && !has_pending_restore {
             return Vec::new();
         }
@@ -362,6 +368,14 @@ impl WindowLock {
         self.applied = Some((advanced, fits, scale));
 
         if !fits {
+            // In Advanced mode on a small display, discard the startup
+            // `before_lock` once `!fits` is applied so the window does not
+            // unexpectedly snap back to stale coordinates if later dragged onto
+            // a larger display. Keep `before_lock` intact in Easy mode so
+            // closing in Easy mode still preserves the remembered geometry.
+            if advanced {
+                self.before_lock = None;
+            }
             let (wx, wy) = current.and_then(|c| c.monitor).unwrap_or(MIN_SIZE);
             let smallest = (
                 (wx - WINDOW_CHROME.0).clamp(320.0, MIN_SIZE.0),
@@ -1484,5 +1498,118 @@ mod tests {
             expected.y.unwrap()
         ))));
         assert!(cmds.contains(&WindowCommand::Maximized(true)));
+    }
+
+    #[test]
+    fn geometry_path_lives_under_program_data_and_load_rejects_oversized_and_junctions() {
+        assert_eq!(
+            geometry_path(),
+            crate::utils::known_folders::app_data_dir().join(GEOMETRY_FILE_NAME)
+        );
+
+        let dir = TempDir::new("geom_bounds");
+        let real = dir.path.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+
+        let huge = real.join("huge.json");
+        std::fs::write(&huge, vec![b' '; (MAX_GEOMETRY_BYTES as usize) + 64]).unwrap();
+        assert_eq!(PersistedGeometry::load_from(&huge), None);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let good = real.join(GEOMETRY_FILE_NAME);
+            PersistedGeometry {
+                width: 1280.0,
+                height: 800.0,
+                x: Some(100),
+                y: Some(100),
+                maximized: false,
+            }
+            .save_to(&good)
+            .unwrap();
+            let link = dir.path.join("link");
+            let made = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            assert_eq!(
+                PersistedGeometry::load_from(&link.join(GEOMETRY_FILE_NAME)),
+                None
+            );
+            let _ = std::fs::remove_dir(&link);
+        }
+    }
+
+    #[test]
+    fn small_display_advanced_window_does_not_remaximize_on_subsequent_ticks() {
+        let saved = PersistedGeometry {
+            width: 1400.0,
+            height: 860.0,
+            x: Some(120),
+            y: Some(80),
+            maximized: false,
+        };
+        let mut lock = WindowLock::remembering(Some(saved));
+
+        // High-DPI laptop work area: 1366x728 at 150% -> ~910x485 logical (< 976x680).
+        let small_work_area = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 728,
+        };
+        let small_screen = |maximized: bool, size: (f32, f32)| {
+            Some(Geometry {
+                size,
+                position: Some((0, 0)),
+                maximized,
+                monitor: Some(small_work_area.logical_size(1.5)),
+                work_area_physical: Some(small_work_area),
+                scale: 1.5,
+            })
+        };
+
+        // 1. Initial apply maximizes once and clears stale startup `before_lock`.
+        let first = lock.commands(true, small_screen(false, MIN_SIZE));
+        assert!(first.contains(&WindowCommand::Maximized(true)), "{first:?}");
+        assert_eq!(lock.kept(), None);
+
+        // 2. Subsequent ticks — even after the user unmaximizes and resizes —
+        //    must emit NO commands instead of fighting the user on every tick (#4).
+        assert!(
+            lock.commands(true, small_screen(true, (910.0, 485.0)))
+                .is_empty()
+        );
+        assert!(
+            lock.commands(true, small_screen(false, (800.0, 460.0)))
+                .is_empty()
+        );
+        assert!(
+            lock.commands(true, small_screen(false, (800.0, 460.0)))
+                .is_empty()
+        );
+
+        // 3. Moving to a larger display later unlocks MinInnerSize without
+        //    snapping back to stale startup `before_lock` coordinates.
+        let moved_to_big = lock.commands(true, at(1100.0, 720.0));
+        assert_eq!(moved_to_big, vec![WindowCommand::MinInnerSize(MIN_SIZE)]);
+        assert!(lock.commands(true, at(1100.0, 720.0)).is_empty());
+
+        // 4. Easy mode on a small display still preserves remembered Advanced
+        //    geometry and also emits commands only once.
+        let mut easy_lock = WindowLock::remembering(Some(saved));
+        let easy_first = easy_lock.commands(false, small_screen(false, MIN_SIZE));
+        assert!(easy_first.contains(&WindowCommand::Maximized(true)));
+        assert_eq!(easy_lock.kept(), Some(saved));
+        assert!(
+            easy_lock
+                .commands(false, small_screen(false, (800.0, 460.0)))
+                .is_empty()
+        );
     }
 }

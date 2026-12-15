@@ -1,7 +1,7 @@
 //! Persistence for the latest scan state across app restarts.
 //!
 //! Stores the diagnosed issues, module statuses, health index and timestamp
-//! in `%APPDATA%\WinMedic\last_scan.json`.
+//! in `%ProgramData%\WinMedic\last_scan.json`.
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,9 @@ use crate::modules::windows_updates::REBOOT_PENDING;
 use crate::modules::{ModuleStatus, NotChecked};
 
 pub const SCAN_STATE_FILE_NAME: &str = "last_scan.json";
+
+/// Maximum accepted `last_scan.json` file size (16 MiB).
+pub const MAX_SCAN_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Raised whenever an older file would be read wrongly. 1: findings say
 /// whether they are advice; before that, advice read as a repairable finding
@@ -155,8 +158,7 @@ impl ScanState {
     }
 
     pub fn file_path() -> PathBuf {
-        let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("WinMedic").join(SCAN_STATE_FILE_NAME)
+        crate::utils::known_folders::app_data_dir().join(SCAN_STATE_FILE_NAME)
     }
 
     pub fn load() -> Option<Self> {
@@ -164,8 +166,11 @@ impl ScanState {
     }
 
     pub fn load_from(path: &Path) -> Option<Self> {
-        let data = std::fs::read_to_string(path).ok()?;
-        let mut state: Self = serde_json::from_str(&data)
+        let data =
+            crate::utils::fs_stats::read_to_string_bounded_no_follow(path, MAX_SCAN_STATE_BYTES)
+                .ok()?;
+        let clean = data.strip_prefix('\u{feff}').unwrap_or(&data);
+        let mut state: Self = serde_json::from_str(clean)
             .ok()
             .filter(|state: &Self| state.format == FORMAT)?;
         for issue in state.issues.iter_mut().chain(&mut state.archived_issues) {
@@ -558,6 +563,50 @@ mod tests {
         assert!(!victim.join("sub").exists());
 
         std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_path_lives_under_program_data_and_load_from_rejects_oversized_and_junctions() {
+        assert_eq!(
+            ScanState::file_path(),
+            crate::utils::known_folders::app_data_dir().join(SCAN_STATE_FILE_NAME)
+        );
+
+        let root =
+            std::env::temp_dir().join(format!("winmedic_scan_state_bounds_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+
+        let huge = real.join("huge.json");
+        std::fs::write(&huge, vec![b' '; (MAX_SCAN_STATE_BYTES as usize) + 64]).unwrap();
+        assert!(ScanState::load_from(&huge).is_none());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let good = real.join(SCAN_STATE_FILE_NAME);
+            ScanState::new(95, Vec::new(), Vec::new(), Some(2))
+                .save_to(&good)
+                .unwrap();
+            let link = root.join("link");
+            let made =
+                std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                    .args(["/c", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&real)
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .unwrap();
+            assert!(made.status.success());
+            assert!(
+                ScanState::load_from(&link.join(SCAN_STATE_FILE_NAME)).is_none(),
+                "load_from must reject files behind a junction"
+            );
+            std::fs::remove_dir(&link).unwrap();
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

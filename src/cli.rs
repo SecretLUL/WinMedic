@@ -22,7 +22,7 @@ use crate::safety::reg_backup;
 use crate::safety::restore_point::RestorePointService;
 use crate::utils;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::self_remove::is_own_folder;
+use crate::utils::self_remove::remove_own_folder_checked;
 
 use clap::Parser;
 use std::collections::HashMap;
@@ -118,7 +118,7 @@ pub struct CliArgs {
     )]
     pub uninstall: bool,
 
-    /// With --uninstall: also delete %APPDATA%\WinMedic (settings, logs, reports), %ProgramData%\WinMedic and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
+    /// With --uninstall: also delete %ProgramData%\WinMedic (settings, logs, reports, and registry backups) and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
     #[arg(
         long,
         requires = "uninstall",
@@ -213,10 +213,10 @@ pub fn run_uninstall(purge: bool) -> u8 {
 
 /// Testable implementation of `--uninstall` / `--uninstall --purge`.
 ///
-/// Validates every purged folder with [`is_own_folder`] so a missing
-/// `%APPDATA%` fallback (e.g. relative `.\WinMedic`) can never be deleted, and
-/// removes directories directly without gating on `Path::exists()` so dangling
-/// junctions are removed safely as links rather than skipped.
+/// Validates every purged folder with [`remove_own_folder_checked`] so a
+/// non-WinMedic or relative path can never be deleted, ancestor junctions are
+/// rejected, and dangling junctions are removed safely as links rather than
+/// skipped.
 pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
     let data_dir = env.config_path.parent().map(Path::to_path_buf);
     let mut failures = 0;
@@ -243,23 +243,26 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
 
     if purge {
         let shared_dir = env.backup_dir.parent().map(Path::to_path_buf);
+        let mut dirs_to_purge: Vec<PathBuf> = Vec::new();
         for dir in data_dir.into_iter().chain(shared_dir) {
-            if !is_own_folder(&dir) {
-                report(
-                    &format!("Deleted {}", dir.display()),
-                    Err(format!(
-                        "refusing to delete {}: it is not a folder of WinMedic",
-                        dir.display()
-                    )),
-                );
-                continue;
+            let duplicate = dirs_to_purge.iter().any(|existing| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            });
+            if !duplicate {
+                dirs_to_purge.push(dir);
             }
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => println!("[OK]   Deleted {}", dir.display()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    println!("[OK]   Nothing to delete in {}", dir.display());
-                }
-                Err(e) => report(&format!("Deleted {}", dir.display()), Err(e.to_string())),
+        }
+        for dir in dirs_to_purge {
+            let require_admin_acl = matches!(
+                utils::known_folders::classify_app_dir(&dir),
+                utils::known_folders::AppDirMatch::Root(_)
+            );
+            match remove_own_folder_checked(&dir, require_admin_acl) {
+                Ok(true) => println!("[OK]   Deleted {}", dir.display()),
+                Ok(false) => println!("[OK]   Nothing to delete in {}", dir.display()),
+                Err(e) => report(&format!("Deleted {}", dir.display()), Err(e)),
             }
         }
         let anchors = format!(r"HKLM\{}", reg_backup::MACHINE_KEY);
@@ -281,11 +284,21 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
             config.save_to(&env.config_path).map_err(|e| e.to_string()),
         );
         if let Some(dir) = data_dir {
-            println!(
-                "       Settings and logs stay in {}, registry backups in {} (--purge deletes them).",
-                dir.display(),
-                env.backup_dir.display()
-            );
+            if env.backup_dir.parent().is_some_and(|p| {
+                p.to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            }) {
+                println!(
+                    "       Settings, logs, and registry backups stay in {} (--purge deletes them).",
+                    dir.display()
+                );
+            } else {
+                println!(
+                    "       Settings and logs stay in {}, registry backups in {} (--purge deletes them).",
+                    dir.display(),
+                    env.backup_dir.display()
+                );
+            }
         }
     }
 
@@ -761,6 +774,14 @@ async fn run_headless_impl(
             // (--json, --output, --output-ai) do not contradict the updated
             // issues and health score.
             scan_diff = None;
+        }
+        if is_offline {
+            // Ensure any Drop-triggered hive unload from offline repairs (e.g.
+            // cancelled Winlogon hive edits) completes before exiting (#5).
+            flush_pending_unloads(Duration::from_secs(10)).await;
+            if env.offline_live {
+                unload_all_live_hives_sync();
+            }
         }
         if !is_offline && env.restart_stopped_services {
             tokio::join!(
@@ -1962,6 +1983,111 @@ mod tests {
         assert!(
             fail_doc.get("scan_diff").is_some(),
             "scan_diff must remain when fixed == 0: {fail_doc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headless_offline_autofix_flushes_pending_hive_unloads_after_repairs() {
+        use crate::utils::cmd::CmdOutput;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc::Sender;
+
+        struct DelayedUnloadCancelRunner {
+            cancel: CancellationToken,
+            loads: AtomicUsize,
+            unloads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for DelayedUnloadCancelRunner {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> Result<CmdOutput, String> {
+                let cmd = format!("{program} {}", args.join(" "));
+                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"load") {
+                    self.loads.fetch_add(1, Ordering::SeqCst);
+                    return Ok(CmdOutput::ok(""));
+                }
+                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"unload") {
+                    // Simulate a slow `reg.exe unload` so returning before
+                    // `flush_pending_unloads` finishes would miss this unload (#5).
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    self.unloads.fetch_add(1, Ordering::SeqCst);
+                    return Ok(CmdOutput::ok(""));
+                }
+                if program.eq_ignore_ascii_case("reg.exe") && args.first() == Some(&"add") {
+                    // Cancel mid-repair while the offline SOFTWARE hive is loaded.
+                    self.cancel.cancel();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    return Ok(CmdOutput::ok(""));
+                }
+                if cmd.contains("Winlogon") && cmd.contains("/v Shell") {
+                    return Ok(CmdOutput::ok(
+                        "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    hijack.exe\r\n",
+                    ));
+                }
+                if cmd.contains("Winlogon") && cmd.contains("/v Userinit") {
+                    return Ok(CmdOutput::ok(
+                        "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
+                    ));
+                }
+                if cmd.contains("/CheckHealth") {
+                    return Ok(CmdOutput::ok("No component store corruption detected."));
+                }
+                Ok(CmdOutput::with_output(
+                    1,
+                    "",
+                    "ERROR: The system was unable to find the specified registry key or value.",
+                ))
+            }
+
+            async fn run_streaming(
+                &self,
+                program: &str,
+                args: &[&str],
+                _log_tx: Option<Sender<String>>,
+                timeout: Duration,
+            ) -> Result<CmdOutput, String> {
+                self.run(program, args, timeout).await
+            }
+        }
+
+        let dir = TempDir::new("cli_offline_repair_flush");
+        let win = make_fake_offline_dir(&dir);
+        let cancel = CancellationToken::new();
+        let runner = Arc::new(DelayedUnloadCancelRunner {
+            cancel: cancel.clone(),
+            loads: AtomicUsize::new(0),
+            unloads: AtomicUsize::new(0),
+        });
+
+        let mut env = test_headless_env_with_mock(
+            &dir,
+            AppConfig {
+                auto_backup_registry: false,
+                ..AppConfig::default()
+            },
+            cancel,
+            Arc::new(MockCommandRunner::new()),
+            ScanSnapshotStore::inert(),
+        );
+        env.offline_runner = runner.clone();
+
+        let args = parse(&["--offline", win.to_str().unwrap(), "--auto-fix", "--json"]).unwrap();
+        let _code = run_headless_impl(args, env, |_| ()).await.unwrap();
+
+        let loads = runner.loads.load(Ordering::SeqCst);
+        let unloads = runner.unloads.load(Ordering::SeqCst);
+        assert!(
+            loads >= 2,
+            "expected hive load during scan and repair, got {loads}"
+        );
+        assert_eq!(
+            unloads, loads,
+            "CLI must flush pending offline hive unloads after run_repairs (loads={loads}, unloads={unloads})"
         );
     }
 }
