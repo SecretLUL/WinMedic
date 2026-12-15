@@ -169,7 +169,9 @@ async fn without_an_iso_the_repair_says_where_to_get_one() {
 #[tokio::test]
 async fn non_zero_find_script_fails_and_dismounts_mounted_isos() {
     let downloads = TempDir::new("iso_find_fail");
-    let iso = downloads.write_file("Win11.iso", b"");
+    let iso = crate::utils::acl::plain(
+        &std::fs::canonicalize(downloads.write_file("Win11.iso", b"")).unwrap(),
+    );
     let iso_str = iso.display().to_string();
 
     let mock = MockCommandRunner::new();
@@ -1224,7 +1226,11 @@ async fn search_fails(downloads: &TempDir, attached: &str) -> Vec<String> {
 #[tokio::test]
 async fn an_iso_mounted_by_a_search_that_timed_out_is_unmounted() {
     let downloads = TempDir::new("iso_timeout");
-    let iso = downloads.write_file("Win11.iso", b"").display().to_string();
+    let iso = crate::utils::acl::plain(
+        &std::fs::canonicalize(downloads.write_file("Win11.iso", b"")).unwrap(),
+    )
+    .display()
+    .to_string();
     let ran = search_fails(&downloads, "").await;
     let dismount = ran.last().unwrap();
     assert!(
@@ -1236,7 +1242,11 @@ async fn an_iso_mounted_by_a_search_that_timed_out_is_unmounted() {
 #[tokio::test]
 async fn an_iso_mounted_before_stays_mounted_when_the_search_fails() {
     let downloads = TempDir::new("iso_user_mounted");
-    let iso = downloads.write_file("Win11.iso", b"").display().to_string();
+    let iso = crate::utils::acl::plain(
+        &std::fs::canonicalize(downloads.write_file("Win11.iso", b"")).unwrap(),
+    )
+    .display()
+    .to_string();
     let ran = search_fails(&downloads, &format!("ATTACHED\t{iso}\r\n")).await;
     assert!(!ran.iter().any(|c| c.contains("Dismount")), "{ran:?}");
 }
@@ -1768,4 +1778,132 @@ async fn unc_redirected_downloads_folder_never_mounts_or_leaks_remote_iso() {
         !ran.iter().any(|cmd| cmd.contains("Dismount-DiskImage")),
         "no ISO was mounted so nothing should be dismounted or leaked: {ran:?}"
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn restore_health_from_media_pins_downloads_and_iso_across_diskimage_scripts() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SwapAttemptRunner {
+        downloads_dir: PathBuf,
+        iso_path: PathBuf,
+        swap_dir_target: PathBuf,
+        swap_iso_target: PathBuf,
+        disk_image_checks: AtomicUsize,
+        all_swaps_blocked: AtomicBool,
+        iso_remained_readable: AtomicBool,
+        dism_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for SwapAttemptRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            let joined = args.join(" ");
+            if program == "powershell" && joined.contains("Get-DiskImage") {
+                self.disk_image_checks.fetch_add(1, Ordering::SeqCst);
+                let dir_rename_blocked =
+                    std::fs::rename(&self.downloads_dir, &self.swap_dir_target).is_err();
+                let iso_rename_blocked =
+                    std::fs::rename(&self.iso_path, &self.swap_iso_target).is_err();
+                let iso_delete_blocked = std::fs::remove_file(&self.iso_path).is_err();
+                if !(dir_rename_blocked && iso_rename_blocked && iso_delete_blocked) {
+                    self.all_swaps_blocked.store(false, Ordering::SeqCst);
+                }
+                if std::fs::read(&self.iso_path).is_err() {
+                    self.iso_remained_readable.store(false, Ordering::SeqCst);
+                }
+                if joined.contains("Get-WindowsImage") {
+                    let iso_str = self.iso_path.display().to_string();
+                    return Ok(CmdOutput::ok(format!(
+                        "WINDOWS\tProfessional\t26200\t25H2\r\n\
+                         MOUNTED\t{iso_str}\r\n\
+                         ISO\tE\t{iso_str}\r\n\
+                         IMAGE\t5\tProfessional\t10.0.26200.8037\ten-US\tE:\\sources\\install.wim\r\n"
+                    )));
+                }
+                return Ok(CmdOutput::ok(""));
+            }
+            if program == "powershell" && joined.contains("Dismount-DiskImage") {
+                // Pin must still be held during Dismount-DiskImage so swapping
+                // Downloads to a UNC junction before dismount is also blocked.
+                let dir_rename_blocked =
+                    std::fs::rename(&self.downloads_dir, &self.swap_dir_target).is_err();
+                let iso_delete_blocked = std::fs::remove_file(&self.iso_path).is_err();
+                if !(dir_rename_blocked && iso_delete_blocked) {
+                    self.all_swaps_blocked.store(false, Ordering::SeqCst);
+                }
+                return Ok(CmdOutput::ok(""));
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            _timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            assert_eq!(program, "dism.exe");
+            let n = self.dism_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(repair_content_missing())
+            } else {
+                Ok(CmdOutput::ok(
+                    "The restore operation completed successfully.",
+                ))
+            }
+        }
+    }
+
+    let root = TempDir::new("iso_toctou_pin");
+    let downloads = root.create_dir("Downloads");
+    let iso_raw = downloads.join("Win11_25H2.iso");
+    std::fs::write(&iso_raw, b"fake-iso-data").unwrap();
+    let iso_final = crate::utils::acl::plain(&std::fs::canonicalize(&iso_raw).unwrap());
+
+    let runner = Arc::new(SwapAttemptRunner {
+        downloads_dir: downloads.clone(),
+        iso_path: iso_final.clone(),
+        swap_dir_target: root.join("Downloads_swapped"),
+        swap_iso_target: downloads.join("Win11_swapped.iso"),
+        disk_image_checks: AtomicUsize::new(0),
+        all_swaps_blocked: AtomicBool::new(true),
+        iso_remained_readable: AtomicBool::new(true),
+        dism_calls: AtomicUsize::new(0),
+    });
+
+    let module = SystemIntegrityModule::with_runner_and_cbs_log(
+        runner.clone(),
+        std::env::temp_dir().join("winmedic-test-no-such-cbs.log"),
+    )
+    .with_reagent_xml(std::env::temp_dir().join("winmedic-test-no-such-ReAgent.xml"))
+    .with_downloads(Some(downloads.clone()));
+
+    let msg = module
+        .fix("sys_dism_corrupt", None)
+        .await
+        .expect("repair from pinned ISO should succeed");
+    assert!(msg.contains("Win11_25H2.iso"), "{msg}");
+    assert!(
+        runner.disk_image_checks.load(Ordering::SeqCst) >= 2,
+        "expected both attached_script and find_script to probe Get-DiskImage"
+    );
+    assert!(
+        runner.all_swaps_blocked.load(Ordering::SeqCst),
+        "Downloads and ISO must remain pinned without FILE_SHARE_DELETE across Get-DiskImage, Mount-DiskImage, and Dismount-DiskImage"
+    );
+    assert!(
+        runner.iso_remained_readable.load(Ordering::SeqCst),
+        "pinned ISO must remain readable for Get-DiskImage / Mount-DiskImage"
+    );
+
+    // After restore_health_from_media finishes, handles must be released.
+    std::fs::remove_file(&iso_final).expect("ISO handle must be released after repair");
 }
