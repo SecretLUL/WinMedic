@@ -330,154 +330,104 @@ fn push_cmd(out: &mut Vec<IcaclsCommand>, path: &str, args: &[&str], summary: im
     });
 }
 
+fn push_dacl_arg(args: &mut Vec<String>, flag: &str, value: impl Into<String>) {
+    args.push(flag.to_string());
+    args.push(value.into());
+}
+
 fn push_default_grants_for_null_dacl(
-    out: &mut Vec<IcaclsCommand>,
+    dacl_args: &mut Vec<String>,
+    steps: &mut Vec<String>,
     path: &str,
     kind: SystemDirKind,
 ) {
     match kind {
         SystemDirKind::Root => {
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{SYSTEM_SID}:(OI)(CI)(F)")],
-                format!("Grant SYSTEM full control on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{SYSTEM_SID}:(OI)(CI)(F)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)")],
-                format!("Grant Administrators full control on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(OI)(CI)(RX)"));
+            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(CI)(AD)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{USERS_SID}:(OI)(CI)(RX)")],
-                format!("Grant Users read & execute on {path}"),
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{AUTHENTICATED_USERS_SID}:(AD)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{USERS_SID}:(CI)(AD)")],
-                format!("Grant Users create-folder access on {path}"),
-            );
-            push_cmd(
-                out,
-                path,
-                &[
-                    "/grant",
-                    &format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
-                ],
-                format!("Grant Authenticated Users inherit-only modify on {path}"),
-            );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{AUTHENTICATED_USERS_SID}:(AD)")],
-                format!("Grant Authenticated Users create-folder access on {path}"),
-            );
+            steps.push(format!(
+                "Restore standard Windows root DACL on {path} (SYSTEM, Administrators, Users, Authenticated Users)"
+            ));
         }
         SystemDirKind::ProgramData => {
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{SYSTEM_SID}:(OI)(CI)(F)")],
-                format!("Grant SYSTEM full control on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{SYSTEM_SID}:(OI)(CI)(F)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)")],
-                format!("Grant Administrators full control on {path}"),
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{CREATOR_OWNER_SID}:(OI)(CI)(IO)(F)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{CREATOR_OWNER_SID}:(OI)(CI)(IO)(F)")],
-                format!("Grant CREATOR OWNER inherit-only full control on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(OI)(CI)(RX)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{USERS_SID}:(OI)(CI)(RX)")],
-                format!("Grant Users read & execute on {path}"),
-            );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)")],
-                format!("Grant Users standard ProgramData append access on {path}"),
-            );
+            steps.push(format!(
+                "Restore standard ProgramData DACL on {path} (SYSTEM, Administrators, CREATOR OWNER, Users)"
+            ));
         }
         SystemDirKind::ProtectedSystemDir => {
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{TRUSTED_INSTALLER_SID}:(F)")],
-                format!("Grant TrustedInstaller full control on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{TRUSTED_INSTALLER_SID}:(F)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{TRUSTED_INSTALLER_SID}:(CI)(IO)(F)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{TRUSTED_INSTALLER_SID}:(CI)(IO)(F)")],
-                format!("Grant TrustedInstaller container-inherit full control on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{SYSTEM_SID}:(M)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{SYSTEM_SID}:(OI)(CI)(IO)(F)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{SYSTEM_SID}:(M)")],
-                format!("Grant SYSTEM modify on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{ADMINISTRATORS_SID}:(M)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{ADMINISTRATORS_SID}:(OI)(CI)(IO)(F)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{SYSTEM_SID}:(OI)(CI)(IO)(F)")],
-                format!("Grant SYSTEM inherit-only full control on {path}"),
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{CREATOR_OWNER_SID}:(OI)(CI)(IO)(F)"),
             );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{ADMINISTRATORS_SID}:(M)")],
-                format!("Grant Administrators modify on {path}"),
-            );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{ADMINISTRATORS_SID}:(OI)(CI)(IO)(F)")],
-                format!("Grant Administrators inherit-only full control on {path}"),
-            );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{CREATOR_OWNER_SID}:(OI)(CI)(IO)(F)")],
-                format!("Grant CREATOR OWNER inherit-only full control on {path}"),
-            );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{USERS_SID}:(RX)")],
-                format!("Grant Users read & execute on {path}"),
-            );
-            push_cmd(
-                out,
-                path,
-                &["/grant", &format!("*{USERS_SID}:(OI)(CI)(IO)(GR,GE)")],
-                format!("Grant Users inherit-only read & execute on {path}"),
+            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(RX)"));
+            push_dacl_arg(
+                dacl_args,
+                "/grant",
+                format!("*{USERS_SID}:(OI)(CI)(IO)(GR,GE)"),
             );
             for app_sid in [ALL_APP_PACKAGES_SID, ALL_RESTRICTED_APP_PACKAGES_SID] {
-                push_cmd(
-                    out,
-                    path,
-                    &["/grant", &format!("*{app_sid}:(RX)")],
-                    format!("Grant {app_sid} read & execute on {path}"),
-                );
-                push_cmd(
-                    out,
-                    path,
-                    &["/grant", &format!("*{app_sid}:(OI)(CI)(IO)(GR,GE)")],
-                    format!("Grant {app_sid} inherit-only read & execute on {path}"),
+                push_dacl_arg(dacl_args, "/grant", format!("*{app_sid}:(RX)"));
+                push_dacl_arg(
+                    dacl_args,
+                    "/grant",
+                    format!("*{app_sid}:(OI)(CI)(IO)(GR,GE)"),
                 );
             }
+            steps.push(format!(
+                "Restore standard protected system folder DACL on {path}"
+            ));
         }
     }
 }
@@ -485,8 +435,16 @@ fn push_default_grants_for_null_dacl(
 /// Build the ordered, strictly non-recursive `icacls.exe` repair plan for
 /// `target` given `finding`.
 ///
-/// Ownership is always transferred last so elevated DACL edits never lose
-/// owner-based `WRITE_DAC` mid-way.
+/// Key invariants:
+/// - Every offending SID that gets downgraded is stripped with `/remove:g`
+///   *before* `/grant` re-adds its Windows-standard ACEs: `icacls /grant:r`
+///   only replaces explicit ACEs with identical inheritance flags and would
+///   leave behind e.g. `(OI)(CI)(F)` when granting `(RX)` or `(OI)(CI)(IO)(M)`.
+/// - All `/remove:g` and `/grant` edits are batched into a single `icacls.exe`
+///   invocation so Windows (`SetNamedSecurityInfoW`) only runs NTFS inheritance
+///   propagation once instead of repeating it per ACE.
+/// - Ownership is always transferred last so elevated DACL edits never lose
+///   owner-based `WRITE_DAC` mid-way.
 pub fn build_repair_commands(
     target: &SystemDirTarget,
     finding: &SystemAclFinding,
@@ -505,56 +463,55 @@ pub fn build_repair_commands(
         );
     }
 
+    let mut dacl_args: Vec<String> = Vec::new();
+    let mut dacl_steps: Vec<String> = Vec::new();
+
     if finding.null_dacl {
-        push_default_grants_for_null_dacl(&mut cmds, &path, target.kind);
+        push_default_grants_for_null_dacl(&mut dacl_args, &mut dacl_steps, &path, target.kind);
     } else {
         if finding.missing_system {
             match target.kind {
-                SystemDirKind::Root | SystemDirKind::ProgramData => push_cmd(
-                    &mut cmds,
-                    &path,
-                    &["/grant", &format!("*{SYSTEM_SID}:(OI)(CI)(F)")],
-                    format!("Ensure SYSTEM full control on {path}"),
-                ),
-                SystemDirKind::ProtectedSystemDir => {
-                    push_cmd(
-                        &mut cmds,
-                        &path,
-                        &["/grant", &format!("*{SYSTEM_SID}:(M)")],
-                        format!("Ensure SYSTEM modify on {path}"),
+                SystemDirKind::Root | SystemDirKind::ProgramData => {
+                    push_dacl_arg(
+                        &mut dacl_args,
+                        "/grant",
+                        format!("*{SYSTEM_SID}:(OI)(CI)(F)"),
                     );
-                    push_cmd(
-                        &mut cmds,
-                        &path,
-                        &["/grant", &format!("*{SYSTEM_SID}:(OI)(CI)(IO)(F)")],
-                        format!("Ensure SYSTEM inherit-only full control on {path}"),
+                }
+                SystemDirKind::ProtectedSystemDir => {
+                    push_dacl_arg(&mut dacl_args, "/grant", format!("*{SYSTEM_SID}:(M)"));
+                    push_dacl_arg(
+                        &mut dacl_args,
+                        "/grant",
+                        format!("*{SYSTEM_SID}:(OI)(CI)(IO)(F)"),
                     );
                 }
             }
+            dacl_steps.push(format!("ensure SYSTEM access on {path}"));
         }
         if finding.missing_admins {
             match target.kind {
-                SystemDirKind::Root | SystemDirKind::ProgramData => push_cmd(
-                    &mut cmds,
-                    &path,
-                    &["/grant", &format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)")],
-                    format!("Ensure Administrators full control on {path}"),
-                ),
-                SystemDirKind::ProtectedSystemDir => {
-                    push_cmd(
-                        &mut cmds,
-                        &path,
-                        &["/grant", &format!("*{ADMINISTRATORS_SID}:(M)")],
-                        format!("Ensure Administrators modify on {path}"),
+                SystemDirKind::Root | SystemDirKind::ProgramData => {
+                    push_dacl_arg(
+                        &mut dacl_args,
+                        "/grant",
+                        format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)"),
                     );
-                    push_cmd(
-                        &mut cmds,
-                        &path,
-                        &["/grant", &format!("*{ADMINISTRATORS_SID}:(OI)(CI)(IO)(F)")],
-                        format!("Ensure Administrators inherit-only full control on {path}"),
+                }
+                SystemDirKind::ProtectedSystemDir => {
+                    push_dacl_arg(
+                        &mut dacl_args,
+                        "/grant",
+                        format!("*{ADMINISTRATORS_SID}:(M)"),
+                    );
+                    push_dacl_arg(
+                        &mut dacl_args,
+                        "/grant",
+                        format!("*{ADMINISTRATORS_SID}:(OI)(CI)(IO)(F)"),
                     );
                 }
             }
+            dacl_steps.push(format!("ensure Administrators access on {path}"));
         }
 
         for offending in &finding.offending_accounts {
@@ -567,124 +524,102 @@ pub fn build_repair_commands(
                 ));
             }
             let display = &offending.account.name;
+            // Always strip every existing explicit allow ACE for this SID first
+            // regardless of inheritance flags before adding standard grants.
+            push_dacl_arg(&mut dacl_args, "/remove:g", sid_arg(sid));
             match sid {
                 USERS_SID => match target.kind {
                     SystemDirKind::Root => {
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant:r", &format!("*{USERS_SID}:(OI)(CI)(RX)")],
-                            format!("Reset {display} on {path} to standard Read & Execute"),
+                        push_dacl_arg(
+                            &mut dacl_args,
+                            "/grant",
+                            format!("*{USERS_SID}:(OI)(CI)(RX)"),
                         );
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant", &format!("*{USERS_SID}:(CI)(AD)")],
-                            format!("Keep standard create-folder access for {display} on {path}"),
-                        );
+                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{USERS_SID}:(CI)(AD)"));
+                        dacl_steps
+                            .push(format!("reset {display} to Read & Execute + create-folder"));
                     }
                     SystemDirKind::ProgramData => {
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant:r", &format!("*{USERS_SID}:(OI)(CI)(RX)")],
-                            format!("Reset {display} on {path} to standard Read & Execute"),
+                        push_dacl_arg(
+                            &mut dacl_args,
+                            "/grant",
+                            format!("*{USERS_SID}:(OI)(CI)(RX)"),
                         );
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant", &format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)")],
-                            format!(
-                                "Keep standard ProgramData append access for {display} on {path}"
-                            ),
+                        push_dacl_arg(
+                            &mut dacl_args,
+                            "/grant",
+                            format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)"),
                         );
+                        dacl_steps.push(format!(
+                            "reset {display} to standard ProgramData append access"
+                        ));
                     }
                     SystemDirKind::ProtectedSystemDir => {
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant:r", &format!("*{USERS_SID}:(RX)")],
-                            format!("Reset {display} on {path} to Read & Execute"),
+                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{USERS_SID}:(RX)"));
+                        push_dacl_arg(
+                            &mut dacl_args,
+                            "/grant",
+                            format!("*{USERS_SID}:(OI)(CI)(IO)(GR,GE)"),
                         );
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant", &format!("*{USERS_SID}:(OI)(CI)(IO)(GR,GE)")],
-                            format!("Set inherit-only Read & Execute for {display} on {path}"),
-                        );
+                        dacl_steps.push(format!("reset {display} to Read & Execute"));
                     }
                 },
                 AUTHENTICATED_USERS_SID => match target.kind {
                     SystemDirKind::Root => {
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &[
-                                "/grant:r",
-                                &format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
-                            ],
-                            format!("Reset {display} on {path} to standard inherit-only Modify"),
+                        push_dacl_arg(
+                            &mut dacl_args,
+                            "/grant",
+                            format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
                         );
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant", &format!("*{AUTHENTICATED_USERS_SID}:(AD)")],
-                            format!("Keep standard create-folder access for {display} on {path}"),
+                        push_dacl_arg(
+                            &mut dacl_args,
+                            "/grant",
+                            format!("*{AUTHENTICATED_USERS_SID}:(AD)"),
                         );
+                        dacl_steps.push(format!(
+                            "reset {display} to inherit-only Modify + create-folder"
+                        ));
                     }
                     SystemDirKind::ProgramData | SystemDirKind::ProtectedSystemDir => {
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/remove:g", &sid_arg(sid)],
-                            format!("Remove explicit write grant for {display} on {path}"),
-                        );
+                        dacl_steps.push(format!("remove explicit grant for {display}"));
                     }
                 },
                 ALL_APP_PACKAGES_SID | ALL_RESTRICTED_APP_PACKAGES_SID => match target.kind {
                     SystemDirKind::ProtectedSystemDir => {
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant:r", &format!("*{sid}:(RX)")],
-                            format!("Reset {display} on {path} to Read & Execute"),
+                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{sid}:(RX)"));
+                        push_dacl_arg(
+                            &mut dacl_args,
+                            "/grant",
+                            format!("*{sid}:(OI)(CI)(IO)(GR,GE)"),
                         );
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant", &format!("*{sid}:(OI)(CI)(IO)(GR,GE)")],
-                            format!("Set inherit-only Read & Execute for {display} on {path}"),
-                        );
+                        dacl_steps.push(format!("reset {display} to Read & Execute"));
                     }
                     SystemDirKind::Root | SystemDirKind::ProgramData => {
-                        push_cmd(
-                            &mut cmds,
-                            &path,
-                            &["/grant:r", &format!("*{sid}:(RX)")],
-                            format!("Downgrade {display} on {path} to Read & Execute"),
-                        );
+                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{sid}:(RX)"));
+                        dacl_steps.push(format!("downgrade {display} to Read & Execute"));
                     }
                 },
                 _ if sid.starts_with(CAPABILITY_SID_PREFIX) => {
-                    push_cmd(
-                        &mut cmds,
-                        &path,
-                        &["/grant:r", &format!("*{sid}:(RX)")],
-                        format!(
-                            "Downgrade Windows capability SID {display} on {path} to Read & Execute"
-                        ),
-                    );
+                    push_dacl_arg(&mut dacl_args, "/grant", format!("*{sid}:(RX)"));
+                    dacl_steps.push(format!(
+                        "downgrade capability SID {display} to Read & Execute"
+                    ));
                 }
                 _ => {
-                    push_cmd(
-                        &mut cmds,
-                        &path,
-                        &["/remove:g", &sid_arg(sid)],
-                        format!("Remove non-admin allow ACE for {display} on {path}"),
-                    );
+                    dacl_steps.push(format!("remove non-admin allow ACE for {display}"));
                 }
             }
         }
+    }
+
+    if !dacl_args.is_empty() {
+        let mut full = Vec::with_capacity(dacl_args.len() + 1);
+        full.push(path.clone());
+        full.extend(dacl_args);
+        cmds.push(IcaclsCommand {
+            args: full,
+            summary: format!("Update DACL on {path}: {}", dacl_steps.join("; ")),
+        });
     }
 
     if finding.untrusted_owner.is_some() {
@@ -923,8 +858,10 @@ pub(crate) async fn fix(
 
     for cmd in &commands {
         let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        // SetNamedSecurityInfoW propagates inherited (OI)(CI) changes to
+        // inheriting subtrees on C:\, so allow ample time on large drives.
         let out = runner
-            .run("icacls.exe", &arg_refs, Duration::from_secs(20))
+            .run("icacls.exe", &arg_refs, Duration::from_secs(180))
             .await
             .map_err(|e| {
                 format!(
@@ -1338,29 +1275,43 @@ mod tests {
             );
             assert_eq!(cmd.args[0], r"C:\");
         }
+        // All DACL edits are batched into one icacls call, followed by /setowner.
+        assert_eq!(
+            cmds.len(),
+            2,
+            "expected 1 DACL call + 1 /setowner call: {cmds:?}"
+        );
+        let dacl = &cmds[0].args;
+        // Every downgraded SID must be stripped with /remove:g before /grant
+        // so explicit ACEs with different inheritance flags (like (OI)(CI)(F))
+        // are removed cleanly.
+        for (sid, expected_grant) in [
+            (WIN11_CAP_SID, format!("*{WIN11_CAP_SID}:(RX)")),
+            (USERS_SID, format!("*{USERS_SID}:(OI)(CI)(RX)")),
+            (
+                AUTHENTICATED_USERS_SID,
+                format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
+            ),
+        ] {
+            let remove_pos = dacl
+                .windows(2)
+                .position(|w| w[0] == "/remove:g" && w[1] == format!("*{sid}"))
+                .unwrap_or_else(|| panic!("missing /remove:g *{sid} in {dacl:?}"));
+            let grant_pos = dacl
+                .windows(2)
+                .position(|w| w[0] == "/grant" && w[1] == expected_grant)
+                .unwrap_or_else(|| panic!("missing /grant {expected_grant} in {dacl:?}"));
+            assert!(
+                remove_pos < grant_pos,
+                "/remove:g must precede /grant for {sid}: {dacl:?}"
+            );
+        }
         // Ownership transfer MUST be the final command.
         let last = cmds.last().unwrap();
         assert_eq!(
             last.args,
             vec![r"C:\", "/setowner", &format!("*{TRUSTED_INSTALLER_SID}")]
         );
-        // Capability SID is downgraded to (RX), not removed.
-        assert!(
-            cmds.iter()
-                .any(|c| { c.args == vec![r"C:\", "/grant:r", &format!("*{WIN11_CAP_SID}:(RX)")] })
-        );
-        // Users and Authenticated Users are reset to Windows defaults.
-        assert!(cmds.iter().any(|c| {
-            c.args == vec![r"C:\", "/grant:r", &format!("*{USERS_SID}:(OI)(CI)(RX)")]
-        }));
-        assert!(cmds.iter().any(|c| {
-            c.args
-                == vec![
-                    r"C:\",
-                    "/grant:r",
-                    &format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
-                ]
-        }));
     }
 
     #[test]
@@ -1382,14 +1333,15 @@ mod tests {
 
         let cmds = build_repair_commands(&target, &finding).unwrap();
         assert_eq!(cmds[0].args, vec![r"C:\Program Files", "/inheritance:d"]);
-        assert!(cmds.iter().any(|c| {
-            c.args
-                == vec![
-                    r"C:\Program Files",
-                    "/grant:r",
-                    &format!("*{USERS_SID}:(RX)"),
-                ]
-        }));
+        let dacl = &cmds[1].args;
+        assert!(
+            dacl.windows(2)
+                .any(|w| w[0] == "/remove:g" && w[1] == format!("*{USERS_SID}"))
+        );
+        assert!(
+            dacl.windows(2)
+                .any(|w| w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(RX)"))
+        );
     }
 
     #[test]
@@ -1410,14 +1362,11 @@ mod tests {
 
         let finding = evaluate_dir_security(&target, &sec).unwrap().unwrap();
         let cmds = build_repair_commands(&target, &finding).unwrap();
-        assert!(cmds.iter().any(|c| {
-            c.args
-                == vec![
-                    r"C:\ProgramData",
-                    "/grant",
-                    &format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)"),
-                ]
-        }));
+        assert!(
+            cmds[0].args.windows(2).any(|w| {
+                w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)")
+            })
+        );
         assert_eq!(
             cmds.last().unwrap().args,
             vec![r"C:\ProgramData", "/setowner", &format!("*{SYSTEM_SID}")]
@@ -1560,18 +1509,14 @@ mod tests {
         assert!(finding.null_dacl);
         let cmds = build_repair_commands(&target, &finding).unwrap();
         assert_eq!(cmds[0].args, vec![r"C:\Windows", "/inheritance:d"]);
-        assert!(cmds.iter().any(|c| {
-            c.args
-                == vec![
-                    r"C:\Windows",
-                    "/grant",
-                    &format!("*{TRUSTED_INSTALLER_SID}:(F)"),
-                ]
-        }));
+        let dacl = &cmds[1].args;
         assert!(
-            cmds.iter().any(|c| {
-                c.args == vec![r"C:\Windows", "/grant", &format!("*{USERS_SID}:(RX)")]
-            })
+            dacl.windows(2)
+                .any(|w| { w[0] == "/grant" && w[1] == format!("*{TRUSTED_INSTALLER_SID}:(F)") })
+        );
+        assert!(
+            dacl.windows(2)
+                .any(|w| w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(RX)"))
         );
     }
 
