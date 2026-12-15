@@ -40,8 +40,9 @@ permissions:
   contents: read
 
 jobs:
-  # Whether the pull request carries the `documentation` label, asked of
-  # GitHub when the run starts. The jobs below wait for the answer.
+  # Whether the pull request carries a CI-skipping label (`documentation` or
+  # `release`), asked of GitHub when the run starts. The jobs below wait for
+  # the answer.
   #
   # They read `github.event.pull_request.labels` before, which is the pull
   # request as it was when the event was raised. `gh pr create --label` opens
@@ -51,13 +52,13 @@ jobs:
   #
   # A question that fails leaves the output empty, and the jobs below run.
   labels:
-    name: Documentation Label
+    name: Skip-CI Label
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
     outputs:
-      documentation: ${{ steps.ask.outputs.documentation }}
+      skip: ${{ steps.ask.outputs.skip }}
     steps:
       - name: Ask GitHub for the labels
         id: ask
@@ -79,13 +80,14 @@ jobs:
           done
           echo "Labels of #$PR: ${labels:-none}"
           case ",$labels," in
-            *,documentation,*) echo "documentation=true" >> "$GITHUB_OUTPUT" ;;
+            *,documentation,*|*,release,*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
           esac
 
-  # A pull request labelled `documentation` builds and tests nothing: the jobs
-  # below are skipped, and a skipped job satisfies a required check, the way
-  # the release build's push-only condition always has. labels.yml fails that
-  # label on a pull request that changes anything but documentation.
+  # A pull request labelled `documentation` or `release` builds and tests
+  # nothing: the jobs below are skipped, and a skipped job satisfies a required
+  # check, the way the release build's push-only condition always has.
+  # labels.yml enforces both labels (docs-only for `documentation`, exact
+  # scripts/set-version.ps1 bump for `release`).
   #
   # `!cancelled()` lets them run when the job above failed: without a status
   # function a job is skipped as soon as one it needs did not succeed, and a
@@ -100,7 +102,7 @@ jobs:
     name: Lints & Test Suite
     runs-on: windows-latest
     needs: labels
-    if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
+    if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -143,7 +145,7 @@ jobs:
     name: Smoke-test a real scan
     runs-on: windows-latest
     needs: labels
-    if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
+    if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -199,7 +201,7 @@ jobs:
     name: Minimum Supported Rust Version
     runs-on: windows-latest
     needs: labels
-    if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
+    if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -241,7 +243,7 @@ jobs:
     name: Dependency Audit
     runs-on: ubuntu-latest
     needs: labels
-    if: ${{ !cancelled() && needs.labels.outputs.documentation != 'true' }}
+    if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 

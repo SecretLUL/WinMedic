@@ -2,10 +2,11 @@ name: Labels
 
 # Every pull request carries one of the labels CONTRIBUTING.md lists.
 #
-# `documentation` also switches off the build and the tests in ci.yml, so this
-# is where that label is held to its word: a pull request that carries it may
-# change nothing but documentation. Without this check the label alone would
-# be enough to merge code nothing had built.
+# `documentation` and `release` also switch off the build and the tests in
+# ci.yml, so this is where those labels are held to their word: `documentation`
+# may change nothing but documentation, and `release` may only carry the exact
+# version bump produced by scripts/set-version.ps1. Without these checks the
+# label alone would be enough to merge code nothing had built.
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled]
@@ -24,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check the label
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -37,7 +39,7 @@ jobs:
           LABELS=$(gh api "repos/$REPO/pulls/$PR" --jq '[.labels[].name]')
           echo "Labels of #$PR: $LABELS"
 
-          allowed='["bug","enhancement","documentation","github_actions","dependencies","maintenance"]'
+          allowed='["bug","enhancement","documentation","github_actions","dependencies","maintenance","release"]'
           if ! jq -e --argjson allowed "$allowed" 'any(.[]; . as $label | $allowed | index($label))' <<<"$LABELS" >/dev/null; then
             echo "::error::Label this pull request with one of: $(jq -r 'join(", ")' <<<"$allowed"). CONTRIBUTING.md says which fits."
             exit 1
@@ -56,3 +58,55 @@ jobs:
               exit 1
             fi
           fi
+
+          if jq -e 'index("release")' <<<"$LABELS" >/dev/null; then
+            other=$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+              --jq '.[] | .filename, (.previous_filename // empty)' \
+              | grep -Ev '^(Cargo\.toml|Cargo\.lock|\.github/ISSUE_TEMPLATE/bug_report\.yml)$' || true)
+            if [ -n "$other" ]; then
+              echo "::error::The release label skips the build and the tests, but this pull request touches files outside the version sites (Cargo.toml, Cargo.lock, .github/ISSUE_TEMPLATE/bug_report.yml)."
+              echo "$other"
+              exit 1
+            fi
+            echo "check_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout base to verify release bump
+        if: steps.check.outputs.check_release == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+
+      - name: Verify PR only applies scripts/set-version.ps1
+        if: steps.check.outputs.check_release == 'true'
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git fetch origin "refs/pull/$PR/head"
+          head_sha=$(git rev-parse FETCH_HEAD)
+          merge_base=$(git merge-base HEAD "$head_sha")
+
+          version=$(git show "$head_sha:Cargo.toml" \
+            | tr -d '\r' \
+            | sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p' \
+            | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read package version from Cargo.toml on the PR head."
+            exit 1
+          fi
+
+          # Re-run the trusted set-version.ps1 from the merge-base (already on
+          # main) and assert that the resulting tree matches the PR head byte
+          # for byte. This blocks smuggling dependency or config edits into
+          # Cargo.toml / Cargo.lock under the `release` label.
+          git checkout --detach "$merge_base"
+          pwsh -NoProfile -File ./scripts/set-version.ps1 "$version"
+          if ! git diff --quiet "$head_sha"; then
+            echo "::error::The release label skips the build and the tests, so this pull request may only contain the exact version bump produced by scripts/set-version.ps1 ($version)."
+            git diff "$head_sha"
+            exit 1
+          fi
+          echo "Verified PR #$PR is an exact version bump to $version."
