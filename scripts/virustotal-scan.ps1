@@ -61,13 +61,71 @@ $name = [System.IO.Path]::GetFileName($Path)
 $sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
 $report = "https://www.virustotal.com/gui/file/$sha256/detection"
 
+function Send-VirusTotalFile {
+    param(
+        [Parameter(Mandatory)] [string] $Uri,
+        [Parameter(Mandatory)] [System.IO.FileInfo] $File,
+        [Parameter(Mandatory)] [string] $FileName,
+        [Parameter(Mandatory)] [string] $ApiKey
+    )
+
+    # PowerShell's Invoke-RestMethod -Form calls MultipartFormDataContent.Add(content, name, fileName),
+    # which emits a quoted boundary and an RFC 5987 `filename*=utf-8''...` parameter.
+    # VirusTotal's /files/upload_url endpoint (App Engine /_ah/upload/) rejects that with
+    # HTTP 400 "Malformed multipart body." Build RFC 7578 headers explicitly without `filename*`
+    # or boundary quotes so both /files and /files/upload_url accept the upload.
+    $boundary = [guid]::NewGuid().ToString('N')
+    $safeName = $FileName -replace '[\\"\r\n]', '_'
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [TimeSpan]::FromMinutes(10)
+    $multipart = [System.Net.Http.MultipartFormDataContent]::new($boundary)
+    $stream = $null
+    $fileContent = $null
+    $request = $null
+    $response = $null
+    try {
+        $multipart.Headers.ContentType.Parameters.Clear()
+        $multipart.Headers.ContentType.Parameters.Add(
+            [System.Net.Http.Headers.NameValueHeaderValue]::new('boundary', $boundary)
+        )
+
+        $stream = [System.IO.File]::OpenRead($File.FullName)
+        $fileContent = [System.Net.Http.StreamContent]::new($stream)
+        $disposition = [System.Net.Http.Headers.ContentDispositionHeaderValue]::new('form-data')
+        $disposition.Name = '"file"'
+        $disposition.FileName = "`"$safeName`""
+        $fileContent.Headers.ContentDisposition = $disposition
+        $fileContent.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::new('application/octet-stream')
+        $multipart.Add($fileContent)
+
+        $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $Uri)
+        $request.Headers.Add('x-apikey', $ApiKey)
+        $request.Headers.Accept.Add([System.Net.Http.Headers.MediaTypeWithQualityHeaderValue]::new('application/json'))
+        $request.Content = $multipart
+
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        if (-not $response.IsSuccessStatusCode) {
+            throw "VirusTotal upload failed ($([int]$response.StatusCode) $($response.ReasonPhrase)): $body"
+        }
+        return $body | ConvertFrom-Json
+    } finally {
+        if ($response) { $response.Dispose() }
+        if ($request) { $request.Dispose() }
+        if ($fileContent) { $fileContent.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        $multipart.Dispose()
+        $client.Dispose()
+    }
+}
+
 $file = Get-Item -LiteralPath $Path
 $uploadUri = if ($file.Length -gt 31MB) {
     (Invoke-RestMethod -Method Get -Uri "$ApiBase/files/upload_url" -Headers $headers).data
 } else {
     "$ApiBase/files"
 }
-$upload = Invoke-RestMethod -Method Post -Uri $uploadUri -Headers $headers -Form @{ file = $file }
+$upload = Send-VirusTotalFile -Uri $uploadUri -File $file -FileName $name -ApiKey $ApiKey
 $id = $upload.data.id
 Write-Host "Uploaded $name ($sha256), analysis $id"
 
