@@ -202,14 +202,62 @@ fn pin_existing_dir(dir: &Path) -> std::io::Result<(File, PathBuf)> {
     }
 }
 
+/// Keeps one or more verified directory handles open without
+/// `FILE_SHARE_DELETE` so neither the target directory nor its ancestors can
+/// be renamed or swapped for a junction while an operation is in flight.
+#[derive(Debug)]
+pub(crate) enum PinnedDir {
+    /// Handle kept alive for its RAII drop semantics (blocks concurrent renames).
+    #[allow(dead_code)]
+    Single(File),
+    /// Gatekeeper-pinned `%ProgramData%\WinMedic` handle(s).
+    #[allow(dead_code)]
+    App(crate::utils::acl::PinnedAppDir),
+}
+
 /// Pin `dir` open without `FILE_SHARE_DELETE` (preventing any unprivileged
 /// process from renaming or swapping `dir` or its ancestors into a junction)
 /// and verify its `GetFinalPathNameByHandleW` matches `dir` directly.
 ///
+/// Whenever `dir` lies in WinMedic's real `%ProgramData%\WinMedic` tree, this
+/// automatically routes through the central admin-only gatekeeper
+/// ([`crate::utils::acl::open_app_dir_at`]), enforcing protected admin-only
+/// creation ACLs and verifying Owner + DACL on already-existing directories.
+///
 /// When `create` is true, missing directories along `dir` are created one
 /// component at a time while pinning each existing parent directory before
 /// creating its child.
-pub(crate) fn open_pinned_dir(dir: &Path, create: bool) -> std::io::Result<(File, PathBuf)> {
+pub(crate) fn open_pinned_dir(dir: &Path, create: bool) -> std::io::Result<(PinnedDir, PathBuf)> {
+    match crate::utils::known_folders::classify_app_dir(dir) {
+        crate::utils::known_folders::AppDirMatch::Root(root) => {
+            let pinned = crate::utils::acl::open_app_dir_at(
+                &root,
+                None,
+                crate::utils::acl::DirAccess::AdminOnly,
+                create,
+                true,
+            )?;
+            let canonical = pinned.path().to_path_buf();
+            return Ok((PinnedDir::App(pinned), canonical));
+        }
+        crate::utils::known_folders::AppDirMatch::Subdir { root, sub, access } => {
+            let pinned =
+                crate::utils::acl::open_app_dir_at(&root, Some(&sub), access, create, true)?;
+            let canonical = pinned.path().to_path_buf();
+            return Ok((PinnedDir::App(pinned), canonical));
+        }
+        crate::utils::known_folders::AppDirMatch::NestedDisallowed => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to open unexpected nested path inside WinMedic data dir: {}",
+                    dir.display()
+                ),
+            ));
+        }
+        crate::utils::known_folders::AppDirMatch::Outside => {}
+    }
+
     if !reached_without_link(dir) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -217,7 +265,8 @@ pub(crate) fn open_pinned_dir(dir: &Path, create: bool) -> std::io::Result<(File
         ));
     }
     if !create {
-        return pin_existing_dir(dir);
+        let (handle, canonical) = pin_existing_dir(dir)?;
+        return Ok((PinnedDir::Single(handle), canonical));
     }
 
     let ancestors: Vec<&Path> = dir
@@ -270,10 +319,11 @@ pub(crate) fn open_pinned_dir(dir: &Path, create: bool) -> std::io::Result<(File
         }
     }
 
-    if let Some(result) = final_pinned {
-        return Ok(result);
+    if let Some((handle, canonical)) = final_pinned {
+        return Ok((PinnedDir::Single(handle), canonical));
     }
-    pin_existing_dir(dir)
+    let (handle, canonical) = pin_existing_dir(dir)?;
+    Ok((PinnedDir::Single(handle), canonical))
 }
 
 /// Open `canonical_dir.join(name)` without following reparse points and verify
@@ -491,6 +541,94 @@ fn rename_open_handle(file: &File, target: &Path) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+/// Rename an already-open file handle (opened with `DELETE` access) to `target`
+/// WITHOUT replacing an existing file or link at `target`
+/// (`ReplaceIfExists = 0`). Returns `ErrorKind::AlreadyExists` if `target`
+/// already exists.
+#[cfg(windows)]
+pub(crate) fn rename_open_handle_no_replace(file: &File, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, SetFileInformationByHandle,
+    };
+
+    let wide_name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    if wide_name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rename target path is empty",
+        ));
+    }
+    let name_bytes = wide_name
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "rename target path is too long",
+            )
+        })?;
+
+    let header_len = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = header_len + (wide_name.len() + 1) * std::mem::size_of::<u16>();
+    let total_u64s = total_bytes.div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; total_u64s];
+    let info_ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: 0 };
+        (*info_ptr).RootDirectory = std::ptr::null_mut();
+        (*info_ptr).FileNameLength = name_bytes;
+        let dst = std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide_name.as_ptr(), dst, wide_name.len());
+        *dst.add(wide_name.len()) = 0;
+    }
+
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            buf.as_ptr().cast(),
+            total_bytes as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Read a UTF-8 text file without following symlinks or directory junctions
+/// anywhere along `path`, rejecting files larger than `max_bytes`.
+///
+/// Automatically routes `%ProgramData%\WinMedic` paths through the central
+/// admin-only gatekeeper via [`open_no_follow`].
+pub fn read_to_string_bounded_no_follow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let file = open_no_follow(path, &mut opts)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the {} byte limit", path.display(), max_bytes),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the {} byte limit", path.display(), max_bytes),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Open `path` using `opts` without following a symlink or directory junction
@@ -1105,5 +1243,47 @@ mod tests {
             1,
             "cancelled measure_dirs must stop before starting subsequent directories"
         );
+    }
+
+    #[test]
+    fn read_to_string_bounded_no_follow_enforces_size_limit_and_rejects_junctions() {
+        let root =
+            std::env::temp_dir().join(format!("winmedic_fs_stats_bounded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data");
+        create_dir_all(&dir).unwrap();
+
+        let small = dir.join("small.json");
+        std::fs::write(&small, r#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            read_to_string_bounded_no_follow(&small, 64).unwrap(),
+            r#"{"ok":true}"#
+        );
+
+        let large = dir.join("large.json");
+        std::fs::write(&large, "x".repeat(128)).unwrap();
+        let err = read_to_string_bounded_no_follow(&large, 64).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            read_to_string_bounded_no_follow(&missing, 64)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        #[cfg(windows)]
+        {
+            let link = root.join("link");
+            junction(&link, &dir);
+            let junc_err = read_to_string_bounded_no_follow(&link.join("small.json"), 64)
+                .expect_err("junction parent must be rejected");
+            assert_eq!(junc_err.kind(), std::io::ErrorKind::PermissionDenied);
+            std::fs::remove_dir(&link).unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

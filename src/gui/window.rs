@@ -21,8 +21,11 @@ use std::path::{Path, PathBuf};
 pub const MIN_SIZE: (f32, f32) = (960.0, 640.0);
 
 /// File name of the persisted Advanced-Mode window geometry inside WinMedic's
-/// configuration folder (`%APPDATA%\WinMedic\window_geometry.json`).
+/// configuration folder (`%ProgramData%\WinMedic\window_geometry.json`).
 pub const GEOMETRY_FILE_NAME: &str = "window_geometry.json";
+
+/// Maximum accepted `window_geometry.json` file size (64 KiB).
+pub const MAX_GEOMETRY_BYTES: u64 = 64 * 1024;
 
 /// Non-client frame & native Windows title bar allowance around the client
 /// area, in logical pixels (work area already excludes the taskbar).
@@ -111,10 +114,13 @@ impl PersistedGeometry {
         sane_dim(self.width, MIN_SIZE.0) && sane_dim(self.height, MIN_SIZE.1) && sane_pos
     }
 
-    /// Load and validate geometry from `path`. Missing, unreadable, corrupt,
-    /// or out-of-range files return `None` cleanly.
+    /// Load and validate geometry from `path`. Missing, unreadable,
+    /// symlinked/junctioned, oversized, corrupt, or out-of-range files return
+    /// `None` cleanly.
     pub fn load_from(path: &Path) -> Option<Self> {
-        let raw = std::fs::read_to_string(path).ok()?;
+        let raw =
+            crate::utils::fs_stats::read_to_string_bounded_no_follow(path, MAX_GEOMETRY_BYTES)
+                .ok()?;
         let parsed: Self =
             serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).ok()?;
         parsed.is_valid().then_some(parsed)
@@ -199,17 +205,12 @@ impl PersistedGeometry {
 }
 
 /// Standard on-disk path for persisted window geometry
-/// (`%APPDATA%\WinMedic\window_geometry.json`).
+/// (`%ProgramData%\WinMedic\window_geometry.json`).
 pub fn geometry_path() -> PathBuf {
     AppConfig::config_path()
         .parent()
         .map(|dir| dir.join(GEOMETRY_FILE_NAME))
-        .unwrap_or_else(|| {
-            dirs::config_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("WinMedic")
-                .join(GEOMETRY_FILE_NAME)
-        })
+        .unwrap_or_else(|| crate::utils::known_folders::app_data_dir().join(GEOMETRY_FILE_NAME))
 }
 
 /// Live window geometry snapshot used by [`WindowLock`].
@@ -1484,5 +1485,50 @@ mod tests {
             expected.y.unwrap()
         ))));
         assert!(cmds.contains(&WindowCommand::Maximized(true)));
+    }
+
+    #[test]
+    fn geometry_path_lives_under_program_data_and_load_rejects_oversized_and_junctions() {
+        assert_eq!(
+            geometry_path(),
+            crate::utils::known_folders::app_data_dir().join(GEOMETRY_FILE_NAME)
+        );
+
+        let dir = TempDir::new("geom_bounds");
+        let real = dir.path.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+
+        let huge = real.join("huge.json");
+        std::fs::write(&huge, vec![b' '; (MAX_GEOMETRY_BYTES as usize) + 64]).unwrap();
+        assert_eq!(PersistedGeometry::load_from(&huge), None);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let good = real.join(GEOMETRY_FILE_NAME);
+            PersistedGeometry {
+                width: 1280.0,
+                height: 800.0,
+                x: Some(100),
+                y: Some(100),
+                maximized: false,
+            }
+            .save_to(&good)
+            .unwrap();
+            let link = dir.path.join("link");
+            let made = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            assert_eq!(
+                PersistedGeometry::load_from(&link.join(GEOMETRY_FILE_NAME)),
+                None
+            );
+            let _ = std::fs::remove_dir(&link);
+        }
     }
 }

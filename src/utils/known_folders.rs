@@ -6,6 +6,7 @@
 //! (`SHGetKnownFolderPath`) directly and validate temporary directories
 //! before elevated cleanup or file writes touch them.
 
+use crate::utils::acl::{self, DirAccess, PinnedAppDir};
 use crate::utils::fs_stats;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +75,141 @@ pub fn program_data() -> Option<PathBuf> {
     {
         Some(PathBuf::from(r"C:\ProgramData"))
     }
+}
+
+/// WinMedic's central runtime data folder: `%ProgramData%\WinMedic`.
+///
+/// Resolved directly via `FOLDERID_ProgramData` (`SHGetKnownFolderPath`) so an
+/// unelevated process cannot redirect WinMedic through `%ProgramData%` or
+/// `%APPDATA%`. Computing this path touches nothing on disk; callers create or
+/// verify the directory through the central gatekeeper ([`open_app_dir`],
+/// [`open_app_tmp_dir`], [`open_app_logs_dir`], [`open_app_reports_dir`], or
+/// `fs_stats::open_pinned_dir`).
+pub fn app_data_dir() -> PathBuf {
+    program_data()
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("WinMedic")
+}
+
+/// WinMedic's log folder: `%ProgramData%\WinMedic\logs`.
+pub fn app_logs_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
+/// WinMedic's exported reports folder: `%ProgramData%\WinMedic\reports`.
+pub fn app_reports_dir() -> PathBuf {
+    app_data_dir().join("reports")
+}
+
+/// WinMedic's private elevated scratch folder: `%ProgramData%\WinMedic\tmp`.
+pub fn app_tmp_dir() -> PathBuf {
+    app_data_dir().join("tmp")
+}
+
+/// Classification of a directory path relative to WinMedic's real
+/// `%ProgramData%\WinMedic` root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AppDirMatch {
+    /// Outside `%ProgramData%\WinMedic` (e.g. a temp directory in tests).
+    Outside,
+    /// `%ProgramData%\WinMedic` itself.
+    Root(PathBuf),
+    /// An immediate subdirectory of `%ProgramData%\WinMedic` (e.g. `logs`,
+    /// `reports`, `tmp`, `backups`, `staging`) with its required creation ACL.
+    Subdir {
+        root: PathBuf,
+        sub: String,
+        access: DirAccess,
+    },
+    /// Nested deeper than one level beneath `%ProgramData%\WinMedic` — not a
+    /// supported WinMedic data directory layout.
+    NestedDisallowed,
+}
+
+/// Classify `dir` relative to the real `%ProgramData%\WinMedic` root without
+/// following reparse points.
+pub(crate) fn classify_app_dir(dir: &Path) -> AppDirMatch {
+    classify_app_dir_against(dir, &app_data_dir())
+}
+
+fn classify_app_dir_against(dir: &Path, app_root: &Path) -> AppDirMatch {
+    let norm_root = normalize_for_compare(app_root);
+    let norm_dir = normalize_for_compare(dir);
+    if norm_dir == norm_root {
+        return AppDirMatch::Root(app_root.to_path_buf());
+    }
+    let Some(rest) = norm_dir
+        .strip_prefix(&norm_root)
+        .and_then(|s| s.strip_prefix('\\'))
+    else {
+        return AppDirMatch::Outside;
+    };
+    if rest.is_empty() {
+        return AppDirMatch::Root(app_root.to_path_buf());
+    }
+    if rest.contains('\\') {
+        return AppDirMatch::NestedDisallowed;
+    }
+    // Preserve the caller's original leaf casing when creating the subdir.
+    let sub = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rest)
+        .to_string();
+    let access = if sub.eq_ignore_ascii_case("logs") || sub.eq_ignore_ascii_case("reports") {
+        DirAccess::AdminWriteUsersRead
+    } else {
+        DirAccess::AdminOnly
+    };
+    AppDirMatch::Subdir {
+        root: app_root.to_path_buf(),
+        sub,
+        access,
+    }
+}
+
+/// Open (and optionally create) `%ProgramData%\WinMedic` through the central
+/// admin-only gatekeeper.
+pub fn open_app_dir(create: bool) -> std::io::Result<PinnedAppDir> {
+    acl::open_app_dir_at(&app_data_dir(), None, DirAccess::AdminOnly, create, true)
+}
+
+/// Open (creating if needed) `%ProgramData%\WinMedic\tmp` through the central
+/// admin-only gatekeeper (`SYSTEM` + `Administrators` Full Control only).
+pub fn open_app_tmp_dir() -> std::io::Result<PinnedAppDir> {
+    acl::open_app_dir_at(
+        &app_data_dir(),
+        Some("tmp"),
+        DirAccess::AdminOnly,
+        true,
+        true,
+    )
+}
+
+/// Open (and optionally create) `%ProgramData%\WinMedic\logs` through the
+/// central gatekeeper (`SYSTEM` + `Administrators` Full Control, `Users`
+/// Read-Only).
+pub fn open_app_logs_dir(create: bool) -> std::io::Result<PinnedAppDir> {
+    acl::open_app_dir_at(
+        &app_data_dir(),
+        Some("logs"),
+        DirAccess::AdminWriteUsersRead,
+        create,
+        true,
+    )
+}
+
+/// Open (and optionally create) `%ProgramData%\WinMedic\reports` through the
+/// central gatekeeper (`SYSTEM` + `Administrators` Full Control, `Users`
+/// Read-Only).
+pub fn open_app_reports_dir(create: bool) -> std::io::Result<PinnedAppDir> {
+    acl::open_app_dir_at(
+        &app_data_dir(),
+        Some("reports"),
+        DirAccess::AdminWriteUsersRead,
+        create,
+        true,
+    )
 }
 
 /// Return the current temporary directory only if it passes safety checks
@@ -278,5 +414,55 @@ mod tests {
     #[test]
     fn validate_temp_dir_accepts_normal_temp_dir() {
         assert!(validated_temp_dir().is_some());
+    }
+
+    #[test]
+    fn app_data_paths_live_under_program_data_and_classify_access_policies() {
+        let root = app_data_dir();
+        assert!(root.ends_with("WinMedic"), "{}", root.display());
+        assert_eq!(app_logs_dir(), root.join("logs"));
+        assert_eq!(app_reports_dir(), root.join("reports"));
+        assert_eq!(app_tmp_dir(), root.join("tmp"));
+
+        let fake_root = Path::new(r"C:\ProgramData\WinMedic");
+        assert_eq!(
+            classify_app_dir_against(Path::new(r"c:\programdata\winmedic\"), fake_root),
+            AppDirMatch::Root(fake_root.to_path_buf())
+        );
+        assert_eq!(
+            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\logs"), fake_root),
+            AppDirMatch::Subdir {
+                root: fake_root.to_path_buf(),
+                sub: "logs".to_string(),
+                access: DirAccess::AdminWriteUsersRead,
+            }
+        );
+        assert_eq!(
+            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\reports"), fake_root),
+            AppDirMatch::Subdir {
+                root: fake_root.to_path_buf(),
+                sub: "reports".to_string(),
+                access: DirAccess::AdminWriteUsersRead,
+            }
+        );
+        assert_eq!(
+            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\tmp"), fake_root),
+            AppDirMatch::Subdir {
+                root: fake_root.to_path_buf(),
+                sub: "tmp".to_string(),
+                access: DirAccess::AdminOnly,
+            }
+        );
+        assert_eq!(
+            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\a\b"), fake_root),
+            AppDirMatch::NestedDisallowed
+        );
+        assert_eq!(
+            classify_app_dir_against(
+                Path::new(r"C:\Users\Bob\AppData\Roaming\WinMedic"),
+                fake_root
+            ),
+            AppDirMatch::Outside
+        );
     }
 }

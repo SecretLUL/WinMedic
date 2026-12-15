@@ -22,7 +22,7 @@ use crate::safety::reg_backup;
 use crate::safety::restore_point::RestorePointService;
 use crate::utils;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::self_remove::is_own_folder;
+use crate::utils::self_remove::remove_own_folder_checked;
 
 use clap::Parser;
 use std::collections::HashMap;
@@ -118,7 +118,7 @@ pub struct CliArgs {
     )]
     pub uninstall: bool,
 
-    /// With --uninstall: also delete %APPDATA%\WinMedic (settings, logs, reports), %ProgramData%\WinMedic and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
+    /// With --uninstall: also delete %ProgramData%\WinMedic (settings, logs, reports, and registry backups) and HKLM\SOFTWARE\WinMedic (the registry backups a rollback needs)
     #[arg(
         long,
         requires = "uninstall",
@@ -213,10 +213,10 @@ pub fn run_uninstall(purge: bool) -> u8 {
 
 /// Testable implementation of `--uninstall` / `--uninstall --purge`.
 ///
-/// Validates every purged folder with [`is_own_folder`] so a missing
-/// `%APPDATA%` fallback (e.g. relative `.\WinMedic`) can never be deleted, and
-/// removes directories directly without gating on `Path::exists()` so dangling
-/// junctions are removed safely as links rather than skipped.
+/// Validates every purged folder with [`remove_own_folder_checked`] so a
+/// non-WinMedic or relative path can never be deleted, ancestor junctions are
+/// rejected, and dangling junctions are removed safely as links rather than
+/// skipped.
 pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
     let data_dir = env.config_path.parent().map(Path::to_path_buf);
     let mut failures = 0;
@@ -243,23 +243,26 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
 
     if purge {
         let shared_dir = env.backup_dir.parent().map(Path::to_path_buf);
+        let mut dirs_to_purge: Vec<PathBuf> = Vec::new();
         for dir in data_dir.into_iter().chain(shared_dir) {
-            if !is_own_folder(&dir) {
-                report(
-                    &format!("Deleted {}", dir.display()),
-                    Err(format!(
-                        "refusing to delete {}: it is not a folder of WinMedic",
-                        dir.display()
-                    )),
-                );
-                continue;
+            let duplicate = dirs_to_purge.iter().any(|existing| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            });
+            if !duplicate {
+                dirs_to_purge.push(dir);
             }
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => println!("[OK]   Deleted {}", dir.display()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    println!("[OK]   Nothing to delete in {}", dir.display());
-                }
-                Err(e) => report(&format!("Deleted {}", dir.display()), Err(e.to_string())),
+        }
+        for dir in dirs_to_purge {
+            let require_admin_acl = matches!(
+                utils::known_folders::classify_app_dir(&dir),
+                utils::known_folders::AppDirMatch::Root(_)
+            );
+            match remove_own_folder_checked(&dir, require_admin_acl) {
+                Ok(true) => println!("[OK]   Deleted {}", dir.display()),
+                Ok(false) => println!("[OK]   Nothing to delete in {}", dir.display()),
+                Err(e) => report(&format!("Deleted {}", dir.display()), Err(e)),
             }
         }
         let anchors = format!(r"HKLM\{}", reg_backup::MACHINE_KEY);
@@ -281,11 +284,21 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
             config.save_to(&env.config_path).map_err(|e| e.to_string()),
         );
         if let Some(dir) = data_dir {
-            println!(
-                "       Settings and logs stay in {}, registry backups in {} (--purge deletes them).",
-                dir.display(),
-                env.backup_dir.display()
-            );
+            if env.backup_dir.parent().is_some_and(|p| {
+                p.to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            }) {
+                println!(
+                    "       Settings, logs, and registry backups stay in {} (--purge deletes them).",
+                    dir.display()
+                );
+            } else {
+                println!(
+                    "       Settings and logs stay in {}, registry backups in {} (--purge deletes them).",
+                    dir.display(),
+                    env.backup_dir.display()
+                );
+            }
         }
     }
 
