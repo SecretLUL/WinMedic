@@ -638,10 +638,17 @@ jobs:
           $commit = (git rev-parse "refs/tags/$($env:TAG)^{commit}").Trim()
 
           $fallbackPushed = $false
-          git @auth push $remote "${commit}:refs/heads/$env:BRANCH"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::warning::Branch protection rejected the push to $env:BRANCH. Falling back to a pull request, which will leave this step red until it is merged."
-            $reasons += "The direct push to $env:BRANCH was rejected."
+          $pushOut = git @auth push $remote "${commit}:refs/heads/$env:BRANCH" 2>&1 | Out-String
+          $pushExit = $LASTEXITCODE
+          if ($pushOut.Trim()) { Write-Host $pushOut.Trim() }
+          if ($pushExit -ne 0) {
+            if ($pushOut -match 'could not read Username|Authentication failed|Invalid username or token|HTTP Basic: Access denied') {
+              Write-Host "::warning::RELEASE_TOKEN authentication failed when pushing to $env:BRANCH (token expired or invalid). Falling back to a pull request, which will leave this step red until it is merged."
+              $reasons += "RELEASE_TOKEN authentication failed when pushing to $env:BRANCH (token expired or invalid)."
+            } else {
+              Write-Host "::warning::Branch protection rejected the push to $env:BRANCH. Falling back to a pull request, which will leave this step red until it is merged."
+              $reasons += "The direct push to $env:BRANCH was rejected."
+            }
 
             git push --force $remote "${commit}:refs/heads/$head"
             if ($LASTEXITCODE -ne 0) {
@@ -649,7 +656,7 @@ jobs:
             } else {
               $fallbackPushed = $true
               $body = "Raises the version to ``$env:TAG`` across Cargo.toml, Cargo.lock and the issue template.`n`nThe release itself already shipped from the tag, which carries this same commit — merging this only stops ``$env:BRANCH`` from claiming an older version."
-              $created = gh pr create --base $env:BRANCH --head $head --title "chore(release): $env:TAG" --body $body 2>&1 | Out-String
+              $created = gh pr create --base $env:BRANCH --head $head --label release --title "chore(release): $env:TAG" --body $body 2>&1 | Out-String
               $createExit = $LASTEXITCODE
               Write-Host $created.Trim()
 
@@ -781,28 +788,11 @@ jobs:
     name: Scan on VirusTotal
     needs: release
     if: ${{ always() && needs.release.outputs.published == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Upload the published binary and wait for the verdict
-        shell: pwsh
-        env:
-          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: |
-          if (-not $env:VIRUSTOTAL_API_KEY) {
-            Write-Host "::notice::No VIRUSTOTAL_API_KEY secret, so this release was not scanned. docs/RELEASING.md says how to add one."
-            exit 0
-          }
-          $name = "winmedic-$env:TAG.exe"
-          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern $name
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./scripts/virustotal-scan.ps1 $name
+    uses: ./.github/workflows/virustotal.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    secrets:
+      VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
 
   # After the scan rather than beside it like WinGet: Chocolatey scans every
   # package on VirusTotal itself, and a version an engine flags waits there for

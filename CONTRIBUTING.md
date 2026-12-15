@@ -68,10 +68,12 @@ MSRV `cargo check --locked --all-targets`, and a live read-only
 | `documentation` | Docs only (Markdown, `docs/`, `LICENSE`, issue templates) | `docs:` |
 | `github_actions` | Workflows and CI config | `ci:` |
 | `dependencies` | Dependency updates (Dependabot) | `deps:` |
-| `maintenance` | Refactoring, tests, releases, upkeep | `chore:`, `test:` |
+| `maintenance` | Refactoring, tests, upkeep | `chore:`, `test:` |
+| `release` | Version bump PRs for an already-tagged release (`scripts/set-version.ps1` only; skips CI) | `chore(release):` |
 
-Set `--label documentation` **at PR creation** (adding it later will not stop
-running CI); it skips build/test jobs and fails if non-doc files changed.
+Set `--label documentation` or `--label release` **at PR creation** (adding it
+later will not stop running CI); both skip build/test jobs and fail in
+`labels.yml` if disallowed changes are included.
 
 - **AI agents:** See [AGENTS.md](AGENTS.md).
 - **Releases:** See [docs/RELEASING.md](docs/RELEASING.md).
