@@ -276,23 +276,22 @@ pub fn build_state(app: &App) -> EasyState {
         let problems = open.len();
         let to_repair = selected_for_repair(app);
 
-        if problems == 0 {
-            let repaired_issues = app
-                .issues
-                .iter()
-                .filter(|i| i.is_fixed && i.nothing_to_remove.is_none())
-                .count();
-            let session_repaired = app.repair.last_repair.map_or(0, |(r, _)| r);
-            let total_repaired = repaired_issues.max(session_repaired);
+        // A repair that found nothing to remove fixed nothing (#228).
+        let repaired_issues = app
+            .issues
+            .iter()
+            .filter(|i| i.is_fixed && i.nothing_to_remove.is_none())
+            .count();
 
+        if problems == 0 {
             state.headline_tone = 1;
             state.scan_is_primary = true;
 
-            if total_repaired > 0 {
+            if repaired_issues > 0 {
                 state.headline = "All problems are fixed".into();
                 state.subtitle = format!(
                     "{} repaired successfully. Your PC is in good shape.",
-                    plural(total_repaired, "problem")
+                    plural(repaired_issues, "problem")
                 )
                 .into();
                 state.safety_note = if !app.dry_run && app.config.create_vss_before_repair {
@@ -326,23 +325,22 @@ pub fn build_state(app: &App) -> EasyState {
                 Severity::Warning => 2,
                 Severity::Info => 4,
             };
-            state.subtitle =
-                if let Some((repaired, _)) = app.repair.last_repair.filter(|(r, _)| *r > 0) {
-                    format!(
-                        "{} repaired earlier · {} still open.",
-                        plural(repaired, "problem"),
-                        plural(problems, "problem")
-                    )
-                    .into()
-                } else if to_repair > 0 {
-                    if app.dry_run {
-                        "Simulation mode is on. Review what would run below.".into()
-                    } else {
-                        "WinMedic can fix the recommended issues automatically.".into()
-                    }
+            state.subtitle = if repaired_issues > 0 {
+                format!(
+                    "{} repaired earlier · {} still open.",
+                    plural(repaired_issues, "problem"),
+                    plural(problems, "problem")
+                )
+                .into()
+            } else if to_repair > 0 {
+                if app.dry_run {
+                    "Simulation mode is on. Review what would run below.".into()
                 } else {
-                    "None of these are repaired automatically.".into()
-                };
+                    "WinMedic can fix the recommended issues automatically.".into()
+                }
+            } else {
+                "None of these are repaired automatically.".into()
+            };
             state.can_repair = to_repair > 0;
             state.scan_is_primary = to_repair == 0;
             state.show_copy_for_ai = true;
@@ -633,6 +631,76 @@ mod tests {
         assert!(sim_state.repair_label.starts_with("Simulate"));
         assert!(sim_state.pace_text.is_empty());
         assert!(sim_state.safety_note.contains("simulation"));
+    }
+
+    #[tokio::test]
+    async fn nothing_to_remove_repair_does_not_claim_all_problems_fixed() {
+        use crate::engine::runner::RepairEvent;
+        use crate::modules::Repaired;
+        use tokio::sync::mpsc::channel;
+
+        let mut app = App::new();
+        app.scan.duration = Some(Duration::from_secs(18));
+        app.issues = vec![sample_issue("sys_clean_winsxs", Severity::Warning)];
+
+        let (tx, rx) = channel::<RepairEvent>(8);
+        app.repair.event_rx = Some(rx);
+        app.repair.is_fixing = true;
+        tx.send(RepairEvent::FixFinished {
+            issue_id: "sys_clean_winsxs".to_string(),
+            result: Ok(Repaired::NothingToRemove(
+                "DISM still reports 2 reclaimable package(s).".to_string(),
+            )),
+        })
+        .await
+        .unwrap();
+        tx.send(RepairEvent::AllRepairsCompleted {
+            fixed_count: 1,
+            failed_count: 0,
+        })
+        .await
+        .unwrap();
+        app.process_background_events();
+
+        // Even though `last_repair` counts the settled run as (1, 0), Easy mode
+        // must not claim "All problems are fixed" when nothing was removed (#228).
+        assert_eq!(app.repair.last_repair, Some((1, 0)));
+        let state = build_state(&app);
+        assert_eq!(state.stage, 3);
+        assert_eq!(state.headline.as_str(), "Your PC is in good shape");
+        assert!(
+            !state.subtitle.contains("repaired successfully"),
+            "subtitle must not claim a problem was repaired: {}",
+            state.subtitle
+        );
+
+        // With one NothingToRemove issue and one open issue, Easy mode must not
+        // claim "1 problem repaired earlier".
+        app.issues
+            .push(sample_issue("net_dns_failure", Severity::Warning));
+        let partial = build_state(&app);
+        assert_eq!(partial.headline.as_str(), "1 problem found");
+        assert!(
+            !partial.subtitle.contains("repaired earlier"),
+            "subtitle must not count NothingToRemove as repaired earlier: {}",
+            partial.subtitle
+        );
+    }
+
+    #[test]
+    fn clean_scan_after_earlier_repair_does_not_claim_all_problems_fixed() {
+        let mut app = App::new();
+        app.scan.duration = Some(Duration::from_secs(20));
+        app.scan.health_score = 100;
+        app.issues.clear();
+        // Even if a stale last_repair were still set, Easy mode with zero fixed
+        // issues in the current scan must report a healthy scan.
+        app.repair.last_repair = Some((2, 0));
+
+        let state = build_state(&app);
+        assert_eq!(state.stage, 3);
+        assert_eq!(state.headline.as_str(), "Your PC is in good shape");
+        assert!(!state.subtitle.contains("repaired successfully"));
     }
 
     /// Off-screen visual verification helper (run manually with

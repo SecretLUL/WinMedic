@@ -61,6 +61,8 @@ impl App {
             not_checked: std::mem::take(&mut self.scan.not_checked),
             health_score: self.scan.health_score,
             last_diff: self.scan.last_diff.clone(),
+            last_repair: self.repair.last_repair.take(),
+            last_simulation: self.repair.last_simulation.take(),
         });
         // What was decided against the findings on screen carries over to
         // the new scan's, see `carry_over`. A repair that waits for the

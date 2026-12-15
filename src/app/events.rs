@@ -200,6 +200,8 @@ impl App {
                         self.scan.not_checked = before.not_checked;
                         self.scan.health_score = before.health_score;
                         self.scan.last_diff = before.last_diff;
+                        self.repair.last_repair = before.last_repair;
+                        self.repair.last_simulation = before.last_simulation;
                     }
                     for item in &mut self.module_statuses {
                         if item.3 == ModuleStatus::Scanning {
@@ -252,6 +254,8 @@ impl App {
                 self.scan.not_checked = before.not_checked;
                 self.scan.health_score = before.health_score;
                 self.scan.last_diff = before.last_diff;
+                self.repair.last_repair = before.last_repair;
+                self.repair.last_simulation = before.last_simulation;
             }
             for item in &mut self.module_statuses {
                 if item.3 == ModuleStatus::Scanning {
