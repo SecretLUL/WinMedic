@@ -14,10 +14,29 @@ use std::fs::{File, create_dir_all};
 /// module with [`CleanerPaths::from_env`] — that would point it at the test
 /// machine's own browser caches, WER archives and `C:\Windows\Panther`.
 fn sandboxed(dir: &TempDir, runner: Arc<dyn CommandRunner>) -> SystemCleanerModule {
-    SystemCleanerModule::with_runner_and_paths(
-        ModuleConfig::default(),
+    sandboxed_with_config(dir, runner, ModuleConfig::default())
+}
+
+fn sandboxed_with_config(
+    dir: &TempDir,
+    runner: Arc<dyn CommandRunner>,
+    config: ModuleConfig,
+) -> SystemCleanerModule {
+    SystemCleanerModule::with_runner_and_paths(config, runner, CleanerPaths::rooted_at(dir.path()))
+}
+
+fn sandboxed_with_threshold(
+    dir: &TempDir,
+    runner: Arc<dyn CommandRunner>,
+    threshold_mb: u64,
+) -> SystemCleanerModule {
+    sandboxed_with_config(
+        dir,
         runner,
-        CleanerPaths::rooted_at(dir.path()),
+        ModuleConfig {
+            temp_clean_threshold_mb: threshold_mb,
+            ..ModuleConfig::default()
+        },
     )
 }
 
@@ -496,7 +515,7 @@ async fn the_cbs_logs_system_integrity_reads_are_kept_when_nothing_holds_them() 
         },
         "only the compressed archive counts"
     );
-    let module = sandboxed(&td, Arc::new(MockCommandRunner::new()));
+    let module = sandboxed_with_threshold(&td, Arc::new(MockCommandRunner::new()), 1);
     let issues = module.scan(None).await.unwrap();
     assert!(
         issues.iter().all(|i| i.id != "sys_clean_setup_logs"),
@@ -2113,8 +2132,34 @@ fn output_without_drive_lines_yields_no_verdict() {
     assert!(RecycleBinReport::parse("DRIVE\nDRIVE C").drives.is_empty());
 }
 
+/// Threshold (1 MiB) used by lightweight unit tests that verify reportable
+/// findings without writing 500+ MiB temporary payloads to disk.
+const TEST_THRESHOLD_MB: u64 = 1;
+const TEST_THRESHOLD_BYTES: u64 = TEST_THRESHOLD_MB * 1024 * 1024;
+
 fn reportable_payload() -> Vec<u8> {
-    vec![0u8; MIN_REPORTABLE_CLEANUP_BYTES as usize + 1]
+    vec![0u8; TEST_THRESHOLD_BYTES as usize + 1]
+}
+
+#[test]
+fn worth_reporting_matches_storage_strictly_greater_semantics() {
+    let stats = |bytes| DirStats { bytes, files: 1 };
+
+    // A 0 threshold still requires at least 1 byte so empty dirs are never reported.
+    assert!(!worth_reporting(DirStats::default(), 0));
+    assert!(!worth_reporting(stats(0), 0));
+    assert!(worth_reporting(stats(1), 0));
+
+    let threshold_500_mb = 500 * 1024 * 1024;
+    assert!(!worth_reporting(
+        stats(threshold_500_mb - 1),
+        threshold_500_mb
+    ));
+    assert!(!worth_reporting(stats(threshold_500_mb), threshold_500_mb));
+    assert!(worth_reporting(
+        stats(threshold_500_mb + 1),
+        threshold_500_mb
+    ));
 }
 
 #[tokio::test]
@@ -2139,20 +2184,136 @@ async fn residue_the_system_refills_on_its_own_is_not_reported() {
 }
 
 #[tokio::test]
-async fn a_cache_worth_reclaiming_is_still_reported() {
-    let td = TempDir::new("reportable_cache");
-    td.write_file(
+async fn default_500mb_threshold_hides_12mb_residue_across_all_cleaner_categories() {
+    let td = TempDir::new("default_500mb_threshold");
+    // 12 MiB exceeds the legacy 10 MiB hardcoded floor, yet stays well below
+    // the unified default `temp_clean_threshold_mb` (500 MB).
+    let twelve_mib = 12 * 1024 * 1024;
+    let paths = [
+        "Windows/SoftwareDistribution/DeliveryOptimization/frag.dat",
+        "AppData/Local/Google/Chrome/User Data/Default/Cache/f_00001",
+        "Windows/Panther/setupact.log",
+        "AppData/Local/CrashDumps/app.dmp",
         "AppData/Local/D3DSCache/shader.bin",
-        vec![0u8; MIN_REPORTABLE_CLEANUP_BYTES as usize],
-    );
+        "$Recycle.Bin/S-1-5-21/$RDELETED.bin",
+        "Windows/SystemTemp/svc.tmp",
+    ];
+    for rel in paths {
+        let p = td.write_file(rel, b"");
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(twelve_mib)
+            .unwrap();
+    }
 
     let module = sandboxed(&td, Arc::new(MockCommandRunner::new()));
+    let issues = module.scan(None).await.unwrap();
+    assert!(
+        issues.is_empty(),
+        "12 MiB findings must not be reported under the default 500 MB threshold: {:?}",
+        issues.iter().map(|i| &i.id).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn custom_temp_clean_threshold_mb_controls_all_cleaner_categories() {
+    let td = TempDir::new("custom_cleanup_threshold");
+    let targets = [
+        (
+            "Windows/SoftwareDistribution/DeliveryOptimization/frag.dat",
+            "sys_clean_delivery_optimization",
+        ),
+        (
+            "AppData/Local/Google/Chrome/User Data/Default/Cache/f_00001",
+            "sys_clean_browser_cache",
+        ),
+        ("Windows/Panther/setupact.log", "sys_clean_setup_logs"),
+        (
+            "AppData/Local/CrashDumps/app.dmp",
+            "sys_clean_error_reporting",
+        ),
+        (
+            "AppData/Local/D3DSCache/shader.bin",
+            "sys_clean_shader_certs",
+        ),
+        ("$Recycle.Bin/S-1-5-21/$RITEM.bin", "sys_clean_recycle_bin"),
+        ("Windows/SystemTemp/svc.tmp", "sys_clean_system_temp"),
+    ];
+
+    let set_all_lengths = |len: u64| {
+        for (rel, _) in targets {
+            let p = td.write_file(rel, b"");
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+    };
+
+    // 1. At exact threshold (1 MiB) -> not reported (`>` matches storage.rs).
+    set_all_lengths(TEST_THRESHOLD_BYTES);
+    let at_boundary =
+        sandboxed_with_threshold(&td, Arc::new(MockCommandRunner::new()), TEST_THRESHOLD_MB)
+            .scan(None)
+            .await
+            .unwrap();
+    assert!(
+        at_boundary.is_empty(),
+        "exact threshold size must not be reported: {:?}",
+        at_boundary.iter().map(|i| &i.id).collect::<Vec<_>>()
+    );
+
+    // 2. One byte above threshold (1 MiB + 1 B) -> all 7 categories reported.
+    set_all_lengths(TEST_THRESHOLD_BYTES + 1);
+    let above =
+        sandboxed_with_threshold(&td, Arc::new(MockCommandRunner::new()), TEST_THRESHOLD_MB)
+            .scan(None)
+            .await
+            .unwrap();
+    let raised_ids: Vec<&str> = above.iter().map(|i| i.id.as_str()).collect();
+    for (_, expected_id) in targets {
+        assert!(
+            raised_ids.contains(&expected_id),
+            "expected {expected_id} above 1 MiB threshold, got {raised_ids:?}"
+        );
+    }
+
+    // 3. Raising the threshold to 2 MiB suppresses the same 1 MiB + 1 B files.
+    let higher = sandboxed_with_threshold(&td, Arc::new(MockCommandRunner::new()), 2)
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(
+        higher.is_empty(),
+        "raising temp_clean_threshold_mb to 2 MiB must suppress 1 MiB + 1 B files: {:?}",
+        higher.iter().map(|i| &i.id).collect::<Vec<_>>()
+    );
+
+    // 4. Extreme threshold (`u64::MAX`) saturates without overflowing/panicking.
+    let max_threshold = sandboxed_with_threshold(&td, Arc::new(MockCommandRunner::new()), u64::MAX)
+        .scan(None)
+        .await
+        .unwrap();
+    assert!(max_threshold.is_empty());
+}
+
+#[tokio::test]
+async fn a_cache_worth_reclaiming_is_still_reported() {
+    let td = TempDir::new("reportable_cache");
+    td.write_file("AppData/Local/D3DSCache/shader.bin", reportable_payload());
+
+    let module =
+        sandboxed_with_threshold(&td, Arc::new(MockCommandRunner::new()), TEST_THRESHOLD_MB);
     let issues = module.scan(None).await.unwrap();
 
     let issue = issues
         .iter()
         .find(|i| i.id == "sys_clean_shader_certs")
-        .expect("the floor must not hide a cache that is actually holding space");
+        .expect("the threshold must not hide a cache that exceeds it");
     assert!(issue.deletes_files);
 }
 
@@ -2210,12 +2371,13 @@ async fn the_recycle_bin_finding_counts_deleted_items() {
     td.write_file("$Recycle.Bin/S-1-5-21/$RABCDEF.docx", reportable_payload());
     td.write_file("$Recycle.Bin/S-1-5-21/$IABCDEF.docx", [3u8; 544]);
 
-    let module = sandboxed(&td, Arc::new(MockCommandRunner::new()));
+    let module =
+        sandboxed_with_threshold(&td, Arc::new(MockCommandRunner::new()), TEST_THRESHOLD_MB);
     let issues = module.scan(None).await.unwrap();
     let issue = issues
         .iter()
         .find(|i| i.id == "sys_clean_recycle_bin")
-        .expect("a deleted document above the floor");
+        .expect("a deleted document above the threshold");
     assert!(issue.title.ends_with(", 1 items)"), "{}", issue.title);
     assert!(
         issue.technical_details.contains("across 1 deleted items"),
@@ -2224,7 +2386,7 @@ async fn the_recycle_bin_finding_counts_deleted_items() {
     );
     assert_eq!(
         issue.reclaimable_bytes,
-        Some(MIN_REPORTABLE_CLEANUP_BYTES + 1 + 544)
+        Some(TEST_THRESHOLD_BYTES + 1 + 544)
     );
     assert!(issue.deletes_files);
 }
@@ -2235,7 +2397,7 @@ async fn test_destructive_issues_are_not_auto_selected() {
     let td = TempDir::new("auto_select_guard");
     td.write_file("$Recycle.Bin/S-1-5-21/deleted.docx", reportable_payload());
 
-    let module = sandboxed(&td, Arc::new(mock));
+    let module = sandboxed_with_threshold(&td, Arc::new(mock), TEST_THRESHOLD_MB);
     let issues = module.scan(None).await.unwrap();
 
     let id = "sys_clean_recycle_bin";

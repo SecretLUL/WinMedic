@@ -16,10 +16,9 @@ pub use paths::{
     get_app_data, get_local_app_data, get_program_data, get_system_root, get_user_profile,
 };
 pub use sweep::{
-    CleanStats, MIN_REPORTABLE_BROWSER_CACHE_BYTES, MIN_REPORTABLE_CLEANUP_BYTES,
-    TEMP_FILE_MIN_AGE, clean_log_dir_files, clean_path_contents, clean_recycle_bin_contents,
-    clean_temp_dir, cleanup_result, scan_log_dir_files, scan_path_recursive,
-    scan_recycle_bin_contents, scan_temp_dir, sweep_blocking, worth_reporting,
+    CleanStats, TEMP_FILE_MIN_AGE, clean_log_dir_files, clean_path_contents,
+    clean_recycle_bin_contents, clean_temp_dir, cleanup_result, scan_log_dir_files,
+    scan_path_recursive, scan_recycle_bin_contents, scan_temp_dir, sweep_blocking, worth_reporting,
 };
 pub use winsxs::{
     CachedWinSxSAnalysis, ComponentStoreState, WINSXS_ANALYSIS_CACHE_FILE,
@@ -189,6 +188,14 @@ impl SystemCleanerModule {
     fn take_scan_count(&self) -> Option<u32> {
         let (count, at) = self.scan_count.lock().ok()?.take()?;
         (at.elapsed() <= self.scan_count_max_age).then_some(count)
+    }
+
+    /// Configured minimum reclaimable size in bytes for temp, cache, log, WER,
+    /// WUDO, shader, and Recycle Bin findings (unified with `StorageModule`).
+    fn cleanup_threshold_bytes(&self) -> u64 {
+        self.config
+            .temp_clean_threshold_mb
+            .saturating_mul(1024 * 1024)
     }
 
     /// Measure `dirs` on a blocking thread and return the combined totals.
@@ -617,6 +624,8 @@ impl DiagnosticModule for SystemCleanerModule {
             .await;
         }
 
+        let threshold_bytes = self.cleanup_threshold_bytes();
+
         // 1. Delivery Optimization (WUDO) Cache
         send_progress(
             &progress_tx,
@@ -631,7 +640,7 @@ impl DiagnosticModule for SystemCleanerModule {
         let wudo_dirs = discover_delivery_optimization_dirs(&sys_root);
         let wudo_stats = Self::scan_dirs(wudo_dirs).await;
 
-        if worth_reporting(wudo_stats, MIN_REPORTABLE_CLEANUP_BYTES) {
+        if worth_reporting(wudo_stats, threshold_bytes) {
             issues.push(
                 Issue::new(
                     "sys_clean_delivery_optimization",
@@ -676,7 +685,7 @@ impl DiagnosticModule for SystemCleanerModule {
         let browser_dirs = discover_browser_cache_dirs(&local_app_data, &app_data);
         let browser_stats = Self::scan_dirs(browser_dirs).await;
 
-        if worth_reporting(browser_stats, MIN_REPORTABLE_BROWSER_CACHE_BYTES) {
+        if worth_reporting(browser_stats, threshold_bytes) {
             issues.push(
                 Issue::new(
                     "sys_clean_browser_cache",
@@ -719,7 +728,7 @@ impl DiagnosticModule for SystemCleanerModule {
         let setup_log_dirs = discover_setup_log_dirs(&sys_root);
         let setup_log_stats = Self::scan_log_dirs(setup_log_dirs).await;
 
-        if worth_reporting(setup_log_stats, MIN_REPORTABLE_CLEANUP_BYTES) {
+        if worth_reporting(setup_log_stats, threshold_bytes) {
             issues.push(
                 Issue::new(
                     "sys_clean_setup_logs",
@@ -760,7 +769,7 @@ impl DiagnosticModule for SystemCleanerModule {
         let wer_dirs = discover_wer_and_dump_dirs(&local_app_data, &prog_data);
         let wer_stats = Self::scan_dirs(wer_dirs).await;
 
-        if worth_reporting(wer_stats, MIN_REPORTABLE_CLEANUP_BYTES) {
+        if worth_reporting(wer_stats, threshold_bytes) {
             issues.push(
                 Issue::new(
                     "sys_clean_error_reporting",
@@ -804,7 +813,7 @@ impl DiagnosticModule for SystemCleanerModule {
         let shader_dirs = discover_shader_and_cert_dirs(&local_app_data, &user_profile);
         let shader_stats = Self::scan_dirs(shader_dirs).await;
 
-        if worth_reporting(shader_stats, MIN_REPORTABLE_CLEANUP_BYTES) {
+        if worth_reporting(shader_stats, threshold_bytes) {
             issues.push(
                 Issue::new(
                     "sys_clean_shader_certs",
@@ -844,7 +853,7 @@ impl DiagnosticModule for SystemCleanerModule {
         let recycle_dirs = self.paths.recycle_bins.clone();
         let recycle_stats = measure_dirs(recycle_dirs, scan_recycle_bin_contents).await;
 
-        if worth_reporting(recycle_stats, MIN_REPORTABLE_CLEANUP_BYTES) {
+        if worth_reporting(recycle_stats, threshold_bytes) {
             let recycle_issue = Issue::new(
                 "sys_clean_recycle_bin",
                 self.id(),
@@ -893,7 +902,7 @@ impl DiagnosticModule for SystemCleanerModule {
         let system_temp_stats =
             measure_dirs(system_temp_dirs, move |dir| scan_temp_dir(dir, min_age)).await;
 
-        if worth_reporting(system_temp_stats, MIN_REPORTABLE_CLEANUP_BYTES) {
+        if worth_reporting(system_temp_stats, threshold_bytes) {
             issues.push(
                 Issue::new(
                     "sys_clean_system_temp",
