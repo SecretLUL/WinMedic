@@ -898,6 +898,27 @@ pub fn is_inbox_boot_driver(file_name: &str) -> bool {
     INBOX_BOOT_DRIVERS.contains(&lower.as_str())
 }
 
+/// Whether `service_name` is a single safe Windows service key name with no
+/// path separators (`\` or `/`), drive colons, traversal segments (`.` / `..`),
+/// or control characters.
+fn is_safe_service_name(service_name: &str) -> bool {
+    let trimmed = service_name.trim();
+    if trimmed.is_empty()
+        || trimmed != service_name
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['\\', '/', ':'])
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut components = Path::new(trimmed).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 /// Resolve a `SYSTEM\<ControlSet>\Services\<ServiceName>` driver's `ImagePath`
 /// to a `.sys` file under `<windows_dir>\System32\drivers\` or
 /// `<windows_dir>\System32\DriverStore\FileRepository\` (DCH run-from-driver-store
@@ -907,13 +928,18 @@ pub fn is_inbox_boot_driver(file_name: &str) -> bool {
 /// `\SystemRoot\System32\drivers\foo.sys`, `%SystemRoot%\System32\drivers\foo.sys`,
 /// `\??\C:\Windows\System32\drivers\foo.sys`, `C:\Windows\System32\drivers\foo.sys`,
 /// `System32\DriverStore\FileRepository\...\foo.sys`, or absent `ImagePath`
-/// defaulting to `<service_name>.sys`) and rejects path traversal (`..`) or
-/// non-`.sys` targets.
+/// defaulting to `<service_name>.sys`) and rejects forward-slash/backslash path
+/// traversal (`..`), UNC/network paths (`//host/share`, `\\host\share`,
+/// `\??\UNC\...`), invalid service names, and non-`.sys` targets.
 pub fn resolve_offline_driver_path(
     windows_dir: &Path,
     service_name: &str,
     image_path: Option<&str>,
 ) -> Option<PathBuf> {
+    if !is_safe_service_name(service_name) {
+        return None;
+    }
+
     let (base_dir, rel_under_base) = match image_path.map(str::trim).filter(|s| !s.is_empty()) {
         None => (
             windows_dir.join("System32").join("drivers"),
@@ -922,16 +948,30 @@ pub fn resolve_offline_driver_path(
         Some(raw) => extract_driver_root_and_relative_path(windows_dir, raw)?,
     };
 
-    if rel_under_base.is_empty() {
+    if rel_under_base.is_empty()
+        || rel_under_base.contains('/')
+        || rel_under_base.chars().any(char::is_control)
+    {
         return None;
     }
 
-    let mut resolved = base_dir;
-    for part in rel_under_base.split('\\') {
+    let mut resolved = base_dir.clone();
+    for part in rel_under_base.split(['\\', '/']) {
         if part.is_empty() || part == "." || part == ".." || part.contains(':') {
             return None;
         }
+        let mut comps = Path::new(part).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return None;
+        }
         resolved.push(part);
+    }
+
+    if !resolved.starts_with(&base_dir) {
+        return None;
     }
 
     let ext_is_sys = resolved
@@ -945,11 +985,31 @@ fn extract_driver_root_and_relative_path(
     windows_dir: &Path,
     raw: &str,
 ) -> Option<(PathBuf, String)> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
     let cleaned = raw.trim().trim_matches('"').replace('/', "\\");
-    let stripped = cleaned
+    // Explicitly reject UNC (`\\host\share`, `//host/share`) and device-namespace
+    // (`\\.\...`) prefixes; only permit `\\?\<Drive>:\...` verbatim local paths
+    // and `\??\<Drive>:\...` NT object paths (never `\??\UNC\...`).
+    let stripped = if let Some(rest) = cleaned
         .strip_prefix(r"\??\")
         .or_else(|| cleaned.strip_prefix(r"\\?\"))
-        .unwrap_or(&cleaned);
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return None;
+        }
+        rest
+    } else if cleaned.starts_with(r"\\") {
+        return None;
+    } else {
+        cleaned.as_str()
+    };
     let lower = stripped.to_ascii_lowercase();
 
     let roots: [(&str, PathBuf); 2] = [
@@ -1020,8 +1080,9 @@ pub fn find_recent_boot_drivers(
             continue;
         };
         let service_name = &key_expanded[rest_len_offset..];
-        // Direct child of Services only (skip \Parameters, \Enum, \Security, etc.).
-        if service_name.is_empty() || service_name.contains('\\') {
+        // Direct child of Services only (skip \Parameters, \Enum, \Security, etc.)
+        // and reject forward-slash / traversal / colon-bearing service names.
+        if !is_safe_service_name(service_name) {
             continue;
         }
 
@@ -1612,5 +1673,130 @@ Pfad                    \\WINDOWS\\system32\\winload.efi\r\n";
             discover_offline_bcd_store(&target, None, Path::new(r"Z:\WinMedicLiveTest")),
             BcdStoreDiscovery::Found(_)
         ));
+    }
+
+    #[test]
+    fn driver_path_resolution_rejects_forward_slash_traversal_and_unc_coercion() {
+        let win = PathBuf::from(r"X:\OfflineWin");
+
+        // Hostile service_name values (registry key names may legally contain `/`
+        // on Windows, which previously bypassed backslash-only splitting when
+        // ImagePath was absent and caused `PathBuf::push` UNC replacement or `..`
+        // traversal).
+        for bad_service in [
+            "//attacker/share/evil",
+            "//127.0.0.1/c$/evil",
+            "/evil",
+            "../../evil",
+            "../../../Windows/System32/evil",
+            "sub/evil",
+            r"sub\evil",
+            "..",
+            ".",
+            "",
+            "C:evil",
+            "bad\0name",
+            " bad",
+        ] {
+            assert_eq!(
+                resolve_offline_driver_path(&win, bad_service, None),
+                None,
+                "must reject hostile service_name with absent ImagePath: {bad_service:?}"
+            );
+            assert_eq!(
+                resolve_offline_driver_path(&win, bad_service, Some(r"system32\drivers\legit.sys")),
+                None,
+                "must reject hostile service_name even with explicit ImagePath: {bad_service:?}"
+            );
+        }
+
+        // Hostile ImagePath values with forward-slash traversal or UNC coercion.
+        for bad_image in [
+            "system32/drivers/../../evil.sys",
+            "System32/DriverStore/FileRepository/../../evil.sys",
+            "system32/drivers/./evil.sys",
+            "system32/drivers///attacker/share/evil.sys",
+            "//attacker/share/evil.sys",
+            "//attacker/share/system32/drivers/evil.sys",
+            r"\\attacker\share\system32\drivers\evil.sys",
+            r"\??\UNC\attacker\share\windows\system32\drivers\evil.sys",
+            r"\\?\UNC\attacker\share\windows\system32\drivers\evil.sys",
+            "//?/UNC/attacker/share/windows/system32/drivers/evil.sys",
+            "//./C:/Windows/System32/drivers/evil.sys",
+            r"\\.\C:\Windows\System32\drivers\evil.sys",
+            "system32/drivers/evil.sys:ads",
+            "system32/drivers/evil\0.sys",
+        ] {
+            assert_eq!(
+                resolve_offline_driver_path(&win, "GoodSvc", Some(bad_image)),
+                None,
+                "must reject hostile ImagePath: {bad_image:?}"
+            );
+        }
+
+        // Benign forward-slash local ImagePath still resolves safely under drivers.
+        assert_eq!(
+            resolve_offline_driver_path(&win, "GoodSvc", Some("system32/drivers/sub/good.sys")),
+            Some(win.join(r"System32\drivers\sub\good.sys"))
+        );
+        assert_eq!(
+            resolve_offline_driver_path(
+                &win,
+                "GoodSvc",
+                Some("C:/Windows/System32/drivers/good.sys")
+            ),
+            Some(win.join(r"System32\drivers\good.sys"))
+        );
+
+        // End-to-end `find_recent_boot_drivers`: hostile service keys containing `/`
+        // (with absent ImagePath) or hostile ImagePaths must never reach `mtime_fn`.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        let one_hour_ago = now - Duration::from_secs(3600);
+        let hostile_reg = concat!(
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\ControlSet001\\Services\\//attacker/share/evil\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x1\r\n",
+            "\r\n",
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\ControlSet001\\Services\\../../../evil\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x1\r\n",
+            "\r\n",
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\ControlSet001\\Services\\UncImgSvc\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x1\r\n",
+            "    ImagePath    REG_EXPAND_SZ    //attacker/share/evil.sys\r\n",
+            "\r\n",
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\ControlSet001\\Services\\TravImgSvc\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x1\r\n",
+            "    ImagePath    REG_EXPAND_SZ    system32/drivers/../../evil.sys\r\n",
+            "\r\n",
+            "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\ControlSet001\\Services\\LegitDrv\r\n",
+            "    Start    REG_DWORD    0x0\r\n",
+            "    Type    REG_DWORD    0x1\r\n",
+            "    ImagePath    REG_EXPAND_SZ    system32/drivers/legit.sys\r\n",
+        );
+
+        let parsed = registry::parse_reg_query(hostile_reg);
+        let probed = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        let mtime = |p: &Path| {
+            probed.lock().unwrap().push(p.to_path_buf());
+            Some(one_hour_ago)
+        };
+
+        let hits = find_recent_boot_drivers(
+            &parsed,
+            r"HKLM\WinMedicOffline_TEST_SYSTEM\ControlSet001\Services",
+            &win,
+            now,
+            &mtime,
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].service_name, "LegitDrv");
+        assert_eq!(
+            *probed.lock().unwrap(),
+            vec![win.join(r"System32\drivers\legit.sys")],
+            "mtime_fn must never be called on UNC or traversed paths"
+        );
     }
 }
