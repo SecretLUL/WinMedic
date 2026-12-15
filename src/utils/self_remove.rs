@@ -287,7 +287,18 @@ impl Removal {
     /// directory junction, mount point, or symlink swap cannot hijack elevated
     /// deletion (#9). Errors are silent because nobody is left to read them.
     pub fn cleanup_script(&self) -> String {
+        self.cleanup_script_with_pins(false)
+    }
+
+    fn cleanup_script_with_pins(&self, release_pins_from_stdin: bool) -> String {
         let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'; ");
+        if release_pins_from_stdin {
+            // Read the comma-separated duplicated directory HANDLE values that
+            // belong to `program_folders` so we keep them pinned across
+            // `Wait-Process` and file deletion, then close only those handles
+            // right before `[System.IO.Directory]::Delete(..., $false)`.
+            script.push_str("$_rh = [Console]::In.ReadLine(); ");
+        }
         let _ = write!(
             script,
             "Wait-Process -Id {} -Timeout {WAIT_SECONDS}; ",
@@ -374,6 +385,19 @@ impl Removal {
              Start-Sleep -Milliseconds 500 }}",
             entries.join(", ")
         );
+        if release_pins_from_stdin {
+            // All files inside the pinned `program_folders` are now deleted;
+            // close the duplicated handles for those folders (while any
+            // non-program-folder ancestor pins remain held until exit) so
+            // non-recursive `[System.IO.Directory]::Delete` can remove the
+            // emptied folder even when running elevated.
+            script.push_str(
+                "; if ($_rh) { foreach ($h in ($_rh -split ',')) { \
+                 if ($h -match '^\\d+$') { \
+                 try { (New-Object Microsoft.Win32.SafeHandles.SafeFileHandle ([IntPtr][Int64]$h, $true)).Dispose() } catch { } \
+                 } } }",
+            );
+        }
         // Not recursive: .NET refuses a folder that still holds something,
         // and whatever that is, it is not WinMedic's to delete.
         for folder in &self.program_folders {
@@ -391,10 +415,24 @@ impl Removal {
     /// unprivileged user cannot rename or swap a user-writable parent folder
     /// (Downloads, Desktop, per-user WinGet) into a junction/mount point while
     /// elevated cleanup waits for WinMedic to exit (#9).
+    ///
+    /// Returns `(permanent, releasable)`:
+    /// - `permanent`: held in PowerShell until exit (non-`program_folders`
+    ///   parents and user-writable grandparents of `program_folders`).
+    /// - `releasable`: `program_folders` that are user-writable; kept pinned
+    ///   across `Wait-Process` and file deletion, then released via
+    ///   `SafeFileHandle::Dispose()` immediately before removing the emptied
+    ///   folder so deletion works identically both unelevated and elevated.
     #[cfg(windows)]
-    fn dirs_to_pin_for_cleanup(&self) -> Vec<PathBuf> {
-        let elevated = crate::utils::admin::is_admin();
-        let mut dirs = Vec::new();
+    fn dirs_to_pin_for_cleanup(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let is_program_folder = |dir: &Path| {
+            self.program_folders.iter().any(|pf| {
+                pf.to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            })
+        };
+        let mut permanent = Vec::new();
+        let mut releasable = Vec::new();
         for file in &self.files {
             let Some(parent) = file.parent() else {
                 continue;
@@ -405,20 +443,23 @@ impl Removal {
             if acl::admin_only_problem(parent).is_none() {
                 continue;
             }
-            let is_program_folder = self.program_folders.iter().any(|pf| {
-                pf.to_string_lossy()
-                    .eq_ignore_ascii_case(&parent.to_string_lossy())
-            });
-            let to_pin = if is_program_folder && !elevated {
-                // Unelevated test sandbox: pin the grandparent so the test can
-                // observe the emptied `WinMedic` folder being removed.
-                parent.parent().unwrap_or(parent)
+            if is_program_folder(parent) {
+                push_once(&mut releasable, parent.to_path_buf());
+                if let Some(grandparent) = parent.parent()
+                    && grandparent.file_name().is_some()
+                    && acl::admin_only_problem(grandparent).is_some()
+                {
+                    if is_program_folder(grandparent) {
+                        push_once(&mut releasable, grandparent.to_path_buf());
+                    } else {
+                        push_once(&mut permanent, grandparent.to_path_buf());
+                    }
+                }
             } else {
-                parent
-            };
-            push_once(&mut dirs, to_pin.to_path_buf());
+                push_once(&mut permanent, parent.to_path_buf());
+            }
         }
-        dirs
+        (permanent, releasable)
     }
 
     /// Start the last step. It outlives this process: nothing waits for it,
@@ -436,11 +477,25 @@ impl Removal {
         use std::process::Stdio;
 
         #[cfg(windows)]
-        let pinned_handles: Vec<std::fs::File> = self
-            .dirs_to_pin_for_cleanup()
-            .into_iter()
-            .map(|dir| pin_dir_no_delete(&dir))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (permanent_handles, releasable_handles): (
+            Vec<std::fs::File>,
+            Vec<std::fs::File>,
+        ) = {
+            let (permanent_dirs, releasable_dirs) = self.dirs_to_pin_for_cleanup();
+            let permanent = permanent_dirs
+                .into_iter()
+                .map(|dir| pin_dir_no_delete(&dir))
+                .collect::<Result<Vec<_>, _>>()?;
+            let releasable = releasable_dirs
+                .into_iter()
+                .map(|dir| pin_dir_no_delete(&dir))
+                .collect::<Result<Vec<_>, _>>()?;
+            (permanent, releasable)
+        };
+        #[cfg(windows)]
+        let has_releasable = !releasable_handles.is_empty();
+        #[cfg(not(windows))]
+        let has_releasable = false;
 
         let powershell = system_program("powershell.exe")?;
         let mut cmd = std::process::Command::new(&powershell);
@@ -448,9 +503,13 @@ impl Removal {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &self.cleanup_script(),
+            &self.cleanup_script_with_pins(has_releasable),
         ])
-        .stdin(Stdio::null())
+        .stdin(if has_releasable {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
         if let Some(modules) = powershell_module_path(&powershell) {
@@ -470,14 +529,40 @@ impl Removal {
             .map_err(|e| format!("could not start the step that deletes winmedic.exe: {e}"))?;
 
         #[cfg(windows)]
-        if let Err(err) = duplicate_handles_into_child(&child, &pinned_handles) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
+        {
+            let transfer =
+                duplicate_handles_into_child(&child, &permanent_handles).and_then(|_| {
+                    let releasable_dups =
+                        duplicate_handles_into_child(&child, &releasable_handles)?;
+                    if has_releasable {
+                        use std::io::Write as _;
+                        let Some(mut stdin) = child.stdin.take() else {
+                            return Err("cleanup process stdin was not piped".to_string());
+                        };
+                        let line = releasable_dups
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        writeln!(stdin, "{line}")
+                            .and_then(|()| stdin.flush())
+                            .map_err(|e| {
+                                format!("could not send pinned handles to cleanup process: {e}")
+                            })?;
+                    }
+                    Ok(())
+                });
+            if let Err(err) = transfer {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
         }
 
-        // `pinned_handles` are dropped here; the child process now owns live
-        // kernel references to every pinned directory until it exits.
+        // `permanent_handles` and `releasable_handles` are dropped here; the
+        // child process now owns live kernel references to every pinned
+        // directory (releasing only `program_folders` pins right before
+        // deleting those emptied folders).
         Ok(())
     }
 }
@@ -528,18 +613,20 @@ fn pin_dir_no_delete(dir: &Path) -> Result<std::fs::File, String> {
 
 /// Duplicate each handle in `handles` into `child`'s kernel handle table so
 /// the spawned PowerShell process keeps those directories pinned without
-/// `FILE_SHARE_DELETE` even after WinMedic exits.
+/// `FILE_SHARE_DELETE` even after WinMedic exits. Returns the child's numeric
+/// `HANDLE` values in matching order.
 #[cfg(windows)]
 fn duplicate_handles_into_child(
     child: &std::process::Child,
     handles: &[std::fs::File],
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     let current = unsafe { GetCurrentProcess() };
     let target = child.as_raw_handle() as HANDLE;
+    let mut duplicated = Vec::with_capacity(handles.len());
     for handle in handles {
         let mut dup: HANDLE = std::ptr::null_mut();
         let ok = unsafe {
@@ -559,8 +646,9 @@ fn duplicate_handles_into_child(
                 std::io::Error::last_os_error()
             ));
         }
+        duplicated.push(dup as usize);
     }
-    Ok(())
+    Ok(duplicated)
 }
 
 /// Remove the running WinMedic from this PC. Called by `main` once the
@@ -1541,6 +1629,16 @@ mod tests {
 
         let removal = Removal::of(&exe, vec![], waited_for.id(), None).unwrap();
         removal.start_cleanup().unwrap();
+
+        // While the process is still running, the user-writable `WinMedic`
+        // folder itself must be pinned against rename/junction swaps, yet
+        // PowerShell must release that pin right after file deletion so the
+        // emptied folder still gets removed (both unelevated and elevated).
+        let folder = exe.parent().unwrap();
+        assert!(
+            std::fs::rename(folder, dir.path.join("WinMedic_moved")).is_err(),
+            "user-writable WinMedic folder must stay pinned during Wait-Process"
+        );
 
         // PowerShell needs a moment to start; the files outlast it.
         std::thread::sleep(Duration::from_millis(1500));
