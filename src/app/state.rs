@@ -150,6 +150,8 @@ pub(super) struct BeforeScan {
     pub not_checked: Vec<NotChecked>,
     pub health_score: u8,
     pub last_diff: Option<ScanDiff>,
+    pub last_repair: Option<(usize, usize)>,
+    pub last_simulation: Option<usize>,
 }
 
 /// Live scan state, findings archive, and background-poll cache.
@@ -1150,6 +1152,8 @@ impl App {
         self.scan.not_checked = std::mem::take(&mut saved.not_checked);
         self.scan.health_score = DiagnosticEngine::calculate_health_score(&shown);
         self.scan.last_diff = None;
+        self.repair.last_repair = None;
+        self.repair.last_simulation = None;
         self.issues = shown;
         self.scan.archived_issues = archived;
         self.recount_module_statuses();

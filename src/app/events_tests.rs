@@ -2076,3 +2076,70 @@ async fn deferred_self_update_waits_for_open_non_confirm_modals() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn new_scan_and_background_scan_clear_last_repair_while_cancel_restores_it() {
+    let mut app = App::new();
+    let mut fixed = dirty_bit();
+    fixed.is_fixed = true;
+    app.issues = vec![fixed];
+    app.scan.health_score = 100;
+    app.scan.last_timestamp = Some("2026-12-01 09:00:00".to_string());
+    app.scan.duration = Some(std::time::Duration::from_secs(25));
+    app.repair.last_repair = Some((1, 0));
+    app.repair.last_simulation = Some(2);
+
+    // 1. Starting a new scan clears last_repair / last_simulation; cancelling restores them.
+    let (mut app, tx_cancel) = scanning_again(app);
+    assert_eq!(app.repair.last_repair, None);
+    assert_eq!(app.repair.last_simulation, None);
+    tx_cancel
+        .send(ScanEvent::ScanCancelled {
+            completed_modules: 0,
+            total_modules: 17,
+        })
+        .await
+        .unwrap();
+    app.process_background_events();
+    assert_eq!(app.repair.last_repair, Some((1, 0)));
+    assert_eq!(app.repair.last_simulation, Some(2));
+
+    // 2. A completed clean scan leaves last_repair / last_simulation cleared.
+    let (mut app, tx_complete) = scanning_again(app);
+    tx_complete
+        .send(ScanEvent::ScanCompleted {
+            total_issues: 0,
+            health_score: 100,
+        })
+        .await
+        .unwrap();
+    app.process_background_events();
+    assert_eq!(app.repair.last_repair, None);
+    assert_eq!(app.repair.last_simulation, None);
+    assert!(app.issues.is_empty());
+
+    // 3. Loading a background scan also clears stale last_repair / last_simulation.
+    app.repair.last_repair = Some((3, 1));
+    app.repair.last_simulation = Some(4);
+    let bg_scan = crate::app::ScanState {
+        format: 1,
+        timestamp: "2026-12-01 10:00:00".to_string(),
+        issues: Vec::new(),
+        archived_issues: Vec::new(),
+        module_statuses: app
+            .module_statuses
+            .iter()
+            .map(|(id, name, icon, _)| {
+                (id.clone(), name.clone(), icon.clone(), ModuleStatus::Passed)
+            })
+            .collect(),
+        not_checked: Vec::new(),
+        health_score: 100,
+        scan_duration_secs: Some(19),
+        boot_id: None,
+        boot_time_secs: None,
+    };
+    app.take_in_background_scan(bg_scan);
+    assert_eq!(app.repair.last_repair, None);
+    assert_eq!(app.repair.last_simulation, None);
+}
