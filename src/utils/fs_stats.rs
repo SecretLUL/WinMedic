@@ -1189,12 +1189,28 @@ mod tests {
 
     #[test]
     fn format_bytes_scales_units_cleanly() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1024), "1.0 KB");
-        assert_eq!(format_bytes(1536), "1.5 KB");
-        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
-        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GB");
+        let cases = [
+            (0, "0 B"),
+            (1, "1 B"),
+            (512, "512 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KB"),
+            (1536, "1.5 KB"),
+            (1024 * 1024 - 1, "1024.0 KB"),
+            (1024 * 1024, "1.0 MB"),
+            (10 * 1024 * 1024, "10.0 MB"),
+            (1024 * 1024 * 1024 - 1, "1024.0 MB"),
+            (1024 * 1024 * 1024, "1.00 GB"),
+            (3 * 1024 * 1024 * 1024, "3.00 GB"),
+            (u64::MAX, "17179869184.00 GB"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(
+                format_bytes(bytes),
+                expected,
+                "unexpected format for {bytes} bytes"
+            );
+        }
     }
 
     #[tokio::test]

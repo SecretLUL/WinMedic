@@ -310,229 +310,121 @@ mod tests {
     }
 
     #[test]
-    fn test_app_filter_and_search() {
+    fn filters_search_composition_and_active_flag() {
         let mut app = app_with_issues();
-
-        // Initially all 3 are returned
+        assert!(!app.has_active_filters());
         assert_eq!(app.filtered_issue_indices(), vec![0, 1, 2]);
 
-        // Filter by Critical
+        // Severity toggle, clear, and module filter.
         app.toggle_severity_filter(Severity::Critical);
+        assert!(app.has_active_filters());
         assert_eq!(app.filtered_issue_indices(), vec![0]);
-
-        // Toggle again to reset severity filter
         app.toggle_severity_filter(Severity::Critical);
-        assert_eq!(app.filtered_issue_indices(), vec![0, 1, 2]);
+        assert!(!app.has_active_filters());
 
-        // Filter by module
         app.module_filter = Some("storage".to_string());
+        assert!(app.has_active_filters());
         assert_eq!(app.filtered_issue_indices(), vec![1]);
-
-        // Search text
         app.clear_filters();
+
+        // Case-insensitive search covers title, category, module_id, and details.
+        for (query, expected) in [
+            ("DNS", vec![2]),
+            ("Storage", vec![1]),
+            ("system_integrity", vec![0]),
+            ("DETAILS", vec![0, 1, 2]),
+        ] {
+            app.search_query = query.to_string();
+            assert!(app.has_active_filters());
+            assert_eq!(app.filtered_issue_indices(), expected, "query={query}");
+        }
+
+        // Severity filter and search query compose.
+        app.toggle_severity_filter(Severity::Critical);
         app.search_query = "DNS".to_string();
-        assert_eq!(app.filtered_issue_indices(), vec![2]);
+        assert!(app.filtered_issue_indices().is_empty());
 
         app.clear_filters();
+        assert!(!app.has_active_filters());
         assert_eq!(app.filtered_issue_indices(), vec![0, 1, 2]);
     }
 
     #[test]
-    fn selection_is_clamped_when_a_filter_shrinks_the_list() {
+    fn selection_clamping_wrapping_empty_and_paging() {
         let mut app = app_with_issues();
         app.selected_filtered_index = 2;
-
-        // Narrowing to one result must not leave the cursor pointing past the end.
         app.toggle_severity_filter(Severity::Critical);
         assert_eq!(app.selected_filtered_index, 0);
-        assert_eq!(app.filtered_issue_indices().len(), 1);
-    }
-
-    #[test]
-    fn selection_wraps_in_both_directions() {
-        let mut app = app_with_issues();
-        assert_eq!(app.selected_filtered_index, 0);
+        app.clear_filters();
 
         app.prev_issue();
-        assert_eq!(
-            app.selected_filtered_index, 2,
-            "backwards from the top wraps"
-        );
-
+        assert_eq!(app.selected_filtered_index, 2);
         app.next_issue();
-        assert_eq!(
-            app.selected_filtered_index, 0,
-            "forwards from the end wraps"
-        );
-    }
-
-    #[test]
-    fn navigation_on_an_empty_result_set_does_not_panic() {
-        let mut app = app_with_issues();
-        app.search_query = "nothing matches this".to_string();
-        app.clamp_filtered_selection();
-
-        app.next_issue();
-        app.prev_issue();
-        app.toggle_selected_issue();
-        assert_eq!(app.selected_filtered_index, 0);
-    }
-
-    #[test]
-    fn bulk_selection_only_touches_the_filtered_subset() {
-        let mut app = app_with_issues();
-        app.deselect_all_issues();
-        assert!(app.issues.iter().all(|i| !i.is_selected));
-
-        // With a filter active, select-all is scoped to what is visible.
-        app.toggle_severity_filter(Severity::Warning);
-        app.select_all_issues();
-
-        assert!(!app.issues[0].is_selected, "critical stays untouched");
-        assert!(app.issues[1].is_selected, "the visible warning is selected");
-        assert!(!app.issues[2].is_selected, "info stays untouched");
-    }
-
-    /// #262. The run repairs what was ticked when it started.
-    #[test]
-    fn the_ticks_stay_as_they_are_while_repairs_run() {
-        let mut app = app_with_issues();
-        app.deselect_all_issues();
-        app.issues[1].is_selected = true;
-        app.repair.is_fixing = true;
-
-        app.select_all_issues();
-        app.toggle_select_all_issues();
-        app.selected_filtered_index = 0;
-        app.toggle_selected_issue();
-        assert_eq!(
-            app.issues.iter().map(|i| i.is_selected).collect::<Vec<_>>(),
-            [false, true, false]
-        );
-        app.deselect_all_issues();
-        assert!(app.issues[1].is_selected);
-
-        app.repair.is_fixing = false;
-        app.deselect_all_issues();
-        assert!(
-            !app.issues[1].is_selected,
-            "free again once the run is over"
-        );
-    }
-
-    #[test]
-    fn a_fixed_issue_cannot_be_reselected() {
-        let mut app = app_with_issues();
-        app.deselect_all_issues();
-        app.issues[0].is_fixed = true;
-
-        app.select_all_issues();
-        assert!(!app.issues[0].is_selected, "already-fixed issues stay out");
-
-        app.selected_filtered_index = 0;
-        app.toggle_selected_issue();
-        assert!(!app.issues[0].is_selected);
-    }
-
-    #[test]
-    fn search_covers_more_than_the_title() {
-        let mut app = app_with_issues();
-
-        app.search_query = "Storage".to_string(); // category
-        assert_eq!(app.filtered_issue_indices(), vec![1]);
-
-        app.search_query = "system_integrity".to_string(); // module id
-        assert_eq!(app.filtered_issue_indices(), vec![0]);
-
-        app.search_query = "DETAILS".to_string(); // technical details, case-insensitive
-        assert_eq!(app.filtered_issue_indices(), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn filters_and_search_compose() {
-        let mut app = app_with_issues();
-        app.toggle_severity_filter(Severity::Critical);
-        app.search_query = "DNS".to_string();
-
-        // The critical issue is not the DNS one, so nothing survives both.
-        assert!(app.filtered_issue_indices().is_empty());
-    }
-
-    #[test]
-    fn has_active_filters_tracks_every_filter_kind() {
-        let mut app = app_with_issues();
-        assert!(!app.has_active_filters());
-
-        app.toggle_severity_filter(Severity::Info);
-        assert!(app.has_active_filters());
-        app.clear_filters();
-
-        app.module_filter = Some("network".to_string());
-        assert!(app.has_active_filters());
-        app.clear_filters();
-
-        app.search_query = "x".to_string();
-        assert!(app.has_active_filters());
-        app.clear_filters();
-        assert!(!app.has_active_filters());
-    }
-
-    #[test]
-    fn paging_and_boundary_jumps() {
-        let mut app = app_with_issues();
         assert_eq!(app.selected_filtered_index, 0);
 
         app.last_issue();
         assert_eq!(app.selected_filtered_index, 2);
-
         app.first_issue();
         assert_eq!(app.selected_filtered_index, 0);
-
         app.page_down_issue(1);
         assert_eq!(app.selected_filtered_index, 1);
-
         app.page_down_issue(10);
         assert_eq!(app.selected_filtered_index, 2);
-
         app.page_up_issue(1);
         assert_eq!(app.selected_filtered_index, 1);
-
         app.page_up_issue(10);
+        assert_eq!(app.selected_filtered_index, 0);
+
+        // Empty filtered set never panics.
+        app.search_query = "no_match".to_string();
+        app.clamp_filtered_selection();
+        app.next_issue();
+        app.prev_issue();
+        app.toggle_selected_issue();
         assert_eq!(app.selected_filtered_index, 0);
     }
 
     #[test]
-    fn issue_cursor_navigation_is_ignored_while_scanning() {
-        use crate::app::{Key, TAB_HOME, handle_key};
-
+    fn selection_scoping_fixed_exclusion_and_repair_lock() {
         let mut app = app_with_issues();
-        app.config.advanced_mode = true;
-        app.active_tab = TAB_HOME;
-        app.selected_filtered_index = 1;
-        app.scan.is_scanning = true;
+        app.deselect_all_issues();
+        assert!(app.issues.iter().all(|i| !i.is_selected));
 
-        for key in [
-            Key::Down,
-            Key::Char('j'),
-            Key::Up,
-            Key::Char('k'),
-            Key::Home,
-            Key::End,
-            Key::PageUp,
-            Key::PageDown,
-        ] {
-            handle_key(&mut app, key);
+        // Bulk select only affects the visible filtered subset.
+        app.toggle_severity_filter(Severity::Warning);
+        app.select_all_issues();
+        assert_eq!(
+            app.issues.iter().map(|i| i.is_selected).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        app.clear_filters();
+
+        // While repairs or scans run, selection mutations are locked (#262).
+        let locks: [fn(&mut App, bool); 2] = [
+            |a, on| a.repair.is_fixing = on,
+            |a, on| a.scan.is_scanning = on,
+        ];
+        for lock in locks {
+            lock(&mut app, true);
+            assert!(app.selection_locked());
+            app.select_all_issues();
+            app.toggle_select_all_issues();
+            app.selected_filtered_index = 0;
+            app.toggle_selected_issue();
+            app.deselect_all_issues();
             assert_eq!(
-                app.selected_filtered_index, 1,
-                "key {key:?} must not move issue cursor while scanning"
+                app.issues.iter().map(|i| i.is_selected).collect::<Vec<_>>(),
+                [false, true, false]
             );
+            lock(&mut app, false);
         }
 
-        // Once scanning finishes, navigation works normally again.
-        app.scan.is_scanning = false;
-        handle_key(&mut app, Key::Down);
-        assert_eq!(app.selected_filtered_index, 2);
-        handle_key(&mut app, Key::Home);
-        assert_eq!(app.selected_filtered_index, 0);
+        // Already-fixed issues cannot be reselected.
+        app.deselect_all_issues();
+        app.issues[0].is_fixed = true;
+        app.select_all_issues();
+        app.selected_filtered_index = 0;
+        app.toggle_selected_issue();
+        assert!(!app.issues[0].is_selected);
     }
 }

@@ -41,14 +41,6 @@ fn sandboxed_with_threshold(
 }
 
 #[test]
-fn test_format_bytes() {
-    assert_eq!(format_bytes(500), "500 B");
-    assert_eq!(format_bytes(2048), "2.0 KB");
-    assert_eq!(format_bytes(10 * 1024 * 1024), "10.0 MB");
-    assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
-}
-
-#[test]
 fn test_parse_winsxs_english() {
     let sample = "\
 Explorer Reported Size of Component Store : 8.12 GB
@@ -2714,4 +2706,413 @@ async fn test_unknown_issue_fix_returns_error() {
     let fix_res = module.fix("sys_clean_non_existent", None).await;
     assert!(fix_res.is_err());
     assert!(fix_res.unwrap_err().contains("Unknown issue ID"));
+}
+
+#[test]
+fn parse_winsxs_handles_hostile_and_boundary_outputs() {
+    let cases = [
+        (
+            "weird_whitespace_crlf",
+            "        Explorer Reported Size of Component Store   :   12.34 GB   \r\n\
+                     Backups and Disabled Features   :   3.50 GB   \r\n\
+                     Cache and Temporary Data   :   0.50 GB   \r\n\
+                     Number of Reclaimable Packages   :   99   \r\n\
+                     Component Store Cleanup Recommended   :   yEs   \r\n",
+            true,
+            99,
+            Some("12.34 GB"),
+            Some("3.50 GB"),
+            Some("0.50 GB"),
+        ),
+        (
+            "german_tabs_uppercase_ja",
+            "\tGröße des Komponentenspeichers laut Explorer\t:\t14.88 GB\r\n\
+             \tSicherungen und deaktivierte Features\t:\t4.10 GB\r\n\
+             \tCache und temporäre Daten\t:\t0.90 GB\r\n\
+             \tAnzahl der wiederverwendbaren Pakete\t:\t12\r\n\
+             \tBereinigung des Komponentenspeichers empfohlen\t:\tJA\r\n",
+            true,
+            12,
+            Some("14.88 GB"),
+            Some("4.10 GB"),
+            Some("0.90 GB"),
+        ),
+        ("empty", "", false, 0, None, None, None),
+        (
+            "no_colons_garbage",
+            "Random output without delimiter\n123456789",
+            false,
+            0,
+            None,
+            None,
+            None,
+        ),
+        (
+            "dism_error_output",
+            "Error: 0x800f0806\nDISM failed to analyze component store.\n",
+            false,
+            0,
+            None,
+            None,
+            None,
+        ),
+        (
+            "recommended_yes_zero_packages",
+            "Component Store Cleanup Recommended : Yes\nNumber of Reclaimable Packages : 0\n",
+            true,
+            0,
+            None,
+            None,
+            None,
+        ),
+        (
+            "extreme_package_count",
+            "Component Store Cleanup Recommended : Yes\nNumber of Reclaimable Packages : 999999\n",
+            true,
+            999_999,
+            None,
+            None,
+            None,
+        ),
+    ];
+
+    for (label, input, rec, pkgs, reported, backups, cache) in cases {
+        let res = parse_winsxs_analysis(input);
+        assert_eq!(res.cleanup_recommended, rec, "case '{label}'");
+        assert_eq!(res.reclaimable_packages, pkgs, "case '{label}'");
+        assert_eq!(
+            res.reported_size.as_deref(),
+            reported,
+            "case '{label}' reported_size"
+        );
+        assert_eq!(
+            res.backups_size.as_deref(),
+            backups,
+            "case '{label}' backups_size"
+        );
+        assert_eq!(
+            res.cache_size.as_deref(),
+            cache,
+            "case '{label}' cache_size"
+        );
+    }
+}
+
+#[tokio::test]
+async fn winsxs_fix_propagates_dism_failures() {
+    let cases = [
+        (
+            1,
+            "Error: 0x800f0806 The component store is corrupted.",
+            "0x800f0806",
+        ),
+        (5, "Error: 5 Access is denied.", "Access is denied"),
+        (
+            87,
+            "Error: 87 The parameter is incorrect.",
+            "The parameter is incorrect",
+        ),
+    ];
+
+    for (code, stderr, expected_snippet) in cases {
+        let mock = MockCommandRunner::new();
+        mock.add_response("StartComponentCleanup", CmdOutput::failed(code, stderr));
+        let td = TempDir::new(&format!("winsxs_fix_fail_{code}"));
+        let err = sandboxed(&td, Arc::new(mock))
+            .fix("sys_clean_winsxs", None)
+            .await
+            .expect_err("non-zero StartComponentCleanup must return Err");
+        assert!(
+            err.contains(expected_snippet),
+            "exit {code}: expected '{expected_snippet}' in '{err}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn winsxs_scan_flags_reclaimable_packages_even_when_recommended_is_no() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "AnalyzeComponentStore",
+        CmdOutput::ok(
+            "Explorer Reported Size of Component Store : 9.00 GB\n\
+             Actual Size of Component Store : 8.50 GB\n\
+             Number of Reclaimable Packages : 4\n\
+             Component Store Cleanup Recommended : No\n",
+        ),
+    );
+
+    let td = TempDir::new("winsxs_reclaimable_no_rec");
+    let issues = sandboxed(&td, Arc::new(mock)).scan(None).await.unwrap();
+    assert!(
+        issues.iter().any(|i| i.id == "sys_clean_winsxs"),
+        "reclaimable packages > 0 must raise sys_clean_winsxs even when Recommended is No"
+    );
+}
+
+/// Any user process can plant a junction where a profile cache is swept: here
+/// in place of `%LOCALAPPDATA%\CrashDumps`, and on the way to the DirectX
+/// shader cache. Targets behind junctions must be neither measured nor emptied.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_junction_in_place_of_a_swept_folder_is_left_alone() {
+    use std::os::windows::process::CommandExt;
+
+    let make_junction = |link: &Path, target: &Path| {
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    };
+
+    let td = TempDir::new("junction_swept_root");
+    let module = sandboxed_with_threshold(
+        &td,
+        Arc::new(MockCommandRunner::with_default_success()),
+        TEST_THRESHOLD_MB,
+    );
+    let big = 2 * 1024 * 1024;
+    let document = td.write_file("victim/keep.docx", b"");
+    let shader = td.write_file("elsewhere/ShaderCache/keep.bin", b"");
+    for file in [&document, &shader] {
+        File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_len(big)
+            .unwrap();
+    }
+
+    let local = td.join("AppData").join("Local");
+    create_dir_all(local.join("Microsoft")).unwrap();
+    let dumps = local.join("CrashDumps");
+    let directx = local.join("Microsoft").join("DirectX");
+    make_junction(&dumps, &td.join("victim"));
+    make_junction(&directx, &td.join("elsewhere"));
+
+    assert_eq!(scan_path_recursive(&td.join("victim")).bytes, big);
+    assert_eq!(scan_path_recursive(&dumps).files, 0);
+    assert_eq!(scan_path_recursive(&directx.join("ShaderCache")).files, 0);
+
+    let issues = module.scan(None).await.unwrap();
+    let raised: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+    assert!(!raised.contains(&"sys_clean_error_reporting"), "{raised:?}");
+    assert!(!raised.contains(&"sys_clean_shader_certs"), "{raised:?}");
+
+    for id in ["sys_clean_error_reporting", "sys_clean_shader_certs"] {
+        module.fix(id, None).await.unwrap();
+    }
+    assert_eq!(clean_path_contents(&dumps).deleted_files, 0);
+    assert!(
+        document.exists(),
+        "target behind CrashDumps junction survived"
+    );
+    assert!(shader.exists(), "target behind DirectX junction survived");
+
+    std::fs::remove_dir(&dumps).unwrap();
+    std::fs::remove_dir(&directx).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn clean_path_contents_deletes_unlocked_and_skips_locked_siblings() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let td = TempDir::new("locked_sibling_tolerance");
+    let unlocked = td.write_file("unlocked.txt", b"freely deletable");
+    let locked = td.write_file("locked.txt", b"locked with FILE_SHARE_NONE");
+
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .expect("acquire exclusive lock");
+
+    let clean = clean_path_contents(td.path());
+    drop(hold);
+
+    assert_eq!(clean.deleted_files, 1);
+    assert_eq!(clean.freed_bytes, 16);
+    assert_eq!(clean.skipped_locked, 1);
+    assert_eq!(clean.locked_bytes, 27);
+    assert!(!unlocked.exists());
+    assert!(locked.exists());
+}
+
+#[test]
+fn scan_and_clean_path_edge_cases() {
+    let td = TempDir::new("scan_clean_edges");
+
+    // Non-existent and empty directories return zeros without error.
+    let missing = td.join("does_not_exist");
+    assert_eq!(scan_path_recursive(&missing), DirStats::default());
+    assert_eq!(clean_path_contents(&missing), CleanStats::default());
+
+    let empty = td.create_dir("empty");
+    assert_eq!(scan_path_recursive(&empty), DirStats::default());
+    assert_eq!(clean_path_contents(&empty), CleanStats::default());
+
+    // Deeply nested directories, zero-byte files, and special characters in filenames.
+    let deep = td.write_file(
+        "work/l1/l2/l3/l4/l5/l6/l7/l8/l9/l10/chunk.bin",
+        [0xAAu8; 1024],
+    );
+    let zero = td.write_file("work/zero.tmp", b"");
+    let special1 = td.write_file("work/~DF12345.TMP", [0u8; 500]);
+    let special2 = td.write_file("work/temp_file (1) [backup].tmp", [0u8; 600]);
+
+    let work = td.join("work");
+    let stats = scan_path_recursive(&work);
+    assert_eq!(stats.files, 4);
+    assert_eq!(stats.bytes, 2124);
+
+    let clean = clean_path_contents(&work);
+    assert_eq!(clean.deleted_files, 4);
+    assert_eq!(clean.freed_bytes, 2124);
+    assert!(!deep.exists() && !zero.exists() && !special1.exists() && !special2.exists());
+}
+
+#[test]
+fn log_cleaner_respects_extensions_case_unicode_and_missing_dirs() {
+    let td = TempDir::new("log_ext_unicode_case");
+
+    let missing = td.join("missing_panther");
+    assert_eq!(scan_log_dir_files(&missing), DirStats::default());
+    assert_eq!(clean_log_dir_files(&missing), CleanStats::default());
+
+    // Deletable log/archive files across mixed case and Unicode names.
+    let deletable = [
+        td.write_file("panther/UPPER.LOG", [0u8; 100]),
+        td.write_file("cbs/Mixed.Cab", [0u8; 200]),
+        td.write_file("dism/BACKUP.BAK", [0u8; 300]),
+        td.write_file("traces/Trace.ETL", [0u8; 400]),
+        td.write_file("logs/protokoll_währung_€_äöü.log", [0u8; 500]),
+        td.write_file("logs/диагностика_2026.txt", [0u8; 600]),
+    ];
+    // Non-log files that must strictly survive.
+    let preserved = [
+        td.write_file("panther/unattend.xml", b"<xml/>"),
+        td.write_file("panther/setup.ini", b"[cfg]"),
+        td.write_file("cbs/registry.dat", b"dat"),
+        td.write_file("dism/helper.exe", b"exe"),
+        td.write_file("logs/app.dll", b"dll"),
+        td.write_file("logs/driver.sys", b"sys"),
+    ];
+
+    let stats = scan_log_dir_files(td.path());
+    assert_eq!(stats.files, deletable.len());
+    assert_eq!(stats.bytes, 2100);
+
+    let clean = clean_log_dir_files(td.path());
+    assert_eq!(clean.deleted_files, deletable.len());
+    assert_eq!(clean.freed_bytes, 2100);
+    for path in deletable {
+        assert!(!path.exists(), "log file should be deleted: {path:?}");
+    }
+    for path in preserved {
+        assert!(path.exists(), "non-log file must be preserved: {path:?}");
+    }
+}
+
+#[test]
+fn path_discovery_covers_all_cleaner_roots_and_roaming_firefox() {
+    let td = TempDir::new("path_discovery_roots");
+    let local = td.join("Local");
+    let roaming = td.join("Roaming");
+    let prog = td.join("ProgramData");
+    let user = td.join("User");
+    let win = td.join("Windows");
+
+    // Browser caches including Roaming Firefox and non-profile Chromium directories.
+    td.write_file("Local/Google/Chrome/User Data/Default/Cache/f1", b"a");
+    td.write_file("Local/Google/Chrome/User Data/Crashpad/reports/c1", b"x");
+    td.write_file("Local/Google/Chrome/User Data/GrShaderCache/c2", b"x");
+    td.write_file(
+        "Local/Mozilla/Firefox/Profiles/abcd.default-release/cache2/entries/1",
+        b"b",
+    );
+    td.write_file(
+        "Roaming/Mozilla/Firefox/Profiles/efgh.dev-edition/cache2/entries/2",
+        b"c",
+    );
+    let browser_dirs = discover_browser_cache_dirs(&local, &roaming);
+    // 3 Chrome Default caches + 2 Firefox cache2 dirs (Local + Roaming).
+    assert_eq!(browser_dirs.len(), 5);
+    assert_eq!(
+        browser_dirs
+            .iter()
+            .map(|d| scan_path_recursive(d).files)
+            .sum::<usize>(),
+        3
+    );
+
+    // WER + CrashDumps (4 Local WER + 1 CrashDumps + 4 ProgramData WER = 9).
+    td.write_file("Local/Microsoft/Windows/WER/ReportArchive/r1.wer", b"1");
+    td.write_file("Local/CrashDumps/app.dmp", b"2");
+    td.write_file(
+        "ProgramData/Microsoft/Windows/WER/ReportArchive/r2.wer",
+        b"3",
+    );
+    let wer_dirs = discover_wer_and_dump_dirs(&local, &prog);
+    assert_eq!(wer_dirs.len(), 9);
+    assert_eq!(
+        wer_dirs
+            .iter()
+            .map(|d| scan_path_recursive(d).files)
+            .sum::<usize>(),
+        3
+    );
+
+    // Shader + certificate caches (4 dirs), system temp (2 dirs), WUDO (2 dirs).
+    assert_eq!(discover_shader_and_cert_dirs(&local, &user).len(), 4);
+    assert_eq!(discover_system_temp_dirs(&win).len(), 2);
+    assert_eq!(discover_delivery_optimization_dirs(&win).len(), 2);
+}
+
+#[tokio::test]
+async fn delivery_optimization_fix_tolerates_cmdlet_failure_when_sweep_succeeds() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "Delete-DeliveryOptimizationCache",
+        CmdOutput::failed(
+            1,
+            "The term 'Delete-DeliveryOptimizationCache' is not recognized.",
+        ),
+    );
+    let td = TempDir::new("wudo_cmdlet_missing");
+    let chunk = td.write_file(
+        "Windows/SoftwareDistribution/DeliveryOptimization/chunk.bin",
+        [5u8; 512],
+    );
+
+    let res = sandboxed(&td, Arc::new(mock))
+        .fix("sys_clean_delivery_optimization", None)
+        .await;
+    assert!(
+        res.is_ok(),
+        "filesystem sweep should rescue missing cmdlet: {res:?}"
+    );
+    assert!(!chunk.exists());
+}
+
+#[tokio::test]
+async fn recycle_bin_fix_propagates_powershell_errors() {
+    for stderr in [
+        "Clear-RecycleBin : Access to the path is denied.",
+        "Cannot find path 'C:\\$Recycle.Bin' because it does not exist.",
+    ] {
+        let mock = MockCommandRunner::new();
+        mock.add_response("Clear-RecycleBin", CmdOutput::failed(1, stderr));
+        let td = TempDir::new("recycle_bin_ps_err");
+        let err = sandboxed(&td, Arc::new(mock))
+            .fix("sys_clean_recycle_bin", None)
+            .await
+            .expect_err("failed PowerShell Recycle Bin clear must return Err");
+        assert!(err.contains(stderr), "expected '{stderr}' in '{err}'");
+    }
 }
