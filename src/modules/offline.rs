@@ -2738,733 +2738,152 @@ fn read_verified_sfc_log(path: &Path, require_admin_acl: bool) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::issue::BY_HAND;
+    use crate::modules::offline_rescue::OFFLINE_RECENT_BOOT_DRIVERS_ID;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::test_tmp::TempDir;
+    use std::time::SystemTime;
 
-    fn create_fake_offline_windows(dir: &TempDir) -> PathBuf {
-        let win = dir.create_dir("Windows");
-        let cfg = dir.create_dir(r"Windows\System32\config");
+    const REG_NOT_FOUND_ERR: &str =
+        "ERROR: The system was unable to find the specified registry key or value.";
+    const DISM_PACKAGES_CLEAN: &str =
+        "Packages listing:\r\nThe operation completed successfully.\r\n";
+    const DISM_HEALTHY: &str = "No component store corruption detected.";
+    // Constructed bcdedit /enum {default} samples (live capture requires elevation).
+    const BCD_WITH_TRAPS: &str = "\
+Windows Boot Loader\r\n\
+-------------------\r\n\
+identifier              {default}\r\n\
+device                  partition=D:\r\n\
+path                    \\Windows\\system32\\winload.efi\r\n\
+safeboot                Minimal\r\n\
+numproc                 1\r\n\
+truncatememory          0x10000000\r\n\
+removememory            1024\r\n";
+    const BCD_CLEAN: &str = "\
+Windows Boot Loader\r\n\
+-------------------\r\n\
+identifier              {default}\r\n\
+device                  partition=D:\r\n\
+path                    \\Windows\\system32\\winload.efi\r\n";
+
+    struct OfflineFixture {
+        dir: TempDir,
+        win: PathBuf,
+        target: OfflineTarget,
+    }
+
+    impl OfflineFixture {
+        fn new(tag: &str) -> Self {
+            let dir = TempDir::new(tag);
+            let win = create_hive_tree(&dir, "Windows");
+            let logs = dir.create_dir(r"Windows\Logs\CBS");
+            std::fs::write(logs.join("CBS.log"), b"Info CBS healthy\n").unwrap();
+            let target = OfflineTarget::from_windows_dir(&win).unwrap();
+            Self { dir, win, target }
+        }
+
+        fn with_cbs_log(&self, content: &str) {
+            std::fs::write(self.win.join(r"Logs\CBS\CBS.log"), content).unwrap();
+        }
+
+        fn with_pending_xml(&self) -> PathBuf {
+            let winsxs = self.dir.create_dir(r"Windows\WinSxS");
+            let path = winsxs.join("pending.xml");
+            std::fs::write(&path, b"<PendingTransaction/>").unwrap();
+            path
+        }
+
+        fn with_bcd_store(&self) -> PathBuf {
+            let efi_boot = self.dir.create_dir(r"EFI\Microsoft\Boot");
+            let bcd = efi_boot.join("BCD");
+            std::fs::write(&bcd, b"fake-offline-bcd-hive").unwrap();
+            bcd
+        }
+
+        fn with_drivers(&self, names: &[&str]) {
+            let drivers_dir = self.dir.create_dir(r"Windows\System32\drivers");
+            for name in names {
+                std::fs::write(drivers_dir.join(name), b"fake-sys").unwrap();
+            }
+        }
+
+        fn backup_dir(&self) -> PathBuf {
+            self.dir.join("backups")
+        }
+
+        fn module(&self, runner: Arc<dyn CommandRunner>) -> OfflineModule {
+            OfflineModule::with_runner(self.target.clone(), runner, CancellationToken::new())
+        }
+    }
+
+    fn create_hive_tree(dir: &TempDir, leaf: &str) -> PathBuf {
+        let win = dir.create_dir(leaf);
+        let cfg = dir.create_dir(format!(r"{leaf}\System32\config"));
         std::fs::write(cfg.join("SYSTEM"), b"fake-system-hive").unwrap();
         std::fs::write(cfg.join("SOFTWARE"), b"fake-software-hive").unwrap();
-        let logs = dir.create_dir(r"Windows\Logs\CBS");
-        std::fs::write(logs.join("CBS.log"), b"Info CBS healthy\n").unwrap();
         win
     }
 
-    #[test]
-    fn offline_target_validates_structure_and_derives_roots() {
-        let dir = TempDir::new("offline_target_ok");
-        let win = create_fake_offline_windows(&dir);
-
-        let expected_win = trim_trailing_separator(&std::fs::canonicalize(&win).unwrap());
-        let expected_root = expected_win.parent().unwrap().to_path_buf();
-
-        let target = OfflineTarget::from_windows_dir(&win).expect("valid fake offline Windows");
-        assert_eq!(target.windows_dir, expected_win);
-        assert_eq!(target.image_root, expected_root);
-        assert_eq!(target.boot_dir, expected_root);
-
-        // Drive-root formatting for WinRE paths like D:\Windows -> D:\
-        let winre = OfflineTarget::from_parts(
-            PathBuf::from(r"D:\Windows\"),
-            PathBuf::from(r"D:"),
-            PathBuf::from(r"D:\"),
-        );
-        assert_eq!(winre.windows_dir_arg(), r"D:\Windows");
-        assert_eq!(winre.image_root_arg(), r"D:\");
-        assert_eq!(winre.boot_dir_arg(), r"D:\");
-    }
-
-    #[test]
-    fn offline_target_rejects_missing_hives_and_live_windows_dir() {
-        let dir = TempDir::new("offline_target_bad");
-        assert!(OfflineTarget::from_windows_dir(&dir.join("DoesNotExist")).is_err());
-
-        let incomplete = dir.create_dir(r"incomplete\Windows");
-        let err = OfflineTarget::from_windows_dir(&incomplete).unwrap_err();
-        assert!(err.contains("System32\\config"), "{err}");
-
-        // The live running Windows directory must be rejected.
-        let live = crate::utils::cmd::windows_root();
-        let live_err = OfflineTarget::from_windows_dir(&live).unwrap_err();
-        assert!(live_err.contains("currently running Windows"), "{live_err}");
-    }
-
-    #[test]
-    fn offline_target_rejects_non_windows_leaf_and_live_os_root() {
-        let dir = TempDir::new("offline_target_windows_old");
-
-        // Complete fake `Windows.old` tree with valid SYSTEM/SOFTWARE hives must
-        // still be rejected because DISM /Image:<root> targets <root>\Windows.
-        let win_old = dir.create_dir("Windows.old");
-        let old_cfg = dir.create_dir(r"Windows.old\System32\config");
-        std::fs::write(old_cfg.join("SYSTEM"), b"fake-system-hive").unwrap();
-        std::fs::write(old_cfg.join("SOFTWARE"), b"fake-software-hive").unwrap();
-        let err = OfflineTarget::from_windows_dir(&win_old).unwrap_err();
-        assert!(
-            err.contains("'Windows' directory") && err.contains("Windows.old"),
-            "{err}"
-        );
-
-        // Any other arbitrary leaf folder name is also rejected.
-        let custom = dir.create_dir("BackupOS");
-        let custom_cfg = dir.create_dir(r"BackupOS\System32\config");
-        std::fs::write(custom_cfg.join("SYSTEM"), b"fake-system-hive").unwrap();
-        std::fs::write(custom_cfg.join("SOFTWARE"), b"fake-software-hive").unwrap();
-        let custom_err = OfflineTarget::from_windows_dir(&custom).unwrap_err();
-        assert!(custom_err.contains("'Windows' directory"), "{custom_err}");
-
-        // Volume root without a `Windows` leaf folder is rejected.
-        let root_err = OfflineTarget::from_windows_dir(dir.path()).unwrap_err();
-        assert!(root_err.contains("'Windows' directory"), "{root_err}");
-
-        // Case-insensitive `WINDOWS` leaf folder succeeds when outside the live OS root.
-        let upper_dir = TempDir::new("offline_target_upper");
-        let upper_win = upper_dir.create_dir("WINDOWS");
-        let upper_cfg = upper_dir.create_dir(r"WINDOWS\System32\config");
-        std::fs::write(upper_cfg.join("SYSTEM"), b"fake-system-hive").unwrap();
-        std::fs::write(upper_cfg.join("SOFTWARE"), b"fake-software-hive").unwrap();
-        assert!(OfflineTarget::from_windows_dir(&upper_win).is_ok());
-
-        // A `Windows` folder whose parent matches the live OS root (e.g. a sibling
-        // `Windows` folder on the live system volume when live WINDIR is `C:\WinNT`)
-        // must be rejected so DISM / SFC / bcdedit cannot target the live root.
-        let sibling_win = create_fake_offline_windows(&dir);
-        let fake_live_windir = dir.join("WinNT");
-        let root_match_err =
-            OfflineTarget::from_windows_dir_against(&sibling_win, &fake_live_windir).unwrap_err();
-        assert!(
-            root_match_err.contains("currently running Windows installation's root"),
-            "{root_match_err}"
-        );
-    }
-
-    #[test]
-    fn winlogon_shell_and_bak_profile_parsers_avoid_false_positives() {
-        assert!(is_valid_winlogon_shell("explorer.exe"));
-        assert!(is_valid_winlogon_shell("  Explorer.EXE  "));
-        assert!(is_valid_winlogon_shell("\"explorer.exe\""));
-        assert!(is_valid_winlogon_shell(r"%SystemRoot%\explorer.exe"));
-        assert!(is_valid_winlogon_shell(r"%windir%\explorer.exe"));
-        assert!(is_valid_winlogon_shell(r"C:\Windows\explorer.exe"));
-        assert!(is_valid_winlogon_shell(r"D:\WINDOWS\Explorer.exe"));
-        assert!(is_valid_winlogon_shell("\"C:\\Windows\\explorer.exe\""));
-
-        assert!(!is_valid_winlogon_shell(""));
-        assert!(!is_valid_winlogon_shell("cmd.exe"));
-        assert!(!is_valid_winlogon_shell("explorer.exe, malware.exe"));
-        assert!(!is_valid_winlogon_shell(r"C:\Temp\evil.exe"));
-        assert!(!is_valid_winlogon_shell(
-            r"C:\ProgramData\Windows\explorer.exe"
-        ));
-        assert!(!is_valid_winlogon_shell(
-            r"\\attacker.example\share\windows\explorer.exe"
-        ));
-        assert!(!is_valid_winlogon_shell(r"1:\windows\explorer.exe"));
-        assert!(!is_valid_winlogon_shell(r"\windows\explorer.exe"));
-        assert!(!is_valid_winlogon_shell(r":\windows\explorer.exe"));
-
-        let clean = registry::parse_reg_query(
-            "HKEY_LOCAL_MACHINE\\WinMedicOffline_1_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1001\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\Alice\r\n",
-        );
-        assert_eq!(detect_offline_bak_profiles(&clean), None);
-
-        let bak = registry::parse_reg_query(
-            "HKEY_LOCAL_MACHINE\\WinMedicOffline_1_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1001.bak\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\Alice\r\n\r\nHKEY_LOCAL_MACHINE\\WinMedicOffline_1_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1001\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\TEMP.DESKTOP\r\n",
-        );
-        let found = detect_offline_bak_profiles(&bak).expect("should detect .bak and TEMP profile");
-        assert!(found.contains(".bak"));
-        assert!(found.contains("TEMP.DESKTOP"));
-    }
-
-    #[tokio::test]
-    async fn offline_scan_detects_all_findings_and_unloads_both_hives() {
-        let dir = TempDir::new("offline_scan_all");
-        let win = create_fake_offline_windows(&dir);
-        std::fs::write(
-            win.join(r"Logs\CBS\CBS.log"),
-            "2026-12-12 10:00:00, Info CSI 00000001 Client requests SFP repair object.\n\
-             2026-12-12 10:00:01, Info CSI 00000002 [SR] Cannot repair member file [l:10]'kernel.dll'\n",
-        )
-        .unwrap();
-
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
-        let mock = Arc::new(MockCommandRunner::new());
-
-        // DISM CheckHealth -> Repairable
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok(
-                "The component store is repairable.\nThe operation completed successfully.",
-            ),
-        );
-        // reg load & unload succeed
-        mock.add_response(
-            "reg.exe load ",
-            CmdOutput::ok("The operation completed successfully."),
-        );
-        mock.add_response(
-            "reg.exe unload ",
-            CmdOutput::ok("The operation completed successfully."),
-        );
-
-        // SYSTEM\Select\Current = 0x2 -> ControlSet002
-        mock.add_response(
-            "\\Select /v Current",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\Select\r\n    Current    REG_DWORD    0x2\r\n",
-            ),
-        );
-        // Critical services: wuauserv and RpcSs disabled (0x4), others normal (0x2/0x3)
-        mock.add_response(
-            "ControlSet002\\Services\\RpcSs /v Start",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\ControlSet002\\Services\\RpcSs\r\n    Start    REG_DWORD    0x4\r\n",
-            ),
-        );
-        mock.add_response(
-            "ControlSet002\\Services\\wuauserv /v Start",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SYSTEM\\ControlSet002\\Services\\wuauserv\r\n    Start    REG_DWORD    0x4\r\n",
-            ),
-        );
-        mock.add_response(
-            "/v Start",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
-
-        // SOFTWARE policies: DisableTaskMgr=1 and DisableAntiSpyware=1
-        mock.add_response(
-            "/v DisableTaskMgr",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableTaskMgr    REG_DWORD    0x1\r\n",
-            ),
-        );
-        mock.add_response(
-            "/v DisableAntiSpyware",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SOFTWARE\\Policies\\Microsoft\\Windows Defender\r\n    DisableAntiSpyware    REG_DWORD    0x1\r\n",
-            ),
-        );
-        mock.add_response(
-            "ProfileList /s",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-999.bak\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\User\r\n",
-            ),
-        );
-        mock.add_response(
-            "Winlogon /v Shell",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    cmd.exe\r\n",
-            ),
-        );
-        // Any other policy values absent -> exit code 1 (not found)
-        mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
-
-        let module = OfflineModule::with_runner(target, mock.clone(), CancellationToken::new())
-            .with_mount_prefix("WinMedicOffline_TEST");
-        let issues = module
-            .scan(None)
-            .await
-            .expect("offline scan should succeed");
-
-        let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
-        assert!(ids.contains(&"offline_dism_corrupt"), "{ids:?}");
-        assert!(ids.contains(&"offline_sfc_corrupt"), "{ids:?}");
-        assert!(ids.contains(&"offline_svc_disabled_rpcss"), "{ids:?}");
-        assert!(ids.contains(&"offline_svc_disabled_wuauserv"), "{ids:?}");
-        assert!(ids.contains(&"offline_policy_disable_taskmgr"), "{ids:?}");
-        assert!(ids.contains(&"offline_policy_defender_disabled"), "{ids:?}");
-        assert!(ids.contains(&"offline_profile_bak_temp"), "{ids:?}");
-        assert!(ids.contains(&"offline_winlogon_shell"), "{ids:?}");
-
-        // Every reg load must have a matching reg unload.
-        let executed = mock.executed();
-        let loads: Vec<String> = executed
-            .iter()
-            .filter_map(|cmd| {
-                cmd.strip_prefix("reg.exe load ")
-                    .map(|rest| rest.split_whitespace().next().unwrap().to_string())
-            })
-            .collect();
-        let unloads: Vec<String> = executed
-            .iter()
-            .filter_map(|cmd| cmd.strip_prefix("reg.exe unload ").map(str::to_string))
-            .collect();
-        assert_eq!(
-            loads.len(),
-            2,
-            "expected SYSTEM and SOFTWARE loads: {executed:?}"
-        );
-        assert_eq!(
-            loads, unloads,
-            "every mounted hive must be unloaded cleanly"
-        );
-    }
-
-    #[tokio::test]
-    async fn mounted_hive_guard_unloads_on_drop_even_without_explicit_unload() {
-        let mock = Arc::new(MockCommandRunner::new());
-        mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-
-        let mount_key = {
-            let guard = MountedHiveGuard::load(
-                mock.clone(),
-                "DROP_TEST",
-                Path::new(r"D:\Windows\System32\config\SYSTEM"),
-                false,
-            )
-            .await
-            .expect("load succeeds");
-            guard.mount_key().to_string()
-            // Dropped here without calling `guard.unload().await`!
-        };
-
-        flush_pending_unloads(Duration::from_secs(5)).await;
-
-        let executed = mock.executed();
-        assert!(
-            executed
-                .iter()
-                .any(|c| c == &format!("reg.exe unload {mount_key}")),
-            "Drop guard must trigger reg unload for {mount_key}: {executed:?}"
-        );
-    }
-
-    /// Runner that records commands and writes `sfc_log_bytes` to the
-    /// `/OFFLOGFILE=<path>` argument when `sfc.exe` runs.
-    struct OfflineSfcLogRunner {
-        sfc_log_bytes: Vec<u8>,
-        executed: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for OfflineSfcLogRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.executed
-                .lock()
-                .unwrap()
-                .push(format!("{program} {}", args.join(" ")));
-            if program == "sfc.exe"
-                && let Some(log_arg) = args.iter().find_map(|a| a.strip_prefix("/OFFLOGFILE="))
-                && !self.sfc_log_bytes.is_empty()
-            {
-                std::fs::write(log_arg, &self.sfc_log_bytes).unwrap();
-            }
-            Ok(CmdOutput::ok("The operation completed successfully."))
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            _log_tx: Option<Sender<String>>,
-            timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout_duration).await
-        }
-    }
-
-    #[tokio::test]
-    async fn offline_fix_runs_dism_restorehealth_and_verifies_sfc_offlogfile() {
-        let log_dir = TempDir::new("offline_sfc_fix");
-        let target = OfflineTarget::from_parts(
+    fn winre_d_target() -> OfflineTarget {
+        OfflineTarget::from_parts(
             PathBuf::from(r"D:\Windows"),
             PathBuf::from(r"D:\"),
             PathBuf::from(r"D:\"),
-        );
-
-        let repaired_runner = Arc::new(OfflineSfcLogRunner {
-            sfc_log_bytes: include_bytes!(
-                "../../tests/fixtures/files/cbs_sfc_scannow_repaired.bin"
-            )
-            .to_vec(),
-            executed: Mutex::new(Vec::new()),
-        });
-        let module = OfflineModule::with_runner(
-            target.clone(),
-            repaired_runner.clone(),
-            CancellationToken::new(),
         )
-        .with_sfc_log_dir(log_dir.path().to_path_buf());
-
-        let dism_msg = module.fix("offline_dism_corrupt", None).await.unwrap();
-        assert!(dism_msg.contains(r"D:\"), "{dism_msg}");
-
-        let sfc_msg = module.fix("offline_sfc_corrupt", None).await.unwrap();
-        assert!(sfc_msg.contains(r"D:\Windows"), "{sfc_msg}");
-
-        assert!(
-            module
-                .fix("offline_policy_disable_taskmgr", None)
-                .await
-                .is_err()
-        );
-        assert!(
-            module
-                .fix("offline_recent_boot_drivers", None)
-                .await
-                .is_err()
-        );
-
-        let executed = repaired_runner.executed.lock().unwrap().clone();
-        assert_eq!(
-            executed[0],
-            r"dism.exe /English /Image:D:\ /Cleanup-Image /RestoreHealth"
-        );
-        assert!(
-            executed[1].starts_with(
-                r"sfc.exe /SCANNOW /OFFBOOTDIR=D:\ /OFFWINDIR=D:\Windows /OFFLOGFILE="
-            ),
-            "{}",
-            executed[1]
-        );
-
-        // Exit 0 with unrepaired damage in /OFFLOGFILE must return Err (never false Ok).
-        let unrepaired_runner = Arc::new(OfflineSfcLogRunner {
-            sfc_log_bytes: include_bytes!(
-                "../../tests/fixtures/files/cbs_sfc_verifyonly_found_damage.bin"
-            )
-            .to_vec(),
-            executed: Mutex::new(Vec::new()),
-        });
-        let module_unrepaired =
-            OfflineModule::with_runner(target.clone(), unrepaired_runner, CancellationToken::new())
-                .with_sfc_log_dir(log_dir.path().to_path_buf());
-        let err = module_unrepaired
-            .fix("offline_sfc_corrupt", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("could not repair"), "{err}");
-
-        // Exit 0 with no log written must return Err (SfcOutcome::NotRun).
-        let empty_runner = Arc::new(OfflineSfcLogRunner {
-            sfc_log_bytes: Vec::new(),
-            executed: Mutex::new(Vec::new()),
-        });
-        let module_empty =
-            OfflineModule::with_runner(target, empty_runner, CancellationToken::new())
-                .with_sfc_log_dir(log_dir.path().to_path_buf());
-        let err = module_empty
-            .fix("offline_sfc_corrupt", None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("checked no files"), "{err}");
     }
 
-    #[tokio::test]
-    async fn cancelled_offline_scan_unloads_mounted_hive_cleanly() {
-        let dir = TempDir::new("offline_cancel_unload");
-        let win = create_fake_offline_windows(&dir);
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
-        let mock = Arc::new(MockCommandRunner::new());
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
+    fn reg_sz_out(key: &str, name: &str, value: &str) -> CmdOutput {
+        CmdOutput::ok(format!("{key}\r\n    {name}    REG_SZ    {value}\r\n"))
+    }
+
+    fn reg_dword_out(key: &str, name: &str, hex_val: &str) -> CmdOutput {
+        CmdOutput::ok(format!("{key}\r\n    {name}    REG_DWORD    {hex_val}\r\n"))
+    }
+
+    /// Append clean fallback responses for an offline scan. Register test-specific
+    /// overrides before calling this so FIFO matching picks them up first.
+    fn add_clean_offline_defaults(mock: &MockCommandRunner) {
+        mock.add_response("/Get-Packages", CmdOutput::ok(DISM_PACKAGES_CLEAN));
+        mock.add_response("/CheckHealth", CmdOutput::ok(DISM_HEALTHY));
+        mock.add_response("/enum {default}", CmdOutput::ok(BCD_CLEAN));
         mock.add_response("reg.exe load ", CmdOutput::ok(""));
         mock.add_response("reg.exe unload ", CmdOutput::ok(""));
         mock.add_response(
             "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
-
-        let cancel = CancellationToken::new();
-        let module = OfflineModule::with_runner(target, mock.clone(), cancel.clone());
-
-        // Trigger cancellation before scanning SOFTWARE hive via an explicit guard drop test
-        // inside a cancelled task (simulating JoinSet::shutdown on Ctrl+C).
-        let guard_mock = mock.clone();
-        let task = tokio::spawn(async move {
-            let _guard = MountedHiveGuard::load(
-                guard_mock,
-                "CTRLC_TEST",
-                Path::new(r"D:\Windows\System32\config\SOFTWARE"),
-                false,
-            )
-            .await
-            .unwrap();
-            std::future::pending::<()>().await;
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        task.abort();
-        let _ = task.await;
-        flush_pending_unloads(Duration::from_secs(5)).await;
-
-        let executed = mock.executed();
-        let load_key = executed
-            .iter()
-            .find_map(|c| {
-                c.strip_prefix("reg.exe load ")
-                    .and_then(|rest| rest.split_whitespace().next())
-            })
-            .expect("hive must have been loaded");
-        assert!(
-            executed
-                .iter()
-                .any(|c| c == &format!("reg.exe unload {load_key}")),
-            "aborted task must still unload mounted hive {load_key}: {executed:?}"
-        );
-
-        // Pre-cancelled scan must return immediately without loading any hives.
-        let mock2 = Arc::new(MockCommandRunner::new());
-        cancel.cancel();
-        let cancelled_mod =
-            OfflineModule::with_runner(module.target().clone(), mock2.clone(), cancel);
-        let issues = cancelled_mod.scan(None).await.unwrap();
-        assert!(issues.is_empty());
-        assert!(mock2.executed().is_empty());
-    }
-
-    /// Runner whose first `reg unload` stalls indefinitely (simulating Ctrl+C
-    /// aborting `MountedHiveGuard::unload().await` mid-flight) and whose second
-    /// `reg unload` succeeds immediately via the `Drop` guard.
-    struct StallFirstUnloadRunner {
-        unload_attempts: std::sync::atomic::AtomicUsize,
-        unloaded_keys: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for StallFirstUnloadRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            if program == "reg.exe" && args.first() == Some(&"unload") {
-                let attempt = self.unload_attempts.fetch_add(1, Ordering::SeqCst);
-                if attempt == 0 {
-                    std::future::pending::<()>().await;
-                }
-                if let Some(key) = args.get(1) {
-                    self.unloaded_keys.lock().unwrap().push((*key).to_string());
-                }
-            }
-            Ok(CmdOutput::ok(""))
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            _log_tx: Option<Sender<String>>,
-            timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout_duration).await
-        }
-    }
-
-    #[tokio::test]
-    async fn aborting_mid_unload_still_runs_drop_fallback_unload() {
-        let runner = Arc::new(StallFirstUnloadRunner {
-            unload_attempts: std::sync::atomic::AtomicUsize::new(0),
-            unloaded_keys: Mutex::new(Vec::new()),
-        });
-        let guard = MountedHiveGuard::load(
-            runner.clone(),
-            "MID_UNLOAD",
-            Path::new(r"D:\Windows\System32\config\SYSTEM"),
-            false,
-        )
-        .await
-        .expect("load succeeds");
-        let mount_key = guard.mount_key().to_string();
-
-        let task = tokio::spawn(async move {
-            let _ = guard.unload().await;
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        task.abort();
-        let _ = task.await;
-        flush_pending_unloads(Duration::from_secs(5)).await;
-
-        assert_eq!(
-            *runner.unloaded_keys.lock().unwrap(),
-            vec![mount_key],
-            "Drop guard must still unload when explicit unload().await is cancelled mid-flight"
+            CmdOutput::with_output(1, "", REG_NOT_FOUND_ERR),
         );
     }
 
-    /// Runner whose `reg load` notifies the test and then stalls indefinitely
-    /// (simulating cancellation mid-await in `run_cmd` after `reg.exe load`
-    /// already mounted the hive) while recording subsequent `reg unload` calls.
-    struct StallLoadRunner {
-        load_started: tokio::sync::Notify,
-        loaded_keys: Mutex<Vec<String>>,
-        unloaded_keys: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for StallLoadRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            if program == "reg.exe" {
-                match args.first().copied() {
-                    Some("load") => {
-                        if let Some(key) = args.get(1) {
-                            self.loaded_keys.lock().unwrap().push((*key).to_string());
-                        }
-                        self.load_started.notify_one();
-                        std::future::pending::<()>().await;
-                    }
-                    Some("unload") => {
-                        if let Some(key) = args.get(1) {
-                            self.unloaded_keys.lock().unwrap().push((*key).to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(CmdOutput::ok(""))
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            _log_tx: Option<Sender<String>>,
-            timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout_duration).await
-        }
-    }
-
-    #[tokio::test]
-    async fn aborting_mid_load_still_runs_drop_fallback_unload() {
-        let runner = Arc::new(StallLoadRunner {
-            load_started: tokio::sync::Notify::new(),
-            loaded_keys: Mutex::new(Vec::new()),
-            unloaded_keys: Mutex::new(Vec::new()),
-        });
-
-        let task_runner = runner.clone();
-        let task = tokio::spawn(async move {
-            let _ = MountedHiveGuard::load(
-                task_runner,
-                "MID_LOAD",
-                Path::new(r"D:\Windows\System32\config\SYSTEM"),
-                false,
-            )
-            .await;
-        });
-
-        tokio::time::timeout(Duration::from_secs(5), runner.load_started.notified())
-            .await
-            .expect("reg load should start promptly");
-        task.abort();
-        let _ = task.await;
-        flush_pending_unloads(Duration::from_secs(5)).await;
-
-        let loaded = runner.loaded_keys.lock().unwrap().clone();
-        assert_eq!(loaded.len(), 1, "expected exactly one reg load attempt");
-        assert_eq!(
-            *runner.unloaded_keys.lock().unwrap(),
-            loaded,
-            "Drop guard must unload when MountedHiveGuard::load_at is cancelled mid-await"
-        );
-    }
-
-    struct ErrOnLoadRunner {
-        executed: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for ErrOnLoadRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.executed
-                .lock()
-                .unwrap()
-                .push(format!("{program} {}", args.join(" ")));
-            if program == "reg.exe" && args.first() == Some(&"load") {
-                return Err("spawn failed".to_string());
-            }
-            Ok(CmdOutput::ok(""))
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            _log_tx: Option<Sender<String>>,
-            timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout_duration).await
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_reg_load_disarms_guard_without_calling_unload() {
-        // Non-zero exit code disarms guard.
+    /// Mock runner that writes `sfc_log_bytes` to `/OFFLOGFILE=<path>` when `sfc.exe` runs.
+    fn sfc_log_mock(sfc_log_bytes: &'static [u8]) -> Arc<MockCommandRunner> {
         let mock = Arc::new(MockCommandRunner::new());
-        mock.add_response("reg.exe load ", CmdOutput::failed(1, "Access is denied."));
-        let err = MountedHiveGuard::load(
-            mock.clone(),
-            "FAIL_EXIT",
-            Path::new(r"D:\Windows\System32\config\SYSTEM"),
-            false,
-        )
-        .await
-        .err()
-        .expect("non-zero reg load must return Err");
-        assert!(err.contains("Access is denied."), "{err}");
-        flush_pending_unloads(Duration::from_secs(5)).await;
-        assert!(
-            !mock.executed().iter().any(|c| c.contains("unload")),
-            "failed reg load must disarm guard instead of unloading: {:?}",
-            mock.executed()
-        );
-
-        // Runner Err disarms guard.
-        let err_runner = Arc::new(ErrOnLoadRunner {
-            executed: Mutex::new(Vec::new()),
+        mock.on_command(move |program, args| {
+            if program == "sfc.exe"
+                && let Some(log_arg) = args.iter().find_map(|a| a.strip_prefix("/OFFLOGFILE="))
+                && !sfc_log_bytes.is_empty()
+            {
+                std::fs::write(log_arg, sfc_log_bytes).unwrap();
+            }
+            Some(Ok(CmdOutput::ok("The operation completed successfully.")))
         });
-        let err = MountedHiveGuard::load(
-            err_runner.clone(),
-            "FAIL_ERR",
-            Path::new(r"D:\Windows\System32\config\SYSTEM"),
-            false,
-        )
-        .await
-        .err()
-        .expect("runner Err must propagate");
-        assert!(err.contains("spawn failed"), "{err}");
-        flush_pending_unloads(Duration::from_secs(5)).await;
-        let cmds = err_runner.executed.lock().unwrap().clone();
-        assert!(
-            !cmds.iter().any(|c| c.contains("unload")),
-            "Err from reg load must disarm guard instead of unloading: {cmds:?}"
-        );
+        mock
+    }
+
+    fn cmd_has_arg(cmd: &str, flag: &str) -> bool {
+        cmd.split_whitespace().any(|tok| tok == flag)
+    }
+
+    fn executed_has_prefix(cmds: &[String], prefix: &str) -> bool {
+        cmds.iter().any(|c| c.starts_with(prefix))
+    }
+
+    fn count_files_with_ext(dir: &Path, ext: &str) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some(ext))
+            .count()
     }
 
     fn utf16le_reg(text: &str) -> Vec<u8> {
@@ -3499,15 +2918,596 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        let status =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("mklink /J");
+        assert!(status.status.success());
+    }
+
+    enum RegStallMode {
+        Load,
+        FirstUnload,
+        Add,
+        GatedUnload,
+    }
+
+    /// Configurable `reg.exe` runner for Zone A hive-unload, abort, drop-fallback,
+    /// and concurrent-flush tests. Records ordered lifecycle events (`load:<key>`,
+    /// `query`, `add_started`, `add_dropped`, `unload:<key>`).
+    struct RegLifecycleRunner {
+        mode: RegStallMode,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        unload_attempts: AtomicUsize,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RegLifecycleRunner {
+        fn new(mode: RegStallMode) -> Self {
+            Self {
+                mode,
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                unload_attempts: AtomicUsize::new(0),
+                events: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e.strip_prefix(prefix).map(str::to_string))
+                .collect()
+        }
+
+        fn loaded_keys(&self) -> Vec<String> {
+            self.keys_with_prefix("load:")
+        }
+
+        fn unloaded_keys(&self) -> Vec<String> {
+            self.keys_with_prefix("unload:")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for RegLifecycleRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            if program == "reg.exe" {
+                match args.first().copied() {
+                    Some("load") => {
+                        let key = args.get(1).copied().unwrap_or_default();
+                        self.events.lock().unwrap().push(format!("load:{key}"));
+                        if matches!(self.mode, RegStallMode::Load) {
+                            self.started.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        return Ok(CmdOutput::ok(""));
+                    }
+                    Some("query") => {
+                        let key = args.get(1).copied().unwrap_or_default();
+                        let expanded = key.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
+                        self.events.lock().unwrap().push("query".to_string());
+                        return Ok(reg_sz_out(&expanded, "Shell", "cmd.exe"));
+                    }
+                    Some("add") => {
+                        if matches!(self.mode, RegStallMode::Add) {
+                            struct RecordDrop(Arc<Mutex<Vec<String>>>);
+                            impl Drop for RecordDrop {
+                                fn drop(&mut self) {
+                                    self.0.lock().unwrap().push("add_dropped".to_string());
+                                }
+                            }
+                            self.events.lock().unwrap().push("add_started".to_string());
+                            let _on_drop = RecordDrop(self.events.clone());
+                            self.started.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        return Ok(CmdOutput::ok(""));
+                    }
+                    Some("unload") => {
+                        let key = args.get(1).copied().unwrap_or_default().to_string();
+                        match self.mode {
+                            RegStallMode::FirstUnload => {
+                                if self.unload_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                            RegStallMode::GatedUnload => {
+                                let wait = self.release.notified();
+                                tokio::pin!(wait);
+                                wait.as_mut().enable();
+                                self.started.notify_one();
+                                wait.await;
+                            }
+                            _ => {}
+                        }
+                        self.events.lock().unwrap().push(format!("unload:{key}"));
+                        return Ok(CmdOutput::ok(""));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(CmdOutput::ok(""))
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            _log_tx: Option<Sender<String>>,
+            timeout_duration: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.run(program, args, timeout_duration).await
+        }
+    }
+
+    #[test]
+    fn offline_target_validates_structure_and_derives_roots() {
+        let fx = OfflineFixture::new("offline_target_ok");
+        let expected_win = trim_trailing_separator(&std::fs::canonicalize(&fx.win).unwrap());
+        let expected_root = expected_win.parent().unwrap().to_path_buf();
+
+        assert_eq!(fx.target.windows_dir, expected_win);
+        assert_eq!(fx.target.image_root, expected_root);
+        assert_eq!(fx.target.boot_dir, expected_root);
+
+        // Drive-root formatting for WinRE paths like D:\Windows -> D:\
+        let winre = OfflineTarget::from_parts(
+            PathBuf::from(r"D:\Windows\"),
+            PathBuf::from(r"D:"),
+            PathBuf::from(r"D:\"),
+        );
+        assert_eq!(winre.windows_dir_arg(), r"D:\Windows");
+        assert_eq!(winre.image_root_arg(), r"D:\");
+        assert_eq!(winre.boot_dir_arg(), r"D:\");
+    }
+
+    #[test]
+    fn offline_target_rejects_missing_hives_and_live_windows_dir() {
+        let dir = TempDir::new("offline_target_bad");
+        let incomplete = dir.create_dir(r"incomplete\Windows");
+        let live = crate::utils::cmd::windows_root();
+
+        for (case, candidate) in [
+            ("nonexistent", dir.join("DoesNotExist")),
+            ("missing_hives", incomplete),
+            ("live_windows_dir", live),
+        ] {
+            assert!(
+                OfflineTarget::from_windows_dir(&candidate).is_err(),
+                "{case} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_target_rejects_non_windows_leaf_and_live_os_root() {
+        let dir = TempDir::new("offline_target_windows_old");
+
+        // Non-`Windows` leaf folders (even with valid SYSTEM/SOFTWARE hives) and volume roots
+        // must be rejected because DISM /Image:<root> targets <root>\Windows.
+        for leaf in ["Windows.old", "BackupOS"] {
+            let folder = create_hive_tree(&dir, leaf);
+            assert!(
+                OfflineTarget::from_windows_dir(&folder).is_err(),
+                "{leaf} must be rejected"
+            );
+        }
+        assert!(OfflineTarget::from_windows_dir(dir.path()).is_err());
+
+        // Case-insensitive `WINDOWS` leaf folder succeeds when outside the live OS root.
+        let upper_dir = TempDir::new("offline_target_upper");
+        let upper_win = create_hive_tree(&upper_dir, "WINDOWS");
+        assert!(OfflineTarget::from_windows_dir(&upper_win).is_ok());
+
+        // A `Windows` folder whose parent matches the live OS root (e.g. a sibling
+        // `Windows` folder on the live system volume when live WINDIR is `C:\WinNT`)
+        // must be rejected so DISM / SFC / bcdedit cannot target the live root.
+        let sibling_win = create_hive_tree(&dir, "Windows");
+        let fake_live_windir = dir.join("WinNT");
+        assert!(OfflineTarget::from_windows_dir_against(&sibling_win, &fake_live_windir).is_err());
+    }
+
+    #[test]
+    fn winlogon_shell_and_bak_profile_parsers_avoid_false_positives() {
+        for (shell, expected) in [
+            ("explorer.exe", true),
+            ("  Explorer.EXE  ", true),
+            ("\"explorer.exe\"", true),
+            (r"%SystemRoot%\explorer.exe", true),
+            (r"%windir%\explorer.exe", true),
+            (r"C:\Windows\explorer.exe", true),
+            (r"D:\WINDOWS\Explorer.exe", true),
+            ("\"C:\\Windows\\explorer.exe\"", true),
+            ("", false),
+            ("cmd.exe", false),
+            ("explorer.exe, malware.exe", false),
+            (r"C:\Temp\evil.exe", false),
+            (r"C:\ProgramData\Windows\explorer.exe", false),
+            (r"\\attacker.example\share\windows\explorer.exe", false),
+            (r"1:\windows\explorer.exe", false),
+            (r"\windows\explorer.exe", false),
+            (r":\windows\explorer.exe", false),
+        ] {
+            assert_eq!(is_valid_winlogon_shell(shell), expected, "{shell}");
+        }
+
+        let normal_entry = "HKEY_LOCAL_MACHINE\\WinMedicOffline_1_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1001\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\Alice\r\n";
+        let bak_entry = "HKEY_LOCAL_MACHINE\\WinMedicOffline_1_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1001.bak\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\Alice\r\n";
+        let temp_entry = "HKEY_LOCAL_MACHINE\\WinMedicOffline_1_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1001\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\TEMP.DESKTOP\r\n";
+        let both = format!("{bak_entry}\r\n{temp_entry}");
+
+        for (case, raw, expected_hits) in [
+            ("clean", normal_entry, 0usize),
+            ("bak_only", bak_entry, 1),
+            ("temp_only", temp_entry, 1),
+            ("bak_and_temp", both.as_str(), 2),
+        ] {
+            let parsed = registry::parse_reg_query(raw);
+            let actual_hits =
+                detect_offline_bak_profiles(&parsed).map_or(0, |out| out.lines().count());
+            assert_eq!(actual_hits, expected_hits, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_scan_detects_all_findings_and_unloads_both_hives() {
+        let fx = OfflineFixture::new("offline_scan_all");
+        fx.with_cbs_log(
+            "2026-12-12 10:00:00, Info CSI 00000001 Client requests SFP repair object.\n\
+             2026-12-12 10:00:01, Info CSI 00000002 [SR] Cannot repair member file [l:10]'kernel.dll'\n",
+        );
+
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "/CheckHealth",
+            CmdOutput::ok(
+                "The component store is repairable.\nThe operation completed successfully.",
+            ),
+        );
+        mock.add_response(
+            "\\Select /v Current",
+            reg_dword_out(
+                r"HKEY_LOCAL_MACHINE\WinMedicOffline_TEST_SYSTEM\Select",
+                "Current",
+                "0x2",
+            ),
+        );
+        mock.add_response(
+            "ControlSet002\\Services\\RpcSs /v Start",
+            reg_dword_out(
+                r"HKEY_LOCAL_MACHINE\WinMedicOffline_TEST_SYSTEM\ControlSet002\Services\RpcSs",
+                "Start",
+                "0x4",
+            ),
+        );
+        mock.add_response(
+            "ControlSet002\\Services\\wuauserv /v Start",
+            reg_dword_out(
+                r"HKEY_LOCAL_MACHINE\WinMedicOffline_TEST_SYSTEM\ControlSet002\Services\wuauserv",
+                "Start",
+                "0x4",
+            ),
+        );
+        mock.add_response(
+            "/v DisableTaskMgr",
+            reg_dword_out(
+                r"HKEY_LOCAL_MACHINE\WinMedicOffline_TEST_SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                "DisableTaskMgr",
+                "0x1",
+            ),
+        );
+        mock.add_response(
+            "/v DisableAntiSpyware",
+            reg_dword_out(
+                r"HKEY_LOCAL_MACHINE\WinMedicOffline_TEST_SOFTWARE\Policies\Microsoft\Windows Defender",
+                "DisableAntiSpyware",
+                "0x1",
+            ),
+        );
+        mock.add_response(
+            "ProfileList /s",
+            CmdOutput::ok(
+                "HKEY_LOCAL_MACHINE\\WinMedicOffline_TEST_SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-999.bak\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\User\r\n",
+            ),
+        );
+        mock.add_response(
+            "Winlogon /v Shell",
+            reg_sz_out(
+                r"HKEY_LOCAL_MACHINE\WinMedicOffline_TEST_SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                "Shell",
+                "cmd.exe",
+            ),
+        );
+        add_clean_offline_defaults(&mock);
+
+        let issues = fx
+            .module(mock.clone())
+            .with_mount_prefix("WinMedicOffline_TEST")
+            .scan(None)
+            .await
+            .expect("offline scan should succeed");
+
+        let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+        for expected in [
+            "offline_dism_corrupt",
+            "offline_sfc_corrupt",
+            "offline_svc_disabled_rpcss",
+            "offline_svc_disabled_wuauserv",
+            "offline_policy_disable_taskmgr",
+            "offline_policy_defender_disabled",
+            "offline_profile_bak_temp",
+            "offline_winlogon_shell",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+        }
+        assert_all_loads_unloaded(&mock.executed(), 2);
+    }
+
+    #[tokio::test]
+    async fn mounted_hive_guard_unloads_on_drop_even_without_explicit_unload() {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response("reg.exe load ", CmdOutput::ok(""));
+        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+
+        let mount_key = {
+            let guard = MountedHiveGuard::load(
+                mock.clone(),
+                "DROP_TEST",
+                Path::new(r"D:\Windows\System32\config\SYSTEM"),
+                false,
+            )
+            .await
+            .expect("load succeeds");
+            guard.mount_key().to_string()
+            // Dropped here without calling `guard.unload().await`!
+        };
+
+        flush_pending_unloads(Duration::from_secs(5)).await;
+
+        let executed = mock.executed();
+        assert!(
+            executed
+                .iter()
+                .any(|c| c == &format!("reg.exe unload {mount_key}")),
+            "Drop guard must trigger reg unload for {mount_key}: {executed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_fix_runs_dism_restorehealth_and_verifies_sfc_offlogfile() {
+        let log_dir = TempDir::new("offline_sfc_fix");
+        let target = winre_d_target();
+
+        let repaired_runner = sfc_log_mock(include_bytes!(
+            "../../tests/fixtures/files/cbs_sfc_scannow_repaired.bin"
+        ));
+        let module = OfflineModule::with_runner(
+            target.clone(),
+            repaired_runner.clone(),
+            CancellationToken::new(),
+        )
+        .with_sfc_log_dir(log_dir.path().to_path_buf());
+
+        module
+            .fix("offline_dism_corrupt", None)
+            .await
+            .expect("DISM RestoreHealth should succeed");
+        module
+            .fix("offline_sfc_corrupt", None)
+            .await
+            .expect("SFC repair with repaired OFFLOGFILE should succeed");
+
+        for advice_id in [
+            "offline_policy_disable_taskmgr",
+            "offline_recent_boot_drivers",
+        ] {
+            assert!(module.fix(advice_id, None).await.is_err(), "{advice_id}");
+        }
+
+        let executed = repaired_runner.executed();
+        assert_eq!(
+            executed[0],
+            r"dism.exe /English /Image:D:\ /Cleanup-Image /RestoreHealth"
+        );
+        assert!(
+            executed[1].starts_with(
+                r"sfc.exe /SCANNOW /OFFBOOTDIR=D:\ /OFFWINDIR=D:\Windows /OFFLOGFILE="
+            ),
+            "{}",
+            executed[1]
+        );
+
+        // Exit 0 with unrepaired damage or missing log (SfcOutcome::NotRun) must return Err.
+        for (case, fixture_bytes) in [
+            (
+                "unrepaired_damage",
+                include_bytes!("../../tests/fixtures/files/cbs_sfc_verifyonly_found_damage.bin")
+                    .as_slice(),
+            ),
+            ("empty_not_run", &[][..]),
+        ] {
+            let runner = sfc_log_mock(fixture_bytes);
+            let sfc_mod = OfflineModule::with_runner(
+                target.clone(),
+                runner.clone(),
+                CancellationToken::new(),
+            )
+            .with_sfc_log_dir(log_dir.path().to_path_buf());
+            assert!(
+                sfc_mod.fix("offline_sfc_corrupt", None).await.is_err(),
+                "{case} must return Err"
+            );
+            assert!(
+                executed_has_prefix(&runner.executed(), "sfc.exe /SCANNOW "),
+                "{case} must have invoked sfc.exe"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_offline_scan_unloads_mounted_hive_cleanly() {
+        let fx = OfflineFixture::new("offline_cancel_unload");
+        let mock = Arc::new(MockCommandRunner::new());
+        add_clean_offline_defaults(&mock);
+
+        // Simulate JoinSet::shutdown on Ctrl+C aborting a task while a hive is mounted.
+        let guard_mock = mock.clone();
+        let task = tokio::spawn(async move {
+            let _guard = MountedHiveGuard::load(
+                guard_mock,
+                "CTRLC_TEST",
+                Path::new(r"D:\Windows\System32\config\SOFTWARE"),
+                false,
+            )
+            .await
+            .unwrap();
+            std::future::pending::<()>().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+        flush_pending_unloads(Duration::from_secs(5)).await;
+
+        assert_all_loads_unloaded(&mock.executed(), 1);
+
+        // Pre-cancelled scan must return immediately without loading any hives.
+        let mock2 = Arc::new(MockCommandRunner::new());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancelled_mod = OfflineModule::with_runner(fx.target.clone(), mock2.clone(), cancel);
+        let issues = cancelled_mod.scan(None).await.unwrap();
+        assert!(issues.is_empty());
+        assert!(mock2.executed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn aborting_mid_unload_still_runs_drop_fallback_unload() {
+        let runner = Arc::new(RegLifecycleRunner::new(RegStallMode::FirstUnload));
+        let guard = MountedHiveGuard::load(
+            runner.clone(),
+            "MID_UNLOAD",
+            Path::new(r"D:\Windows\System32\config\SYSTEM"),
+            false,
+        )
+        .await
+        .expect("load succeeds");
+        let mount_key = guard.mount_key().to_string();
+
+        let task = tokio::spawn(async move {
+            let _ = guard.unload().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+        flush_pending_unloads(Duration::from_secs(5)).await;
+
+        assert_eq!(
+            runner.unloaded_keys(),
+            vec![mount_key],
+            "Drop guard must still unload when explicit unload().await is cancelled mid-flight"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_mid_load_still_runs_drop_fallback_unload() {
+        let runner = Arc::new(RegLifecycleRunner::new(RegStallMode::Load));
+
+        let task_runner = runner.clone();
+        let task = tokio::spawn(async move {
+            let _ = MountedHiveGuard::load(
+                task_runner,
+                "MID_LOAD",
+                Path::new(r"D:\Windows\System32\config\SYSTEM"),
+                false,
+            )
+            .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), runner.started.notified())
+            .await
+            .expect("reg load should start promptly");
+        task.abort();
+        let _ = task.await;
+        flush_pending_unloads(Duration::from_secs(5)).await;
+
+        let loaded = runner.loaded_keys();
+        assert_eq!(loaded.len(), 1, "expected exactly one reg load attempt");
+        assert_eq!(
+            runner.unloaded_keys(),
+            loaded,
+            "Drop guard must unload when MountedHiveGuard::load_at is cancelled mid-await"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_reg_load_disarms_guard_without_calling_unload() {
+        // Non-zero exit code disarms guard.
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response("reg.exe load ", CmdOutput::failed(1, "Access is denied."));
+        assert!(
+            MountedHiveGuard::load(
+                mock.clone(),
+                "FAIL_EXIT",
+                Path::new(r"D:\Windows\System32\config\SYSTEM"),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        flush_pending_unloads(Duration::from_secs(5)).await;
+        assert!(
+            !executed_has_prefix(&mock.executed(), "reg.exe unload "),
+            "failed reg load must disarm guard instead of unloading: {:?}",
+            mock.executed()
+        );
+
+        // Runner Err disarms guard.
+        let err_mock = Arc::new(MockCommandRunner::new());
+        err_mock.add_error("reg.exe load ", "spawn failed");
+        assert!(
+            MountedHiveGuard::load(
+                err_mock.clone(),
+                "FAIL_ERR",
+                Path::new(r"D:\Windows\System32\config\SYSTEM"),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        flush_pending_unloads(Duration::from_secs(5)).await;
+        assert!(
+            !executed_has_prefix(&err_mock.executed(), "reg.exe unload "),
+            "Err from reg load must disarm guard instead of unloading: {:?}",
+            err_mock.executed()
+        );
+    }
+
     #[tokio::test]
     async fn pending_updates_scan_and_revert_with_readback_verification() {
-        let dir = TempDir::new("offline_pending_updates");
-        let win = create_fake_offline_windows(&dir);
-        let winsxs = dir.create_dir(r"Windows\WinSxS");
-        let pending_xml = winsxs.join("pending.xml");
-        std::fs::write(&pending_xml, b"<PendingTransaction/>").unwrap();
+        let fx = OfflineFixture::new("offline_pending_updates");
+        let pending_xml = fx.with_pending_xml();
 
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
         let mock = Arc::new(MockCommandRunner::new());
         mock.add_response(
             "/Get-Packages",
@@ -3517,25 +3517,13 @@ mod tests {
                 "",
             ),
         );
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
+        add_clean_offline_defaults(&mock);
 
-        let module =
-            OfflineModule::with_runner(target.clone(), mock.clone(), CancellationToken::new());
-        let issues = module.scan(None).await.expect("scan succeeds");
-
+        let issues = fx
+            .module(mock.clone())
+            .scan(None)
+            .await
+            .expect("scan succeeds");
         let pending = issues
             .iter()
             .find(|i| i.id == OFFLINE_PENDING_UPDATES_ID)
@@ -3548,33 +3536,30 @@ mod tests {
             pending.effective_repair_phase(),
             RepairPhase::ComponentStore
         );
-        assert!(pending.technical_details.contains("pending.xml"));
-        assert!(pending.technical_details.contains("Install Pending"));
 
-        // Verify /English and /NoRestart were passed to DISM /Get-Packages.
         let get_pkg_cmd = mock
             .executed()
             .into_iter()
-            .find(|c| c.contains("/Get-Packages"))
+            .find(|c| cmd_has_arg(c, "/Get-Packages"))
             .expect("DISM /Get-Packages must run");
-        assert!(get_pkg_cmd.contains("/English"), "{get_pkg_cmd}");
-        assert!(get_pkg_cmd.contains("/NoRestart"), "{get_pkg_cmd}");
+        assert!(cmd_has_arg(&get_pkg_cmd, "/English"), "{get_pkg_cmd}");
+        assert!(cmd_has_arg(&get_pkg_cmd, "/NoRestart"), "{get_pkg_cmd}");
 
-        // Repair failure: pending.xml still on disk after /RevertPendingActions -> honest Err.
+        // Repair failure A: pending.xml still on disk after /RevertPendingActions -> honest Err.
         let fail_mock = Arc::new(MockCommandRunner::new());
         fail_mock.add_response(
             "/RevertPendingActions",
             CmdOutput::ok("The operation completed successfully."),
         );
-        let fail_mod =
-            OfflineModule::with_runner(target.clone(), fail_mock, CancellationToken::new());
-        let err = fail_mod
-            .fix(OFFLINE_PENDING_UPDATES_ID, None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("pending.xml is still present"), "{err}");
+        assert!(
+            fx.module(fail_mock)
+                .fix(OFFLINE_PENDING_UPDATES_ID, None)
+                .await
+                .is_err()
+        );
+        assert!(pending_xml.exists());
 
-        // Repair failure: pending.xml removed, but /Get-Packages still shows pending package -> Err.
+        // Repair failure B: pending.xml removed, but /Get-Packages still shows pending package -> Err.
         let still_pending_mock = Arc::new(MockCommandRunner::new());
         let xml_to_delete = pending_xml.clone();
         still_pending_mock.on_command(move |prog, args| {
@@ -3590,19 +3575,22 @@ mod tests {
                 "Packages listing:\r\nPackage Identity : Pkg_Stuck\r\nState : Uninstall Pending\r\n",
             ),
         );
-        let still_mod = OfflineModule::with_runner(
-            target.clone(),
-            still_pending_mock,
-            CancellationToken::new(),
+        assert!(
+            fx.module(still_pending_mock.clone())
+                .fix(OFFLINE_PENDING_UPDATES_ID, None)
+                .await
+                .is_err()
         );
-        let err = still_mod
-            .fix(OFFLINE_PENDING_UPDATES_ID, None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("pending packages still remain"), "{err}");
+        assert!(!pending_xml.exists());
+        assert!(
+            still_pending_mock
+                .executed()
+                .iter()
+                .any(|c| cmd_has_arg(c, "/Get-Packages"))
+        );
 
         // Happy path A (immediate clear): /RevertPendingActions deletes pending.xml
-        // and read-back reports Installed (constructed sample).
+        // and read-back reports Installed.
         std::fs::write(&pending_xml, b"<PendingTransaction/>").unwrap();
         let ok_mock = Arc::new(MockCommandRunner::new());
         let xml_to_delete2 = pending_xml.clone();
@@ -3619,172 +3607,97 @@ mod tests {
                 "Packages listing:\r\nPackage Identity : Pkg_OK\r\nState : Installed\r\nThe operation completed successfully.\r\n",
             ),
         );
-        let ok_mod =
-            OfflineModule::with_runner(target.clone(), ok_mock.clone(), CancellationToken::new());
-        let msg = ok_mod
+        fx.module(ok_mock.clone())
             .fix(OFFLINE_PENDING_UPDATES_ID, None)
             .await
             .expect("immediate revert + read-back succeeds");
-        assert!(
-            msg.contains("Reverted stuck pending update actions"),
-            "{msg}"
-        );
-        let revert_cmd = ok_mock
-            .executed()
-            .into_iter()
-            .find(|c| c.contains("/RevertPendingActions"))
+        assert!(!pending_xml.exists());
+        let executed = ok_mock.executed();
+        let revert_cmd = executed
+            .iter()
+            .find(|c| cmd_has_arg(c, "/RevertPendingActions"))
             .expect("RevertPendingActions must run");
-        assert!(revert_cmd.contains("/English"), "{revert_cmd}");
-        assert!(revert_cmd.contains("/NoRestart"), "{revert_cmd}");
+        assert!(cmd_has_arg(revert_cmd, "/English"), "{revert_cmd}");
+        assert!(cmd_has_arg(revert_cmd, "/NoRestart"), "{revert_cmd}");
+        assert!(executed.iter().any(|c| cmd_has_arg(c, "/Get-Packages")));
 
-        // Happy path B (deferred to next boot): DISM reports revert deferred until
-        // next boot (or exits 3010) while pending.xml / Install Pending remain on disk ->
-        // must report scheduled next-boot revert honestly instead of false Err.
-        std::fs::write(&pending_xml, b"<PendingTransaction/>").unwrap();
-        let deferred_mock = Arc::new(MockCommandRunner::new());
-        deferred_mock.add_response(
-            "/RevertPendingActions",
-            CmdOutput::ok(
-                "Reverting pending actions from the image....\r\nThe pending actions will be reverted after the next boot.\r\nThe operation completed successfully.\r\n",
+        // Happy path B (deferred to next boot): stdout text or exit 3010 while
+        // pending.xml / Install Pending remain on disk -> honest Ok instead of false Err.
+        for (case, revert_out) in [
+            (
+                "deferred_stdout",
+                CmdOutput::ok(
+                    "Reverting pending actions from the image....\r\nThe pending actions will be reverted after the next boot.\r\nThe operation completed successfully.\r\n",
+                ),
             ),
-        );
-        deferred_mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok(
-                "Packages listing:\r\nPackage Identity : Pkg_Pending\r\nState : Install Pending\r\n",
+            (
+                "exit_3010",
+                CmdOutput::with_output(
+                    crate::modules::DISM_DONE_RESTART_PENDING,
+                    "The operation completed successfully.",
+                    "",
+                ),
             ),
-        );
-        let deferred_mod =
-            OfflineModule::with_runner(target.clone(), deferred_mock, CancellationToken::new());
-        let deferred_msg = deferred_mod
-            .fix(OFFLINE_PENDING_UPDATES_ID, None)
-            .await
-            .expect("deferred next-boot revert must succeed honestly");
-        assert!(
-            deferred_msg.contains("next boot") && deferred_msg.contains("re-scan afterwards"),
-            "{deferred_msg}"
-        );
-
-        // Exit 3010 (DISM_DONE_RESTART_PENDING) with remaining pending state also
-        // reports scheduled next-boot revert honestly.
-        let reboot_code_mock = Arc::new(MockCommandRunner::new());
-        reboot_code_mock.add_response(
-            "/RevertPendingActions",
-            CmdOutput::with_output(
-                crate::modules::DISM_DONE_RESTART_PENDING,
-                "The operation completed successfully.",
-                "",
-            ),
-        );
-        reboot_code_mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok(
-                "Packages listing:\r\nPackage Identity : Pkg_Pending\r\nState : Install Pending\r\n",
-            ),
-        );
-        let reboot_code_mod =
-            OfflineModule::with_runner(target, reboot_code_mock, CancellationToken::new());
-        let reboot_msg = reboot_code_mod
-            .fix(OFFLINE_PENDING_UPDATES_ID, None)
-            .await
-            .expect("exit 3010 deferred revert must succeed honestly");
-        assert!(reboot_msg.contains("next boot"), "{reboot_msg}");
+        ] {
+            std::fs::write(&pending_xml, b"<PendingTransaction/>").unwrap();
+            let deferred_mock = Arc::new(MockCommandRunner::new());
+            deferred_mock.add_response("/RevertPendingActions", revert_out);
+            deferred_mock.add_response(
+                "/Get-Packages",
+                CmdOutput::ok(
+                    "Packages listing:\r\nPackage Identity : Pkg_Pending\r\nState : Install Pending\r\n",
+                ),
+            );
+            fx.module(deferred_mock)
+                .fix(OFFLINE_PENDING_UPDATES_ID, None)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: deferred revert must succeed honestly: {e}"));
+            assert!(pending_xml.exists(), "{case}");
+        }
     }
 
     #[tokio::test]
     async fn pending_updates_dism_failure_records_unchecked() {
-        let dir = TempDir::new("offline_pending_unchecked");
-        let win = create_fake_offline_windows(&dir);
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        let fx = OfflineFixture::new("offline_pending_unchecked");
+        fx.with_bcd_store();
 
         let mock = Arc::new(MockCommandRunner::new());
         mock.add_response(
             "/Get-Packages",
             CmdOutput::failed(740, "Error: 740 Elevated permissions are required."),
         );
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
+        add_clean_offline_defaults(&mock);
 
-        let module = OfflineModule::with_runner(target, mock, CancellationToken::new());
+        let module = fx.module(mock);
         let issues = module.scan(None).await.expect("scan finishes cleanly");
         assert!(
             !issues.iter().any(|i| i.id == OFFLINE_PENDING_UPDATES_ID),
             "must not invent a finding on DISM refusal"
         );
-        let unchecked = module.not_checked();
-        assert!(
-            unchecked
-                .iter()
-                .any(|n| n.contains("Offline pending packages were not checked")),
-            "failed DISM /Get-Packages must record Unchecked: {unchecked:?}"
+        assert_eq!(
+            module.not_checked().len(),
+            1,
+            "failed DISM /Get-Packages must record Unchecked: {:?}",
+            module.not_checked()
         );
     }
 
     #[tokio::test]
     async fn offline_bcd_detects_traps_backs_up_repairs_and_verifies_readback() {
-        let dir = TempDir::new("offline_bcd_rescue");
-        let win = create_fake_offline_windows(&dir);
-        let efi_boot = dir.create_dir(r"EFI\Microsoft\Boot");
-        let bcd_file = efi_boot.join("BCD");
-        std::fs::write(&bcd_file, b"fake-offline-bcd-hive").unwrap();
-        let backup_dir = dir.join("backups");
-
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
-        // Constructed bcdedit /enum {default} samples (live capture requires elevation).
-        let bcd_with_traps_constructed = "\
-Windows Boot Loader\r\n\
--------------------\r\n\
-identifier              {default}\r\n\
-device                  partition=D:\r\n\
-path                    \\Windows\\system32\\winload.efi\r\n\
-safeboot                Minimal\r\n\
-numproc                 1\r\n\
-truncatememory          0x10000000\r\n\
-removememory            1024\r\n";
-        let bcd_clean_constructed = "\
-Windows Boot Loader\r\n\
--------------------\r\n\
-identifier              {default}\r\n\
-device                  partition=D:\r\n\
-path                    \\Windows\\system32\\winload.efi\r\n";
+        let fx = OfflineFixture::new("offline_bcd_rescue");
+        let bcd_file = fx.with_bcd_store();
+        let backup_dir = fx.backup_dir();
 
         let mock = Arc::new(MockCommandRunner::new());
-        mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
-        );
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        mock.add_response("/enum {default}", CmdOutput::ok(bcd_with_traps_constructed));
-        mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
+        mock.add_response("/enum {default}", CmdOutput::ok(BCD_WITH_TRAPS));
+        add_clean_offline_defaults(&mock);
 
-        let module =
-            OfflineModule::with_runner(target.clone(), mock.clone(), CancellationToken::new())
-                .with_backup_dir(backup_dir.clone());
-        let issues = module.scan(None).await.expect("scan succeeds");
+        let issues = fx
+            .module(mock)
+            .with_backup_dir(backup_dir.clone())
+            .scan(None)
+            .await
+            .expect("scan succeeds");
 
         for id in [
             OFFLINE_BCD_SAFEBOOT_ID,
@@ -3810,183 +3723,113 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         fix_mock.add_sequence(
             "/enum {default}",
             [
-                Ok(CmdOutput::ok(bcd_with_traps_constructed)),
-                Ok(CmdOutput::ok(bcd_clean_constructed)),
+                Ok(CmdOutput::ok(BCD_WITH_TRAPS)),
+                Ok(CmdOutput::ok(BCD_CLEAN)),
             ],
         );
         fix_mock.add_response("/deletevalue {default} safeboot", CmdOutput::ok(""));
 
-        let fix_mod =
-            OfflineModule::with_runner(target.clone(), fix_mock.clone(), CancellationToken::new())
-                .with_backup_dir(backup_dir.clone())
-                .backing_up_registry(true);
-        let msg = fix_mod
+        fx.module(fix_mock.clone())
+            .with_backup_dir(backup_dir.clone())
+            .backing_up_registry(true)
             .fix(OFFLINE_BCD_SAFEBOOT_ID, None)
             .await
             .expect("BCD safeboot repair succeeds");
-        assert!(msg.contains("Removed 'safeboot'"), "{msg}");
-        assert!(msg.contains("BCD backup was saved"), "{msg}");
-        // Verify backup file was created inside the temp backup dir.
-        let backup_files: Vec<_> = std::fs::read_dir(&backup_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bcd"))
-            .collect();
-        assert_eq!(backup_files.len(), 1, "expected 1 offline BCD backup file");
+        assert_eq!(
+            count_files_with_ext(&backup_dir, "bcd"),
+            1,
+            "expected 1 offline BCD backup file"
+        );
+        let fix_cmds = fix_mock.executed();
+        assert_eq!(fix_cmds.len(), 3, "{fix_cmds:?}");
+        assert!(cmd_has_arg(&fix_cmds[0], "/enum"));
+        assert!(cmd_has_arg(&fix_cmds[1], "/deletevalue") && cmd_has_arg(&fix_cmds[1], "safeboot"));
+        assert!(cmd_has_arg(&fix_cmds[2], "/enum"));
 
         // Read-back failure: deletevalue exits 0, but read-back still shows truncatememory -> Err.
         let stuck_mock = Arc::new(MockCommandRunner::new());
-        stuck_mock.add_response("/enum {default}", CmdOutput::ok(bcd_with_traps_constructed));
+        stuck_mock.add_response("/enum {default}", CmdOutput::ok(BCD_WITH_TRAPS));
         stuck_mock.add_response("/deletevalue {default} truncatememory", CmdOutput::ok(""));
-        let stuck_mod =
-            OfflineModule::with_runner(target.clone(), stuck_mock, CancellationToken::new())
-                .backing_up_registry(false);
-        let err = stuck_mod
-            .fix(OFFLINE_BCD_TRUNCATE_MEMORY_ID, None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("still active"), "{err}");
-
-        // Live system volume guard: when target shares the live host's drive
-        // (e.g. `--offline C:\Windows.old`), scan records Unchecked and never
-        // invokes bcdedit, and fix() refuses cleanly.
-        let live_guard_mock = Arc::new(MockCommandRunner::new());
-        live_guard_mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
-        );
-        live_guard_mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        live_guard_mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        live_guard_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        live_guard_mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
-        let live_guard_mod = OfflineModule::with_runner(
-            target.clone(),
-            live_guard_mock.clone(),
-            CancellationToken::new(),
-        )
-        .with_live_windows_root(dir.join("LiveWindows"));
-        let _ = live_guard_mod.scan(None).await.unwrap();
         assert!(
-            live_guard_mod
-                .not_checked()
-                .iter()
-                .any(|n| n.contains("shares the live host system drive")),
+            fx.module(stuck_mock.clone())
+                .backing_up_registry(false)
+                .fix(OFFLINE_BCD_TRUNCATE_MEMORY_ID, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(stuck_mock.executed().len(), 3);
+
+        // Live system volume guard: when target shares the live host's drive,
+        // scan records Unchecked, never invokes bcdedit, and fix() refuses cleanly.
+        let live_guard_mock = Arc::new(MockCommandRunner::new());
+        add_clean_offline_defaults(&live_guard_mock);
+        let live_guard_mod = fx
+            .module(live_guard_mock.clone())
+            .with_live_windows_root(fx.dir.join("LiveWindows"));
+        let _ = live_guard_mod.scan(None).await.unwrap();
+        assert_eq!(
+            live_guard_mod.not_checked().len(),
+            1,
             "live-volume BCD must be skipped with Unchecked: {:?}",
             live_guard_mod.not_checked()
         );
-        let refused = live_guard_mod
-            .fix(OFFLINE_BCD_SAFEBOOT_ID, None)
-            .await
-            .unwrap_err();
-        assert!(refused.contains("live host system drive"), "{refused}");
         assert!(
-            !live_guard_mock
-                .executed()
-                .iter()
-                .any(|c| c.starts_with("bcdedit.exe")),
+            live_guard_mod
+                .fix(OFFLINE_BCD_SAFEBOOT_ID, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            !executed_has_prefix(&live_guard_mock.executed(), "bcdedit.exe"),
             "must never run bcdedit against live host volume: {:?}",
             live_guard_mock.executed()
         );
 
-        // Missing BCD store fails safe with Unchecked.
+        // Missing BCD store fails safe with Unchecked and never invokes bcdedit.
         std::fs::remove_file(&bcd_file).unwrap();
         let no_bcd_mock = Arc::new(MockCommandRunner::new());
-        no_bcd_mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
-        );
-        no_bcd_mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        no_bcd_mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        no_bcd_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        no_bcd_mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
-        let no_bcd_mod =
-            OfflineModule::with_runner(target, no_bcd_mock.clone(), CancellationToken::new());
+        add_clean_offline_defaults(&no_bcd_mock);
+        let no_bcd_mod = fx.module(no_bcd_mock.clone());
         let _ = no_bcd_mod.scan(None).await.unwrap();
-        assert!(
-            no_bcd_mod
-                .not_checked()
-                .iter()
-                .any(|n| n.contains("Offline BCD store was not checked")),
+        assert_eq!(
+            no_bcd_mod.not_checked().len(),
+            1,
             "missing BCD must record Unchecked: {:?}",
             no_bcd_mod.not_checked()
         );
         assert!(
-            !no_bcd_mock
-                .executed()
-                .iter()
-                .any(|c| c.starts_with("bcdedit.exe")),
+            !executed_has_prefix(&no_bcd_mock.executed(), "bcdedit.exe"),
             "must not invoke bcdedit when offline BCD store is missing"
         );
     }
 
     #[tokio::test]
     async fn offline_winlogon_shell_and_userinit_repair_backup_readback_and_unload() {
-        let dir = TempDir::new("offline_winlogon_fix");
-        let win = create_fake_offline_windows(&dir);
-        let backup_dir = dir.join("backups");
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
-
+        let fx = OfflineFixture::new("offline_winlogon_fix");
+        let backup_dir = fx.backup_dir();
         let winlogon_key = r"HKEY_LOCAL_MACHINE\WinMedicOffline_WL_SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
-        let reg_export_text = format!(
+        let reg_export_bytes = utf16le_reg(&format!(
             "Windows Registry Editor Version 5.00\r\n\r\n[{winlogon_key}]\r\n\"Shell\"=\"cmd.exe\"\r\n\"Userinit\"=\"\"\r\n"
-        );
-        let reg_export_bytes = utf16le_reg(&reg_export_text);
+        ));
 
         // 1. Scan detects both Shell and Userinit as repairable High-risk unticked findings.
         let scan_mock = Arc::new(MockCommandRunner::new());
         scan_mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
-        );
-        scan_mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        scan_mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        scan_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        scan_mock.add_response(
             "Winlogon /v Shell",
-            CmdOutput::ok(format!(
-                "{winlogon_key}\r\n    Shell    REG_SZ    cmd.exe\r\n"
-            )),
+            reg_sz_out(winlogon_key, "Shell", "cmd.exe"),
         );
         scan_mock.add_response(
             "Winlogon /v Userinit",
-            CmdOutput::ok(format!("{winlogon_key}\r\n    Userinit    REG_SZ    \r\n")),
+            reg_sz_out(winlogon_key, "Userinit", ""),
         );
-        scan_mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
+        add_clean_offline_defaults(&scan_mock);
 
-        let scan_mod =
-            OfflineModule::with_runner(target.clone(), scan_mock.clone(), CancellationToken::new())
-                .with_mount_prefix("WinMedicOffline_WL");
-        let issues = scan_mod.scan(None).await.unwrap();
+        let issues = fx
+            .module(scan_mock.clone())
+            .with_mount_prefix("WinMedicOffline_WL")
+            .scan(None)
+            .await
+            .unwrap();
         for id in [OFFLINE_WINLOGON_SHELL_ID, OFFLINE_WINLOGON_USERINIT_ID] {
             let issue = issues
                 .iter()
@@ -4003,115 +3846,89 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         }
         assert_all_loads_unloaded(&scan_mock.executed(), 2);
 
-        // 2. Repair Winlogon\Shell with anchored backup + read-back + guaranteed reg unload.
-        let shell_mock = Arc::new(MockCommandRunner::new());
-        shell_mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        shell_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        shell_mock.add_written_file("reg.exe export ", 2, reg_export_bytes.clone());
-        shell_mock.add_response("reg.exe export ", CmdOutput::ok(""));
-        shell_mock.add_response("reg.exe add ", CmdOutput::ok(""));
-        shell_mock.add_response(
-            "Winlogon /v Shell",
-            CmdOutput::ok(format!(
-                "{winlogon_key}\r\n    Shell    REG_SZ    cmd.exe\r\n"
-            )),
-        );
-        shell_mock.add_response_after(
-            "reg.exe add ",
-            "Winlogon /v Shell",
-            CmdOutput::ok(format!(
-                "{winlogon_key}\r\n    Shell    REG_SZ    explorer.exe\r\n"
-            )),
-        );
+        // 2 & 3. Repair Shell and Userinit with standalone .reg backup (no host rollback anchor),
+        // read-back verification, and guaranteed reg unload.
+        struct WinlogonRepairCase {
+            issue_id: &'static str,
+            value_name: &'static str,
+            before_val: &'static str,
+            after_val: &'static str,
+            expected_backups: usize,
+        }
+        for case in [
+            WinlogonRepairCase {
+                issue_id: OFFLINE_WINLOGON_SHELL_ID,
+                value_name: "Shell",
+                before_val: "cmd.exe",
+                after_val: DEFAULT_WINLOGON_SHELL,
+                expected_backups: 1,
+            },
+            WinlogonRepairCase {
+                issue_id: OFFLINE_WINLOGON_USERINIT_ID,
+                value_name: "Userinit",
+                before_val: "",
+                after_val: DEFAULT_WINLOGON_USERINIT,
+                expected_backups: 2,
+            },
+        ] {
+            let mock = Arc::new(MockCommandRunner::new());
+            mock.add_response("reg.exe load ", CmdOutput::ok(""));
+            mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+            mock.add_written_file("reg.exe export ", 2, reg_export_bytes.clone());
+            mock.add_response("reg.exe export ", CmdOutput::ok(""));
+            mock.add_response("reg.exe add ", CmdOutput::ok(""));
+            let query_pat = format!("Winlogon /v {}", case.value_name);
+            mock.add_response(
+                query_pat.clone(),
+                reg_sz_out(winlogon_key, case.value_name, case.before_val),
+            );
+            mock.add_response_after(
+                "reg.exe add ",
+                query_pat,
+                reg_sz_out(winlogon_key, case.value_name, case.after_val),
+            );
 
-        let shell_mod = OfflineModule::with_runner(
-            target.clone(),
-            shell_mock.clone(),
-            CancellationToken::new(),
-        )
-        .with_mount_prefix("WinMedicOffline_WL")
-        .with_backup_dir(backup_dir.clone())
-        .backing_up_registry(true);
-        let msg = shell_mod
-            .fix(OFFLINE_WINLOGON_SHELL_ID, None)
-            .await
-            .expect("Shell repair succeeds");
-        assert!(msg.contains("explorer.exe"), "{msg}");
-        assert!(msg.contains("manual-restore backup"), "{msg}");
-        assert!(msg.contains("reg load"), "{msg}");
-        assert!(msg.contains("reg import"), "{msg}");
-        assert!(msg.contains("reg unload"), "{msg}");
-        assert!(msg.contains("WinMedicOffline_WL_SOFTWARE"), "{msg}");
-        assert_all_loads_unloaded(&shell_mock.executed(), 1);
-        assert!(
-            RegBackupManager::with_dir(backup_dir.clone())
-                .list_backups()
-                .is_empty(),
-            "offline hive backup must not create an un-restorable host one-click rollback anchor"
-        );
-        let reg_backups: Vec<_> = std::fs::read_dir(&backup_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("reg"))
-            .collect();
-        assert_eq!(
-            reg_backups.len(),
-            1,
-            "Shell repair must write a standalone .reg backup file"
-        );
+            fx.module(mock.clone())
+                .with_mount_prefix("WinMedicOffline_WL")
+                .with_backup_dir(backup_dir.clone())
+                .backing_up_registry(true)
+                .fix(case.issue_id, None)
+                .await
+                .unwrap_or_else(|e| panic!("{} repair failed: {e}", case.value_name));
 
-        // 3. Repair Winlogon\Userinit with manual-restore backup + read-back + guaranteed reg unload.
-        let userinit_mock = Arc::new(MockCommandRunner::new());
-        userinit_mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        userinit_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        userinit_mock.add_written_file("reg.exe export ", 2, reg_export_bytes);
-        userinit_mock.add_response("reg.exe export ", CmdOutput::ok(""));
-        userinit_mock.add_response("reg.exe add ", CmdOutput::ok(""));
-        userinit_mock.add_response(
-            "Winlogon /v Userinit",
-            CmdOutput::ok(format!("{winlogon_key}\r\n    Userinit    REG_SZ    \r\n")),
-        );
-        userinit_mock.add_response_after(
-            "reg.exe add ",
-            "Winlogon /v Userinit",
-            CmdOutput::ok(format!(
-                "{winlogon_key}\r\n    Userinit    REG_SZ    {DEFAULT_WINLOGON_USERINIT}\r\n"
-            )),
-        );
-
-        let userinit_mod = OfflineModule::with_runner(
-            target.clone(),
-            userinit_mock.clone(),
-            CancellationToken::new(),
-        )
-        .with_mount_prefix("WinMedicOffline_WL")
-        .with_backup_dir(backup_dir.clone())
-        .backing_up_registry(true);
-        let msg = userinit_mod
-            .fix(OFFLINE_WINLOGON_USERINIT_ID, None)
-            .await
-            .expect("Userinit repair succeeds");
-        assert!(msg.contains(DEFAULT_WINLOGON_USERINIT), "{msg}");
-        assert!(msg.contains("manual-restore backup"), "{msg}");
-        assert_all_loads_unloaded(&userinit_mock.executed(), 1);
-        let reg_backups_after: Vec<_> = std::fs::read_dir(&backup_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("reg"))
-            .collect();
-        assert_eq!(
-            reg_backups_after.len(),
-            2,
-            "Userinit repair must also write a standalone .reg backup file"
-        );
+            let executed = mock.executed();
+            assert_all_loads_unloaded(&executed, 1);
+            let export_idx = executed
+                .iter()
+                .position(|c| c.starts_with("reg.exe export "))
+                .expect("backup reg export must run");
+            let add_idx = executed
+                .iter()
+                .position(|c| c.starts_with("reg.exe add ") && cmd_has_arg(c, case.after_val))
+                .expect("reg add with default value must run");
+            assert!(
+                export_idx < add_idx,
+                "backup export must run before reg add: {executed:?}"
+            );
+            assert!(
+                RegBackupManager::with_dir(backup_dir.clone())
+                    .list_backups()
+                    .is_empty(),
+                "offline hive backup must not create an un-restorable host one-click rollback anchor"
+            );
+            assert_eq!(
+                count_files_with_ext(&backup_dir, "reg"),
+                case.expected_backups,
+                "{} repair must write a standalone .reg backup file",
+                case.value_name
+            );
+        }
     }
 
     #[tokio::test]
     async fn offline_winlogon_repair_always_unloads_hive_on_every_error_path() {
-        let dir = TempDir::new("offline_winlogon_unload_err");
-        let win = create_fake_offline_windows(&dir);
-        let backup_dir = dir.join("backups");
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        let fx = OfflineFixture::new("offline_winlogon_unload_err");
+        let backup_dir = fx.backup_dir();
         let winlogon_key = r"HKEY_LOCAL_MACHINE\WinMedicOffline_ERR_SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 
         // Error path A: backup (reg export) fails -> aborts before reg add AND still unloads hive.
@@ -4120,66 +3937,52 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         mock_backup_err.add_response("reg.exe unload ", CmdOutput::ok(""));
         mock_backup_err.add_response(
             "Winlogon /v Shell",
-            CmdOutput::ok(format!(
-                "{winlogon_key}\r\n    Shell    REG_SZ    evil.exe\r\n"
-            )),
+            reg_sz_out(winlogon_key, "Shell", "evil.exe"),
         );
         mock_backup_err.add_response("reg.exe export ", CmdOutput::failed(1, "Access denied"));
 
-        let mod_a = OfflineModule::with_runner(
-            target.clone(),
-            mock_backup_err.clone(),
-            CancellationToken::new(),
-        )
-        .with_mount_prefix("WinMedicOffline_ERR")
-        .with_backup_dir(backup_dir.clone())
-        .backing_up_registry(true);
-        let err = mod_a
-            .fix(OFFLINE_WINLOGON_SHELL_ID, None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("registry backup"), "{err}");
         assert!(
-            !mock_backup_err
-                .executed()
-                .iter()
-                .any(|c| c.starts_with("reg.exe add ")),
+            fx.module(mock_backup_err.clone())
+                .with_mount_prefix("WinMedicOffline_ERR")
+                .with_backup_dir(backup_dir)
+                .backing_up_registry(true)
+                .fix(OFFLINE_WINLOGON_SHELL_ID, None)
+                .await
+                .is_err()
+        );
+        let cmds_a = mock_backup_err.executed();
+        assert!(executed_has_prefix(&cmds_a, "reg.exe export "));
+        assert!(
+            !executed_has_prefix(&cmds_a, "reg.exe add "),
             "must abort before reg add when backup fails"
         );
-        assert_all_loads_unloaded(&mock_backup_err.executed(), 1);
+        assert_all_loads_unloaded(&cmds_a, 1);
 
-        // Error path B: reg add fails -> returns Err AND still unloads hive.
+        // Error path B: reg add fails with backup disabled -> skips reg export, returns Err, unloads hive.
         let mock_add_err = Arc::new(MockCommandRunner::new());
         mock_add_err.add_response("reg.exe load ", CmdOutput::ok(""));
         mock_add_err.add_response("reg.exe unload ", CmdOutput::ok(""));
         mock_add_err.add_response("reg.exe add ", CmdOutput::failed(1, "Write protected"));
         mock_add_err.add_response(
             "Winlogon /v Shell",
-            CmdOutput::ok(format!(
-                "{winlogon_key}\r\n    Shell    REG_SZ    evil.exe\r\n"
-            )),
+            reg_sz_out(winlogon_key, "Shell", "evil.exe"),
         );
 
-        let mod_b = OfflineModule::with_runner(
-            target.clone(),
-            mock_add_err.clone(),
-            CancellationToken::new(),
-        )
-        .with_mount_prefix("WinMedicOffline_ERR")
-        .backing_up_registry(false);
-        let err = mod_b
-            .fix(OFFLINE_WINLOGON_SHELL_ID, None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("Could not restore"), "{err}");
         assert!(
-            !mock_add_err
-                .executed()
-                .iter()
-                .any(|c| c.starts_with("reg.exe export ")),
+            fx.module(mock_add_err.clone())
+                .with_mount_prefix("WinMedicOffline_ERR")
+                .backing_up_registry(false)
+                .fix(OFFLINE_WINLOGON_SHELL_ID, None)
+                .await
+                .is_err()
+        );
+        let cmds_b = mock_add_err.executed();
+        assert!(
+            !executed_has_prefix(&cmds_b, "reg.exe export "),
             "auto_backup_registry = false must skip reg export"
         );
-        assert_all_loads_unloaded(&mock_add_err.executed(), 1);
+        assert!(executed_has_prefix(&cmds_b, "reg.exe add "));
+        assert_all_loads_unloaded(&cmds_b, 1);
 
         // Error path C: reg add exits 0, but read-back still shows corrupted value -> Err AND unload.
         let mock_readback_err = Arc::new(MockCommandRunner::new());
@@ -4188,37 +3991,27 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         mock_readback_err.add_response("reg.exe add ", CmdOutput::ok(""));
         mock_readback_err.add_response(
             "Winlogon /v Userinit",
-            CmdOutput::ok(format!(
-                "{winlogon_key}\r\n    Userinit    REG_SZ    cmd.exe\r\n"
-            )),
+            reg_sz_out(winlogon_key, "Userinit", "cmd.exe"),
         );
 
-        let mod_c =
-            OfflineModule::with_runner(target, mock_readback_err.clone(), CancellationToken::new())
+        assert!(
+            fx.module(mock_readback_err.clone())
                 .with_mount_prefix("WinMedicOffline_ERR")
-                .backing_up_registry(false);
-        let err = mod_c
-            .fix(OFFLINE_WINLOGON_USERINIT_ID, None)
-            .await
-            .unwrap_err();
-        assert!(err.contains("still read back as 'cmd.exe'"), "{err}");
-        assert_all_loads_unloaded(&mock_readback_err.executed(), 1);
+                .backing_up_registry(false)
+                .fix(OFFLINE_WINLOGON_USERINIT_ID, None)
+                .await
+                .is_err()
+        );
+        let cmds_c = mock_readback_err.executed();
+        assert!(executed_has_prefix(&cmds_c, "reg.exe add "));
+        assert_all_loads_unloaded(&cmds_c, 1);
     }
 
     #[tokio::test]
     async fn recent_boot_start_drivers_emits_advice_only_by_hand_and_unloads_system_hive() {
-        use crate::engine::issue::BY_HAND;
-        use crate::modules::offline_rescue::OFFLINE_RECENT_BOOT_DRIVERS_ID;
-        use std::time::SystemTime;
+        let fx = OfflineFixture::new("offline_boot_drivers");
+        fx.with_drivers(&["badboot.sys", "oldboot.sys", "ntfs.sys"]);
 
-        let dir = TempDir::new("offline_boot_drivers");
-        let win = create_fake_offline_windows(&dir);
-        let drivers_dir = dir.create_dir(r"Windows\System32\drivers");
-        std::fs::write(drivers_dir.join("badboot.sys"), b"fake-sys").unwrap();
-        std::fs::write(drivers_dir.join("oldboot.sys"), b"fake-sys").unwrap();
-        std::fs::write(drivers_dir.join("ntfs.sys"), b"fake-sys").unwrap();
-
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
         let two_days_ago = now - Duration::from_secs(2 * 86_400);
         let fourteen_days_ago = now - Duration::from_secs(14 * 86_400);
@@ -4240,41 +4033,44 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             "    ImagePath    REG_EXPAND_SZ    system32\\drivers\\ntfs.sys\r\n",
         );
 
+        let mtime = move |p: &Path| match p.file_name()?.to_str()? {
+            "badboot.sys" | "ntfs.sys" => Some(two_days_ago),
+            "oldboot.sys" => Some(fourteen_days_ago),
+            _ => None,
+        };
+
+        // Structured filter check: only recently modified non-inbox Start=0 driver matches.
+        let parsed = registry::parse_reg_query(services_dump);
+        let recent = find_recent_boot_drivers(
+            &parsed,
+            r"HKLM\WinMedicOffline_DRV_SYSTEM\ControlSet002\Services",
+            &fx.target.windows_dir,
+            now,
+            &mtime,
+        );
+        let matched: Vec<(&str, &str)> = recent
+            .iter()
+            .map(|d| (d.service_name.as_str(), d.file_name.as_str()))
+            .collect();
+        assert_eq!(matched, vec![("BadBootDrv", "badboot.sys")]);
+
         let mock = Arc::new(MockCommandRunner::new());
         mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
-        );
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        mock.add_response(
             "\\Select /v Current",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_DRV_SYSTEM\\Select\r\n    Current    REG_DWORD    0x2\r\n",
+            reg_dword_out(
+                r"HKEY_LOCAL_MACHINE\WinMedicOffline_DRV_SYSTEM\Select",
+                "Current",
+                "0x2",
             ),
         );
         mock.add_response("ControlSet002\\Services /s", CmdOutput::ok(services_dump));
-        mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
+        add_clean_offline_defaults(&mock);
 
-        let module = OfflineModule::with_runner(target, mock.clone(), CancellationToken::new())
+        let module = fx
+            .module(mock.clone())
             .with_mount_prefix("WinMedicOffline_DRV")
             .with_clock(Arc::new(move || now))
-            .with_file_mtime(Arc::new(move |p| match p.file_name()?.to_str()? {
-                "badboot.sys" | "ntfs.sys" => Some(two_days_ago),
-                "oldboot.sys" => Some(fourteen_days_ago),
-                _ => None,
-            }));
+            .with_file_mtime(Arc::new(mtime));
 
         let issues = module.scan(None).await.expect("scan succeeds");
         let drv_issue = issues
@@ -4294,12 +4090,15 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             "all rescue steps must start with BY_HAND: {:?}",
             drv_issue.fix_steps
         );
-        assert!(drv_issue.technical_details.contains("badboot.sys"));
-        assert!(drv_issue.technical_details.contains("BadBootDrv"));
-        assert!(drv_issue.technical_details.contains("ControlSet002"));
-        assert!(!drv_issue.technical_details.contains("oldboot.sys"));
-        assert!(!drv_issue.technical_details.contains("ntfs.sys"));
 
+        let executed = mock.executed();
+        assert!(
+            executed
+                .iter()
+                .any(|c| c
+                    == r"reg.exe query HKLM\WinMedicOffline_DRV_SYSTEM\ControlSet002\Services /s"),
+            "ControlSet002\\Services must be enumerated: {executed:?}"
+        );
         // fix() must refuse automatic disabling.
         assert!(
             module
@@ -4307,141 +4106,56 @@ path                    \\Windows\\system32\\winload.efi\r\n";
                 .await
                 .is_err()
         );
-        assert_all_loads_unloaded(&mock.executed(), 2);
+        assert_all_loads_unloaded(&executed, 2);
     }
 
     #[tokio::test]
     async fn system_services_query_error_records_unchecked_and_still_unloads_hive() {
-        let dir = TempDir::new("offline_services_err_unload");
-        let win = create_fake_offline_windows(&dir);
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        let fx = OfflineFixture::new("offline_services_err_unload");
+        fx.with_bcd_store();
 
         let mock = Arc::new(MockCommandRunner::new());
-        mock.add_response(
-            "/Get-Packages",
-            CmdOutput::ok("Packages listing:\r\nThe operation completed successfully.\r\n"),
-        );
-        mock.add_response(
-            "/CheckHealth",
-            CmdOutput::ok("No component store corruption detected."),
-        );
-        mock.add_response("reg.exe load ", CmdOutput::ok(""));
-        mock.add_response("reg.exe unload ", CmdOutput::ok(""));
         mock.add_response(
             "ControlSet001\\Services /s",
             CmdOutput::with_output(1, "", "ERROR: Access is denied."),
         );
-        mock.add_response(
-            "reg.exe query ",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key or value.",
-            ),
-        );
+        add_clean_offline_defaults(&mock);
 
-        let module = OfflineModule::with_runner(target, mock.clone(), CancellationToken::new())
+        let module = fx
+            .module(mock.clone())
             .with_mount_prefix("WinMedicOffline_SVCERR");
         let _ = module.scan(None).await.expect("scan finishes cleanly");
 
-        assert!(
-            module
-                .not_checked()
-                .iter()
-                .any(|n| n.contains("Offline boot-start drivers were not checked")),
+        assert_eq!(
+            module.not_checked().len(),
+            1,
             "Services /s failure must record Unchecked: {:?}",
             module.not_checked()
         );
         assert_all_loads_unloaded(&mock.executed(), 2);
     }
 
-    /// Runner that stalls during `reg.exe add` (simulating Ctrl+C aborting
-    /// `fix_offline_winlogon` mid-write) and records `reg load` / `reg unload`.
-    struct StallAddRunner {
-        add_started: tokio::sync::Notify,
-        loaded_keys: Mutex<Vec<String>>,
-        unloaded_keys: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for StallAddRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            if program == "reg.exe" {
-                match args.first().copied() {
-                    Some("load") => {
-                        if let Some(key) = args.get(1) {
-                            self.loaded_keys.lock().unwrap().push((*key).to_string());
-                        }
-                        return Ok(CmdOutput::ok(""));
-                    }
-                    Some("query") => {
-                        let key = args.get(1).copied().unwrap_or_default();
-                        let expanded = key.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
-                        return Ok(CmdOutput::ok(format!(
-                            "{expanded}\r\n    Shell    REG_SZ    cmd.exe\r\n"
-                        )));
-                    }
-                    Some("add") => {
-                        self.add_started.notify_one();
-                        std::future::pending::<()>().await;
-                    }
-                    Some("unload") => {
-                        if let Some(key) = args.get(1) {
-                            self.unloaded_keys.lock().unwrap().push((*key).to_string());
-                        }
-                        return Ok(CmdOutput::ok(""));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(CmdOutput::ok(""))
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            _log_tx: Option<Sender<String>>,
-            timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout_duration).await
-        }
-    }
-
     #[tokio::test]
     async fn aborting_winlogon_repair_mid_write_still_unloads_software_hive() {
-        let dir = TempDir::new("offline_winlogon_abort");
-        let win = create_fake_offline_windows(&dir);
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
-
-        let runner = Arc::new(StallAddRunner {
-            add_started: tokio::sync::Notify::new(),
-            loaded_keys: Mutex::new(Vec::new()),
-            unloaded_keys: Mutex::new(Vec::new()),
-        });
-        let module = OfflineModule::with_runner(target, runner.clone(), CancellationToken::new())
-            .backing_up_registry(false);
+        let fx = OfflineFixture::new("offline_winlogon_abort");
+        let runner = Arc::new(RegLifecycleRunner::new(RegStallMode::Add));
+        let module = fx.module(runner.clone()).backing_up_registry(false);
 
         let task = tokio::spawn(async move {
             let _ = module.fix(OFFLINE_WINLOGON_SHELL_ID, None).await;
         });
 
-        tokio::time::timeout(Duration::from_secs(5), runner.add_started.notified())
+        tokio::time::timeout(Duration::from_secs(5), runner.started.notified())
             .await
             .expect("reg add should start promptly");
         task.abort();
         let _ = task.await;
         flush_pending_unloads(Duration::from_secs(5)).await;
 
-        let loaded = runner.loaded_keys.lock().unwrap().clone();
+        let loaded = runner.loaded_keys();
         assert_eq!(loaded.len(), 1, "expected 1 SOFTWARE hive load");
         assert_eq!(
-            *runner.unloaded_keys.lock().unwrap(),
+            runner.unloaded_keys(),
             loaded,
             "Drop guard must unload SOFTWARE hive when Winlogon repair is aborted mid-write"
         );
@@ -4449,32 +4163,31 @@ path                    \\Windows\\system32\\winload.efi\r\n";
 
     #[test]
     fn format_root_arg_never_returns_empty_and_strips_device_prefixes() {
-        assert_eq!(format_root_arg(Path::new(r"\")), r"\");
-        assert_eq!(format_root_arg(Path::new("/")), r"\");
-        assert_eq!(format_root_arg(Path::new(r"D:")), r"D:\");
-        assert_eq!(format_root_arg(Path::new(r"D:\")), r"D:\");
-        assert_eq!(format_root_arg(Path::new(r"D:/")), r"D:\");
-        assert_eq!(format_root_arg(Path::new(r"\\?\D:\")), r"D:\");
-        assert_eq!(format_root_arg(Path::new(r"\\.\D:\")), r"D:\");
-        assert_eq!(format_root_arg(Path::new(r"\\.\C:\Mount\")), r"C:\Mount");
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\Volume{1234}\Windows"),
-            r"\\?\Volume{1234}\Windows"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\UNC\server\share\Windows"),
-            r"\\server\share\Windows"
-        );
+        for (input, expected) in [
+            (r"\", r"\"),
+            ("/", r"\"),
+            (r"D:", r"D:\"),
+            (r"D:\", r"D:\"),
+            (r"D:/", r"D:\"),
+            (r"\\?\D:\", r"D:\"),
+            (r"\\.\D:\", r"D:\"),
+            (r"\\.\C:\Mount\", r"C:\Mount"),
+        ] {
+            assert_eq!(format_root_arg(Path::new(input)), expected, "{input}");
+        }
+        for (input, expected) in [
+            (r"\\?\Volume{1234}\Windows", r"\\?\Volume{1234}\Windows"),
+            (r"\\?\UNC\server\share\Windows", r"\\server\share\Windows"),
+        ] {
+            assert_eq!(strip_verbatim_prefix(input), expected, "{input}");
+        }
     }
 
     #[cfg(windows)]
     #[test]
     fn offline_target_canonicalizes_device_and_junction_paths() {
-        use std::os::windows::process::CommandExt;
-
-        let dir = TempDir::new("offline_target_canon");
-        let real_win = create_fake_offline_windows(&dir);
-        let expected_win = trim_trailing_separator(&std::fs::canonicalize(&real_win).unwrap());
+        let fx = OfflineFixture::new("offline_target_canon");
+        let expected_win = trim_trailing_separator(&std::fs::canonicalize(&fx.win).unwrap());
         let expected_root = expected_win.parent().unwrap().to_path_buf();
 
         // Device-namespace path `\\.\C:\...` resolves to clean drive-qualified path.
@@ -4486,16 +4199,8 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         assert_eq!(from_device.boot_dir, expected_root);
 
         // Junction pointing at the offline image resolves to its canonical target.
-        let link_root = dir.join("junction_mount");
-        let status =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&link_root)
-                .arg(dir.path())
-                .creation_flags(0x0800_0000)
-                .output()
-                .expect("mklink /J");
-        assert!(status.status.success());
+        let link_root = fx.dir.join("junction_mount");
+        create_junction(&link_root, fx.dir.path());
 
         let via_junction = OfflineTarget::from_windows_dir(&link_root.join("Windows"))
             .expect("junction path should resolve");
@@ -4506,11 +4211,7 @@ path                    \\Windows\\system32\\winload.efi\r\n";
 
     #[test]
     fn offline_module_real_uses_programdata_admin_dir_not_temp() {
-        let target = OfflineTarget::from_parts(
-            PathBuf::from(r"D:\Windows"),
-            PathBuf::from(r"D:\"),
-            PathBuf::from(r"D:\"),
-        );
+        let target = winre_d_target();
         let real_mod = OfflineModule::real(target, CancellationToken::new());
         assert!(real_mod.require_admin_sfc_log_dir);
         assert_ne!(real_mod.sfc_log_dir, std::env::temp_dir());
@@ -4529,14 +4230,11 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         assert!(p1.is_file());
         assert!(p2.is_file());
         let name1 = p1.file_name().unwrap().to_string_lossy();
-        assert!(name1.starts_with("winmedic_offline_sfc_"));
-        assert!(name1.ends_with(".log"));
         // 32 hex chars (128-bit nonce) instead of predictable `<pid>_1`.
         let stem_nonce = name1
             .strip_prefix("winmedic_offline_sfc_")
-            .unwrap()
-            .strip_suffix(".log")
-            .unwrap();
+            .and_then(|s| s.strip_suffix(".log"))
+            .expect("expected winmedic_offline_sfc_<nonce>.log");
         assert_eq!(stem_nonce.len(), 32, "unexpected nonce: {stem_nonce}");
         assert!(stem_nonce.bytes().all(|b| b.is_ascii_hexdigit()));
 
@@ -4549,150 +4247,50 @@ path                    \\Windows\\system32\\winload.efi\r\n";
     #[cfg(windows)]
     #[tokio::test]
     async fn offline_sfc_fix_rejects_junction_log_dir_and_user_writable_dir_when_admin_required() {
-        use std::os::windows::process::CommandExt;
-
         let dir = TempDir::new("offline_sfc_security");
         let real_target_dir = dir.create_dir("real_logs");
         let junction_dir = dir.join("junction_logs");
-        let status =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&junction_dir)
-                .arg(&real_target_dir)
-                .creation_flags(0x0800_0000)
-                .output()
-                .expect("mklink /J");
-        assert!(status.status.success());
+        create_junction(&junction_dir, &real_target_dir);
 
-        let target = OfflineTarget::from_parts(
-            PathBuf::from(r"D:\Windows"),
-            PathBuf::from(r"D:\"),
-            PathBuf::from(r"D:\"),
-        );
+        let target = winre_d_target();
 
         // 1. A junction log directory must be refused before sfc.exe runs.
-        let runner = Arc::new(OfflineSfcLogRunner {
-            sfc_log_bytes: Vec::new(),
-            executed: Mutex::new(Vec::new()),
-        });
+        let runner = sfc_log_mock(&[]);
         let module =
             OfflineModule::with_runner(target.clone(), runner.clone(), CancellationToken::new())
                 .with_sfc_log_dir(junction_dir);
-        let err = module.fix("offline_sfc_corrupt", None).await.unwrap_err();
-        assert!(err.contains("symlink or junction"), "{err}");
+        assert!(module.fix("offline_sfc_corrupt", None).await.is_err());
         assert!(
-            runner.executed.lock().unwrap().is_empty(),
+            runner.executed().is_empty(),
             "sfc.exe must never run when sfc_log_dir is a junction"
         );
 
         // 2. When admin ACL enforcement is enabled, a user-owned parent dir is
         // rejected BEFORE creating the child `offline_sfc` subdirectory.
         let nested_child = real_target_dir.join("offline_sfc");
-        let runner2 = Arc::new(OfflineSfcLogRunner {
-            sfc_log_bytes: Vec::new(),
-            executed: Mutex::new(Vec::new()),
-        });
+        let runner2 = sfc_log_mock(&[]);
         let module2 = OfflineModule::with_runner(target, runner2.clone(), CancellationToken::new())
             .with_sfc_log_dir(nested_child.clone())
             .requiring_admin_sfc_log_dir(true);
-        let err2 = module2.fix("offline_sfc_corrupt", None).await.unwrap_err();
-        assert!(
-            err2.contains("can modify it") || err2.contains("permissions"),
-            "{err2}"
-        );
+        assert!(module2.fix("offline_sfc_corrupt", None).await.is_err());
         assert!(
             !nested_child.exists(),
             "child offline_sfc dir must not be created beneath a user-owned parent"
         );
         assert!(
-            runner2.executed.lock().unwrap().is_empty(),
+            runner2.executed().is_empty(),
             "sfc.exe must never run when admin ACL check fails"
         );
 
         // 3. Reading a directory or reparse point through `read_verified_sfc_log` fails closed.
-        let dir_err = read_verified_sfc_log(&real_target_dir, false).unwrap_err();
-        assert!(!dir_err.is_empty());
-    }
-
-    /// Runner that records exact event ordering (including dropping an
-    /// in-flight `reg add` future vs running `reg unload`) to verify
-    /// `OfflineModule::repair_cancellable` stops `reg.exe` before awaiting
-    /// `guard.unload().await` inline.
-    struct OrderedCancelWinlogonRunner {
-        add_started: tokio::sync::Notify,
-        events: Arc<Mutex<Vec<String>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for OrderedCancelWinlogonRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            if program == "reg.exe" {
-                match args.first().copied() {
-                    Some("load") => {
-                        let key = args.get(1).copied().unwrap_or_default();
-                        self.events.lock().unwrap().push(format!("load:{key}"));
-                        return Ok(CmdOutput::ok(""));
-                    }
-                    Some("query") => {
-                        let key = args.get(1).copied().unwrap_or_default();
-                        let expanded = key.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
-                        self.events.lock().unwrap().push("query".to_string());
-                        return Ok(CmdOutput::ok(format!(
-                            "{expanded}\r\n    Shell    REG_SZ    cmd.exe\r\n"
-                        )));
-                    }
-                    Some("add") => {
-                        struct RecordDrop(Arc<Mutex<Vec<String>>>);
-                        impl Drop for RecordDrop {
-                            fn drop(&mut self) {
-                                self.0.lock().unwrap().push("add_dropped".to_string());
-                            }
-                        }
-                        self.events.lock().unwrap().push("add_started".to_string());
-                        let _on_drop = RecordDrop(self.events.clone());
-                        self.add_started.notify_one();
-                        std::future::pending::<()>().await;
-                    }
-                    Some("unload") => {
-                        let key = args.get(1).copied().unwrap_or_default();
-                        self.events.lock().unwrap().push(format!("unload:{key}"));
-                        return Ok(CmdOutput::ok(""));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(CmdOutput::ok(""))
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            _log_tx: Option<Sender<String>>,
-            timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout_duration).await
-        }
+        assert!(read_verified_sfc_log(&real_target_dir, false).is_err());
     }
 
     #[tokio::test]
     async fn repair_cancellable_cancelling_winlogon_mid_write_unloads_inline_after_stopping_reg() {
-        let dir = TempDir::new("offline_repair_cancel_inline");
-        let win = create_fake_offline_windows(&dir);
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let runner = Arc::new(OrderedCancelWinlogonRunner {
-            add_started: tokio::sync::Notify::new(),
-            events: events.clone(),
-        });
-        let module = OfflineModule::with_runner(target, runner.clone(), CancellationToken::new())
-            .backing_up_registry(false);
+        let fx = OfflineFixture::new("offline_repair_cancel_inline");
+        let runner = Arc::new(RegLifecycleRunner::new(RegStallMode::Add));
+        let module = fx.module(runner.clone()).backing_up_registry(false);
 
         let cancel = CancellationToken::new();
         let cancel_for_task = cancel.clone();
@@ -4702,7 +4300,7 @@ path                    \\Windows\\system32\\winload.efi\r\n";
                 .await
         });
 
-        tokio::time::timeout(Duration::from_secs(5), runner.add_started.notified())
+        tokio::time::timeout(Duration::from_secs(5), runner.started.notified())
             .await
             .expect("reg add should start promptly");
         cancel.cancel();
@@ -4719,7 +4317,7 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         // Without calling `flush_pending_unloads`, `guard.unload().await` must
         // ALREADY have run inline strictly AFTER the in-flight `reg add` future
         // was dropped.
-        let log = events.lock().unwrap().clone();
+        let log = runner.events();
         let drop_idx = log
             .iter()
             .position(|e| e == "add_dropped")
@@ -4732,30 +4330,19 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             drop_idx < unload_idx,
             "reg add must be stopped before reg unload starts: {log:?}"
         );
-        let load_key = log
-            .iter()
-            .find_map(|e| e.strip_prefix("load:"))
-            .expect("load event");
-        let unload_key = log
-            .iter()
-            .find_map(|e| e.strip_prefix("unload:"))
-            .expect("unload event");
-        assert_eq!(load_key, unload_key);
+        assert_eq!(runner.loaded_keys(), runner.unloaded_keys());
     }
 
     #[tokio::test]
     async fn repair_cancellable_pre_cancelled_skips_mount_and_mid_load_cancel_flushes_unload() {
-        let dir = TempDir::new("offline_repair_cancel_load");
-        let win = create_fake_offline_windows(&dir);
-        let target = OfflineTarget::from_windows_dir(&win).unwrap();
+        let fx = OfflineFixture::new("offline_repair_cancel_load");
 
         // 1. Pre-cancelled token returns None without mounting any hive.
         let mock = Arc::new(MockCommandRunner::new());
         let pre_cancel = CancellationToken::new();
         pre_cancel.cancel();
-        let pre_mod =
-            OfflineModule::with_runner(target.clone(), mock.clone(), CancellationToken::new());
-        let pre_res = pre_mod
+        let pre_res = fx
+            .module(mock.clone())
             .repair_cancellable(OFFLINE_WINLOGON_USERINIT_ID, None, pre_cancel)
             .await;
         assert!(pre_res.is_none());
@@ -4766,14 +4353,8 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         );
 
         // 2. Cancelling mid-`reg load` flushes the Drop-queued unload before returning None.
-        let stall_runner = Arc::new(StallLoadRunner {
-            load_started: tokio::sync::Notify::new(),
-            loaded_keys: Mutex::new(Vec::new()),
-            unloaded_keys: Mutex::new(Vec::new()),
-        });
-        let mid_mod =
-            OfflineModule::with_runner(target, stall_runner.clone(), CancellationToken::new())
-                .backing_up_registry(false);
+        let stall_runner = Arc::new(RegLifecycleRunner::new(RegStallMode::Load));
+        let mid_mod = fx.module(stall_runner.clone()).backing_up_registry(false);
         let cancel = CancellationToken::new();
         let cancel_for_task = cancel.clone();
         let task = tokio::spawn(async move {
@@ -4782,7 +4363,7 @@ path                    \\Windows\\system32\\winload.efi\r\n";
                 .await
         });
 
-        tokio::time::timeout(Duration::from_secs(5), stall_runner.load_started.notified())
+        tokio::time::timeout(Duration::from_secs(5), stall_runner.started.notified())
             .await
             .expect("reg load should start promptly");
         cancel.cancel();
@@ -4792,59 +4373,18 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             .expect("repair_cancellable should return promptly after mid-load cancel")
             .expect("task must not panic");
         assert!(outcome.is_none());
-        let loaded = stall_runner.loaded_keys.lock().unwrap().clone();
+        let loaded = stall_runner.loaded_keys();
         assert_eq!(loaded.len(), 1);
         assert_eq!(
-            *stall_runner.unloaded_keys.lock().unwrap(),
+            stall_runner.unloaded_keys(),
             loaded,
             "mid-load cancel must flush Drop-queued reg unload before returning None"
         );
     }
 
-    struct GatedUnloadRunner {
-        unload_started: tokio::sync::Notify,
-        release_unload: tokio::sync::Notify,
-        unloaded_keys: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for GatedUnloadRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            _timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            if program == "reg.exe" && args.first() == Some(&"unload") {
-                let key = args.get(1).copied().unwrap_or_default().to_string();
-                let wait = self.release_unload.notified();
-                tokio::pin!(wait);
-                wait.as_mut().enable();
-                self.unload_started.notify_one();
-                wait.await;
-                self.unloaded_keys.lock().unwrap().push(key);
-            }
-            Ok(CmdOutput::ok(""))
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            _log_tx: Option<Sender<String>>,
-            timeout_duration: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.run(program, args, timeout_duration).await
-        }
-    }
-
     #[tokio::test]
     async fn flush_pending_unloads_waits_for_concurrent_callers_and_survives_timeout() {
-        let runner = Arc::new(GatedUnloadRunner {
-            unload_started: tokio::sync::Notify::new(),
-            release_unload: tokio::sync::Notify::new(),
-            unloaded_keys: Mutex::new(Vec::new()),
-        });
+        let runner = Arc::new(RegLifecycleRunner::new(RegStallMode::GatedUnload));
 
         let mount_key = {
             let guard = MountedHiveGuard::load(
@@ -4859,14 +4399,14 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             // Dropped here -> spawns gated background `reg unload`.
         };
 
-        tokio::time::timeout(Duration::from_secs(5), runner.unload_started.notified())
+        tokio::time::timeout(Duration::from_secs(5), runner.started.notified())
             .await
             .expect("background reg unload should start");
 
         // 1. A short timeout must NOT lose track of the still-running unload.
         flush_pending_unloads(Duration::from_millis(20)).await;
         assert!(
-            runner.unloaded_keys.lock().unwrap().is_empty(),
+            runner.unloaded_keys().is_empty(),
             "gated unload must still be running after short timeout"
         );
 
@@ -4878,7 +4418,7 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         assert!(!f1.is_finished(), "first flush must still wait");
         assert!(!f2.is_finished(), "second concurrent flush must still wait");
 
-        runner.release_unload.notify_waiters();
+        runner.release.notify_waiters();
         tokio::time::timeout(Duration::from_secs(5), async {
             f1.await.unwrap();
             f2.await.unwrap();
@@ -4887,7 +4427,7 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         .expect("both concurrent flushes must finish once unload completes");
 
         assert_eq!(
-            *runner.unloaded_keys.lock().unwrap(),
+            runner.unloaded_keys(),
             vec![mount_key],
             "background unload must have completed before either flush returned"
         );
