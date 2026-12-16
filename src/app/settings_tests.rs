@@ -147,34 +147,51 @@ fn numeric_setting_input_bounds_and_validation() {
     app.config.max_event_log_hours = 24;
     app.config.helper_frequency_hours = 24;
 
-    let cases: &[(SettingId, &str, u64, u64, &[&str], &[&str])] = &[
-        (
-            SettingId::TempCleanThresholdMb,
-            "500",
-            AppConfig::TEMP_CLEAN_THRESHOLD_MIN_MB,
-            AppConfig::TEMP_CLEAN_THRESHOLD_MAX_MB,
-            &["", "0", "99", "100001", "1000000"],
-            &["100", "750", "100000"],
-        ),
-        (
-            SettingId::MaxEventLogHours,
-            "24",
-            u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MIN),
-            u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MAX),
-            &["", "0", "721", "8760"],
-            &["1", "720"],
-        ),
-        (
-            SettingId::HelperFrequencyHours,
-            "24",
-            u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MIN),
-            u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MAX),
-            &["", "0", "30", "721"],
-            &["48"],
-        ),
+    struct NumericCase<'a> {
+        id: SettingId,
+        initial_buf: &'a str,
+        min_val: u64,
+        max_val: u64,
+        invalid: &'a [&'a str],
+        valid: &'a [&'a str],
+    }
+
+    let cases = [
+        NumericCase {
+            id: SettingId::TempCleanThresholdMb,
+            initial_buf: "500",
+            min_val: AppConfig::TEMP_CLEAN_THRESHOLD_MIN_MB,
+            max_val: AppConfig::TEMP_CLEAN_THRESHOLD_MAX_MB,
+            invalid: &["", "0", "99", "100001", "1000000"],
+            valid: &["100", "750", "100000"],
+        },
+        NumericCase {
+            id: SettingId::MaxEventLogHours,
+            initial_buf: "24",
+            min_val: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MIN),
+            max_val: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MAX),
+            invalid: &["", "0", "721", "8760"],
+            valid: &["1", "720"],
+        },
+        NumericCase {
+            id: SettingId::HelperFrequencyHours,
+            initial_buf: "24",
+            min_val: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MIN),
+            max_val: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MAX),
+            invalid: &["", "0", "30", "721"],
+            valid: &["48"],
+        },
     ];
 
-    for &(id, initial_buf, min_val, max_val, invalid, valid) in cases {
+    for case in cases {
+        let NumericCase {
+            id,
+            initial_buf,
+            min_val,
+            max_val,
+            invalid,
+            valid,
+        } = case;
         app.select_setting(id);
         app.open_setting_input();
         let input = app.overlays.setting_input.as_ref().expect("input modal");
