@@ -45,7 +45,7 @@ fn module(mock: MockCommandRunner, dir: &Path, hosts: &[u8]) -> TweaksModule {
     )
 }
 
-fn add_healthy_extra_checks(mock: &MockCommandRunner) {
+pub(super) fn add_healthy_extra_checks(mock: &MockCommandRunner) {
     mock.add_response(
         "Get-NetFirewallProfile",
         CmdOutput::ok(
@@ -103,13 +103,13 @@ fn healthy(mock: &MockCommandRunner) {
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 }
 
-fn reg_output(lines: &str) -> CmdOutput {
+pub(super) fn reg_output(lines: &str) -> CmdOutput {
     CmdOutput::ok(format!("\r\n{lines}\r\n\r\n"))
 }
 
 /// Build a genuine `[MS-GPREG]` `Registry.pol` binary payload from
 /// `(key, value, reg_type, data)` tuples.
-fn build_preg(entries: &[(&str, &str, u32, &[u8])]) -> Vec<u8> {
+pub(super) fn build_preg(entries: &[(&str, &str, u32, &[u8])]) -> Vec<u8> {
     let mut out = b"PReg\x01\x00\x00\x00".to_vec();
     let push_u16 = |buf: &mut Vec<u8>, u: u16| buf.extend_from_slice(&u.to_le_bytes());
     let push_utf16_z = |buf: &mut Vec<u8>, s: &str| {
