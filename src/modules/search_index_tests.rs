@@ -504,3 +504,179 @@ async fn fix_restarts_wsearch_when_backup_fails() {
         "WSearch must be restarted when backup fails"
     );
 }
+
+fn search_esent_xml(event_id: u32, time: &str) -> String {
+    esent_event_xml(
+        event_id,
+        "SearchIndexer (4012,G,0)",
+        r"C:\ProgramData\Microsoft\Search\Data\Applications\Windows\Windows.edb",
+        time,
+    )
+}
+
+fn wsearch_scan_mock(setup_completed: u32) -> Arc<MockCommandRunner> {
+    let mock = Arc::new(MockCommandRunner::new());
+    mock.add_response(
+        "sc.exe qc WSearch",
+        CmdOutput::ok(sc_qc_output("WSearch", 2)),
+    );
+    mock.add_response(
+        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
+        CmdOutput::ok(setup_completed_reg_query(setup_completed)),
+    );
+    mock
+}
+
+fn parse_utc(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+#[tokio::test]
+async fn scan_skips_reporting_when_rebuild_is_actively_in_progress() {
+    let mock = wsearch_scan_mock(0);
+    // Even if old corruption events exist in the log, SetupCompletedSuccessfully == 0
+    // means Windows Search is rebuilding right now and must not be flagged.
+    mock.add_response(
+        "Provider[@Name='ESENT']",
+        CmdOutput::ok(search_esent_xml(467, "2026-10-14T11:00:00.000Z")),
+    );
+
+    let module = SearchIndexModule::with_runner(ModuleConfig::default(), mock.clone());
+    let issues = module.scan(None).await.expect("scan succeeds");
+    assert!(issues.is_empty(), "must not flag while rebuild in progress");
+    assert!(module.not_checked().is_empty());
+    assert!(
+        !mock.executed().iter().any(|c| c.contains("wevtutil")),
+        "should short-circuit before querying event logs while rebuilding"
+    );
+}
+
+#[tokio::test]
+async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebuild_events() {
+    let cutoff = parse_utc("2026-10-14T12:00:00.000Z");
+
+    // 1. Pre-rebuild ESENT & WSearch errors older than Windows.edb creation
+    //    time are ignored -> healthy scan (no recurring false positive).
+    let mock_old = wsearch_scan_mock(1);
+    mock_old.add_response(
+        "Provider[@Name='ESENT']",
+        CmdOutput::ok(search_esent_xml(467, "2026-10-14T10:00:00.000Z")),
+    );
+    mock_old.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+    mock_old.add_response(
+        "(Level=1 or Level=2)",
+        CmdOutput::ok(format!(
+            "{}{}{}",
+            wsearch_error_xml(3036, 2, "2026-10-14T08:00:00.000Z"),
+            wsearch_error_xml(7010, 2, "2026-10-14T09:00:00.000Z"),
+            wsearch_error_xml(7042, 1, "2026-10-14T11:00:00.000Z"),
+        )),
+    );
+
+    let issues_old = SearchIndexModule::with_runner(ModuleConfig::default(), mock_old)
+        .with_edb_created(Arc::new(move || Some(cutoff)))
+        .scan(None)
+        .await
+        .expect("scan succeeds");
+    assert!(
+        issues_old.is_empty(),
+        "pre-rebuild events <= cutoff must be ignored: {issues_old:?}"
+    );
+
+    // 2. A genuinely NEW post-rebuild ESENT event (> cutoff) IS still detected.
+    let mock_new = wsearch_scan_mock(1);
+    mock_new.add_response(
+        "Provider[@Name='ESENT']",
+        CmdOutput::ok(format!(
+            "{}{}",
+            search_esent_xml(467, "2026-10-14T10:00:00.000Z"),
+            search_esent_xml(474, "2026-10-14T14:30:00.000Z"),
+        )),
+    );
+    mock_new.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+    mock_new.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
+
+    let issues_new = SearchIndexModule::with_runner(ModuleConfig::default(), mock_new)
+        .with_edb_created(Arc::new(move || Some(cutoff)))
+        .scan(None)
+        .await
+        .expect("scan succeeds");
+    assert_eq!(issues_new.len(), 1);
+    assert_eq!(issues_new[0].id, SEARCH_INDEX_CORRUPT_ID);
+    assert_eq!(issues_new[0].severity, Severity::Critical);
+    assert!(
+        issues_new[0].technical_details.contains("Event 474 x1")
+            && !issues_new[0].technical_details.contains("Event 467"),
+        "only the post-rebuild Event 474 should count: {}",
+        issues_new[0].technical_details
+    );
+}
+
+#[tokio::test]
+async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_cutoff() {
+    let dir = TempDir::new("search_index_cutoff_marker");
+    let marker = dir.join("rebuilt_at.txt");
+    let rebuilt_time = parse_utc("2026-10-14T12:00:00.000Z");
+
+    // Run fix() to trigger rebuild and persist the cutoff marker.
+    let mock_fix = wsearch_scan_mock(0);
+    mock_fix.add_response("enumdepend WSearch", CmdOutput::ok(enumdepend_none()));
+    mock_fix.add_response("net.exe stop WSearch", CmdOutput::ok(""));
+    mock_fix.add_response("net.exe start WSearch", CmdOutput::ok(""));
+    mock_fix.add_sequence(
+        "sc.exe query WSearch",
+        [
+            Ok(CmdOutput::ok(sc_query_output("WSearch", 1))),
+            Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
+        ],
+    );
+    mock_fix.add_response("reg.exe add", CmdOutput::ok(""));
+
+    let cfg = ModuleConfig {
+        auto_backup_registry: false,
+        ..ModuleConfig::default()
+    };
+    SearchIndexModule::with_runner(cfg.clone(), mock_fix)
+        .with_clock(Arc::new(move || rebuilt_time))
+        .with_rebuild_marker(marker.clone())
+        .fix(SEARCH_INDEX_CORRUPT_ID, None)
+        .await
+        .unwrap();
+    assert!(marker.exists(), "rebuild timestamp marker must be written");
+
+    // A brand-new SearchIndexModule instance reading the persisted marker
+    // ignores pre-rebuild ESENT errors even after SetupCompletedSuccessfully = 1.
+    let mock_rescan = wsearch_scan_mock(1);
+    mock_rescan.add_response(
+        "Provider[@Name='ESENT']",
+        CmdOutput::ok(search_esent_xml(467, "2026-10-14T11:59:59.000Z")),
+    );
+    mock_rescan.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+    mock_rescan.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
+
+    let module_rescan =
+        SearchIndexModule::with_runner(cfg.clone(), mock_rescan).with_rebuild_marker(marker);
+    assert!(
+        module_rescan.scan(None).await.unwrap().is_empty(),
+        "persisted rebuild marker must suppress pre-rebuild events across module instances"
+    );
+
+    // Windows Search Event 1008 (index recreated externally via Control Panel)
+    // also suppresses earlier corruption events without any WinMedic marker.
+    let mock_evt_rebuild = wsearch_scan_mock(1);
+    mock_evt_rebuild.add_response(
+        "Provider[@Name='ESENT']",
+        CmdOutput::ok(search_esent_xml(467, "2026-10-14T10:00:00.000Z")),
+    );
+    mock_evt_rebuild.add_response(
+        "EventID=1008 or EventID=1009",
+        CmdOutput::ok(wsearch_error_xml(1008, 4, "2026-10-14T13:00:00.000Z")),
+    );
+    mock_evt_rebuild.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
+
+    let module_evt = SearchIndexModule::with_runner(cfg, mock_evt_rebuild);
+    assert!(
+        module_evt.scan(None).await.unwrap().is_empty(),
+        "Event 1008 index rebuild timestamp must filter out earlier ESENT errors"
+    );
+}

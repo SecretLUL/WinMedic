@@ -5,7 +5,8 @@ use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 const MISSING_DE: &[u8] =
     include_bytes!("../../tests/fixtures/console/reg_query_missing_key_de.bin");
@@ -573,4 +574,308 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     .await
     .unwrap();
     assert!(matches!(res, Repaired::NothingToRemove(_)), "{res:?}");
+}
+
+const UNICODE_ICD_PATHS: [&str; 3] = [
+    r"C:\Users\Łukasz\Drivers\vk_pl.json",
+    r"C:\Драйверы\Вулкан\vk_ru.json",
+    r"C:\ドライバ\火山\vk_jp.json",
+];
+
+#[test]
+fn x86_wow64_redirects_system32_manifest_and_absolute_library_to_syswow64() {
+    let tmp = TempDir::new("vulkan_wow64");
+    let fs = TempVulkanFs::new(tmp.path().to_path_buf());
+
+    // 1. 32-bit manifest registered under C:\Windows\System32\nv-vk32.json
+    //    whose real manifest and relative DLL live in C:\Windows\SysWOW64\.
+    fs.write(
+        r"C:\Windows\SysWOW64\nv-vk32.json",
+        r#"{"file_format_version":"1.0.0","ICD":{"library_path":".\\nvoglv32.dll"}}"#,
+    );
+    fs.write(r"C:\Windows\SysWOW64\nvoglv32.dll", "dll32");
+
+    // 2. 32-bit manifest outside System32 whose absolute library_path
+    //    points to C:\WINDOWS\system32\igvk32.dll while the real 32-bit DLL
+    //    lives in C:\Windows\SysWOW64\igvk32.dll.
+    fs.write(
+        r"C:\Drivers\Intel\igvk32.json",
+        r#"{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\WINDOWS\\system32\\igvk32.dll"}}"#,
+    );
+    fs.write(r"C:\Windows\SysWOW64\igvk32.dll", "dll32");
+
+    // 3. 32-bit manifest under System32\DriverStore (WOW64-exempt!) lives
+    //    literally in System32\DriverStore, NOT SysWOW64\DriverStore.
+    fs.write(
+        r"C:\Windows\System32\DriverStore\FileRepository\gpu.inf_amd64_1234\vk32.json",
+        r#"{"file_format_version":"1.0.0","ICD":{"library_path":".\\vk32.dll"}}"#,
+    );
+    fs.write(
+        r"C:\Windows\System32\DriverStore\FileRepository\gpu.inf_amd64_1234\vk32.dll",
+        "dll32",
+    );
+
+    // 4. 32-bit manifest in System32 whose file ONLY exists in native
+    //    System32 (missing in SysWOW64) -> genuinely broken for 32-bit apps.
+    fs.write(
+        r"C:\Windows\System32\only64.json",
+        r#"{"file_format_version":"1.0.0","ICD":{"library_path":".\\only64.dll"}}"#,
+    );
+
+    // 5. 32-bit manifest with absolute System32 library_path missing from
+    //    SysWOW64 (even though a 64-bit DLL exists in System32).
+    fs.write(
+        r"C:\Drivers\Broken32\vk.json",
+        r#"{"file_format_version":"1.0.0","ICD":{"library_path":"C:\\Windows\\System32\\missing32.dll"}}"#,
+    );
+    fs.write(r"C:\Windows\System32\missing32.dll", "dll64");
+
+    let env = make_env(fs);
+
+    // Healthy x86 entries via WOW64 redirection (no false positives)
+    for path in [
+        r"C:\Windows\System32\nv-vk32.json",
+        r"c:\WINDOWS\system32\nv-vk32.json",
+        r"C:\Drivers\Intel\igvk32.json",
+        r"C:\Windows\System32\DriverStore\FileRepository\gpu.inf_amd64_1234\vk32.json",
+    ] {
+        assert_eq!(
+            check_icd_entry(&env, VulkanArch::X86, path),
+            None,
+            "x86 entry must resolve healthy: {path}"
+        );
+    }
+
+    // Missing from SysWOW64 -> broken for x86 (with SysWOW64 resolved_path)
+    assert_eq!(
+        check_icd_entry(&env, VulkanArch::X86, r"C:\Windows\System32\only64.json"),
+        Some(BrokenReason::ManifestMissing)
+    );
+    assert_eq!(
+        check_icd_entry(&env, VulkanArch::X86, r"C:\Drivers\Broken32\vk.json"),
+        Some(BrokenReason::LibraryMissing {
+            library_path_raw: r"C:\Windows\System32\missing32.dll".to_string(),
+            resolved_path: PathBuf::from(r"C:\Windows\SysWOW64\missing32.dll"),
+        })
+    );
+
+    // 64-bit entries must NEVER redirect System32 -> SysWOW64
+    assert_eq!(
+        check_icd_entry(&env, VulkanArch::X64, r"C:\Windows\System32\nv-vk32.json"),
+        Some(BrokenReason::ManifestMissing)
+    );
+}
+
+#[test]
+fn active_gpu_ownership_matches_wow64_equivalent_system32_and_syswow64_paths() {
+    let gpu = ActiveGpuContext {
+        card: ogl::card(),
+        driver_key: ogl::KEY.to_string(),
+        provider: "AMD".to_string(),
+        driver_version: "1.0".to_string(),
+        inf_path: "oem.inf".to_string(),
+        vulkan_manifests: vec![canonical_compare_path(r"C:\Windows\SysWOW64\nv-vk32.json")],
+        driver_store_packages: Vec::new(),
+    };
+    let broken_sys32 = BrokenVulkanIcd {
+        arch: VulkanArch::X86,
+        manifest_path: r"C:\Windows\System32\nv-vk32.json".to_string(),
+        reason: BrokenReason::ManifestMissing,
+    };
+    assert!(
+        gpu.owns_broken_icd(&broken_sys32, Path::new(r"C:\Windows")),
+        "active GPU's SysWOW64 VulkanDriverNameWow must match x86 System32 entry"
+    );
+
+    let broken_x64 = BrokenVulkanIcd {
+        arch: VulkanArch::X64,
+        manifest_path: r"C:\Windows\System32\nv-vk32.json".to_string(),
+        reason: BrokenReason::ManifestMissing,
+    };
+    assert!(
+        !gpu.owns_broken_icd(&broken_x64, Path::new(r"C:\Windows")),
+        "64-bit System32 entry must not alias SysWOW64"
+    );
+}
+
+struct InMemoryVulkanReg {
+    values: Mutex<HashMap<String, Vec<RegValue>>>,
+}
+
+impl InMemoryVulkanReg {
+    fn new(key: &str, entries: Vec<RegValue>) -> Self {
+        let mut map = HashMap::new();
+        map.insert(key.to_ascii_lowercase(), entries);
+        Self {
+            values: Mutex::new(map),
+        }
+    }
+
+    fn remove(&self, key: &str, value_name: &str) {
+        if let Some(list) = self
+            .values
+            .lock()
+            .unwrap()
+            .get_mut(&key.to_ascii_lowercase())
+        {
+            list.retain(|v| v.name != value_name);
+        }
+    }
+}
+
+impl VulkanRegistry for InMemoryVulkanReg {
+    fn read_dword_values(&self, key_path: &str) -> Result<Vec<RegValue>, String> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap()
+            .get(&key_path.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn value_exists(&self, key_path: &str, value_name: &str) -> Result<bool, String> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap()
+            .get(&key_path.to_ascii_lowercase())
+            .is_some_and(|list| list.iter().any(|v| v.name == value_name)))
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn winreg_helpers_preserve_non_oem_unicode_paths_in_isolated_temp_hive() {
+    let dir = TempDir::new("vulkan_unicode_hive");
+    let hive_path = dir.join("vulkan_test.dat");
+    let root = winreg::RegKey::load_app_key(&hive_path, false).expect("load temp app hive");
+    let (drivers_key, _) = root
+        .create_subkey(r"Khronos\Vulkan\Drivers")
+        .expect("create Drivers key");
+
+    for path in UNICODE_ICD_PATHS {
+        drivers_key
+            .set_value(path, &0u32)
+            .expect("write unicode DWORD");
+    }
+
+    let read = read_dword_values_in_key(&drivers_key);
+    let active = active_icd_paths(&read);
+    for path in UNICODE_ICD_PATHS {
+        assert!(
+            active.iter().any(|p| p == path),
+            "UTF-16 winreg read must preserve {path:?}; got {active:?}"
+        );
+        assert!(
+            value_exists_in_key(&drivers_key, VULKAN_DRIVERS_KEY_X64, path).unwrap(),
+            "value_exists_in_key must find {path:?}"
+        );
+    }
+
+    // Delete each Unicode value and verify exact UTF-16 read-back reports false.
+    for path in UNICODE_ICD_PATHS {
+        drivers_key
+            .delete_value(path)
+            .expect("delete unicode value");
+        assert!(
+            !value_exists_in_key(&drivers_key, VULKAN_DRIVERS_KEY_X64, path).unwrap(),
+            "value_exists_in_key must return false after deleting {path:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repair_uses_utf16_registry_readback_for_non_oem_unicode_paths() {
+    struct RemovingRunner {
+        inner: MockCommandRunner,
+        reg: Arc<InMemoryVulkanReg>,
+        key: String,
+        value_name: String,
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for RemovingRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            if program == "reg.exe" && args.first() == Some(&"delete") {
+                self.reg.remove(&self.key, &self.value_name);
+            }
+            self.inner.run(program, args, timeout).await
+        }
+
+        async fn run_streaming(
+            &self,
+            program: &str,
+            args: &[&str],
+            log_tx: Option<tokio::sync::mpsc::Sender<String>>,
+            timeout: Duration,
+        ) -> Result<CmdOutput, String> {
+            self.inner
+                .run_streaming(program, args, log_tx, timeout)
+                .await
+        }
+
+        async fn connected_devices(&self) -> Result<Vec<PnpDevice>, String> {
+            self.inner.connected_devices().await
+        }
+    }
+
+    let tmp = TempDir::new("vulkan_unicode_repair");
+
+    for unicode_path in UNICODE_ICD_PATHS {
+        // 1. Delete succeeds, but value actually REMAINS in the UTF-16
+        //    registry while a hypothetical `reg.exe query` would have
+        //    mangled the name and returned None. repair_status MUST catch
+        //    that the entry is still present and MUST NOT call reg.exe query.
+        let reg = Arc::new(InMemoryVulkanReg::new(
+            VULKAN_DRIVERS_KEY_X64,
+            vec![RegValue {
+                name: unicode_path.to_string(),
+                kind: "REG_DWORD".to_string(),
+                data: "0x0".to_string(),
+            }],
+        ));
+        let env = make_env(TempVulkanFs::new(tmp.path().to_path_buf())).with_registry(reg.clone());
+        let mock = MockCommandRunner::new();
+        mock.set_devices(vec![ogl::card()]);
+        ogl::answer_for_the_key(&mock, &[]);
+        mock.add_response("reg.exe delete", CmdOutput::ok(""));
+
+        let id = orphan_issue_id(VulkanArch::X64, unicode_path);
+        let err = repair_status(&mock, &env, &id, None)
+            .await
+            .expect_err("must detect undeleted Unicode value via UTF-16 read-back");
+        assert!(err.contains("still present"), "{err}");
+        assert!(
+            !mock
+                .executed()
+                .iter()
+                .any(|c| c.starts_with(&format!("reg.exe query {VULKAN_DRIVERS_KEY_X64}"))),
+            "must not fall back to OEM-mangling reg.exe query when UTF-16 registry is active: {:?}",
+            mock.executed()
+        );
+
+        // 2. Now actually remove the value from the UTF-16 registry when
+        //    reg delete runs -> repair succeeds cleanly.
+        let inner = MockCommandRunner::new();
+        inner.set_devices(vec![ogl::card()]);
+        ogl::answer_for_the_key(&inner, &[]);
+        inner.add_response("reg.exe delete", CmdOutput::ok(""));
+        let runner = RemovingRunner {
+            inner,
+            reg,
+            key: VULKAN_DRIVERS_KEY_X64.to_string(),
+            value_name: unicode_path.to_string(),
+        };
+
+        let res = repair_status(&runner, &env, &id, None)
+            .await
+            .expect("Unicode orphan repair should succeed");
+        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+    }
 }
