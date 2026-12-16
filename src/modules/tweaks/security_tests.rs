@@ -1,10 +1,12 @@
+use super::tests::{add_healthy_extra_checks, build_preg, reg_output};
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn sandbox(name: &str) -> TempDir {
     TempDir::new(&format!("tweaks_sec_{name}"))
@@ -18,49 +20,7 @@ fn utf16le_reg(text: &str) -> Vec<u8> {
     bytes
 }
 
-fn reg_output(lines: &str) -> CmdOutput {
-    CmdOutput::ok(format!("\r\n{lines}\r\n\r\n"))
-}
-
 const DSREGCMD_STANDALONE: &str = "AzureAdJoined : NO\r\nEnterpriseJoined : NO\r\n";
-
-fn add_healthy_extra_checks(mock: &MockCommandRunner) {
-    mock.add_response(
-        "Get-NetFirewallProfile",
-        CmdOutput::ok(
-            r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Private","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"},{"name":"Public","enabled":"True","default_inbound":"NotConfigured","default_outbound":"NotConfigured"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#,
-        ),
-    );
-    mock.add_response(
-        "Confirm-SecureBootUEFI",
-        CmdOutput::ok(r#"{"ok":true,"firmware":"UEFI","secure_boot":true}"#),
-    );
-    mock.add_response(
-        r"SecureBoot\Servicing",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    Updated\r\n    WindowsUEFICA2023Capable    REG_DWORD    0x2\r\n",
-        ),
-    );
-    mock.add_response("wevtutil.exe", CmdOutput::ok(""));
-    mock.add_response(
-        r"Session Manager\Environment",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    REG_EXPAND_SZ    %SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\r\n",
-        ),
-    );
-    mock.add_response(
-        r"HKLM\SOFTWARE\Classes\exefile\shell\open\command",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command\r\n    (Default)    REG_SZ    \"%1\" %*\r\n",
-        ),
-    );
-    mock.add_response(
-        "/v Userinit",
-        CmdOutput::ok(
-            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n",
-        ),
-    );
-}
 
 fn healthy_mock() -> MockCommandRunner {
     let mock = MockCommandRunner::new();
@@ -1452,5 +1412,477 @@ async fn defender_policy_broad_exclusions_and_unprivileged_not_checked() {
             .any(|n| n == DEFENDER_EXCLUSIONS_NOT_CHECKED),
         "{:?}",
         mod2.not_checked()
+    );
+}
+
+// =============================================================================
+// DirectRegistry DisableRegistryTools recovery (when reg.exe itself is blocked)
+// =============================================================================
+
+/// In-memory [`registry::DirectRegistry`] test double (zero host registry access).
+struct MockDirectRegistry {
+    dwords: Mutex<HashMap<(String, String), u32>>,
+    deleted: Mutex<Vec<(String, String)>>,
+    reapply_on_delete: bool,
+}
+
+impl MockDirectRegistry {
+    fn new(entries: &[(&str, &str, u32)]) -> Self {
+        let mut map = HashMap::new();
+        for &(k, n, v) in entries {
+            map.insert((k.to_ascii_lowercase(), n.to_ascii_lowercase()), v);
+        }
+        Self {
+            dwords: Mutex::new(map),
+            deleted: Mutex::new(Vec::new()),
+            reapply_on_delete: false,
+        }
+    }
+
+    fn reapplying(entries: &[(&str, &str, u32)]) -> Self {
+        Self {
+            reapply_on_delete: true,
+            ..Self::new(entries)
+        }
+    }
+
+    fn deleted(&self) -> Vec<(String, String)> {
+        self.deleted.lock().unwrap().clone()
+    }
+}
+
+impl registry::DirectRegistry for MockDirectRegistry {
+    fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String> {
+        Ok(self
+            .dwords
+            .lock()
+            .unwrap()
+            .get(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()))
+            .copied())
+    }
+
+    fn delete_value(&self, key: &str, name: &str) -> Result<bool, String> {
+        self.deleted
+            .lock()
+            .unwrap()
+            .push((key.to_string(), name.to_string()));
+        if self.reapply_on_delete {
+            return Ok(true);
+        }
+        Ok(self
+            .dwords
+            .lock()
+            .unwrap()
+            .remove(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()))
+            .is_some())
+    }
+}
+
+#[tokio::test]
+async fn scan_detects_disable_regedit_and_marks_blocked_checks_unchecked_when_reg_exe_disabled() {
+    for blocked_err in [
+        "ERROR: Registry editing has been disabled by your administrator.",
+        "FEHLER: Das Bearbeiten der Registrierung wurde durch den Administrator deaktiviert.",
+    ] {
+        let dir = sandbox("disable_regedit_scan");
+        let mock = MockCommandRunner::new();
+        mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
+        mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
+        // Every reg.exe call fails with exit 1 + DisableRegistryTools error.
+        mock.add_response("reg.exe", CmdOutput::with_output(1, "", blocked_err));
+        mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
+        mock.add_response(
+            "BcdStore",
+            CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
+        );
+        mock.add_response(
+            "Get-MpPreference",
+            CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
+        );
+        mock.add_response("Get-NetFirewallProfile", CmdOutput::ok("[]"));
+        mock.add_response("wevtutil.exe", CmdOutput::ok(""));
+
+        let direct = Arc::new(MockDirectRegistry::new(&[(
+            HKCU_SYSTEM_POLICY_KEY,
+            "DisableRegistryTools",
+            2,
+        )]));
+
+        let module = build_module(mock, dir.path(), true).with_direct_registry(direct);
+
+        let issues = module.scan(None).await.unwrap();
+        let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+        assert!(
+            ids.contains(&POLICY_DISABLE_REGEDIT_ID),
+            "must detect DisableRegistryTools via Win32 even while reg.exe is blocked ({blocked_err}): {ids:?}"
+        );
+        assert!(
+            !ids.contains(&file_assoc_logon::EXEFILE_OPEN_ID),
+            "must NOT emit false-positive Critical exefile finding when reg.exe is blocked ({blocked_err}): {ids:?}"
+        );
+        let notes = module.not_checked();
+        assert!(
+            notes.iter().any(|n| n == POLICIES_NOT_CHECKED),
+            "other reg.exe policies must be marked unchecked: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == file_assoc_logon::FILE_ASSOC_LOGON_NOT_CHECKED),
+            "file_assoc_logon must be marked unchecked: {notes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fix_disable_regedit_backs_up_and_deletes_via_direct_registry_without_reg_exe() {
+    let dir = sandbox("disable_regedit_fix");
+    let backup_dir = dir.path().join("backups");
+
+    // `reg.exe` fails every command with DisableRegistryTools error.
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "reg.exe",
+        CmdOutput::with_output(
+            1,
+            "",
+            "ERROR: Registry editing has been disabled by your administrator.",
+        ),
+    );
+
+    let direct = Arc::new(MockDirectRegistry::new(&[
+        (HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1),
+        (HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2),
+    ]));
+
+    let module = build_module(mock.clone(), dir.path(), true)
+        .with_user_policy_path(dir.path().join("User.pol"))
+        .with_direct_registry(direct.clone());
+
+    module.fix(POLICY_DISABLE_REGEDIT_ID, None).await.unwrap();
+    // Must NEVER invoke reg.exe at all.
+    assert!(
+        mock.executed().is_empty(),
+        "direct DisableRegistryTools repair must not invoke reg.exe: {:?}",
+        mock.executed()
+    );
+    // Both HKCU and HKLM values deleted via DirectRegistry.
+    let deleted = direct.deleted();
+    assert_eq!(deleted.len(), 2, "{deleted:?}");
+    assert!(
+        deleted
+            .iter()
+            .any(|(k, v)| k == HKCU_SYSTEM_POLICY_KEY && v == "DisableRegistryTools")
+    );
+    assert!(
+        deleted
+            .iter()
+            .any(|(k, v)| k == HKLM_SYSTEM_POLICY_KEY && v == "DisableRegistryTools")
+    );
+    // Two UTF-16LE .reg backup files written safely into backup_dir without reg.exe export,
+    // anchored so they appear in `list_backups()` and pass `restore_key_with()`.
+    let reg_files: Vec<_> = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "reg"))
+        .collect();
+    assert_eq!(reg_files.len(), 2, "expected 2 .reg backup files");
+    for entry in reg_files {
+        let bytes = std::fs::read(entry.path()).unwrap();
+        assert_eq!(&bytes[..2], b"\xFF\xFE", "backup must be UTF-16LE with BOM");
+    }
+
+    let mgr = RegBackupManager::with_dir(backup_dir);
+    let records = mgr.list_backups();
+    assert_eq!(
+        records.len(),
+        2,
+        "both DisableRegistryTools backups must be anchored and listed: {records:?}"
+    );
+    assert!(records.iter().any(|r| r.key_path == HKCU_SYSTEM_POLICY_KEY));
+    assert!(records.iter().any(|r| r.key_path == HKLM_SYSTEM_POLICY_KEY));
+
+    let restore_mock = MockCommandRunner::new();
+    restore_mock.add_response("reg.exe", CmdOutput::ok(""));
+    for record in &records {
+        mgr.restore_key_with(&restore_mock, &record.file_path)
+            .await
+            .unwrap();
+    }
+    let executed = restore_mock.executed();
+    assert_eq!(executed.len(), 2, "{executed:?}");
+    assert!(
+        executed.iter().all(|c| c.starts_with("reg.exe import ")),
+        "{executed:?}"
+    );
+}
+
+#[tokio::test]
+async fn fix_disable_regedit_direct_respects_local_gpo_and_fails_on_reapply() {
+    let dir = sandbox("disable_regedit_gpo_reapply");
+
+    // 1. Local User\Registry.pol enforces DisableRegistryTools -> must refuse.
+    let user_pol = dir.path().join("User.pol");
+    let one = 1u32.to_le_bytes();
+    std::fs::write(
+        &user_pol,
+        build_preg(&[(
+            r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+            "DisableRegistryTools",
+            4,
+            &one,
+        )]),
+    )
+    .unwrap();
+    let direct_gpo = Arc::new(MockDirectRegistry::new(&[(
+        HKCU_SYSTEM_POLICY_KEY,
+        "DisableRegistryTools",
+        1,
+    )]));
+    let mod_gpo = build_module(MockCommandRunner::new(), dir.path(), true)
+        .with_user_policy_path(user_pol)
+        .with_direct_registry(direct_gpo.clone());
+    let err = mod_gpo
+        .fix(POLICY_DISABLE_REGEDIT_ID, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("local Group Policy"), "{err}");
+    assert!(
+        direct_gpo.deleted().is_empty(),
+        "must not delete when managed by User\\Registry.pol"
+    );
+
+    // 2. Something re-applies DisableRegistryTools immediately -> honest Err.
+    let direct_sticky = Arc::new(MockDirectRegistry::reapplying(&[(
+        HKCU_SYSTEM_POLICY_KEY,
+        "DisableRegistryTools",
+        1,
+    )]));
+    let mod_sticky = build_module(MockCommandRunner::new(), dir.path(), false)
+        .with_user_policy_path(dir.path().join("User2.pol"))
+        .with_direct_registry(direct_sticky.clone());
+    let err2 = mod_sticky
+        .fix(POLICY_DISABLE_REGEDIT_ID, None)
+        .await
+        .unwrap_err();
+    assert!(!direct_sticky.deleted().is_empty());
+    assert!(err2.contains("still in effect"), "{err2}");
+}
+
+// =============================================================================
+// BitLocker rollback & PCR 11 safety during BCD repairs
+// =============================================================================
+
+fn build_bcd_module(runner: MockCommandRunner, dir: &Path) -> TweaksModule {
+    std::fs::create_dir_all(dir).unwrap();
+    build_module(runner, dir, true).with_windows_root(PathBuf::from(r"D:\Windows"))
+}
+
+fn protected_bcd_mock(before_json: &str) -> MockCommandRunner {
+    let mock = MockCommandRunner::new();
+    mock.add_response("BcdStore", CmdOutput::ok(before_json));
+    mock.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    mock.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+    mock.add_response(
+        "manage-bde.exe -protectors -disable D: -rc 1",
+        CmdOutput::ok("Protectors suspended."),
+    );
+    mock
+}
+
+#[tokio::test]
+async fn fix_bcd_re_enables_bitlocker_on_bcdedit_failure_and_spawn_error() {
+    let dir = sandbox("bcd_bl_rollback_bcdedit");
+    let before = format!(
+        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
+    );
+
+    // 1. bcdedit /deletevalue exits non-zero -> rollback succeeds.
+    let mock_exit = protected_bcd_mock(&before);
+    mock_exit.add_response(
+        "bcdedit.exe /deletevalue {current} testsigning",
+        CmdOutput::failed(1, "The element data type specified is not recognized."),
+    );
+    mock_exit.add_response(
+        "manage-bde.exe -protectors -enable D:",
+        CmdOutput::ok("Protectors enabled."),
+    );
+
+    let err = build_bcd_module(mock_exit.clone(), &dir.path().join("exit"))
+        .fix(BCD_TEST_SIGNING_ID, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("testsigning"), "{err}");
+    assert!(err.contains("re-enabled") && err.contains("D:"), "{err}");
+    let cmds = mock_exit.executed();
+    let disable_pos = cmds
+        .iter()
+        .position(|c| c.contains("manage-bde.exe -protectors -disable D: -rc 1"))
+        .expect("must disable BitLocker first");
+    let del_pos = cmds
+        .iter()
+        .position(|c| c.contains("bcdedit.exe /deletevalue {current} testsigning"))
+        .expect("must run bcdedit /deletevalue");
+    let enable_pos = cmds
+        .iter()
+        .position(|c| c.contains("manage-bde.exe -protectors -enable D:"))
+        .expect("must roll back BitLocker on bcdedit failure");
+    assert!(disable_pos < del_pos && del_pos < enable_pos, "{cmds:?}");
+
+    // 2. bcdedit /deletevalue runner returns Err(...) -> rollback succeeds.
+    let mock_spawn = protected_bcd_mock(&before);
+    // No response for bcdedit /deletevalue -> MockCommandRunner returns Err(...)
+    mock_spawn.add_response(
+        "manage-bde.exe -protectors -enable D:",
+        CmdOutput::ok("Protectors enabled."),
+    );
+
+    let err_spawn = build_bcd_module(mock_spawn.clone(), &dir.path().join("spawn"))
+        .fix(BCD_TEST_SIGNING_ID, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err_spawn.contains("re-enabled") && err_spawn.contains("D:"),
+        "{err_spawn}"
+    );
+    assert!(
+        mock_spawn
+            .executed()
+            .iter()
+            .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
+        "{:?}",
+        mock_spawn.executed()
+    );
+}
+
+#[tokio::test]
+async fn fix_bcd_keeps_bitlocker_suspended_on_readback_mismatch_or_error() {
+    let dir = sandbox("bcd_bl_no_rollback_readback");
+    let before = format!(
+        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
+    );
+
+    // 1. bcdedit /deletevalue succeeds, then read-back still shows testsigning active
+    // -> MUST NOT re-enable BitLocker (BCD may already have been mutated; PCR 11).
+    let mock_mismatch = protected_bcd_mock(&before);
+    mock_mismatch.add_response(
+        "bcdedit.exe /deletevalue {current} testsigning",
+        CmdOutput::ok(""),
+    );
+
+    let err = build_bcd_module(mock_mismatch.clone(), &dir.path().join("mismatch"))
+        .fix(BCD_TEST_SIGNING_ID, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("still active"), "{err}");
+    assert!(
+        err.contains("remains suspended") && err.contains("D:"),
+        "{err}"
+    );
+    assert!(
+        !mock_mismatch
+            .executed()
+            .iter()
+            .any(|c| c.contains("manage-bde.exe -protectors -enable")),
+        "must NOT re-enable BitLocker after bcdedit succeeded: {:?}",
+        mock_mismatch.executed()
+    );
+
+    // 2. bcdedit /deletevalue succeeds, then read-back query fails
+    // -> MUST NOT re-enable BitLocker.
+    let mock_read_err = protected_bcd_mock(&before);
+    mock_read_err.add_response_after(
+        "/deletevalue {current} testsigning",
+        "BcdStore",
+        CmdOutput::ok(r#"{"ok":false,"error":"WMI unavailable"}"#),
+    );
+    mock_read_err.add_response(
+        "bcdedit.exe /deletevalue {current} testsigning",
+        CmdOutput::ok(""),
+    );
+
+    let err2 = build_bcd_module(mock_read_err.clone(), &dir.path().join("read_err"))
+        .fix(BCD_TEST_SIGNING_ID, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err2.contains("remains suspended") && err2.contains("D:"),
+        "{err2}"
+    );
+    assert!(
+        !mock_read_err
+            .executed()
+            .iter()
+            .any(|c| c.contains("manage-bde.exe -protectors -enable")),
+        "must NOT re-enable BitLocker on read-back error after bcdedit succeeded: {:?}",
+        mock_read_err.executed()
+    );
+}
+
+#[tokio::test]
+async fn fix_bcd_warns_prominently_when_bitlocker_rollback_also_fails() {
+    let dir = sandbox("bcd_bl_rollback_fail");
+    let before = format!(
+        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_NO_INTEGRITY_CHECKS},"boolean":true}}]}}"#
+    );
+
+    // 1. Rollback exits non-zero.
+    let mock_exit = protected_bcd_mock(&before);
+    mock_exit.add_response(
+        "bcdedit.exe /deletevalue {current} nointegritychecks",
+        CmdOutput::failed(1, "Access is denied."),
+    );
+    mock_exit.add_response(
+        "manage-bde.exe -protectors -enable D:",
+        CmdOutput::failed(1, "TPM error"),
+    );
+
+    let err = build_bcd_module(mock_exit.clone(), &dir.path().join("exit"))
+        .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("Access is denied"), "{err}");
+    assert!(err.contains("manage-bde -protectors -enable D:"), "{err}");
+    assert!(err.contains("TPM error"), "{err}");
+
+    // 2. Rollback command fails to spawn (runner Err).
+    let mock_spawn = protected_bcd_mock(&before);
+    mock_spawn.add_response(
+        "bcdedit.exe /deletevalue {current} nointegritychecks",
+        CmdOutput::failed(1, "Access is denied."),
+    );
+    // No mock response for -enable -> runner returns Err(...)
+
+    let err_spawn = build_bcd_module(mock_spawn.clone(), &dir.path().join("spawn"))
+        .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err_spawn.contains("manage-bde -protectors -enable D:"),
+        "{err_spawn}"
+    );
+
+    // 3. BitLocker OFF -> failure must NOT invoke manage-bde at all.
+    let mock_off = MockCommandRunner::new();
+    mock_off.add_response("BcdStore", CmdOutput::ok(&before));
+    mock_off.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    mock_off.add_response("Win32_EncryptableVolume", CmdOutput::ok("OFF\n"));
+    mock_off.add_response(
+        "bcdedit.exe /deletevalue {current} nointegritychecks",
+        CmdOutput::failed(1, "Access is denied."),
+    );
+
+    let err_off = build_bcd_module(mock_off.clone(), &dir.path().join("off"))
+        .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
+        .await
+        .unwrap_err();
+    assert!(!err_off.contains("BitLocker"), "{err_off}");
+    assert!(
+        !mock_off
+            .executed()
+            .iter()
+            .any(|c| c.contains("manage-bde.exe")),
+        "{:?}",
+        mock_off.executed()
     );
 }

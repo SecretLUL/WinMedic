@@ -1,4 +1,5 @@
 use super::*;
+use crate::modules::Repaired;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::test_tmp::TempDir;
 
@@ -1774,4 +1775,136 @@ async fn new_storage_powershell_scripts_parse_cleanly() {
             "PowerShell parse error in: {script}"
         );
     }
+}
+
+fn vss_storage_output(used: &str, allocated: &str, max: &str) -> String {
+    format!(
+        "vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool\n\
+         Shadow Copy Storage association\n\
+            For volume: (C:)\\\\?\\Volume{{11111111-2222-3333-4444-555555555555}}\\\n\
+            Shadow Copy Storage volume: (C:)\\\\?\\Volume{{11111111-2222-3333-4444-555555555555}}\\\n\
+            Used Shadow Copy Storage space: {used}\n\
+            Allocated Shadow Copy Storage space: {allocated}\n\
+            Maximum Shadow Copy Storage space: {max}\n"
+    )
+}
+
+#[tokio::test]
+async fn fix_and_repair_pass_volume_total_bytes_for_truncated_percentage() {
+    const FIVE_HUNDRED_GIB: u64 = 500 * 1024 * 1024 * 1024;
+
+    for via_repair in [false, true] {
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "Win32_LogicalDisk",
+            CmdOutput::ok(format!("C:|200000000000|{FIVE_HUNDRED_GIB}")),
+        );
+        mock.add_response(
+            "list shadowstorage",
+            CmdOutput::ok(vss_storage_output(
+                "20.00 GB (4%)",
+                "22.00 GB (4%)",
+                "23.00 GB (4%)",
+            )),
+        );
+        mock.add_response(
+            "resize shadowstorage",
+            CmdOutput::ok("Successfully resized the shadow copy storage association."),
+        );
+        mock.add_response_after(
+            "resize shadowstorage",
+            "list shadowstorage",
+            CmdOutput::ok(vss_storage_output(
+                "20.00 GB (4%)",
+                "22.00 GB (4%)",
+                "50.00 GB (10%)",
+            )),
+        );
+
+        let module = isolated(&mock).with_system_drive("C:");
+
+        if via_repair {
+            let res = module
+                .repair(crate::modules::storage_vss::ISSUE_ID, None)
+                .await
+                .expect("repair should match scan and succeed");
+            assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+        } else {
+            module
+                .fix(crate::modules::storage_vss::ISSUE_ID, None)
+                .await
+                .expect("fix should match scan and succeed");
+        }
+
+        let cmds = mock.executed();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("/for=C: /on=C: /maxsize=10%")),
+            "expected /maxsize=10% matching scan() for 23 GB (4%) on 500 GiB, got: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .filter(|c| c.contains("list shadowstorage"))
+                .count()
+                >= 2,
+            "expected post-resize read-back verification, got: {cmds:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repair_with_omitted_percent_uses_volume_size_and_never_shrinks() {
+    const FIVE_HUNDRED_GIB: u64 = 500 * 1024 * 1024 * 1024;
+    let before_50_gb = vss_storage_output("12.00 GB", "15.00 GB", "50.00 GB");
+
+    // Case 1: Win32_LogicalDisk succeeds -> 50 GiB on 500 GiB (10%) steps up to 15% (75 GiB).
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "Win32_LogicalDisk",
+        CmdOutput::ok(format!("C:|200000000000|{FIVE_HUNDRED_GIB}")),
+    );
+    mock.add_response("list shadowstorage", CmdOutput::ok(&before_50_gb));
+    mock.add_response(
+        "resize shadowstorage",
+        CmdOutput::ok("Successfully resized the shadow copy storage association."),
+    );
+    mock.add_response_after(
+        "resize shadowstorage",
+        "list shadowstorage",
+        CmdOutput::ok(vss_storage_output("12.00 GB", "15.00 GB", "75.00 GB")),
+    );
+
+    let res = isolated(&mock)
+        .with_system_drive("C:")
+        .repair(crate::modules::storage_vss::ISSUE_ID, None)
+        .await
+        .expect("repair with known volume size should expand 50 GB -> 15%");
+    assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+    assert!(
+        mock.executed()
+            .iter()
+            .any(|c| c.contains("/for=C: /on=C: /maxsize=15%")),
+        "expected /maxsize=15%, got: {:?}",
+        mock.executed()
+    );
+
+    // Case 2: Win32_LogicalDisk fails AND vssadmin omits "(N%)" -> refuse to resize.
+    let mock_fail = MockCommandRunner::new();
+    mock_fail.add_response("Win32_LogicalDisk", CmdOutput::failed(1, "WMI unavailable"));
+    mock_fail.add_response("list shadowstorage", CmdOutput::ok(&before_50_gb));
+
+    let err = isolated(&mock_fail)
+        .with_system_drive("C:")
+        .repair(crate::modules::storage_vss::ISSUE_ID, None)
+        .await
+        .unwrap_err();
+    assert!(!err.is_empty());
+    assert!(
+        !mock_fail
+            .executed()
+            .iter()
+            .any(|c| c.contains("resize shadowstorage")),
+        "must never shrink VSS storage when volume size and percent are unavailable: {:?}",
+        mock_fail.executed()
+    );
 }
