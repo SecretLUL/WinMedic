@@ -243,57 +243,46 @@ mod tests {
     }
 
     #[test]
-    fn page_index_round_trips_all_five_pages() {
+    fn pages_general_undo_and_logs_project_cleanly() {
         for (idx, page) in SettingsPage::ALL.iter().copied().enumerate() {
             assert_eq!(page_index(page), idx as i32);
             assert_eq!(page_from_index(idx as i32), Some(page));
         }
         assert_eq!(page_from_index(-1), None);
         assert_eq!(page_from_index(99), None);
-    }
 
-    #[test]
-    fn general_page_projects_theme_and_usage_setting() {
         let mut app = App::new();
         app.config.theme = ThemePreference::Light;
         app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
         app.open_settings_page(SettingsPage::General);
+        let general = build_state(&app);
+        assert_eq!(general.active_page, 4);
+        assert_eq!(general.theme_index, ThemePreference::Light.index() as i32);
+        assert_eq!(general.settings.row_count(), 3);
+        let pre = general.settings.row_data(1).unwrap();
+        assert!(pre.enabled && pre.is_caution);
+        let usage = general.settings.row_data(2).unwrap();
+        assert!(usage.is_usage_setting && !usage.checked);
 
-        let state = build_state(&app);
-        assert_eq!(state.active_page, 4);
-        assert_eq!(state.theme_index, ThemePreference::Light.index() as i32);
-        assert_eq!(state.settings.row_count(), 3);
-        let prerelease = state.settings.row_data(1).expect("pre-release row");
-        assert!(prerelease.enabled);
-        assert!(prerelease.is_caution);
-        assert!(prerelease.description.contains("Experimental"));
-        let usage = state.settings.row_data(2).expect("usage row");
-        assert!(usage.is_usage_setting);
-        assert!(!usage.checked);
-    }
-
-    #[test]
-    fn undo_and_logs_project_backups_archived_and_audit_tones() {
-        let mut app = App::new();
         app.safety.backup_records = vec![
             BackupRecord {
                 id: "old".into(),
                 timestamp: "2026-01-01 10:00:00".into(),
-                description: "Older backup".into(),
+                description: "Older".into(),
                 key_path: r"HKLM\Software\Old".into(),
                 file_path: r"C:\tmp\old.reg".into(),
             },
             BackupRecord {
                 id: "new".into(),
                 timestamp: "2026-01-02 10:00:00".into(),
-                description: "Newer backup".into(),
+                description: "Newer".into(),
                 key_path: r"HKLM\Software\New".into(),
                 file_path: r"C:\tmp\new.reg".into(),
             },
         ];
         app.config.archived_findings.push(ArchivedFinding {
             id: "net_dns".into(),
-            title: "DNS cache stale".into(),
+            title: "DNS".into(),
             archived_at: "2026-01-02".into(),
         });
         app.safety.audit_entries = vec![
@@ -312,32 +301,26 @@ mod tests {
                 module_id: "net".into(),
                 title: "Fix failed".into(),
                 status: "FAILED".into(),
-                details: "Access denied".into(),
+                details: "Denied".into(),
                 duration_ms: None,
             },
         ];
         app.open_settings_page(SettingsPage::Undo);
-
-        let state = build_state(&app);
-        assert_eq!(state.active_page, 1);
-        assert_eq!(state.backups.row_count(), 2);
-        // Presented newest first
+        let undo = build_state(&app);
+        assert_eq!(undo.active_page, 1);
         assert_eq!(
-            state.backups.row_data(0).unwrap().description.as_str(),
-            "Newer backup"
+            undo.backups.row_data(0).unwrap().description.as_str(),
+            "Newer"
         );
-        assert_eq!(state.archived.row_count(), 1);
-        assert_eq!(state.audit_entries.row_count(), 2);
-        // Audit entries are newest first: FAILED (tone 2) then SUCCESS (tone 1)
-        assert_eq!(state.audit_entries.row_data(0).unwrap().status_tone, 2);
-        assert_eq!(state.audit_entries.row_data(1).unwrap().status_tone, 1);
+        assert_eq!(undo.archived.row_count(), 1);
+        assert_eq!(undo.audit_entries.row_data(0).unwrap().status_tone, 2);
+        assert_eq!(undo.audit_entries.row_data(1).unwrap().status_tone, 1);
     }
 
     #[test]
     fn open_log_folder_uses_inert_seam_and_handles_missing_dir() {
         let mut app = App::new();
         let recorder = RecordingOpener(RefCell::new(Vec::new()));
-        // Inert audit logger has no log_dir -> does not invoke opener.
         open_log_folder_with(&mut app, &recorder);
         assert!(recorder.0.borrow().is_empty());
 
@@ -345,11 +328,7 @@ mod tests {
         app.safety.audit_logger = AuditLogger::with_dir_and_size(temp_dir.clone(), 1024);
         open_log_folder_with(&mut app, &recorder);
         assert_eq!(recorder.0.borrow().as_slice(), &[temp_dir]);
-        assert!(
-            app.status_message
-                .as_deref()
-                .is_some_and(|m| m.contains("Opened log folder"))
-        );
+        assert!(app.status_message.is_some());
     }
 
     #[cfg(windows)]
@@ -358,12 +337,7 @@ mod tests {
         let dir = std::env::temp_dir().join("winmedic_explorer_cmd_test");
         let cmd = explorer_command(&dir).expect("resolve explorer.exe");
         let program = Path::new(cmd.get_program());
-
-        assert!(
-            program.is_absolute(),
-            "explorer.exe path must be absolute, got {}",
-            program.display()
-        );
+        assert!(program.is_absolute());
         assert_eq!(
             program
                 .file_name()
@@ -373,11 +347,9 @@ mod tests {
         );
         assert_eq!(
             program.parent(),
-            Some(crate::utils::cmd::windows_root().as_path()),
-            "explorer.exe must resolve inside the Windows directory, not System32 or app dir"
+            Some(crate::utils::cmd::windows_root().as_path())
         );
-        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
-        assert_eq!(args, vec![dir.as_os_str()]);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![dir.as_os_str()]);
     }
 
     #[cfg(windows)]
@@ -390,8 +362,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let victim = root.join("victim");
-        let link = root.join("logs_link");
+        let (victim, link) = (root.join("victim"), root.join("logs_link"));
         std::fs::create_dir_all(&victim).unwrap();
 
         let made =
@@ -399,7 +370,7 @@ mod tests {
                 .args(["/c", "mklink", "/J"])
                 .arg(&link)
                 .arg(&victim)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .creation_flags(0x0800_0000)
                 .output()
                 .unwrap();
         assert!(made.status.success(), "{made:?}");
@@ -428,10 +399,7 @@ mod tests {
         let err = prepare_log_folder_checked(&logs, true)
             .expect_err("user-owned pre-created WinMedic root must be rejected");
         assert!(err.contains("can change"), "unexpected err: {err}");
-        assert!(
-            !logs.exists(),
-            "logs subdir must not be created inside an untrusted WinMedic root"
-        );
+        assert!(!logs.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

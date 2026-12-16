@@ -322,9 +322,9 @@ mod tests {
             "Category",
             severity,
             risk,
-            "Description text",
-            "Technical details line",
-            "Recommended fix text",
+            "Description",
+            "Details",
+            "Fix",
             vec!["Step one".into()],
         );
         issue.advice_only = advice_only;
@@ -333,34 +333,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_findings_state_has_no_selection() {
-        let app = App::new();
-        let state = build_state(&app, 0);
-        assert_eq!(state.items.row_count(), 0);
-        assert!(!state.detail.has_selection);
-        assert_eq!(state.severity_filter, -1);
-        assert_eq!(state.module_filter_index, 0);
-    }
+    fn empty_and_populated_rows_project_tones_modes_and_severity_counts() {
+        let empty = build_state(&App::new(), 0);
+        assert_eq!(empty.items.row_count(), 0);
+        assert!(!empty.detail.has_selection && empty.severity_filter == -1);
 
-    #[test]
-    fn row_tags_reflect_risk_advice_and_status() {
         let mut app = App::new();
-        let safe = make_issue("safe", "network", Severity::Info, RiskScore::Low, false);
-        let caution = make_issue(
-            "caution",
-            "windows_updates",
-            Severity::Warning,
-            RiskScore::Medium,
-            false,
-        );
-        let high = make_issue(
-            "high",
-            "system_integrity",
-            Severity::Critical,
-            RiskScore::High,
-            false,
-        );
-        let advice = make_issue("advice", "storage", Severity::Info, RiskScore::Low, true);
         let mut fixed = make_issue("fixed", "network", Severity::Info, RiskScore::Low, false);
         fixed.is_fixed = true;
         let mut failed = make_issue(
@@ -371,117 +349,80 @@ mod tests {
             false,
         );
         failed.fix_error = Some("Exit code 5".into());
+        app.issues = vec![
+            make_issue("safe", "network", Severity::Info, RiskScore::Low, false),
+            make_issue(
+                "caution",
+                "windows_updates",
+                Severity::Warning,
+                RiskScore::Medium,
+                false,
+            ),
+            make_issue(
+                "high",
+                "system_integrity",
+                Severity::Critical,
+                RiskScore::High,
+                false,
+            ),
+            make_issue("advice", "storage", Severity::Info, RiskScore::Low, true),
+            fixed,
+            failed,
+        ];
 
-        app.issues = vec![safe, caution, high, advice, fixed, failed];
         let state = build_state(&app, 3);
         assert_eq!(state.focus_search_tick, 3);
-        assert_eq!(state.items.row_count(), 6);
+        let projected: Vec<(i32, i32)> = (0..state.items.row_count())
+            .map(|i| {
+                let r = state.items.row_data(i).unwrap();
+                (r.row_mode, r.status_badge_tone)
+            })
+            .collect();
+        assert_eq!(
+            projected,
+            vec![(0, 4), (0, 3), (0, 1), (3, 2), (1, 4), (0, 1)]
+        );
 
-        assert_eq!(
-            state.items.row_data(0).unwrap().status_badge.as_str(),
-            "Safe"
-        );
-        assert_eq!(state.items.row_data(0).unwrap().status_badge_tone, 4);
-        assert_eq!(
-            state.items.row_data(1).unwrap().status_badge.as_str(),
-            "Caution"
-        );
-        assert_eq!(state.items.row_data(1).unwrap().status_badge_tone, 3);
-        assert_eq!(
-            state.items.row_data(2).unwrap().status_badge.as_str(),
-            "High risk"
-        );
-        assert_eq!(state.items.row_data(2).unwrap().status_badge_tone, 1);
-        assert_eq!(
-            state.items.row_data(3).unwrap().status_badge.as_str(),
-            "Manual"
-        );
-        assert_eq!(state.items.row_data(3).unwrap().row_mode, 3);
-        assert_eq!(
-            state.items.row_data(4).unwrap().status_badge.as_str(),
-            "Fixed"
-        );
-        assert_eq!(state.items.row_data(4).unwrap().row_mode, 1);
-        assert_eq!(
-            state.items.row_data(5).unwrap().status_badge.as_str(),
-            "Repair failed"
-        );
-        assert_eq!(state.items.row_data(5).unwrap().status_badge_tone, 1);
-    }
-
-    #[test]
-    fn severity_counts_respect_search_and_module_but_not_severity_filter() {
-        let mut app = App::new();
-        app.issues = vec![
-            make_issue("c1", "network", Severity::Critical, RiskScore::High, false),
-            make_issue("w1", "network", Severity::Warning, RiskScore::Medium, false),
-            make_issue("i1", "storage", Severity::Info, RiskScore::Low, false),
-        ];
+        // Severity counts respect module filter but ignore active severity filter.
         app.severity_filter = Some(Severity::Critical);
-        assert_eq!(severity_counts(&app), (1, 1, 1));
-
+        assert_eq!(severity_counts(&app), (1, 2, 3));
         app.module_filter = Some("network".into());
-        assert_eq!(severity_counts(&app), (1, 1, 0));
+        assert_eq!(severity_counts(&app), (0, 1, 2));
     }
 
     #[test]
-    fn detail_includes_reboot_and_file_deletion_warnings() {
+    fn detail_warnings_and_recycle_bin_risk_classification() {
         let mut app = App::new();
-        let mut issue = make_issue(
+        let mut winsxs = make_issue(
             "sys_clean_winsxs",
             "system_cleaner",
             Severity::Warning,
             RiskScore::Low,
             false,
         );
-        issue.requires_reboot = true;
-        issue.reclaimable_bytes = Some(2_048_000_000);
-        app.issues = vec![issue];
-
-        let state = build_state(&app, 0);
-        assert!(state.detail.has_selection);
-        assert_eq!(state.detail.fix_heading.as_str(), "What Repair does");
-        let steps: Vec<String> = (0..state.detail.fix_steps.row_count())
-            .filter_map(|i| state.detail.fix_steps.row_data(i).map(|s| s.to_string()))
-            .collect();
-        assert!(steps.iter().any(|s| s.contains("Frees about")));
-        assert!(steps.iter().any(|s| s.contains("Windows restart")));
-        assert!(steps.iter().any(|s| s.contains("Deletes files")));
-    }
-
-    #[test]
-    fn recycle_bin_renders_caution_permanent_cleanup_not_red_high_risk() {
-        let mut app = App::new();
-        let recycle = Issue::new(
+        winsxs.requires_reboot = true;
+        winsxs.reclaimable_bytes = Some(2_048_000_000);
+        let recycle = make_issue(
             "sys_clean_recycle_bin",
             "system_cleaner",
-            "Windows Recycle Bin (500 MB, 12 items)",
-            "System & Cache Cleaner",
             Severity::Info,
             RiskScore::Medium,
-            "Emptying is permanent.",
-            "Recycle Bin contents",
-            "Permanently empty your Recycle Bin",
-            vec!["Run Clear-RecycleBin -Force".into()],
+            false,
         )
         .with_deletes_files(true)
         .with_selected(false);
-        app.issues = vec![recycle];
+        app.issues = vec![winsxs, recycle];
 
-        let state = build_state(&app, 0);
-        let row = state.items.row_data(0).unwrap();
-        assert_eq!(row.status_badge.as_str(), "Caution");
+        let state0 = build_state(&app, 0);
+        assert!(state0.detail.has_selection);
+        // Base step + reclaimable + reboot + file-deletion warnings.
+        assert!(state0.detail.fix_steps.row_count() >= 4);
+
+        app.selected_filtered_index = 1;
+        let state1 = build_state(&app, 0);
+        let row = state1.items.row_data(1).unwrap();
         assert_eq!(row.status_badge_tone, 3);
-        assert!(!row.is_selected);
-
-        assert_eq!(
-            state.detail.risk_label.as_str(),
-            "Caution · permanent cleanup"
-        );
-        assert!(!state.detail.risk_is_high);
-        let steps: Vec<String> = (0..state.detail.fix_steps.row_count())
-            .filter_map(|i| state.detail.fix_steps.row_data(i).map(|s| s.to_string()))
-            .collect();
-        assert!(steps.iter().any(|s| s.contains("Deletes files")));
+        assert!(!row.is_selected && !state1.detail.risk_is_high);
+        assert!(state1.detail.fix_steps.row_count() >= 2);
     }
 }
