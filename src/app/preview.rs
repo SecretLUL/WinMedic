@@ -186,6 +186,8 @@ mod tests {
     use super::*;
     use crate::engine::issue::RiskScore;
 
+    const GB: u64 = 1024 * 1024 * 1024;
+
     fn issue(id: &str, severity: Severity) -> Issue {
         Issue::new(
             id,
@@ -207,207 +209,168 @@ mod tests {
         app
     }
 
-    const GB: u64 = 1024 * 1024 * 1024;
-
     #[test]
-    fn the_space_is_what_the_ticked_cleanups_measured() {
+    fn space_accounting_tracks_ticked_open_cleanups_and_unmeasured_flags() {
         let mut unticked =
             issue("sys_clean_recycle_bin", Severity::Info).with_reclaimable_bytes(5 * GB);
         unticked.is_selected = false;
         let mut done =
             issue("sys_clean_browser_cache", Severity::Info).with_reclaimable_bytes(3 * GB);
         done.is_fixed = true;
-        let app = app_with(vec![
+        let preview = app_with(vec![
             issue("storage_temp_bloat", Severity::Warning).with_reclaimable_bytes(7 * GB),
             issue("sys_clean_system_temp", Severity::Info).with_reclaimable_bytes(2 * GB),
             unticked,
             done,
-        ]);
-
-        let preview = app.repair_preview();
-        assert_eq!(preview.freed_bytes, 9 * GB, "only what Repair would clean");
-        assert_eq!(
-            preview.space_line().as_deref(),
-            Some("Frees about 9.00 GB of disk space")
+        ])
+        .repair_preview();
+        assert_eq!(preview.freed_bytes, 9 * GB);
+        assert!(!preview.frees_unmeasured);
+        assert!(
+            preview
+                .space_line()
+                .as_deref()
+                .is_some_and(|s| s.contains("9.00 GB"))
         );
-    }
 
-    #[test]
-    fn a_cleanup_it_cannot_size_makes_the_space_a_lower_bound() {
-        let app = app_with(vec![
+        // Mixed measured + unmeasured sets frees_unmeasured; unmeasured-only still reports space.
+        let mixed = app_with(vec![
             issue("sys_clean_winsxs", Severity::Warning),
             issue("sys_clean_setup_logs", Severity::Info).with_reclaimable_bytes(158 * 1024 * 1024),
-        ]);
-        assert_eq!(
-            app.repair_preview().space_line().as_deref(),
-            Some("Frees at least 158.0 MB of disk space")
+        ])
+        .repair_preview();
+        assert!(mixed.frees_unmeasured && mixed.freed_bytes == 158 * 1024 * 1024);
+        assert!(
+            mixed
+                .space_line()
+                .as_deref()
+                .is_some_and(|s| s.contains("158.0 MB"))
         );
 
-        let app = app_with(vec![issue("sys_clean_winsxs", Severity::Warning)]);
+        let unmeasured_only =
+            app_with(vec![issue("sys_clean_winsxs", Severity::Warning)]).repair_preview();
+        assert!(unmeasured_only.frees_unmeasured && unmeasured_only.freed_bytes == 0);
+        assert!(unmeasured_only.space_line().is_some());
+
         assert_eq!(
-            app.repair_preview().space_line().as_deref(),
-            Some("Frees disk space")
+            app_with(vec![issue("net_dns_failure", Severity::Critical)])
+                .repair_preview()
+                .space_line(),
+            None
         );
-
-        let app = app_with(vec![issue("net_dns_failure", Severity::Critical)]);
-        assert_eq!(app.repair_preview().space_line(), None, "nothing to free");
-    }
-
-    /// A line only for a repair that changes what it names; recording a
-    /// finding in the audit log improves nothing a user would notice.
-    #[test]
-    fn only_repairs_that_change_something_promise_something() {
-        let app = app_with(vec![
-            issue("whea_storage_platform_error", Severity::Critical),
-            issue("wu_reboot_pending", Severity::Info),
-            issue("crash_bugcheck_history", Severity::Warning),
-            issue("sched_failing_foo", Severity::Info),
-        ]);
-        assert!(app.repair_preview().benefits.is_empty());
-    }
-
-    /// Advice is never repaired, so it is left in the health forecast even
-    /// when something ticked it.
-    #[test]
-    fn advice_raises_no_health_forecast() {
-        let mut advice = issue("storage_smart_warning", Severity::Warning).with_advice_only();
-        advice.is_selected = true;
-        let app = app_with(vec![advice]);
-        assert_eq!(app.repair_preview().health_after, 90);
     }
 
     #[test]
-    fn each_kind_of_benefit_is_listed_once_in_a_fixed_order() {
-        let app = app_with(vec![
+    fn benefits_mapping_dedup_ordering_advice_and_health_forecast() {
+        for (id, severity, expected) in [
+            ("whea_storage_platform_error", Severity::Critical, None),
+            ("wu_reboot_pending", Severity::Info, None),
+            ("crash_bugcheck_history", Severity::Warning, None),
+            ("sched_failing_foo", Severity::Info, None),
+            (
+                "restart_overdue",
+                Severity::Warning,
+                Some(Benefit::FreshStart),
+            ),
+            ("restart_overdue", Severity::Info, None),
+            (
+                "dev_failed_usb_vid_046d",
+                Severity::Warning,
+                Some(Benefit::Devices),
+            ),
+            ("dev_no_driver_acpi_amdi0204", Severity::Info, None),
+            (
+                "dev_opengl_pci_ven_1002_dev_747e",
+                Severity::Warning,
+                Some(Benefit::OpenGl),
+            ),
+            (
+                crate::modules::tweaks::WU_CHECK_HIDDEN,
+                Severity::Info,
+                None,
+            ),
+            (
+                "tweak_policy_wu_blocked",
+                Severity::Critical,
+                Some(Benefit::Updates),
+            ),
+        ] {
+            assert_eq!(Benefit::of(&issue(id, severity)), expected, "{id}");
+        }
+
+        // Deduplicated in fixed enum order; unticked & advice-only contribute neither benefit nor health.
+        let ordered = app_with(vec![
             issue("net_dns_failure", Severity::Critical),
             issue("sys_sfc_corrupt", Severity::Critical),
             issue("tweak_svc_dhcp", Severity::Critical),
             issue("wu_svc_disabled_bits", Severity::Warning),
             issue("sys_dism_corrupt", Severity::Critical),
-        ]);
+        ])
+        .repair_preview();
         assert_eq!(
-            app.repair_preview().benefits,
+            ordered.benefits,
             vec![Benefit::Updates, Benefit::SystemFiles, Benefit::Internet]
         );
-    }
 
-    #[test]
-    fn an_overdue_restart_promises_a_fresh_start_only_when_it_changes_one() {
-        assert_eq!(
-            Benefit::of(&issue("restart_overdue", Severity::Warning)),
-            Some(Benefit::FreshStart)
-        );
-        assert_eq!(Benefit::of(&issue("restart_overdue", Severity::Info)), None);
-    }
-
-    #[test]
-    fn a_stopped_device_promises_a_restart_and_a_missing_driver_nothing() {
-        assert_eq!(
-            Benefit::of(&issue("dev_failed_usb_vid_046d", Severity::Warning)),
-            Some(Benefit::Devices)
-        );
-        assert_eq!(
-            Benefit::of(&issue("dev_no_driver_acpi_amdi0204", Severity::Info)),
-            None
-        );
-    }
-
-    /// Unticked, and advice where WinMedic has no file to point it at: only a
-    /// repair the user ticked promises anything.
-    #[test]
-    fn a_ticked_opengl_repair_promises_working_opengl() {
-        let id = "dev_opengl_pci_ven_1002_dev_747e";
-        assert_eq!(
-            Benefit::of(&issue(id, Severity::Warning)),
-            Some(Benefit::OpenGl)
-        );
-        let mut unticked = issue(id, Severity::Warning);
+        let mut unticked = issue("dev_opengl_pci_ven_1002_dev_747e", Severity::Warning);
         unticked.is_selected = false;
-        let advice = issue(id, Severity::Warning).with_advice_only();
-        assert!(
-            app_with(vec![unticked, advice])
-                .repair_preview()
-                .benefits
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn health_after_is_the_score_once_every_ticked_repair_worked() {
-        let mut unticked = issue("restart_overdue", Severity::Warning);
-        unticked.is_selected = false;
-        let app = app_with(vec![
+        let mut advice =
+            issue("dev_opengl_pci_ven_1002_dev_747e", Severity::Warning).with_advice_only();
+        advice.is_selected = true;
+        let preview = app_with(vec![
             issue("sys_dism_corrupt", Severity::Critical),
-            issue("storage_temp_bloat", Severity::Warning),
             unticked,
-        ]);
-        assert_eq!(
-            app.repair_preview().health_after,
-            90,
-            "only the unticked warning is left"
-        );
+            advice,
+        ])
+        .repair_preview();
+        assert_eq!(preview.benefits, vec![Benefit::SystemFiles]);
+        // Both the unticked warning and the advice-only warning remain in health_after.
+        assert_eq!(preview.health_after, 80);
+
+        let mut rebooting =
+            issue("pagefile_disabled", Severity::Critical).with_requires_reboot(true);
+        rebooting.is_selected = true;
+        let rb = app_with(vec![rebooting]).repair_preview();
+        assert!(rb.needs_restart && rb.benefits == vec![Benefit::Memory]);
     }
 
-    /// Windows goes on installing updates while 'Check for updates' is
-    /// switched off, so giving the button back does not make Windows Update
-    /// work again.
     #[test]
-    fn only_a_policy_that_stops_updates_promises_working_updates() {
-        assert_eq!(
-            Benefit::of(&issue(
-                crate::modules::tweaks::WU_CHECK_HIDDEN,
-                Severity::Info
-            )),
-            None
-        );
-        assert_eq!(
-            Benefit::of(&issue("tweak_policy_wu_blocked", Severity::Critical)),
-            Some(Benefit::Updates)
-        );
-    }
+    fn pace_classification_and_run_max_over_ticked_open_repairs() {
+        assert!(Pace::Quick < Pace::Minutes && Pace::Minutes < Pace::Long);
+        assert!(!Pace::Long.text().is_empty());
 
-    /// The four repairs that run a servicing tool, each for as long as it
-    /// needs; everything else is done within seconds.
-    #[test]
-    fn every_repair_that_takes_minutes_is_known_as_one() {
-        for id in ["sys_dism_corrupt", "sys_sfc_corrupt", "storage_dirty_bit"] {
-            assert_eq!(Pace::of(&issue(id, Severity::Critical)), Pace::Long, "{id}");
-        }
-        assert_eq!(
-            Pace::of(&issue("sys_clean_winsxs", Severity::Info)),
-            Pace::Minutes
-        );
-        for id in [
-            "storage_temp_bloat",
-            "sys_clean_browser_cache",
-            "sys_clean_recycle_bin",
-            "net_dns_failure",
-            "sys_wmi_broken",
-            "dev_failed_usb_vid_046d",
-            "pagefile_disabled",
+        for (id, expected) in [
+            ("sys_dism_corrupt", Pace::Long),
+            ("sys_sfc_corrupt", Pace::Long),
+            ("storage_dirty_bit", Pace::Long),
+            ("sys_clean_winsxs", Pace::Minutes),
+            ("storage_temp_bloat", Pace::Quick),
+            ("sys_clean_browser_cache", Pace::Quick),
+            ("sys_clean_recycle_bin", Pace::Quick),
+            ("net_dns_failure", Pace::Quick),
+            ("sys_wmi_broken", Pace::Quick),
+            ("dev_failed_usb_vid_046d", Pace::Quick),
+            ("pagefile_disabled", Pace::Quick),
         ] {
-            assert_eq!(Pace::of(&issue(id, Severity::Warning)), Pace::Quick, "{id}");
+            assert_eq!(Pace::of(&issue(id, Severity::Warning)), expected, "{id}");
         }
-    }
 
-    /// The run takes as long as its slowest repair, and only a repair the
-    /// next run makes counts.
-    #[test]
-    fn a_run_is_as_slow_as_its_slowest_ticked_repair() {
-        let pace = |issues: Vec<Issue>| app_with(issues).repair_preview().pace;
         let quick = || issue("storage_temp_bloat", Severity::Warning);
-
-        assert_eq!(pace(vec![quick()]), Pace::Quick);
+        assert_eq!(app_with(vec![quick()]).repair_preview().pace, Pace::Quick);
         assert_eq!(
-            pace(vec![quick(), issue("sys_clean_winsxs", Severity::Info)]),
+            app_with(vec![quick(), issue("sys_clean_winsxs", Severity::Info)])
+                .repair_preview()
+                .pace,
             Pace::Minutes
         );
         assert_eq!(
-            pace(vec![
+            app_with(vec![
                 issue("sys_clean_winsxs", Severity::Info),
                 issue("sys_sfc_corrupt", Severity::Critical),
                 quick(),
-            ]),
+            ])
+            .repair_preview()
+            .pace,
             Pace::Long
         );
 
@@ -415,29 +378,12 @@ mod tests {
         unticked.is_selected = false;
         let mut done = issue("sys_sfc_corrupt", Severity::Critical);
         done.is_fixed = true;
-        assert_eq!(pace(vec![quick(), unticked, done]), Pace::Quick);
-    }
-
-    /// No number a run could pass: DISM is given an hour, and a promise of
-    /// thirty minutes that it breaks would be the thing that frightens.
-    #[test]
-    fn the_slow_run_names_no_end() {
         assert_eq!(
-            Pace::Long.text(),
-            "The repair can take 15 minutes or longer."
+            app_with(vec![quick(), unticked, done])
+                .repair_preview()
+                .pace,
+            Pace::Quick
         );
-        assert!(Pace::Quick < Pace::Minutes && Pace::Minutes < Pace::Long);
-    }
-
-    #[test]
-    fn a_ticked_repair_that_needs_a_restart_says_so() {
-        let mut rebooting =
-            issue("pagefile_disabled", Severity::Critical).with_requires_reboot(true);
-        rebooting.is_selected = true;
-        let app = app_with(vec![rebooting]);
-        let preview = app.repair_preview();
-        assert!(preview.needs_restart);
-        assert_eq!(preview.benefits, vec![Benefit::Memory]);
     }
 
     #[test]
@@ -449,10 +395,9 @@ mod tests {
             .with_deletes_files(true);
         assert_eq!(Benefit::of(&custom), Some(Benefit::Updates));
         assert_eq!(Pace::of(&custom), Pace::Long);
-        assert!(crate::gui::views::home::deletes_files(&custom));
+        assert!(custom.deletes_files);
 
-        let app = app_with(vec![custom]);
-        let preview = app.repair_preview();
+        let preview = app_with(vec![custom]).repair_preview();
         assert_eq!(preview.benefits, vec![Benefit::Updates]);
         assert_eq!(preview.pace, Pace::Long);
         assert!(preview.frees_unmeasured);

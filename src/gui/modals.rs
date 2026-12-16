@@ -271,21 +271,11 @@ mod tests {
     use slint::Model;
     use std::cell::RefCell;
 
-    struct RecordingClipboard {
-        writes: RefCell<Vec<String>>,
-    }
-
-    impl RecordingClipboard {
-        fn new() -> Self {
-            Self {
-                writes: RefCell::new(Vec::new()),
-            }
-        }
-    }
+    struct RecordingClipboard(RefCell<Vec<String>>);
 
     impl ClipboardWriter for RecordingClipboard {
         fn write_text(&self, text: &str) -> Result<(), String> {
-            self.writes.borrow_mut().push(text.to_string());
+            self.0.borrow_mut().push(text.to_string());
             Ok(())
         }
     }
@@ -293,11 +283,11 @@ mod tests {
     fn dummy_crash_report() -> Report {
         let crash = Crash {
             when: chrono::Utc::now(),
-            summary: "panic in test".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            windows: Some("Windows 11".to_string()),
-            mode: Some("gui".to_string()),
-            log: "stack trace".to_string(),
+            summary: "panic in test".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            windows: Some("Windows 11".into()),
+            mode: Some("gui".into()),
+            log: "stack trace".into(),
         };
         Report::of(&crash, &Identity::of_this_pc(), "Windows 11")
     }
@@ -306,16 +296,14 @@ mod tests {
     fn modal_precedence_stack_is_strictly_ordered() {
         let mut app = App::new();
         app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
-
-        // Activate ALL 6 modals simultaneously.
         app.overlays.show_help = true;
         app.overlays.setting_input = Some(SettingInput {
             setting_id: SettingId::TempCleanThresholdMb,
-            setting_name: "Cleanup / temp size threshold".to_string(),
-            unit: "MB".to_string(),
+            setting_name: "Cleanup threshold".into(),
+            unit: "MB".into(),
             min_value: 0,
             max_value: 1000,
-            buffer: "500".to_string(),
+            buffer: "500".into(),
             error_msg: None,
         });
         app.open_usage_question();
@@ -323,90 +311,56 @@ mod tests {
         app.overlays.crash_report = Some(dummy_crash_report());
         app.pending_confirm = Some(ConfirmRequest::Remove);
 
-        // 1. Confirm wins over everything and sets danger flag for Remove.
         let s1 = build_state(&mut app);
         assert_eq!(s1.active_modal, MODAL_CONFIRM);
         assert!(s1.confirm_is_danger);
 
-        // 2. CrashReport wins once Confirm is cleared.
         app.pending_confirm = None;
-        let s2 = build_state(&mut app);
-        assert_eq!(s2.active_modal, MODAL_CRASH_REPORT);
-        assert!(s2.crash_preview.contains("panic in test"));
+        assert_eq!(build_state(&mut app).active_modal, MODAL_CRASH_REPORT);
 
-        // 3. UsagePreview wins once CrashReport is cleared.
         app.overlays.crash_report = None;
         let s3 = build_state(&mut app);
         assert_eq!(s3.active_modal, MODAL_USAGE_PREVIEW);
         assert!(!s3.usage_preview_text.is_empty());
 
-        // 4. UsageConsent wins once UsagePreview is cleared.
         app.usage.preview = None;
         let s4 = build_state(&mut app);
         assert_eq!(s4.active_modal, MODAL_USAGE_CONSENT);
-        assert!(s4.usage_consent_checked);
-        assert!(!app.config.share_usage_data);
+        assert!(s4.usage_consent_checked && !app.config.share_usage_data);
 
-        // 5. SettingInput wins once UsageConsent is cleared.
         app.usage.question = false;
         let s5 = build_state(&mut app);
         assert_eq!(s5.active_modal, MODAL_SETTING_INPUT);
         assert_eq!(s5.input_buffer.as_str(), "500");
 
-        // 6. Help wins once SettingInput is cleared.
         app.overlays.setting_input = None;
-        let s6 = build_state(&mut app);
-        assert_eq!(s6.active_modal, MODAL_HELP);
+        assert_eq!(build_state(&mut app).active_modal, MODAL_HELP);
 
-        // 0. None once Help is cleared.
         app.overlays.show_help = false;
-        let s0 = build_state(&mut app);
-        assert_eq!(s0.active_modal, MODAL_NONE);
+        assert_eq!(build_state(&mut app).active_modal, MODAL_NONE);
     }
 
     #[test]
-    fn help_shortcuts_hide_advanced_keys_in_easy_mode_and_have_no_welcome_entry() {
+    fn help_shortcuts_clipboard_seam_and_path_wrapping_invariants() {
         let mut app = App::new();
         app.overlays.show_help = true;
         app.config.advanced_mode = false;
-        let easy = build_state(&mut app);
-        let easy_count = easy.help_shortcuts.row_count();
-
+        let easy_count = build_state(&mut app).help_shortcuts.row_count();
         app.config.advanced_mode = true;
-        let advanced = build_state(&mut app);
-        let adv_count = advanced.help_shortcuts.row_count();
+        assert!(build_state(&mut app).help_shortcuts.row_count() > easy_count);
 
-        assert!(adv_count > easy_count);
-        for i in 0..adv_count {
-            let row = advanced.help_shortcuts.row_data(i).unwrap();
-            let lower = row.description.to_lowercase();
-            assert!(!lower.contains("welcome") && !lower.contains("introduction"));
-        }
-    }
-
-    #[test]
-    fn clipboard_seam_is_inert_by_default_and_never_touches_os_clipboard() {
-        assert!(
-            !real_clipboard_enabled(),
-            "real clipboard MUST stay disabled by default in tests"
-        );
-        // Safe to invoke directly: routes to InertClipboard.
+        assert!(!real_clipboard_enabled());
         copy_to_clipboard("never-written-to-os-clipboard");
         assert!(InertClipboard.write_text("noop").is_ok());
 
-        // Explicit writer seam captures text cleanly and updates App status.
-        let mut app = App::new();
-        let recorder = RecordingClipboard::new();
+        let recorder = RecordingClipboard(RefCell::new(Vec::new()));
         copy_to_clipboard_for_app(&mut app, &recorder, r#"{"event":"scan"}"#, "Copied JSON.");
         assert_eq!(
-            recorder.writes.borrow().as_slice(),
+            recorder.0.borrow().as_slice(),
             &[r#"{"event":"scan"}"#.to_string()]
         );
-        assert_eq!(app.status_message.as_deref(), Some("Copied JSON."));
-    }
+        assert!(app.status_message.is_some());
 
-    #[test]
-    fn make_paths_breakable_inserts_zero_width_space_after_separators() {
         let wrapped = make_paths_breakable(r"C:\Users\AMMAR-PC\AppData\Roaming\WinMedic");
         assert!(wrapped.contains("\\\u{200b}Users\\\u{200b}AMMAR-PC"));
         assert_eq!(

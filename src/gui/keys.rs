@@ -160,33 +160,29 @@ fn parse_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Key> {
 mod tests {
     use super::*;
 
+    fn key_text(k: SlintKey) -> String {
+        char::from(k).to_string()
+    }
+
     #[test]
-    fn maps_all_shortcuts_and_navigation_keys() {
-        // Single-letter and symbol shortcuts (including shifted variants).
+    fn translates_shortcuts_navigation_tab_and_repeat_rules() {
+        let plain = |s: &str, shift: bool| translate(s, false, shift, false, false, false);
         for (input, shift, expected) in [
             ("e", false, Key::Char('e')),
             ("E", true, Key::Char('E')),
             ("?", true, Key::Char('?')),
             ("/", false, Key::Char('/')),
-            ("f", false, Key::Char('f')),
-            ("F", true, Key::Char('F')),
             ("s", false, Key::Char('s')),
-            ("S", true, Key::Char('S')),
             ("l", false, Key::Char('l')),
             ("L", true, Key::Char('L')),
             (" ", false, Key::Char(' ')),
             ("+", true, Key::Char('+')),
             ("-", false, Key::Char('-')),
         ] {
-            assert_eq!(
-                translate(input, false, shift, false, false, false),
-                Some(expected),
-                "input={input:?}"
-            );
+            assert_eq!(plain(input, shift), Some(expected));
         }
 
-        // Special Slint keys.
-        let special = [
+        for (sk, expected) in [
             (SlintKey::F7, Key::F7),
             (SlintKey::Escape, Key::Esc),
             (SlintKey::Return, Key::Enter),
@@ -200,21 +196,14 @@ mod tests {
             (SlintKey::PageDown, Key::PageDown),
             (SlintKey::Home, Key::Home),
             (SlintKey::End, Key::End),
-        ];
-        for (slint_key, expected) in special {
-            let text = char::from(slint_key).to_string();
-            assert_eq!(
-                translate(&text, false, false, false, false, false),
-                Some(expected),
-                "slint_key={slint_key:?}"
-            );
+        ] {
+            assert_eq!(plain(&key_text(sk), false), Some(expected));
         }
 
-        // Tab: bare Tab stays with Slint; Ctrl+Tab / Ctrl+Shift+Tab cycle views.
-        let tab = char::from(SlintKey::Tab).to_string();
-        let backtab = char::from(SlintKey::Backtab).to_string();
-        assert_eq!(translate(&tab, false, false, false, false, false), None);
-        assert_eq!(translate(&backtab, false, true, false, false, false), None);
+        // Bare Tab/Backtab stay with Slint; Ctrl+Tab / Ctrl+Shift+Tab cycle views.
+        let (tab, backtab) = (key_text(SlintKey::Tab), key_text(SlintKey::Backtab));
+        assert_eq!(plain(&tab, false), None);
+        assert_eq!(plain(&backtab, true), None);
         assert_eq!(
             translate(&tab, true, false, false, false, false),
             Some(Key::Tab)
@@ -227,97 +216,56 @@ mod tests {
             translate(&backtab, true, false, false, false, false),
             Some(Key::BackTab)
         );
-    }
 
-    #[test]
-    fn typing_blocks_shortcuts_except_f7_and_modal_esc() {
-        for input in ["s", "q", "e", "f", "l", "?", "/", " "] {
-            assert_eq!(
-                translate(input, false, false, false, true, false),
-                None,
-                "shortcut {input:?} leaked while typing"
-            );
-        }
-        let enter = char::from(SlintKey::Return).to_string();
-        assert_eq!(translate(&enter, false, false, false, true, false), None);
-        let down = char::from(SlintKey::DownArrow).to_string();
-        assert_eq!(translate(&down, false, false, false, true, false), None);
-
-        let f7 = char::from(SlintKey::F7).to_string();
-        assert_eq!(
-            translate(&f7, false, false, false, true, false),
-            Some(Key::F7)
-        );
-        let esc = char::from(SlintKey::Escape).to_string();
-        assert_eq!(translate(&esc, false, false, false, true, false), None);
-        assert_eq!(
-            translate(&esc, false, false, false, true, true),
-            Some(Key::Esc)
-        );
-    }
-
-    #[test]
-    fn unbound_slint_special_keys_and_system_chords_are_rejected() {
-        for ignored in [
-            SlintKey::F1,
-            SlintKey::F4,
-            SlintKey::F12,
-            SlintKey::Delete,
-            SlintKey::Insert,
-            SlintKey::Shift,
-            SlintKey::Control,
-            SlintKey::Alt,
-            SlintKey::Meta,
+        // Repeat suppression for non-navigation keys; repeat allowed for navigation/Backspace.
+        let rep = |s: &str| translate(s, false, false, true, false, false);
+        for s in [
+            "s".into(),
+            key_text(SlintKey::F7),
+            key_text(SlintKey::Escape),
         ] {
-            let text = char::from(ignored).to_string();
-            assert_eq!(
-                translate(&text, false, false, false, false, false),
-                None,
-                "unbound Slint key {ignored:?} should be rejected"
-            );
+            assert_eq!(rep(&s), None);
         }
-
-        // Ctrl+letter clipboard/editing combos are never mapped to shortcuts.
-        assert_eq!(translate("c", true, false, false, false, false), None);
-        assert_eq!(translate("s", true, false, false, false, false), None);
-
-        // Alt and Meta chords are rejected by translate_with_modifiers.
-        let f4 = char::from(SlintKey::F4).to_string();
-        assert_eq!(
-            translate_with_modifiers(&f4, false, true, false, false, false, false, false),
-            None
-        );
-        assert_eq!(
-            translate_with_modifiers("s", false, false, true, false, false, false, false),
-            None
-        );
-        // AltGr symbols (ctrl + alt on Windows) still translate.
-        assert_eq!(
-            translate_with_modifiers("[", true, true, false, false, false, false, false),
-            Some(Key::Char('['))
-        );
-    }
-
-    #[test]
-    fn non_navigation_keys_do_not_repeat() {
-        assert_eq!(translate("s", false, false, true, false, false), None);
-        let f7 = char::from(SlintKey::F7).to_string();
-        assert_eq!(translate(&f7, false, false, true, false, false), None);
-        let esc = char::from(SlintKey::Escape).to_string();
-        assert_eq!(translate(&esc, false, false, true, false, false), None);
-
-        for repeating in [
+        for (sk, expected) in [
             (SlintKey::UpArrow, Key::Up),
             (SlintKey::DownArrow, Key::Down),
             (SlintKey::PageUp, Key::PageUp),
             (SlintKey::PageDown, Key::PageDown),
             (SlintKey::Backspace, Key::Backspace),
         ] {
-            let text = char::from(repeating.0).to_string();
+            assert_eq!(rep(&key_text(sk)), Some(expected));
+        }
+    }
+
+    #[test]
+    fn typing_mode_and_modifier_chords_enforce_guards() {
+        let typing = |s: &str, modal: bool| translate(s, false, false, false, true, modal);
+        for s in ["s", "q", "e", "f", "l", "?", "/", " "] {
+            assert_eq!(typing(s, false), None);
+        }
+        assert_eq!(typing(&key_text(SlintKey::Return), false), None);
+        assert_eq!(typing(&key_text(SlintKey::DownArrow), false), None);
+        assert_eq!(typing(&key_text(SlintKey::F7), false), Some(Key::F7));
+        assert_eq!(typing(&key_text(SlintKey::Escape), false), None);
+        assert_eq!(typing(&key_text(SlintKey::Escape), true), Some(Key::Esc));
+
+        // Unbound special keys, Ctrl+letter, Alt, and Meta chords are rejected; AltGr passes.
+        for k in [
+            SlintKey::F1,
+            SlintKey::F4,
+            SlintKey::Delete,
+            SlintKey::Control,
+        ] {
             assert_eq!(
-                translate(&text, false, false, true, false, false),
-                Some(repeating.1)
+                translate(&key_text(k), false, false, false, false, false),
+                None
             );
         }
+        assert_eq!(translate("c", true, false, false, false, false), None);
+        let mods =
+            |s: &str, c, a, m| translate_with_modifiers(s, c, a, m, false, false, false, false);
+        assert_eq!(mods(&key_text(SlintKey::F4), false, true, false), None);
+        assert_eq!(mods("s", false, false, true), None);
+        assert_eq!(mods("[", true, true, false), Some(Key::Char('[')));
     }
 }

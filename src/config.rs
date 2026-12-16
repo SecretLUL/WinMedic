@@ -1056,8 +1056,15 @@ mod tests {
 
     #[test]
     fn test_partial_config_keeps_defaults() {
-        // A config file written by an older version must still load.
-        let cfg: AppConfig = serde_json::from_str(r#"{"temp_clean_threshold_mb": 1234}"#).unwrap();
+        // Empty JSON and older configs missing newer fields must load with defaults,
+        // and unknown future fields must be ignored cleanly.
+        let empty: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, AppConfig::default());
+
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"temp_clean_threshold_mb": 1234, "future_unknown_flag": true}"#,
+        )
+        .unwrap();
         assert_eq!(cfg.temp_clean_threshold_mb, 1234);
         assert_eq!(cfg.max_event_log_hours, 24);
         assert!(cfg.create_vss_before_repair);
@@ -1143,7 +1150,16 @@ mod tests {
         assert!(!cfg.check_for_updates);
         assert!(cfg.toggle_setting(3));
         assert!(cfg.check_for_updates);
+
+        // Adjusting a boolean setting delegates to toggle, and out-of-bounds indices return false.
+        assert!(cfg.adjust_setting(3, false));
+        assert!(!cfg.check_for_updates);
+        assert!(cfg.adjust_setting(3, true));
+        assert!(cfg.check_for_updates);
+        assert!(!cfg.toggle_setting(AppConfig::SETTING_COUNT));
         assert!(!cfg.toggle_setting(99));
+        assert!(!cfg.adjust_setting(AppConfig::SETTING_COUNT, true));
+        assert!(!cfg.adjust_setting(usize::MAX, false));
     }
 
     #[test]

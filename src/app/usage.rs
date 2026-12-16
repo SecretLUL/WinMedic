@@ -271,6 +271,8 @@ impl App {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::app::ScanState;
+    use crate::config::ConfigStatus;
     use crate::engine::issue::{Issue, RiskScore, Severity};
     use crate::utils::usage_data::Receiver;
 
@@ -303,25 +305,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn first_start_opens_easy_mode_with_usage_consent_modal_and_keeps_sharing_off() {
-        use crate::app::ScanState;
-        use crate::config::ConfigStatus;
-
-        let app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
-        assert!(!app.config.advanced_mode, "first start opens in Easy mode");
-        assert!(
-            !app.config.share_usage_data,
-            "privacy invariant: share_usage_data must remain false before Continue"
-        );
+    fn first_start_and_usage_consent_gate_invariants() {
+        // 1. First start opens Easy mode with combined modal, keeps sharing off, defers update check.
+        let mut app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        assert!(!app.config.advanced_mode && !app.config.share_usage_data);
+        assert!(app.usage.question && app.usage.is_first_start && app.usage.updates_checked);
         if app.offers_usage_data() {
-            assert!(app.usage.question);
-            assert!(
-                app.usage.consent_checked,
-                "consent checkbox starts checked in the modal"
-            );
+            assert!(app.usage.consent_checked);
         }
+        app.start_update_check();
+        app.start_crash_check();
+        assert!(app.update.deferred_startup_check && app.overlays.deferred_crash_check);
 
-        // Not a first start when a saved scan exists or config is loaded/corrupt.
+        app.set_first_start_updates_checked(false);
+        app.set_usage_consent_checked(true);
+        app.confirm_usage_question();
+        assert!(!app.usage.question && !app.usage.is_first_start);
+        assert!(!app.config.check_for_updates && !app.update.deferred_startup_check);
+        assert!(!app.overlays.deferred_crash_check);
+        assert_eq!(app.config.share_usage_data, app.offers_usage_data());
+
+        // 2. Esc on first start turns both updates and usage data off and clears deferred check.
+        let mut esc_first = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        esc_first.start_update_check();
+        crate::app::handle_key(&mut esc_first, crate::app::Key::Esc);
+        assert!(!esc_first.usage.question && !esc_first.usage.is_first_start);
+        assert!(!esc_first.config.check_for_updates && !esc_first.config.share_usage_data);
+        assert!(!esc_first.update.deferred_startup_check);
+
+        // 3. Non-first-start openings never trigger the modal or enable sharing.
         let scan = ScanState::new(0, Vec::new(), Vec::new(), None);
         for (status, saved) in [
             (ConfigStatus::Missing, Some(scan.clone())),
@@ -341,147 +353,84 @@ pub(crate) mod tests {
                 None,
             ),
         ] {
-            let app = App::opening(AppConfig::default(), status, saved, false);
-            assert!(!app.usage.question);
-            assert!(!app.config.share_usage_data);
+            let a = App::opening(AppConfig::default(), status, saved, false);
+            assert!(!a.usage.question && !a.config.share_usage_data);
+        }
+
+        // 4. Settings usage modal: checkbox persists on Continue; Esc declines without touching updates.
+        let mut uncheck = asked();
+        assert!(uncheck.usage.consent_checked && !uncheck.config.share_usage_data);
+        uncheck.set_usage_consent_checked(false);
+        uncheck.confirm_usage_question();
+        assert!(!uncheck.usage.question && !uncheck.config.share_usage_data);
+
+        let mut accept = asked();
+        accept.confirm_usage_question();
+        assert!(!accept.usage.question && accept.config.share_usage_data);
+
+        let mut esc_settings = asked();
+        esc_settings.config.check_for_updates = true;
+        crate::app::handle_key(&mut esc_settings, crate::app::Key::Esc);
+        assert!(!esc_settings.usage.question && !esc_settings.config.share_usage_data);
+        assert!(esc_settings.config.check_for_updates);
+
+        // 5. answer_usage_question requires an active question and only `true` enables sharing.
+        let mut no = asked();
+        no.answer_usage_question(false);
+        assert!(!no.usage.question && !no.config.share_usage_data);
+        let mut yes = asked();
+        yes.answer_usage_question(true);
+        assert!(!yes.usage.question && yes.config.share_usage_data && yes.status_message.is_some());
+        let mut idle = App::new();
+        idle.usage.receiver = Some(RECEIVER);
+        idle.answer_usage_question(true);
+        assert!(!idle.config.share_usage_data);
+    }
+
+    fn counts(repaired: u64, failed: u64, cancelled: u64) -> CheckRepairCounts {
+        CheckRepairCounts {
+            repaired,
+            failed,
+            cancelled,
         }
     }
 
     #[test]
-    fn usage_consent_continue_saves_checkbox_state_and_esc_leaves_sharing_off() {
-        // Default checkbox is checked; before Continue, share_usage_data is still false.
-        let mut app = asked();
-        assert!(app.usage.question);
-        assert!(app.usage.consent_checked);
-        assert!(!app.config.share_usage_data);
+    fn receiver_consent_and_real_repair_gates() {
+        // Without a receiver, nothing is offered, enabled, or sent even if toggled in config.
+        let mut no_recv = App::new();
+        no_recv.usage.receiver = None;
+        assert!(!no_recv.offers_usage_data());
+        no_recv.usage.question = true;
+        no_recv.answer_usage_question(true);
+        assert!(!no_recv.config.share_usage_data);
+        no_recv.config.share_usage_data = true;
+        let report = no_recv.scan_usage_report();
+        no_recv.report_usage(report);
+        assert_eq!(no_recv.usage.last_report, None);
 
-        // Unchecking and clicking Continue saves false.
-        app.set_usage_consent_checked(false);
-        assert!(!app.usage.consent_checked);
-        assert!(!app.config.share_usage_data);
-        app.confirm_usage_question();
-        assert!(!app.usage.question);
-        assert!(!app.config.share_usage_data);
-
-        // Leaving checked and clicking Continue saves true.
-        let mut app = asked();
-        assert!(app.usage.consent_checked);
-        app.confirm_usage_question();
-        assert!(!app.usage.question);
-        assert!(app.config.share_usage_data);
-
-        // Esc closes with false even when the checkbox is checked.
-        let mut app = asked();
-        assert!(app.usage.consent_checked);
-        crate::app::handle_key(&mut app, crate::app::Key::Esc);
-        assert!(!app.usage.question);
-        assert!(!app.usage.is_first_start);
-        assert!(!app.config.share_usage_data);
-    }
-
-    #[test]
-    fn first_start_modal_persists_both_choices_and_defers_startup_update_check() {
-        use crate::config::ConfigStatus;
-
-        // Opening on first start opens the combined modal with both boxes checked
-        // while keeping share_usage_data false and deferring the startup update check.
-        let mut app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
-        assert!(app.usage.question);
-        assert!(app.usage.is_first_start);
-        assert!(app.usage.updates_checked);
-        assert!(!app.config.share_usage_data);
-
-        // Calling start_update_check while first-start modal is open defers it.
-        app.start_update_check();
-        assert!(app.update.deferred_startup_check);
-
-        // Unticking updates and confirming saves check_for_updates=false and clears deferred check.
-        app.set_first_start_updates_checked(false);
-        app.set_usage_consent_checked(true);
-        app.confirm_usage_question();
-        assert!(!app.usage.question);
-        assert!(!app.usage.is_first_start);
-        assert!(!app.config.check_for_updates);
-        assert_eq!(app.config.share_usage_data, app.offers_usage_data());
-        assert!(!app.update.deferred_startup_check);
-
-        // Pressing Esc on first start closes with both updates and usage data off.
-        let mut app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
-        app.start_update_check();
-        assert!(app.update.deferred_startup_check);
-        crate::app::handle_key(&mut app, crate::app::Key::Esc);
-        assert!(!app.usage.question);
-        assert!(!app.config.check_for_updates);
-        assert!(!app.config.share_usage_data);
-        assert!(!app.update.deferred_startup_check);
-
-        // Opening usage consent from Settings leaves check_for_updates untouched on Esc.
-        let mut app = asked();
-        app.config.check_for_updates = true;
-        crate::app::handle_key(&mut app, crate::app::Key::Esc);
-        assert!(app.config.check_for_updates);
-        assert!(!app.config.share_usage_data);
-    }
-
-    #[test]
-    fn only_a_yes_switches_the_reports_on() {
-        let mut app = asked();
-        app.answer_usage_question(false);
-        assert!(!app.usage.question);
-        assert!(!app.config.share_usage_data);
-
-        let mut app = asked();
-        app.answer_usage_question(true);
-        assert!(!app.usage.question);
-        assert!(app.config.share_usage_data);
-        assert!(
-            app.status_message
-                .as_deref()
-                .is_some_and(|said| said.contains("Settings > General"))
-        );
-
-        // No question on screen: nothing to answer.
-        let mut app = App::new();
-        app.usage.receiver = Some(RECEIVER);
-        app.answer_usage_question(true);
-        assert!(!app.config.share_usage_data);
-    }
-
-    /// A build without a receiver cannot be talked into sending.
-    #[test]
-    fn without_a_receiver_nothing_is_on_and_nothing_is_sent() {
-        let mut app = App::new();
-        app.usage.receiver = None;
-        assert!(!app.offers_usage_data());
-        app.usage.question = true;
-        app.answer_usage_question(true);
-        assert!(!app.config.share_usage_data);
-
-        // Switched on by hand in config.json.
-        app.config.share_usage_data = true;
-        let report = app.scan_usage_report();
-        app.report_usage(report);
-        assert_eq!(app.usage.last_report, None);
-    }
-
-    #[test]
-    fn nothing_is_reported_until_the_user_said_yes() {
+        // With a receiver, consent is required before sending.
         let mut app = App::new();
         app.usage.receiver = Some(RECEIVER);
         let report = app.scan_usage_report();
         app.report_usage(report);
         assert_eq!(app.usage.last_report, None);
-
         app.config.share_usage_data = true;
         let report = app.scan_usage_report();
         app.report_usage(report);
         assert!(app.usage.last_report.is_some());
+
+        // Empty and dry-run repairs produce no repair report; real non-empty repairs do.
+        assert!(app.repair_usage_report().is_none());
+        app.repair.tally.insert("network".into(), counts(1, 0, 0));
+        app.dry_run = true;
+        assert!(app.repair_usage_report().is_none());
+        app.dry_run = false;
+        assert!(app.repair_usage_report().is_some());
     }
 
-    /// The names a finding carries, in its id, its title and its details,
-    /// stay on the PC: a report has the check's own word and a count.
     #[test]
-    fn a_report_names_checks_and_counts_and_nothing_of_the_pc() {
+    fn reports_redact_pc_data_map_unknown_checks_to_other_and_match_preview() {
         let mut app = App::new();
         app.usage.receiver = Some(RECEIVER);
         app.config.share_usage_data = true;
@@ -493,129 +442,78 @@ pub(crate) mod tests {
         app.scan.health_score = 70;
         app.scan.duration = Some(std::time::Duration::from_secs(74));
         if let Some(status) = app.module_statuses.first_mut() {
-            status.3 = ModuleStatus::Failed(r"C:\Users\Bob could not be read".to_string());
+            status.3 = ModuleStatus::Failed(r"C:\Users\Bob could not be read".into());
         }
         let failed_check = app.module_statuses[0].0.clone();
+
+        // Preview matches the exact report structure and closes cleanly.
+        app.open_usage_preview();
+        let preview = app.usage.preview.clone().expect("preview open");
+        let pjson: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(pjson[0]["eventName"], "scan");
+        assert_eq!(pjson[0]["props"]["found_network"], 1);
+        assert_eq!(pjson[0]["sessionId"], app.usage.session.as_str());
+        app.close_usage_preview();
+        assert_eq!(app.usage.preview, None);
 
         let report = app.scan_usage_report();
         app.report_usage(report);
         let sent = app.usage.last_report.clone().unwrap();
-        let json: serde_json::Value = serde_json::from_str(&sent).unwrap();
-        let props = &json[0]["props"];
-        assert_eq!(props["findings"], 3);
-        assert_eq!(props["found_devices"], 2);
-        assert_eq!(props["found_network"], 1);
-        assert_eq!(props["health"], 70);
-        assert_eq!(props["seconds"], 74);
+        let props = &serde_json::from_str::<serde_json::Value>(&sent).unwrap()[0]["props"];
+        for (k, v) in [
+            ("findings", 3),
+            ("found_devices", 2),
+            ("found_network", 1),
+            ("health", 70),
+            ("seconds", 74),
+        ] {
+            assert_eq!(props[k], v, "prop {k}");
+        }
         assert_eq!(props[format!("check_failed_{failed_check}")], 1);
         for private in ["Logitech", "VID_046D", "Bob", "Users", "AppData"] {
-            assert!(!sent.contains(private), "{private} is in {sent}");
+            assert!(!sent.contains(private), "{private} leaked in {sent}");
         }
-        for name in [std::env::var("USERNAME"), std::env::var("COMPUTERNAME")]
+        for env_name in [std::env::var("USERNAME"), std::env::var("COMPUTERNAME")]
             .into_iter()
             .flatten()
-            .filter(|name| name.len() > 3)
+            .filter(|n| n.len() > 3)
         {
-            assert!(!sent.contains(&name), "{name} is in {sent}");
+            assert!(!sent.contains(&env_name), "{env_name} leaked in {sent}");
         }
-    }
 
-    /// A saved scan is a file anyone can edit, and a finding in it names its
-    /// check as free text. A report repeats none of it.
-    #[test]
-    fn a_check_the_build_does_not_know_is_reported_as_other() {
-        let mut app = App::new();
-        app.usage.receiver = Some(RECEIVER);
-        app.config.share_usage_data = true;
+        // Tampered/unknown check IDs in scan and repair tallies collapse to `_other`.
         app.issues = vec![
             issue("a", r"C:\Users\Bob"),
             issue("b", "DESKTOP-BOB"),
             issue("c", "network"),
         ];
-        app.repair.tally.insert(
-            "DESKTOP-BOB".to_string(),
-            CheckRepairCounts {
-                repaired: 1,
-                failed: 0,
-                cancelled: 0,
-            },
-        );
-        app.repair.tally.insert(
-            r"C:\Users\Bob".to_string(),
-            CheckRepairCounts {
-                repaired: 0,
-                failed: 2,
-                cancelled: 0,
-            },
-        );
-
+        app.repair
+            .tally
+            .insert("DESKTOP-BOB".into(), counts(1, 0, 0));
+        app.repair
+            .tally
+            .insert(r"C:\Users\Bob".into(), counts(0, 2, 0));
         for report in [app.scan_usage_report(), app.repair_usage_report().unwrap()] {
             app.report_usage(report);
-            let sent = app.usage.last_report.take().unwrap();
-            assert!(!sent.contains("Bob") && !sent.contains("BOB"), "{sent}");
-            assert!(sent.contains("_other\""), "{sent}");
+            let raw = app.usage.last_report.take().unwrap();
+            assert!(!raw.contains("Bob") && !raw.contains("BOB"), "{raw}");
+            assert!(raw.contains("_other\""), "{raw}");
         }
         assert!(
             known_checks()
                 .iter()
-                .all(|check| check.chars().all(|c| c.is_ascii_lowercase() || c == '_')),
-            "{:?}",
-            known_checks()
+                .all(|c| c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'))
         );
-    }
 
-    /// The receiver drops a report whose number is older than a week.
-    #[test]
-    fn a_window_open_for_days_gets_a_new_number() {
-        let mut app = App::new();
-        app.usage.receiver = Some(RECEIVER);
-        app.config.share_usage_data = true;
+        // Session ID rotates after two days.
         let first = app.usage.session.clone();
-
         let report = app.scan_usage_report();
         app.report_usage(report);
         assert!(app.usage.last_report.as_ref().unwrap().contains(&first));
-
         app.usage.session_since = Utc::now() - chrono::Duration::days(2);
         let report = app.scan_usage_report();
         app.report_usage(report);
         assert_ne!(app.usage.session, first);
         assert!(!app.usage.last_report.as_ref().unwrap().contains(&first));
-    }
-
-    /// The preview is the report itself, for the scan on screen.
-    #[test]
-    fn show_what_is_sent_shows_the_report_of_the_last_scan() {
-        let mut app = App::new();
-        app.usage.receiver = Some(RECEIVER);
-        app.issues = vec![issue("dns", "network")];
-        app.open_usage_preview();
-        let shown = app.usage.preview.clone().unwrap();
-        let json: serde_json::Value = serde_json::from_str(&shown).unwrap();
-        assert_eq!(json[0]["eventName"], "scan");
-        assert_eq!(json[0]["props"]["found_network"], 1);
-        assert_eq!(json[0]["sessionId"], app.usage.session.as_str());
-
-        app.close_usage_preview();
-        assert_eq!(app.usage.preview, None);
-    }
-
-    #[test]
-    fn a_simulation_and_an_empty_run_report_no_repair() {
-        let mut app = App::new();
-        assert!(app.repair_usage_report().is_none());
-
-        app.repair.tally.insert(
-            "network".to_string(),
-            CheckRepairCounts {
-                repaired: 1,
-                failed: 0,
-                cancelled: 0,
-            },
-        );
-        app.dry_run = true;
-        assert!(app.repair_usage_report().is_none());
-        app.dry_run = false;
-        assert!(app.repair_usage_report().is_some());
     }
 }

@@ -330,7 +330,3 @@ Der Vorgang wurde erfolgreich beendet.
 ";
 
 pub const GITHUB_RELEASE_NEWER_JSON: &str = "{\n  \"tag_name\": \"v0.2.0\",\n  \"html_url\": \"https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0\",\n  \"name\": \"WinMedic v0.2.0 - System Cleaner & Auto-Updater\",\n  \"body\": \"New Features\",\n  \"draft\": false,\n  \"prerelease\": false\n}";
-
-pub const GITHUB_RELEASE_CURRENT_JSON: &str = "{\n  \"tag_name\": \"v0.1.0\",\n  \"html_url\": \"https://github.com/SecretLUL/WinMedic/releases/tag/v0.1.0\",\n  \"name\": \"WinMedic v0.1.0\",\n  \"body\": \"Initial release\",\n  \"draft\": false,\n  \"prerelease\": false\n}";
-
-pub const GITHUB_RELEASE_DRAFT_JSON: &str = "{\n  \"tag_name\": \"v0.9.0\",\n  \"html_url\": \"https://github.com/SecretLUL/WinMedic/releases/tag/v0.9.0\",\n  \"name\": \"WinMedic v0.9.0 Draft\",\n  \"body\": \"Draft notes\",\n  \"draft\": true,\n  \"prerelease\": false\n}";
