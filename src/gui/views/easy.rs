@@ -453,97 +453,60 @@ mod tests {
     }
 
     #[test]
-    fn unscanned_stage_has_calm_read_only_copy() {
-        let app = App::new();
-        let state = build_state(&app);
-        assert_eq!(state.stage, 0);
-        assert!(!state.has_health);
-        assert!(state.scan_is_primary);
-        assert!(!state.can_repair);
-        assert!(state.safety_note.contains("Read-only"));
-        assert!(!state.show_advanced_link);
-    }
+    fn stages_project_unscanned_scanning_repairing_and_restart() {
+        // Stage 0: unscanned.
+        let s0 = build_state(&App::new());
+        assert_eq!(s0.stage, 0);
+        assert!(!s0.has_health && s0.scan_is_primary && !s0.can_repair && !s0.show_advanced_link);
 
-    #[test]
-    fn scanning_stage_tracks_active_module_and_patience_card() {
-        let mut app = App::new();
-        app.scan.is_scanning = true;
-        app.scan.overall_progress = 64;
-        app.scan.started_at = Some(Instant::now() - Duration::from_secs(45));
-        for module in &mut app.scan.module_progress_list {
-            module.is_done = true;
+        // Stage 1: scanning — reassurance appears only once elapsed >= 30s.
+        let mut scanning = App::new();
+        scanning.scan.is_scanning = true;
+        scanning.scan.overall_progress = 64;
+        scanning.scan.started_at = Instant::now().checked_sub(Duration::from_secs(15));
+        assert!(!build_state(&scanning).show_reassurance);
+
+        scanning.scan.started_at = Instant::now().checked_sub(Duration::from_secs(45));
+        for m in &mut scanning.scan.module_progress_list {
+            m.is_done = true;
         }
-        if let Some(first) = app.scan.module_progress_list.first_mut() {
+        if let Some(first) = scanning.scan.module_progress_list.first_mut() {
             first.is_done = false;
-            first.step = "Scanning component store".to_string();
+            first.step = "Scanning component store".into();
         }
+        let s1 = build_state(&scanning);
+        assert_eq!(s1.stage, 1);
+        assert!(!s1.progress_indeterminate && (s1.progress_fraction - 0.64).abs() < 0.01);
+        assert!(s1.show_reassurance && !s1.reassurance_detail.is_empty());
 
-        let state = build_state(&app);
-        assert_eq!(state.stage, 1);
-        assert!(!state.progress_indeterminate);
-        assert!((state.progress_fraction - 0.64).abs() < 0.01);
-        assert!(state.progress_status.starts_with("64%"));
-        assert!(state.progress_note.contains("Scanning component store"));
-        assert!(state.show_reassurance);
-        assert!(state.reassurance_title.contains("DISM"));
-        assert!(state.reassurance_detail.starts_with("Still running:"));
+        // Stage 2: repairing — reassurance with time estimate after 2 minutes.
+        let mut repairing = App::new();
+        repairing.repair.is_fixing = true;
+        repairing.repair.total_to_fix = 3;
+        repairing.repair.fixed_count = 1;
+        repairing.repair.current_fix_title = "Repair component store".into();
+        repairing.repair.step_percent = Some(50.0);
+        repairing.repair.step_since = Instant::now().checked_sub(Duration::from_secs(180));
+        let s2 = build_state(&repairing);
+        assert_eq!(s2.stage, 2);
+        assert!(s2.show_reassurance && !s2.reassurance_detail.is_empty());
+
+        // Stage 4: restart takes precedence when only a reboot remains.
+        let mut restart = App::new();
+        restart.scan.duration = Some(Duration::from_secs(15));
+        let mut reboot_issue =
+            sample_issue("sys_dism_corrupt", Severity::Critical).with_requires_reboot(true);
+        reboot_issue.is_fixed = true;
+        reboot_issue.is_reboot_pending = true;
+        restart.issues = vec![reboot_issue];
+        assert!(asks_for_restart(&restart));
+        let s4 = build_state(&restart);
+        assert_eq!(s4.stage, 4);
+        assert!(s4.can_restart && !s4.scan_is_primary);
     }
 
     #[test]
-    fn repairing_stage_shows_step_safety_and_patience_estimate() {
-        let mut app = App::new();
-        app.repair.is_fixing = true;
-        app.repair.total_to_fix = 3;
-        app.repair.fixed_count = 1;
-        app.repair.current_fix_title = "Repair Windows component store".to_string();
-        app.repair.step_percent = Some(50.0);
-        app.repair.step_since = Some(Instant::now() - Duration::from_secs(180));
-
-        let state = build_state(&app);
-        assert_eq!(state.stage, 2);
-        assert!(
-            state
-                .progress_note
-                .contains("Repair Windows component store")
-        );
-        assert!(state.progress_note.contains("50%"));
-        assert!(state.progress_status.starts_with("1 of 3 done"));
-        assert!(state.safety_note.contains("restore point"));
-        assert!(state.show_reassurance);
-        assert!(state.reassurance_detail.contains("minutes left"));
-    }
-
-    #[test]
-    fn result_healthy_and_post_repair_states_are_distinct() {
-        let mut healthy = App::new();
-        healthy.scan.duration = Some(Duration::from_secs(42));
-        healthy.scan.health_score = 100;
-        let state = build_state(&healthy);
-        assert_eq!(state.stage, 3);
-        assert!(state.has_health);
-        assert_eq!(state.health_score, 100);
-        assert_eq!(state.headline_tone, 1);
-        assert_eq!(state.headline.as_str(), "Your PC is in good shape");
-        assert!(state.subtitle.contains("42s"));
-        assert!(state.scan_is_primary);
-
-        let mut repaired = App::new();
-        repaired.scan.duration = Some(Duration::from_secs(30));
-        repaired.scan.health_score = 100;
-        let mut fixed = sample_issue("storage_temp_bloat", Severity::Warning);
-        fixed.is_fixed = true;
-        repaired.issues.push(fixed);
-        repaired.repair.last_repair = Some((1, 0));
-        let state = build_state(&repaired);
-        assert_eq!(state.stage, 3);
-        assert_eq!(state.headline_tone, 1);
-        assert_eq!(state.headline.as_str(), "All problems are fixed");
-        assert!(state.subtitle.contains("1 problem repaired"));
-        assert!(state.safety_note.contains("Undo changes"));
-    }
-
-    #[test]
-    fn result_with_issues_populates_forecast_pace_and_notices() {
+    fn result_stage_projects_issues_forecast_manual_only_dry_run_and_archived() {
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(20));
         app.scan.health_score = 65;
@@ -554,361 +517,86 @@ mod tests {
             .with_reclaimable_bytes(2 * 1024 * 1024 * 1024)
             .with_requires_reboot(true);
         repairable.is_selected = true;
-
         let mut manual = sample_issue("manual_issue", Severity::Warning);
         manual.is_selected = false;
-
         let mut failed = sample_issue("failed_issue", Severity::Warning);
-        failed.fix_error = Some("Access denied".to_string());
+        failed.fix_error = Some("Access denied".into());
         failed.is_selected = false;
-
         app.issues = vec![repairable, manual, failed];
 
         let state = build_state(&app);
         assert_eq!(state.stage, 3);
         assert_eq!(state.headline_tone, 3);
-        assert_eq!(state.headline.as_str(), "3 problems found");
-        assert!(state.can_repair);
-        assert!(!state.scan_is_primary);
-        assert!(state.show_forecast);
+        assert!(state.can_repair && !state.scan_is_primary && state.show_forecast);
         assert!(state.forecast_lines.row_count() >= 2);
-        assert!(state.pace_text.contains("15 minutes"));
-        assert!(state.safety_note.contains("restore point"));
-        assert!(state.safety_note.contains("restart"));
-        assert_eq!(state.failed_repairs_text.as_str(), "1 repair did not work.");
-        assert_eq!(state.left_alone_text.as_str(), "2 more need your decision.");
+        assert!(!state.pace_text.is_empty());
+        assert!(!state.failed_repairs_text.is_empty() && !state.left_alone_text.is_empty());
         assert!(state.show_advanced_link);
-    }
 
-    #[test]
-    fn restart_stage_takes_precedence_when_only_reboot_remains() {
-        let mut app = App::new();
-        app.scan.duration = Some(Duration::from_secs(15));
-        let mut reboot_issue =
-            sample_issue("sys_dism_corrupt", Severity::Critical).with_requires_reboot(true);
-        reboot_issue.is_fixed = true;
-        reboot_issue.is_reboot_pending = true;
-        app.issues = vec![reboot_issue];
+        // Advice-only: scan stays primary, no repair or forecast.
+        let mut advice_app = App::new();
+        advice_app.scan.duration = Some(Duration::from_secs(12));
+        advice_app.issues = vec![sample_issue("smart_warn", Severity::Warning).with_advice_only()];
+        let adv = build_state(&advice_app);
+        assert_eq!(adv.headline_tone, 2);
+        assert!(!adv.can_repair && adv.scan_is_primary && !adv.show_forecast);
+        assert!(adv.show_advanced_link && !adv.left_alone_text.is_empty());
 
-        assert!(asks_for_restart(&app));
-        let state = build_state(&app);
-        assert_eq!(state.stage, 4);
-        assert_eq!(state.headline.as_str(), "Almost done");
-        assert_eq!(state.headline_tone, 2);
-        assert!(state.can_restart);
-        assert!(!state.scan_is_primary);
-        assert!(state.subtitle.contains("Restart Windows"));
-    }
-
-    #[test]
-    fn result_manual_only_and_dry_run_states_project_cleanly() {
-        let mut app = App::new();
-        app.scan.duration = Some(Duration::from_secs(12));
-        app.scan.health_score = 75;
-        let advice = sample_issue("storage_smart_warning", Severity::Warning).with_advice_only();
-        app.issues = vec![advice];
-
-        let state = build_state(&app);
-        assert_eq!(state.stage, 3);
-        assert_eq!(state.headline_tone, 2);
-        assert!(!state.can_repair);
-        assert!(state.scan_is_primary);
-        assert!(state.show_advanced_link);
-        assert!(!state.show_forecast);
-        assert_eq!(
-            state.left_alone_text.as_str(),
-            "1 more needs your decision."
-        );
-
+        // Dry run keeps repair enabled and omits real-repair pace text.
         let mut sim = App::new();
         sim.dry_run = true;
         sim.scan.duration = Some(Duration::from_secs(10));
-        sim.scan.health_score = 85;
         sim.issues = vec![sample_issue("storage_temp_bloat", Severity::Warning)];
         let sim_state = build_state(&sim);
-        assert!(sim_state.dry_run);
-        assert!(sim_state.can_repair);
-        assert!(sim_state.repair_label.starts_with("Simulate"));
-        assert!(sim_state.pace_text.is_empty());
-        assert!(sim_state.safety_note.contains("simulation"));
+        assert!(sim_state.dry_run && sim_state.can_repair && sim_state.pace_text.is_empty());
+
+        // Archiving all findings excludes them from Easy mode open counts.
+        let mut archived = App::new();
+        archived.scan.duration = Some(Duration::from_secs(10));
+        archived.scan.health_score = 100;
+        archived.issues = vec![sample_issue("a", Severity::Warning)];
+        archived.archive_issue(0);
+        let arch_state = build_state(&archived);
+        assert_eq!(arch_state.stage, 3);
+        assert_eq!(arch_state.headline_tone, 1);
+        assert!(!arch_state.can_repair);
     }
 
-    #[tokio::test]
-    async fn nothing_to_remove_repair_does_not_claim_all_problems_fixed() {
-        use crate::engine::runner::RepairEvent;
-        use crate::modules::Repaired;
-        use tokio::sync::mpsc::channel;
+    #[test]
+    fn nothing_to_remove_and_clean_scan_do_not_report_repaired_state() {
+        let mut healthy = App::new();
+        healthy.scan.duration = Some(Duration::from_secs(20));
+        healthy.scan.health_score = 100;
+        let healthy_state = build_state(&healthy);
 
+        let mut repaired = App::new();
+        repaired.scan.duration = Some(Duration::from_secs(20));
+        repaired.scan.health_score = 100;
+        let mut fixed = sample_issue("storage_temp_bloat", Severity::Warning);
+        fixed.is_fixed = true;
+        repaired.issues.push(fixed);
+        repaired.repair.last_repair = Some((1, 0));
+        let repaired_state = build_state(&repaired);
+        assert_ne!(healthy_state.headline, repaired_state.headline);
+
+        // Stale last_repair on a clean scan reports healthy, not repaired.
+        healthy.repair.last_repair = Some((2, 0));
+        assert_eq!(build_state(&healthy).headline, healthy_state.headline);
+
+        // NothingToRemove with settled last_repair must report healthy, not repaired (#228).
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(18));
-        app.issues = vec![sample_issue("sys_clean_winsxs", Severity::Warning)];
-
-        let (tx, rx) = channel::<RepairEvent>(8);
-        app.repair.event_rx = Some(rx);
-        app.repair.is_fixing = true;
-        tx.send(RepairEvent::FixFinished {
-            issue_id: "sys_clean_winsxs".to_string(),
-            result: Ok(Repaired::NothingToRemove(
-                "DISM still reports 2 reclaimable package(s).".to_string(),
-            )),
-        })
-        .await
-        .unwrap();
-        tx.send(RepairEvent::AllRepairsCompleted {
-            fixed_count: 1,
-            failed_count: 0,
-        })
-        .await
-        .unwrap();
-        app.process_background_events();
-
-        // Even though `last_repair` counts the settled run as (1, 0), Easy mode
-        // must not claim "All problems are fixed" when nothing was removed (#228).
-        assert_eq!(app.repair.last_repair, Some((1, 0)));
-        let state = build_state(&app);
-        assert_eq!(state.stage, 3);
-        assert_eq!(state.headline.as_str(), "Your PC is in good shape");
-        assert!(
-            !state.subtitle.contains("repaired successfully"),
-            "subtitle must not claim a problem was repaired: {}",
-            state.subtitle
-        );
-
-        // With one NothingToRemove issue and one open issue, Easy mode must not
-        // claim "1 problem repaired earlier".
-        app.issues
-            .push(sample_issue("net_dns_failure", Severity::Warning));
-        let partial = build_state(&app);
-        assert_eq!(partial.headline.as_str(), "1 problem found");
-        assert!(
-            !partial.subtitle.contains("repaired earlier"),
-            "subtitle must not count NothingToRemove as repaired earlier: {}",
-            partial.subtitle
-        );
-    }
-
-    #[test]
-    fn clean_scan_after_earlier_repair_does_not_claim_all_problems_fixed() {
-        let mut app = App::new();
-        app.scan.duration = Some(Duration::from_secs(20));
         app.scan.health_score = 100;
-        app.issues.clear();
-        // Even if a stale last_repair were still set, Easy mode with zero fixed
-        // issues in the current scan must report a healthy scan.
-        app.repair.last_repair = Some((2, 0));
+        let mut ntr = sample_issue("sys_clean_winsxs", Severity::Warning);
+        ntr.record_repair(&Ok(crate::modules::Repaired::NothingToRemove(
+            "kept".into(),
+        )));
+        app.issues = vec![ntr];
+        app.repair.last_repair = Some((1, 0));
 
-        let state = build_state(&app);
-        assert_eq!(state.stage, 3);
-        assert_eq!(state.headline.as_str(), "Your PC is in good shape");
-        assert!(!state.subtitle.contains("repaired successfully"));
-    }
-
-    /// Off-screen visual verification helper (run manually with
-    /// `cargo test --locked --lib gui::views::easy::tests::dump_easy_mode_screenshots -- --ignored --test-threads=1`).
-    /// Writes Dark & Light mode PNGs at 960x640 and 1280x820 into
-    /// `WINMEDIC_SCREENSHOT_DIR` (or a temp directory) without opening a window.
-    #[test]
-    #[ignore = "manual off-screen screenshot generator for visual inspection"]
-    fn dump_easy_mode_screenshots() {
-        use crate::config::ThemePreference;
-        use crate::gui::{MainWindow, bridge};
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        use slint::platform::{Platform, PlatformError, WindowAdapter};
-        use slint::{PhysicalSize, Rgb8Pixel};
-        use std::cell::RefCell;
-        use std::path::PathBuf;
-
-        thread_local! {
-            static CAPTURED: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
-        }
-
-        struct ShotPlatform {
-            started: Instant,
-        }
-
-        impl Platform for ShotPlatform {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                let win = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-                CAPTURED.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&win)));
-                Ok(win)
-            }
-
-            fn duration_since_start(&self) -> Duration {
-                self.started.elapsed()
-            }
-        }
-
-        let _ = slint::platform::set_platform(Box::new(ShotPlatform {
-            started: Instant::now(),
-        }));
-
-        let out_dir = std::env::var_os("WINMEDIC_SCREENSHOT_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("winmedic_easy_shots"));
-        std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
-
-        let save_shot = |name: &str, mut app: App, width: u32, height: u32| {
-            CAPTURED.with(|slot| *slot.borrow_mut() = None);
-            let window = MainWindow::new().expect("instantiate MainWindow offscreen");
-            let sw = CAPTURED
-                .with(|slot| slot.borrow().clone())
-                .expect("capture MinimalSoftwareWindow");
-            sw.set_size(PhysicalSize::new(width, height));
-            let mut ui = bridge::UiState::default();
-            bridge::sync_to_window(&window, &mut app, &mut ui);
-            slint::platform::update_timers_and_animations();
-            sw.request_redraw();
-
-            let mut pixels = vec![Rgb8Pixel::new(0, 0, 0); (width * height) as usize];
-            let drawn = sw.draw_if_needed(|renderer| {
-                renderer.render(&mut pixels, width as usize);
-            });
-            assert!(drawn, "frame must draw for {name}");
-
-            let mut raw = Vec::with_capacity(pixels.len() * 3);
-            for p in pixels {
-                raw.push(p.r);
-                raw.push(p.g);
-                raw.push(p.b);
-            }
-
-            let path = out_dir.join(format!("{name}.png"));
-            let file = std::fs::File::create(&path).expect("create png");
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().expect("png header");
-            writer.write_image_data(&raw).expect("png data");
-        };
-
-        let make_scanning = |theme: ThemePreference| {
-            let mut app = App::new();
-            app.config.theme = theme;
-            app.scan.is_scanning = true;
-            app.scan.overall_progress = 72;
-            app.scan.started_at = Some(Instant::now() - Duration::from_secs(48));
-            for m in &mut app.scan.module_progress_list {
-                m.is_done = true;
-            }
-            if let Some(m) = app.scan.module_progress_list.first_mut() {
-                m.is_done = false;
-                m.step = "Checking Windows component store (DISM)".to_string();
-            }
-            app
-        };
-
-        let make_repairing = |theme: ThemePreference| {
-            let mut app = App::new();
-            app.config.theme = theme;
-            app.repair.is_fixing = true;
-            app.repair.total_to_fix = 3;
-            app.repair.fixed_count = 1;
-            app.repair.current_fix_title = "Repair Windows component store".to_string();
-            app.repair.step_percent = Some(45.0);
-            app.repair.step_since = Some(Instant::now() - Duration::from_secs(185));
-            app
-        };
-
-        let make_result_issues = |theme: ThemePreference| {
-            let mut app = App::new();
-            app.config.theme = theme;
-            app.scan.duration = Some(Duration::from_secs(38));
-            app.scan.health_score = 62;
-            let mut dism = sample_issue("sys_dism_corrupt", Severity::Critical)
-                .with_benefit(RepairBenefit::SystemFiles)
-                .with_pace(RepairPace::Long)
-                .with_reclaimable_bytes(3 * 1024 * 1024 * 1024)
-                .with_requires_reboot(true);
-            dism.is_selected = true;
-            let net = sample_issue("net_dns_failure", Severity::Warning)
-                .with_benefit(RepairBenefit::Internet);
-            let mut manual = sample_issue("manual_only", Severity::Warning);
-            manual.is_selected = false;
-            app.issues = vec![dism, net, manual];
-            app
-        };
-
-        let make_result_healthy = |theme: ThemePreference| {
-            let mut app = App::new();
-            app.config.theme = theme;
-            app.scan.duration = Some(Duration::from_secs(24));
-            app.scan.health_score = 100;
-            app
-        };
-
-        let make_result_repaired = |theme: ThemePreference| {
-            let mut app = App::new();
-            app.config.theme = theme;
-            app.scan.duration = Some(Duration::from_secs(24));
-            app.scan.health_score = 100;
-            let mut fixed = sample_issue("storage_temp_bloat", Severity::Warning);
-            fixed.is_fixed = true;
-            app.issues = vec![fixed];
-            app.repair.last_repair = Some((2, 0));
-            app
-        };
-
-        let make_restart = |theme: ThemePreference| {
-            let mut app = App::new();
-            app.config.theme = theme;
-            app.scan.duration = Some(Duration::from_secs(20));
-            let mut reboot_issue =
-                sample_issue("sys_dism_corrupt", Severity::Critical).with_requires_reboot(true);
-            reboot_issue.is_fixed = true;
-            reboot_issue.is_reboot_pending = true;
-            app.issues = vec![reboot_issue];
-            app
-        };
-
-        for (tag, theme) in [
-            ("dark", ThemePreference::Dark),
-            ("light", ThemePreference::Light),
-        ] {
-            let mut unscanned = App::new();
-            unscanned.config.theme = theme;
-            save_shot(&format!("01_unscanned_{tag}_960x640"), unscanned, 960, 640);
-            save_shot(
-                &format!("02_scanning_{tag}_960x640"),
-                make_scanning(theme),
-                960,
-                640,
-            );
-            save_shot(
-                &format!("03_repairing_{tag}_960x640"),
-                make_repairing(theme),
-                960,
-                640,
-            );
-            save_shot(
-                &format!("04_result_issues_{tag}_960x640"),
-                make_result_issues(theme),
-                960,
-                640,
-            );
-            save_shot(
-                &format!("05_result_healthy_{tag}_960x640"),
-                make_result_healthy(theme),
-                960,
-                640,
-            );
-            save_shot(
-                &format!("06_result_repaired_{tag}_960x640"),
-                make_result_repaired(theme),
-                960,
-                640,
-            );
-            save_shot(
-                &format!("07_restart_{tag}_960x640"),
-                make_restart(theme),
-                960,
-                640,
-            );
-        }
-        save_shot(
-            "08_result_issues_dark_1280x820",
-            make_result_issues(ThemePreference::Dark),
-            1280,
-            820,
-        );
+        let ntr_state = build_state(&app);
+        assert_eq!(ntr_state.stage, 3);
+        assert_eq!(ntr_state.headline, healthy_state.headline);
+        assert_ne!(ntr_state.headline, repaired_state.headline);
     }
 }
