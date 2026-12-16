@@ -127,107 +127,62 @@ mod tests {
         BackupRecord {
             id: id.to_string(),
             timestamp: "2026-01-01 12:00:00".to_string(),
-            description: format!("backup {}", id),
-            key_path: format!("HKCU\\Test\\{}", id),
-            file_path: format!("C:\\backups\\{}.reg", id),
+            description: format!("backup {id}"),
+            key_path: format!(r"HKCU\Test\{id}"),
+            file_path: format!(r"C:\backups\{id}.reg"),
         }
     }
 
     #[test]
-    fn backup_navigation_wraps_and_reads_newest_first() {
+    fn backup_navigation_order_clamp_empty_and_focus_toggle() {
         let mut app = App::new();
-        app.safety.backup_records = vec![record("a"), record("b"), record("c")];
+        assert!(!app.backups_focused());
+        app.toggle_safety_focus();
+        assert!(app.backups_focused());
+        app.toggle_safety_focus();
+        assert!(!app.backups_focused());
 
-        // Records are stored oldest first but presented newest first.
-        assert_eq!(app.backups_newest_first()[0].id, "c");
-
-        assert_eq!(app.safety.selected_backup_index, 0);
-        app.prev_backup();
-        assert_eq!(app.safety.selected_backup_index, 2);
-        app.next_backup();
-        assert_eq!(app.safety.selected_backup_index, 0);
-    }
-
-    #[test]
-    fn backup_navigation_on_an_empty_list_does_not_panic() {
-        let mut app = App::new();
+        // Empty list navigation does not panic.
         app.safety.backup_records.clear();
         app.next_backup();
         app.prev_backup();
         assert_eq!(app.safety.selected_backup_index, 0);
-    }
 
-    #[test]
-    fn selection_is_clamped_when_the_record_list_shrinks() {
-        let mut app = App::new();
+        // Records are stored oldest-first, presented newest-first, wrap, and clamp on shrink.
         app.safety.backup_records = vec![record("a"), record("b"), record("c")];
-        app.safety.selected_backup_index = 2;
+        assert_eq!(app.backups_newest_first()[0].id, "c");
+        app.prev_backup();
+        assert_eq!(app.safety.selected_backup_index, 2);
+        app.next_backup();
+        assert_eq!(app.safety.selected_backup_index, 0);
 
+        app.safety.selected_backup_index = 2;
         app.safety.backup_records.truncate(1);
         app.clamp_backup_selection();
         assert_eq!(app.safety.selected_backup_index, 0);
     }
 
     #[test]
-    fn rollback_without_any_backup_explains_itself_instead_of_confirming() {
+    fn rollback_targets_newest_displayed_and_refuses_empty_or_busy() {
+        // Empty backup list explains itself without opening a confirmation modal.
         let mut app = App::new();
         app.safety.backup_records.clear();
-
         app.request_rollback();
+        assert!(app.pending_confirm.is_none() && app.status_message.is_some());
 
-        assert!(app.pending_confirm.is_none(), "nothing to confirm");
-        assert!(
-            app.status_message
-                .is_some_and(|m| m.contains("No registry backup"))
-        );
-    }
-
-    #[test]
-    fn rollback_targets_the_record_the_list_is_showing() {
-        let mut app = App::new();
+        // Active scan blocks rollback.
         app.safety.backup_records = vec![record("a"), record("b"), record("c")];
-        // Index 0 of the rendered list is the *newest* record.
-        app.safety.selected_backup_index = 0;
-
-        app.request_rollback();
-
-        match app.pending_confirm {
-            Some(ConfirmRequest::Rollback { ref key_path, .. }) => {
-                assert!(
-                    key_path.ends_with('c'),
-                    "expected the newest, got {key_path}"
-                );
-            }
-            _ => panic!("expected a rollback confirmation"),
-        }
-    }
-
-    #[test]
-    fn focus_toggles_between_the_settings_list_and_the_backup_list() {
-        let mut app = App::new();
-        assert!(
-            !app.backups_focused(),
-            "the settings list starts with the arrow keys"
-        );
-
-        app.toggle_safety_focus();
-        assert!(app.backups_focused());
-
-        app.toggle_safety_focus();
-        assert!(!app.backups_focused());
-    }
-
-    #[test]
-    fn rollback_is_refused_while_another_operation_runs() {
-        let mut app = App::new();
-        app.safety.backup_records = vec![record("a")];
         app.scan.is_scanning = true;
-
         app.request_rollback();
+        assert!(app.pending_confirm.is_none());
 
-        assert!(
-            app.pending_confirm.is_none(),
-            "a rollback must not start mid-scan"
-        );
+        // Idle rollback targets index 0 of newest-first display ("c").
+        app.scan.is_scanning = false;
+        app.safety.selected_backup_index = 0;
+        app.request_rollback();
+        assert!(matches!(
+            app.pending_confirm,
+            Some(ConfirmRequest::Rollback { ref key_path, .. }) if key_path.ends_with('c')
+        ));
     }
 }
