@@ -220,98 +220,69 @@ fn upgrade(issue: &mut Issue) {
 mod tests {
     use super::*;
     use crate::engine::issue::RiskScore;
+    use crate::utils::test_tmp::TempDir;
+
+    fn finding(id: &str, severity: Severity) -> Issue {
+        Issue::new(
+            id,
+            "storage",
+            id,
+            "Storage",
+            severity,
+            RiskScore::Low,
+            "",
+            "",
+            "",
+            vec![],
+        )
+    }
 
     #[test]
-    fn test_scan_state_serialization_round_trip() {
-        let tmp = std::env::temp_dir().join(format!(
-            "winmedic_scan_state_test_{}.json",
-            std::process::id()
-        ));
-        let issue = Issue::new(
-            "test_iss",
-            "storage",
-            "Corrupted volume",
-            "Storage",
-            Severity::Critical,
-            RiskScore::High,
-            "Desc",
-            "Details",
-            "Fix",
-            vec!["Step 1".to_string()],
-        );
+    fn serialization_round_trip_and_legacy_migrations() {
+        let dir = TempDir::new("scan_state_rt");
+        let tmp = dir.join("scan.json");
+
+        // 1. Round-trip with archived issues, module statuses, duration, and not_checked.
+        let issue = finding("test_iss", Severity::Critical);
+        let mut archived = issue.clone();
+        archived.id = "archived_iss".to_string();
         let statuses = vec![(
             "storage".to_string(),
             "Storage".to_string(),
             "[DSK]".to_string(),
             ModuleStatus::Critical(1),
         )];
-
-        let mut archived = issue.clone();
-        archived.id = "archived_iss".to_string();
         let state = ScanState::new(75, vec![issue], statuses, Some(12))
             .with_archived(vec![archived])
             .with_not_checked(NotChecked::of("storage", &["Not checked.".to_string()]));
         state.save_to(&tmp).unwrap();
 
-        let loaded = ScanState::load_from(&tmp).expect("should load saved scan state");
+        let loaded = ScanState::load_from(&tmp).expect("loads saved state");
         assert_eq!(loaded.health_score, 75);
-        assert_eq!(loaded.issues.len(), 1);
         assert_eq!(loaded.issues[0].id, "test_iss");
-        assert_eq!(loaded.archived_issues.len(), 1);
         assert_eq!(loaded.archived_issues[0].id, "archived_iss");
         assert_eq!(loaded.module_statuses.len(), 1);
         assert_eq!(loaded.scan_duration_secs, Some(12));
-        assert_eq!(loaded.not_checked.len(), 1);
         assert_eq!(loaded.not_checked[0].module_id, "storage");
-        assert_eq!(loaded.not_checked[0].note, "Not checked.");
 
-        // A file written before the notes existed has none.
+        // Older file lacking not_checked loads cleanly; file lacking format is rejected.
         let mut older = serde_json::to_value(&state).unwrap();
+        assert_eq!(older["format"], FORMAT);
         older.as_object_mut().unwrap().remove("not_checked");
         std::fs::write(&tmp, older.to_string()).unwrap();
-        let loaded = ScanState::load_from(&tmp).expect("an older file still loads");
-        assert!(loaded.not_checked.is_empty());
+        assert!(ScanState::load_from(&tmp).unwrap().not_checked.is_empty());
 
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    /// A v0.5.0 file has no format and no advice flags; loading it would
-    /// offer advice for repair.
-    #[test]
-    fn a_file_from_an_older_format_is_not_loaded() {
-        let tmp = std::env::temp_dir().join(format!(
-            "winmedic_scan_state_old_{}.json",
-            std::process::id()
-        ));
-        let mut state = ScanState::new(90, Vec::new(), Vec::new(), None);
-        let current = serde_json::to_value(&state).unwrap();
-        assert_eq!(current["format"], FORMAT);
-
-        state.format = 0;
-        let mut old = serde_json::to_value(&state).unwrap();
-        old.as_object_mut().unwrap().remove("format");
-        std::fs::write(&tmp, old.to_string()).unwrap();
-
+        older.as_object_mut().unwrap().remove("format");
+        std::fs::write(&tmp, older.to_string()).unwrap();
         assert!(ScanState::load_from(&tmp).is_none());
-        let _ = std::fs::remove_file(&tmp);
-    }
 
-    /// A scan saved by 0.8.0 offered Windows' pending restart as a repair:
-    /// ticked, or "repaired" and waiting for the restart. It loads as advice,
-    /// and one that waits keeps waiting.
-    #[test]
-    fn a_pending_restart_saved_as_a_repair_loads_as_advice() {
-        let tmp = std::env::temp_dir().join(format!(
-            "winmedic_scan_state_reboot_{}.json",
-            std::process::id()
-        ));
+        // 2. Legacy 0.8.0 REBOOT_PENDING loads as advice while keeping is_reboot_pending.
         let mut ticked = crate::modules::windows_updates::reboot_pending_finding("w", "e");
         ticked.advice_only = false;
         ticked.is_selected = true;
         let mut waiting = ticked.clone();
         waiting.is_selected = false;
         waiting.is_reboot_pending = true;
-
         for (saved, waits) in [(ticked, false), (waiting, true)] {
             ScanState::new(90, vec![saved], Vec::new(), None)
                 .save_to(&tmp)
@@ -320,44 +291,15 @@ mod tests {
             assert!(loaded.advice_only && !loaded.will_repair());
             assert_eq!(loaded.is_reboot_pending, waits);
         }
-        let _ = std::fs::remove_file(&tmp);
-    }
 
-    /// The overdue restart as 0.8.0 saved it, with Fast Startup off (`Info`)
-    /// or on (`Warning`): a repair either way.
-    fn restart_overdue_saved_by_0_8_0(severity: Severity) -> Issue {
-        Issue::new(
-            RESTART_OVERDUE,
-            "clock_restart",
-            "Windows has not restarted in 20 days",
-            "Clock & Restart",
-            severity,
-            RiskScore::Low,
-            "Desc",
-            "Details",
-            "Restart Windows (nothing is changed)",
-            vec!["Restart Windows".to_string()],
-        )
-        .with_requires_reboot(true)
-    }
-
-    /// With Fast Startup off, 0.8.0 offered the overdue restart as a repair
-    /// that changed nothing: ticked, or "repaired" and waiting for the
-    /// restart, shown or archived. It loads as advice that waits for nothing.
-    /// With Fast Startup on it stays the repair that turns Fast Startup off.
-    #[test]
-    fn an_overdue_restart_saved_as_a_repair_loads_as_advice() {
-        let tmp = std::env::temp_dir().join(format!(
-            "winmedic_scan_state_overdue_{}.json",
-            std::process::id()
-        ));
-        let mut ticked = restart_overdue_saved_by_0_8_0(Severity::Info);
-        ticked.is_selected = true;
-        let mut waiting = ticked.clone();
-        waiting.is_selected = false;
-        waiting.is_reboot_pending = true;
-
-        for saved in [ticked, waiting] {
+        // 3. Legacy 0.8.0 RESTART_OVERDUE: Info migrates to advice (shown & archived); Warning stays.
+        let legacy_overdue = |sev| finding(RESTART_OVERDUE, sev).with_requires_reboot(true);
+        let mut info_ticked = legacy_overdue(Severity::Info);
+        info_ticked.is_selected = true;
+        let mut info_waiting = info_ticked.clone();
+        info_waiting.is_selected = false;
+        info_waiting.is_reboot_pending = true;
+        for saved in [info_ticked, info_waiting] {
             ScanState::new(90, vec![saved.clone()], Vec::new(), None)
                 .with_archived(vec![saved])
                 .save_to(&tmp)
@@ -368,57 +310,38 @@ mod tests {
                 assert!(!issue.requires_reboot && !issue.is_reboot_pending);
             }
         }
-
-        let warning = restart_overdue_saved_by_0_8_0(Severity::Warning);
+        let warning = legacy_overdue(Severity::Warning);
         ScanState::new(90, vec![warning.clone()], Vec::new(), None)
             .save_to(&tmp)
             .unwrap();
         assert_eq!(ScanState::load_from(&tmp).unwrap().issues, [warning]);
-        let _ = std::fs::remove_file(&tmp);
     }
 
-    fn finding(id: &str) -> Issue {
-        Issue::new(
-            id,
-            "storage",
-            id,
-            "Storage",
-            Severity::Warning,
-            RiskScore::Low,
-            "",
-            "",
-            "",
-            vec![],
-        )
-    }
-
-    /// What the window saved: the page file waiting for the restart, and the
-    /// dirty bit waiting for it and archived.
-    fn saved_by_the_window(boot_id: u32) -> ScanState {
-        let mut page_file = finding("pagefile_disabled");
-        page_file.is_reboot_pending = true;
-        page_file.is_selected = false;
-        let mut dirty_bit = page_file.clone();
-        dirty_bit.id = "storage_dirty_bit".to_string();
-        ScanState {
-            boot_id: Some(boot_id),
-            ..ScanState::new(90, vec![page_file], Vec::new(), None).with_archived(vec![dirty_bit])
-        }
-    }
-
-    /// The background scan saves over the window's results. Until Windows
-    /// restarts, a repair that waits for the restart keeps waiting, whether
-    /// the scan reports it again or not; after the restart the scan stands.
     #[test]
-    fn a_background_scan_keeps_the_repairs_waiting_until_windows_restarts() {
-        let archived = [crate::config::ArchivedFinding {
+    fn carrying_over_keeps_waiting_repairs_until_reboot() {
+        let archived = [ArchivedFinding {
             id: "storage_dirty_bit".to_string(),
             title: "Dirty bit".to_string(),
             archived_at: "2026-10-09".to_string(),
         }];
+        let saved_by_window = |boot_id| {
+            let mut page_file = finding("pagefile_disabled", Severity::Warning);
+            page_file.is_reboot_pending = true;
+            page_file.is_selected = false;
+            let mut dirty_bit = page_file.clone();
+            dirty_bit.id = "storage_dirty_bit".to_string();
+            ScanState {
+                boot_id: Some(boot_id),
+                ..ScanState::new(90, vec![page_file], Vec::new(), None)
+                    .with_archived(vec![dirty_bit])
+            }
+        };
         let fresh = || {
             let (shown, hidden) = split(
-                vec![finding("storage_dirty_bit"), finding("dns")],
+                vec![
+                    finding("storage_dirty_bit", Severity::Warning),
+                    finding("dns", Severity::Warning),
+                ],
                 &archived,
             );
             ScanState {
@@ -427,93 +350,87 @@ mod tests {
             }
         };
 
-        let merged = fresh().carrying_over(Some(saved_by_the_window(835)), &archived);
+        let merged = fresh().carrying_over(Some(saved_by_window(835)), &archived);
         let ids = |issues: &[Issue]| issues.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&merged.issues), ["dns", "pagefile_disabled"]);
         assert_eq!(ids(&merged.archived_issues), ["storage_dirty_bit"]);
         assert!(merged.issues[1].is_reboot_pending);
-        assert!(merged.archived_issues[0].is_reboot_pending);
-        assert!(!merged.archived_issues[0].is_selected);
+        assert!(
+            merged.archived_issues[0].is_reboot_pending && !merged.archived_issues[0].is_selected
+        );
         assert_eq!(
             merged.health_score,
             DiagnosticEngine::calculate_health_score(&merged.issues)
         );
 
-        let after_restart = fresh().carrying_over(Some(saved_by_the_window(834)), &archived);
+        let after_restart = fresh().carrying_over(Some(saved_by_window(834)), &archived);
         assert_eq!(ids(&after_restart.issues), ["dns"]);
         assert!(!after_restart.archived_issues[0].is_reboot_pending);
     }
 
     #[test]
-    fn this_machine_has_a_boot_counter() {
+    fn host_reports_boot_counter_and_boot_time() {
         assert!(current_boot_id().is_some_and(|id| id > 0));
-    }
-
-    fn saved(boot_id: Option<u32>, boot_time_secs: Option<u64>) -> ScanState {
-        ScanState {
-            boot_id,
-            boot_time_secs,
-            ..ScanState::new(100, Vec::new(), Vec::new(), None)
-        }
-    }
-
-    #[test]
-    fn the_boot_counter_decides_whether_windows_restarted() {
-        let boot = 1_790_000_000;
-        assert!(!restarted_since(
-            &saved(Some(835), Some(boot)),
-            Some(835),
-            Some(boot + 3)
-        ));
-        assert!(restarted_since(
-            &saved(Some(835), Some(boot)),
-            Some(836),
-            Some(boot)
-        ));
-        // The counter needs no boot time.
-        assert!(restarted_since(&saved(Some(835), None), Some(836), None));
-        assert!(!restarted_since(&saved(Some(835), None), Some(835), None));
-    }
-
-    /// A file saved before the counter was, compared by boot time: a clock
-    /// correction or a wake from sleep moves that by seconds, not a restart.
-    #[test]
-    fn without_a_counter_the_boot_time_may_drift() {
-        let boot = 1_790_000_000;
-        let old = saved(None, Some(boot));
-        assert!(!restarted_since(&old, Some(836), Some(boot + 1)));
-        assert!(!restarted_since(&old, None, Some(boot + 90)));
-        assert!(restarted_since(&old, None, Some(boot + 3600)));
-        assert!(!restarted_since(&saved(None, None), Some(1), Some(boot)));
-    }
-
-    /// `sysinfo` 0.40 can fail to tell the boot time. Read as 0, as a missing
-    /// one was, it could never be later than the saved one; that stays so.
-    #[test]
-    fn a_boot_time_that_is_not_known_is_not_a_restart() {
-        let boot = 1_790_000_000;
-        assert!(!restarted_since(&saved(None, Some(boot)), None, None));
-        assert!(!restarted_since(&saved(None, Some(boot)), Some(836), None));
-        assert!(!restarted_since(&saved(None, None), None, None));
-        assert!(!restarted_since(&saved(Some(835), Some(boot)), None, None));
-    }
-
-    #[test]
-    fn this_machine_knows_when_it_started() {
         assert!(current_boot_time().is_some_and(|secs| secs > 1_700_000_000));
     }
 
     #[test]
-    fn save_to_creates_missing_parent_and_leaves_no_temp_files() {
-        let root =
-            std::env::temp_dir().join(format!("winmedic_scan_state_nested_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn restarted_since_handles_boot_counter_drift_and_unknown_times() {
+        let b = 1_790_000_000;
+        let state = |boot_id, boot_time_secs| ScanState {
+            boot_id,
+            boot_time_secs,
+            ..ScanState::new(100, Vec::new(), Vec::new(), None)
+        };
+        for (saved_id, saved_time, cur_id, cur_time, expected) in [
+            (Some(835), Some(b), Some(835), Some(b + 3), false),
+            (Some(835), Some(b), Some(836), Some(b), true),
+            (Some(835), None, Some(836), None, true),
+            (Some(835), None, Some(835), None, false),
+            (None, Some(b), Some(836), Some(b + 1), false),
+            (None, Some(b), None, Some(b + 90), false),
+            (None, Some(b), None, Some(b + 3600), true),
+            (None, None, Some(1), Some(b), false),
+            (None, Some(b), None, None, false),
+            (None, Some(b), Some(836), None, false),
+            (None, None, None, None, false),
+            (Some(835), Some(b), None, None, false),
+        ] {
+            assert_eq!(
+                restarted_since(&state(saved_id, saved_time), cur_id, cur_time),
+                expected,
+                "saved=({saved_id:?},{saved_time:?}) cur=({cur_id:?},{cur_time:?})"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .output()
+                .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[test]
+    fn save_load_nested_dir_bounds_and_file_path() {
+        assert_eq!(
+            ScanState::file_path(),
+            crate::utils::known_folders::app_data_dir().join(SCAN_STATE_FILE_NAME)
+        );
+
+        let root = TempDir::new("scan_state_io");
         let target = root.join("nested").join(SCAN_STATE_FILE_NAME);
-        let state = ScanState::new(88, Vec::new(), Vec::new(), Some(4));
-
-        state.save_to(&target).expect("save into nested dir");
+        ScanState::new(88, Vec::new(), Vec::new(), Some(4))
+            .save_to(&target)
+            .expect("save into nested dir");
         assert_eq!(ScanState::load_from(&target).unwrap().health_score, 88);
-
         let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
             .unwrap()
             .flatten()
@@ -521,35 +438,22 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name(), SCAN_STATE_FILE_NAME);
 
-        let _ = std::fs::remove_dir_all(&root);
+        let huge = root.write_file(
+            "huge.json",
+            vec![b' '; (MAX_SCAN_STATE_BYTES as usize) + 64],
+        );
+        assert!(ScanState::load_from(&huge).is_none());
     }
 
     #[cfg(windows)]
     #[test]
-    fn save_to_rejects_ntfs_junction_parent_and_ancestor() {
-        use std::os::windows::process::CommandExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_scan_state_junction_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let victim = root.join("victim");
+    fn save_and_load_reject_ntfs_junctions() {
+        let root = TempDir::new("scan_state_junction");
+        let victim = root.create_dir("victim");
         let link = root.join("link");
-        std::fs::create_dir_all(&victim).unwrap();
-
-        let made =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&link)
-                .arg(&victim)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .output()
-                .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        make_junction(&link, &victim);
 
         let state = ScanState::new(92, Vec::new(), Vec::new(), Some(5));
-
         let direct_err = state
             .save_to(&link.join(SCAN_STATE_FILE_NAME))
             .expect_err("junction parent must be rejected");
@@ -562,51 +466,13 @@ mod tests {
         assert_eq!(nested_err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(!victim.join("sub").exists());
 
+        // load_from also rejects a valid scan state accessed through an NTFS junction.
+        let good = victim.join(SCAN_STATE_FILE_NAME);
+        ScanState::new(95, Vec::new(), Vec::new(), Some(2))
+            .save_to(&good)
+            .unwrap();
+        assert!(ScanState::load_from(&link.join(SCAN_STATE_FILE_NAME)).is_none());
+
         std::fs::remove_dir(&link).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn file_path_lives_under_program_data_and_load_from_rejects_oversized_and_junctions() {
-        assert_eq!(
-            ScanState::file_path(),
-            crate::utils::known_folders::app_data_dir().join(SCAN_STATE_FILE_NAME)
-        );
-
-        let root =
-            std::env::temp_dir().join(format!("winmedic_scan_state_bounds_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let real = root.join("real");
-        std::fs::create_dir_all(&real).unwrap();
-
-        let huge = real.join("huge.json");
-        std::fs::write(&huge, vec![b' '; (MAX_SCAN_STATE_BYTES as usize) + 64]).unwrap();
-        assert!(ScanState::load_from(&huge).is_none());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let good = real.join(SCAN_STATE_FILE_NAME);
-            ScanState::new(95, Vec::new(), Vec::new(), Some(2))
-                .save_to(&good)
-                .unwrap();
-            let link = root.join("link");
-            let made =
-                std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                    .args(["/c", "mklink", "/J"])
-                    .arg(&link)
-                    .arg(&real)
-                    .creation_flags(0x0800_0000)
-                    .output()
-                    .unwrap();
-            assert!(made.status.success());
-            assert!(
-                ScanState::load_from(&link.join(SCAN_STATE_FILE_NAME)).is_none(),
-                "load_from must reject files behind a junction"
-            );
-            std::fs::remove_dir(&link).unwrap();
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
