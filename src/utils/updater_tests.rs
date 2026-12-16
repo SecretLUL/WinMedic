@@ -768,3 +768,214 @@ fn no_test_in_the_tree_launches_a_browser() {
         offenders
     );
 }
+
+#[test]
+fn semver_handles_adversarial_and_boundary_inputs() {
+    let valid_cases = [
+        ("  1.2.3  ", 1, 2, 3, None),
+        ("\t\n\r  v2.4.6 \n\t", 2, 4, 6, None),
+        (" \r\n v0.0.1-rc1 \t", 0, 0, 1, Some("rc1")),
+        ("v1.2.3-beta.2+20260814", 1, 2, 3, Some("beta.2")),
+        ("1.0.0-rc.1+sha.5114f85", 1, 0, 0, Some("rc.1")),
+        (
+            "V0.3.0-nightly-2026-08-14",
+            0,
+            3,
+            0,
+            Some("nightly-2026-08-14"),
+        ),
+        ("vv1.0.0", 1, 0, 0, None),
+        ("VVV2.1.0", 2, 1, 0, None),
+        ("0", 0, 0, 0, None),
+        ("0.0.0", 0, 0, 0, None),
+        ("9999.8888.7777", 9999, 8888, 7777, None),
+    ];
+    for (input, major, minor, patch, pre) in valid_cases {
+        assert_eq!(
+            SemVer::parse(input),
+            Some(SemVer {
+                major,
+                minor,
+                patch,
+                pre: pre.map(str::to_string),
+            }),
+            "failed to parse '{input}'"
+        );
+    }
+
+    let invalid_cases = [
+        "   ",
+        "\t\n",
+        "V",
+        "vv",
+        "VVV",
+        "v_1.0.0",
+        ".",
+        "..",
+        "...",
+        ".1.2",
+        "-1.0.0",
+        "v-1.0.0",
+        "1.",
+        "1.2.",
+        "1.-2.3",
+        "99999999999999999999999999999.0.0",
+        "!@#$%^&*()",
+        "v 1.2.3",
+    ];
+    for input in invalid_cases {
+        assert_eq!(SemVer::parse(input), None, "expected None for '{input}'");
+    }
+
+    let update_cases = [
+        ("0.0.0", "0.0.1", true),
+        ("0.0.0", "1.0.0", true),
+        ("1.0.0-beta", "1.0.0", true),
+        ("1.0.0", "1.0.0-rc1", false),
+        ("V1.2.3", "v1.2.3", false),
+        ("0.0.1", "0.0.0", false),
+        ("", "", false),
+        ("1.0.0", "", false),
+        ("", "1.0.0", false),
+    ];
+    for (current, latest, expected) in update_cases {
+        assert_eq!(
+            is_update_available(current, latest),
+            expected,
+            "is_update_available('{current}', '{latest}')"
+        );
+    }
+}
+
+#[tokio::test]
+async fn check_for_update_handles_hostile_api_responses_and_minimal_or_large_payloads() {
+    let rejected_responses = [
+        (
+            "timeout",
+            CmdOutput::failed(28, "curl: (28) Operation timed out"),
+        ),
+        ("404_json", CmdOutput::ok(r#"{"message": "Not Found"}"#)),
+        (
+            "403_rate_limit",
+            CmdOutput::ok(r#"{"message": "API rate limit exceeded"}"#),
+        ),
+        (
+            "truncated_json",
+            CmdOutput::ok(r#"{"tag_name": "v0.2.0", "html_"#),
+        ),
+        ("empty_stdout", CmdOutput::ok("")),
+        (
+            "html_500",
+            CmdOutput::ok("<!DOCTYPE html><html><body>500</body></html>"),
+        ),
+        (
+            "older_version",
+            CmdOutput::ok(
+                r#"{"tag_name":"v0.0.9","html_url":"https://github.com/SecretLUL/WinMedic/releases/tag/v0.0.9"}"#,
+            ),
+        ),
+    ];
+    for (label, output) in rejected_responses {
+        let mock = MockCommandRunner::new();
+        mock.add_response("curl.exe", output);
+        assert_eq!(
+            check_for_update(&mock, "0.1.0", Duration::from_secs(5)).await,
+            None,
+            "case '{label}' must safely return None"
+        );
+    }
+
+    // Minimal payload with optional fields omitted.
+    let mock_min = MockCommandRunner::new();
+    mock_min.add_response(
+        "curl.exe",
+        CmdOutput::ok(
+            r#"{"tag_name":"v1.0.0","html_url":"https://github.com/SecretLUL/WinMedic/releases/tag/v1.0.0"}"#,
+        ),
+    );
+    let min_info = check_for_update(&mock_min, "0.9.0", Duration::from_secs(10))
+        .await
+        .expect("minimal payload should parse");
+    assert_eq!(min_info.latest_version, "v1.0.0");
+    assert_eq!(min_info.release_name, None);
+    assert_eq!(min_info.release_body, None);
+    let executed = mock_min.executed();
+    assert!(executed[0].contains(" -s "));
+    assert!(executed[0].contains("--max-time 10"));
+
+    // Large 64 KiB Unicode payload parses without truncation or panic.
+    let mock_big = MockCommandRunner::new();
+    let big_body = "A".repeat(65_536) + " — äöüß € §";
+    let payload = serde_json::json!({
+        "tag_name": "v2.0.0",
+        "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v2.0.0",
+        "name": "WinMedic 2.0",
+        "body": big_body,
+        "draft": false,
+        "prerelease": false
+    })
+    .to_string();
+    mock_big.add_response("curl.exe", CmdOutput::ok(payload));
+    let big_info = check_for_update(&mock_big, "1.0.0", Duration::from_secs(5))
+        .await
+        .expect("large payload should parse");
+    assert_eq!(big_info.latest_version, "v2.0.0");
+    assert!(big_info.release_body.unwrap().len() > 65_536);
+}
+
+#[tokio::test]
+async fn check_for_update_drops_release_url_with_dot_segments_or_backslashes() {
+    for html_url in [
+        "https://github.com/SecretLUL/WinMedic/releases/../../../attacker/WinMedic/releases/tag/v9.9.9",
+        "https://github.com/SecretLUL/WinMedic/releases/tag/v9.9.9/..",
+        r"https://github.com/SecretLUL\..\attacker\WinMedic\releases\tag\v9.9.9",
+    ] {
+        let mock = MockCommandRunner::new();
+        let payload = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "html_url": html_url,
+            "draft": false,
+            "prerelease": false
+        })
+        .to_string();
+        mock.add_response("curl.exe", CmdOutput::ok(payload));
+
+        let info = check_for_update(&mock, "0.1.0", Duration::from_secs(5)).await;
+        assert_eq!(info, None, "tampered release page '{html_url}' must drop");
+    }
+}
+
+#[test]
+fn validate_release_url_enforces_length_and_path_traversal_guards() {
+    for ok_url in [
+        "https://github.com/SecretLUL/WinMedic/releases/latest",
+        "https://github.com/SecretLUL/WinMedic/releases?tab=tags#v0.2.0",
+    ] {
+        assert!(
+            validate_release_url(ok_url).is_ok(),
+            "expected valid URL '{ok_url}'"
+        );
+    }
+
+    let overlong = format!(
+        "https://github.com/SecretLUL/WinMedic/releases/tag/{}",
+        "x".repeat(2100)
+    );
+    let bad_urls = [
+        "",
+        "   ",
+        overlong.as_str(),
+        "https://github.com/SecretLUL/WinMedic/releases?query=v0.2.0&arch=x64",
+        "https://github.com/SecretLUL/WinMedic/releases/../../evil",
+        "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0/.",
+        "https://github.com/SecretLUL/WinMedic/releases/%2e%2e/evil",
+        r"https://github.com/SecretLUL\..\..\evil",
+        "file:///C:/Users/TestUser/report.html",
+    ];
+    for url in bad_urls {
+        assert!(
+            validate_release_url(url).is_err(),
+            "unsafe URL must be rejected: '{url}'"
+        );
+    }
+}
