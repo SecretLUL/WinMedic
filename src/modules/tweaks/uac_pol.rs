@@ -1035,7 +1035,7 @@ pub(crate) async fn scan(
     runner: &dyn CommandRunner,
     config: &ModuleConfig,
     paths: &UacPolPaths,
-    drive_type: &dyn Fn(char) -> u32,
+    drive_type: &(dyn Fn(char) -> u32 + Sync),
     seams: &UacPolSeams,
     not_checked: &Unchecked,
 ) -> Vec<Issue> {

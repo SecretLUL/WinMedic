@@ -475,7 +475,7 @@ impl DiagnosticModule for StorageModule {
     }
 
     fn description(&self) -> &'static str {
-        "Checks system drive and special partition free space, VSS shadow storage, SSD TRIM status, SMART drive health, disk and controller errors, file system dirty bit, junk/temp files and the icon cache"
+        "Checks system drive and special partition free space, VSS shadow storage, SSD TRIM status, SMART drive health, NVMe/SSD reliability counters, BitLocker / Device Encryption status, disk and controller errors, file system dirty bit, junk/temp files and the icon cache"
     }
 
     fn icon(&self) -> &'static str {
@@ -757,6 +757,27 @@ impl DiagnosticModule for StorageModule {
                 ))
                 .await;
             }
+        }
+
+        // 2c. NVMe/SSD reliability counters & BitLocker / Device Encryption status (advice-only)
+        send_progress(
+            &progress_tx,
+            self.id(),
+            67,
+            "Checking NVMe/SSD reliability counters and BitLocker status...",
+            Some("Querying MSFT_StorageReliabilityCounter and Win32_EncryptableVolume..."),
+        )
+        .await;
+        let reliability_scan =
+            crate::modules::storage_reliability::scan_storage_reliability_and_bitlocker(
+                &self.runner,
+                self.id(),
+                &dbg,
+            )
+            .await;
+        issues.extend(reliability_scan.issues);
+        for note in reliability_scan.not_checked {
+            self.not_checked.push(note);
         }
 
         // Storage errors Windows logged

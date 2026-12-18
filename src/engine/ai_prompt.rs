@@ -82,8 +82,9 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
     out.push_str(
         "Help me diagnose and fix this Windows PC based on this WinMedic scan.\n\
          Focus on root causes, prioritize open manual/advice-only and hardware/stability/security \
-         findings (stop codes, WHEA, SMART/storage, GPU TDR, Vulkan ICD, Audio APO crashes, \
-         CPU throttling, Modern Standby wake loops, active sleep blockers, battery wear, \
+         findings (stop codes, WHEA, SMART/storage, NVMe/SSD reliability, BitLocker, GPU TDR, \
+         Vulkan ICD, Audio APO crashes, CPU throttling, low virtual memory (OOM), Modern Standby \
+         wake loops, active sleep blockers, battery wear, UAC/Registry.pol, orphaned antivirus, \
          Secure Boot 2026 CA rollover, HVCI driver blockers, firewall lockouts, offline recent \
          boot drivers, and crash timeline), and give concise step-by-step instructions.\n\n",
     );
@@ -310,8 +311,9 @@ fn finding_priority_key(issue: &Issue) -> (u8, u8) {
 }
 
 /// Whether `issue` carries rich diagnostic signals (stop codes, WHEA, SMART,
-/// storage/VSS, GPU TDR, Vulkan ICD, Audio APO crashes, CPU throttle, Modern
-/// Standby/battery, Secure Boot 2026 CA, HVCI blockers, firewall lockouts,
+/// storage/VSS/reliability/BitLocker, GPU TDR, Vulkan ICD, Audio APO crashes,
+/// CPU throttle, low virtual memory (OOM), Modern Standby/battery, UAC/pol,
+/// orphaned antivirus, Secure Boot 2026 CA, HVCI blockers, firewall lockouts,
 /// offline rescue, crash timeline, or manual advice) that deserve the larger
 /// technical-details budget.
 fn is_high_signal_diagnostic(issue: &Issue) -> bool {
@@ -335,6 +337,8 @@ fn is_high_signal_diagnostic(issue: &Issue) -> bool {
         || issue.id.starts_with("power_")
         || issue.id.starts_with("tweak_temp_user_profile")
         || issue.id.starts_with("tweak_bcd_")
+        || issue.id.starts_with("tweak_uac_")
+        || issue.id.starts_with("tweak_pol_")
         || issue.id.starts_with("tweak_secure_boot_")
         || issue.id.starts_with("tweak_hvci_")
         || issue.id.starts_with("tweak_firewall_")
@@ -830,5 +834,100 @@ mod tests {
         assert!(prompt.contains("%USERPROFILE%"), "{prompt}");
         assert!(prompt.contains("<user>"), "{prompt}");
         assert!(prompt.contains("<computer>"), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_redacts_pii_in_oom_storage_reliability_bitlocker_and_uac_pol_findings() {
+        let mut ctx = test_ctx();
+        ctx.identity.domain = "CORPNET".to_string();
+
+        let oom = issue(
+            "crash_oom_virtual_memory",
+            "crash_analysis",
+            "Windows ran low on virtual memory (2 events in 30 days)",
+            Severity::Warning,
+            "Host: WORKSTATION-99 (CORPNET\\AliceDev, S-1-5-21-1234567890-2345678901-3456789012-1001)\nTop process: memoryhog.exe (C:\\Users\\AliceDev\\AppData\\Local\\Temp\\memoryhog.exe, 14.2 GiB)\nOther user: D:\\Users\\BobAdmin\\bin\\tool.exe",
+        )
+        .with_advice_only();
+        let reliability = issue(
+            "storage_reliability_nvme0",
+            "storage",
+            "NVMe SSD wear reached 92% on WORKSTATION-99",
+            Severity::Critical,
+            "Drive: NVMe SSD (owner path C:\\Users\\AliceDev\\notes.txt)\nWear: 92%, Uncorrected read errors: 4, Temp: 74 C (max 76 C)\nHost: WORKSTATION-99",
+        )
+        .with_advice_only();
+        let bitlocker = issue(
+            "storage_bitlocker_c",
+            "storage",
+            "BitLocker protection is suspended on C:",
+            Severity::Warning,
+            "Volume C: fully encrypted (100%), ProtectionStatus=0\nHint: backup saved in C:/Users/AliceDev/Documents/recovery-hint.txt and D:\\Users\\BobAdmin\\key.txt for AliceDev on CORPNET\\WORKSTATION-99",
+        )
+        .with_advice_only();
+        let uac_pol_details = (1..=10)
+            .map(|i| {
+                format!("Policy evidence {i}: C:\\Users\\AliceDev\\pol_{i}.log on WORKSTATION-99")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let uac = issue(
+            "tweak_uac_disabled",
+            "tweaks",
+            "User Account Control (EnableLUA) is disabled",
+            Severity::Critical,
+            &uac_pol_details,
+        );
+        let pol = issue(
+            "tweak_pol_user_corrupt",
+            "tweaks",
+            "Local User Group Policy (Registry.pol) is corrupt",
+            Severity::Warning,
+            "Path: C:\\Windows\\System32\\GroupPolicy\\User\\Registry.pol\nBackup: C:\\Users\\BobAdmin\\backup\\Registry.pol\nSID: S-1-5-21-1234567890-2345678901-3456789012-1002",
+        );
+        let orphaned_av = issue(
+            "tweak_orphaned_av_registration",
+            "tweaks",
+            "1 orphaned third-party antivirus registration(s) in Windows Security",
+            Severity::Warning,
+            "Product: OldGuard AV\nMissing executable(s): C:\\Users\\AliceDev\\AppData\\Local\\OldGuard\\av.exe, D:\\Users\\BobAdmin\\OldGuard\\svc.exe\nHost: WORKSTATION-99",
+        )
+        .with_advice_only();
+
+        let prompt = build_ai_prompt(
+            &AiPromptInput {
+                issues: &[oom, reliability, bitlocker, uac, pol, orphaned_av],
+                health_score: 40,
+                scan_diff: None,
+                not_checked: &[],
+                archived_count: 0,
+            },
+            &ctx,
+        );
+
+        let lower = prompt.to_lowercase();
+        assert!(!lower.contains("alicedev"), "username leaked:\n{prompt}");
+        assert!(!lower.contains("bobadmin"), "other user leaked:\n{prompt}");
+        assert!(
+            !lower.contains("workstation-99"),
+            "computer name leaked:\n{prompt}"
+        );
+        assert!(!lower.contains("corpnet"), "domain leaked:\n{prompt}");
+        assert!(
+            !prompt.contains("S-1-5-21-1234567890"),
+            "SID leaked:\n{prompt}"
+        );
+        assert!(prompt.contains("%USERPROFILE%"), "{prompt}");
+        assert!(prompt.contains("<user>"), "{prompt}");
+        assert!(prompt.contains("<computer>"), "{prompt}");
+        assert!(prompt.contains("<domain>"), "{prompt}");
+        // Non-advice UAC finding keeps the 18-line diagnostic detail budget (line 10 preserved).
+        assert!(prompt.contains("Policy evidence 10:"), "{prompt}");
+        // Header mentions the new diagnostic classes.
+        assert!(prompt.contains("low virtual memory (OOM)"), "{prompt}");
+        assert!(prompt.contains("NVMe/SSD reliability"), "{prompt}");
+        assert!(prompt.contains("BitLocker"), "{prompt}");
+        assert!(prompt.contains("UAC/Registry.pol"), "{prompt}");
+        assert!(prompt.contains("orphaned antivirus"), "{prompt}");
     }
 }
