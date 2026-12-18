@@ -1,0 +1,1 @@
+{"ok":true,"products":[{"display_name":"Windows Defender","instance_guid":"{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}","product_state":397568,"path_to_signed_product_exe":"windowsdefender://","path_to_signed_reporting_exe":"%ProgramFiles%\\Windows Defender\\MsMpeng.exe"}],"namespace_missing":false}
