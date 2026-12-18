@@ -27,10 +27,14 @@ pub mod crash_timeline;
 pub mod offline;
 /// Offline WinRE boot-killer rescue checks and repairs, for [`offline`].
 pub mod offline_rescue;
+/// Low virtual memory (Resource-Exhaustion-Detector Event 2004) diagnostics, for [`crash_analysis`].
+pub(crate) mod oom_events;
 /// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
 pub mod opengl_driver;
 /// Explorer crashing in a program's add-on, for [`crash_analysis`].
 pub mod shell_extensions;
+/// NVMe/SSD reliability counter and BitLocker / Device Encryption checks, for [`storage`].
+pub(crate) mod storage_reliability;
 /// VSS shadow storage diagnostics and opt-in resize repair, for [`storage`].
 pub mod storage_vss;
 /// Vulkan ICD driver manifest checks and orphan cleanup, for [`devices`].

@@ -44,6 +44,16 @@ fn add_healthy_storage_extras(mock: &MockCommandRunner) {
         ),
     );
     mock.add_response(
+        "MSFT_PhysicalDiskToStorageReliabilityCounter",
+        CmdOutput::ok(r#"{"ok":true,"error_code":"","hresult":"","error":"","disks":[]}"#),
+    );
+    mock.add_response(
+        "Win32_EncryptableVolume",
+        CmdOutput::ok(
+            r#"{"ok":true,"supported":false,"error_code":"InvalidNamespace","hresult":"0x8004100e","error":"","volumes":[]}"#,
+        ),
+    );
+    mock.add_response(
         "MSFT_PhysicalDisk",
         CmdOutput::ok("4|17|Samsung SSD 980 PRO 2TB\r\n"),
     );
@@ -1594,7 +1604,10 @@ async fn hdd_only_system_never_checks_or_flags_ssd_trim() {
     mock.add_response("DirtyBitSet", CmdOutput::ok("False\r\n"));
     mock.add_response("Get-PhysicalDisk", CmdOutput::ok(PHYSICAL_DISKS));
     mock.add_response("wevtutil.exe", CmdOutput::ok(""));
-    mock.add_response("MSFT_PhysicalDisk", CmdOutput::ok("3|11|WDC WD20EZRZ\r\n"));
+    mock.add_response(
+        "MediaType, $_.BusType, $_.FriendlyName",
+        CmdOutput::ok("3|11|WDC WD20EZRZ\r\n"),
+    );
     // Even if TRIM were disabled on the host, an HDD-only machine must not query or warn.
     mock.add_response(
         "behavior query DisableDeleteNotify",
