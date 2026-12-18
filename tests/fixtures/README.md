@@ -54,6 +54,9 @@ Unless noted, fixtures were captured on Windows 11 Pro (25H2/26H2, builds `26200
 | `powershell_tcp_setting.bin` | `tcp_tuning::PS_QUERY_SCRIPT` (`Get-NetTCPSetting -SettingName Internet`) | UTF-8 | Numeric + enum name (`3\|Normal`). |
 | `powershell_routes_snapshot.bin` | `routes::ROUTES_QUERY_SCRIPT` (`Get-NetAdapter -IncludeHidden` + `Get-NetIPInterface` + `Get-NetRoute`) | UTF-8 | Real Ethernet `Up` + active Radmin VPN `Up` default routes (`Store` field present); LAN IP scrubbed (`192.168.1.1`). |
 | `powershell_physical_disks.bin` | `Get-PhysicalDisk` (`SerialNumber`, `UniqueId`, `HealthStatus`, ...) | UTF-8 | Serial/UniqueId scrubbed (`0025_3800_0000_0001.`). |
+| `powershell_storage_reliability_constructed.bin` | `storage_reliability::STORAGE_RELIABILITY_SCRIPT` (`MSFT_StorageReliabilityCounter`) | UTF-8 | **Constructed:** JSON shape for NVMe/SSD wear, uncorrected read/write errors, temperature vs. `TemperatureMax`, and per-disk errors; no real worn/failing counter capture existed on the host. |
+| `powershell_bitlocker_status_constructed.bin`, `powershell_bitlocker_unsupported_constructed.bin` | `storage_reliability::BITLOCKER_STATUS_SCRIPT` (`Win32_EncryptableVolume`) | UTF-8 | **Constructed:** encrypted/suspended BitLocker volume status JSON and `InvalidNamespace`/`InvalidClass` unsupported-SKU shape (never queries recovery password secrets). |
+| `powershell_av_products.bin` | `uac_pol::AV_PRODUCTS_SCRIPT` (`SecurityCenter2\AntiVirusProduct`) | UTF-8 | Real JSON capture (Windows Defender only); missing-namespace, active/network/removable/locked, and orphaned 3P variants constructed in tests. |
 | `powershell_special_partitions.bin` | `storage::SPECIAL_PARTITIONS_SCRIPT` (`Win32_Volume`, `MSFT_Disk`, `MSFT_Partition`) | UTF-8 | 2 TB GPT disk (`PartitionStyle` 2): ESP, MSR, `C:`, 2 GB WinRE. Unelevated (`max_shrink` empty). |
 | `powershell_pnp_signed_drivers.bin` | `driver_store::BOUND_DRIVERS_SCRIPT` (`Win32_PnPSignedDriver`, unelevated) | UTF-8 | 233 bound inbox and OEM PnP driver rows; printer/volume UUIDs and hardware serials/MACs scrubbed. |
 | `powershell_battery_none.bin` | `power_battery::BATTERY_HEALTH_SCRIPT` (`Win32_Battery`) | UTF-8 | Real battery-less Windows 11 desktop JSON (`has_battery: false`). Laptop capacity JSON and elevated `powercfg /requests` remain constructed in tests. |
@@ -89,6 +92,7 @@ Captured via `wevtutil qe <Log> /q:<query> /f:xml /rd:true`; `<Computer>` replac
 | `app_error_1000_unnamed_constructed.xml` | **Constructed:** Classic unnamed-`<Data>` `Application Error` 1000 (15- and 17-element variants). |
 | `whea_constructed.xml` | **Constructed:** `WHEA-Logger` events using exact manifest `EventData` field names (`ApicId`, `MCABank`, `MciStat`, etc.). |
 | `capi2_4107_constructed.xml` | **Constructed:** `Microsoft-Windows-CAPI2` Event 4107 on `Application` channel modeled on the real Windows manifest (`wevtutil gp Microsoft-Windows-CAPI2 /ge:true /gm:true`), because no real CAPI2 4107 events existed on the capture host. |
+| `resource_exhaustion_2004_constructed.xml`, `resource_exhaustion_2004_single_constructed.xml` | **Constructed:** System log `Microsoft-Windows-Resource-Exhaustion-Detector` Event 2004 (`<UserData><MemoryExhaustionInfo>`) modeled on the real Windows manifest (`wevtutil gp`) and documented schema; no Event 2004 records existed on the capture host. |
 
 ## Capturing New Fixtures
 
