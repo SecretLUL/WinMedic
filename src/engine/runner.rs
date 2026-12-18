@@ -268,6 +268,80 @@ impl<'a> RepairTrace<'a> {
     }
 }
 
+/// Selects a subset of registered diagnostic modules by canonical module ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleFilter {
+    /// Run only the listed module IDs (in engine registration order).
+    Only(Vec<String>),
+    /// Run every registered module except the listed module IDs.
+    Skip(Vec<String>),
+}
+
+impl ModuleFilter {
+    /// Parse a comma-separated module ID list, trimming whitespace, ignoring
+    /// empty items, and deduplicating ASCII case-insensitively while
+    /// preserving the caller's spelling and first-seen order.
+    pub fn parse_id_list(raw: &str) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                ids.push(trimmed.to_string());
+            }
+        }
+        ids
+    }
+}
+
+/// Validation failure when resolving a [`ModuleFilter`] against an engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleFilterError {
+    /// The flag was passed, but contained no module IDs after trimming empty items.
+    Empty {
+        flag: &'static str,
+        valid_ids: Vec<&'static str>,
+    },
+    /// One or more module IDs are not registered on the engine.
+    Unknown {
+        unknown_ids: Vec<String>,
+        valid_ids: Vec<&'static str>,
+    },
+    /// `--skip` excluded every registered module, leaving nothing to scan.
+    AllExcluded { valid_ids: Vec<&'static str> },
+}
+
+impl std::fmt::Display for ModuleFilterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty { flag, valid_ids } => write!(
+                f,
+                "{flag} requires at least one module ID. Valid module IDs: {}",
+                valid_ids.join(", ")
+            ),
+            Self::Unknown {
+                unknown_ids,
+                valid_ids,
+            } => write!(
+                f,
+                "Unknown module ID(s): {}. Valid module IDs: {}",
+                unknown_ids.join(", "),
+                valid_ids.join(", ")
+            ),
+            Self::AllExcluded { valid_ids } => write!(
+                f,
+                "--skip excluded all modules; nothing left to run. Valid module IDs: {}",
+                valid_ids.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModuleFilterError {}
+
 pub struct DiagnosticEngine {
     modules: Vec<Arc<dyn DiagnosticModule>>,
     /// Where scans and repairs are recorded. Inert on every constructor for
@@ -356,6 +430,56 @@ impl DiagnosticEngine {
         &self.modules
     }
 
+    /// Resolve `filter` against the modules registered on this engine using
+    /// ASCII case-insensitive ID matching, preserving registration order.
+    pub fn filter_modules(
+        &self,
+        filter: &ModuleFilter,
+    ) -> Result<Vec<Arc<dyn DiagnosticModule>>, ModuleFilterError> {
+        let mut valid_ids: Vec<&'static str> = self.modules.iter().map(|m| m.id()).collect();
+        valid_ids.sort_unstable();
+        valid_ids.dedup();
+
+        let (flag, requested, is_only) = match filter {
+            ModuleFilter::Only(ids) => ("--only", ids.as_slice(), true),
+            ModuleFilter::Skip(ids) => ("--skip", ids.as_slice(), false),
+        };
+
+        if requested.is_empty() {
+            return Err(ModuleFilterError::Empty { flag, valid_ids });
+        }
+
+        let unknown_ids: Vec<String> = requested
+            .iter()
+            .filter(|id| !valid_ids.iter().any(|valid| valid.eq_ignore_ascii_case(id)))
+            .cloned()
+            .collect();
+        if !unknown_ids.is_empty() {
+            return Err(ModuleFilterError::Unknown {
+                unknown_ids,
+                valid_ids,
+            });
+        }
+
+        let selected: Vec<Arc<dyn DiagnosticModule>> = self
+            .modules
+            .iter()
+            .filter(|module| {
+                let matched = requested
+                    .iter()
+                    .any(|id| module.id().eq_ignore_ascii_case(id));
+                if is_only { matched } else { !matched }
+            })
+            .cloned()
+            .collect();
+
+        if selected.is_empty() {
+            return Err(ModuleFilterError::AllExcluded { valid_ids });
+        }
+
+        Ok(selected)
+    }
+
     /// Calculate health score (0-100) based on detected issues
     pub fn calculate_health_score(issues: &[Issue]) -> u8 {
         let mut score: i32 = 100;
@@ -383,8 +507,30 @@ impl DiagnosticEngine {
         event_tx: Sender<ScanEvent>,
         cancel: CancellationToken,
     ) -> Vec<Issue> {
+        self.run_scan_modules(&self.modules, event_tx, cancel).await
+    }
+
+    /// Run a diagnostic scan filtered by [`ModuleFilter`], keeping this
+    /// engine's audit logger, verbose setting, and restore point service.
+    pub async fn run_scan_filtered(
+        &self,
+        filter: &ModuleFilter,
+        event_tx: Sender<ScanEvent>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<Issue>, ModuleFilterError> {
+        let selected = self.filter_modules(filter)?;
+        Ok(self.run_scan_modules(&selected, event_tx, cancel).await)
+    }
+
+    /// Run a diagnostic scan across an explicit slice of modules concurrently.
+    pub async fn run_scan_modules(
+        &self,
+        modules: &[Arc<dyn DiagnosticModule>],
+        event_tx: Sender<ScanEvent>,
+        cancel: CancellationToken,
+    ) -> Vec<Issue> {
         let mut all_issues = Vec::new();
-        let total_modules = self.modules.len();
+        let total_modules = modules.len();
 
         if cancel.is_cancelled() {
             self.finish_cancelled_scan(&event_tx, 0, total_modules)
@@ -411,8 +557,7 @@ impl DiagnosticEngine {
 
         // What a crash log names when a check panics: the check, and the step
         // its progress last named.
-        let running: std::collections::HashMap<String, Running> = self
-            .modules
+        let running: std::collections::HashMap<String, Running> = modules
             .iter()
             .map(|m| {
                 (
@@ -473,7 +618,7 @@ impl DiagnosticEngine {
         let mut set = JoinSet::new();
         // A module that panics leaves no result to name it by, only its task.
         let mut module_of_task = std::collections::HashMap::new();
-        for module in &self.modules {
+        for module in modules {
             let mod_id = module.id().to_string();
             let mod_name = module.name().to_string();
             let module = Arc::clone(module);
@@ -524,7 +669,11 @@ impl DiagnosticEngine {
                     drain_forward_handle(forward_handle, PROGRESS_DRAIN_LIMIT).await;
                     self.audit_logger.log(
                         "SCAN",
-                        "all",
+                        if modules.len() == self.modules.len() {
+                            "all"
+                        } else {
+                            "filtered"
+                        },
                         "System diagnostics",
                         "WARNING",
                         &format!(
@@ -3052,5 +3201,226 @@ mod tests {
         }
         assert!(saw_finished);
         assert_eq!(progress_before_finish, 3);
+    }
+
+    #[test]
+    fn module_filter_parse_id_list_trims_skips_empty_and_dedups_case_insensitively() {
+        assert_eq!(
+            ModuleFilter::parse_id_list(" network , , STORAGE,Network,  tweaks ,"),
+            vec!["network", "STORAGE", "tweaks"]
+        );
+        assert!(ModuleFilter::parse_id_list("").is_empty());
+        assert!(ModuleFilter::parse_id_list("  , , \t ").is_empty());
+    }
+
+    #[test]
+    fn filter_modules_validates_case_insensitively_and_preserves_order() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = DiagnosticEngine::with_modules(vec![
+            Arc::new(RecordingModule::new("storage", log.clone())),
+            Arc::new(RecordingModule::new("network", log.clone())),
+            Arc::new(RecordingModule::new("tweaks", log)),
+        ]);
+
+        let only = engine
+            .filter_modules(&ModuleFilter::Only(vec![
+                "TWEAKS".to_string(),
+                "storage".to_string(),
+            ]))
+            .expect("valid --only filter");
+        assert_eq!(
+            only.iter().map(|m| m.id()).collect::<Vec<_>>(),
+            vec!["storage", "tweaks"],
+            "filtered modules must preserve engine registration order"
+        );
+
+        let skip = engine
+            .filter_modules(&ModuleFilter::Skip(vec!["Network".to_string()]))
+            .expect("valid --skip filter");
+        assert_eq!(
+            skip.iter().map(|m| m.id()).collect::<Vec<_>>(),
+            vec!["storage", "tweaks"]
+        );
+
+        let empty_only = engine
+            .filter_modules(&ModuleFilter::Only(Vec::new()))
+            .err()
+            .expect("empty --only must fail");
+        assert_eq!(
+            empty_only.to_string(),
+            "--only requires at least one module ID. Valid module IDs: network, storage, tweaks"
+        );
+
+        let empty_skip = engine
+            .filter_modules(&ModuleFilter::Skip(Vec::new()))
+            .err()
+            .expect("empty --skip must fail");
+        assert_eq!(
+            empty_skip.to_string(),
+            "--skip requires at least one module ID. Valid module IDs: network, storage, tweaks"
+        );
+
+        let unknown = engine
+            .filter_modules(&ModuleFilter::Only(vec![
+                "network".to_string(),
+                "Bogus".to_string(),
+                "missing".to_string(),
+            ]))
+            .err()
+            .expect("unknown IDs must fail");
+        assert_eq!(
+            unknown.to_string(),
+            "Unknown module ID(s): Bogus, missing. Valid module IDs: network, storage, tweaks"
+        );
+
+        let all_excluded = engine
+            .filter_modules(&ModuleFilter::Skip(vec![
+                "storage".to_string(),
+                "network".to_string(),
+                "tweaks".to_string(),
+            ]))
+            .err()
+            .expect("excluding every module must fail");
+        assert_eq!(
+            all_excluded.to_string(),
+            "--skip excluded all modules; nothing left to run. Valid module IDs: network, storage, tweaks"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_scan_filtered_runs_only_selected_modules_and_preserves_audit_and_cancel_target() {
+        let dir = crate::utils::test_tmp::TempDir::new("runner_filtered_scan");
+        let logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engine = DiagnosticEngine::with_modules(vec![
+            Arc::new(RecordingModule::new("storage", log.clone())),
+            Arc::new(RecordingModule::new("network", log.clone())),
+            Arc::new(RecordingModule::new("tweaks", log.clone())),
+        ])
+        .with_audit_log(logger.clone());
+        engine.verbose_logging = true;
+
+        // Invalid filter returns error without starting any module.
+        let (bad_tx, mut bad_rx) = channel::<ScanEvent>(16);
+        let err = engine
+            .run_scan_filtered(
+                &ModuleFilter::Only(vec!["no_such_module".to_string()]),
+                bad_tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("unknown module must be rejected");
+        assert!(err.to_string().contains("no_such_module"));
+        assert!(bad_rx.try_recv().is_err());
+
+        // Valid filter runs only selected modules and preserves audit/verbose settings.
+        let (tx, mut rx) = channel::<ScanEvent>(64);
+        let issues = engine
+            .run_scan_filtered(
+                &ModuleFilter::Skip(vec!["tweaks".to_string()]),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("valid filtered scan");
+        assert!(issues.is_empty());
+
+        let mut started = Vec::new();
+        let mut saw_verbose = false;
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                ScanEvent::ModuleStarted(id) => started.push(id),
+                ScanEvent::ModuleProgressUpdate(p) if p.module_id == "engine" => {
+                    saw_verbose = p
+                        .log_message
+                        .as_deref()
+                        .is_some_and(|line| line.contains("2 modules in parallel"));
+                }
+                _ => {}
+            }
+        }
+        started.sort_unstable();
+        assert_eq!(started, vec!["network", "storage"]);
+        assert!(saw_verbose, "verbose_logging must remain active");
+
+        let scanned_ids: Vec<String> = {
+            let mut ids: Vec<String> = logger
+                .get_history()
+                .into_iter()
+                .filter(|e| e.action_type == "SCAN")
+                .map(|e| e.module_id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(scanned_ids, vec!["network", "storage"]);
+
+        // Filtered scan cancelled mid-flight records "filtered" (not "all").
+        struct SlowModule;
+        #[async_trait::async_trait]
+        impl DiagnosticModule for SlowModule {
+            fn id(&self) -> &'static str {
+                "slow"
+            }
+            fn name(&self) -> &'static str {
+                "Slow"
+            }
+            fn description(&self) -> &'static str {
+                ""
+            }
+            fn icon(&self) -> &'static str {
+                ""
+            }
+            async fn scan(
+                &self,
+                _progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(Vec::new())
+            }
+            async fn fix(
+                &self,
+                _issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let cancel_dir = crate::utils::test_tmp::TempDir::new("runner_filtered_cancel");
+        let cancel_logger = AuditLogger::with_dir_and_size(cancel_dir.join("logs"), 1024 * 1024);
+        let cancel_engine = DiagnosticEngine::with_modules(vec![
+            Arc::new(SlowModule),
+            Arc::new(RecordingModule::new("other", log)),
+        ])
+        .with_audit_log(cancel_logger.clone());
+        let cancel = CancellationToken::new();
+        let cancel_tx = cancel.clone();
+        let (c_tx, mut c_rx) = channel::<ScanEvent>(32);
+        let scan_task = tokio::spawn(async move {
+            cancel_engine
+                .run_scan_filtered(
+                    &ModuleFilter::Only(vec!["slow".to_string()]),
+                    c_tx,
+                    cancel_tx,
+                )
+                .await
+        });
+        while let Some(evt) = c_rx.recv().await {
+            if matches!(evt, ScanEvent::ModuleStarted(ref id) if id == "slow") {
+                cancel.cancel();
+                break;
+            }
+        }
+        let _ = scan_task.await.unwrap().unwrap();
+        assert!(
+            cancel_logger
+                .get_history()
+                .iter()
+                .any(|e| e.action_type == "SCAN" && e.module_id == "filtered"),
+            "cancelled filtered scan should log module_id 'filtered': {:?}",
+            cancel_logger.get_history()
+        );
     }
 }
