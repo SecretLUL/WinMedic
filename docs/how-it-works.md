@@ -628,8 +628,26 @@ winmedic.exe --auto-fix --output final_report.html
 # List each repair a run would make, with its description and steps, without executing them
 winmedic.exe --dry-run
 
-# Output diagnostic findings as structured JSON for automation
-winmedic.exe --json
+# Output diagnostic findings as structured JSON for automation (add --redact to scrub identity tokens)
+winmedic.exe --json --redact
+
+# Read-only inspection commands (no rescan, no elevation required if files are readable)
+winmedic.exe --status --json --redact
+winmedic.exe --show net_dns --json --redact
+winmedic.exe --list-modules --json
+winmedic.exe --history --last 20 --json --redact
+
+# Preview or execute targeted repairs (comma-separated and/or repeated --fix)
+winmedic.exe --dry-run --fix net_dns,storage_trim --json
+winmedic.exe --fix net_dns --fix storage_trim --verify --json
+winmedic.exe --fix high_risk_id --allow-high-risk --no-vss --verify --json
+
+# Inspect anchored registry backups / VSS restore points, verify or run rollback, manage archives
+winmedic.exe --backups --json --redact
+winmedic.exe --dry-run --rollback reg_20261219_010000.reg --json
+winmedic.exe --rollback reg_20261219_010000.reg --json
+winmedic.exe --archive some_issue_id --json
+winmedic.exe --unarchive some_issue_id --json
 
 # Run fixes without creating a VSS restore point (e.g. for speed in VM testing).
 # Without it, a run stops before the first repair when Windows creates none.
@@ -657,6 +675,24 @@ winmedic.exe --uninstall --purge
 ```
 
 Findings archived in the window stay out here as well: the health score, the exit code, the console report, `--json` and `--auto-fix` count only the others. The HTML and Markdown reports say how many they leave out.
+
+### Agent Inspection, Targeted Repair & Safety Commands
+
+- **Read-only inspection** (`--status`, `--show <ISSUE_ID>`, `--list-modules`, `--history [--last N]`): runs without Administrator rights (subject to `%ProgramData%\WinMedic` ACLs), never rescans or mutates Windows, and emits valid JSON on stdout when `--json` is passed (including structured errors).
+  - `--status` summarizes `last_scan.json`, reboot-pending state, module statuses, unchecked notes, and scan diff.
+  - `--show <ISSUE_ID>` returns full untruncated fields for an active or archived finding (exit `8` for invalid or unknown IDs).
+  - `--list-modules` lists all registered diagnostic modules with IDs, names, and descriptions (always succeeds even unelevated).
+  - `--history [--last N]` tail-reads `%ProgramData%\WinMedic\logs\history.jsonl` chronologically (oldest first, default `20`; missing file returns exit `0` with `history_found: false`).
+- **Targeted repair** (`--fix <ISSUE_IDS>`): accepts comma-separated and/or repeated `--fix` flags, scans live engine state (never trusting cached `last_scan.json`), and runs selected fixes in WinMedic's 6-phase repair pipeline without overwriting `last_scan.json` or `last_scan_snapshot.json`.
+  - Fails closed (exit `8`, all-or-nothing before VSS or any repair) on invalid/empty/unknown IDs, `advice_only`, already-fixed, reboot-pending, or `RiskScore::High` findings without `--allow-high-risk`.
+  - `--dry-run --fix <ids>` previews steps, phase, risk, reboot requirement, `requires_allow_high_risk`, referenced registry keys, and backup targets without mutating anything.
+  - `--verify` re-scans only affected module(s) after live repairs (exit `3` if unresolved, exit `7` if a verify module fails to re-scan). `--no-vss` skips restore-point creation for either `--auto-fix` or `--fix`.
+- **Backups, rollback & archive** (`--backups`, `--rollback <BACKUP_ID>`, `--archive <ISSUE_ID>`, `--unarchive <ISSUE_ID>`): require Administrator rights (exit `4`).
+  - `--backups` lists HKLM-anchored `.reg` backups with handle-pinned SHA-256 and key-scope verification plus Windows VSS restore points.
+  - `--rollback <BACKUP_ID>` validates the backup ID, anchor ACL, SHA-256 digest, and `.reg` key scope before re-entering `RegBackupManager::restore_key_with` (`--dry-run` verifies without importing).
+  - `--archive <ISSUE_ID>` / `--unarchive <ISSUE_ID>` idempotently update `archived_findings` in `%ProgramData%\WinMedic\config.json` and refuse to overwrite a corrupt config file.
+- **Privacy redaction (`--redact`)**: scrubs usernames, computer names, domain names, user profile paths, SIDs, and URL query secrets using `Identity::scrub_for_sharing` across inspection, `--fix`, backup/rollback/archive, and `--scan`/`--auto-fix`/`--dry-run`/`--offline` output (JSON string values are scrubbed without altering object keys or schema field names).
+- **Flag rules**: `--helper`, `--uninstall`, and `--purge` remain standalone (`--purge` requires `--uninstall`). Inspection, `--fix`, `--backups`, `--rollback`, `--archive`, and `--unarchive` are mutually exclusive with each other and with `--scan`, `--auto-fix`, `--only`, `--skip`, `--offline`, `--output`, and `--output-ai`. `--dry-run` works only with scan/auto-fix/offline previews, `--fix`, or `--rollback`. `--no-vss` requires `--auto-fix` or `--fix` (conflicts with `--dry-run`). `--allow-high-risk` and `--verify` require `--fix` (conflict with `--dry-run`). `--last` requires `--history`.
 
 ### Module Filtering (`--only` / `--skip`)
 
@@ -687,15 +723,15 @@ Headless runs report their outcome through `%ERRORLEVEL%`, so scripts and monito
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | No open issues above informational level |
+| `0` | No open issues above informational level (or command succeeded) |
 | `1` | Open warnings |
 | `2` | Open critical issues |
-| `3` | At least one repair failed |
+| `3` | At least one repair, verification, or rollback failed |
 | `4` | Started without Administrator privileges |
-| `5` | Internal WinMedic error, or the report asked for with `--output` could not be written |
+| `5` | Internal WinMedic error, unreadable state/config, or the report asked for with `--output` could not be written |
 | `6` | Run aborted with `Ctrl+C`; findings are incomplete |
 | `7` | At least one check could not run, so the findings are incomplete |
-| `8` | The command line was not understood (a mistyped option); nothing was run |
+| `8` | The command line was not understood (a mistyped or conflicting option) or a targeted action was refused; nothing was changed |
 
 `2` and `3` can also come with an incomplete scan; without `--json`, the console names each failed module as `[X] Module ... failed`.
 
