@@ -956,16 +956,184 @@ pub fn is_ps_single_quote(c: char) -> bool {
 /// How many syntax errors PowerShell's parser finds in `script`, which it
 /// only parses, never runs. For the tests of scripts that change the
 /// machine and so cannot be run by a test.
+///
+/// Reuses one windowless background `powershell.exe` worker across all test
+/// calls so parsing dozens of scripts pays the .NET / PowerShell startup cost
+/// once instead of on every assertion.
 #[cfg(test)]
 pub(crate) async fn powershell_parse_errors(script: &str) -> usize {
-    let check = format!(
-        "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseInput({}, [ref]$null, [ref]$errors); $errors.Count",
-        ps_single_quoted(script)
-    );
-    let out = run_powershell(&check, Duration::from_secs(60))
+    let encoded = base64_encode(script.as_bytes());
+    tokio::task::spawn_blocking(move || ps_parser::parse_errors(&encoded))
         .await
-        .expect("PowerShell starts");
-    out.stdout.trim().parse().expect("a count")
+        .expect("PowerShell parser worker task")
+}
+
+#[cfg(test)]
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod ps_parser {
+    use super::{Job, powershell_module_path, system_program};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    const WORKER_SCRIPT: &str = concat!(
+        "[Console]::InputEncoding = [System.Text.Encoding]::ASCII; ",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::ASCII; ",
+        "while ($null -ne ($line = [Console]::In.ReadLine())) { ",
+        "$script = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($line)); ",
+        "$errors = $null; ",
+        "[void][System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$null, [ref]$errors); ",
+        "[Console]::Out.WriteLine($errors.Count); ",
+        "[Console]::Out.Flush() ",
+        "}"
+    );
+
+    struct Worker {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+        _job: Option<Job>,
+    }
+
+    impl Worker {
+        fn spawn() -> Result<Self, String> {
+            let path = system_program("powershell")?;
+            let mut cmd = Command::new(&path);
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", WORKER_SCRIPT]);
+            if let Some(modules) = powershell_module_path(&path) {
+                cmd.env("PSModulePath", modules);
+            }
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+
+            let job = Job::new().ok();
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let suspended = if job.is_some() {
+                    crate::utils::job::CREATE_SUSPENDED
+                } else {
+                    0
+                };
+                cmd.creation_flags(CREATE_NO_WINDOW | suspended);
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("PowerShell parser worker failed to start: {e}"))?;
+
+            #[cfg(windows)]
+            let job = {
+                use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+                match job {
+                    Some(job) => {
+                        // SAFETY: `child` is alive and owns this process handle.
+                        let process = unsafe { BorrowedHandle::borrow_raw(child.as_raw_handle()) };
+                        match job.adopt(process) {
+                            Ok(adopted) => adopted.then_some(job),
+                            Err(e) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err(format!(
+                                    "PowerShell parser worker could not join job: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            };
+
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "PowerShell parser worker stdin unavailable".to_string())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "PowerShell parser worker stdout unavailable".to_string())?;
+
+            Ok(Self {
+                child,
+                stdin,
+                stdout: BufReader::new(stdout),
+                _job: job,
+            })
+        }
+
+        fn query(&mut self, encoded_script: &str) -> Result<usize, String> {
+            writeln!(self.stdin, "{encoded_script}")
+                .and_then(|()| self.stdin.flush())
+                .map_err(|e| format!("Failed writing to PowerShell parser worker: {e}"))?;
+
+            let mut line = String::new();
+            let read = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| format!("Failed reading from PowerShell parser worker: {e}"))?;
+            if read == 0 {
+                return Err("PowerShell parser worker closed stdout unexpectedly".to_string());
+            }
+            line.trim()
+                .parse::<usize>()
+                .map_err(|e| format!("Unexpected PowerShell parser count {line:?}: {e}"))
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    static WORKER: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
+
+    pub(super) fn parse_errors(encoded_script: &str) -> usize {
+        let slot = WORKER.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = Some(Worker::spawn().expect("PowerShell parser worker starts"));
+            }
+            match guard.as_mut().unwrap().query(encoded_script) {
+                Ok(count) => return count,
+                Err(err) if attempt == 0 => {
+                    // Respawn once if the worker died mid-suite.
+                    *guard = None;
+                    let _ = err;
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+        unreachable!()
+    }
 }
 
 #[cfg(test)]
@@ -975,8 +1143,19 @@ mod tests {
 
     #[tokio::test]
     async fn the_parse_check_finds_a_broken_script() {
-        assert_eq!(powershell_parse_errors("Get-Date; '{0}' -f 1").await, 0);
-        assert!(powershell_parse_errors("foreach ($x in @(1) { $x").await > 0);
+        for (case, script, expect_ok) in [
+            ("simple", "Get-Date; '{0}' -f 1", true),
+            ("empty", "", true),
+            (
+                "multiline_utf8",
+                "$a = 'Bob\u{2019}\u{2019}s'\r\nGet-Date",
+                true,
+            ),
+            ("broken", "foreach ($x in @(1) { $x", false),
+        ] {
+            let errors = powershell_parse_errors(script).await;
+            assert_eq!(errors == 0, expect_ok, "case={case} errors={errors}");
+        }
     }
 
     #[tokio::test]

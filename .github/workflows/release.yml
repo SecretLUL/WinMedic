@@ -251,7 +251,9 @@ jobs:
           if ($LASTEXITCODE) { throw "Could not read the CI jobs of run $($latest.id) on $tested." }
           $jobs = @((($jobsRaw | ConvertFrom-Json).jobs))
           $requiredJobs = @(
-            'Lints & Test Suite'
+            'Format'
+            'Clippy'
+            'Test Suite'
             'Smoke-test a real scan'
             'Minimum Supported Rust Version'
             'Dependency Audit'

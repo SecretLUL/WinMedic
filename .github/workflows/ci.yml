@@ -32,10 +32,11 @@ env:
   CARGO_TERM_COLOR: always
   # Full debug info makes target/ about a gigabyte of PDBs on Windows, which
   # every run links, restores and saves. File and line numbers are all a
-  # failing test's backtrace needs. The test profile inherits this one.
+  # failing test's backtrace needs. Third-party crates drop debug info entirely
+  # via `[profile.dev.package."*"]` in Cargo.toml.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-# Least privilege by default; the audit job widens this for itself.
+# Least privilege by default; the labels job widens this for itself.
 permissions:
   contents: read
 
@@ -55,6 +56,7 @@ jobs:
     name: Skip-CI Label
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: read
     outputs:
@@ -92,44 +94,116 @@ jobs:
   # `!cancelled()` lets them run when the job above failed: without a status
   # function a job is skipped as soon as one it needs did not succeed, and a
   # skipped job would then pass for code nothing had built.
-  #
-  # rustfmt, clippy and the test suite share one runner. They do not share a
-  # compile — clippy caches under its own driver — but they do share the
-  # checkout, the toolchain install and the cache round trip, which is the
-  # fixed cost that made a separate `check` job wasteful. The real scan below
-  # is the exception: it waits on Windows, not on the compiler.
-  test:
-    name: Lints & Test Suite
-    runs-on: windows-latest
+
+  # Cheapest gate on Linux with no cache: misformatted PRs fail in ~10s instead
+  # of waiting for a Windows runner and gigabyte cache restore.
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
 
-      # Saved from main only. A pull request restores main's cache, but
-      # uploading its own took over two minutes per run, and those
-      # gigabyte-sized per-PR entries pushed main's out of the 10 GB quota -
-      # after which main itself rebuilt clippy from scratch.
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Cheapest gate first: no build required, so a misformatted PR fails in
-      # seconds instead of after a full compile.
       - name: Check Formatting (rustfmt)
         run: cargo fmt -- --check
 
+  # Clippy and the test suite run in parallel on separate Windows runners. They
+  # do not share a compile (clippy uses its own driver), so running them side by
+  # side cuts ~1.5-2 minutes off the PR wall-clock critical path and keeps each
+  # job's cache smaller.
+  clippy:
+    name: Clippy
+    runs-on: windows-latest
+    needs: labels
+    if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      # Ephemeral runner: skip Defender real-time scanning on cache extraction
+      # and build outputs (never done in `smoke`, which inspects Defender).
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:TEMP) | Where-Object { $_ }
+          Add-MpPreference -ExclusionPath $paths
+
+      # Saved from main only. A pull request restores main's cache, avoiding
+      # per-PR cache bloat that would evict main's entries under the 10 GB quota.
+      - name: Rust Cache
+        id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Swatinem/rust-cache prunes sparse-index metadata (including config.json)
+      # during post-step cleanup, forcing Cargo to revalidate crates.io for ~21s
+      # on every run. Cache the intact sparse index separately (saved before
+      # rust-cache's post step runs in LIFO order) so exact hits stay offline.
+      - name: Cargo Index Cache
+        id: cargo-index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CARGO_HOME }}/registry/index
+          key: cargo-index-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+
       - name: Lint (clippy)
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && steps.cargo-index.outputs.cache-hit == 'true' }}
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  test:
+    name: Test Suite
+    runs-on: windows-latest
+    needs: labels
+    if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:TEMP) | Where-Object { $_ }
+          Add-MpPreference -ExclusionPath $paths
+
+      - name: Rust Cache
+        id: rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cargo Index Cache
+        id: cargo-index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CARGO_HOME }}/registry/index
+          key: cargo-index-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+
+      # `--lib --tests` runs all unit and integration tests (including the
+      # UAC manifest check on winmedic.exe) without paying ~9s of rustdoc
+      # compilation for a single doc example already covered by unit tests.
       - name: Run Tests
-        run: cargo test --locked --verbose
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && steps.cargo-index.outputs.cache-hit == 'true' }}
+        run: cargo test --locked --lib --tests
 
   # The tests feed the modules captured tool output. This feeds them the
   # runner's own Windows: a real scan, read-only — nothing is repaired — that
@@ -146,6 +220,10 @@ jobs:
     runs-on: windows-latest
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
+    timeout-minutes: 20
+    env:
+      # No PDB needed for the disposable smoke binary; panics still print file:line.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -153,11 +231,22 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Rust Cache
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Cargo Index Cache
+        id: cargo-index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CARGO_HOME }}/registry/index
+          key: cargo-index-${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+
       - name: Build
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && steps.cargo-index.outputs.cache-hit == 'true' }}
         run: cargo build --locked
 
       # Verbose logging stamps when each module starts and finishes. The
@@ -202,6 +291,7 @@ jobs:
     runs-on: windows-latest
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -225,16 +315,33 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
 
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:TEMP) | Where-Object { $_ }
+          Add-MpPreference -ExclusionPath $paths
+
       - name: Rust Cache
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: msrv-${{ steps.msrv.outputs.version }}
+          cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cargo Index Cache
+        id: cargo-index
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.CARGO_HOME }}/registry/index
+          key: cargo-index-${{ runner.os }}-msrv-${{ steps.msrv.outputs.version }}-${{ hashFiles('Cargo.lock') }}
 
       # Runs on every change, not only when the manifest moves: the MSRV breaks
       # just as easily by using a newer language feature in ordinary source as
       # by bumping a dependency, and catching that is the entire point.
       - name: Check Against MSRV
+        env:
+          CARGO_NET_OFFLINE: ${{ steps.rust-cache.outputs.cache-hit == 'true' && steps.cargo-index.outputs.cache-hit == 'true' }}
         run: cargo check --locked --all-targets
 
   # Reads Cargo.lock rather than compiling, so it needs neither Windows nor a
@@ -244,6 +351,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: labels
     if: ${{ !cancelled() && needs.labels.outputs.skip != 'true' }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
