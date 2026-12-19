@@ -316,7 +316,7 @@ export component HomeView inherits Rectangle {
                     if root.state.stage == 3 : FluentButton {
                         text: root.state.ai-copied ? "Copied for AI" : "Copy for AI";
                         shortcut: root.state.ai-copied ? "" : "P";
-                        variant: root.state.ai-copied ? "success" : "secondary";
+                        variant: root.state.ai-copied ? "success" : "ai";
                         enabled: !root.state.is-busy;
                         accessible-label-override: root.state.ai-copied
                             ? "Diagnostic summary copied for AI"

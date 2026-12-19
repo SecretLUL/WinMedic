@@ -1,13 +1,13 @@
 import { Theme } from "../theme.slint";
 
 // Reusable Windows 11 Fluent button supporting primary, secondary, subtle,
-// danger, and link appearances with optional keyboard shortcut cap, full
-// keyboard focusability (Tab + Enter/Space), crisp 2px accent focus ring, and
-// modal focus-trap awareness.
+// danger, link, success, and ai appearances with optional keyboard shortcut
+// cap, full keyboard focusability (Tab + Enter/Space), crisp 2px accent focus
+// ring, and modal focus-trap awareness.
 export component FluentButton inherits Rectangle {
     in property <string> text;
     in property <string> shortcut: "";
-    // "secondary" | "primary" | "subtle" | "danger" | "link" | "success"
+    // "secondary" | "primary" | "subtle" | "danger" | "link" | "success" | "ai"
     in property <string> variant: "secondary";
     in property <bool> enabled: true;
     in property <bool> large: false;
@@ -26,15 +26,18 @@ export component FluentButton inherits Rectangle {
     private property <bool> is-subtle: root.variant == "subtle";
     private property <bool> is-link: root.variant == "link";
     private property <bool> is-success: root.variant == "success";
+    private property <bool> is-ai: root.variant == "ai";
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
+    private property <bool> show-focus-ring: focus.has-focus && root.interactive;
+    private property <length> ai-border-width: root.show-focus-ring ? 2px : (root.large ? 2px : 1.5px);
 
     min-height: root.is-link ? 24px : (root.large ? 40px : 32px);
     min-width: root.is-link ? 0px : (root.large ? 120px : 72px);
     border-radius: root.large ? Theme.radius-lg : Theme.radius-md;
-    border-width: focus.has-focus && root.interactive
+    border-width: root.show-focus-ring
         ? 2px
-        : ((root.is-primary || root.is-danger || root.is-subtle || root.is-link) ? 0px : 1px);
-    border-color: focus.has-focus && root.interactive
+        : ((root.is-primary || root.is-danger || root.is-subtle || root.is-link || root.is-ai) ? 0px : 1px);
+    border-color: root.show-focus-ring
         ? Theme.accent
         : (root.is-success
             ? Theme.success-border
@@ -44,6 +47,8 @@ export component FluentButton inherits Rectangle {
     background: {
         if (root.is-link) {
             Colors.transparent
+        } else if (root.is-ai) {
+            root.show-focus-ring ? Theme.accent : Colors.transparent
         } else if (root.is-primary) {
             touch.pressed && root.interactive ? Theme.accent : (touch.has-hover && root.interactive ? Theme.accent-hover : Theme.accent)
         } else if (root.is-danger) {
@@ -59,6 +64,53 @@ export component FluentButton inherits Rectangle {
 
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
+
+    // Static Aurora/RGB border for the "ai" variant (0% idle CPU and
+    // deterministic rendering at rest and under Theme.reduced-motion).
+    if root.is-ai && !root.show-focus-ring : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(
+            135deg,
+            Theme.ai-aurora-1 0%,
+            Theme.ai-aurora-2 34%,
+            Theme.ai-aurora-3 68%,
+            Theme.ai-aurora-4 100%
+        );
+    }
+
+    // Animated rotating Aurora/RGB border mounted strictly while hovered,
+    // interactive, unfocused, and animations are enabled so idle CPU is 0%.
+    if root.is-ai && !root.show-focus-ring && touch.has-hover && root.interactive && !Theme.reduced-motion : Rectangle {
+        private property <float> phase: Math.mod(animation-tick() / 1ms, 3200) / 3200.0;
+
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: @linear-gradient(
+            135deg + self.phase * 360deg,
+            Theme.ai-aurora-1 0%,
+            Theme.ai-aurora-2 34%,
+            Theme.ai-aurora-3 68%,
+            Theme.ai-aurora-4 100%
+        );
+    }
+
+    // Inner button surface for the "ai" variant preserving standard card/hover
+    // fill and full WCAG text & shortcut-cap contrast.
+    if root.is-ai : Rectangle {
+        x: root.ai-border-width;
+        y: root.ai-border-width;
+        width: Math.max(0px, parent.width - root.ai-border-width * 2);
+        height: Math.max(0px, parent.height - root.ai-border-width * 2);
+        border-radius: Math.max(0px, parent.border-radius - root.ai-border-width);
+        background: touch.pressed && root.interactive
+            ? Theme.subtle
+            : (touch.has-hover && root.interactive ? Theme.hover : Theme.card);
+
+        animate background { duration: Theme.anim-fast; }
+    }
 
     focus := FocusScope {
         enabled: root.interactive;
