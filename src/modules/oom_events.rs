@@ -275,7 +275,7 @@ fn parse_top_processes(process_info: &str) -> Vec<OomProcess> {
     }
 
     // Sort descending by commit charge; Rust's sort preserves original order on ties.
-    processes.sort_by(|a, b| b.commit_bytes.cmp(&a.commit_bytes));
+    processes.sort_by_key(|a| std::cmp::Reverse(a.commit_bytes));
     processes.truncate(TOP_PROCESSES);
     processes
 }
@@ -363,7 +363,7 @@ pub(crate) fn oom_finding(module_id: &str, events: &[OomEvent]) -> Option<Issue>
 
     // Order newest first so the detailed block always covers the latest event.
     let mut ordered: Vec<&OomEvent> = events.iter().collect();
-    ordered.sort_by(|a, b| b.logged.cmp(&a.logged));
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.logged));
 
     let count = ordered.len();
     let count_label = if count >= OOM_EVENT_LIMIT {
