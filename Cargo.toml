@@ -93,6 +93,12 @@ winresource = "0.1"
 # test links stay fast and avoid huge Windows PDBs.
 debug = "line-tables-only"
 
+[profile.dev.package."*"]
+# Third-party dependencies do not need debug info for WinMedic test backtraces.
+# Stripping it shrinks dev/test .rlibs, Windows PDBs, and CI caches while
+# keeping file and line numbers in WinMedic's own code.
+debug = false
+
 [profile.release]
 opt-level = 3
 # Thin LTO links in parallel across cores (roughly halving release build time
