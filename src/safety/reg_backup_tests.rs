@@ -462,22 +462,28 @@ async fn a_folder_others_can_change_is_not_written_into() {
     assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(), 0);
 }
 
+#[cfg(windows)]
+fn create_junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let made = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
 #[tokio::test]
 async fn a_backup_folder_that_is_a_link_is_not_used() {
-    use std::os::windows::process::CommandExt;
-
     let dir = TempDir::new("junction");
     let target = dir.path.join("target");
     std::fs::create_dir(&target).unwrap();
     let link = dir.path.join("backups");
-    let made = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-        .args(["/c", "mklink", "/J"])
-        .arg(&link)
-        .arg(&target)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    create_junction(&link, &target);
 
     let mgr = RegBackupManager::with_dir(link.clone());
     let runner = reg(POWER_EXPORT);
@@ -978,5 +984,161 @@ async fn export_and_import_propagate_non_zero_exit_failures() {
     assert!(
         import_err.contains("Registry import failed"),
         "{import_err}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn parent_junction_is_rejected_before_creating_or_writing_backups() {
+    let dir = TempDir::new("parent_junction");
+    let victim = dir.path.join("victim");
+    std::fs::create_dir(&victim).unwrap();
+    let junction = dir.path.join("WinMedic");
+    create_junction(&junction, &victim);
+
+    let backup_dir = junction.join("backups");
+    let mgr = RegBackupManager::with_dir(backup_dir);
+    let runner = MockCommandRunner::new();
+    runner.add_response("reg.exe export", CmdOutput::ok(""));
+
+    let err = mgr
+        .export_key_with(&runner, r"HKLM\SOFTWARE\WinMedicTest", "test")
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("is a link") || err.contains("link or junction"),
+        "{err}"
+    );
+    assert!(runner.executed().is_empty());
+    assert!(
+        !victim.join("backups").exists(),
+        "parent junction traversal must never create child dirs inside victim"
+    );
+    assert!(mgr.save_copy("hosts.bak", b"data").is_err());
+
+    // Even if `backups` already existed inside `victim`, open_folder_to_write
+    // must still reject it via parent reparse check + GetFinalPathNameByHandleW.
+    std::fs::create_dir(victim.join("backups")).unwrap();
+    let err_existing = mgr.save_copy("hosts.bak", b"data").unwrap_err();
+    assert!(
+        err_existing.contains("is a link") || err_existing.contains("link or junction"),
+        "{err_existing}"
+    );
+    assert_eq!(
+        std::fs::read_dir(victim.join("backups")).unwrap().count(),
+        0
+    );
+
+    let _ = std::fs::remove_dir(&junction);
+}
+
+#[cfg(windows)]
+#[test]
+fn winreg_reads_and_exports_non_oem_unicode_value_names_losslessly() {
+    let dir = TempDir::new("unicode_val");
+    let root = RegKey::load_app_key(dir.path.join("unicode.dat"), false).unwrap();
+    let (key, _) = root.create_subkey("Drivers").unwrap();
+
+    let unicode_name = "C:\\Users\\\u{0141}ukasz\\\u{041a}\u{0438}\u{0440}\u{0438}\u{043b}\u{043b}\u{0438}\u{0446}\u{0430}\\\u{65e5}\u{672c}\u{8a9e}\\icd.json";
+    key.set_value(unicode_name, &0u32).unwrap();
+
+    let read = read_value_from_regkey(&key, unicode_name)
+        .unwrap()
+        .expect("Unicode value must be read losslessly");
+    assert_eq!(read.name, unicode_name);
+    assert_eq!(read.kind, "REG_DWORD");
+    assert_eq!(read.number(), Some(0));
+
+    let vulkan_key = r"HKLM\SOFTWARE\Khronos\Vulkan\Drivers";
+    let bytes = dword_export(vulkan_key, &read).unwrap();
+    assert_eq!(check_contents(&bytes, vulkan_key), Ok(()));
+    let exported = reg_export_text(&bytes).unwrap();
+    let escaped_name = reg_quoted(unicode_name);
+    assert!(
+        exported.contains(&format!("{escaped_name}=dword:00000000")),
+        "{exported}"
+    );
+
+    // cut_value must also match Unicode value names cleanly in UTF-16 exports.
+    let cut = cut_value(&bytes, vulkan_key, unicode_name).unwrap();
+    assert_eq!(reg_export_text(&cut).unwrap(), exported);
+
+    // Missing value returns Ok(None).
+    assert_eq!(read_value_from_regkey(&key, "NoSuchValue").unwrap(), None);
+
+    // Unicode case-folding that changes UTF-8 byte length (`İ` -> `i\u{307}`).
+    let turkish_export = reg_export_bytes(
+        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Test]\r\n\"\u{0130}cd\"=\"ok\"\r\n\r\n",
+    );
+    let cut_turkish = cut_value(&turkish_export, r"HKLM\SOFTWARE\Test", "i\u{0307}cd").unwrap();
+    assert!(
+        reg_export_text(&cut_turkish)
+            .unwrap()
+            .contains("\"\u{0130}cd\"=\"ok\"")
+    );
+
+    drop((key, root));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn checked_open_folder_rejects_user_owned_parent_before_creating_backups() {
+    let dir = TempDir::new("user_owned_parent");
+    let parent = dir.path.join("WinMedic");
+    std::fs::create_dir(&parent).unwrap();
+    let backups = parent.join("backups");
+
+    let mgr = RegBackupManager::checked_at(backups.clone());
+    let runner = MockCommandRunner::new();
+    runner.add_response("reg.exe export", CmdOutput::ok(""));
+
+    let err = mgr
+        .export_key_with(&runner, r"HKLM\SOFTWARE\WinMedicTest", "test")
+        .await
+        .unwrap_err();
+    assert!(err.contains("cannot be used"), "{err}");
+    assert!(err.contains("can change"), "{err}");
+    assert!(
+        !backups.exists(),
+        "backups child directory must NOT be created inside a user-owned WinMedic parent"
+    );
+    assert!(runner.executed().is_empty());
+}
+
+#[tokio::test]
+async fn backup_dword_value_anchors_and_restores_without_reg_export() {
+    let dir = TempDir::new("backup_dword_value");
+    let mgr = RegBackupManager::with_dir(dir.path.join("backups"));
+    let key = r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+
+    let record = mgr
+        .backup_dword_value(
+            key,
+            "DisableRegistryTools",
+            2,
+            "Before removing DisableRegistryTools",
+        )
+        .unwrap();
+    assert_eq!(record.key_path, key);
+    assert_eq!(record.description, "Before removing DisableRegistryTools");
+
+    let bytes = std::fs::read(&record.file_path).unwrap();
+    assert_eq!(&bytes[..2], b"\xFF\xFE");
+    let text = reg_export_text(&bytes).unwrap();
+    assert!(
+        text.contains(r#""DisableRegistryTools"=dword:00000002"#),
+        "{text}"
+    );
+
+    assert_eq!(mgr.list_backups(), std::slice::from_ref(&record));
+
+    let runner = MockCommandRunner::new();
+    runner.add_response("reg.exe import", CmdOutput::ok(""));
+    mgr.restore_key_with(&runner, &record.file_path)
+        .await
+        .unwrap();
+    assert_eq!(
+        runner.executed(),
+        vec![format!("reg.exe import {}", resolved(&record.file_path))]
     );
 }

@@ -11,19 +11,17 @@ use common::{
     TempWorkspace, dism_analyze_clean, sandboxed_cleaner, sandboxed_cleaner_with_workspace,
     sandboxed_engine_14,
 };
-use winmedic::app::{App, ConfirmRequest, TAB_HOME, TAB_SETTINGS};
+use winmedic::app::App;
 use winmedic::engine::exit_code;
 use winmedic::engine::issue::{Issue, RiskScore, Severity};
-use winmedic::engine::reporter::DiagnosticReporter;
 use winmedic::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions, ScanEvent};
 use winmedic::modules::system_cleaner::{CleanerPaths, SystemCleanerModule};
-use winmedic::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress};
-use winmedic::safety::audit::{AuditLogger, MAX_LOG_FILE_BYTES};
-use winmedic::utils::cmd::CmdOutput;
-use winmedic::utils::updater::{UpdateInfo, check_for_update};
+use winmedic::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, Repaired};
+use winmedic::utils::cmd::{CmdOutput, MockCommandRunner};
+use winmedic::utils::updater::check_for_update;
 
 // ============================================================================
-// TIER 3: Cross-Feature Combination Tests
+// TIER 3: Cross-Module Integration Contracts
 // ============================================================================
 
 #[tokio::test]
@@ -65,6 +63,130 @@ async fn test_tier3_scan_cleaner_and_updater_startup_flow() {
     assert!(!issues.is_empty());
     assert!(update.is_some());
     assert_eq!(update.unwrap().latest_version, "v0.2.0");
+}
+
+#[tokio::test]
+async fn test_tier3_engine_full_scan_dry_run_then_real_repair_lifecycle() {
+    let mock = MockCommandRunner::new();
+    mock.add_response(
+        "AnalyzeComponentStore",
+        CmdOutput::ok(
+            "Explorer Reported Size of Component Store : 10.00 GB\n\
+             Number of Reclaimable Packages : 2\n\
+             Component Store Cleanup Recommended : Yes\n",
+        ),
+    );
+    mock.add_response("StartComponentCleanup", CmdOutput::ok("Success"));
+    mock.add_response_after(
+        "StartComponentCleanup",
+        "AnalyzeComponentStore",
+        CmdOutput::ok("Number of Reclaimable Packages : 0\n"),
+    );
+
+    let ws = TempWorkspace::new("tier3_engine_lifecycle");
+    let engine = sandboxed_engine_14(&ws, Arc::new(mock));
+
+    let (tx, mut rx) = channel::<ScanEvent>(100);
+    let cancel = CancellationToken::new();
+    let collector = tokio::spawn(async move {
+        let mut events = Vec::new();
+        while let Some(evt) = rx.recv().await {
+            events.push(evt);
+        }
+        events
+    });
+
+    let mut detected_issues = engine.run_scan(tx, cancel.clone()).await;
+    let events = collector.await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::ModuleStarted(id) if id == "system_cleaner"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ScanEvent::ModuleFinished { module_id, .. } if module_id == "system_cleaner"))
+    );
+    assert!(detected_issues.iter().any(|i| i.id == "sys_clean_winsxs"));
+
+    for issue in &mut detected_issues {
+        issue.is_selected = issue.id == "sys_clean_winsxs";
+    }
+
+    // 1. Dry-run simulation must not mark the issue as fixed.
+    let (dry_tx, mut dry_rx) = channel::<RepairEvent>(20);
+    let dry_events_h = tokio::spawn(async move {
+        let mut evts = Vec::new();
+        while let Some(evt) = dry_rx.recv().await {
+            evts.push(evt);
+        }
+        evts
+    });
+    let (succeeded, failed) = engine
+        .run_repairs(
+            &mut detected_issues,
+            RepairOptions {
+                dry_run: true,
+                create_vss: false,
+                verbose_logging: false,
+            },
+            dry_tx,
+            cancel.clone(),
+        )
+        .await;
+    let dry_evts = dry_events_h.await.unwrap();
+    assert!(
+        dry_evts
+            .iter()
+            .any(|e| matches!(e, RepairEvent::DryRunStarted { .. }))
+    );
+    assert_eq!((succeeded, failed), (1, 0));
+    assert!(
+        !detected_issues
+            .iter()
+            .find(|i| i.id == "sys_clean_winsxs")
+            .unwrap()
+            .is_fixed
+    );
+
+    // 2. Real repair executes StartComponentCleanup and marks the issue fixed.
+    let (rep_tx, mut rep_rx) = channel::<RepairEvent>(20);
+    let rep_events_h = tokio::spawn(async move {
+        let mut evts = Vec::new();
+        while let Some(evt) = rep_rx.recv().await {
+            evts.push(evt);
+        }
+        evts
+    });
+    let (succeeded, failed) = engine
+        .run_repairs(
+            &mut detected_issues,
+            RepairOptions {
+                dry_run: false,
+                create_vss: false,
+                verbose_logging: false,
+            },
+            rep_tx,
+            cancel,
+        )
+        .await;
+    let rep_evts = rep_events_h.await.unwrap();
+    assert!(rep_evts.iter().any(|e| matches!(
+        e,
+        RepairEvent::FixFinished {
+            issue_id,
+            result: Ok(Repaired::Changed(_))
+        } if issue_id == "sys_clean_winsxs"
+    )));
+    assert_eq!((succeeded, failed), (1, 0));
+    assert!(
+        detected_issues
+            .iter()
+            .find(|i| i.id == "sys_clean_winsxs")
+            .unwrap()
+            .is_fixed
+    );
 }
 
 #[tokio::test]
@@ -133,7 +255,7 @@ async fn test_tier3_triage_selection_winsxs_browser_with_dry_run() {
     assert_eq!(fixed, 2);
     assert_eq!(failed, 0);
 
-    // In dry-run, issues remain is_fixed = false and files are untouched
+    // In dry-run, issues remain is_fixed = false and files are untouched.
     assert!(!repaired_issues[0].is_fixed);
     assert!(!repaired_issues[1].is_fixed);
     assert!(f1.exists());
@@ -205,6 +327,8 @@ async fn test_tier3_multi_module_scan_parallelism() {
     );
 
     let engine = sandboxed_engine_14(&ws, runner);
+    let expected_modules = engine.modules().len();
+    assert!(expected_modules > 1);
     let (tx, mut rx) = channel(100);
     let cancel = CancellationToken::new();
 
@@ -218,7 +342,7 @@ async fn test_tier3_multi_module_scan_parallelism() {
     }
 
     let _issues = scan_handle.await.unwrap();
-    assert_eq!(finished_modules, 17);
+    assert_eq!(finished_modules, expected_modules);
 }
 
 /// `create_vss: true` used to run `Checkpoint-Computer` on the machine running
@@ -319,63 +443,6 @@ async fn test_tier3_system_cleaner_vss_disabled_repair() {
     assert!(!vss_seen);
 }
 
-#[test]
-fn test_tier3_exit_code_after_system_cleaner_fixes() {
-    let mut issues = vec![
-        Issue::new(
-            "i1",
-            "system_cleaner",
-            "T1",
-            "C",
-            Severity::Warning,
-            RiskScore::Low,
-            "D",
-            "T",
-            "F",
-            vec![],
-        ),
-        Issue::new(
-            "i2",
-            "system_cleaner",
-            "T2",
-            "C",
-            Severity::Info,
-            RiskScore::Low,
-            "D",
-            "T",
-            "F",
-            vec![],
-        ),
-    ];
-
-    // Pre-fix: warnings present -> exit code 1
-    assert_eq!(exit_code::from_issues(&issues, 0, 0), exit_code::WARNINGS);
-
-    // Post-fix: all issues fixed -> exit code 0
-    issues[0].is_fixed = true;
-    issues[1].is_fixed = true;
-    assert_eq!(exit_code::from_issues(&issues, 0, 0), exit_code::OK);
-}
-
-#[test]
-fn test_tier3_exit_code_on_failed_winsxs_repair() {
-    let issues = vec![Issue::new(
-        "i1",
-        "system_cleaner",
-        "T1",
-        "C",
-        Severity::Warning,
-        RiskScore::Medium,
-        "D",
-        "T",
-        "F",
-        vec![],
-    )];
-
-    // 1 failed fix outranks severity -> exit code 3
-    assert_eq!(exit_code::from_issues(&issues, 1, 0), exit_code::FIX_FAILED);
-}
-
 /// A module whose check is refused, as when Windows turns down its query.
 struct RefusedCheck;
 
@@ -431,179 +498,6 @@ async fn test_tier3_refused_check_exits_incomplete_not_clean() {
         exit_code::from_issues(&issues, 0, failed_modules),
         exit_code::INCOMPLETE
     );
-}
-
-#[test]
-fn test_tier3_reporter_json_with_system_cleaner_issues() {
-    let issues = vec![Issue::new(
-        "sys_clean_winsxs",
-        "system_cleaner",
-        "WinSxS Component Store",
-        "System & Cache Cleaner",
-        Severity::Warning,
-        RiskScore::Medium,
-        "Description of WinSxS",
-        "8.12 GB reclaimable",
-        "DISM StartComponentCleanup",
-        vec!["Step 1".to_string()],
-    )];
-    let health = DiagnosticEngine::calculate_health_score(&issues);
-    let audit_entries = vec![];
-
-    let json_str = DiagnosticReporter::to_json(&issues, health, &audit_entries, &[]);
-    assert!(json_str.contains("\"sys_clean_winsxs\""));
-    assert!(json_str.contains("\"system_cleaner\""));
-    assert!(json_str.contains("\"health_score\""));
-}
-
-#[test]
-fn test_tier3_reporter_html_with_system_cleaner_issues() {
-    let issues = vec![Issue::new(
-        "sys_clean_browser_cache",
-        "system_cleaner",
-        "Browser caches (150 MB, 500 files)",
-        "System & Cache Cleaner",
-        Severity::Info,
-        RiskScore::Low,
-        "Description",
-        "Details",
-        "Fix",
-        vec![],
-    )];
-    let health = DiagnosticEngine::calculate_health_score(&issues);
-    let audit_entries = vec![];
-
-    let html = DiagnosticReporter::to_html(&issues, health, &audit_entries, 0, &[]);
-    assert!(html.contains("Browser caches"));
-    assert!(html.contains("System &amp; Cache Cleaner") || html.contains("System & Cache Cleaner"));
-}
-
-#[test]
-fn test_tier3_reporter_markdown_with_system_cleaner_issues() {
-    let issues = vec![Issue::new(
-        "sys_clean_delivery_optimization",
-        "system_cleaner",
-        "Delivery Optimization (WUDO) cache (1.20 GB, 50 files)",
-        "System & Cache Cleaner",
-        Severity::Info,
-        RiskScore::Low,
-        "Description",
-        "Details",
-        "Fix",
-        vec![],
-    )];
-    let health = DiagnosticEngine::calculate_health_score(&issues);
-    let audit_entries = vec![];
-
-    let md = DiagnosticReporter::to_markdown(&issues, health, &audit_entries, 0, &[]);
-    // Values are escaped for Markdown: `(`, `)`, `.` and `_` are special there.
-    assert!(md.contains(r"Delivery Optimization \(WUDO\) cache \(1\.20 GB, 50 files\)"));
-    assert!(md.contains(r"system\_cleaner"));
-}
-
-#[test]
-fn test_tier3_audit_logger_records_system_cleaner_fixes() {
-    let ws = TempWorkspace::new("audit_log_test");
-    let logger = AuditLogger::with_dir_and_size(ws.root.clone(), MAX_LOG_FILE_BYTES);
-    logger.log(
-        "FIX",
-        "system_cleaner",
-        "Clean browser caches",
-        "SUCCESS",
-        "50 MB freed",
-    );
-
-    let history = logger.get_history();
-    assert_eq!(history.len(), 1);
-    let last = &history[0];
-    assert_eq!(last.module_id, "system_cleaner");
-    assert_eq!(last.title, "Clean browser caches");
-    assert_eq!(last.status, "SUCCESS");
-}
-
-#[tokio::test]
-async fn test_tier3_triage_search_filtering_by_system_cleaner_title() {
-    let mut app = App::new();
-    app.issues.clear();
-    app.issues.push(Issue::new(
-        "sys_clean_winsxs",
-        "system_cleaner",
-        "WinSxS Component Store",
-        "System & Cache Cleaner",
-        Severity::Warning,
-        RiskScore::Medium,
-        "Desc",
-        "Details",
-        "Fix",
-        vec![],
-    ));
-    app.issues.push(Issue::new(
-        "sys_clean_browser_cache",
-        "system_cleaner",
-        "Browser Caches Chrome & Edge",
-        "System & Cache Cleaner",
-        Severity::Info,
-        RiskScore::Low,
-        "Desc",
-        "Details",
-        "Fix",
-        vec![],
-    ));
-
-    app.search_query = "Chrome".to_string();
-    let filtered = app.filtered_issue_indices();
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(app.issues[filtered[0]].id, "sys_clean_browser_cache");
-}
-
-#[tokio::test]
-async fn test_tier3_triage_module_filtering_cycle() {
-    let mut app = App::new();
-    app.issues.clear();
-    app.issues.push(Issue::new(
-        "sys_clean_winsxs",
-        "system_cleaner",
-        "WinSxS",
-        "System & Cache Cleaner",
-        Severity::Warning,
-        RiskScore::Medium,
-        "Desc",
-        "Details",
-        "Fix",
-        vec![],
-    ));
-    app.issues.push(Issue::new(
-        "net_dns",
-        "network",
-        "DNS Fail",
-        "Network",
-        Severity::Critical,
-        RiskScore::High,
-        "Desc",
-        "Details",
-        "Fix",
-        vec![],
-    ));
-
-    app.module_filter = Some("system_cleaner".to_string());
-    let filtered = app.filtered_issue_indices();
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(app.issues[filtered[0]].module_id, "system_cleaner");
-}
-
-#[tokio::test]
-async fn test_tier3_app_config_toggle_updater_affects_startup() {
-    let mut app = App::new();
-    app.active_tab = TAB_SETTINGS;
-    app.selected_setting_index = 3;
-
-    // Toggle off
-    app.toggle_current_setting();
-    assert!(!app.config.check_for_updates);
-
-    // Toggle on
-    app.toggle_current_setting();
-    assert!(app.config.check_for_updates);
 }
 
 #[tokio::test]
@@ -709,72 +603,12 @@ async fn test_tier3_app_export_report_with_cleaner_issues() {
         vec![],
     ));
 
-    let res = app.export_report();
-    assert!(res.is_ok());
-    let path = res.unwrap();
+    let path = app.export_report().expect("report export should succeed");
+    assert!(path.starts_with(std::env::temp_dir()));
     assert!(path.exists());
     let content = fs::read_to_string(&path).unwrap();
-    assert!(content.contains("System Temp Files"));
+    assert!(content.contains("System Temp Files (50 MB)"));
     let _ = fs::remove_file(path);
-}
-
-#[tokio::test]
-async fn test_tier3_dry_run_flag_in_app_state() {
-    let mut app = App::new();
-    assert!(!app.dry_run);
-
-    app.toggle_dry_run();
-    assert!(app.dry_run);
-
-    app.toggle_dry_run();
-    assert!(!app.dry_run);
-}
-
-#[tokio::test]
-async fn test_tier3_update_check_with_subsequent_triage_cleanup() {
-    let mut app = App::new();
-
-    // 1. Update detected on startup
-    let info = UpdateInfo {
-        current_version: "0.1.0".to_string(),
-        latest_version: "v0.2.0".to_string(),
-        release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0".to_string(),
-        release_name: Some("v0.2.0".to_string()),
-        release_body: None,
-        download: None,
-    };
-    app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
-        current_version: info.current_version,
-        latest_version: info.latest_version,
-        release_url: info.release_url,
-        download: None,
-    });
-
-    // 2. User dismisses update modal
-    app.dismiss_confirm();
-    assert!(app.pending_confirm.is_none());
-
-    // 3. User switches to Triage and toggles issue
-    app.active_tab = TAB_HOME;
-    // `App::new` restores the last scan from `%APPDATA%`, so on a machine that
-    // has actually run WinMedic `issues[0]` is a real finding rather than the
-    // one this test is about.
-    app.issues.clear();
-    app.issues.push(Issue::new(
-        "sys_clean_recycle_bin",
-        "system_cleaner",
-        "Recycle Bin",
-        "System & Cache Cleaner",
-        Severity::Info,
-        RiskScore::Low,
-        "Desc",
-        "Details",
-        "Fix",
-        vec![],
-    ));
-    assert!(app.issues[0].is_selected);
-    app.toggle_selected_issue();
-    assert!(!app.issues[0].is_selected);
 }
 
 #[tokio::test]

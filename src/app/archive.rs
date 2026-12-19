@@ -118,6 +118,7 @@ mod tests {
     use crate::config::{AppConfig, ConfigStatus};
     use crate::engine::issue::{RiskScore, Severity};
     use crate::engine::runner::ScanEvent;
+    use crate::utils::test_tmp::TempDir;
 
     fn finding(id: &str, severity: Severity) -> Issue {
         Issue::new(
@@ -150,15 +151,6 @@ mod tests {
         DiagnosticEngine::calculate_health_score(issues)
     }
 
-    #[test]
-    fn split_sorts_out_the_archived_ids_and_keeps_the_order() {
-        let issues = ["a", "b", "c", "d"].map(|id| finding(id, Severity::Warning));
-        let (shown, archived) = split(issues, &[entry("d"), entry("b"), entry("gone")]);
-        assert_eq!(ids(&shown), ["a", "c"]);
-        assert_eq!(ids(&archived), ["b", "d"]);
-    }
-
-    /// A scan on screen: a critical finding and a warning.
     fn scanned() -> App {
         let mut app = App::new();
         app.issues = vec![
@@ -171,92 +163,61 @@ mod tests {
     }
 
     #[test]
-    fn an_archived_finding_leaves_the_list_and_the_health_score() {
+    fn split_archive_unarchive_and_guards() {
+        // split preserves relative order for both visible and archived slices.
+        let issues = ["a", "b", "c", "d"].map(|id| finding(id, Severity::Warning));
+        let (shown, archived) = split(issues, &[entry("d"), entry("b"), entry("gone")]);
+        assert_eq!(ids(&shown), ["a", "c"]);
+        assert_eq!(ids(&archived), ["b", "d"]);
+
+        // Archiving removes from active list, records ISO date, and recalculates health.
         let mut app = scanned();
         let before = app.scan.health_score;
-
         app.archive_issue(0);
-
         assert_eq!(ids(&app.issues), ["warn"]);
         assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
-        let [archived] = app.config.archived_findings.as_slice() else {
-            panic!("{:?}", app.config.archived_findings);
-        };
-        assert_eq!(
-            (archived.id.as_str(), archived.title.as_str()),
-            ("crit", "Title crit")
+        assert_eq!(app.config.archived_findings.len(), 1);
+        assert_eq!(app.config.archived_findings[0].id, "crit");
+        assert!(
+            chrono::NaiveDate::parse_from_str(
+                &app.config.archived_findings[0].archived_at,
+                "%Y-%m-%d"
+            )
+            .is_ok()
         );
-        assert!(chrono::NaiveDate::parse_from_str(&archived.archived_at, "%Y-%m-%d").is_ok());
-        assert!(app.scan.health_score > before);
-        assert_eq!(app.scan.health_score, health(&app.issues));
-    }
+        assert!(app.scan.health_score > before && app.scan.health_score == health(&app.issues));
 
-    #[test]
-    fn showing_it_again_brings_it_back_at_once() {
-        let mut app = scanned();
-        let before = app.scan.health_score;
-        app.archive_issue(0);
-
+        // Showing an archived finding again restores it immediately with original health.
         app.show_archived_again("crit");
-
-        assert!(app.config.archived_findings.is_empty());
-        assert!(app.scan.archived_issues.is_empty());
+        assert!(app.config.archived_findings.is_empty() && app.scan.archived_issues.is_empty());
         assert_eq!(ids(&app.issues), ["warn", "crit"]);
         assert_eq!(app.scan.health_score, before);
-        assert_eq!(
-            app.status_message.as_deref(),
-            Some("Shown again: Title crit.")
-        );
-    }
 
-    #[test]
-    fn one_the_last_scan_did_not_report_returns_with_the_next_scan() {
-        let mut app = scanned();
+        // Unarchiving an ID absent from the last scan clears config entry without adding an issue.
         app.config.archived_findings.push(entry("elsewhere"));
-
         app.show_archived_again("elsewhere");
-
         assert!(app.config.archived_findings.is_empty());
-        assert_eq!(ids(&app.issues), ["crit", "warn"]);
-        assert_eq!(
-            app.status_message.as_deref(),
-            Some("It returns with the next scan.")
-        );
+        assert_eq!(ids(&app.issues), ["warn", "crit"]);
+
+        // Fixed issues and any issue during an active repair run cannot be archived.
+        let mut guarded = scanned();
+        guarded.issues[0].is_fixed = true;
+        guarded.archive_issue(0);
+        guarded.repair.is_fixing = true;
+        guarded.archive_issue(1);
+        assert!(guarded.config.archived_findings.is_empty());
+        assert_eq!(ids(&guarded.issues), ["crit", "warn"]);
+
+        // Repair runs never target archived findings.
+        let mut all_archived = scanned();
+        all_archived.archive_issue(0);
+        all_archived.archive_issue(0);
+        all_archived.start_repairs();
+        assert!(!all_archived.repair.is_fixing && all_archived.status_message.is_some());
     }
 
-    #[test]
-    fn a_fixed_finding_and_any_during_a_run_stay_where_they_are() {
-        let mut app = scanned();
-        app.issues[0].is_fixed = true;
-        app.archive_issue(0);
-
-        app.repair.is_fixing = true;
-        app.archive_issue(1);
-
-        assert!(app.config.archived_findings.is_empty());
-        assert_eq!(ids(&app.issues), ["crit", "warn"]);
-    }
-
-    /// A repair run never sees an archived finding.
-    #[test]
-    fn a_repair_run_leaves_archived_findings_alone() {
-        let mut app = scanned();
-        app.archive_issue(0);
-        app.archive_issue(0);
-
-        app.start_repairs();
-
-        assert!(!app.repair.is_fixing);
-        assert_eq!(
-            app.status_message.as_deref(),
-            Some("No open issues selected for repair.")
-        );
-    }
-
-    /// Sorted out as the scan reports them: the list, the module's badge and
-    /// the health score never see them, whatever the engine counted.
-    #[test]
-    fn a_scan_sorts_out_archived_findings_as_they_come_in() {
+    #[tokio::test]
+    async fn live_scan_filters_archived_and_new_scan_clears_both_lists() {
         let mut app = App::new();
         app.config.archived_findings.push(entry("crit"));
         let (tx, rx) = tokio::sync::mpsc::channel(10);
@@ -276,7 +237,6 @@ mod tests {
             health_score: 0,
         })
         .unwrap();
-
         app.process_background_events();
 
         assert_eq!(ids(&app.issues), ["warn"]);
@@ -284,32 +244,16 @@ mod tests {
         let network = app.module_statuses.iter().find(|m| m.0 == "network");
         assert_eq!(network.map(|m| &m.3), Some(&ModuleStatus::Warning(1)));
         assert_eq!(app.scan.health_score, health(&app.issues));
-        assert_eq!(
-            app.status_message,
-            Some(format!(
-                "Scan finished: 1 issues found (health: {}/100)",
-                app.scan.health_score
-            ))
-        );
-    }
 
-    /// A new scan starts from nothing, archived findings included.
-    #[tokio::test]
-    async fn a_new_scan_clears_both_lists() {
-        let mut app = scanned();
-        app.archive_issue(0);
-        // No modules: the scan must not check this machine.
+        // Starting a new scan clears both active and archived findings.
         app.engine = std::sync::Arc::new(DiagnosticEngine::with_modules(Vec::new()));
-
         app.start_scan();
-
         assert!(app.issues.is_empty() && app.scan.archived_issues.is_empty());
     }
 
-    /// The last scan on disk is sorted by what is archived now, not by what
-    /// was archived when it was saved.
     #[test]
-    fn the_saved_scan_is_sorted_by_what_is_archived_now() {
+    fn saved_and_background_scans_apply_current_archive_config_and_round_trip() {
+        // App::build sorts by current archived_findings rather than what was archived on save.
         let saved = ScanState::new(
             0,
             vec![
@@ -322,19 +266,15 @@ mod tests {
         .with_archived(vec![finding("old", Severity::Warning)]);
         let mut config = AppConfig::default();
         config.archived_findings.push(entry("crit"));
-
         let app = App::build(config, ConfigStatus::Loaded, Some(saved), false);
-
         assert_eq!(ids(&app.issues), ["warn", "old"]);
         assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
         assert_eq!(app.scan.health_score, health(&app.issues));
-    }
 
-    #[test]
-    fn a_background_scan_is_sorted_the_same_way() {
-        let mut app = App::new();
-        app.config.archived_findings.push(entry("crit"));
-        let saved = ScanState::new(
+        // Background scan ingestion sorts the same way.
+        let mut bg_app = App::new();
+        bg_app.config.archived_findings.push(entry("crit"));
+        bg_app.take_in_background_scan(ScanState::new(
             0,
             vec![
                 finding("crit", Severity::Critical),
@@ -342,23 +282,15 @@ mod tests {
             ],
             Vec::new(),
             None,
-        );
+        ));
+        assert_eq!(ids(&bg_app.issues), ["warn"]);
+        assert_eq!(ids(&bg_app.scan.archived_issues), ["crit"]);
+        assert_eq!(bg_app.scan.health_score, health(&bg_app.issues));
 
-        app.take_in_background_scan(saved);
-
-        assert_eq!(ids(&app.issues), ["warn"]);
-        assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
-        assert_eq!(app.scan.health_score, health(&app.issues));
-    }
-
-    /// The window saves both lists and a score without the archived
-    /// findings, so after a restart one brought back is shown at once.
-    #[test]
-    fn the_saved_scan_keeps_the_archived_findings_out_of_the_score() {
+        // Saved scan excludes archived findings from health_score and preserves them across reload.
         let mut app = scanned();
         app.archive_issue(0);
-
-        let state = app.scan_to_save().expect("a scan is on screen");
+        let state = app.scan_to_save().expect("scan to save");
         assert_eq!(ids(&state.issues), ["warn"]);
         assert_eq!(ids(&state.archived_issues), ["crit"]);
         assert_eq!(
@@ -366,15 +298,13 @@ mod tests {
             health(&[finding("warn", Severity::Warning)])
         );
 
-        let path =
-            std::env::temp_dir().join(format!("winmedic_archive_scan_{}.json", std::process::id()));
+        let dir = TempDir::new("archive_scan");
+        let path = dir.join("scan.json");
         state.save_to(&path).unwrap();
         let loaded = ScanState::load_from(&path);
-        let _ = std::fs::remove_file(&path);
         let mut reopened = App::build(app.config.clone(), ConfigStatus::Loaded, loaded, false);
         assert_eq!(ids(&reopened.issues), ["warn"]);
         assert_eq!(ids(&reopened.scan.archived_issues), ["crit"]);
-
         reopened.show_archived_again("crit");
         assert_eq!(ids(&reopened.issues), ["warn", "crit"]);
     }

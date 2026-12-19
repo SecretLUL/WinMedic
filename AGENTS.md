@@ -42,6 +42,29 @@ effects:
   parsers ([guide](tests/fixtures/README.md)). If elevation is needed, give the
   maintainer a read-only capture script.
 
+## Test Scope & Anti-Bloat Rules
+
+Follow the risk-based 3-zone test architecture and anti-bloat rules in
+[CONTRIBUTING.md](CONTRIBUTING.md#tests--windows-output):
+
+- **3 Zones:** Place new tests strictly in **Zone A** (safety-critical OS,
+  `safe_fs`, junctions, restore-point/confirmation gates, real fixtures),
+  **Zone B** (`scan()`/`fix()` behavior and contracts, not internals), or
+  **Zone C** (lean UI smoke: off-screen render, WCAG contrast, critical safety
+  modals).
+- **No wording/copy assertions:** Do not use `.contains("...")` on UI prose or
+  log sentences; assert structured types, enums, issue IDs, status codes, and
+  observable effects.
+- **One test location per behavior:** Put parser and module tests under `src/`;
+  keep `tests/integration/` exclusively for cross-module end-to-end scenarios.
+- **Table-driven cases:** Use `for (case, input, expected)` loops instead of
+  copy-paste test functions for similar input/output cases.
+- **UI test budget:** Never add copy, label, or timing UI tests; only add UI
+  tests for safety barriers (e.g. confirmation modals, admin guards), and use
+  off-screen screenshot checks otherwise.
+- **Concrete value:** Every new test must prevent a concrete bug or real safety
+  risk.
+
 ## Verification
 
 - Locally run only `cargo fmt -- --check`, `cargo check --locked --all-targets`,

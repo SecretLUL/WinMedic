@@ -608,4 +608,20 @@ mod tests {
             "console_lines forwarding task should exit once progress_tx closes"
         );
     }
+
+    #[test]
+    fn registered_module_ids_are_unique() {
+        let runner = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+        let modules = get_all_modules_with_runner(&ModuleConfig::default(), runner);
+        assert!(!modules.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for module in &modules {
+            assert!(!module.id().is_empty());
+            assert!(
+                seen.insert(module.id()),
+                "duplicate module id: {}",
+                module.id()
+            );
+        }
+    }
 }
