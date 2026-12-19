@@ -2406,7 +2406,7 @@ mod tests {
         hand_built_conflict.only = Some("network".to_string());
         hand_built_conflict.helper = true;
 
-        let invalid_cases = vec![
+        let invalid_cases = [
             parse(&[
                 "--scan",
                 "--only",

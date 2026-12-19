@@ -333,7 +333,9 @@ fn sanitize_process_name(raw: &str) -> Option<String> {
 }
 
 fn starts_with_sid_prefix(text: &str) -> bool {
-    text.len() >= 9 && text[..9].eq_ignore_ascii_case("S-1-5-21-")
+    text.as_bytes()
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"S-1-5-21-"))
 }
 
 /// Keep only compact, path-free version tokens; discard `0.0.0.0` or anything
@@ -746,8 +748,11 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
         let mut from = 0;
         while let Some(rel) = tag[from..].find(&pattern) {
             let at = from + rel;
-            let preceded_by_ws =
-                at > 0 && tag[..at].chars().last().is_some_and(char::is_whitespace);
+            let preceded_by_ws = at > 0
+                && tag[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
             if preceded_by_ws {
                 let value = &tag[at + pattern.len()..];
                 let end = value.find(quote)?;

@@ -290,3 +290,17 @@ fn oom_finding_returns_none_for_empty_events_and_orders_newest_first() {
             .contains("Latest event (2026-12-15 18:42:11 UTC):")
     );
 }
+
+#[test]
+fn sanitize_process_name_handles_multibyte_utf8_crossing_byte_nine_without_panicking() {
+    assert_eq!(
+        sanitize_process_name("aテストアプリ.exe"),
+        Some("aテストアプリ.exe".to_string())
+    );
+    assert_eq!(
+        sanitize_process_name(r"C:\Apps\Übung__Öl.exe"),
+        Some("Übung__Öl.exe".to_string())
+    );
+    assert_eq!(sanitize_process_name("s-1-5-21-12345"), None);
+    assert_eq!(sanitize_process_name("S-1-5-21-987654321"), None);
+}

@@ -786,7 +786,7 @@ async fn orphaned_av_flags_only_missing_local_fixed_third_party_registrations() 
 
 #[test]
 fn av_issue_quotes_guid_safely_and_uses_info_severity_when_off() {
-    let orphaned = vec![OrphanedAvProduct {
+    let orphaned = [OrphanedAvProduct {
         product: AvProduct {
             display_name: "Legacy AV".to_string(),
             instance_guid: "{BAD'GUID}".to_string(),
