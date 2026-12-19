@@ -285,6 +285,16 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         }
     }
 
+    // 7. Compact CLI reference for coding agents (before final redaction).
+    out.push_str(
+        "\n## WinMedic CLI (for coding agents)\n\
+         - Inspect full finding: `winmedic --show <id> --json --redact`\n\
+         - Preview repair: `winmedic --dry-run --fix <id> --json`\n\
+         - Repair & verify: `winmedic --fix <id> --verify --json` (pass `--allow-high-risk` only after explicit user confirmation)\n\
+         - Backups & undo: `winmedic --backups --json` | `winmedic --rollback <id>`\n\
+         - If this shell is not elevated, present the exact `winmedic` commands for the user to run as Administrator.\n",
+    );
+
     // Final privacy redaction pass across the entire prompt (defense-in-depth).
     ctx.identity.scrub_for_sharing(&out)
 }
@@ -929,5 +939,72 @@ mod tests {
         assert!(prompt.contains("BitLocker"), "{prompt}");
         assert!(prompt.contains("UAC/Registry.pol"), "{prompt}");
         assert!(prompt.contains("orphaned antivirus"), "{prompt}");
+    }
+
+    #[test]
+    fn prompt_appends_compact_cli_agent_hints_without_leaking_identity() {
+        let mut ctx = test_ctx();
+        ctx.identity.domain = "CORPNET".to_string();
+
+        let prompt = build_ai_prompt(
+            &AiPromptInput {
+                issues: &[],
+                health_score: 100,
+                scan_diff: None,
+                not_checked: &[],
+                archived_count: 0,
+            },
+            &ctx,
+        );
+
+        let open_pos = prompt
+            .find("## Open Findings")
+            .expect("open findings section");
+        let cli_header = "## WinMedic CLI (for coding agents)";
+        let cli_pos = prompt.find(cli_header).expect("CLI agent hints section");
+        assert!(
+            cli_pos > open_pos,
+            "CLI hints section must be appended at the end"
+        );
+
+        let section = &prompt[cli_pos..];
+        let required_tokens = [
+            ("show", "winmedic --show <id> --json --redact"),
+            ("dry-run fix", "winmedic --dry-run --fix <id> --json"),
+            ("fix verify", "winmedic --fix <id> --verify --json"),
+            ("high-risk gate", "--allow-high-risk"),
+            ("backups", "winmedic --backups --json"),
+            ("rollback", "winmedic --rollback <id>"),
+        ];
+        for (case, token) in required_tokens {
+            assert!(
+                section.contains(token),
+                "missing CLI token for {case}: {token}\n{section}"
+            );
+        }
+
+        // Keep the hint block compact and free of host identity / profile paths.
+        assert!(
+            section.lines().count() <= 6,
+            "CLI hints exceeded line budget ({} lines):\n{section}",
+            section.lines().count()
+        );
+        assert!(
+            section.chars().count() <= 550,
+            "CLI hints exceeded char budget ({} chars):\n{section}",
+            section.chars().count()
+        );
+
+        let lower = section.to_lowercase();
+        for (case, secret) in [
+            ("user", "alicedev"),
+            ("computer", "workstation-99"),
+            ("domain", "corpnet"),
+        ] {
+            assert!(
+                !lower.contains(secret),
+                "CLI hints leaked {case}:\n{section}"
+            );
+        }
     }
 }
