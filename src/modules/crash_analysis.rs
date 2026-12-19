@@ -479,7 +479,7 @@ impl DiagnosticModule for CrashAnalysisModule {
     }
 
     fn description(&self) -> &'static str {
-        "Parses kernel minidumps, BugCheck events, GPU TDR resets, CPU throttling, Audio APO crashes, and Explorer add-on crashes"
+        "Parses kernel minidumps, BugCheck events, GPU TDR resets, CPU throttling, low virtual memory (OOM) events, Audio APO crashes, and Explorer add-on crashes"
     }
 
     fn icon(&self) -> &'static str {
@@ -634,6 +634,19 @@ impl DiagnosticModule for CrashAnalysisModule {
                 self.not_checked.push(CPU_POWER_LIMIT_NOT_CHECKED);
                 dbg.warn(format!("PROCTHROTTLEMAX could not be read: {err}"))
                     .await;
+            }
+        }
+
+        // D. Low virtual memory / out-of-commit events (Resource-Exhaustion-Detector Event 2004)
+        match crate::modules::oom_events::oom_findings(&*self.runner, self.id()).await {
+            Ok(found) => issues.extend(found),
+            Err(err) => {
+                self.not_checked
+                    .push(crate::modules::oom_events::OOM_NOT_CHECKED);
+                dbg.warn(format!(
+                    "Low virtual memory events (Event 2004) could not be read: {err}"
+                ))
+                .await;
             }
         }
 

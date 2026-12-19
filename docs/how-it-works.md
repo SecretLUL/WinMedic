@@ -140,13 +140,14 @@ line.
   - Recurring graphics driver resets (GPU TDR, `Display` Event 4101 occurring at least twice in 30 days even without a blue screen), correlated with the same 7-day timeline of recent updates, drivers, programs, and restore points.
   - Recurring third-party Audio Processing Object (APO) crashes inside Windows Audio Device Graph Isolation (`Application Error` Event 1000 for `audiodg.exe` occurring at least twice in 30 days). Windows inbox audio binaries and Microsoft OS-signed binaries under `System32`/`SysWOW64` are excluded, and APOs that were uninstalled or updated to a newer version since the crashes are filtered out automatically (advice-only, naming the vendor, DLL, version, and steps to update the audio driver or disable Audio Enhancements).
   - CPU firmware/thermal power throttling (`Microsoft-Windows-Kernel-Processor-Power` Event 37 occurring in at least 3 distinct episodes over 14 days; multi-core bursts within 60 seconds are grouped into one episode to avoid one-off boot noise), and an artificially capped AC maximum processor state (`powercfg /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX` < 100 % on AC power only; battery DC caps never trigger a finding).
+  - Low virtual memory / out-of-commit events (`Microsoft-Windows-Resource-Exhaustion-Detector` Event 2004 in the System log over the last 30 days, up to 50 records), parsed from language-neutral `<UserData><MemoryExhaustionInfo>` XML with commit limit/charge, physical RAM, kernel pools, and up to 3 top commit-consuming processes reduced to sanitized basenames (never extracting `<Computer>`, `<Security>`, or user paths; Warning for 1–2 events, Critical for 3+ events).
 - **What it fixes:**
   - Schedules the Windows Memory Diagnostic for the next start
     (`bcdedit /bootsequence {memdiag}`, needs a restart, starts unticked) for
     memory-class crashes.
   - Deletes crash dumps older than 30 days and reports how many were deleted.
   - Restores an artificially capped AC `PROCTHROTTLEMAX` power setting back to 100 % (`powercfg /setacvalueindex ... 100` + `/setactive SCHEME_CURRENT`, starts unticked), reads it back, and reports the old percentage.
-  - GPU crashes, GPU TDR resets, CPU firmware throttling, the crash history and the changes and restore point before the crashes are advice: the dumps of the last 30 days are the evidence and stay, and firmware throttling points to cooling, dust, power supply, or BIOS rather than reinstalling Windows.
+  - GPU crashes, GPU TDR resets, CPU firmware throttling, low virtual memory (OOM) events, the crash history and the changes and restore point before the crashes are advice: the dumps of the last 30 days are the evidence and stay, and firmware throttling points to cooling, dust, power supply, or BIOS rather than reinstalling Windows.
   - An Explorer add-on that keeps crashing it can be blocked (starts unticked;
     updating or uninstalling the program is the better fix): the CLSIDs the DLL
     is registered under (`reg query ... \CLSID /s /d /f`, HKLM and HKCU) are
@@ -160,6 +161,8 @@ line.
   - Dirty bit on the drive Windows is on, which is not always `C:` (WMI
     `DirtyBitSet`, `fsutil dirty query` as the fallback).
   - SMART drive health.
+  - NVMe/SSD reliability counters (`MSFT_StorageReliabilityCounter` via `MSFT_PhysicalDiskToStorageReliabilityCounter`): early warnings for SSD/NVMe wear (warning at 80 %, critical at 90 %), uncorrected read/write errors, and operating temperature within 5 °C of `TemperatureMax`.
+  - BitLocker / Device Encryption status (`Win32_EncryptableVolume`, numeric status codes and key protector type IDs only — recovery password secrets are never queried): flags encrypted volumes with protection suspended, Device Encryption stuck waiting for activation, or paused encryption with protection off. Editions and VMs without the BitLocker WMI namespace/class skip cleanly.
   - Storage errors Windows logged in the last 30 days (disk 7, 51, 153, Ntfs 55,
     stornvme and storahci 129, warnings and errors only, the newest 20; at 20,
     bad blocks, paging errors and file system damage are read again on their
@@ -178,7 +181,7 @@ line.
     what it freed.
   - Rebuilds the icon cache by stopping Explorer, deleting it and starting
     Explorer again (starts unticked).
-  - Storage errors and low system/ESP/WinRE partition space are advice: back up first, free space (or run WinMedic's cleanup repairs for `%SystemDrive%`), or resize recovery partitions intentionally.
+  - Storage errors, NVMe/SSD reliability counter warnings, BitLocker / Device Encryption status findings, and low system/ESP/WinRE partition space are advice: back up first, free space (or run WinMedic's cleanup repairs for `%SystemDrive%`), check/suspend BitLocker safely or save your recovery key, or resize recovery partitions intentionally.
 
 ### Registry & Autostart
 
@@ -341,6 +344,7 @@ line.
   - Broken Image File Execution Options (`IFEO`) debugger leftovers for `taskmgr.exe`, `cmd.exe`, `regedit.exe`, `msconfig.exe`, `powershell.exe`, and `explorer.exe` whose debugger executable on a fixed drive is gone (legitimate existing debuggers like Process Explorer are left untouched), hijacked or broken `.lnk` `UserChoice` overrides, broken `exefile\shell\open\command` (HKLM default or non-default/empty HKCU override), missing/corrupted `Winlogon\Shell` or `Winlogon\Userinit`, and dead fixed-drive DLLs left in native or `WOW6432Node` `AppInit_DLLs` (non-fixed, network, or existing DLLs are left untouched).
   - Non-domain / non-Entra policies locking built-in tools or app privacy (`DisableTaskMgr`, `DisableRegistryTools`, `DisableCMD`, `LetAppsAccessMicrophone`, `LetAppsAccessCamera`) and `AuthRoot\DisableRootAutoUpdate = 1` (all start unticked; local Group Policy `Registry.pol` entries are respected).
   - TLS 1.2 client protocol explicitly disabled (`SCHANNEL\Protocols\TLS 1.2\Client` `Enabled = 0` or `DisabledByDefault = 1`; starts unticked, requires restart), overbroad Windows Defender exclusions (`Get-MpPreference` / policy exclusions covering whole drives, `*`, `Windows`/`Users`/`ProgramData`, or global executable extensions such as `.exe`, `.dll`, `.ps1`, `.bat`, `.cmd`, `.vbs`, `.scr` — normal project/user folders are ignored; advice-only), Windows Defender Firewall profiles disabled (suppressed when an active third-party firewall is registered in `SecurityCenter2`) or enabled profiles with `DefaultOutboundAction = Block` (all high risk, starting unticked), UEFI Secure Boot 2026 CA rollover errors or incomplete status (`SecureBoot\Servicing` `WindowsUEFICA2023Capable` / `UEFICA2023Status` / `UEFICA2023Error` + `TPM-WMI` Events 1795/1796/1801/1808; skips Legacy BIOS cleanly; advice-only), and Memory Integrity (HVCI) incompatible kernel drivers (`CodeIntegrity/Operational` Events 3004/3033/3089 strictly filtered to `.sys`/`.inf` binaries still present on disk; advice-only, warning never to delete `.sys` files blindly).
+  - Disabled User Account Control (`EnableLUA = 0` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`; high risk, starts unticked, requires restart), corrupt or 0-byte local Group Policy files (`Machine\Registry.pol` and `User\Registry.pol` missing the 8-byte `PReg\x01\x00\x00\x00` header; missing files are normal and never flagged; high risk, starts unticked), and orphaned third-party antivirus registrations in `root\SecurityCenter2\AntiVirusProduct` whose fixed-drive executable path is gone (Windows Defender, non-fixed/network/removable drives, URIs, and systems without `SecurityCenter2` are skipped; advice-only).
   - Hosts entries that block update, Store, activation, sign-in or
     certificate-revocation endpoints (telemetry blocks are left alone).
 - **What it fixes:**
@@ -353,7 +357,7 @@ line.
     so that repair starts unticked and waits for the restart.
   - Removes `BCD` boot traps with `bcdedit /deletevalue {current} <element>` (and restores `hypervisorlaunchtype auto` after a `bcdedit /export` backup) and reads the BCD state back (requires restart).
   - Removes a stuck `Installer\InProgress` key after re-verifying zero running `msiexec.exe` processes and taking an HKLM-anchored backup, and verifies removal via read-back; repairs machine `Path` back to `REG_EXPAND_SZ` and appends only missing core entries while preserving existing entries (single-value backup + read-back).
-  - Removes dead IFEO `Debugger` values, broken `.lnk\UserChoice` overrides, dead fixed-drive `AppInit_DLLs` entries (preserving all other entries), restores `exefile\shell\open\command` to `"%1" %*` (and removes hijacked HKCU overrides), restores `Winlogon\Shell` to `explorer.exe` and `Winlogon\Userinit` to `<SystemRoot>\system32\userinit.exe,`, removes non-domain tool/privacy/`AuthRoot` policy values, re-enables TLS 1.2 client, and re-enables disabled Windows Firewall profiles or resets `DefaultOutboundAction` to `Allow` (backing up only the affected profile subkeys `DomainProfile`/`StandardProfile`/`PublicProfile`, respecting *Restart services automatically* for `MpsSvc`) — every repair backs up affected registry keys/values first and verifies via read-back.
+  - Removes dead IFEO `Debugger` values, broken `.lnk\UserChoice` overrides, dead fixed-drive `AppInit_DLLs` entries (preserving all other entries), restores `exefile\shell\open\command` to `"%1" %*` (and removes hijacked HKCU overrides), restores `Winlogon\Shell` to `explorer.exe` and `Winlogon\Userinit` to `<SystemRoot>\system32\userinit.exe,`, removes non-domain tool/privacy/`AuthRoot` policy values, re-enables TLS 1.2 client, restores `EnableLUA = 1` (single-value backup + read-back, requires restart), quarantines and removes a corrupt `Registry.pol` file followed by `gpupdate /force` and read-back verification, and re-enables disabled Windows Firewall profiles or resets `DefaultOutboundAction` to `Allow` (backing up only the affected profile subkeys `DomainProfile`/`StandardProfile`/`PublicProfile`, respecting *Restart services automatically* for `MpsSvc`) — every repair backs up affected registry keys/values first and verifies via read-back.
   - Enables a disabled system device with `Enable-PnpDevice` (once, however many
     services wait for it) after backing up its `ConfigFlags`, and reads its
     problem code back; any other disabled device the same way, but only after
@@ -492,7 +496,7 @@ Before WinMedic touches your system:
 4. **Dry-Run First**: the simulation switch in the window or `--dry-run` on the CLI lists every repair a run would make, by its description and its steps, without running any of it.
 5. **High-Performance Audit Logging**: Every scan, fix, simulation, rollback, and cancellation is appended in $O(1)$ to `%APPDATA%\WinMedic\logs\history.jsonl` (with automatic 5 MB log rotation) and formatted human-readable `%APPDATA%\WinMedic\logs\audit.log`. When WinMedic itself panics, it writes a `crash-*.log` there too, and keeps the newest five: the version and the Windows build, how it was started, the check or repair that ran and its last step, the message, and the stack as offsets into the modules. A check or repair that panics is reported as failed, and the run goes on. At its next start the window offers the newest crash once, a crash log or a crash Windows logged as Application Error 1000, and shows the report before it opens GitHub's bug report form with it.
 6. **Self-Contained Report Export & Before/After Scan Diff**: Complete diagnostic findings can be exported at any time with `[E]` or `--output <file>` as responsive, standalone HTML, Markdown, or JSON reports. A report carries the audit entries of its own scan and repairs, not the whole history. After every completed online scan, WinMedic saves a compact snapshot to `%APPDATA%\WinMedic\last_scan_snapshot.json` (kept separate from `last_scan.json`, and never overwritten by cancelled, failed-module, or offline scans) and computes a before/after **Scan Diff** (resolved, still open, and new findings plus health score delta). The diff is shown as a calm summary strip in both Easy and Advanced mode, printed in headless CLI runs, and included in HTML, Markdown, and JSON reports.
-7. **Copy for AI (Privacy-Redacted Troubleshooting Prompt)**: Press `[P]` or click **Copy for AI** in Advanced mode (or in Easy mode whenever open/manual problems remain), or run `--output-ai <file>` on the CLI, to produce a compact, token-efficient Markdown summary tailored for AI assistants (ChatGPT, Claude, Gemini, etc.). It includes your Windows build and architecture, the before/after scan diff (when available), and prioritized open findings with focus on advice-only issues, BSOD stop codes, WHEA errors, SMART/storage health, GPU TDR resets, Vulkan ICD errors, Audio APO crashes, CPU throttling, Modern Standby wake loops and sleep blockers, battery wear, Secure Boot 2026 CA rollover, HVCI driver blockers, firewall lockouts, offline recent boot drivers, and the 7-day crash timeline. Before anything reaches the clipboard or file, WinMedic strictly redacts your username, computer name, and user profile paths (`%USERPROFILE%`, `<user>`, `<computer>`, preserving `.bak` suffixes and built-in `Public`/`Default` folders).
+7. **Copy for AI (Privacy-Redacted Troubleshooting Prompt)**: Press `[P]` or click **Copy for AI** in Advanced mode (or in Easy mode whenever open/manual problems remain), or run `--output-ai <file>` on the CLI, to produce a compact, token-efficient Markdown summary tailored for AI assistants (ChatGPT, Claude, Gemini, etc.). It includes your Windows build and architecture, the before/after scan diff (when available), and prioritized open findings with focus on advice-only issues, BSOD stop codes, WHEA errors, SMART/storage health, NVMe/SSD reliability, BitLocker status, GPU TDR resets, Vulkan ICD errors, Audio APO crashes, CPU throttling, low virtual memory (OOM), Modern Standby wake loops and sleep blockers, battery wear, UAC/`Registry.pol`, orphaned antivirus registrations, Secure Boot 2026 CA rollover, HVCI driver blockers, firewall lockouts, offline recent boot drivers, and the 7-day crash timeline. Before anything reaches the clipboard or file, WinMedic strictly redacts your username, computer name, domain name, SIDs, URL secrets, and user profile paths (`%USERPROFILE%`, `<user>`, `<computer>`, preserving `.bak` suffixes and built-in `Public`/`Default` folders).
 
 
 ## Configuration
@@ -631,6 +635,12 @@ winmedic.exe --json
 # Without it, a run stops before the first repair when Windows creates none.
 winmedic.exe --auto-fix --no-vss
 
+# Run only specific diagnostic modules (comma-separated)
+winmedic.exe --only network,storage
+
+# Skip specific diagnostic modules during a headless scan
+winmedic.exe --skip tweaks,event_log
+
 # Export a privacy-redacted, AI-ready troubleshooting prompt to a file
 winmedic.exe --scan --output-ai ai_prompt.md
 
@@ -647,6 +657,15 @@ winmedic.exe --uninstall --purge
 ```
 
 Findings archived in the window stay out here as well: the health score, the exit code, the console report, `--json` and `--auto-fix` count only the others. The HTML and Markdown reports say how many they leave out.
+
+### Module Filtering (`--only` / `--skip`)
+
+`--only <MODULE_IDS>` and `--skip <MODULE_IDS>` run a headless subset of diagnostic modules (implied even without `--scan`, and combinable with `--scan`, `--auto-fix`, `--dry-run`, `--json`, `--output`, and `--output-ai`):
+
+- Accepts comma-separated module IDs (whitespace trimmed, empty entries skipped, ASCII case-insensitive deduplication preserving first spelling/order).
+- `--only` and `--skip` are mutually exclusive and cannot be combined with `--offline`, `--helper`, `--uninstall`, or `--purge`.
+- Invalid filters (empty list, unknown module ID, or excluding every module) are validated before any banner, scan, repair, or report output and return `exit code 8` while listing the valid module IDs.
+- Filtered runs skip loading and saving `last_scan_snapshot.json` so your full-scan baseline is preserved and partial scans never produce misleading before/after diffs.
 
 A running headless job can be aborted with `Ctrl+C`; WinMedic terminates the child process it is currently waiting on instead of leaving an orphaned `DISM` or `chkdsk` behind. A scan aborted that way writes no `--output` report, so the report of the last complete run stays.
 

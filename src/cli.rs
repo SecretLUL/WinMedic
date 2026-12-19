@@ -11,7 +11,9 @@ use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
 use crate::engine::exit_code;
 use crate::engine::issue::Issue;
 use crate::engine::reporter::DiagnosticReporter;
-use crate::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions, ScanEvent};
+use crate::engine::runner::{
+    DiagnosticEngine, ModuleFilter, RepairEvent, RepairOptions, ScanEvent,
+};
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot, ScanSnapshotStore};
 use crate::modules;
 use crate::modules::offline::{
@@ -83,6 +85,22 @@ pub struct CliArgs {
     #[arg(long, requires = "auto_fix", conflicts_with = "dry_run")]
     pub no_vss: bool,
 
+    /// Run only the specified comma-separated diagnostic modules (e.g. network,storage)
+    #[arg(
+        long,
+        value_name = "MODULE_IDS",
+        conflicts_with_all = ["skip", "offline", "helper", "uninstall", "purge"]
+    )]
+    pub only: Option<String>,
+
+    /// Skip the specified comma-separated diagnostic modules (e.g. tweaks,event_log)
+    #[arg(
+        long,
+        value_name = "MODULE_IDS",
+        conflicts_with_all = ["only", "offline", "helper", "uninstall", "purge"]
+    )]
+    pub skip: Option<String>,
+
     /// Run as background diagnostic helper (WinMedicHelper): scan silently, save the results for the window and exit 0. Does nothing while the setting is off.
     #[arg(
         long,
@@ -94,6 +112,8 @@ pub struct CliArgs {
             "output",
             "output_ai",
             "no_vss",
+            "only",
+            "skip",
             "uninstall",
             "purge",
             "offline",
@@ -112,6 +132,8 @@ pub struct CliArgs {
             "output",
             "output_ai",
             "no_vss",
+            "only",
+            "skip",
             "helper",
             "offline",
         ]
@@ -130,6 +152,8 @@ pub struct CliArgs {
             "output",
             "output_ai",
             "no_vss",
+            "only",
+            "skip",
             "helper",
             "offline",
         ]
@@ -137,7 +161,11 @@ pub struct CliArgs {
     pub purge: bool,
 
     /// Diagnose (and with --auto-fix or --dry-run, repair) an offline Windows installation (e.g. D:\Windows from WinRE or a recovery USB stick)
-    #[arg(long, value_name = "WINDOWS_DIR", conflicts_with_all = ["helper", "uninstall"])]
+    #[arg(
+        long,
+        value_name = "WINDOWS_DIR",
+        conflicts_with_all = ["only", "skip", "helper", "uninstall"]
+    )]
     pub offline: Option<PathBuf>,
 }
 
@@ -151,6 +179,8 @@ impl CliArgs {
             || self.output.is_some()
             || self.output_ai.is_some()
             || self.no_vss
+            || self.only.is_some()
+            || self.skip.is_some()
             || self.helper
             || self.offline.is_some()
     }
@@ -425,6 +455,27 @@ pub async fn run_headless_with(
     run_headless_impl(args, env, |json| println!("{json}")).await
 }
 
+fn parse_cli_module_filter(args: &CliArgs) -> Result<Option<ModuleFilter>, String> {
+    match (args.only.as_deref(), args.skip.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err("--only and --skip cannot be used together.".to_string()),
+        (Some(_), None) | (None, Some(_)) if args.offline.is_some() => {
+            Err("--only and --skip cannot be used with --offline.".to_string())
+        }
+        (Some(_), None) | (None, Some(_)) if args.helper => {
+            Err("--only and --skip cannot be used with --helper.".to_string())
+        }
+        (Some(_), None) | (None, Some(_)) if args.uninstall => {
+            Err("--only and --skip cannot be used with --uninstall.".to_string())
+        }
+        (Some(_), None) | (None, Some(_)) if args.purge => {
+            Err("--only and --skip cannot be used with --purge.".to_string())
+        }
+        (Some(raw), None) => Ok(Some(ModuleFilter::Only(ModuleFilter::parse_id_list(raw)))),
+        (None, Some(raw)) => Ok(Some(ModuleFilter::Skip(ModuleFilter::parse_id_list(raw)))),
+    }
+}
+
 async fn run_headless_impl(
     args: CliArgs,
     env: HeadlessEnv,
@@ -436,6 +487,14 @@ async fn run_headless_impl(
     if let Some(warning) = env.config_status.warning() {
         eprintln!("WinMedic: {}", warning);
     }
+    let module_filter = match parse_cli_module_filter(&args) {
+        Ok(filter) => filter,
+        Err(err) => {
+            eprintln!("WinMedic: {err}");
+            return Ok(exit_code::USAGE);
+        }
+    };
+    let is_filtered = module_filter.is_some();
     // A task that outlived its setting — a delete that failed, a config changed
     // elsewhere — must not go on scanning behind the user's back.
     if args.helper && !env.config.helper_enabled {
@@ -487,6 +546,18 @@ async fn run_headless_impl(
         env.engine.clone()
     };
 
+    let selected_modules = if let Some(ref filter) = module_filter {
+        match active_engine.filter_modules(filter) {
+            Ok(modules) => Some(modules),
+            Err(err) => {
+                eprintln!("WinMedic: {err}");
+                return Ok(exit_code::USAGE);
+            }
+        }
+    } else {
+        None
+    };
+
     // A report covers what this run did, not the whole audit history.
     let run_started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let this_run = || {
@@ -502,6 +573,13 @@ async fn run_headless_impl(
                 "Starting offline WinMedic diagnostics for {}...\n",
                 offline_dir.display()
             );
+        } else if let Some(ref selected) = selected_modules {
+            let ids = selected
+                .iter()
+                .map(|m| m.id())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Starting filtered WinMedic diagnostic engine ({ids})...\n");
         } else {
             println!("Starting the WinMedic diagnostic engine...\n");
         }
@@ -512,9 +590,18 @@ async fn run_headless_impl(
 
     let scan_cancel = env.cancel.clone();
     let engine_for_scan = active_engine.clone();
+    let scan_modules = selected_modules.clone();
     let scan_started = std::time::Instant::now();
-    let engine_handle =
-        tokio::spawn(async move { engine_for_scan.run_scan(tx, scan_cancel).await });
+    let engine_handle = tokio::spawn(async move {
+        match scan_modules {
+            Some(modules) => {
+                engine_for_scan
+                    .run_scan_modules(&modules, tx, scan_cancel)
+                    .await
+            }
+            None => engine_for_scan.run_scan(tx, scan_cancel).await,
+        }
+    });
 
     let mut scan_cancelled = false;
     let mut failed_modules = HashMap::new();
@@ -593,9 +680,10 @@ async fn run_headless_impl(
 
     let health_score = DiagnosticEngine::calculate_health_score(&issues);
 
-    // Before/after scan diff against the previous completed online scan.
-    // Incomplete (cancelled or failed-module) runs never overwrite the baseline.
-    let mut scan_diff: Option<ScanDiff> = if !is_offline && !scan_cancelled {
+    // Before/after scan diff against the previous completed full online scan.
+    // Offline, filtered (--only/--skip), cancelled, or failed-module runs
+    // never compute a misleading partial diff or overwrite the baseline.
+    let mut scan_diff: Option<ScanDiff> = if !is_offline && !is_filtered && !scan_cancelled {
         let current_snapshot = ScanSnapshot::from_issues(&issues, health_score);
         let diff = env
             .snapshot_store
@@ -1012,6 +1100,8 @@ mod tests {
             &["--helper", "--output", "out.json"],
             &["--helper", "--output-ai", "ai.md"],
             &["--helper", "--no-vss"],
+            &["--helper", "--only", "network"],
+            &["--helper", "--skip", "tweaks"],
             &["--helper", "--uninstall"],
             &["--helper", "--purge"],
             &["--helper", "--offline", r"D:\Windows"],
@@ -1034,11 +1124,15 @@ mod tests {
             &["--uninstall", "--output", "out.json"],
             &["--uninstall", "--output-ai", "ai.md"],
             &["--uninstall", "--no-vss"],
+            &["--uninstall", "--only", "network"],
+            &["--uninstall", "--skip", "tweaks"],
             &["--uninstall", "--helper"],
             &["--uninstall", "--offline", r"D:\Windows"],
             &["--uninstall", "--purge", "--scan"],
             &["--uninstall", "--purge", "--auto-fix"],
             &["--uninstall", "--purge", "--json"],
+            &["--uninstall", "--purge", "--only", "network"],
+            &["--uninstall", "--purge", "--skip", "tweaks"],
             &["--purge", "--scan"],
             &["--purge", "--auto-fix"],
             &["--purge", "--dry-run"],
@@ -1046,6 +1140,8 @@ mod tests {
             &["--purge", "--output", "out.json"],
             &["--purge", "--output-ai", "ai.md"],
             &["--purge", "--no-vss"],
+            &["--purge", "--only", "network"],
+            &["--purge", "--skip", "tweaks"],
             &["--purge", "--offline", r"D:\Windows"],
         ];
         for argv in uninstall_conflicts {
@@ -2088,6 +2184,325 @@ mod tests {
         assert_eq!(
             unloads, loads,
             "CLI must flush pending offline hive unloads after run_repairs (loads={loads}, unloads={unloads})"
+        );
+    }
+
+    #[test]
+    fn cli_only_and_skip_parse_headless_and_enforce_conflicts() {
+        let only = parse(&["--only", " network, , STORAGE, "]).unwrap();
+        assert!(only.is_headless(), "--only must run headless, not open GUI");
+        assert!(!only.runs_repairs());
+        assert_eq!(crash_mode(&only), "--scan");
+        assert_eq!(
+            parse_cli_module_filter(&only).unwrap(),
+            Some(ModuleFilter::Only(vec![
+                "network".to_string(),
+                "STORAGE".to_string(),
+            ]))
+        );
+
+        let skip = parse(&["--skip", "tweaks,event_log", "--dry-run"]).unwrap();
+        assert!(skip.is_headless(), "--skip must run headless, not open GUI");
+        assert!(skip.runs_repairs());
+        assert_eq!(crash_mode(&skip), "--dry-run");
+        assert_eq!(
+            parse_cli_module_filter(&skip).unwrap(),
+            Some(ModuleFilter::Skip(vec![
+                "tweaks".to_string(),
+                "event_log".to_string(),
+            ]))
+        );
+
+        let autofix = parse(&["--auto-fix", "--no-vss", "--only", "network"]).unwrap();
+        assert!(autofix.is_headless());
+        assert!(autofix.runs_repairs());
+        assert_eq!(crash_mode(&autofix), "--auto-fix");
+
+        assert!(parse(&["--scan", "--only", "network", "--json"]).is_ok());
+        assert!(parse(&["--scan", "--skip", "tweaks", "--output", "r.json"]).is_ok());
+        assert!(parse(&["--scan", "--only", "network", "--output-ai", "a.md"]).is_ok());
+
+        let conflicts: &[&[&str]] = &[
+            &["--only", "network", "--skip", "storage"],
+            &["--only", "network", "--offline", r"D:\Windows"],
+            &["--skip", "tweaks", "--offline", r"D:\Windows"],
+            &["--only", "network", "--helper"],
+            &["--skip", "tweaks", "--helper"],
+            &["--only", "network", "--uninstall"],
+            &["--skip", "tweaks", "--uninstall"],
+            &["--only", "network", "--uninstall", "--purge"],
+            &["--skip", "tweaks", "--uninstall", "--purge"],
+            &["--only", "network", "--purge"],
+            &["--skip", "tweaks", "--purge"],
+            &["--only", "network", "--no-vss"],
+            &["--skip", "tweaks", "--no-vss"],
+            &["--only"],
+            &["--skip"],
+        ];
+        for argv in conflicts {
+            let err = parse(argv).expect_err(&format!("expected error for {argv:?}"));
+            assert_eq!(
+                exit_code::from_command_line(err.use_stderr()),
+                exit_code::USAGE,
+                "unexpected exit code for {argv:?}"
+            );
+        }
+
+        // Defensive checks for hand-built conflicting CliArgs structs.
+        let mut both = parse(&[]).unwrap();
+        both.only = Some("network".to_string());
+        both.skip = Some("storage".to_string());
+        assert!(parse_cli_module_filter(&both).is_err());
+
+        let mut with_offline = parse(&[]).unwrap();
+        with_offline.only = Some("network".to_string());
+        with_offline.offline = Some(PathBuf::from(r"D:\Windows"));
+        assert!(parse_cli_module_filter(&with_offline).is_err());
+
+        let mut with_helper = parse(&[]).unwrap();
+        with_helper.skip = Some("tweaks".to_string());
+        with_helper.helper = true;
+        assert!(parse_cli_module_filter(&with_helper).is_err());
+    }
+
+    #[tokio::test]
+    async fn headless_only_and_skip_validate_ids_and_preserve_snapshot_and_reports() {
+        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
+        use std::sync::Mutex;
+        use tokio::sync::mpsc::Sender;
+
+        struct SpyModule {
+            id: &'static str,
+            issue_id: &'static str,
+            severity: Severity,
+            scanned: Arc<Mutex<Vec<&'static str>>>,
+            fixed: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DiagnosticModule for SpyModule {
+            fn id(&self) -> &'static str {
+                self.id
+            }
+            fn name(&self) -> &'static str {
+                self.id
+            }
+            fn description(&self) -> &'static str {
+                "Spy module"
+            }
+            fn icon(&self) -> &'static str {
+                "*"
+            }
+            async fn scan(
+                &self,
+                _progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                self.scanned.lock().unwrap().push(self.id);
+                Ok(vec![Issue::new(
+                    self.issue_id,
+                    self.id,
+                    self.id,
+                    "Test",
+                    self.severity,
+                    RiskScore::Low,
+                    "desc",
+                    "details",
+                    "fix",
+                    vec!["Apply spy fix".to_string()],
+                )])
+            }
+            async fn fix(
+                &self,
+                issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                self.fixed.lock().unwrap().push(issue_id.to_string());
+                Ok(format!("fixed {issue_id}"))
+            }
+        }
+
+        let make_spy_env = |dir: &TempDir, store: ScanSnapshotStore| {
+            let scanned = Arc::new(Mutex::new(Vec::new()));
+            let fixed = Arc::new(Mutex::new(Vec::new()));
+            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+            let engine = Arc::new(
+                DiagnosticEngine::with_modules(vec![
+                    Arc::new(SpyModule {
+                        id: "network",
+                        issue_id: "net_1",
+                        severity: Severity::Warning,
+                        scanned: scanned.clone(),
+                        fixed: fixed.clone(),
+                    }),
+                    Arc::new(SpyModule {
+                        id: "storage",
+                        issue_id: "stor_1",
+                        severity: Severity::Critical,
+                        scanned: scanned.clone(),
+                        fixed: fixed.clone(),
+                    }),
+                ])
+                .with_audit_log(audit_logger.clone()),
+            );
+            let mut env = test_headless_env_with_mock(
+                dir,
+                AppConfig {
+                    create_vss_before_repair: false,
+                    ..AppConfig::default()
+                },
+                CancellationToken::new(),
+                Arc::new(MockCommandRunner::with_default_success()),
+                store,
+            );
+            env.audit_logger = audit_logger;
+            env.engine = engine;
+            (env, scanned, fixed)
+        };
+
+        let seed_baseline = |store: &ScanSnapshotStore| {
+            let prev = ScanSnapshot::from_issues_at(
+                &[
+                    Issue::new(
+                        "net_1",
+                        "network",
+                        "Old network warning",
+                        "Network",
+                        Severity::Warning,
+                        RiskScore::Low,
+                        "desc",
+                        "details",
+                        "fix",
+                        vec![],
+                    ),
+                    Issue::new(
+                        "stor_1",
+                        "storage",
+                        "Old storage critical",
+                        "Storage",
+                        Severity::Critical,
+                        RiskScore::Low,
+                        "desc",
+                        "details",
+                        "fix",
+                        vec![],
+                    ),
+                ],
+                65,
+                "2026-12-12 08:00:00",
+            );
+            store.save(&prev).unwrap();
+            prev
+        };
+
+        // 1. Unknown module ID, empty list, all-excluded --skip, and hand-built
+        //    conflicting flags all return USAGE (8) without scanning or touching files.
+        let dir_err = TempDir::new("cli_filter_invalid");
+        let snap_err = ScanSnapshotStore::at_path(dir_err.join("last_scan_snapshot.json"));
+        let baseline_err = seed_baseline(&snap_err);
+        let kept_report = dir_err.write_file("report.json", "keep");
+        let kept_ai = dir_err.write_file("ai.md", "keep");
+
+        let mut hand_built_conflict = parse(&[]).unwrap();
+        hand_built_conflict.only = Some("network".to_string());
+        hand_built_conflict.helper = true;
+
+        let invalid_cases = [
+            parse(&[
+                "--scan",
+                "--only",
+                "bogus",
+                "--output",
+                kept_report.to_str().unwrap(),
+                "--output-ai",
+                kept_ai.to_str().unwrap(),
+            ])
+            .unwrap(),
+            parse(&["--scan", "--only", " , , "]).unwrap(),
+            parse(&["--scan", "--skip", "   "]).unwrap(),
+            parse(&["--scan", "--skip", "network,storage"]).unwrap(),
+            hand_built_conflict,
+        ];
+        for args in invalid_cases {
+            let (env, scanned, fixed) = make_spy_env(&dir_err, snap_err.clone());
+            let code = run_headless_with(args, env).await.unwrap();
+            assert_eq!(code, exit_code::USAGE);
+            assert!(scanned.lock().unwrap().is_empty());
+            assert!(fixed.lock().unwrap().is_empty());
+            assert_eq!(snap_err.load(), Some(baseline_err.clone()));
+            assert_eq!(std::fs::read_to_string(&kept_report).unwrap(), "keep");
+            assert_eq!(std::fs::read_to_string(&kept_ai).unwrap(), "keep");
+        }
+
+        // 2. --only runs only matching modules, preserves snapshot, and omits scan_diff.
+        let dir_only = TempDir::new("cli_filter_only");
+        let snap_only = ScanSnapshotStore::at_path(dir_only.join("last_scan_snapshot.json"));
+        let baseline_only = seed_baseline(&snap_only);
+        let ai_only = dir_only.join("ai.md");
+        let (env_only, scanned_only, fixed_only) = make_spy_env(&dir_only, snap_only.clone());
+        let args_only = parse(&[
+            "--scan",
+            "--only",
+            " Network, ,",
+            "--json",
+            "--output-ai",
+            ai_only.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut json_only = Vec::new();
+        let code_only = run_headless_impl(args_only, env_only, |j| json_only.push(j.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(code_only, exit_code::WARNINGS);
+        assert_eq!(*scanned_only.lock().unwrap(), vec!["network"]);
+        assert!(fixed_only.lock().unwrap().is_empty());
+        assert_eq!(snap_only.load(), Some(baseline_only));
+        let doc_only: serde_json::Value = serde_json::from_str(&json_only[0]).unwrap();
+        assert_eq!(doc_only["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(doc_only["issues"][0]["id"], "net_1");
+        assert!(doc_only.get("scan_diff").is_none());
+        assert!(
+            !std::fs::read_to_string(&ai_only)
+                .unwrap()
+                .contains("## Changes Since Last Scan")
+        );
+
+        // 3. --skip with --dry-run simulates only unskipped modules and preserves snapshot.
+        let dir_dry = TempDir::new("cli_filter_skip_dry");
+        let snap_dry = ScanSnapshotStore::at_path(dir_dry.join("last_scan_snapshot.json"));
+        let baseline_dry = seed_baseline(&snap_dry);
+        let (env_dry, scanned_dry, fixed_dry) = make_spy_env(&dir_dry, snap_dry.clone());
+        let args_dry = parse(&["--dry-run", "--skip", "storage", "--json"]).unwrap();
+        let mut json_dry = Vec::new();
+        let code_dry = run_headless_impl(args_dry, env_dry, |j| json_dry.push(j.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(code_dry, exit_code::WARNINGS);
+        assert_eq!(*scanned_dry.lock().unwrap(), vec!["network"]);
+        assert!(fixed_dry.lock().unwrap().is_empty());
+        assert_eq!(snap_dry.load(), Some(baseline_dry));
+        let doc_dry: serde_json::Value = serde_json::from_str(&json_dry[0]).unwrap();
+        assert_eq!(doc_dry["issues"][0]["id"], "net_1");
+        assert_eq!(doc_dry["issues"][0]["is_fixed"], false);
+        assert!(doc_dry.get("scan_diff").is_none());
+
+        // 4. --only with --auto-fix repairs only selected module and preserves snapshot.
+        let dir_fix = TempDir::new("cli_filter_only_fix");
+        let snap_fix = ScanSnapshotStore::at_path(dir_fix.join("last_scan_snapshot.json"));
+        let baseline_fix = seed_baseline(&snap_fix);
+        let (env_fix, scanned_fix, fixed_fix) = make_spy_env(&dir_fix, snap_fix.clone());
+        let audit_fix = env_fix.audit_logger.clone();
+        let args_fix = parse(&["--auto-fix", "--no-vss", "--only", "network", "--json"]).unwrap();
+        let code_fix = run_headless_impl(args_fix, env_fix, |_| ()).await.unwrap();
+        assert_eq!(code_fix, exit_code::OK);
+        assert_eq!(*scanned_fix.lock().unwrap(), vec!["network"]);
+        assert_eq!(*fixed_fix.lock().unwrap(), vec!["net_1"]);
+        assert_eq!(snap_fix.load(), Some(baseline_fix));
+        assert!(
+            audit_fix
+                .get_history()
+                .iter()
+                .any(|e| e.action_type == "FIX" && e.module_id == "network"),
+            "filtered --auto-fix must preserve the engine audit logger"
         );
     }
 }

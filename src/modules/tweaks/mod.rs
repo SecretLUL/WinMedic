@@ -31,6 +31,7 @@ mod services;
 mod shell_tools;
 pub mod system_acls;
 mod tls;
+pub mod uac_pol;
 
 #[cfg(test)]
 mod security_tests;
@@ -131,6 +132,10 @@ pub struct TweaksModule {
     /// automatically for the production runner and kept `None` in `with_paths`
     /// unless a test injects a mock inspector.
     acl_inspector: Option<Arc<dyn system_acls::AclInspector>>,
+    /// Injectable seams for UAC (`EnableLUA`), local Group Policy
+    /// (`Registry.pol`), and orphaned third-party AV checks. Enabled
+    /// automatically for the production runner and kept inert in `with_paths`.
+    uac_pol_seams: uac_pol::UacPolSeams,
 }
 
 struct PolicyScanOutcome {
@@ -184,6 +189,7 @@ impl TweaksModule {
             module
                 .with_direct_registry(Arc::new(registry::Win32DirectRegistry))
                 .with_acl_inspector(Arc::new(system_acls::Win32AclInspector))
+                .with_uac_pol_seams(uac_pol::UacPolSeams::production())
         } else {
             module
         }
@@ -214,6 +220,7 @@ impl TweaksModule {
             not_checked: Default::default(),
             direct_reg: None,
             acl_inspector: None,
+            uac_pol_seams: uac_pol::UacPolSeams::inert(),
         }
     }
 
@@ -229,6 +236,22 @@ impl TweaksModule {
     pub fn with_acl_inspector(mut self, acl_inspector: Arc<dyn system_acls::AclInspector>) -> Self {
         self.acl_inspector = Some(acl_inspector);
         self
+    }
+
+    /// For tests (and production wiring): OS seams for UAC (`EnableLUA`),
+    /// local Group Policy (`Registry.pol`), and orphaned AV registration checks.
+    pub fn with_uac_pol_seams(mut self, seams: uac_pol::UacPolSeams) -> Self {
+        self.uac_pol_seams = seams;
+        self
+    }
+
+    fn uac_pol_paths(&self) -> uac_pol::UacPolPaths {
+        uac_pol::UacPolPaths::new(
+            self.local_policy_path.clone(),
+            self.user_policy_path.clone(),
+            self.backup_dir.clone(),
+            self.windows_root.clone(),
+        )
     }
 
     /// For tests: override the local user Group Policy `User\Registry.pol` path.
@@ -2285,7 +2308,7 @@ impl DiagnosticModule for TweaksModule {
     }
 
     fn description(&self) -> &'static str {
-        "Finds what tweak and debloat tools leave behind: disabled core services and system devices, services kept in shared processes, update, Store and Defender policies, and hosts entries that block Windows"
+        "Finds what tweak and debloat tools leave behind: disabled core services and system devices, services kept in shared processes, update, Store and Defender policies, UAC and local Group Policy health, orphaned antivirus registrations, and hosts entries that block Windows"
     }
 
     fn icon(&self) -> &'static str {
@@ -2886,6 +2909,18 @@ impl DiagnosticModule for TweaksModule {
             issues
                 .extend(system_acls::scan(inspector, &self.windows_root, &self.not_checked).await);
         }
+        let uac_pol_paths = self.uac_pol_paths();
+        issues.extend(
+            uac_pol::scan(
+                &*self.runner,
+                &self.config,
+                &uac_pol_paths,
+                &*self.drive_type,
+                &self.uac_pol_seams,
+                &self.not_checked,
+            )
+            .await,
+        );
 
         // 11. hosts
         send_progress(
@@ -3038,6 +3073,17 @@ impl DiagnosticModule for TweaksModule {
                 &self.backup_dir,
                 &self.windows_root,
                 inspector,
+            )
+            .await;
+        }
+        if uac_pol::handles_issue(issue_id) {
+            let uac_pol_paths = self.uac_pol_paths();
+            return uac_pol::fix(
+                issue_id,
+                &*self.runner,
+                &self.config,
+                &uac_pol_paths,
+                &self.uac_pol_seams,
             )
             .await;
         }
