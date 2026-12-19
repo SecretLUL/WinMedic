@@ -10,7 +10,7 @@ use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cli::{CliArgs, crash_mode, run_headless, run_uninstall};
+use cli::{CliArgs, crash_mode, run_headless, run_inspection, run_uninstall};
 use engine::exit_code;
 use utils::admin::is_admin;
 
@@ -121,6 +121,13 @@ fn load_dlls_from_system32_only() {
 /// life of the window — building a runtime from inside another one panics.
 /// Each branch therefore owns its own.
 fn run(args: CliArgs) -> Result<u8, Box<dyn std::error::Error>> {
+    // Read-only inspection commands (`--status`, `--show`, `--list-modules`,
+    // `--history`) do not mutate Windows, so they run cleanly without
+    // Administrator rights, leftover sweeping, or spawning a Tokio runtime.
+    if args.is_read_only_inspection() {
+        return Ok(run_inspection(&args));
+    }
+
     // The manifest has Windows ask for Administrator rights before WinMedic
     // starts (build.rs). Only a start that bypasses it, such as the
     // RunAsInvoker compatibility layer, gets here without them, and every

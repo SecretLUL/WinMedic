@@ -575,6 +575,15 @@ fn capture_copy_ai_and_diff_screenshots() {
         let buf = h_advice.save_png(&out_dir.join(format!("easy_advice_copied_{tag}_960x640.png")));
         assert!(distinct_pixel_colors(&buf) >= 5);
 
+        // Advanced Mode (960x640 min width): Verify RGB/Aurora "Copy for AI" button and layout.
+        let mut adv_min_ai = rich_advanced_findings_app(theme);
+        adv_min_ai.scan.last_diff =
+            Some(make_diff(&adv_min_ai.issues, adv_min_ai.scan.health_score));
+        let h_adv_min_ai = GuiHarness::sized(adv_min_ai, 960, 640);
+        let buf = h_adv_min_ai
+            .save_png(&out_dir.join(format!("advanced_diff_copy_ai_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
         // Advanced Mode (1280x820): ScanDiff strip + Copy for AI button + Findings master-detail.
         let mut adv_app = rich_advanced_findings_app(theme);
         let adv_diff = make_diff(&adv_app.issues, adv_app.scan.health_score);
