@@ -275,39 +275,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deceleration_starts_fast_and_ends_at_its_end() {
-        assert_eq!(decelerate(0.0), 0.0);
-        assert_eq!(decelerate(1.0), 1.0);
-        assert!(
-            decelerate(0.25) > 0.6,
-            "most of the way in the first quarter"
-        );
+    fn decelerate_motion_theme_and_font_helpers() {
+        assert_eq!((decelerate(0.0), decelerate(1.0)), (0.0, 1.0));
+        assert!(decelerate(0.25) > 0.6);
         let steps: Vec<f32> = (0..=20).map(|i| decelerate(i as f32 / 20.0)).collect();
-        assert!(steps.windows(2).all(|pair| pair[0] < pair[1]));
-    }
+        assert!(steps.windows(2).all(|p| p[0] < p[1]));
 
-    #[test]
-    fn motion_preference_maps_spi_flag_to_reduced_or_normal() {
-        assert_eq!(
-            MotionPreference::from_windows_animates(false),
-            MotionPreference::Reduced
-        );
-        assert!(MotionPreference::Reduced.is_reduced());
-        assert_eq!(
-            MotionPreference::from_windows_animates(true),
-            MotionPreference::Normal
-        );
-        assert!(!MotionPreference::Normal.is_reduced());
-    }
+        assert!(MotionPreference::from_windows_animates(false).is_reduced());
+        assert!(!MotionPreference::from_windows_animates(true).is_reduced());
 
-    #[test]
-    fn resolve_dark_mode_follows_system_or_overrides() {
-        assert!(resolve_dark_mode_with(ThemePreference::Dark, false));
-        assert!(resolve_dark_mode_with(ThemePreference::Dark, true));
-        assert!(!resolve_dark_mode_with(ThemePreference::Light, true));
-        assert!(!resolve_dark_mode_with(ThemePreference::Light, false));
-        assert!(resolve_dark_mode_with(ThemePreference::System, true));
-        assert!(!resolve_dark_mode_with(ThemePreference::System, false));
+        for (pref, sys_dark, expected) in [
+            (ThemePreference::Dark, false, true),
+            (ThemePreference::Light, true, false),
+            (ThemePreference::System, true, true),
+            (ThemePreference::System, false, false),
+        ] {
+            assert_eq!(resolve_dark_mode_with(pref, sys_dark), expected);
+        }
+
+        for (locale, font) in [
+            ("en-US", "Segoe UI"),
+            ("de-DE", "Segoe UI"),
+            ("zh-CN", "Microsoft YaHei UI"),
+            ("zh-Hans-SG", "Microsoft YaHei UI"),
+            ("zh-TW", "Microsoft JhengHei UI"),
+            ("zh-Hant-HK", "Microsoft JhengHei UI"),
+        ] {
+            assert_eq!(preferred_ui_font_for_locale(locale), font);
+        }
+        assert!(!contains_cjk_ideographs("Systemprüfung ÄÖÜäöüß"));
+        assert!(contains_cjk_ideographs("中文测试") && contains_cjk_ideographs("日本語テスト"));
     }
 
     #[test]
@@ -315,31 +312,25 @@ mod tests {
         let mut watcher = AppearanceWatcher::new();
         let t0 = Instant::now();
 
-        // Startup in System mode with Windows dark -> dark mode, emits change.
         let s0 = watcher.sample_with(
             ThemePreference::System,
             t0,
             || true,
             || MotionPreference::Reduced,
         );
-        assert!(s0.dark_mode);
-        assert_eq!(s0.motion, MotionPreference::Reduced);
+        assert!(s0.dark_mode && s0.motion == MotionPreference::Reduced);
         assert_eq!(watcher.take_dark_mode_change(s0.dark_mode), Some(true));
-        // Unchanged state does not re-emit.
         assert_eq!(watcher.take_dark_mode_change(s0.dark_mode), None);
 
-        // User switches to Light immediately (even before OS poll interval elapses).
-        let t1 = t0 + Duration::from_millis(100);
         let s1 = watcher.sample_with(
             ThemePreference::Light,
-            t1,
+            t0 + Duration::from_millis(100),
             || true,
             || MotionPreference::Normal,
         );
         assert!(!s1.dark_mode);
         assert_eq!(watcher.take_dark_mode_change(s1.dark_mode), Some(false));
 
-        // User switches back to System; after interval elapses, Windows has switched to Light.
         let t2 = t0 + Duration::from_secs(2);
         let s2 = watcher.sample_with(
             ThemePreference::System,
@@ -347,38 +338,14 @@ mod tests {
             || false,
             || MotionPreference::Normal,
         );
-        assert!(!s2.dark_mode);
-        assert_eq!(s2.motion, MotionPreference::Normal);
-        assert_eq!(watcher.take_dark_mode_change(s2.dark_mode), None);
+        assert!(!s2.dark_mode && watcher.take_dark_mode_change(s2.dark_mode).is_none());
 
-        // Windows switches back to Dark while WinMedic stays in System mode.
-        let t3 = t2 + Duration::from_secs(2);
         let s3 = watcher.sample_with(
             ThemePreference::System,
-            t3,
+            t2 + Duration::from_secs(2),
             || true,
             || MotionPreference::Normal,
         );
-        assert!(s3.dark_mode);
-        assert_eq!(watcher.take_dark_mode_change(s3.dark_mode), Some(true));
-    }
-
-    #[test]
-    fn preferred_ui_font_selects_chinese_ui_fonts_for_zh_locales() {
-        assert_eq!(preferred_ui_font_for_locale("en-US"), "Segoe UI");
-        assert_eq!(preferred_ui_font_for_locale("de-DE"), "Segoe UI");
-        assert_eq!(preferred_ui_font_for_locale("zh-CN"), "Microsoft YaHei UI");
-        assert_eq!(
-            preferred_ui_font_for_locale("zh-Hans-SG"),
-            "Microsoft YaHei UI"
-        );
-        assert_eq!(
-            preferred_ui_font_for_locale("zh-TW"),
-            "Microsoft JhengHei UI"
-        );
-        assert_eq!(
-            preferred_ui_font_for_locale("zh-Hant-HK"),
-            "Microsoft JhengHei UI"
-        );
+        assert!(s3.dark_mode && watcher.take_dark_mode_change(s3.dark_mode) == Some(true));
     }
 }

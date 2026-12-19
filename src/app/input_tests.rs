@@ -8,14 +8,12 @@ fn backup(id: &str) -> BackupRecord {
     BackupRecord {
         id: id.to_string(),
         timestamp: "2026-01-01 12:00:00".to_string(),
-        description: format!("backup {}", id),
-        key_path: format!("HKCU\\Test\\{}", id),
-        file_path: format!("C:\\backups\\{}.reg", id),
+        description: format!("backup {id}"),
+        key_path: format!(r"HKCU\Test\{id}"),
+        file_path: format!(r"C:\backups\{id}.reg"),
     }
 }
 
-/// An `App` in Advanced mode, set rather than read from the developer's
-/// own config, because Easy mode leaves most of the bindings below inert.
 fn app() -> App {
     let mut app = App::new();
     app.issues.clear();
@@ -23,315 +21,88 @@ fn app() -> App {
     app
 }
 
+fn sample_issue(id: &str, module: &str, severity: Severity) -> Issue {
+    Issue::new(
+        id,
+        module,
+        format!("Title {id}"),
+        "Category",
+        severity,
+        RiskScore::Low,
+        "description",
+        "details",
+        "fix",
+        vec![],
+    )
+}
+
 fn app_with_issues() -> App {
     let mut app = app();
     app.issues = vec![
-        Issue::new(
-            "a",
-            "network",
-            "DNS cache full",
-            "Network",
-            Severity::Critical,
-            RiskScore::Low,
-            "description",
-            "details",
-            "fix",
-            vec![],
-        ),
-        Issue::new(
-            "b",
-            "storage",
-            "Temp bloat",
-            "Storage",
-            Severity::Warning,
-            RiskScore::Low,
-            "description",
-            "details",
-            "fix",
-            vec![],
-        ),
+        sample_issue("a", "network", Severity::Critical),
+        sample_issue("b", "storage", Severity::Warning),
     ];
     app
 }
 
 #[test]
-fn a_pending_confirmation_swallows_every_other_key() {
-    let mut app = app();
-    app.pending_confirm = Some(ConfirmRequest::Remove);
+fn modals_and_overlays_absorb_shortcuts_and_only_accept_own_keys() {
+    // 1. Pending confirmation absorbs arbitrary keys, dismisses on Esc/n/N, confirms on y.
+    let mut a = app();
+    a.pending_confirm = Some(ConfirmRequest::Remove);
+    for key in [
+        Key::Char('q'),
+        Key::Char(' '),
+        Key::Enter,
+        Key::Char('j'),
+        Key::F7,
+    ] {
+        handle_key(&mut a, key);
+        assert!(a.pending_confirm.is_some(), "{key:?} must not close modal");
+    }
+    assert!(!a.should_quit && a.config.advanced_mode);
 
-    // 'q' or other arbitrary keys would normally trigger actions, but must be swallowed without dismissing.
-    handle_key(&mut app, Key::Char('q'));
-    assert!(!app.should_quit, "the modal must absorb the keystroke");
-    assert!(
-        app.pending_confirm.is_some(),
-        "unrelated keys must not dismiss the modal"
-    );
+    for dismiss in [Key::Esc, Key::Char('n'), Key::Char('N')] {
+        a.pending_confirm = Some(ConfirmRequest::Remove);
+        handle_key(&mut a, dismiss);
+        assert!(a.pending_confirm.is_none(), "{dismiss:?} must dismiss");
+    }
 
-    // 'n' or Esc dismisses the confirmation.
-    handle_key(&mut app, Key::Esc);
-    assert!(app.pending_confirm.is_none(), "Esc dismisses the modal");
-}
-
-#[test]
-fn confirm_modal_keys_test() {
-    let mut app = app();
-
-    // Dismiss via 'n'
-    app.pending_confirm = Some(ConfirmRequest::Remove);
-    handle_key(&mut app, Key::Char(' '));
-    assert!(app.pending_confirm.is_some(), "Space ignored");
-    handle_key(&mut app, Key::Char('n'));
-    assert!(app.pending_confirm.is_none(), "'n' dismisses");
-
-    // Dismiss via 'N'
-    app.pending_confirm = Some(ConfirmRequest::Remove);
-    handle_key(&mut app, Key::Char('N'));
-    assert!(app.pending_confirm.is_none(), "'N' dismisses");
-
-    // Confirm via 'y'
-    app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
+    a.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
         current_version: "0.1.0".into(),
         latest_version: "0.2.0".into(),
         release_url: "https://example.com".into(),
         download: None,
     });
-    handle_key(&mut app, Key::Char('y'));
-    assert!(app.pending_confirm.is_none(), "'y' confirms");
+    handle_key(&mut a, Key::Char('y'));
+    assert!(a.pending_confirm.is_none());
 
-    // Confirm via 'Enter'
-    app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
-        current_version: "0.1.0".into(),
-        latest_version: "0.2.0".into(),
-        release_url: "https://example.com".into(),
-        download: None,
-    });
-    handle_key(&mut app, Key::Enter);
-    handle_key(&mut app, Key::Char('j'));
-    assert!(
-        app.pending_confirm.is_some(),
-        "Enter and 'j' move through lists; they answer no dialog"
-    );
+    // 2. Help overlay absorbs navigation/mode keys and closes on Esc.
+    let mut a = app();
+    a.overlays.show_help = true;
+    a.active_tab = TAB_HOME;
+    handle_key(&mut a, Key::Char('2'));
+    handle_key(&mut a, Key::F7);
+    assert!(a.overlays.show_help && a.active_tab == TAB_HOME && a.config.advanced_mode);
+    handle_key(&mut a, Key::Esc);
+    assert!(!a.overlays.show_help);
+
+    // 3. SettingInput modal absorbs global shortcuts and cancels without saving on Esc.
+    let mut a = app();
+    a.config.temp_clean_threshold_mb = 500;
+    a.active_tab = TAB_SETTINGS;
+    a.select_setting(SettingId::TempCleanThresholdMb);
+    handle_key(&mut a, Key::Enter);
+    assert!(a.overlays.setting_input.is_some());
+    handle_key(&mut a, Key::Char('q'));
+    handle_key(&mut a, Key::Char('s'));
+    assert!(!a.should_quit && !a.scan.is_scanning);
+    handle_key(&mut a, Key::Esc);
+    assert!(a.overlays.setting_input.is_none() && a.config.temp_clean_threshold_mb == 500);
 }
 
 #[test]
-fn help_overlay_only_responds_to_its_own_keys() {
-    let mut app = app();
-    app.overlays.show_help = true;
-    app.active_tab = TAB_HOME;
-
-    handle_key(&mut app, Key::Char('2'));
-    assert!(app.overlays.show_help, "still open");
-    assert_eq!(app.active_tab, TAB_HOME, "tab switch was swallowed");
-
-    handle_key(&mut app, Key::Esc);
-    assert!(!app.overlays.show_help);
-}
-
-/// `/` asks for the search box; it does not start capturing text itself.
-#[test]
-fn a_and_n_change_the_ticks_only_where_the_ticks_are_drawn() {
-    let mut app = app_with_issues();
-    app.issues[0].is_selected = false;
-    let ticks = |app: &App| -> Vec<bool> { app.issues.iter().map(|i| i.is_selected).collect() };
-    let before = ticks(&app);
-
-    app.active_tab = TAB_SETTINGS;
-    handle_key(&mut app, Key::Char('a'));
-    assert_eq!(ticks(&app), before, "a on Settings");
-    handle_key(&mut app, Key::Char('n'));
-    assert_eq!(ticks(&app), before, "n on Settings");
-
-    app.active_tab = TAB_HOME;
-    handle_key(&mut app, Key::Char('a'));
-    assert!(ticks(&app).iter().all(|ticked| *ticked));
-    handle_key(&mut app, Key::Char('n'));
-    assert!(ticks(&app).iter().all(|ticked| !*ticked));
-}
-
-#[test]
-fn slash_requests_the_search_box_only_on_the_findings_view() {
-    let mut app = app_with_issues();
-
-    app.active_tab = TAB_SETTINGS;
-    handle_key(&mut app, Key::Char('/'));
-    assert!(
-        !app.overlays.focus_search,
-        "nothing to focus on the settings view"
-    );
-
-    app.active_tab = TAB_HOME;
-    handle_key(&mut app, Key::Char('/'));
-    assert!(app.overlays.focus_search);
-    assert_eq!(app.search_query, "", "and types nothing by itself");
-}
-
-#[test]
-fn tab_navigation_wraps_in_both_directions() {
-    let mut app = app();
-    app.active_tab = TAB_COUNT - 1;
-
-    handle_key(&mut app, Key::Tab);
-    assert_eq!(app.active_tab, 0);
-
-    handle_key(&mut app, Key::BackTab);
-    assert_eq!(app.active_tab, TAB_COUNT - 1);
-}
-
-#[test]
-fn arrow_keys_and_hl_navigate_tabs_bios_style() {
-    let mut app = app();
-    app.active_tab = 0;
-
-    // Right arrow advances tab
-    handle_key(&mut app, Key::Right);
-    assert_eq!(app.active_tab, 1);
-
-    // 'h' goes back
-    handle_key(&mut app, Key::Char('h'));
-    assert_eq!(app.active_tab, 0);
-
-    // 'l' does NOT switch tabs (reserved for toggling the live log drawer).
-    handle_key(&mut app, Key::Char('l'));
-    assert_eq!(app.active_tab, 0);
-
-    // Right arrow advances tab
-    handle_key(&mut app, Key::Right);
-    assert_eq!(app.active_tab, 1);
-
-    // Left arrow goes back
-    handle_key(&mut app, Key::Left);
-    assert_eq!(app.active_tab, 0);
-
-    // Left arrow wraps to last tab
-    handle_key(&mut app, Key::Left);
-    assert_eq!(app.active_tab, TAB_COUNT - 1);
-
-    // Right arrow wraps back to first tab
-    handle_key(&mut app, Key::Right);
-    assert_eq!(app.active_tab, 0);
-}
-
-#[test]
-fn plus_and_minus_adjust_settings_on_settings_tab() {
-    let mut app = app();
-    app.active_tab = TAB_SETTINGS;
-    app.select_setting(SettingId::TempCleanThresholdMb);
-    let initial = app.config.temp_clean_threshold_mb;
-
-    handle_key(&mut app, Key::Char('+'));
-    assert_eq!(app.config.temp_clean_threshold_mb, initial + 100);
-
-    handle_key(&mut app, Key::Char('-'));
-    assert_eq!(app.config.temp_clean_threshold_mb, initial);
-
-    handle_key(&mut app, Key::Char(']'));
-    assert_eq!(app.config.temp_clean_threshold_mb, initial + 100);
-
-    handle_key(&mut app, Key::Char('['));
-    assert_eq!(app.config.temp_clean_threshold_mb, initial);
-}
-
-#[test]
-fn severity_filter_keys_only_apply_on_the_findings_view() {
-    let mut app = app_with_issues();
-
-    app.active_tab = TAB_SETTINGS;
-    handle_key(&mut app, Key::Char('c'));
-    assert_eq!(
-        app.severity_filter, None,
-        "no filtering on the settings view"
-    );
-
-    app.active_tab = TAB_HOME;
-    handle_key(&mut app, Key::Char('c'));
-    assert_eq!(app.severity_filter, Some(Severity::Critical));
-
-    // Pressing it again clears it.
-    handle_key(&mut app, Key::Char('c'));
-    assert_eq!(app.severity_filter, None);
-}
-
-#[test]
-fn escape_clears_filters_before_it_navigates_away() {
-    let mut app = app_with_issues();
-    app.active_tab = TAB_HOME;
-    app.toggle_severity_filter(Severity::Critical);
-
-    handle_key(&mut app, Key::Esc);
-    assert!(!app.has_active_filters(), "first Esc clears the filter");
-    assert_eq!(app.active_tab, TAB_HOME, "and stays put");
-
-    app.active_tab = TAB_SETTINGS;
-    handle_key(&mut app, Key::Esc);
-    assert_eq!(app.active_tab, TAB_HOME, "Esc on settings navigates back");
-}
-
-#[test]
-fn u_means_rollback_on_settings_and_update_notice_everywhere_else() {
-    let mut app = app();
-    app.active_tab = TAB_HOME;
-    app.available_update = None;
-
-    // Nothing parked, so this is a no-op rather than a modal.
-    handle_key(&mut app, Key::Char('u'));
-    assert!(app.pending_confirm.is_none());
-
-    app.active_tab = TAB_SETTINGS;
-    app.safety.backup_records.clear();
-    handle_key(&mut app, Key::Char('u'));
-    // No backups to roll back, so it explains itself instead.
-    assert!(app.pending_confirm.is_none());
-    assert!(app.status_message.is_some());
-}
-
-#[test]
-fn b_hands_the_arrow_keys_to_the_backup_list_and_back() {
-    let mut app = app();
-    app.active_tab = TAB_SETTINGS;
-    app.safety.backup_records = vec![backup("a"), backup("b"), backup("c")];
-    app.select_setting(SettingId::CreateVssBeforeRepair);
-
-    // Focus starts on the settings list.
-    handle_key(&mut app, Key::Down);
-    assert_eq!(app.selected_setting(), SettingId::AutoBackupRegistry);
-    assert_eq!(
-        app.safety.selected_backup_index, 0,
-        "the backup list stayed put"
-    );
-
-    handle_key(&mut app, Key::Char('b'));
-    handle_key(&mut app, Key::Down);
-    assert_eq!(app.safety.selected_backup_index, 1);
-    assert_eq!(
-        app.selected_setting(),
-        SettingId::AutoBackupRegistry,
-        "the settings list stayed put"
-    );
-
-    // While backups hold focus, the setting editors are inert.
-    let before = app.config.temp_clean_threshold_mb;
-    app.select_setting(SettingId::TempCleanThresholdMb);
-    handle_key(&mut app, Key::Char('+'));
-    assert_eq!(app.config.temp_clean_threshold_mb, before);
-    handle_key(&mut app, Key::Enter);
-    assert!(
-        app.overlays.setting_input.is_none(),
-        "Enter opens no input dialog"
-    );
-
-    // Esc gives the arrow keys back before it navigates anywhere.
-    handle_key(&mut app, Key::Esc);
-    assert!(!app.backups_focused());
-    assert_eq!(app.active_tab, TAB_SETTINGS, "and stays on the tab");
-
-    handle_key(&mut app, Key::Esc);
-    assert_eq!(app.active_tab, TAB_HOME);
-}
-
-/// No shortcut agrees to usage data; only Esc closes the consent modal with
-/// `share_usage_data = false`.
-#[test]
-fn no_key_agrees_to_usage_data_and_esc_declines() {
+fn usage_consent_modal_blocks_all_shortcuts_and_esc_declines() {
     for key in [
         Key::Enter,
         Key::Right,
@@ -342,252 +113,248 @@ fn no_key_agrees_to_usage_data_and_esc_declines() {
         Key::Tab,
         Key::F7,
     ] {
-        let mut app = app();
-        app.usage.question = true;
-        let mode = app.config.advanced_mode;
-        handle_key(&mut app, key);
-        assert!(app.usage.question, "{key:?} left the question");
-        assert!(!app.config.share_usage_data, "{key:?} agreed");
-        assert!(!app.scan.is_scanning, "{key:?} reached the window behind");
-        assert_eq!(app.config.advanced_mode, mode);
+        let mut a = app();
+        a.usage.question = true;
+        let mode = a.config.advanced_mode;
+        handle_key(&mut a, key);
+        assert!(a.usage.question && !a.config.share_usage_data);
+        assert!(!a.scan.is_scanning && a.config.advanced_mode == mode);
     }
 
-    let mut app = app();
-    app.usage.question = true;
-    app.usage.preview = Some("[]".to_string());
-    handle_key(&mut app, Key::Esc);
-    assert!(
-        app.usage.preview.is_none(),
-        "the first Esc closes the preview"
-    );
-    assert!(app.usage.question);
-    handle_key(&mut app, Key::Esc);
-    assert!(!app.usage.question);
-    assert!(!app.config.share_usage_data);
+    let mut a = app();
+    a.usage.question = true;
+    a.usage.preview = Some("[]".to_string());
+    handle_key(&mut a, Key::Esc);
+    assert!(a.usage.preview.is_none() && a.usage.question);
+    handle_key(&mut a, Key::Esc);
+    assert!(!a.usage.question && !a.config.share_usage_data);
 }
 
 #[test]
-fn b_does_nothing_outside_the_settings_tab() {
-    let mut app = app();
-    app.active_tab = TAB_HOME;
-
-    handle_key(&mut app, Key::Char('b'));
-    assert!(!app.backups_focused());
-}
-
-#[test]
-fn number_keys_reach_both_views_and_ignore_the_retired_ones() {
-    let mut app = app();
-
-    for (key, expected) in [('1', TAB_HOME), ('2', TAB_SETTINGS)] {
-        handle_key(&mut app, Key::Char(key));
-        assert_eq!(
-            app.active_tab, expected,
-            "'{key}' should open view {expected}"
-        );
+fn global_navigation_mode_toggle_quit_and_unbound_keys() {
+    // Tab/BackTab and Left/Right/h wrap tabs; 'l' stays put (live log toggle).
+    let mut a = app();
+    for (key, expected) in [
+        (Key::Right, 1),
+        (Key::Char('h'), 0),
+        (Key::Char('l'), 0),
+        (Key::Left, TAB_COUNT - 1),
+        (Key::Tab, 0),
+        (Key::BackTab, TAB_COUNT - 1),
+        (Key::Right, 0),
+        (Key::Char('2'), TAB_SETTINGS),
+        (Key::Char('3'), TAB_SETTINGS),
+        (Key::Char('4'), TAB_SETTINGS),
+        (Key::Char('5'), TAB_SETTINGS),
+        (Key::Char('1'), TAB_HOME),
+    ] {
+        handle_key(&mut a, key);
+        assert_eq!(a.active_tab, expected, "after {key:?}");
     }
 
-    // '3' to '5' used to reach the triage, repair and settings tabs, which
-    // are gone. They must not move the user anywhere.
-    for key in ['3', '4', '5'] {
-        handle_key(&mut app, Key::Char(key));
-        assert_eq!(app.active_tab, TAB_SETTINGS, "'{key}' is no longer bound");
-    }
-}
-
-#[test]
-fn space_toggles_the_selected_issue_on_the_findings_view() {
-    let mut app = app_with_issues();
-    app.active_tab = TAB_HOME;
-    app.selected_filtered_index = 0;
-    assert!(app.issues[0].is_selected, "issues start selected");
-
-    handle_key(&mut app, Key::Char(' '));
-    assert!(!app.issues[0].is_selected);
-
-    handle_key(&mut app, Key::Char(' '));
-    assert!(app.issues[0].is_selected);
-}
-
-#[test]
-fn dry_run_toggles_and_reports_itself() {
-    let mut app = app();
-    assert!(!app.dry_run);
-
-    handle_key(&mut app, Key::Char('d'));
-    assert!(app.dry_run);
-    assert!(app.status_message.is_some());
-
-    handle_key(&mut app, Key::Char('D'));
-    assert!(!app.dry_run);
-}
-
-#[test]
-fn quit_is_bound_in_both_cases() {
-    for c in ['q', 'Q'] {
-        let mut app = app();
-        handle_key(&mut app, Key::Char(c));
-        assert!(app.should_quit, "'{c}' should quit");
-    }
-}
-
-#[test]
-fn f7_switches_modes_from_either_view() {
-    let mut app = app();
+    // F7 switches modes on both views without changing active_tab.
     for tab in [TAB_HOME, TAB_SETTINGS] {
-        app.active_tab = tab;
-        handle_key(&mut app, Key::F7);
-        assert!(
-            !app.config.advanced_mode,
-            "F7 on view {tab} leaves Advanced"
+        a.active_tab = tab;
+        handle_key(&mut a, Key::F7);
+        assert!(!a.config.advanced_mode && a.active_tab == tab);
+        handle_key(&mut a, Key::F7);
+        assert!(a.config.advanced_mode && a.active_tab == tab);
+    }
+
+    // Unbound keys do nothing.
+    for key in [Key::Unbound, Key::Char('§')] {
+        handle_key(&mut a, key);
+    }
+    assert!(!a.should_quit && !a.overlays.show_help);
+
+    // Both 'q' and 'Q' quit.
+    for c in ['q', 'Q'] {
+        let mut q = app();
+        handle_key(&mut q, Key::Char(c));
+        assert!(q.should_quit);
+    }
+}
+
+#[test]
+fn findings_view_selection_filters_dry_run_and_cursor_keys() {
+    let mut a = app_with_issues();
+    a.issues[0].is_selected = false;
+
+    // Selection, search focus, and severity filter keys are inert on Settings tab.
+    a.active_tab = TAB_SETTINGS;
+    for key in [
+        Key::Char('a'),
+        Key::Char('n'),
+        Key::Char('/'),
+        Key::Char('c'),
+    ] {
+        handle_key(&mut a, key);
+    }
+    assert!(!a.issues[0].is_selected && a.issues[1].is_selected);
+    assert!(!a.overlays.focus_search && a.severity_filter.is_none());
+
+    // On Home tab: a/n/Space toggle selection, / focuses search, c toggles filter, d/D toggle dry_run.
+    a.active_tab = TAB_HOME;
+    handle_key(&mut a, Key::Char('a'));
+    assert!(a.issues.iter().all(|i| i.is_selected));
+    handle_key(&mut a, Key::Char(' '));
+    assert!(!a.issues[0].is_selected);
+    handle_key(&mut a, Key::Char(' '));
+    assert!(a.issues[0].is_selected);
+    handle_key(&mut a, Key::Char('n'));
+    assert!(a.issues.iter().all(|i| !i.is_selected));
+
+    handle_key(&mut a, Key::Char('/'));
+    assert!(a.overlays.focus_search && a.search_query.is_empty());
+
+    handle_key(&mut a, Key::Char('c'));
+    assert_eq!(a.severity_filter, Some(Severity::Critical));
+    handle_key(&mut a, Key::Esc);
+    assert!(!a.has_active_filters() && a.active_tab == TAB_HOME);
+
+    handle_key(&mut a, Key::Char('d'));
+    assert!(a.dry_run && a.status_message.is_some());
+    handle_key(&mut a, Key::Char('D'));
+    assert!(!a.dry_run);
+
+    // Esc on Settings returns to Home.
+    a.active_tab = TAB_SETTINGS;
+    handle_key(&mut a, Key::Esc);
+    assert_eq!(a.active_tab, TAB_HOME);
+
+    // Cursor navigation across 15 issues, and locked while scanning.
+    let mut nav = app();
+    nav.active_tab = TAB_HOME;
+    nav.issues = (0..15)
+        .map(|i| sample_issue(&format!("iss_{i}"), "sys", Severity::Info))
+        .collect();
+    for (key, expected) in [
+        (Key::Down, 1),
+        (Key::Char('j'), 2),
+        (Key::Up, 1),
+        (Key::Char('k'), 0),
+        (Key::End, 14),
+        (Key::Home, 0),
+        (Key::PageDown, 10),
+        (Key::PageDown, 14),
+        (Key::PageUp, 4),
+        (Key::PageUp, 0),
+    ] {
+        handle_key(&mut nav, key);
+        assert_eq!(nav.selected_filtered_index, expected, "after {key:?}");
+    }
+
+    nav.selected_filtered_index = 1;
+    nav.scan.is_scanning = true;
+    for key in [
+        Key::Down,
+        Key::Char('j'),
+        Key::Up,
+        Key::Char('k'),
+        Key::Home,
+        Key::End,
+        Key::PageUp,
+        Key::PageDown,
+    ] {
+        handle_key(&mut nav, key);
+        assert_eq!(
+            nav.selected_filtered_index, 1,
+            "locked while scanning: {key:?}"
         );
-        handle_key(&mut app, Key::F7);
-        assert!(app.config.advanced_mode, "F7 on view {tab} comes back");
-        assert_eq!(app.active_tab, tab);
     }
-}
-
-/// A question on screen outranks the mode, like every other key.
-#[test]
-fn f7_waits_while_a_dialog_is_open() {
-    let mut app = app();
-    app.pending_confirm = Some(ConfirmRequest::Remove);
-    handle_key(&mut app, Key::F7);
-    assert!(app.config.advanced_mode);
-
-    app.pending_confirm = None;
-    app.overlays.show_help = true;
-    handle_key(&mut app, Key::F7);
-    assert!(app.config.advanced_mode);
-}
-
-/// Easy mode draws no ticks, no filters and no simulation switch, so the
-/// keys for them must not change anything behind the user's back.
-#[test]
-fn easy_mode_leaves_the_keys_for_hidden_controls_inert() {
-    let mut app = app_with_issues();
-    app.config.advanced_mode = false;
-    app.active_tab = TAB_HOME;
-
-    for key in ['n', 'N', 'c', 'w', 'i', 'm', '/', ' ', 'd', 'j'] {
-        handle_key(&mut app, Key::Char(key));
-    }
-    handle_key(&mut app, Key::Enter);
-    handle_key(&mut app, Key::End);
-
-    assert!(app.issues.iter().all(|i| i.is_selected), "nothing unticked");
-    assert!(!app.has_active_filters(), "nothing filtered");
-    assert!(!app.overlays.focus_search, "no search box to focus");
-    assert!(!app.dry_run, "simulation untouched");
-    assert_eq!(app.selected_filtered_index, 0, "the cursor did not move");
-
-    // What the page does show still answers.
-    handle_key(&mut app, Key::Char('2'));
-    assert_eq!(app.active_tab, TAB_SETTINGS);
-    handle_key(&mut app, Key::Char('?'));
-    assert!(app.overlays.show_help);
-}
-
-/// The settings view looks the same in both modes, so it keys the same.
-#[test]
-fn easy_mode_keeps_the_settings_view_keys() {
-    let mut app = app();
-    app.config.advanced_mode = false;
-    app.active_tab = TAB_SETTINGS;
-    app.select_setting(SettingId::CreateVssBeforeRepair);
-
-    handle_key(&mut app, Key::Down);
-    assert_eq!(app.selected_setting(), SettingId::AutoBackupRegistry);
-    handle_key(&mut app, Key::Char('b'));
-    assert!(app.backups_focused());
+    nav.scan.is_scanning = false;
+    handle_key(&mut nav, Key::Down);
+    assert_eq!(nav.selected_filtered_index, 2);
 }
 
 #[test]
-fn unbound_keys_are_ignored() {
-    let mut app = app();
-    let before = app.active_tab;
+fn settings_tab_adjustments_backup_focus_and_u_key() {
+    let mut a = app();
+    a.active_tab = TAB_HOME;
+    handle_key(&mut a, Key::Char('b'));
+    assert!(!a.backups_focused());
+    handle_key(&mut a, Key::Char('u'));
+    assert!(a.pending_confirm.is_none());
 
-    for code in [Key::Unbound, Key::Char('§')] {
-        handle_key(&mut app, code);
+    a.active_tab = TAB_SETTINGS;
+    a.safety.backup_records = vec![backup("a"), backup("b"), backup("c")];
+    a.select_setting(SettingId::TempCleanThresholdMb);
+    let initial = a.config.temp_clean_threshold_mb;
+    for (key, expected) in [
+        (Key::Char('+'), initial + 100),
+        (Key::Char('-'), initial),
+        (Key::Char(']'), initial + 100),
+        (Key::Char('['), initial),
+    ] {
+        handle_key(&mut a, key);
+        assert_eq!(a.config.temp_clean_threshold_mb, expected);
     }
 
-    assert_eq!(app.active_tab, before);
-    assert!(!app.should_quit);
-    assert!(!app.overlays.show_help);
+    // 'b' hands arrows to backup list and blocks setting edits; Esc restores focus first.
+    a.select_setting(SettingId::CreateVssBeforeRepair);
+    handle_key(&mut a, Key::Down);
+    assert_eq!(a.selected_setting(), SettingId::AutoBackupRegistry);
+    assert_eq!(a.safety.selected_backup_index, 0);
+
+    handle_key(&mut a, Key::Char('b'));
+    handle_key(&mut a, Key::Down);
+    assert_eq!(a.safety.selected_backup_index, 1);
+    assert_eq!(a.selected_setting(), SettingId::AutoBackupRegistry);
+
+    a.select_setting(SettingId::TempCleanThresholdMb);
+    handle_key(&mut a, Key::Char('+'));
+    handle_key(&mut a, Key::Enter);
+    assert_eq!(a.config.temp_clean_threshold_mb, initial);
+    assert!(a.overlays.setting_input.is_none());
+
+    handle_key(&mut a, Key::Esc);
+    assert!(!a.backups_focused() && a.active_tab == TAB_SETTINGS);
+    handle_key(&mut a, Key::Esc);
+    assert_eq!(a.active_tab, TAB_HOME);
+
+    // 'u' on Settings with no backups surfaces status instead of confirm modal.
+    a.active_tab = TAB_SETTINGS;
+    a.safety.backup_records.clear();
+    a.status_message = None;
+    handle_key(&mut a, Key::Char('u'));
+    assert!(a.pending_confirm.is_none() && a.status_message.is_some());
 }
 
 #[test]
-fn setting_input_modal_swallows_shortcuts_and_cancels_on_esc() {
-    let mut app = app();
-    app.config.temp_clean_threshold_mb = 500;
-    app.active_tab = TAB_SETTINGS;
-    app.select_setting(SettingId::TempCleanThresholdMb);
-    assert_eq!(app.config.temp_clean_threshold_mb, 500);
+fn easy_mode_disables_hidden_home_controls_but_keeps_settings_and_help() {
+    let mut a = app_with_issues();
+    a.config.advanced_mode = false;
+    a.active_tab = TAB_HOME;
 
-    // Enter opens input modal
-    handle_key(&mut app, Key::Enter);
-    assert!(app.overlays.setting_input.is_some());
-
-    // Shortcuts behind the modal are swallowed
-    handle_key(&mut app, Key::Char('q'));
-    handle_key(&mut app, Key::Char('s'));
-    assert!(!app.should_quit, "modal swallows 'q'");
-    assert!(!app.scan.is_scanning, "modal swallows 's'");
-
-    // Esc cancels without saving
-    handle_key(&mut app, Key::Esc);
-    assert!(app.overlays.setting_input.is_none());
-    assert_eq!(app.config.temp_clean_threshold_mb, 500);
-}
-
-#[test]
-fn triage_navigation_keys() {
-    let mut app = app();
-    app.active_tab = TAB_HOME;
-    for i in 0..15 {
-        app.issues.push(Issue::new(
-            format!("iss_{i}"),
-            "sys",
-            format!("Issue {i}"),
-            "Category",
-            Severity::Info,
-            RiskScore::Low,
-            "Desc",
-            "Details",
-            "Fix",
-            vec![],
-        ));
+    for key in [
+        Key::Char('n'),
+        Key::Char('N'),
+        Key::Char('c'),
+        Key::Char('w'),
+        Key::Char('i'),
+        Key::Char('m'),
+        Key::Char('/'),
+        Key::Char(' '),
+        Key::Char('d'),
+        Key::Char('j'),
+        Key::Enter,
+        Key::End,
+    ] {
+        handle_key(&mut a, key);
     }
+    assert!(a.issues.iter().all(|i| i.is_selected));
+    assert!(!a.has_active_filters() && !a.overlays.focus_search && !a.dry_run);
+    assert_eq!(a.selected_filtered_index, 0);
 
-    assert_eq!(app.selected_filtered_index, 0);
+    handle_key(&mut a, Key::Char('?'));
+    assert!(a.overlays.show_help);
+    handle_key(&mut a, Key::Esc);
 
-    handle_key(&mut app, Key::Down);
-    assert_eq!(app.selected_filtered_index, 1);
-
-    handle_key(&mut app, Key::Char('j'));
-    assert_eq!(app.selected_filtered_index, 2);
-
-    handle_key(&mut app, Key::Up);
-    assert_eq!(app.selected_filtered_index, 1);
-
-    handle_key(&mut app, Key::Char('k'));
-    assert_eq!(app.selected_filtered_index, 0);
-
-    handle_key(&mut app, Key::End);
-    assert_eq!(app.selected_filtered_index, 14);
-
-    handle_key(&mut app, Key::Home);
-    assert_eq!(app.selected_filtered_index, 0);
-
-    handle_key(&mut app, Key::PageDown);
-    assert_eq!(app.selected_filtered_index, 10);
-
-    handle_key(&mut app, Key::PageDown);
-    assert_eq!(app.selected_filtered_index, 14);
-
-    handle_key(&mut app, Key::PageUp);
-    assert_eq!(app.selected_filtered_index, 4);
-
-    handle_key(&mut app, Key::PageUp);
-    assert_eq!(app.selected_filtered_index, 0);
+    handle_key(&mut a, Key::Char('2'));
+    assert_eq!(a.active_tab, TAB_SETTINGS);
+    a.select_setting(SettingId::CreateVssBeforeRepair);
+    handle_key(&mut a, Key::Down);
+    assert_eq!(a.selected_setting(), SettingId::AutoBackupRegistry);
+    handle_key(&mut a, Key::Char('b'));
+    assert!(a.backups_focused());
 }

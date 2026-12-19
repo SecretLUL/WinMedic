@@ -161,7 +161,10 @@ mod tests {
     use super::*;
     use crate::utils::decode::decode_output;
     use crate::utils::event_xml::parse_events;
+    use crate::utils::test_tmp::TempDir;
     use chrono::TimeZone;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
 
     const OWN_CRASH: &[u8] =
         include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000_winmedic.bin");
@@ -175,10 +178,11 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_crash_is_offered_once() {
+    fn offer_deduplicates_respects_lookback_and_gates_sending() {
+        // Newest crash is offered once and watermarked.
         let mut app = App::new();
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
-        let offer = app.overlays.crash_offer.clone().unwrap();
+        let offer = app.overlays.crash_offer.clone().expect("crash offered");
         assert_eq!(
             offer.crash.summary,
             "Exception c0000409 in winmedic.exe+0x1035"
@@ -193,81 +197,73 @@ mod tests {
             a_day_after_it() + chrono::Duration::hours(1),
         );
         assert_eq!(app.overlays.crash_offer, None);
-    }
 
-    #[test]
-    fn the_first_look_goes_back_a_week_and_no_further() {
-        let mut app = App::new();
-        app.offer_crashes(
+        // First look stops at FIRST_LOOK_BACK_DAYS.
+        let mut old = App::new();
+        old.offer_crashes(
             &[],
             &own_crash(),
             a_day_after_it() + chrono::Duration::days(FIRST_LOOK_BACK_DAYS),
         );
-        assert_eq!(app.overlays.crash_offer, None);
-    }
+        assert_eq!(old.overlays.crash_offer, None);
 
-    #[test]
-    fn a_report_is_sent_only_after_it_was_shown() {
-        let mut app = App::new();
-        assert_eq!(app.send_crash_report(), None);
-
-        app.offer_crashes(&[], &own_crash(), a_day_after_it());
-        app.open_crash_report();
-        let shown = app.overlays.crash_report.clone().unwrap();
-        assert!(shown.preview().contains("winmedic.exe+0x1035"));
-
-        // The inert action opens nothing and says yes.
-        assert_eq!(app.send_crash_report(), None);
-        assert_eq!(app.overlays.crash_report, None);
-        assert_eq!(app.overlays.crash_offer, None);
-        assert_eq!(
-            app.status_message.as_deref(),
-            Some("The bug report form is open in your browser.")
+        // Report is sent only after preview was opened; inert send clears modals.
+        let mut send_app = App::new();
+        assert_eq!(send_app.send_crash_report(), None);
+        send_app.offer_crashes(&[], &own_crash(), a_day_after_it());
+        send_app.open_crash_report();
+        assert!(
+            send_app
+                .overlays
+                .crash_report
+                .as_ref()
+                .unwrap()
+                .preview()
+                .contains("winmedic.exe+0x1035")
         );
+        assert_eq!(send_app.send_crash_report(), None);
+        assert!(
+            send_app.overlays.crash_report.is_none() && send_app.overlays.crash_offer.is_none()
+        );
+        assert!(send_app.status_message.is_some());
+
+        // Refused issue URL leaves report open with the rejection reason.
+        let mut refused = App::new();
+        refused.system_actions.open_issue_form = |_| Err("URL rejected".to_string());
+        refused.offer_crashes(&[], &own_crash(), a_day_after_it());
+        refused.open_crash_report();
+        assert_eq!(refused.send_crash_report(), None);
+        assert!(refused.overlays.crash_report.is_some());
+        assert_eq!(refused.status_message.as_deref(), Some("URL rejected"));
     }
 
     #[test]
-    fn a_refused_url_keeps_the_report_open() {
-        let mut app = App::new();
-        app.system_actions.open_issue_form = |_| Err("URL rejected".to_string());
-        app.offer_crashes(&[], &own_crash(), a_day_after_it());
-        app.open_crash_report();
-        assert_eq!(app.send_crash_report(), None);
-        assert!(app.overlays.crash_report.is_some());
-        assert_eq!(app.status_message.as_deref(), Some("URL rejected"));
-    }
+    fn saved_report_matches_preview_and_bounded_log_caps_oversized_files() {
+        thread_local! {
+            static REPORTS_DIR: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
+        }
+        let dir = TempDir::new("crash_offer");
+        REPORTS_DIR.with(|d| *d.borrow_mut() = dir.path().to_path_buf());
 
-    #[test]
-    fn a_saved_report_is_what_the_preview_showed() {
-        let dir = std::env::temp_dir().join(format!("winmedic_crash_offer_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
         let mut app = App::new();
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
         app.open_crash_report();
-        app.system_actions.reports_dir =
-            || std::env::temp_dir().join(format!("winmedic_crash_offer_{}", std::process::id()));
+        app.system_actions.reports_dir = || REPORTS_DIR.with(|d| d.borrow().clone());
         app.save_crash_report();
 
-        let saved: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        let saved: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert_eq!(saved.len(), 1);
         assert_eq!(
             std::fs::read_to_string(saved[0].path()).unwrap(),
             app.overlays.crash_report.as_ref().unwrap().preview()
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn read_bounded_crash_log_caps_large_files() {
-        let path =
-            std::env::temp_dir().join(format!("winmedic_bounded_crash_{}.log", std::process::id()));
-        let oversized = vec![b'A'; (MAX_CRASH_LOG_BYTES as usize) + 64 * 1024];
-        std::fs::write(&path, &oversized).unwrap();
-
-        let read = read_bounded_crash_log(&path).expect("should read capped log");
+        let log_path = dir.write_file(
+            "oversized.log",
+            vec![b'A'; (MAX_CRASH_LOG_BYTES as usize) + 64 * 1024],
+        );
+        let read = read_bounded_crash_log(&log_path).expect("capped read");
         assert_eq!(read.len(), MAX_CRASH_LOG_BYTES as usize);
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(windows)]
@@ -275,18 +271,14 @@ mod tests {
     fn save_crash_report_rejects_ntfs_junction_reports_dir() {
         use std::os::windows::process::CommandExt;
 
-        fn junction_reports_dir() -> std::path::PathBuf {
-            std::env::temp_dir()
-                .join(format!("winmedic_crash_offer_junc_{}", std::process::id()))
-                .join("reports_link")
+        thread_local! {
+            static JUNC_DIR: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
         }
 
-        let root =
-            std::env::temp_dir().join(format!("winmedic_crash_offer_junc_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let victim = root.join("victim");
-        let link = junction_reports_dir();
-        std::fs::create_dir_all(&victim).unwrap();
+        let root = TempDir::new("crash_offer_junc");
+        let victim = root.create_dir("victim");
+        let link = root.join("reports_link");
+        JUNC_DIR.with(|d| *d.borrow_mut() = link.clone());
 
         let made =
             std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
@@ -301,23 +293,12 @@ mod tests {
         let mut app = App::new();
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
         app.open_crash_report();
-        app.system_actions.reports_dir = junction_reports_dir;
+        app.system_actions.reports_dir = || JUNC_DIR.with(|d| d.borrow().clone());
         app.save_crash_report();
 
-        assert!(
-            app.status_message
-                .as_deref()
-                .is_some_and(|m| m.starts_with("The crash report could not be saved:")),
-            "unexpected status message: {:?}",
-            app.status_message
-        );
-        let victim_entries: Vec<_> = std::fs::read_dir(&victim).unwrap().flatten().collect();
-        assert!(
-            victim_entries.is_empty(),
-            "junction target must not receive any files"
-        );
+        assert!(app.status_message.is_some());
+        assert!(std::fs::read_dir(&victim).unwrap().next().is_none());
 
         std::fs::remove_dir(&link).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

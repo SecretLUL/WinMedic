@@ -50,6 +50,8 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     runner.set_response("powershell.exe", CmdOutput::ok(""));
 
     let engine = sandboxed_engine_14(&ws, runner.clone());
+    let expected_modules = engine.modules().len();
+    assert!(expected_modules > 1);
     let (tx, mut rx) = channel(100);
     let cancel = CancellationToken::new();
 
@@ -67,7 +69,7 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     }
 
     let mut issues = scan_handle.await.unwrap();
-    assert_eq!(finished_modules, 17);
+    assert_eq!(finished_modules, expected_modules);
     assert!(!issues.is_empty());
 
     // 2. Triage state: verify issues present and select all
@@ -213,36 +215,50 @@ async fn test_scenario_2_selective_cleanup_browser_and_logs() {
 async fn test_scenario_3_startup_update_modal_and_confirm() {
     let runner = ProgrammableMockRunner::with_success("curl.exe", GITHUB_RELEASE_NEWER_JSON);
 
-    // 1. Background check detects newer version
-    let update_info = check_for_update(&runner, "0.1.0", Duration::from_secs(5)).await;
-    assert!(update_info.is_some());
-    let info = update_info.unwrap();
+    // 1. Background check detects newer version.
+    let info = check_for_update(&runner, "0.1.0", Duration::from_secs(5))
+        .await
+        .expect("expected newer release");
     assert_eq!(info.latest_version, "v0.2.0");
 
-    // 2. App receives background event and sets modal
+    // 2. A parked update never overwrites an active modal, and survives both
+    //    dismissing and accepting unrelated dialogs.
     let mut app = App::new();
     app.config.check_for_updates = true;
-    app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
-        current_version: info.current_version.clone(),
-        latest_version: info.latest_version.clone(),
-        release_url: info.release_url.clone(),
-        download: None,
-    });
-    app.available_update = Some(info);
+    app.pending_confirm = Some(ConfirmRequest::Remove);
+    app.available_update = Some(info.clone());
+    app.process_background_events();
+    assert!(matches!(app.pending_confirm, Some(ConfirmRequest::Remove)));
 
-    assert!(app.pending_confirm.is_some());
-    let modal = app.pending_confirm.as_ref().unwrap();
-    assert_eq!(modal.title(), "NEW WINMEDIC UPDATE AVAILABLE");
+    app.dismiss_confirm();
+    assert!(app.pending_confirm.is_none());
+    assert!(app.available_update.is_some());
 
-    // 3. User confirms modal -> release page requested and modal dismissed.
-    //    `App::new` leaves the OS actions inert, so this asserts the decision
-    //    without a browser window opening on the machine running the suite.
+    app.pending_confirm = Some(ConfirmRequest::Remove);
     app.confirm_pending_action();
     assert!(app.pending_confirm.is_none());
-    assert_eq!(
-        app.status_message,
-        Some("Opened the GitHub release page in your browser.".to_string())
-    );
+    assert!(app.available_update.is_some());
+
+    // 3. The user opens the update dialog deliberately; "Remind me later" keeps
+    //    it parked, while confirming retires the notice without OS side effects.
+    app.show_update_notice();
+    assert!(matches!(
+        app.pending_confirm,
+        Some(ConfirmRequest::UpdateAvailable {
+            ref current_version,
+            ref latest_version,
+            ..
+        }) if current_version == "0.1.0" && latest_version == "v0.2.0"
+    ));
+
+    app.dismiss_confirm();
+    assert!(app.pending_confirm.is_none());
+    assert!(app.available_update.is_some());
+
+    app.show_update_notice();
+    app.confirm_pending_action();
+    assert!(app.pending_confirm.is_none());
+    assert!(app.available_update.is_none());
 }
 
 // ============================================================================
@@ -254,25 +270,22 @@ async fn test_scenario_4_disabled_update_check_workflow() {
     let mut app = App::new();
     app.config.check_for_updates = false;
 
-    // Verify no background update modal appears when disabled
+    // Starting an update check while disabled is a no-op with no modal or parked update.
+    app.start_update_check();
+    app.process_background_events();
+    assert!(app.available_update.is_none());
     assert!(app.pending_confirm.is_none());
 
-    // User navigates to Settings tab
+    // User navigates to Settings tab and toggles automatic update checks ON.
     app.active_tab = TAB_SETTINGS;
     app.selected_setting_index = 3;
+    assert_eq!(app.config.setting_row(3).unwrap().1, "OFF");
 
-    let row = app.config.setting_row(3).unwrap();
-    assert_eq!(row.0, "Check for updates automatically");
-    assert_eq!(row.1, "OFF");
-
-    // User presses Space / Enter to toggle setting ON
     app.toggle_current_setting();
     assert!(app.config.check_for_updates);
+    assert_eq!(app.config.setting_row(3).unwrap().1, "ON");
 
-    let updated_row = app.config.setting_row(3).unwrap();
-    assert_eq!(updated_row.1, "ON");
-
-    // Verify config roundtrip persistence
+    // Verify config round-trip persistence.
     let json = serde_json::to_string(&app.config).unwrap();
     let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
     assert!(reloaded.check_for_updates);

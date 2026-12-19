@@ -31,6 +31,37 @@ MSRV `cargo check --locked --all-targets`, and a live read-only
 
 ## Tests & Windows Output
 
+### Test Architecture (3 Zones)
+
+Tests follow a risk-based 3-zone architecture:
+
+- **Zone A — Safety-Critical OS, Safety & Fixture Invariants:** `safe_fs`,
+  junctions, restore-point and confirmation gates, and real command-output
+  fixtures.
+- **Zone B — Domain Logic & Contracts:** Module behavior and contracts tested
+  through `scan()` / `fix()` — assert behavior and contracts, not internal
+  implementation details.
+- **Zone C — Lean UI Smoke & Safety-Gate Tests:** Off-screen rendering, WCAG
+  contrast checks, and critical safety modals.
+
+### Anti-Bloat Test Rules
+
+1. **No wording/copy assertions:** Never assert UI text or log sentences with
+   `.contains("...")`; assert structured types, enums, issue IDs, status codes,
+   and observable effects instead.
+2. **One test location per behavior:** Keep parser and module-logic tests inside
+   their respective module under `src/`; reserve `tests/integration/`
+   exclusively for cross-module end-to-end scenarios.
+3. **Table-driven tests:** Use table-driven loops (`for (case, input, expected)`)
+   instead of copy-pasted test functions for similar input/output cases.
+4. **UI test budget:** Do not add copy, label, or timing tests. Add new UI tests
+   only for safety barriers (e.g. confirmation modals, admin guards); rely on
+   off-screen screenshot checks for everything else.
+5. **Prevent real defects:** Every new test must be able to prevent a concrete
+   bug or a real safety risk.
+
+### Windows Output & Mocks
+
 - Use `MockCommandRunner` for checks/repairs; never run real `DISM`, `reg`, etc.
 - Test parsers against real captures in `tests/fixtures/`
   ([guide](tests/fixtures/README.md)), never guessed output.

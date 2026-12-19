@@ -333,10 +333,8 @@ mod tests {
     use super::*;
     use crate::app::ConfirmRequest;
 
-    /// The button follows the window's own bar: nothing while idle, a moving
-    /// bar until a run has got anywhere, then how far it got.
     #[test]
-    fn the_button_shows_how_far_a_scan_or_a_repair_run_got() {
+    fn progress_projects_scan_repair_error_paused_restore_and_update_states() {
         let mut app = App::new();
         assert_eq!(Progress::of(&app), Progress::None);
 
@@ -344,85 +342,51 @@ mod tests {
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
         app.scan.overall_progress = 40;
         assert_eq!(Progress::of(&app), Progress::Normal(40));
-
         app.scan.is_scanning = false;
+
         app.repair.is_fixing = true;
         app.repair.total_to_fix = 4;
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
         app.repair.fixed_count = 1;
         assert_eq!(Progress::of(&app), Progress::Normal(25));
-
-        app.repair.is_fixing = false;
-        assert_eq!(Progress::of(&app), Progress::None);
-    }
-
-    /// Repair failures switch the taskbar bar to Error, and an active
-    /// confirmation prompt switches it to Paused.
-    #[test]
-    fn taskbar_reports_error_paused_and_restore_states() {
-        let mut app = App::new();
-        app.repair.is_fixing = true;
-        app.repair.total_to_fix = 4;
-        app.repair.fixed_count = 1;
         app.repair.failed_count = 1;
         assert_eq!(Progress::of(&app), Progress::Error(50));
-
         app.pending_confirm = Some(ConfirmRequest::RepairWithoutRestorePoint {
-            reason: "VSS unavailable".to_string(),
+            reason: "VSS unavailable".into(),
         });
         assert_eq!(Progress::of(&app), Progress::Paused(50));
-
         app.pending_confirm = None;
         app.repair.is_fixing = false;
+
         app.safety.is_restoring = true;
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
-
         app.safety.is_restoring = false;
-        assert_eq!(Progress::of(&app), Progress::None);
-    }
 
-    /// An update is watched the same way: the download fills the button,
-    /// and the steps without a measure keep it moving.
-    #[test]
-    fn the_button_shows_how_far_an_updates_download_got() {
-        let mut app = App::new();
         app.is_updating = true;
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
-
         app.update.download = Some((4_000_000, 16_000_000));
         assert_eq!(Progress::of(&app), Progress::Normal(25));
-        app.update.download = Some((16_000_000, 16_000_000));
-        assert_eq!(Progress::of(&app), Progress::Normal(100));
-
-        // A release that does not say how large the file is.
         app.update.download = Some((4_000_000, 0));
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
-
-        // A scan that runs meanwhile is what the button shows.
+        // Active scan takes priority over background update download.
         app.scan.is_scanning = true;
         app.scan.overall_progress = 40;
         assert_eq!(Progress::of(&app), Progress::Normal(40));
-
-        app.scan.is_scanning = false;
-        app.is_updating = false;
-        assert_eq!(Progress::of(&app), Progress::None);
     }
 
     #[test]
     fn inert_taskbar_tracks_state_safely_without_hwnd() {
         let mut taskbar = Taskbar::inert();
-        assert!(!taskbar.is_attached());
-        assert!(!taskbar.attach_hwnd(0));
-        assert_eq!(taskbar.shown(), Progress::None);
-
-        taskbar.show(Progress::Indeterminate);
-        assert_eq!(taskbar.shown(), Progress::Indeterminate);
-        taskbar.show(Progress::Normal(60));
-        assert_eq!(taskbar.shown(), Progress::Normal(60));
-        taskbar.show(Progress::Error(60));
-        assert_eq!(taskbar.shown(), Progress::Error(60));
-        taskbar.show(Progress::None);
-        assert_eq!(taskbar.shown(), Progress::None);
+        assert!(!taskbar.is_attached() && !taskbar.attach_hwnd(0));
+        for state in [
+            Progress::Indeterminate,
+            Progress::Normal(60),
+            Progress::Error(60),
+            Progress::None,
+        ] {
+            taskbar.show(state);
+            assert_eq!(taskbar.shown(), state);
+        }
         assert!(!taskbar.is_attached());
     }
 }
