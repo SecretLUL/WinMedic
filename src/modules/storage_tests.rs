@@ -105,6 +105,16 @@ impl StorageMock {
             ),
         );
         self.mock.add_response(
+            "MSFT_PhysicalDiskToStorageReliabilityCounter",
+            CmdOutput::ok(r#"{"ok":true,"error_code":"","hresult":"","error":"","disks":[]}"#),
+        );
+        self.mock.add_response(
+            "Win32_EncryptableVolume",
+            CmdOutput::ok(
+                r#"{"ok":true,"supported":false,"error_code":"InvalidNamespace","hresult":"0x8004100e","error":"","volumes":[]}"#,
+            ),
+        );
+        self.mock.add_response(
             "MSFT_PhysicalDisk",
             CmdOutput::ok("4|17|Samsung SSD 980 PRO 2TB\r\n"),
         );
@@ -1555,7 +1565,10 @@ async fn ssd_trim_scan_handles_hdd_only_fsutil_registry_fallback_and_not_checked
 
     for TrimScan(label, media, fsutil, reg, finding, queried, unchecked, detail) in cases {
         let mut builder = StorageMock::new()
-            .with("MSFT_PhysicalDisk", CmdOutput::ok(media))
+            .with(
+                "MediaType, $_.BusType, $_.FriendlyName",
+                CmdOutput::ok(media),
+            )
             .with("behavior query DisableDeleteNotify", fsutil);
         if let Some(reg) = reg {
             builder = builder.with("NtfsDisableDeleteNotify", reg);
