@@ -1,5 +1,8 @@
 pub mod app;
 pub mod cli;
+pub mod cli_fix;
+pub mod cli_inspect;
+pub mod cli_safety;
 pub mod config;
 pub mod engine;
 pub mod gui;
