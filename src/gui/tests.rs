@@ -1545,7 +1545,10 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
 
     // 2. Hover animation pauses in place on hover-exit (0% idle CPU) and
     //    resumes smoothly from the paused angle on hover-enter without jumping.
+    //    Explicitly override `Theme.reduced-motion` because headless Windows
+    //    Server CI runners report `SPI_GETCLIENTAREAANIMATION = 0`.
     let h = GuiHarness::sized(clean_scanned_app(false), MIN_WIDTH, MIN_HEIGHT);
+    h.window.global::<Theme>().set_reduced_motion(false);
     let rest_buf = h.render();
     assert!(
         !h.window.window().has_active_animations(),
@@ -1616,8 +1619,8 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
          (rest={rest_samples:?}, hovered={hovered_samples:?}, paused={paused_samples:?})"
     );
 
-    // Simulate a 10-second idle gap while unhovered -> border remains frozen.
-    advance_test_clock(Duration::from_secs(10));
+    // Stay unhovered for 1 s and render -> border remains strictly frozen.
+    advance_test_clock(Duration::from_secs(1));
     let still_paused_buf = h.render();
     assert_eq!(
         sample_border_pixels(&still_paused_buf),
@@ -1625,7 +1628,11 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
         "AI border must stay frozen while unhovered"
     );
 
-    // Hover back onto button -> resumes from paused angle without jumping, then advances.
+    // Simulate a true 10-second idle gap (no frames rendered, so Slint's
+    // `global_instant` stays 10 s behind), then hover back onto the button.
+    // On re-enter, the gradient must resume from `paused_samples` without
+    // jumping forward by `mod(10s, 3.2s) = 400 ms` (~45 deg).
+    advance_test_clock(Duration::from_secs(10));
     h.window.window().dispatch_event(WindowEvent::PointerMoved {
         position: btn_center,
     });
@@ -1633,24 +1640,29 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
     assert_eq!(
         sample_border_pixels(&resume_frame0),
         paused_samples,
-        "AI border must resume from paused angle without snapping on hover-enter"
+        "AI border must resume from paused angle without jumping across a 10 s idle gap"
     );
     advance_test_clock(Duration::from_millis(16));
     let resume_frame1 = h.render();
-    assert_eq!(
-        sample_border_pixels(&resume_frame1),
-        paused_samples,
-        "AI border must not jump forward across the 10-second idle gap"
+    assert!(
+        max_channel_diff(&sample_border_pixels(&resume_frame1), &paused_samples) <= 15,
+        "AI border should advance by at most a single frame after resuming \
+         (paused={paused_samples:?}, frame1={:?})",
+        sample_border_pixels(&resume_frame1)
     );
-    advance_test_clock(Duration::from_millis(800));
+    // Advance 1200 ms (+135 deg -> ~0 deg vertical gradient) so every edge
+    // differs strongly from both `paused_samples` (~225 deg) and `rest_samples` (135 deg).
+    advance_test_clock(Duration::from_millis(1200));
     let resumed_buf = h.render();
     let resumed_samples = sample_border_pixels(&resumed_buf);
-    assert_ne!(
-        resumed_samples, paused_samples,
-        "AI border must continue rotating after resuming hover"
+    assert!(
+        max_channel_diff(&resumed_samples, &paused_samples) >= 80,
+        "AI border must continue rotating after resuming hover \
+         (paused={paused_samples:?}, resumed={resumed_samples:?})"
     );
-    assert_ne!(
-        resumed_samples, rest_samples,
-        "Resumed rotation should advance past the paused angle rather than restarting"
+    assert!(
+        max_channel_diff(&resumed_samples, &rest_samples) >= 80,
+        "Resumed rotation should advance past the paused angle rather than restarting \
+         (rest={rest_samples:?}, resumed={resumed_samples:?})"
     );
 }
