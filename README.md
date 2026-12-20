@@ -156,25 +156,39 @@ only for this:
 
 ## For IT admins
 
-WinMedic also runs without its window, for scripts and remote support, from a
-console started as Administrator:
+WinMedic also runs without its window, for scripts, remote support, and coding
+agents. Scan, repair, backup, rollback, archive, and uninstall commands require
+a console started as Administrator; read-only inspection commands (`--status`,
+`--show`, `--list-modules`, `--history`) run without elevation (subject to
+`%ProgramData%\WinMedic` permissions):
 
 ```powershell
-winmedic --scan                             # check and print findings (+ diff since last scan)
-winmedic --scan --output report.html        # ... and save a report (.html, .md or .json)
-winmedic --scan --output-ai ai_prompt.md    # ... or export a redacted prompt for AI assistants
-winmedic --auto-fix                         # check and repair what is safe to repair
-winmedic --dry-run                          # show each repair and its steps, run nothing
-winmedic --only network,storage              # run only the listed modules (preserves scan baseline)
-winmedic --skip tweaks,event_log            # skip the listed modules (exit code 8 on invalid IDs)
-winmedic --offline D:\Windows --scan        # diagnose (or --auto-fix) an offline Windows in WinRE
+winmedic --scan                                 # check and print findings (+ diff since last scan)
+winmedic --scan --output report.html            # ... and save a report (.html, .md or .json)
+winmedic --scan --output-ai ai_prompt.md        # ... or export a redacted prompt for AI assistants
+winmedic --status --json --redact               # inspect the saved scan summary (no rescan)
+winmedic --show <issue_id> --json --redact      # show full untruncated details for one finding
+winmedic --list-modules --json                  # list all registered diagnostic module IDs
+winmedic --history --last 10 --json --redact    # read recent entries from history.jsonl
+winmedic --dry-run                              # show each repair and its steps, run nothing
+winmedic --dry-run --fix <id1,id2> --json       # preview targeted repairs without changing anything
+winmedic --fix <id> --verify --json             # repair one ID (or repeat --fix) and re-scan its module
+winmedic --auto-fix                             # check and repair what is safe to repair
+winmedic --only network,storage                 # run only the listed modules (preserves scan baseline)
+winmedic --skip tweaks,event_log                # skip the listed modules (exit code 8 on invalid IDs)
+winmedic --backups --json                       # list anchored .reg backups (SHA-256) and VSS points
+winmedic --rollback <backup_id> --dry-run       # verify a backup before importing (drop --dry-run to apply)
+winmedic --archive <issue_id>                   # hide an issue ID (--unarchive restores it)
+winmedic --offline D:\Windows --scan            # diagnose (or --auto-fix) an offline Windows in WinRE
 ```
 
 The exit code tells a script how it went: `0` fine, `1` warnings, `2` critical
-problems, `3` a repair failed, `7` a check could not run, so the findings are
-incomplete. `2` and `3` can also come with an incomplete scan; without `--json`
-the console names each failed module (`[X] Module ... failed`). Every flag and
-code is listed in [How WinMedic works](docs/how-it-works.md#cli-headless-automation-mode).
+problems, `3` a repair, verification, or rollback failed, `4` missing
+Administrator rights, `7` a check could not run, so the findings are incomplete,
+`8` invalid flags or a refused targeted action. `2` and `3` can also come with
+an incomplete scan; without `--json` the console names each failed module
+(`[X] Module ... failed`). Every flag and code is listed in
+[How WinMedic works](docs/how-it-works.md#cli-headless-automation-mode).
 
 ## Uninstall
 

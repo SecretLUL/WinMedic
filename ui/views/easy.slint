@@ -817,7 +817,7 @@ export component EasyView inherits Rectangle {
                             if root.state.stage == 3 && root.state.show-copy-for-ai : FocusableButton {
                                 text: root.state.ai-copied ? "Copied for AI" : "Copy for AI";
                                 shortcut: root.state.ai-copied ? "" : "P";
-                                variant: root.state.ai-copied ? "success" : "secondary";
+                                variant: root.state.ai-copied ? "success" : "ai";
                                 large: true;
                                 enabled: !root.state.is-busy;
                                 accessible-label-override: root.state.ai-copied
