@@ -29,7 +29,29 @@ export component FluentButton inherits Rectangle {
     private property <bool> is-ai: root.variant == "ai";
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
     private property <bool> show-focus-ring: focus.has-focus && root.interactive;
-    private property <length> ai-border-width: root.show-focus-ring ? 2px : (root.large ? 2px : 1.5px);
+    // Snap the AI border width and outer/inner radii to whole physical pixels
+    // so all four sides and corners have identical thickness at every Windows
+    // DPI scale (100%, 125%, 150%, 175%, 200%).
+    private property <int> ai-border-phx: Math.max(1, Math.floor(2px / 1phx + 0.001));
+    private property <length> ai-border-width: root.ai-border-phx * 1phx;
+    private property <int> ai-outer-radius-phx: Math.floor(root.border-radius / 1phx + 0.001);
+    private property <length> ai-outer-radius: (root.ai-outer-radius-phx + 0.01) * 1phx;
+    private property <length> ai-inner-radius: (Math.max(0, root.ai-outer-radius-phx - root.ai-border-phx) + 0.01) * 1phx;
+    private property <bool> ai-animating: root.is-ai
+        && !root.show-focus-ring
+        && touch.has-hover
+        && root.interactive
+        && !Theme.reduced-motion;
+    // Persisted Aurora/RGB rotation angle: pauses in place on hover-exit (0%
+    // idle CPU) and resumes seamlessly from the paused angle on hover-enter.
+    private property <angle> ai-saved-angle: 135deg;
+    private property <angle> ai-current-angle: 135deg;
+
+    changed ai-animating => {
+        if (!root.ai-animating) {
+            root.ai-saved-angle = root.ai-current-angle;
+        }
+    }
 
     min-height: root.is-link ? 24px : (root.large ? 40px : 32px);
     min-width: root.is-link ? 0px : (root.large ? 120px : 72px);
@@ -65,14 +87,14 @@ export component FluentButton inherits Rectangle {
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
-    // Static Aurora/RGB border for the "ai" variant (0% idle CPU and
-    // deterministic rendering at rest and under Theme.reduced-motion).
-    if root.is-ai && !root.show-focus-ring : Rectangle {
+    // Paused/at-rest Aurora/RGB border for the "ai" variant (0% idle CPU;
+    // stays frozen at `ai-saved-angle` instead of resetting on hover-exit).
+    if root.is-ai && !root.show-focus-ring && !root.ai-animating : Rectangle {
         width: parent.width;
         height: parent.height;
-        border-radius: parent.border-radius;
+        border-radius: root.ai-outer-radius;
         background: @linear-gradient(
-            135deg,
+            root.ai-saved-angle,
             Theme.ai-aurora-1 0%,
             Theme.ai-aurora-2 34%,
             Theme.ai-aurora-3 68%,
@@ -82,14 +104,34 @@ export component FluentButton inherits Rectangle {
 
     // Animated rotating Aurora/RGB border mounted strictly while hovered,
     // interactive, unfocused, and animations are enabled so idle CPU is 0%.
-    if root.is-ai && !root.show-focus-ring && touch.has-hover && root.interactive && !Theme.reduced-motion : Rectangle {
-        private property <float> phase: Math.mod(animation-tick() / 1ms, 3200) / 3200.0;
+    // Captures the first live tick as the session origin so resuming after any
+    // idle gap continues seamlessly from `ai-saved-angle` without jumping.
+    if root.ai-animating : Rectangle {
+        private property <duration> tick: animation-tick();
+        private property <duration> start-tick: 0ms;
+        private property <bool> has-start: false;
+        private property <float> elapsed-ms: Math.max(
+            0.0,
+            (self.has-start ? self.tick - self.start-tick : self.tick - self.tick) / 1ms
+        );
+        private property <angle> angle: Math.mod(
+            root.ai-saved-angle / 1deg + (self.elapsed-ms / 3200.0) * 360.0,
+            360.0
+        ) * 1deg;
+
+        changed tick => {
+            if (!self.has-start) {
+                self.start-tick = self.tick;
+                self.has-start = true;
+            }
+            root.ai-current-angle = self.angle;
+        }
 
         width: parent.width;
         height: parent.height;
-        border-radius: parent.border-radius;
+        border-radius: root.ai-outer-radius;
         background: @linear-gradient(
-            135deg + self.phase * 360deg,
+            self.angle,
             Theme.ai-aurora-1 0%,
             Theme.ai-aurora-2 34%,
             Theme.ai-aurora-3 68%,
@@ -104,7 +146,7 @@ export component FluentButton inherits Rectangle {
         y: root.ai-border-width;
         width: Math.max(0px, parent.width - root.ai-border-width * 2);
         height: Math.max(0px, parent.height - root.ai-border-width * 2);
-        border-radius: Math.max(0px, parent.border-radius - root.ai-border-width);
+        border-radius: root.ai-inner-radius;
         background: touch.pressed && root.interactive
             ? Theme.subtle
             : (touch.has-hover && root.interactive ? Theme.hover : Theme.card);
