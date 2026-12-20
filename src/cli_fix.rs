@@ -764,9 +764,7 @@ fn extract_backup_targets(
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     let mut push_unique = |target: String| {
-        let trimmed = target
-            .trim()
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')'));
+        let trimmed = target.trim().trim_end_matches(['.', ',', ';', ')']);
         if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
             targets.push(trimmed.to_string());
         }
@@ -1246,13 +1244,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc::Sender;
 
+    type FixHandler = Arc<dyn Fn(&str) -> Result<Repaired, String> + Send + Sync>;
+
     /// Configurable fake module keeping all tests strictly off the live OS.
     struct FakeModule {
         id: &'static str,
         scan_batches: Mutex<Vec<Vec<Issue>>>,
         scan_count: AtomicUsize,
         fix_calls: Arc<Mutex<Vec<String>>>,
-        fix_handler: Option<Arc<dyn Fn(&str) -> Result<Repaired, String> + Send + Sync>>,
+        fix_handler: Option<FixHandler>,
         runner: Option<Arc<dyn CommandRunner>>,
         backup_dir: Option<std::path::PathBuf>,
     }
@@ -1595,7 +1595,10 @@ mod tests {
             RestorePointService::declined(),
         );
 
-        let cases: &[(&str, bool, &[(Option<&str>, RefusalCode)])] = &[
+        type RefusalExpectation<'a> = (Option<&'a str>, RefusalCode);
+        type RefusalCase<'a> = (&'a str, bool, &'a [RefusalExpectation<'a>]);
+
+        let cases: &[RefusalCase<'_>] = &[
             (
                 "whea_memory_error",
                 false,
@@ -1811,7 +1814,7 @@ mod tests {
     #[tokio::test]
     async fn executes_targeted_repairs_in_deterministic_phase_order() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let issues = vec![
+        let issues = [
             make_issue(
                 "storage_dirty_bit",
                 "storage",
