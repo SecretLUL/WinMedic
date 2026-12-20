@@ -43,11 +43,45 @@ const GB: u64 = 1024 * 1024 * 1024;
 thread_local! {
     static PLATFORM_INSTALLED: Cell<bool> = const { Cell::new(false) };
     static LAST_SOFTWARE_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+    static PLATFORM_START: Cell<Option<Instant>> = const { Cell::new(None) };
     static TEST_CLOCK_OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static VIRTUAL_CLOCK: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
-fn advance_test_clock(delta: Duration) {
-    TEST_CLOCK_OFFSET.with(|offset| offset.set(offset.get() + delta));
+/// Pins Slint's off-screen test clock to a deterministic virtual timestamp for
+/// the lifetime of the guard so slow CI runners never inject wall-clock drift
+/// between frames, then hands back a strictly monotonic clock on drop.
+struct VirtualClockGuard;
+
+impl VirtualClockGuard {
+    fn lock() -> Self {
+        ensure_offscreen_platform();
+        let now = PLATFORM_START
+            .with(Cell::get)
+            .map_or(Duration::ZERO, |s| s.elapsed())
+            + TEST_CLOCK_OFFSET.with(Cell::get)
+            + Duration::from_millis(1);
+        VIRTUAL_CLOCK.with(|c| c.set(Some(now)));
+        Self
+    }
+
+    fn advance(&self, delta: Duration) {
+        VIRTUAL_CLOCK.with(|c| {
+            let cur = c.get().expect("VirtualClockGuard active");
+            c.set(Some(cur + delta));
+        });
+    }
+}
+
+impl Drop for VirtualClockGuard {
+    fn drop(&mut self) {
+        if let Some(vnow) = VIRTUAL_CLOCK.with(|c| c.replace(None)) {
+            let real = PLATFORM_START
+                .with(Cell::get)
+                .map_or(Duration::ZERO, |s| s.elapsed());
+            TEST_CLOCK_OFFSET.with(|o| o.set(vnow.saturating_sub(real)));
+        }
+    }
 }
 
 struct OffscreenTestPlatform {
@@ -63,7 +97,9 @@ impl Platform for OffscreenTestPlatform {
     }
 
     fn duration_since_start(&self) -> Duration {
-        self.started.elapsed() + TEST_CLOCK_OFFSET.with(Cell::get)
+        VIRTUAL_CLOCK
+            .with(Cell::get)
+            .unwrap_or_else(|| self.started.elapsed() + TEST_CLOCK_OFFSET.with(Cell::get))
     }
 }
 
@@ -72,9 +108,9 @@ impl Platform for OffscreenTestPlatform {
 fn ensure_offscreen_platform() {
     PLATFORM_INSTALLED.with(|installed| {
         if !installed.get() {
-            let _ = slint::platform::set_platform(Box::new(OffscreenTestPlatform {
-                started: Instant::now(),
-            }));
+            let started = Instant::now();
+            PLATFORM_START.with(|s| s.set(Some(started)));
+            let _ = slint::platform::set_platform(Box::new(OffscreenTestPlatform { started }));
             installed.set(true);
         }
     });
@@ -1545,8 +1581,10 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
 
     // 2. Hover animation pauses in place on hover-exit (0% idle CPU) and
     //    resumes smoothly from the paused angle on hover-enter without jumping.
-    //    Explicitly override `Theme.reduced-motion` because headless Windows
-    //    Server CI runners report `SPI_GETCLIENTAREAANIMATION = 0`.
+    //    Pin a virtual clock so busy CI runners never inject wall-clock drift,
+    //    and explicitly override `Theme.reduced-motion` because headless
+    //    Windows Server CI runners report `SPI_GETCLIENTAREAANIMATION = 0`.
+    let clock = VirtualClockGuard::lock();
     let h = GuiHarness::sized(clean_scanned_app(false), MIN_WIDTH, MIN_HEIGHT);
     h.window.global::<Theme>().set_reduced_motion(false);
     let rest_buf = h.render();
@@ -1567,13 +1605,20 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
             buf[mid_y * MIN_WIDTH as usize + max_x],
         ]
     };
+    let max_channel_diff = |a: &[Rgb8Pixel], b: &[Rgb8Pixel]| -> u8 {
+        a.iter()
+            .zip(b.iter())
+            .flat_map(|(p, q)| [p.r.abs_diff(q.r), p.g.abs_diff(q.g), p.b.abs_diff(q.b)])
+            .max()
+            .unwrap_or(0)
+    };
 
     let rest_samples = sample_border_pixels(&rest_buf);
     let btn_center =
         slint::LogicalPosition::new((min_x + max_x) as f32 / 2.0, (min_y + max_y) as f32 / 2.0);
     let outside = slint::LogicalPosition::new(4.0, 4.0);
 
-    // Hover onto button -> animation activates and rotates by ~90 deg over 800 ms.
+    // Hover onto button -> animation activates and rotates by exactly 90 deg over 800 ms.
     h.window.window().dispatch_event(WindowEvent::PointerMoved {
         position: btn_center,
     });
@@ -1582,45 +1627,36 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
         h.window.window().has_active_animations(),
         "AI button should animate while hovered"
     );
-    advance_test_clock(Duration::from_millis(16));
+    clock.advance(Duration::from_millis(16));
     let _ = h.render(); // primes session start-tick
-    advance_test_clock(Duration::from_millis(800));
+    clock.advance(Duration::from_millis(800));
     let hovered_buf = h.render();
     let hovered_samples = sample_border_pixels(&hovered_buf);
-    assert_ne!(
-        hovered_samples, rest_samples,
+    assert!(
+        max_channel_diff(&hovered_samples, &rest_samples) >= 80,
         "AI border gradient must rotate while hovered"
     );
 
-    // Hover off button -> animation stops (0% idle CPU) and stays at the paused angle.
+    // Hover off button -> animation stops (0% idle CPU) and stays at the exact paused angle.
     h.window
         .window()
         .dispatch_event(WindowEvent::PointerMoved { position: outside });
     let _ = h.render();
-    // Advance past the 83ms hover-fill fade so all transitions settle.
-    advance_test_clock(Duration::from_millis(200));
+    // Advance past the 83 ms hover-fill fade so all transitions settle.
+    clock.advance(Duration::from_millis(200));
     let paused_buf = h.render();
     assert!(
         !h.window.window().has_active_animations(),
         "AI button must have 0 active animations after hover-exit"
     );
-    let max_channel_diff = |a: &[Rgb8Pixel], b: &[Rgb8Pixel]| -> u8 {
-        a.iter()
-            .zip(b.iter())
-            .flat_map(|(p, q)| [p.r.abs_diff(q.r), p.g.abs_diff(q.g), p.b.abs_diff(q.b)])
-            .max()
-            .unwrap_or(0)
-    };
     let paused_samples = sample_border_pixels(&paused_buf);
-    assert!(
-        max_channel_diff(&paused_samples, &hovered_samples) <= 15
-            && max_channel_diff(&paused_samples, &rest_samples) >= 80,
-        "AI border must pause at its current angle instead of resetting on hover-exit \
-         (rest={rest_samples:?}, hovered={hovered_samples:?}, paused={paused_samples:?})"
+    assert_eq!(
+        paused_samples, hovered_samples,
+        "AI border must pause at its exact angle instead of resetting on hover-exit"
     );
 
     // Stay unhovered for 1 s and render -> border remains strictly frozen.
-    advance_test_clock(Duration::from_secs(1));
+    clock.advance(Duration::from_secs(1));
     let still_paused_buf = h.render();
     assert_eq!(
         sample_border_pixels(&still_paused_buf),
@@ -1632,7 +1668,7 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
     // `global_instant` stays 10 s behind), then hover back onto the button.
     // On re-enter, the gradient must resume from `paused_samples` without
     // jumping forward by `mod(10s, 3.2s) = 400 ms` (~45 deg).
-    advance_test_clock(Duration::from_secs(10));
+    clock.advance(Duration::from_secs(10));
     h.window.window().dispatch_event(WindowEvent::PointerMoved {
         position: btn_center,
     });
@@ -1642,17 +1678,17 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
         paused_samples,
         "AI border must resume from paused angle without jumping across a 10 s idle gap"
     );
-    advance_test_clock(Duration::from_millis(16));
+    clock.advance(Duration::from_millis(16));
     let resume_frame1 = h.render();
     assert!(
-        max_channel_diff(&sample_border_pixels(&resume_frame1), &paused_samples) <= 15,
+        max_channel_diff(&sample_border_pixels(&resume_frame1), &paused_samples) <= 10,
         "AI border should advance by at most a single frame after resuming \
          (paused={paused_samples:?}, frame1={:?})",
         sample_border_pixels(&resume_frame1)
     );
-    // Advance 1200 ms (+135 deg -> ~0 deg vertical gradient) so every edge
-    // differs strongly from both `paused_samples` (~225 deg) and `rest_samples` (135 deg).
-    advance_test_clock(Duration::from_millis(1200));
+    // Advance 1200 ms (+135 deg -> exact 0 deg vertical gradient) so edges
+    // differ strongly from both `paused_samples` (225 deg) and `rest_samples` (135 deg).
+    clock.advance(Duration::from_millis(1200));
     let resumed_buf = h.render();
     let resumed_samples = sample_border_pixels(&resumed_buf);
     assert!(
