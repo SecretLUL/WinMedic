@@ -43,6 +43,11 @@ const GB: u64 = 1024 * 1024 * 1024;
 thread_local! {
     static PLATFORM_INSTALLED: Cell<bool> = const { Cell::new(false) };
     static LAST_SOFTWARE_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+    static TEST_CLOCK_OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+fn advance_test_clock(delta: Duration) {
+    TEST_CLOCK_OFFSET.with(|offset| offset.set(offset.get() + delta));
 }
 
 struct OffscreenTestPlatform {
@@ -58,7 +63,7 @@ impl Platform for OffscreenTestPlatform {
     }
 
     fn duration_since_start(&self) -> Duration {
-        self.started.elapsed()
+        self.started.elapsed() + TEST_CLOCK_OFFSET.with(Cell::get)
     }
 }
 
@@ -1433,4 +1438,219 @@ fn runtime_minimized_sync_and_stale_callback_guards() {
     h2.window.invoke_toggle_issue(0, 0);
     assert_eq!(h2.app().issues[0].is_selected, initial_selected);
     assert!(!h2.ui().sync_pending);
+}
+
+#[test]
+fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
+    // Saturated Aurora/RGB border pixels (teal/cyan/violet/magenta all carry
+    // strong blue channel >= 150) stand out cleanly from neutral dark surfaces.
+    let is_aurora_border = |px: Rgb8Pixel| -> bool {
+        let max = px.r.max(px.g).max(px.b);
+        let min = px.r.min(px.g).min(px.b);
+        px.b >= 150 && (max - min) >= 45
+    };
+
+    let clean_scanned_app = |is_easy: bool| -> App {
+        let mut app = if is_easy {
+            easy_fresh_app()
+        } else {
+            fresh_app()
+        };
+        app.config.theme = ThemePreference::Dark;
+        app.scan.duration = Some(Duration::from_secs(12));
+        app.scan.health_score = 72;
+        app.issues = vec![issue("a", "DNS cache full", Severity::Warning)];
+        app
+    };
+
+    // Measure the rendered RGB border thickness (top, bottom, left, right) inside
+    // a search rectangle in physical pixels.
+    let measure_border = |buf: &[Rgb8Pixel],
+                          w: usize,
+                          x0: usize,
+                          y0: usize,
+                          x1: usize,
+                          y1: usize|
+     -> (usize, usize, usize, usize, (usize, usize, usize, usize)) {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if is_aurora_border(buf[y * w + x]) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            min_x < max_x && min_y < max_y,
+            "AI button RGB border not found in ({x0}..{x1}, {y0}..{y1})"
+        );
+        let mid_x = (min_x + max_x) / 2;
+        let mid_y = (min_y + max_y) / 2;
+        let top = (min_y..mid_y)
+            .take_while(|&y| is_aurora_border(buf[y * w + mid_x]))
+            .count();
+        let bottom = (mid_y..=max_y)
+            .rev()
+            .take_while(|&y| is_aurora_border(buf[y * w + mid_x]))
+            .count();
+        let left = (min_x..mid_x)
+            .take_while(|&x| is_aurora_border(buf[mid_y * w + x]))
+            .count();
+        let right = (mid_x..=max_x)
+            .rev()
+            .take_while(|&x| is_aurora_border(buf[mid_y * w + x]))
+            .count();
+        (top, bottom, left, right, (min_x, min_y, max_x, max_y))
+    };
+
+    // 1. Uniform border thickness on all 4 sides at every standard Windows DPI
+    //    scale for both Advanced mode (`large: false`) and Easy mode (`large: true`).
+    for (label, is_easy, search_logical) in [
+        (
+            "advanced",
+            false,
+            (650.0_f32, 100.0_f32, 870.0_f32, 220.0_f32),
+        ),
+        ("easy", true, (450.0_f32, 300.0_f32, 760.0_f32, 540.0_f32)),
+    ] {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let app = clean_scanned_app(is_easy);
+            let phys_w = (MIN_WIDTH as f32 * scale).round() as u32;
+            let phys_h = (MIN_HEIGHT as f32 * scale).round() as u32;
+            let h = GuiHarness::sized(app, phys_w, phys_h);
+            h.window
+                .window()
+                .dispatch_event(WindowEvent::ScaleFactorChanged {
+                    scale_factor: scale,
+                });
+            let buf = h.render();
+
+            let x0 = (search_logical.0 * scale) as usize;
+            let y0 = (search_logical.1 * scale) as usize;
+            let x1 = ((search_logical.2 * scale) as usize).min(phys_w as usize);
+            let y1 = ((search_logical.3 * scale) as usize).min(phys_h as usize);
+            let (top, bottom, left, right, _) =
+                measure_border(&buf, phys_w as usize, x0, y0, x1, y1);
+            let expected = (2.0 * scale + 0.001).floor() as usize;
+            assert_eq!(
+                (top, bottom, left, right),
+                (expected, expected, expected, expected),
+                "{label} AI button border uneven at {scale}x DPI"
+            );
+        }
+    }
+
+    // 2. Hover animation pauses in place on hover-exit (0% idle CPU) and
+    //    resumes smoothly from the paused angle on hover-enter without jumping.
+    let h = GuiHarness::sized(clean_scanned_app(false), MIN_WIDTH, MIN_HEIGHT);
+    let rest_buf = h.render();
+    assert!(
+        !h.window.window().has_active_animations(),
+        "AI button must have 0 active animations at rest"
+    );
+
+    let (_, _, _, _, (min_x, min_y, max_x, max_y)) =
+        measure_border(&rest_buf, MIN_WIDTH as usize, 650, 100, 870, 220);
+    let sample_border_pixels = |buf: &[Rgb8Pixel]| -> Vec<Rgb8Pixel> {
+        let mid_x = (min_x + max_x) / 2;
+        let mid_y = (min_y + max_y) / 2;
+        vec![
+            buf[min_y * MIN_WIDTH as usize + mid_x],
+            buf[max_y * MIN_WIDTH as usize + mid_x],
+            buf[mid_y * MIN_WIDTH as usize + min_x],
+            buf[mid_y * MIN_WIDTH as usize + max_x],
+        ]
+    };
+
+    let rest_samples = sample_border_pixels(&rest_buf);
+    let btn_center =
+        slint::LogicalPosition::new((min_x + max_x) as f32 / 2.0, (min_y + max_y) as f32 / 2.0);
+    let outside = slint::LogicalPosition::new(4.0, 4.0);
+
+    // Hover onto button -> animation activates and rotates by ~90 deg over 800 ms.
+    h.window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: btn_center,
+    });
+    let _ = h.render();
+    assert!(
+        h.window.window().has_active_animations(),
+        "AI button should animate while hovered"
+    );
+    advance_test_clock(Duration::from_millis(16));
+    let _ = h.render(); // primes session start-tick
+    advance_test_clock(Duration::from_millis(800));
+    let hovered_buf = h.render();
+    let hovered_samples = sample_border_pixels(&hovered_buf);
+    assert_ne!(
+        hovered_samples, rest_samples,
+        "AI border gradient must rotate while hovered"
+    );
+
+    // Hover off button -> animation stops (0% idle CPU) and stays at the paused angle.
+    h.window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: outside });
+    let _ = h.render();
+    // Advance past the 83ms hover-fill fade so all transitions settle.
+    advance_test_clock(Duration::from_millis(200));
+    let paused_buf = h.render();
+    assert!(
+        !h.window.window().has_active_animations(),
+        "AI button must have 0 active animations after hover-exit"
+    );
+    let max_channel_diff = |a: &[Rgb8Pixel], b: &[Rgb8Pixel]| -> u8 {
+        a.iter()
+            .zip(b.iter())
+            .flat_map(|(p, q)| [p.r.abs_diff(q.r), p.g.abs_diff(q.g), p.b.abs_diff(q.b)])
+            .max()
+            .unwrap_or(0)
+    };
+    let paused_samples = sample_border_pixels(&paused_buf);
+    assert!(
+        max_channel_diff(&paused_samples, &hovered_samples) <= 15
+            && max_channel_diff(&paused_samples, &rest_samples) >= 80,
+        "AI border must pause at its current angle instead of resetting on hover-exit \
+         (rest={rest_samples:?}, hovered={hovered_samples:?}, paused={paused_samples:?})"
+    );
+
+    // Simulate a 10-second idle gap while unhovered -> border remains frozen.
+    advance_test_clock(Duration::from_secs(10));
+    let still_paused_buf = h.render();
+    assert_eq!(
+        sample_border_pixels(&still_paused_buf),
+        paused_samples,
+        "AI border must stay frozen while unhovered"
+    );
+
+    // Hover back onto button -> resumes from paused angle without jumping, then advances.
+    h.window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: btn_center,
+    });
+    let resume_frame0 = h.render();
+    assert_eq!(
+        sample_border_pixels(&resume_frame0),
+        paused_samples,
+        "AI border must resume from paused angle without snapping on hover-enter"
+    );
+    advance_test_clock(Duration::from_millis(16));
+    let resume_frame1 = h.render();
+    assert_eq!(
+        sample_border_pixels(&resume_frame1),
+        paused_samples,
+        "AI border must not jump forward across the 10-second idle gap"
+    );
+    advance_test_clock(Duration::from_millis(800));
+    let resumed_buf = h.render();
+    let resumed_samples = sample_border_pixels(&resumed_buf);
+    assert_ne!(
+        resumed_samples, paused_samples,
+        "AI border must continue rotating after resuming hover"
+    );
+    assert_ne!(
+        resumed_samples, rest_samples,
+        "Resumed rotation should advance past the paused angle rather than restarting"
+    );
 }
