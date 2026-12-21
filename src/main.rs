@@ -15,7 +15,8 @@ use engine::exit_code;
 use utils::admin::is_admin;
 
 /// Slint/wgpu environment variables explicitly scrubbed at startup in addition
-/// to the case-insensitive `SLINT_*` and `WGPU_*` prefix sweep.
+/// to the case-insensitive prefix sweep of
+/// [`utils::cmd::is_scrubbed_env_var`].
 const EXPLICIT_SCRUBBED_ENV_VARS: &[&str] = &[
     "SLINT_DEFAULT_FONT",
     "SLINT_FONT_PATH",
@@ -30,7 +31,7 @@ const EXPLICIT_SCRUBBED_ENV_VARS: &[&str] = &[
 
 fn main() -> ExitCode {
     load_dlls_from_system32_only();
-    scrub_ui_env_vars();
+    scrub_inherited_env_vars();
 
     // clap ends a command line it does not understand with its own 2, which
     // here means "open critical issues": a typo in a script opened a ticket.
@@ -59,25 +60,23 @@ fn main() -> ExitCode {
     }
 }
 
-/// Remove every `SLINT_*` and `WGPU_*` environment variable before anything
-/// spawns threads or initialises Slint.
+/// Remove every environment variable that [`utils::cmd::is_scrubbed_env_var`]
+/// names before anything spawns threads, starts a program or initialises
+/// Slint.
 ///
 /// WinMedic runs elevated (Administrator), so an unelevated caller or parent
 /// shell must not be able to redirect font loading (`SLINT_DEFAULT_FONT`,
 /// `SLINT_FONT_PATH`), backend/renderer selection (`SLINT_BACKEND`,
 /// `SLINT_WGPU_CPU`, `SLINT_SOFTWARE_RENDERER_PARLEY_DISABLED`), or display
 /// behavior (`SLINT_STYLE`, `SLINT_SCALE_FACTOR`, `SLINT_FULLSCREEN`,
-/// `SLINT_DEBUG_PERFORMANCE`) via inherited environment variables.
-fn scrub_ui_env_vars() {
+/// `SLINT_DEBUG_PERFORMANCE`) via inherited environment variables. Nor may it
+/// have the .NET runtime load a DLL of its choice into the Windows PowerShell
+/// WinMedic starts (`COR_PROFILER_PATH`). Every program WinMedic starts
+/// inherits this process's environment, so removing them here covers all.
+fn scrub_inherited_env_vars() {
     let mut to_remove: Vec<OsString> = std::env::vars_os()
-        .filter_map(|(key, _)| {
-            let upper = key.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("SLINT_") || upper.starts_with("WGPU_") {
-                Some(key)
-            } else {
-                None
-            }
-        })
+        .map(|(key, _)| key)
+        .filter(|key| utils::cmd::is_scrubbed_env_var(&key.to_string_lossy()))
         .collect();
 
     for name in EXPLICIT_SCRUBBED_ENV_VARS {
