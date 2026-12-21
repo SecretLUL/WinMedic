@@ -296,3 +296,84 @@ async fn toggling_helper_setting_under_runtime_syncs_in_background() {
             .is_some_and(|m| m.contains("schtasks access denied"))
     );
 }
+
+#[tokio::test]
+async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases() {
+    use crate::app::ManualUpdateStatus;
+    use crate::utils::updater::{UpdateCheckOutcome, UpdateInfo};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SAW_PRERELEASE_FLAG: AtomicBool = AtomicBool::new(false);
+
+    let mut app = App::new();
+    app.config.check_for_updates = false;
+    app.config.check_for_prereleases = true;
+    app.system_actions.check_for_update = |include_prereleases| {
+        SAW_PRERELEASE_FLAG.store(include_prereleases, Ordering::SeqCst);
+        Box::pin(async move {
+            if include_prereleases {
+                UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
+                    current_version: "1.1.0".into(),
+                    latest_version: "v1.2.0-pre.1".into(),
+                    release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0-pre.1"
+                        .into(),
+                    release_name: None,
+                    release_body: None,
+                    download: None,
+                })
+            } else {
+                UpdateCheckOutcome::UpToDate
+            }
+        })
+    };
+
+    app.check_for_updates_now();
+    assert_eq!(app.update.manual_status, ManualUpdateStatus::Checking);
+    for _ in 0..50 {
+        app.process_background_events();
+        if app.update.manual_status != ManualUpdateStatus::Checking {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(SAW_PRERELEASE_FLAG.load(Ordering::SeqCst));
+    assert_eq!(
+        app.update.manual_status,
+        ManualUpdateStatus::UpdateAvailable
+    );
+    assert_eq!(
+        app.available_update
+            .as_ref()
+            .map(|u| u.latest_version.as_str()),
+        Some("v1.2.0-pre.1")
+    );
+
+    // Turning pre-releases off while auto-updates stay off re-checks stable only
+    // and clears the pre-release update banner once UpToDate arrives.
+    app.config.check_for_prereleases = false;
+    app.check_for_updates_now();
+    for _ in 0..50 {
+        app.process_background_events();
+        if app.update.manual_status != ManualUpdateStatus::Checking {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(!SAW_PRERELEASE_FLAG.load(Ordering::SeqCst));
+    assert_eq!(app.update.manual_status, ManualUpdateStatus::UpToDate);
+    assert!(app.available_update.is_none());
+
+    // Network/parse failure surfaces Failed status cleanly.
+    app.system_actions.check_for_update = |_| Box::pin(async { UpdateCheckOutcome::Failed });
+    app.check_for_updates_now();
+    for _ in 0..50 {
+        app.process_background_events();
+        if app.update.manual_status != ManualUpdateStatus::Checking {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(app.update.manual_status, ManualUpdateStatus::Failed);
+}

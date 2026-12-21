@@ -702,21 +702,43 @@ impl App {
                         self.should_quit = true;
                     }
                 }
-                BackgroundEvent::UpdateChecked(Some(info)) => {
-                    // The check lands at an arbitrary point in the session, so it
-                    // never raises the modal by itself. A confirmation dialog
-                    // swallows every keystroke and maps `j`/Enter — this app's own
-                    // list-navigation keys — onto "open a browser", which would
-                    // fire whatever the user happened to press next. Park the
-                    // notice and let them open it deliberately with [U].
-                    self.status_message = Some(format!(
-                        "Update available: v{} (current: v{}) - [U] for details",
-                        info.latest_version.trim_start_matches(['v', 'V']),
-                        info.current_version.trim_start_matches(['v', 'V'])
-                    ));
-                    self.available_update = Some(info);
-                }
-                BackgroundEvent::UpdateChecked(None) => {}
+                BackgroundEvent::UpdateChecked { manual, outcome } => match outcome {
+                    crate::utils::updater::UpdateCheckOutcome::UpdateAvailable(info) => {
+                        // The check lands at an arbitrary point in the session, so it
+                        // never raises the modal by itself. A confirmation dialog
+                        // swallows every keystroke and maps `j`/Enter — this app's own
+                        // list-navigation keys — onto "open a browser", which would
+                        // fire whatever the user happened to press next. Park the
+                        // notice and let them open it deliberately with [U].
+                        self.status_message = Some(format!(
+                            "Update available: v{} (current: v{}) - [U] for details",
+                            info.latest_version.trim_start_matches(['v', 'V']),
+                            info.current_version.trim_start_matches(['v', 'V'])
+                        ));
+                        self.available_update = Some(info);
+                        if manual {
+                            self.update.manual_status = super::ManualUpdateStatus::UpdateAvailable;
+                        }
+                    }
+                    crate::utils::updater::UpdateCheckOutcome::UpToDate => {
+                        if manual {
+                            self.update.manual_status = super::ManualUpdateStatus::UpToDate;
+                            if !self.is_updating {
+                                self.available_update = None;
+                            }
+                            self.status_message = Some(format!(
+                                "WinMedic v{} is up to date.",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                        }
+                    }
+                    crate::utils::updater::UpdateCheckOutcome::Failed => {
+                        if manual {
+                            self.update.manual_status = super::ManualUpdateStatus::Failed;
+                            self.status_message = Some("Could not check for updates.".to_string());
+                        }
+                    }
+                },
                 BackgroundEvent::UpdateInstallStep(step) => {
                     // A step that arrives after the run finished would overwrite
                     // the outcome the user is reading.

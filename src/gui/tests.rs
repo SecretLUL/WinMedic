@@ -752,13 +752,25 @@ fn theme_switch_shell_and_banner_ui_wiring() {
     hr.window.invoke_select_tab(TAB_SETTINGS as i32);
     assert!(hr.window.get_banners().show_restart);
 
-    // Not-checked banner expands/collapses multi-module groups via callback.
+    // Not-checked toast expands/collapses multi-module groups via callback.
     assert!(
         hr.window.get_banners().show_not_checked && !hr.window.get_banners().not_checked_expanded
     );
     hr.window.invoke_toggle_not_checked_details();
     assert!(hr.window.get_banners().not_checked_expanded);
     assert_eq!(hr.window.get_banners().not_checked_groups.row_count(), 2);
+
+    // Bottom-right toasts can be minimized individually and toggled via StatusBar bell.
+    assert_eq!(hr.window.get_banners().toast_total_count, 2);
+    assert_eq!(hr.window.get_banners().toast_minimized_count, 0);
+    hr.window.invoke_minimize_restart_toast();
+    assert!(hr.window.get_banners().restart_minimized);
+    assert_eq!(hr.window.get_banners().toast_minimized_count, 1);
+    hr.window.invoke_toggle_notifications();
+    assert!(!hr.window.get_banners().restart_minimized);
+    assert_eq!(hr.window.get_banners().toast_minimized_count, 0);
+    hr.window.invoke_toggle_notifications();
+    assert_eq!(hr.window.get_banners().toast_minimized_count, 2);
 }
 
 #[test]
@@ -1016,10 +1028,13 @@ fn view_stage_page_and_conditional_control_teardown_preserve_shortcuts() {
 
     let h_crash = GuiHarness::sized(crashed(scanned_app()), MIN_WIDTH, MIN_HEIGHT);
     h_crash.render();
-    h_crash.dispatch_tabs(7);
+    // ToastStack sits at the end of root-focus (bottom-right), so Shift+Tab
+    // reaches "Review & send" (1st) and "Dismiss" (2nd) directly.
+    h_crash.dispatch_shift_tab();
+    h_crash.dispatch_shift_tab();
     h_crash.dispatch_key(SlintKey::Return);
     assert!(h_crash.app().overlays.crash_offer.is_none());
-    assert_help_shortcut_alive(&h_crash, "dismissing crash banner");
+    assert_help_shortcut_alive(&h_crash, "dismissing crash toast");
 
     // 3. Settings page transitions (General -> Logs -> Undo) and "Show again" archived teardown.
     let mut set_app = fresh_app();

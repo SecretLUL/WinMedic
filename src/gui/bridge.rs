@@ -108,6 +108,9 @@ pub enum LogKind {
 #[derive(Debug, Default)]
 pub struct UiState {
     pub not_checked_expanded: bool,
+    pub restart_minimized: bool,
+    pub not_checked_minimized: bool,
+    pub crash_minimized: bool,
     pub log_open: bool,
     pub log_kind: Option<LogKind>,
     pub focus_search_tick: i32,
@@ -139,6 +142,7 @@ pub struct UiState {
     pub prev_update_has_button: Option<bool>,
     pub prev_is_busy: Option<bool>,
     pub prev_restore_points_loading: Option<bool>,
+    pub prev_update_check_in_progress: Option<bool>,
     /// True when a minimized poll tick skipped `sync_to_window`; cleared on the
     /// next `sync_to_window`. While set, index-bearing UI callbacks refuse to
     /// mutate `App` using stale view-model indices and instead resync first.
@@ -270,6 +274,13 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     ui.sync_pending = false;
     if app.scan.is_scanning {
         ui.not_checked_expanded = false;
+        ui.not_checked_minimized = false;
+    }
+    if !app.restart_pending() {
+        ui.restart_minimized = false;
+    }
+    if app.overlays.crash_offer.is_none() {
+        ui.crash_minimized = false;
     }
     if app.overlays.focus_search {
         ui.focus_search_tick = ui.focus_search_tick.wrapping_add(1);
@@ -359,12 +370,13 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
         .find(|(_, item)| item.highlighted)
         .map(|(pos, item)| (pos, item.issue_index, item.row_mode));
     let detail_has_selection = findings_state.detail.has_selection;
-    let show_crash = banners_state.show_crash;
-    let show_restart = banners_state.show_restart;
-    let show_not_checked = banners_state.show_not_checked;
+    let show_crash = banners_state.show_crash && !banners_state.crash_minimized;
+    let show_restart = banners_state.show_restart && !banners_state.restart_minimized;
+    let show_not_checked = banners_state.show_not_checked && !banners_state.not_checked_minimized;
     let not_checked_has_button = show_not_checked && !banners_state.not_checked_single;
     let show_update = banners_state.show_update;
     let update_has_button = show_update && !banners_state.is_updating;
+    let update_check_in_progress = settings_state.update_check_in_progress;
 
     let active_tab = app.active_tab as i32;
     if window.get_active_tab() != active_tab {
@@ -454,7 +466,8 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
         || (ui.prev_show_update == Some(true) && !show_update)
         || (ui.prev_update_has_button == Some(true) && !update_has_button);
     let control_disabled = (ui.prev_is_busy == Some(false) && is_busy)
-        || (ui.prev_restore_points_loading == Some(false) && restore_points_loading);
+        || (ui.prev_restore_points_loading == Some(false) && restore_points_loading)
+        || (ui.prev_update_check_in_progress == Some(false) && update_check_in_progress);
 
     let conditional_control_removed = log_closed
         || search_clear_hidden
@@ -496,6 +509,7 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     ui.prev_update_has_button = Some(update_has_button);
     ui.prev_is_busy = Some(is_busy);
     ui.prev_restore_points_loading = Some(restore_points_loading);
+    ui.prev_update_check_in_progress = Some(update_check_in_progress);
 
     if modal_changed {
         if active_modal == modals::MODAL_NONE {
@@ -651,6 +665,40 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     on_bg!(on_dismiss_crash_offer, |rt, _win| {
         rt.app.dismiss_crash_offer();
     });
+    on_bg!(on_minimize_restart_toast, |rt, _win| {
+        rt.ui.restart_minimized = true;
+    });
+    on_bg!(on_minimize_not_checked_toast, |rt, _win| {
+        rt.ui.not_checked_minimized = true;
+    });
+    on_bg!(on_minimize_crash_toast, |rt, _win| {
+        rt.ui.crash_minimized = true;
+    });
+    on_bg!(on_toggle_notifications, |rt, _win| {
+        let page_asks = rt.app.active_tab != TAB_SETTINGS && views::easy::asks_for_restart(&rt.app);
+        let has_restart = rt.app.restart_pending() && !page_asks;
+        let has_not_checked = !rt.app.scan.is_scanning && !rt.app.scan.not_checked.is_empty();
+        let has_crash = rt.app.overlays.crash_offer.is_some();
+
+        let any_minimized = (has_restart && rt.ui.restart_minimized)
+            || (has_not_checked && rt.ui.not_checked_minimized)
+            || (has_crash && rt.ui.crash_minimized);
+        if any_minimized {
+            rt.ui.restart_minimized = false;
+            rt.ui.not_checked_minimized = false;
+            rt.ui.crash_minimized = false;
+        } else {
+            if has_restart {
+                rt.ui.restart_minimized = true;
+            }
+            if has_not_checked {
+                rt.ui.not_checked_minimized = true;
+            }
+            if has_crash {
+                rt.ui.crash_minimized = true;
+            }
+        }
+    });
 
     // Scan / Repair / Log
     on_bg!(on_start_scan, |rt, _win| {
@@ -769,6 +817,9 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             rt.app.open_setting_input();
         }
     });
+    on_bg!(on_check_for_updates, |rt, _win| {
+        rt.app.check_for_updates_now();
+    });
     on!(on_open_usage_preview, |rt, _win| {
         if rt.app.dialog_open() && !rt.app.usage.question {
             return;
@@ -886,12 +937,12 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
 // ----------------------------------------------------------------- Banners
 
 pub(crate) const UPDATE_QUOTES: [&str; 6] = [
-    "Even medics need their booster shot.",
-    "Physician, heal thyself.",
-    "An update a day keeps the bluescreen away.",
-    "Doctor's orders: one update, to be taken now.",
-    "This medic is still reading last year's textbook.",
-    "Fresh medicine just arrived. No appointment needed.",
+    "Even medics need their booster shot",
+    "Physician, heal thyself",
+    "An update a day keeps the bluescreen away",
+    "Doctor's orders: one update, to be taken now",
+    "This medic is still reading last year's textbook",
+    "Fresh medicine just arrived — no appointment needed",
 ];
 
 const QUOTE_SECONDS: u64 = 30;
@@ -992,29 +1043,48 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
         (String::new(), true, Vec::new())
     };
 
-    let (show_update, update_quote_str, update_line_str) = match app.available_update.as_ref() {
-        Some(update) => (true, update_quote(), update_line(app, update)),
-        None => (false, "", String::new()),
-    };
+    let (show_update, update_quote_str, update_version_str, update_line_str) =
+        match app.available_update.as_ref() {
+            Some(update) => (
+                true,
+                update_quote(),
+                version(&update.latest_version),
+                update_line(app, update),
+            ),
+            None => (false, "", String::new(), String::new()),
+        };
     let update_fraction_opt = app.update_download_fraction();
+    let show_crash = app.overlays.crash_offer.is_some();
+
+    let toast_total_count =
+        i32::from(show_restart) + i32::from(show_not_checked) + i32::from(show_crash);
+    let toast_minimized_count = i32::from(show_restart && ui.restart_minimized)
+        + i32::from(show_not_checked && ui.not_checked_minimized)
+        + i32::from(show_crash && ui.crash_minimized);
 
     BannerState {
         show_restart,
+        restart_minimized: ui.restart_minimized,
         restart_text: restart_text.into(),
         can_restart: !app.is_busy() && !app.is_updating,
         show_not_checked,
+        not_checked_minimized: ui.not_checked_minimized,
         not_checked_summary: not_checked_summary.into(),
         not_checked_single,
         not_checked_expanded: ui.not_checked_expanded,
         not_checked_groups: ModelRc::from(Rc::new(VecModel::from(not_checked_groups))),
         show_update,
         update_quote: SharedString::from(update_quote_str),
+        update_version: update_version_str.into(),
         update_line: update_line_str.into(),
         is_updating: app.is_updating,
         update_has_fraction: update_fraction_opt.is_some(),
         update_fraction: update_fraction_opt.unwrap_or(0.0),
         update_show_shortcut: app.active_tab != TAB_SETTINGS,
-        show_crash: app.overlays.crash_offer.is_some(),
+        show_crash,
+        crash_minimized: ui.crash_minimized,
+        toast_total_count,
+        toast_minimized_count,
     }
 }
 
@@ -1028,5 +1098,11 @@ mod tests {
         sorted.sort_unstable();
         let expected: [usize; UPDATE_QUOTES.len()] = std::array::from_fn(|i| i);
         assert_eq!(sorted, expected);
+        for quote in UPDATE_QUOTES {
+            assert!(
+                !quote.ends_with('.'),
+                "update banner headline should not end with a period: {quote}"
+            );
+        }
     }
 }
