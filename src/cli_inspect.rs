@@ -593,7 +593,7 @@ fn scan_state_error_outcome(
         ScanStateLoadError::Missing { path } => (
             "scan_state_missing",
             format!(
-                "No saved scan state found at '{}'. Run a scan first (e.g. winmedic --scan).",
+                "No saved scan state found at '{}'. Run a scan in the WinMedic window first.",
                 path.display()
             ),
         ),

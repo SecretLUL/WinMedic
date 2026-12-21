@@ -505,18 +505,16 @@ Settings live in the **`[2]` Settings** view and are persisted to `%ProgramData%
 
 | Setting | Default | Effect |
 | :--- | :--- | :--- |
-| VSS restore point before repair | `on` | Creates a system checkpoint before the first fix of a run |
-| Back up registry before change | `on` | Exports affected keys to `.reg`; when off, registry fixes run unprotected |
+| Create a restore point before repairs | `on` | Creates a Windows System Restore point before the first fix of a run |
+| Back up the registry before changing it | `on` | Exports affected keys to `.reg`; when off, registry fixes run unprotected |
 | Restart services automatically | `on` | Allows repairs to stop and start Windows services. When off, a repair that has to stop a service (the update cache, the component reset, the print queue) is skipped rather than half-applied, a repaired start type is left for Windows to start, and the clock is only set while the Windows Time service already runs |
 | Appearance | `System` | Window color scheme (*Settings → General*): `System` follows the Windows light/dark app theme, or force `Light` or `Dark` directly (also updates the native Windows title bar via DWM) |
 | Check for updates automatically | `on` | Queries GitHub for a newer release on startup (deferred on first start until the welcome modal is confirmed) and flags a newer version with `[U]`, which can then install it in place after verifying its checksum |
 | Search for pre-releases | `on` (pre-release) / `off` (stable) | Includes preview releases (`vX.Y.Z-pre.N`) when checking GitHub for updates. Applies to the check at startup and to *Check for updates* alike |
-| Temp file threshold | `500 MB` | Size at which temp files older than a day are reported as an issue |
+| Temp file threshold | `500 MB` | Size at which temp files older than a day are reported as a finding |
 | Event log window | `24 h` | How far back crash events are read (WHEA faults: at least a week) |
 | Verbose / debug logs | `off` | Adds command lines, timings and tool output to the scan and repair logs |
-| WinMedicHelper background scan | `off` | A scheduled task scans in the background while you are signed in, with the highest rights. Only for a `winmedic.exe` that only administrators can change, such as one in `C:\Program Files\WinMedic` or installed with `winget install SecretLUL.WinMedic --scope machine`: whoever can change the file would decide what that task runs as Administrator. In Downloads the setting is refused, and a task an older version set up there is removed |
-| WinMedicHelper scan frequency | `24 h` | Every 1–23 hours or every whole number of days |
-| Share anonymous usage data | `off` | With it on, the window sends a short report after each scan and each repair run: the version, the Windows build number, the mode, the scan's duration, the health score and per check only counts, to the developer's own server (what exactly, and who sees the IP address on the way: *Privacy* in the README). Switching it on opens the compact consent modal and requires clicking *Continue* with the box ticked (`Esc` declines); switching it off takes effect at once. *Show exactly what is sent* previews a report, and each one sent is written to `usage-data.log` in the log folder. `--scan`, `--auto-fix` and the background scan never send |
+| Share anonymous usage data | `off` | With it on, the window sends a short report after each scan and each repair run: the version, the Windows build number, the mode, the scan's duration, the health score and per check only counts, to the developer's own server (what exactly, and who sees the IP address on the way: *Privacy* in the README). Switching it on opens the compact consent modal and requires clicking *Continue* with the box ticked (`Esc` declines); switching it off takes effect at once. *Show exactly what is sent* previews a report, and each one sent is written to `usage-data.log` in the log folder. `--scan` and `--auto-fix` never send |
 
 
 ## Update Check & In-Place Update
@@ -554,11 +552,11 @@ The desktop interface is built with [Slint](https://slint.dev/) (`=1.19.1`, GPL-
 
 - **Scan & Repair** — the top of the page says what state the PC is in and offers the one step that makes sense next: *Scan now* on a machine that has never been checked, *Repair* once there is something to repair, *Cancel* while something runs. What the rest of the page shows depends on the mode:
   - **First start (updates & usage consent):** on a first start (no `config.json` and no saved scan, so an update never shows it again), WinMedic opens straight into Easy mode with a compact *Before you start* modal rather than a multi-page walkthrough. The modal asks once about two online features: **Automatically check for updates (Recommended)** (GitHub release check on startup; installs only after clicking *Update now*) and **Share anonymous usage data** (explaining what is sent, what is never sent, and where it goes). The update box starts ticked, the usage-data box does not, **and `share_usage_data` remains strictly `false` and the startup update check stays deferred until you click *Continue***. A box that is not ticked then keeps that option off, and pressing `Esc` closes with both off. *Show exactly what is sent* opens a live JSON preview of a report before anything is enabled. Opening the consent dialog later from *Settings → General* shows only the usage-data section.
-  - **Easy mode** (what WinMedic opens in) is one focused column: how many problems there are, the health score, a *What Repair does* preview card, and two primary buttons, *Repair* and *Scan again*. The preview is a forecast built only from what the scan measured: the disk space the ticked cleanups counted ("Frees about 8.4 GB", or "at least" when the component store cleanup is among them, whose size DISM cannot tell beforehand), one line for each kind of repair that changes something you notice ("Windows Update works again", "The internet connection is repaired" …), and the health score once every repair has worked. Findings WinMedic cannot repair — hardware errors, crash history, a failing drive — are advice: they cannot be ticked, a repair run leaves them alone, and they keep counting against the health score. Under the preview one line says about how long the repair takes. That line is an estimate, in three steps and without a number of minutes a run could pass: about a minute, a few minutes when the component store cleanup is among the repairs, and "15 minutes or longer" with DISM's repair, SFC or chkdsk. *Repair* repairs what the checks recommend (the findings ticked by default); the rest is counted in one line with a link to Advanced mode. A scan that runs longer than half a minute gets a patience card saying that this is normal and which checks it is still waiting for: the bar reaches 99 % within seconds and then waits for the slowest check. While a repair runs, a step that takes longer than half a minute gets a patience card too, in its own words, and from two minutes on how long it still takes at the pace its tool reports. Once only restarts are left, for repairs or for Windows' own updates, the page asks for one and offers *Restart now*; WinMedic never opens the restart dialog by itself.
-  - **Advanced mode** uses a Master-Detail workspace: it shows the diagnostic checks while a scan runs, and afterwards lists every finding with a checkbox, severity filter pills with live counts (`Critical`, `Warning`, `Info`), a module filter, live search, and the technical detail pane on the right. Each finding shows its outcome (*Fixed*, *Repair failed*, *Restart*) as the run lands, the collapsible scan and repair log drawer opens with *Show log* or `[L]`, and *Simulate only* lists each repair and its steps without running them. *Archive* in a finding's details hides it for good: it leaves the list, Easy mode and the health score, no repair run touches it, and later scans keep it hidden (it is remembered by the finding's id, which names the device, task or drive). The header above the list counts the archived findings of the last scan.
+  - **Easy mode** (what WinMedic opens in) is one focused column: how many problems there are, the health score, a *What Repair does* preview card, and two primary buttons, *Repair* and *Scan again*. The preview is a forecast built only from what the scan measured: the disk space the ticked cleanups counted ("Frees about 8.4 GB", or "at least" when the component store cleanup is among them, whose size DISM cannot tell beforehand), one line for each kind of repair that changes something you notice ("Windows Update works again", "The internet connection is repaired" …), and the health score once every repair has worked. Findings WinMedic cannot repair — hardware errors, crash history, a failing drive — are advice: they cannot be ticked, a repair run leaves them alone, and they keep counting against the health score. Under the preview one line says about how long the repair takes. That line is an estimate, in three steps and without a number of minutes a run could pass: about a minute, a few minutes when the component store cleanup is among the repairs, and "15 minutes or longer" with DISM's repair, SFC or chkdsk. *Repair* repairs what the checks recommend (the findings ticked by default); the rest is counted in one line with a button to Advanced mode. When a check could not run, neither mode gives the all-clear: the result and the health score are marked as incomplete, and Easy mode names the check. A scan that runs longer than half a minute gets a patience card saying that this is normal and which checks it is still waiting for: the bar reaches 99 % within seconds and then waits for the slowest check. While a repair runs, a step that takes longer than half a minute gets a patience card too, in its own words, and from two minutes on how long it still takes at the pace its tool reports. Once only restarts are left, for repairs or for Windows' own updates, the page asks for one and offers *Restart now*; WinMedic never opens the restart dialog by itself. Easy mode shows its notices in the page; Advanced mode shows them one at a time in the bottom right corner, and the bell in the status bar hides them or brings them back.
+  - **Advanced mode** uses a Master-Detail workspace: it shows the diagnostic checks while a scan runs, and afterwards lists every finding, the most severe first, with a checkbox, severity filter pills with live counts (`Critical`, `Warning`, `Info`), a module filter, live search, and the technical detail pane on the right. Each finding shows its outcome (*Fixed*, *Repair failed*, *Restart*) as the run lands, the collapsible scan and repair log drawer opens with *Logs* or `[L]`, and *Simulate only* lists each repair and its steps without running them. *Archive* in a finding's details hides it for good: it leaves the list, Easy mode and the health score, no repair run touches it, and later scans keep it hidden (it is remembered by the finding's id, which names the device, task or drive). The header above the list counts the archived findings of the last scan.
 
   `F7`, or the button top right next to *Export report*, switches between the two, as it does in a BIOS setup screen. WinMedic remembers the choice. In Easy mode the window is locked to its minimum size, `960 × 640`, and cannot be resized or maximized; Advanced mode unlocks resizing and maximizing and restores its saved position, size, and maximized state from `%ProgramData%\WinMedic\window_geometry.json` (clamped onto the active monitor's work area so it never opens off-screen). On a screen whose work area is smaller than `960 × 640` (such as 1920 × 1080 at 175 % scaling), the window maximizes automatically and allows resizing in both modes.
-- **Settings** — organized into five Fluent card pages picked from the left navigation rail: *Repairs* (the restore point, the registry backup, restarting services), *Undo changes* (registry snapshots with rollback, system restore points), *Scans* (thresholds, the background scan, and archived findings, each with *Show again*: a finding of the last scan is back at once, any other with the next scan), *Logs* (verbose logs, recent activity, the log folder) and *General* (the *Appearance* theme selector, the update check, the switch for anonymous usage data, and a highlighted Danger card for *Remove WinMedic from this PC*, which deletes it with everything it keeps).
+- **Settings** — organized into five Fluent card pages picked from the left navigation rail: *Repairs* (the restore point, the registry backup, restarting services), *Undo changes* (registry snapshots with rollback, system restore points), *Scans* (thresholds and archived findings, each with *Show again*: a finding of the last scan is back at once, any other with the next scan), *Logs* (verbose logs, recent activity, the log folder) and *General* (the *Appearance* theme selector, the update check, the switch for anonymous usage data, and a highlighted Danger card for *Remove WinMedic from this PC*, which deletes it with everything it keeps).
 
 ### Appearance, Motion & Rendering
 
@@ -580,22 +578,22 @@ Every shortcut is also a button in the window; `[?]` lists them. Easy mode draws
 | **`[Ctrl+Tab]` / `[Ctrl+Shift+Tab]`** | Cycle through the views (plain `[Tab]` moves focus between controls) |
 | **`[S]`** | Start full system health scan |
 | **`[R]`** | Re-run scan / refresh current view |
-| **`[Space]`** | Toggle checkbox selection for highlighted issue (toggles a switch in Settings) |
+| **`[Space]`** | Toggle checkbox selection for the highlighted finding (toggles a switch in Settings) |
 | **`[c]` / `[w]` / `[i]`** | Filter findings by severity (Critical / Warning / Info) |
 | **`[m]`** | Filter findings by diagnostic module (cycle through modules) |
 | **`[/]`** | Fulltext live search across findings, details & descriptions |
 | **`[x]`** | Reset all active filters and search queries |
-| **`[A]`** | On Scan & Repair: toggle select / deselect all visible detected issues (1-Click Auto-Fix) |
-| **`[N]`** | On Scan & Repair: deselect all issues |
+| **`[A]`** | On Scan & Repair: select all findings in the list that can be repaired |
+| **`[N]`** | On Scan & Repair: deselect all findings |
 | **`[F]`** | Repair the ticked findings |
 | **`[D]`** | Toggle dry-run mode — repairs are shown, not executed |
 | **`[L]`** | On Scan & Repair (Advanced mode): toggle the collapsible scan / repair log drawer |
-| **`[E]`** | Export diagnostic & repair report as self-contained HTML |
+| **`[E]`** | Export the diagnostic & repair report as self-contained HTML; the status bar then offers *Show in folder* |
 | **`[P]`** | Copy a privacy-redacted diagnostic summary for AI to the clipboard |
 | **`[B]`** | Settings: to the *Undo changes* page, with `[↑]`/`[↓]` on the registry snapshot list, and back |
 | **`[U]`** | Settings: restore the selected registry snapshot — elsewhere: open the pending "update available" notice, which can download, verify and install the new version |
 | **`[PgUp]` / `[PgDn]` / `[Home]` / `[End]`** | Move the findings selection by a page, or to the first / last finding (the logs scroll with the mouse wheel and their own scrollbars). On Settings, `[PgUp]` and `[PgDn]` turn its pages |
-| **`[←]` / `[→]` or `[h]` / `[l]`** | Switch views (wraps around) |
+| **`[←]` / `[→]`** | Switch views while the view tabs have the keyboard focus |
 | **`[+]` / `[-]` or `[[` / `]]`** | Adjust the highlighted numeric setting (Settings) |
 | **`[↑]` / `[↓]` or `[j]` / `[k]`** | Navigate list items |
 | **`[Y]` / `[N]`** | Answer a dialog. Only `[Y]` says yes: `[Enter]` and `[j]` also move through lists, and the restart dialog restarts at once |
@@ -667,7 +665,7 @@ winmedic.exe --offline D:\Windows --scan
 winmedic.exe --offline D:\Windows --dry-run
 winmedic.exe --offline D:\Windows --auto-fix
 
-# Before deleting winmedic.exe: remove the background scan task
+# Before deleting winmedic.exe: remove what a version up to 1.1 registered
 winmedic.exe --uninstall
 
 # ...and delete settings, logs, reports and registry backups as well
@@ -692,14 +690,14 @@ Findings archived in the window stay out here as well: the health score, the exi
   - `--rollback <BACKUP_ID>` validates the backup ID, anchor ACL, SHA-256 digest, and `.reg` key scope before re-entering `RegBackupManager::restore_key_with` (`--dry-run` verifies without importing).
   - `--archive <ISSUE_ID>` / `--unarchive <ISSUE_ID>` idempotently update `archived_findings` in `%ProgramData%\WinMedic\config.json` and refuse to overwrite a corrupt config file.
 - **Privacy redaction (`--redact`)**: scrubs usernames, computer names, domain names, user profile paths, SIDs, and URL query secrets using `Identity::scrub_for_sharing` across inspection, `--fix`, backup/rollback/archive, and `--scan`/`--auto-fix`/`--dry-run`/`--offline` output (JSON string values are scrubbed without altering object keys or schema field names).
-- **Flag rules**: `--helper`, `--uninstall`, and `--purge` remain standalone (`--purge` requires `--uninstall`). Inspection, `--fix`, `--backups`, `--rollback`, `--archive`, and `--unarchive` are mutually exclusive with each other and with `--scan`, `--auto-fix`, `--only`, `--skip`, `--offline`, `--output`, and `--output-ai`. `--dry-run` works only with scan/auto-fix/offline previews, `--fix`, or `--rollback`. `--no-vss` requires `--auto-fix` or `--fix` (conflicts with `--dry-run`). `--allow-high-risk` and `--verify` require `--fix` (conflict with `--dry-run`). `--last` requires `--history`.
+- **Flag rules**: `--uninstall` and `--purge` remain standalone (`--purge` requires `--uninstall`). Inspection, `--fix`, `--backups`, `--rollback`, `--archive`, and `--unarchive` are mutually exclusive with each other and with `--scan`, `--auto-fix`, `--only`, `--skip`, `--offline`, `--output`, and `--output-ai`. `--dry-run` works only with scan/auto-fix/offline previews, `--fix`, or `--rollback`. `--no-vss` requires `--auto-fix` or `--fix` (conflicts with `--dry-run`). `--allow-high-risk` and `--verify` require `--fix` (conflict with `--dry-run`). `--last` requires `--history`.
 
 ### Module Filtering (`--only` / `--skip`)
 
 `--only <MODULE_IDS>` and `--skip <MODULE_IDS>` run a headless subset of diagnostic modules (implied even without `--scan`, and combinable with `--scan`, `--auto-fix`, `--dry-run`, `--json`, `--output`, and `--output-ai`):
 
 - Accepts comma-separated module IDs (whitespace trimmed, empty entries skipped, ASCII case-insensitive deduplication preserving first spelling/order).
-- `--only` and `--skip` are mutually exclusive and cannot be combined with `--offline`, `--helper`, `--uninstall`, or `--purge`.
+- `--only` and `--skip` are mutually exclusive and cannot be combined with `--offline`, `--uninstall`, or `--purge`.
 - Invalid filters (empty list, unknown module ID, or excluding every module) are validated before any banner, scan, repair, or report output and return `exit code 8` while listing the valid module IDs.
 - Filtered runs skip loading and saving `last_scan_snapshot.json` so your full-scan baseline is preserved and partial scans never produce misleading before/after diffs.
 
@@ -715,7 +713,7 @@ When Windows no longer boots, WinMedic can run headless from Windows Recovery En
 - Mounts the offline `SYSTEM` and `SOFTWARE` registry hives under unique temporary keys (`HKLM\WinMedicOffline_<pid>_<seq>_<label>`) with a `MountedHiveGuard` drop guard and `Ctrl+C` cleanup so every mounted hive is guaranteed to be unloaded via `reg unload` on all normal, error, and abort paths.
 - Checks the active offline `ControlSet` for disabled critical services (`Start = 4`), harmful policies, `.bak`/temporary `ProfileList` profiles, and non-inbox boot-start (`Start = 0`) kernel drivers modified within the last 7 days (advice-only: WinMedic never disables boot drivers automatically).
 - Checks and repairs broken offline `Winlogon\Shell` (`explorer.exe`) and `Winlogon\Userinit` (`C:\Windows\system32\userinit.exe,`) after saving a standalone manual-restore `.reg` backup and verifying via read-back.
-- Offline runs honor `auto_backup_registry`, never overwrite the host machine's `last_scan_snapshot.json`, and `--offline` cannot be combined with `--helper` or `--uninstall`.
+- Offline runs honor `auto_backup_registry`, never overwrite the host machine's `last_scan_snapshot.json`, and `--offline` cannot be combined with `--uninstall`.
 
 ### Exit Codes
 
@@ -763,7 +761,7 @@ The checksum is generated by the release workflow from the exact binary it publi
 
 WinMedic is one file with no installer, and it stays that way: it runs from a USB stick on a PC that is already in trouble, and it does not depend on the Windows Installer service, which can be broken too. So it removes itself: *Settings → General → Remove WinMedic from this PC* asks once, closes the window and deletes
 
-- the background scan task, when you turned it on,
+- the background scan task of a version up to 1.1, when one is still there,
 - `%ProgramData%\WinMedic` (settings, saved window geometry `window_geometry.json`, scan state and `last_scan_snapshot.json`, logs, saved reports, registry backups) and `HKLM\SOFTWARE\WinMedic` (what a rollback checks those backups against),
 - `%APPDATA%\WinMedic` of the account WinMedic runs as, where versions before 1.1 kept settings and logs,
 - WinGet's or Chocolatey's entry, when one of them installed it,
@@ -776,7 +774,7 @@ The folders and the registry key are deleted by WinMedic itself, after its windo
 A script does the same in steps, and keeps what it does not name:
 
 ```powershell
-winmedic --uninstall          # removes the task and turns its setting off; data stays
+winmedic --uninstall          # removes the background scan task a version up to 1.1 registered; data stays
 winmedic --uninstall --purge  # also deletes %ProgramData%\WinMedic (settings, logs, registry backups), HKLM\SOFTWARE\WinMedic and what versions before 1.1 left in %APPDATA%\WinMedic
 winget uninstall SecretLUL.WinMedic   # or `choco uninstall winmedic`, or just delete the .exe
 ```

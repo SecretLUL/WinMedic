@@ -475,7 +475,7 @@ const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 /// Run `fut` on a fresh Tokio runtime and shut the runtime down with a bounded
 /// grace period instead of blocking indefinitely in `Runtime::drop`.
 ///
-/// Headless invocations (`--scan`, `--auto-fix`, `--helper`, `--offline`) can
+/// Headless invocations (`--scan`, `--auto-fix`, `--offline`) can
 /// leave `spawn_blocking` threads running past exit — for example a cancelled
 /// directory walk after `Ctrl+C` or a pipe-reader thread left behind after
 /// [`PIPE_DRAIN_LIMIT`]. Shutting down with a short grace period mirrors

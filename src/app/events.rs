@@ -238,9 +238,18 @@ impl App {
                     self.scan.is_scanning = false;
                     scan_ended = Some(ScanEnd::Completed);
                     self.scan.before_scan = None;
+                    let failed = self
+                        .module_statuses
+                        .iter()
+                        .filter(|(.., status)| matches!(status, ModuleStatus::Failed(_)))
+                        .count();
+                    let gap = match failed {
+                        0 => String::new(),
+                        1 => ", 1 check could not run".to_string(),
+                        n => format!(", {n} checks could not run"),
+                    };
                     self.status_message = Some(format!(
-                        "Scan finished: {} issues found (health: {}/100)",
-                        self.issues.len(),
+                        "Scan finished: health {} / 100{gap}",
                         self.scan.health_score
                     ));
                 }
@@ -794,21 +803,9 @@ impl App {
                             } else {
                                 "Restarting..."
                             };
-                            let mut message = format!(
+                            let message = format!(
                                 "WinMedic v{version} installed and SHA256-verified{installed_as}. {restart}"
                             );
-                            if installed.installed != installed.replaced {
-                                // The task and the Run entry still name the
-                                // file that is now gone.
-                                if let Err(e) = (self.system_actions.reconcile_background)(
-                                    &self.config,
-                                    &installed.installed,
-                                ) {
-                                    message.push_str(&format!(
-                                        " The background scan still points at the old file: {e}"
-                                    ));
-                                }
-                            }
                             self.status_message = Some(message);
                             if !self.quit_when_repairs_end {
                                 self.update.restart_into = Some(installed.installed);
@@ -830,44 +827,8 @@ impl App {
                         self.should_quit = true;
                     }
                 }
-                BackgroundEvent::HelperTaskSynced {
-                    seq,
-                    setting_id,
-                    requested_enabled,
-                    base_message,
-                    result,
-                } => {
-                    self.finish_helper_task_sync(
-                        seq,
-                        setting_id,
-                        requested_enabled,
-                        base_message,
-                        result,
-                    );
-                }
-                BackgroundEvent::BackgroundReconciled(result) => {
-                    self.finish_background_reconcile(result);
-                }
-                BackgroundEvent::ExternalScanChecked { stamp, state } => {
-                    self.scan.external_poll_in_flight = false;
-                    if self.is_busy() || self.pending_confirm.is_some() {
-                        // Do not advance the stamp if we had a new state to take
-                        // in, so it is re-checked once the modal/operation ends.
-                        if state.is_none() {
-                            self.scan.external_file_stamp = stamp;
-                        }
-                        continue;
-                    }
-                    self.scan.external_file_stamp = stamp;
-                    if let Some(saved) = state
-                        && self
-                            .scan
-                            .last_timestamp
-                            .as_deref()
-                            .is_none_or(|cur| saved.timestamp.as_str() > cur)
-                    {
-                        self.take_in_background_scan(saved);
-                    }
+                BackgroundEvent::LegacyRegistrationsRemoved(result) => {
+                    self.finish_legacy_clean_up(result);
                 }
             }
         }

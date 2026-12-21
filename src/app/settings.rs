@@ -1,8 +1,5 @@
-use super::BackgroundEvent;
 use super::state::{App, SafetyFocus, SettingInput};
 use crate::config::{AppConfig, SettingId, ThemePreference};
-use crate::utils::background_task::helper_schedule;
-use std::time::Duration;
 
 /// One page of the Settings view.
 ///
@@ -16,7 +13,7 @@ pub enum SettingsPage {
     Repairs,
     /// The way back: registry backups and restore points.
     Undo,
-    /// What a scan reports, the background scan, the archived findings.
+    /// What a scan reports, and the archived findings.
     Scans,
     /// What WinMedic did, and where it is written down.
     Logs,
@@ -49,7 +46,7 @@ impl SettingsPage {
         match self {
             Self::Repairs => "What WinMedic does before and while it repairs.",
             Self::Undo => "Take back what a repair changed.",
-            Self::Scans => "What a scan reports, and when it runs.",
+            Self::Scans => "What a scan reports.",
             Self::Logs => "What WinMedic did on this PC.",
             Self::General => "Appearance, updates, and removing WinMedic.",
         }
@@ -68,12 +65,7 @@ impl SettingsPage {
                 SettingId::AutoRestartServices,
             ],
             Self::Undo => &[],
-            Self::Scans => &[
-                SettingId::TempCleanThresholdMb,
-                SettingId::MaxEventLogHours,
-                SettingId::HelperEnabled,
-                SettingId::HelperFrequencyHours,
-            ],
+            Self::Scans => &[SettingId::TempCleanThresholdMb, SettingId::MaxEventLogHours],
             Self::Logs => &[SettingId::VerboseLogging],
             Self::General => &[
                 SettingId::CheckForUpdates,
@@ -89,10 +81,7 @@ impl SettingsPage {
             SettingId::CreateVssBeforeRepair
             | SettingId::AutoBackupRegistry
             | SettingId::AutoRestartServices => Self::Repairs,
-            SettingId::TempCleanThresholdMb
-            | SettingId::MaxEventLogHours
-            | SettingId::HelperEnabled
-            | SettingId::HelperFrequencyHours => Self::Scans,
+            SettingId::TempCleanThresholdMb | SettingId::MaxEventLogHours => Self::Scans,
             SettingId::VerboseLogging => Self::Logs,
             SettingId::CheckForUpdates
             | SettingId::CheckForPrereleases
@@ -249,7 +238,7 @@ impl App {
             self.config.toggle_id(id)
         };
         if changed {
-            self.apply_config_change(id);
+            self.apply_config_change();
         }
     }
 
@@ -259,7 +248,7 @@ impl App {
         }
         let id = self.selected_setting();
         if self.config.adjust_id(id, increase) {
-            self.apply_config_change(id);
+            self.apply_config_change();
         }
     }
 
@@ -281,21 +270,10 @@ impl App {
                 self.overlays.setting_input = Some(SettingInput {
                     setting_id: SettingId::MaxEventLogHours,
                     setting_name: "Event log analysis window".to_string(),
-                    unit: "Hours (h)".to_string(),
+                    unit: "hours".to_string(),
                     min_value: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MIN),
                     max_value: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MAX),
                     buffer: self.config.max_event_log_hours.to_string(),
-                    error_msg: None,
-                });
-            }
-            SettingId::HelperFrequencyHours => {
-                self.overlays.setting_input = Some(SettingInput {
-                    setting_id: SettingId::HelperFrequencyHours,
-                    setting_name: "WinMedicHelper scan frequency".to_string(),
-                    unit: "Hours (h)".to_string(),
-                    min_value: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MIN),
-                    max_value: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MAX),
-                    buffer: self.config.helper_frequency_hours.to_string(),
                     error_msg: None,
                 });
             }
@@ -330,16 +308,6 @@ impl App {
             return false;
         }
 
-        if input.setting_id == SettingId::HelperFrequencyHours
-            && helper_schedule(val as u32).is_none()
-        {
-            input.error_msg = Some(
-                "Task Scheduler repeats every 1-23 hours or every whole number of days (24, 48, 72 ...)."
-                    .to_string(),
-            );
-            return false;
-        }
-
         let id = input.setting_id;
         match id {
             SettingId::TempCleanThresholdMb => {
@@ -348,14 +316,11 @@ impl App {
             SettingId::MaxEventLogHours => {
                 self.config.max_event_log_hours = val as u32;
             }
-            SettingId::HelperFrequencyHours => {
-                self.config.helper_frequency_hours = val as u32;
-            }
             _ => {}
         }
 
         self.overlays.setting_input = None;
-        self.apply_config_change(id);
+        self.apply_config_change();
         true
     }
 
@@ -388,9 +353,9 @@ impl App {
         });
     }
 
-    /// Persist the config, bring Windows in line with `id`, and rebuild the
-    /// engine so modules pick up new thresholds on the next scan.
-    fn apply_config_change(&mut self, id: SettingId) {
+    /// Persist the config and rebuild the engine, so modules pick up new
+    /// thresholds on the next scan.
+    fn apply_config_change(&mut self) {
         let message = if !self.system_actions.persist_config {
             "Setting changed.".to_string()
         } else {
@@ -400,24 +365,7 @@ impl App {
             }
         };
 
-        // Only the setting that changed is synced. Re-registering the task on
-        // every change blocked the window on schtasks and, with no /ST, restarted
-        // the helper's schedule each time.
-        let needs_sync = match id {
-            SettingId::HelperEnabled => Some((
-                self.config.helper_enabled,
-                self.config.helper_frequency_hours,
-            )),
-            SettingId::HelperFrequencyHours if self.config.helper_enabled => {
-                Some((true, self.config.helper_frequency_hours))
-            }
-            _ => None,
-        };
-        if let Some((enabled, frequency_hours)) = needs_sync {
-            self.enqueue_helper_task_sync(id, enabled, frequency_hours, message);
-        } else {
-            self.status_message = Some(message);
-        }
+        self.status_message = Some(message);
 
         // The running scan or repair keeps the engine it started with. The
         // new one is built when it ends: left at that, the modules kept the
@@ -433,88 +381,6 @@ impl App {
         // Preserve per-module scan badges (`Passed`, `Failed`, etc.) across
         // setting changes even after a clean scan where `issues.is_empty()`.
         self.module_statuses = Self::reconcile_module_statuses(&statuses, &self.module_statuses);
-    }
-
-    fn enqueue_helper_task_sync(
-        &mut self,
-        id: SettingId,
-        enabled: bool,
-        frequency_hours: u32,
-        message: String,
-    ) {
-        self.helper_sync.seq = self.helper_sync.seq.wrapping_add(1);
-        let seq = self.helper_sync.seq;
-        let sync = self.system_actions.sync_helper_task;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            self.status_message = Some(message.clone());
-            if self.helper_sync.in_flight {
-                // Serialize `schtasks.exe`: record only the latest desired
-                // state to run immediately once the active sync finishes.
-                self.helper_sync.pending = Some((id, enabled, frequency_hours, message));
-                return;
-            }
-            self.helper_sync.in_flight = true;
-            let tx = self.bg_tx.clone();
-            handle.spawn(async move {
-                let blocking = tokio::task::spawn_blocking(move || sync(enabled, frequency_hours));
-                let result = match tokio::time::timeout(Duration::from_secs(30), blocking).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(_)) => Err("background scan task sync stopped unexpectedly".to_string()),
-                    Err(_) => Err("background scan task sync timed out".to_string()),
-                };
-                let _ = tx.send(BackgroundEvent::HelperTaskSynced {
-                    seq,
-                    setting_id: id,
-                    requested_enabled: enabled,
-                    base_message: message,
-                    result,
-                });
-            });
-        } else {
-            let result = sync(enabled, frequency_hours);
-            self.finish_helper_task_sync(seq, id, enabled, message, result);
-        }
-    }
-
-    pub(super) fn finish_helper_task_sync(
-        &mut self,
-        seq: u64,
-        id: SettingId,
-        requested_enabled: bool,
-        mut message: String,
-        synced: Result<(), String>,
-    ) {
-        self.helper_sync.in_flight = false;
-        if let Some((next_id, next_enabled, next_freq, next_msg)) = self.helper_sync.pending.take()
-        {
-            // A newer toggle superseded this sync: start converging Windows
-            // to the latest desired state and ignore the stale result.
-            self.enqueue_helper_task_sync(next_id, next_enabled, next_freq, next_msg);
-            return;
-        }
-        if seq != self.helper_sync.seq {
-            return;
-        }
-        match synced {
-            // A background scan that could not be set up is off, and the
-            // setting says so: left on, every start of the window tried again.
-            Err(e)
-                if id == SettingId::HelperEnabled
-                    && requested_enabled
-                    && self.config.helper_enabled =>
-            {
-                self.config.helper_enabled = false;
-                message = format!("The background scan stays off: {e}");
-                if self.system_actions.persist_config
-                    && let Err(save) = self.config.save()
-                {
-                    message = format!("{message} The setting could not be saved: {save}");
-                }
-            }
-            Err(e) => message = format!("{message} - but Windows was not updated: {e}"),
-            Ok(()) => {}
-        }
-        self.status_message = Some(message);
     }
 }
 

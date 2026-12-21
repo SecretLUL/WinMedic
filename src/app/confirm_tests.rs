@@ -211,11 +211,11 @@ fn remove_flow_guards_busy_states_dismiss_and_disables_persistence() {
 
     // Dismissing removal changes nothing.
     let mut app = App::new();
-    app.config.helper_enabled = true;
+    app.config.verbose_logging = true;
     app.request_remove();
     assert!(matches!(app.pending_confirm, Some(ConfirmRequest::Remove)));
     app.dismiss_confirm();
-    assert!(app.config.helper_enabled && app.pending_confirm.is_none() && !app.should_quit);
+    assert!(app.config.verbose_logging && app.pending_confirm.is_none() && !app.should_quit);
 
     // Confirming removal invokes seam once, disables persistence, clears parked update, and quits.
     static NOTED: AtomicUsize = AtomicUsize::new(0);

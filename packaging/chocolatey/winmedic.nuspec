@@ -24,7 +24,7 @@
     <summary>Finds out why Windows acts up and repairs it, so you do not have to reinstall</summary>
     <description>Updates that fail, no internet, a slow or crashing PC: WinMedic finds out why and repairs it, so you do not have to reinstall Windows. It checks system files and the component store, Windows Update, services, the network, disks, crash reports, hardware errors and leftovers of removed programs.
 
-Easy mode shows how the PC is doing and what Repair will do; Advanced mode lists every finding with its evidence. Nothing changes until you click Repair, and a restore point is created first, so every change can be undone.
+Easy mode shows how the PC is doing and what Repair will do; Advanced mode lists every finding with its evidence. Nothing changes until you click Repair, and a restore point is created first. It can undo changes to system files, settings and programs; deleted files do not come back.
 
 WinMedic needs administrator rights. Started with the `winmedic` command, it asks for them.</description>
     <releaseNotes>https://github.com/SecretLUL/WinMedic/releases/tag/v__VERSION__</releaseNotes>

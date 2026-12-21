@@ -1,7 +1,6 @@
 use super::*;
 use crate::app::MAX_LOG_LINES;
 use crate::engine::issue::RiskScore;
-use crate::engine::scan_diff::ScanSnapshot;
 use crate::utils::test_tmp::TempDir;
 
 fn finding(id: &str) -> Issue {
@@ -95,34 +94,6 @@ fn restart_pending_carry_over_and_settle_after_restart() {
 }
 
 #[test]
-fn background_scan_keeps_reboot_pending_and_clears_stale_diff() {
-    let mut app = App::new();
-    app.issues = vec![finding("pagefile_disabled"), finding("storage_dirty_bit")];
-    for issue in &mut app.issues {
-        issue.is_reboot_pending = true;
-        issue.is_selected = false;
-    }
-    let prev = ScanSnapshot::from_issues_at(&[finding("old")], 70, "2026-10-10 10:00:00");
-    let curr = ScanSnapshot::from_issues_at(&[finding("keep")], 80, "2026-10-10 11:00:00");
-    app.scan.last_diff = Some(ScanDiff::compute(&prev, &curr));
-
-    let mut incoming = ScanState::new(
-        0,
-        vec![finding("storage_dirty_bit"), finding("dns")],
-        Vec::new(),
-        None,
-    );
-    incoming.timestamp = "2026-10-10 12:00:00".to_string();
-    app.take_in_background_scan(incoming);
-
-    let ids: Vec<&str> = app.issues.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(ids, ["storage_dirty_bit", "dns", "pagefile_disabled"]);
-    assert_eq!(app.repairs_waiting_for_restart(), 2);
-    assert!(!app.issues[0].is_selected);
-    assert_eq!(app.scan.last_diff, None);
-}
-
-#[test]
 fn post_restart_settling_of_overdue_restart_variants() {
     // 1. Advice-only overdue restart and Windows' own reboot finding both settle after restart (#159).
     let advice = restart_overdue(Severity::Info).with_advice_only();
@@ -166,10 +137,18 @@ fn time_left_report_export_log_eviction_and_tab_wrap() {
 
     // Export writes to temp dir in inert default App.
     let mut app = App::new();
-    let path = app.export_report().expect("export succeeds");
+    assert!(app.report_in_status().is_none());
+    app.export_report_with_notice();
+    let path = app
+        .report_in_status()
+        .expect("export succeeds")
+        .to_path_buf();
     assert!(path.starts_with(std::env::temp_dir()) && path.exists());
     assert!(!std::fs::read_to_string(&path).unwrap().is_empty());
     let _ = std::fs::remove_file(path);
+    // The status bar moved on, so nothing points at the report any more.
+    app.status_message = Some("Ready".into());
+    assert!(app.report_in_status().is_none());
 
     // Scan log evicts oldest entries past MAX_LOG_LINES.
     app.scan.log_messages.clear();
@@ -241,7 +220,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
 }
 
 #[tokio::test]
-async fn opening_settings_is_inert_and_external_scan_poll_respects_guards() {
+async fn opening_settings_is_inert() {
     // Opening Settings on default App spawns no PowerShell and loads empty lists.
     let mut app = App::new();
     app.goto_tab(TAB_SETTINGS);
@@ -254,36 +233,29 @@ async fn opening_settings_is_inert_and_external_scan_poll_respects_guards() {
     }
     assert!(!app.safety.restore_points_loading);
     assert!(app.safety.vss_restore_points.is_empty() && app.safety.backup_records.is_empty());
+}
 
-    // External scan poll respects helper_enabled, open confirm modal, and monotonic timestamps.
-    let mut app = App::new();
-    app.system_actions.persist_scan_state = true;
-    app.config.helper_enabled = false;
-    app.poll_external_scan_updates();
-    assert!(!app.scan.external_poll_in_flight);
-
-    app.config.helper_enabled = true;
-    app.pending_confirm = Some(ConfirmRequest::Remove);
-    app.poll_external_scan_updates();
-    assert!(!app.scan.external_poll_in_flight);
-
-    app.issues = vec![finding("keep_me")];
-    app.scan.last_timestamp = Some("2026-10-10 12:00:00".into());
-    let send_external = |app: &mut App, id: &str, ts: &str| {
-        let mut incoming = ScanState::new(50, vec![finding(id)], Vec::new(), None);
-        incoming.timestamp = ts.into();
-        app.bg_tx
-            .send(BackgroundEvent::ExternalScanChecked {
-                stamp: None,
-                state: Some(incoming),
-            })
+/// An update replaces only winmedic.exe, so the task that starts it with the
+/// highest rights stays until the window takes it out.
+#[tokio::test]
+async fn opening_the_window_removes_what_an_earlier_version_registered() {
+    type CleanUp = fn() -> Result<bool, String>;
+    let outcomes: [(CleanUp, bool); 3] = [
+        (|| Ok(false), false),
+        (|| Ok(true), true),
+        (|| Err("access denied".to_string()), true),
+    ];
+    for (clean_up, told) in outcomes {
+        let mut app = App::new();
+        app.status_message = None;
+        app.system_actions.clean_up_legacy_registrations = clean_up;
+        app.clean_up_legacy_registrations();
+        let event = tokio::time::timeout(Duration::from_secs(5), app.bg_rx.recv())
+            .await
+            .expect("the clean-up reports back")
             .unwrap();
+        app.bg_tx.send(event).unwrap();
         app.process_background_events();
-    };
-    send_external(&mut app, "external", "2026-10-10 13:00:00");
-    assert_eq!(app.issues[0].id, "keep_me");
-
-    app.pending_confirm = None;
-    send_external(&mut app, "stale", "2026-10-10 11:00:00");
-    assert_eq!(app.issues[0].id, "keep_me");
+        assert_eq!(app.status_message.is_some(), told);
+    }
 }

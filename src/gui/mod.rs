@@ -29,23 +29,19 @@ use crate::app::App;
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Poll interval while a scan, repair, restore, restore-point lookup, or update runs.
 pub const BUSY_POLL: Duration = Duration::from_millis(40);
 
-/// Poll interval while the app is idle (drains external helper scans, live
-/// Windows theme changes, and deferred background results without CPU spin).
+/// Poll interval while the app is idle (live Windows theme changes and deferred
+/// background results, without CPU spin).
 pub const IDLE_POLL: Duration = Duration::from_secs(1);
-
-/// Interval between external `last_scan.json` checks (WinMedicHelper).
-const EXTERNAL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Runtime wrapper owned by the GUI event loop.
 pub struct WinMedicRuntime {
     pub app: App,
     pub ui: bridge::UiState,
-    pub last_poll: Instant,
     pub window_lock: window::WindowLock,
     pub taskbar: taskbar::Taskbar,
     pub appearance: motion::AppearanceWatcher,
@@ -61,7 +57,6 @@ impl WinMedicRuntime {
         Self {
             app,
             ui: bridge::UiState::default(),
-            last_poll: Instant::now(),
             window_lock: window::WindowLock::default(),
             taskbar,
             appearance: motion::AppearanceWatcher::new(),
@@ -129,8 +124,7 @@ impl WinMedicRuntime {
         self.was_minimized = minimized;
 
         // Skip 40 ms progress repaints only while iconic AND actively polling.
-        // Idle ticks (such as WinMedicHelper external scan updates) and the
-        // tick where a scan/repair/restore/update finishes still sync to
+        // Idle ticks and the tick where a scan/repair/restore/update finishes still sync to
         // Slint immediately so restored windows never display frozen busy
         // state, miss modals, or fire callbacks with stale issue indices.
         let skip_sync = minimized && self.is_polling_active();
@@ -151,13 +145,9 @@ impl WinMedicRuntime {
         }
     }
 
-    /// Drain channels, poll external scans once per second, and update taskbar progress.
+    /// Drain channels and update taskbar progress.
     pub fn tick_logic(&mut self) {
         self.app.process_background_events();
-        if self.last_poll.elapsed() >= EXTERNAL_POLL_INTERVAL {
-            self.app.poll_external_scan_updates();
-            self.last_poll = Instant::now();
-        }
         self.taskbar.show(taskbar::Progress::of(&self.app));
     }
 
@@ -265,7 +255,7 @@ pub fn run_native() -> Result<(), slint::PlatformError> {
     // Only the live desktop front end enables real system actions and OS clipboard.
     app.enable_real_system_actions();
     modals::enable_real_clipboard();
-    app.reconcile_background_integration();
+    app.clean_up_legacy_registrations();
     app.start_update_check();
     app.start_crash_check();
 

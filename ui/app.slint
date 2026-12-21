@@ -61,10 +61,17 @@ export component MainWindow inherits Window {
     in property <bool> advanced-mode: false;
     in property <bool> is-busy: false;
     in property <string> status-message: "Ready";
+    // The status message is about a report that was just saved
+    in property <bool> report-in-status: false;
     in property <string> version-text: "WinMedic 0.19.0";
     in-out property <bool> text-input-focused: false;
+    out property <bool> settings-rail-focused: false;
     in-out property <length> scan-log-scroll-y: 0px;
     in-out property <length> repair-log-scroll-y: 0px;
+
+    // Easy mode's page has the room to say these things in place, where a
+    // toast would cover its buttons.
+    private property <bool> notices-inline: root.active-tab == 0 && !root.advanced-mode;
 
     // Domain view states
     in property <BannerState> banners;
@@ -81,6 +88,7 @@ export component MainWindow inherits Window {
     callback select-tab(int);
     callback toggle-advanced-mode();
     callback export-report();
+    callback open-report-folder();
     callback copy-for-ai();
     callback open-help();
     callback restart-now();
@@ -203,12 +211,15 @@ export component MainWindow inherits Window {
                     width: 100%;
                     height: 100%;
                     state: root.easy;
+                    banners: root.banners;
                     start-scan => { root.start-scan(); }
                     start-repairs => { root.start-repairs(); }
                     cancel-operation => { root.cancel-operation(); }
                     restart-now => { root.restart-now(); }
                     turn-off-dry-run => { root.toggle-dry-run(); }
                     switch-to-advanced => { root.toggle-advanced-mode(); }
+                    open-crash-report => { root.open-crash-report(); }
+                    dismiss-crash-offer => { root.dismiss-crash-offer(); }
                     copy-for-ai => { root.copy-for-ai(); }
                 }
 
@@ -243,6 +254,7 @@ export component MainWindow inherits Window {
                     width: 100%;
                     height: 100%;
                     state: root.settings;
+                    rail-focus-changed(f) => { root.settings-rail-focused = f; }
                     select-page(p) => { root.select-settings-page(p); }
                     set-theme(t) => { root.set-theme(t); }
                     toggle-setting(id) => { root.toggle-setting(id); }
@@ -262,8 +274,9 @@ export component MainWindow inherits Window {
                 message: root.status-message;
                 version-text: root.version-text;
                 is-busy: root.is-busy;
-                mode-text: root.advanced-mode ? "Advanced mode" : "Easy mode";
-                notification-total: root.banners.toast-total-count;
+                action-text: root.report-in-status ? "Show in folder" : "";
+                action-clicked => { root.open-report-folder(); }
+                notification-total: root.notices-inline ? 0 : root.banners.toast-total-count;
                 notification-minimized: root.banners.toast-minimized-count;
                 toggle-notifications => { root.toggle-notifications(); }
             }
@@ -272,7 +285,7 @@ export component MainWindow inherits Window {
         // Bottom-right VS Code-style floating toasts above StatusBar and below
         // ModalOverlay; unmounted when no toasts are visible so clicks never hit
         // an empty overlay.
-        if root.banners.toast-total-count > root.banners.toast-minimized-count : ToastStack {
+        if !root.notices-inline && root.banners.toast-total-count > root.banners.toast-minimized-count : ToastStack {
             x: parent.width - self.width - 10px;
             y: parent.height - self.height - 37px;
             width: Math.min(384px, parent.width - 20px);

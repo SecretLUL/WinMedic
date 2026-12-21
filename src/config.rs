@@ -177,7 +177,7 @@ pub struct ArchivedFinding {
 
 /// Identifies one editable setting exposed in the Settings view.
 ///
-/// Replaces raw positional `usize` indices (`0..10`) with compiler-checked
+/// Replaces raw positional `usize` indices with compiler-checked
 /// exhaustiveness across config descriptions, toggles, numeric adjustments,
 /// and Settings page layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -196,19 +196,15 @@ pub enum SettingId {
     MaxEventLogHours,
     /// 6: Emit verbose diagnostic traces in scan/repair logs.
     VerboseLogging,
-    /// 7: Run automated background scans via WinMedicHelper.
-    HelperEnabled,
-    /// 8: How often WinMedicHelper scans in hours.
-    HelperFrequencyHours,
-    /// 9: Share anonymous usage counts after a scan or repair.
+    /// 7: Share anonymous usage counts after a scan or repair.
     ShareUsageData,
-    /// 10: Include pre-release builds when checking GitHub for updates.
+    /// 8: Include pre-release builds when checking GitHub for updates.
     CheckForPrereleases,
 }
 
 impl SettingId {
-    /// Every editable setting, in canonical index order (`0..11`).
-    pub const ALL: [SettingId; 11] = [
+    /// Every editable setting, in canonical index order (`0..9`).
+    pub const ALL: [SettingId; 9] = [
         SettingId::CreateVssBeforeRepair,
         SettingId::AutoBackupRegistry,
         SettingId::AutoRestartServices,
@@ -216,13 +212,11 @@ impl SettingId {
         SettingId::TempCleanThresholdMb,
         SettingId::MaxEventLogHours,
         SettingId::VerboseLogging,
-        SettingId::HelperEnabled,
-        SettingId::HelperFrequencyHours,
         SettingId::ShareUsageData,
         SettingId::CheckForPrereleases,
     ];
 
-    /// Resolve a positional setting index (`0..11`) to its [`SettingId`].
+    /// Resolve a positional setting index (`0..9`) to its [`SettingId`].
     pub const fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::CreateVssBeforeRepair),
@@ -232,15 +226,13 @@ impl SettingId {
             4 => Some(Self::TempCleanThresholdMb),
             5 => Some(Self::MaxEventLogHours),
             6 => Some(Self::VerboseLogging),
-            7 => Some(Self::HelperEnabled),
-            8 => Some(Self::HelperFrequencyHours),
-            9 => Some(Self::ShareUsageData),
-            10 => Some(Self::CheckForPrereleases),
+            7 => Some(Self::ShareUsageData),
+            8 => Some(Self::CheckForPrereleases),
             _ => None,
         }
     }
 
-    /// The canonical positional index (`0..11`) for this setting.
+    /// The canonical positional index (`0..9`) for this setting.
     pub const fn index(self) -> usize {
         match self {
             Self::CreateVssBeforeRepair => 0,
@@ -250,19 +242,14 @@ impl SettingId {
             Self::TempCleanThresholdMb => 4,
             Self::MaxEventLogHours => 5,
             Self::VerboseLogging => 6,
-            Self::HelperEnabled => 7,
-            Self::HelperFrequencyHours => 8,
-            Self::ShareUsageData => 9,
-            Self::CheckForPrereleases => 10,
+            Self::ShareUsageData => 7,
+            Self::CheckForPrereleases => 8,
         }
     }
 
     /// Whether this setting holds a numeric threshold/interval rather than a boolean toggle.
     pub const fn is_numeric(self) -> bool {
-        matches!(
-            self,
-            Self::TempCleanThresholdMb | Self::MaxEventLogHours | Self::HelperFrequencyHours
-        )
+        matches!(self, Self::TempCleanThresholdMb | Self::MaxEventLogHours)
     }
 }
 
@@ -349,10 +336,6 @@ pub struct AppConfig {
     pub check_for_prereleases: bool,
     /// Emit detailed diagnostic traces and debug logs during scan and repair.
     pub verbose_logging: bool,
-    /// Run automated diagnostic scans in the background via WinMedicHelper.
-    pub helper_enabled: bool,
-    /// How often WinMedicHelper scans in the background (hours).
-    pub helper_frequency_hours: u32,
     /// Show the whole Scan & Repair page — ticks, filters, the detail pane,
     /// the logs, simulation — instead of Easy mode's short list. Switched with
     /// F7 or the button next to "Export report", not from the settings list.
@@ -382,8 +365,6 @@ impl Default for AppConfig {
             check_for_updates: true,
             check_for_prereleases: is_prerelease_build(),
             verbose_logging: false,
-            helper_enabled: false,
-            helper_frequency_hours: 24,
             advanced_mode: false,
             archived_findings: Vec::new(),
             crashes_offered_until: None,
@@ -454,13 +435,13 @@ impl AppConfig {
 
     /// Read the config without moving an unusable file aside.
     ///
-    /// For the runs without a window: the background scan and the command
-    /// line. They used [`Self::load_from`], so the first of them to meet a
-    /// damaged file moved it aside and said so on a stderr nobody reads. The
-    /// window then found no file, which is a first run and no warning: the
-    /// settings were back to defaults, the archive was empty and the
-    /// background scan was off, with nothing shown. Left in place, the file is
-    /// still there for the window, which sets it aside and says so.
+    /// For the runs without a window, on the command line. They used
+    /// [`Self::load_from`], so the first of them to meet a damaged file moved
+    /// it aside and said so on a stderr nobody reads. The window then found no
+    /// file, which is a first run and no warning: the settings were back to
+    /// defaults and the archive was empty, with nothing shown. Left in place,
+    /// the file is still there for the window, which sets it aside and says
+    /// so.
     pub fn read_from(path: &Path) -> (Self, ConfigStatus) {
         match Self::parse_file(path) {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
@@ -507,10 +488,6 @@ impl AppConfig {
                 cfg.max_event_log_hours = cfg
                     .max_event_log_hours
                     .clamp(Self::MAX_EVENT_LOG_HOURS_MIN, Self::MAX_EVENT_LOG_HOURS_MAX);
-                cfg.helper_frequency_hours = cfg.helper_frequency_hours.clamp(
-                    Self::HELPER_FREQUENCY_HOURS_MIN,
-                    Self::HELPER_FREQUENCY_HOURS_MAX,
-                );
                 Some(cfg)
             })
             .map_err(|e| ParseError {
@@ -540,8 +517,6 @@ impl AppConfig {
     pub const TEMP_CLEAN_THRESHOLD_MAX_MB: u64 = 100_000;
     pub const MAX_EVENT_LOG_HOURS_MIN: u32 = 1;
     pub const MAX_EVENT_LOG_HOURS_MAX: u32 = 720;
-    pub const HELPER_FREQUENCY_HOURS_MIN: u32 = 1;
-    pub const HELPER_FREQUENCY_HOURS_MAX: u32 = 720;
 
     /// Number of editable settings exposed in the settings tab.
     pub const SETTING_COUNT: usize = SettingId::ALL.len();
@@ -561,7 +536,7 @@ impl AppConfig {
         };
         match id {
             SettingId::CreateVssBeforeRepair => (
-                "Create a VSS restore point before repairs",
+                "Create a restore point before repairs",
                 on_off(self.create_vss_before_repair),
                 "Creates a Windows System Restore point before every repair run. [Space/Enter] Toggle.",
             ),
@@ -588,7 +563,7 @@ impl AppConfig {
             SettingId::TempCleanThresholdMb => (
                 "Cleanup / temp size threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
-                "Temp files, caches, and logs are reported as an issue past this total size. [Enter] Custom value, [+/-] ±100 MB.",
+                "Temp files, caches, and logs are reported as a finding past this total size. [Enter] Custom value, [+/-] ±100 MB.",
             ),
             SettingId::MaxEventLogHours => (
                 "Event log analysis window",
@@ -599,16 +574,6 @@ impl AppConfig {
                 "Enable verbose / debug logs",
                 on_off(self.verbose_logging),
                 "Adds every command, its output and timings to the scan and repair logs. [Space/Enter] Toggle.",
-            ),
-            SettingId::HelperEnabled => (
-                "WinMedicHelper background scan",
-                on_off(self.helper_enabled),
-                "Scans while you are signed in, even when WinMedic is closed. Not on battery power. [Space/Enter] Toggle.",
-            ),
-            SettingId::HelperFrequencyHours => (
-                "WinMedicHelper scan frequency",
-                format!("{} h", self.helper_frequency_hours),
-                "How often the background scan runs: every 1-23 hours or every whole number of days. [Enter] Custom value, [+/-] ±6 h / ±1 day.",
             ),
             SettingId::ShareUsageData => (
                 "Share anonymous usage data",
@@ -644,11 +609,8 @@ impl AppConfig {
                 self.check_for_prereleases = !self.check_for_prereleases
             }
             SettingId::VerboseLogging => self.verbose_logging = !self.verbose_logging,
-            SettingId::HelperEnabled => self.helper_enabled = !self.helper_enabled,
             SettingId::ShareUsageData => self.share_usage_data = !self.share_usage_data,
-            SettingId::TempCleanThresholdMb
-            | SettingId::MaxEventLogHours
-            | SettingId::HelperFrequencyHours => return false,
+            SettingId::TempCleanThresholdMb | SettingId::MaxEventLogHours => return false,
         }
         true
     }
@@ -683,29 +645,6 @@ impl AppConfig {
                 };
                 let changed = new != self.max_event_log_hours;
                 self.max_event_log_hours = new;
-                changed
-            }
-            SettingId::HelperFrequencyHours => {
-                // Task Scheduler repeats every 1-23 hours or every whole number
-                // of days, so past a day the step is a day: 24 + 6 h has no
-                // schedule.
-                let current = self.helper_frequency_hours.clamp(
-                    Self::HELPER_FREQUENCY_HOURS_MIN,
-                    Self::HELPER_FREQUENCY_HOURS_MAX,
-                );
-                let new = if increase && current < 24 {
-                    (current + 6).min(24)
-                } else if increase {
-                    ((current / 24 + 1) * 24).min(Self::HELPER_FREQUENCY_HOURS_MAX)
-                } else if current > 24 {
-                    (current - 1) / 24 * 24
-                } else {
-                    current
-                        .saturating_sub(6)
-                        .max(Self::HELPER_FREQUENCY_HOURS_MIN)
-                };
-                let changed = new != self.helper_frequency_hours;
-                self.helper_frequency_hours = new;
                 changed
             }
             other => self.toggle_id(other),
@@ -873,13 +812,12 @@ mod tests {
         assert!(!dir.config().exists());
     }
 
-    /// The background scan or a `--scan` meets the damaged file before the
-    /// window does. It moved the file aside, and the window then saw a first
+    /// A `--scan` meets the damaged file before the window does. It moved the file aside, and the window then saw a first
     /// run: defaults, an empty archive, and no word about it.
     #[test]
     fn a_run_without_a_window_leaves_a_damaged_file_for_the_window() {
         let dir = TempDir::new("left_in_place");
-        std::fs::write(dir.config(), r#"{"helper_enabled": true"#).unwrap();
+        std::fs::write(dir.config(), r#"{"verbose_logging": true"#).unwrap();
 
         let (cfg, status) = AppConfig::read_from(&dir.config());
         assert!(
@@ -1172,33 +1110,6 @@ mod tests {
     }
 
     #[test]
-    fn test_helper_settings() {
-        let mut cfg = AppConfig::default();
-        assert!(!cfg.helper_enabled);
-        assert_eq!(cfg.helper_frequency_hours, 24);
-
-        assert!(cfg.toggle_setting(7));
-        assert!(cfg.helper_enabled);
-        assert_eq!(cfg.setting_row(7).unwrap().1, "ON");
-
-        assert!(cfg.adjust_setting(8, true));
-        assert_eq!(
-            cfg.helper_frequency_hours, 48,
-            "past a day the step is a day"
-        );
-        assert_eq!(cfg.setting_row(8).unwrap().1, "48 h");
-
-        assert!(cfg.adjust_setting(8, false));
-        assert!(cfg.adjust_setting(8, false));
-        assert_eq!(cfg.helper_frequency_hours, 18);
-
-        for _ in 0..20 {
-            cfg.adjust_setting(8, false);
-        }
-        assert_eq!(cfg.helper_frequency_hours, 1);
-    }
-
-    #[test]
     fn test_adjust_setting_does_not_overflow_max_values() {
         let mut cfg = AppConfig {
             temp_clean_threshold_mb: u64::MAX,
@@ -1214,7 +1125,7 @@ mod tests {
         std::fs::write(
             dir.config(),
             format!(
-                r#"{{"temp_clean_threshold_mb": {}, "max_event_log_hours": {}, "helper_frequency_hours": 0}}"#,
+                r#"{{"temp_clean_threshold_mb": {}, "max_event_log_hours": {}}}"#,
                 u64::MAX,
                 u32::MAX
             ),
@@ -1224,11 +1135,10 @@ mod tests {
         assert_eq!(status, ConfigStatus::Loaded);
         assert_eq!(loaded.temp_clean_threshold_mb, 100_000);
         assert_eq!(loaded.max_event_log_hours, 720);
-        assert_eq!(loaded.helper_frequency_hours, 1);
     }
 
     #[test]
-    fn setting_id_indices_and_typed_methods_match_all_ten_settings() {
+    fn setting_id_indices_and_typed_methods_match_all_settings() {
         assert_eq!(SettingId::ALL.len(), AppConfig::SETTING_COUNT);
         for (expected_idx, id) in SettingId::ALL.into_iter().enumerate() {
             assert_eq!(id.index(), expected_idx);

@@ -63,7 +63,7 @@ scan), a compact welcome modal asks once whether to check for updates
 automatically (*Recommended*) and whether to share anonymous usage data before
 you begin.
 
-Press **F7**, or click *Advanced mode* top right, for **Advanced mode**: a
+Press **F7**, or click *Switch to Advanced* top right, for **Advanced mode**: a
 resizable Master-Detail workspace with every finding, live severity filter
 counts, search, collapsible scan and repair logs (`[L]`), a before/after
 **Scan Diff** summary after re-scans, **Copy for AI** (`[P]`) for a
@@ -151,8 +151,8 @@ only for this:
   that was sent is also written to `usage-data.log` in the log folder. The
   reports go to the developer's own server in Germany, by way of Cloudflare;
   like every server, both see your IP address. The developer's server does not
-  write it down and does not pass it on to the statistics. `--scan`,
-  `--auto-fix` and the background scan send nothing.
+  write it down and does not pass it on to the statistics. `--scan` and
+  `--auto-fix` send nothing.
 
 ## For IT admins
 
@@ -193,13 +193,13 @@ an incomplete scan; without `--json` the console names each failed module
 ## Uninstall
 
 Click *Settings → General → Remove WinMedic from this PC*. WinMedic asks once, closes
-and deletes itself with everything it keeps: the background scan, your
-settings, logs and reports, the registry backups, and WinGet's or
-Chocolatey's entry if you installed it with one of them. Nothing is left to
+and deletes itself with everything it keeps: your settings, logs and reports,
+the registry backups, and WinGet's or Chocolatey's entry if you installed it
+with one of them. Nothing is left to
 do by hand. Windows' restore points stay.
 
-For scripts, `winmedic --uninstall` removes only the background scan and
-`winmedic --uninstall --purge` the data as well; see
+For scripts, `winmedic --uninstall --purge` deletes the data, and
+`winmedic --uninstall` only what a version up to 1.1 registered with Windows; see
 [How WinMedic works](docs/how-it-works.md#uninstall).
 
 ## For developers

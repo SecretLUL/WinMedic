@@ -218,17 +218,6 @@ fn finish_update(app: &mut App, result: Result<InstalledUpdate, UpdateFailure>) 
     app.process_background_events();
 }
 
-fn clean_bg_scan(app: &App, timestamp: &str) -> crate::app::ScanState {
-    let statuses = app
-        .module_statuses
-        .iter()
-        .map(|(id, name, icon, _)| (id.clone(), name.clone(), icon.clone(), ModuleStatus::Passed))
-        .collect();
-    let mut state = crate::app::ScanState::new(100, Vec::new(), statuses, Some(20));
-    state.timestamp = timestamp.into();
-    state
-}
-
 #[tokio::test]
 async fn scan_progress_trace_isolation_step_clocks_failure_and_late_updates() {
     let (mut app, tx) = scanning_app();
@@ -356,7 +345,6 @@ fn overall_progress_weights_system_cleaner_above_other_modules() {
 fn self_update_install_retarget_active_run_wait_and_failure_audit() {
     thread_local! {
         static STARTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        static RETARGETED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
     // 1. Standard install restarts into new binary and writes SUCCESS audit entry with SHA256.
@@ -381,14 +369,9 @@ fn self_update_install_retarget_active_run_wait_and_failure_audit() {
     assert_eq!(entry.status, "SUCCESS");
     assert!(entry.details.contains(&"a".repeat(64)));
 
-    // 2. Renamed install retargets background entries and launches the new filename.
+    // 2. A renamed install launches the new filename.
     STARTED.with(|s| *s.borrow_mut() = None);
-    RETARGETED.with(|r| *r.borrow_mut() = None);
     let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.reconcile_background = |_, exe| {
-        RETARGETED.with(|r| *r.borrow_mut() = Some(exe.to_path_buf()));
-        Ok(())
-    };
     app.system_actions.start_installed_update = |exe| {
         STARTED.with(|s| *s.borrow_mut() = Some(exe.to_path_buf()));
         Ok(())
@@ -398,7 +381,6 @@ fn self_update_install_retarget_active_run_wait_and_failure_audit() {
     renamed.installed = PathBuf::from(r"C:\Tools\winmedic-v0.2.0.exe");
     finish_update(&mut app, Ok(renamed));
     let expected = Some(Path::new(r"C:\Tools\winmedic-v0.2.0.exe"));
-    assert_eq!(RETARGETED.with(|r| r.borrow().clone()).as_deref(), expected);
     assert_eq!(STARTED.with(|s| s.borrow().clone()).as_deref(), expected);
 
     // 3. Active repair run defers restart until the run ends.
@@ -991,34 +973,6 @@ async fn scan_cancel_disconnect_and_background_ingestion_restore_or_clear_state(
                 .all(|m| m.failure.is_none())
         );
     }
-
-    // 4. Background scan ingestion clears stale last_repair and module failures/steps.
-    let (mut app, tx) = scanning_again(App::new());
-    tx.try_send(mod_failed("system_integrity", "DISM access denied"))
-        .unwrap();
-    finish_scan(&mut app, &tx, vec![("storage", vec![dirty_bit()])]);
-    assert!(
-        app.scan
-            .module_progress_list
-            .iter()
-            .any(|m| m.failure.is_some())
-    );
-
-    app.repair.last_repair = Some((3, 1));
-    app.repair.last_simulation = Some(4);
-    let bg = clean_bg_scan(&app, "2026-12-15 11:00:00");
-    app.take_in_background_scan(bg);
-    assert_eq!(
-        (app.repair.last_repair, app.repair.last_simulation),
-        (None, None)
-    );
-    assert!(app.issues.is_empty());
-    assert!(
-        app.scan
-            .module_progress_list
-            .iter()
-            .all(|m| m.failure.is_none() && m.step.is_empty())
-    );
 }
 
 #[tokio::test]

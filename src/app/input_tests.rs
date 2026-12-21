@@ -132,16 +132,17 @@ fn usage_consent_modal_blocks_all_shortcuts_and_esc_declines() {
 
 #[test]
 fn global_navigation_mode_toggle_quit_and_unbound_keys() {
-    // Tab/BackTab and Left/Right/h wrap tabs; 'l' stays put (live log toggle).
+    // Tab/BackTab wrap tabs; the arrows, 'h' and 'l' (live log toggle) stay put.
     let mut a = app();
     for (key, expected) in [
-        (Key::Right, 1),
+        (Key::Right, 0),
+        (Key::Left, 0),
         (Key::Char('h'), 0),
         (Key::Char('l'), 0),
-        (Key::Left, TAB_COUNT - 1),
+        (Key::Tab, 1),
         (Key::Tab, 0),
         (Key::BackTab, TAB_COUNT - 1),
-        (Key::Right, 0),
+        (Key::Left, TAB_COUNT - 1),
         (Key::Char('2'), TAB_SETTINGS),
         (Key::Char('3'), TAB_SETTINGS),
         (Key::Char('4'), TAB_SETTINGS),

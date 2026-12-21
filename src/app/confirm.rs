@@ -83,14 +83,12 @@ pub struct SystemActions {
     /// Whether settings may be written back to `%ProgramData%\WinMedic`.
     ///
     /// Off by default for the same reason: a test that changes a setting must
-    /// not rewrite the developer's own configuration — least of all the helper
-    /// switch the real app acts on.
+    /// not rewrite the developer's own configuration.
     pub persist_config: bool,
-    /// Synchronize the WinMedicHelper scheduled background task.
-    pub sync_helper_task: fn(bool, u32) -> Result<(), String>,
-    /// Repair the task when its setting is on, and remove the Run entry of
-    /// the "Start with Windows" setting older versions had.
-    pub reconcile_background: fn(&AppConfig, &std::path::Path) -> Result<(), String>,
+    /// Remove the scheduled task and the Run entry earlier versions left in
+    /// Windows, and say whether there was a task
+    /// ([`crate::utils::legacy_registrations`]).
+    pub clean_up_legacy_registrations: fn() -> Result<bool, String>,
     /// Note that WinMedic is to be removed from this PC. The window then
     /// closes, and `main` does the removing once it has
     /// ([`crate::utils::self_remove`]). Inert by default: a test that
@@ -260,8 +258,7 @@ impl SystemActions {
             restart_system: real_restart_system,
             persist_scan_state: true,
             persist_config: true,
-            sync_helper_task: crate::utils::background_task::sync_helper_task,
-            reconcile_background: crate::utils::background_task::reconcile,
+            clean_up_legacy_registrations: crate::utils::legacy_registrations::clean_up,
             request_removal: crate::utils::self_remove::request,
             send_usage_data: crate::utils::usage_data::send_in_background,
             copy_to_clipboard_fn: write_win32_clipboard,
@@ -284,8 +281,7 @@ impl SystemActions {
             restart_system: || Ok(()),
             persist_scan_state: false,
             persist_config: false,
-            sync_helper_task: |_, _| Ok(()),
-            reconcile_background: |_, _| Ok(()),
+            clean_up_legacy_registrations: || Ok(false),
             request_removal: || {},
             send_usage_data: |_, _| {},
             copy_to_clipboard_fn: |_| Ok(()),
@@ -335,11 +331,11 @@ pub enum ConfirmRequest {
 impl ConfirmRequest {
     pub fn title(&self) -> &'static str {
         match self {
-            ConfirmRequest::Rollback { .. } => "RESTORE REGISTRY BACKUP?",
-            ConfirmRequest::UpdateAvailable { .. } => "NEW WINMEDIC UPDATE AVAILABLE",
-            ConfirmRequest::RestartRequired { .. } => "SYSTEM RESTART REQUIRED",
-            ConfirmRequest::Remove => "REMOVE WINMEDIC FROM THIS PC?",
-            ConfirmRequest::RepairWithoutRestorePoint { .. } => "REPAIR WITHOUT A RESTORE POINT?",
+            ConfirmRequest::Rollback { .. } => "Restore this registry backup?",
+            ConfirmRequest::UpdateAvailable { .. } => "A WinMedic update is available",
+            ConfirmRequest::RestartRequired { .. } => "Restart Windows now?",
+            ConfirmRequest::Remove => "Remove WinMedic from this PC?",
+            ConfirmRequest::RepairWithoutRestorePoint { .. } => "Repair without a restore point?",
         }
     }
 
@@ -375,12 +371,13 @@ impl ConfirmRequest {
                 key_path,
                 file_path,
             } => vec![
-                "The following registry backup will be restored with 'reg import'.".to_string(),
-                "Existing values under this key will be overwritten.".to_string(),
+                "WinMedic imports this backup into the registry. It overwrites the values \
+                 under this key."
+                    .to_string(),
                 String::new(),
-                format!("Backup: {}", description),
-                format!("Key:    {}", key_path),
-                format!("File:   {}", file_path),
+                format!("Backup: {description}"),
+                format!("Key: {key_path}"),
+                format!("File: {file_path}"),
             ],
             ConfirmRequest::UpdateAvailable {
                 current_version,
@@ -388,17 +385,10 @@ impl ConfirmRequest {
                 release_url,
                 download,
             } => {
+                let version = |tag: &str| format!("v{}", tag.trim_start_matches(['v', 'V']));
                 let mut body = vec![
-                    "A new version of WinMedic is available on GitHub.".to_string(),
-                    String::new(),
-                    format!(
-                        "Installed version: v{}",
-                        current_version.trim_start_matches(['v', 'V'])
-                    ),
-                    format!(
-                        "Latest version:    v{}",
-                        latest_version.trim_start_matches(['v', 'V'])
-                    ),
+                    format!("New version: {}", version(latest_version)),
+                    format!("You have: {}", version(current_version)),
                     String::new(),
                 ];
 
@@ -407,23 +397,25 @@ impl ConfirmRequest {
                     // Replacing the executable a user runs as Administrator is
                     // not something to describe as "updating" and leave at that.
                     Some(download) => body.extend([
-                        format!("WinMedic will download {}", download.binary_name),
-                        "from the release, check it against the SHA256 checksum published"
-                            .to_string(),
-                        "with it, and only then replace this executable.".to_string(),
+                        format!(
+                            "WinMedic downloads {} from its GitHub release, checks it against \
+                             the SHA256 checksum published with it, and only then replaces \
+                             this program and starts again.",
+                            download.binary_name
+                        ),
                         String::new(),
-                        "If the checksum does not match, nothing is replaced and the".to_string(),
-                        "release page opens in your browser instead.".to_string(),
+                        "If the checksum does not match, nothing is replaced and the release \
+                         page opens in your browser instead."
+                            .to_string(),
                     ]),
                     // No checksum, no in-place install: there would be nothing
                     // to hold the downloaded bytes to.
                     None => body.extend([
-                        "This release publishes no checksum, so WinMedic will not".to_string(),
-                        "install it in place - the download is not verifiable.".to_string(),
+                        "This release publishes no checksum. WinMedic cannot verify the \
+                         download, so it does not install it for you."
+                            .to_string(),
                         String::new(),
-                        format!("URL: {}", release_url),
-                        String::new(),
-                        "Open the GitHub release page in your default browser?".to_string(),
+                        format!("Release page: {release_url}"),
                     ]),
                 }
 
@@ -431,12 +423,15 @@ impl ConfirmRequest {
             }
             // Not "repairs": Windows' own pending restart can be all there is.
             ConfirmRequest::RestartRequired { issues } => {
-                let mut body = vec!["Restarting Windows finishes:".to_string(), String::new()];
-                for issue_title in issues {
-                    body.push(format!("  • {}", issue_title));
-                }
-                body.push(String::new());
-                body.push("Restart Windows now?".to_string());
+                // The restart runs at once and closes every program.
+                let mut body = vec![
+                    "Save any open work first. Windows restarts right away and closes all \
+                     programs."
+                        .to_string(),
+                    String::new(),
+                    "The restart finishes:".to_string(),
+                ];
+                body.extend(issues.iter().map(|title| format!("  • {title}")));
                 body
             }
             // Named with their places, so "everything" is not taken on
@@ -449,10 +444,9 @@ impl ConfirmRequest {
                 String::new(),
                 reason.clone(),
                 String::new(),
-                "Without one, System Restore cannot take the PC back to how it".to_string(),
-                "was before these repairs.".to_string(),
-                String::new(),
-                "Repair anyway?".to_string(),
+                "Without one, System Restore cannot take the PC back to how it was before \
+                 these repairs."
+                    .to_string(),
             ],
         }
     }
@@ -488,7 +482,6 @@ impl ConfirmRequest {
             "WinMedic closes and deletes itself, with everything it keeps on this PC:".to_string(),
             String::new(),
             format!("  • the program: {}", shown(resolved)),
-            "  • the background scan task".to_string(),
         ];
         if config_dir == backup_root {
             body.push(format!(

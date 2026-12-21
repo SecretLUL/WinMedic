@@ -2,8 +2,8 @@
 //! key.
 //!
 //! WinMedic runs elevated, and in a few places it acts on something that a
-//! standard account could have put there or swapped: the program the
-//! background task starts with the highest rights, the folder registry
+//! standard account could have put there or swapped: the copy of
+//! winmedic.exe an update replaces or a removal deletes, the folder registry
 //! backups are written into, and the key that records each backup. These
 //! must be changeable by Administrators, SYSTEM and TrustedInstaller only,
 //! like everything under Program Files, or acting on them hands their rights
