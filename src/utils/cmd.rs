@@ -415,6 +415,26 @@ pub(crate) fn powershell_module_path(program: &Path) -> Option<std::ffi::OsStrin
     Some(modules)
 }
 
+/// Beginnings of the environment variables WinMedic removes from its own
+/// process at startup, in upper case.
+///
+/// `SLINT_` and `WGPU_` steer its window. The others steer the .NET runtime,
+/// which Windows PowerShell runs on: with `COR_ENABLE_PROFILING=1` and
+/// `COR_PROFILER_PATH` it loads any DLL into the process it starts in. Each
+/// user can set those for their own account without Administrator rights, and
+/// the elevated WinMedic would hand them on to an elevated PowerShell.
+const SCRUBBED_ENV_PREFIXES: &[&str] =
+    &["SLINT_", "WGPU_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_"];
+
+/// Whether WinMedic drops the inherited environment variable `name` at
+/// startup. Windows ignores the case of these names, so this does too.
+pub fn is_scrubbed_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SCRUBBED_ENV_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
 /// The Windows folder as Windows reports it, for every path WinMedic deletes,
 /// renames or writes under. `%SystemRoot%` is only what the environment calls
 /// it, and a program of the user can set that for the elevated WinMedic.
@@ -1140,6 +1160,30 @@ mod ps_parser {
 mod tests {
     use super::*;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    /// A profiler named in the user's environment would be loaded into the
+    /// elevated PowerShell; what the Windows tools need has to stay.
+    #[test]
+    fn variables_that_load_code_into_dotnet_are_scrubbed() {
+        for (name, scrubbed) in [
+            ("COR_ENABLE_PROFILING", true),
+            ("COR_PROFILER", true),
+            ("cor_profiler_path", true),
+            ("CORECLR_PROFILER_PATH_64", true),
+            ("COMPlus_Version", true),
+            ("DOTNET_STARTUP_HOOKS", true),
+            ("Slint_Backend", true),
+            ("WGPU_BACKEND", true),
+            ("SystemRoot", false),
+            ("PATH", false),
+            ("TEMP", false),
+            ("PSModulePath", false),
+            ("COMPUTERNAME", false),
+            ("ComSpec", false),
+        ] {
+            assert_eq!(is_scrubbed_env_var(name), scrubbed, "{name}");
+        }
+    }
 
     #[tokio::test]
     async fn the_parse_check_finds_a_broken_script() {
