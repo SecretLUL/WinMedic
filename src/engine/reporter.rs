@@ -1045,9 +1045,9 @@ mod tests {
 
     #[test]
     fn html_report_renders_cancelled_and_partial_audit_badges() {
-        let mut cancelled = audit_entry("Background scan", "stopped");
+        let mut cancelled = audit_entry("Scan", "stopped");
         cancelled.status = "CANCELLED".to_string();
-        let mut partial = audit_entry("Background scan", "1 failed");
+        let mut partial = audit_entry("Scan", "1 failed");
         partial.status = "PARTIAL".to_string();
 
         let html = DiagnosticReporter::to_html(&[], 100, &[cancelled, partial], 0, &[]);

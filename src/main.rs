@@ -10,7 +10,7 @@ use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cli::{CliArgs, crash_mode, run_headless, run_inspection, run_uninstall};
+use cli::{CliArgs, crash_mode, run_headless, run_inspection, run_retired_helper, run_uninstall};
 use engine::exit_code;
 use utils::admin::is_admin;
 
@@ -156,10 +156,12 @@ fn run(args: CliArgs) -> Result<u8, Box<dyn std::error::Error>> {
         return Ok(run_uninstall(args.purge));
     }
 
+    if args.helper {
+        utils::console::release_console_if_owned();
+        return Ok(run_retired_helper());
+    }
+
     if args.is_headless() {
-        if args.helper {
-            utils::console::release_console_if_owned();
-        }
         utils::cmd::block_on_bounded_shutdown(run_headless(args), HEADLESS_RUNTIME_SHUTDOWN_GRACE)?
     } else {
         run_gui()

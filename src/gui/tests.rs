@@ -1398,42 +1398,9 @@ fn runtime_poll_interval_close_guard_pre_hwnd_and_weak_timer() {
 
 #[test]
 fn runtime_minimized_sync_and_stale_callback_guards() {
-    use crate::app::{BackgroundEvent, ScanState};
     use crate::engine::runner::ScanEvent;
 
-    // 1. Idle minimized external scan syncs immediately so restore acts on fresh indices.
-    let mut app = fresh_app();
-    app.scan.duration = Some(Duration::from_secs(5));
-    app.scan.last_timestamp = Some("2026-12-15 10:00:00".into());
-    app.issues = vec![
-        issue("old_a", "Old A", Severity::Warning),
-        issue("old_b", "Old B", Severity::Warning),
-    ];
-    let h = GuiHarness::new(app);
-    let mut incoming = ScanState::new(
-        85,
-        vec![issue("new_c", "New C", Severity::Warning)],
-        Vec::new(),
-        None,
-    );
-    incoming.timestamp = "2026-12-15 10:05:00".into();
-    {
-        let mut rt = h.runtime.borrow_mut();
-        rt.app
-            .bg_tx
-            .send(BackgroundEvent::ExternalScanChecked {
-                stamp: None,
-                state: Some(incoming),
-            })
-            .unwrap();
-        rt.poll_tick_with_minimized(&h.window, true);
-        assert!(!rt.ui.sync_pending);
-    }
-    assert_eq!(h.window.get_findings().items.row_count(), 1);
-    h.window.invoke_archive_issue(0);
-    assert_eq!(h.app().scan.archived_issues[0].id, "new_c");
-
-    // 2. Busy minimized scan defers repaints, then syncs immediately on completion.
+    // 1. Busy minimized scan defers repaints, then syncs immediately on completion.
     let mut scan_app = fresh_app();
     let (tx, rx) = tokio::sync::mpsc::channel::<ScanEvent>(8);
     scan_app.scan.event_rx = Some(rx);

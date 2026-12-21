@@ -103,22 +103,9 @@ pub enum BackgroundEvent {
         logs: Vec<String>,
         events: Vec<crate::utils::event_xml::EventRecord>,
     },
-    /// Background completion of syncing the WinMedicHelper scheduled task.
-    HelperTaskSynced {
-        seq: u64,
-        setting_id: crate::config::SettingId,
-        requested_enabled: bool,
-        base_message: String,
-        result: Result<(), String>,
-    },
-    /// Background completion of startup scheduled-task reconciliation.
-    BackgroundReconciled(Result<(), String>),
-    /// Background check of `%ProgramData%\WinMedic\last_scan.json` for external
-    /// updates saved by WinMedicHelper.
-    ExternalScanChecked {
-        stamp: Option<(std::time::SystemTime, u64)>,
-        state: Option<ScanState>,
-    },
+    /// What an earlier version registered with Windows was looked for as the
+    /// window started: whether a background scan task was removed.
+    LegacyRegistrationsRemoved(Result<bool, String>),
 }
 
 /// Runs a fallback closure on drop unless disarmed.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::modules::ModuleStatus;
+use std::time::Duration;
 
 #[test]
 fn mode_theme_and_setting_toggles_preserve_navigation_and_scan_badges() {
@@ -145,7 +146,6 @@ fn numeric_setting_input_bounds_and_validation() {
     let mut app = App::new();
     app.config.temp_clean_threshold_mb = 500;
     app.config.max_event_log_hours = 24;
-    app.config.helper_frequency_hours = 24;
 
     struct NumericCase<'a> {
         id: SettingId,
@@ -172,14 +172,6 @@ fn numeric_setting_input_bounds_and_validation() {
             max_val: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MAX),
             invalid: &["", "0", "721", "8760"],
             valid: &["1", "720"],
-        },
-        NumericCase {
-            id: SettingId::HelperFrequencyHours,
-            initial_buf: "24",
-            min_val: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MIN),
-            max_val: u64::from(AppConfig::HELPER_FREQUENCY_HOURS_MAX),
-            invalid: &["", "0", "30", "721"],
-            valid: &["48"],
         },
     ];
 
@@ -229,71 +221,6 @@ fn numeric_setting_input_bounds_and_validation() {
     assert_eq!(
         app.config.max_event_log_hours,
         AppConfig::MAX_EVENT_LOG_HOURS_MAX
-    );
-    assert_eq!(app.config.helper_frequency_hours, 48);
-}
-
-#[test]
-fn helper_sync_failure_stays_off_and_stale_failure_is_ignored() {
-    // Synchronous fallback path (no tokio runtime): failed setup rolls back helper_enabled.
-    let mut app = App::new();
-    app.config.helper_enabled = false;
-    app.system_actions.sync_helper_task = |enabled, _| {
-        if enabled {
-            Err(r"PC\Bob can change C:\Users\Bob\Downloads\winmedic.exe".to_string())
-        } else {
-            Ok(())
-        }
-    };
-    app.select_setting(SettingId::HelperEnabled);
-    app.toggle_current_setting();
-    assert!(!app.config.helper_enabled);
-    assert!(
-        app.status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("Downloads"))
-    );
-
-    // Out-of-order stale failure (seq < current) must not revert newer state.
-    app.config.helper_enabled = true;
-    app.helper_sync.seq = 3;
-    app.finish_helper_task_sync(
-        1,
-        SettingId::HelperEnabled,
-        true,
-        "enabled".to_string(),
-        Err("schtasks collision".to_string()),
-    );
-    assert!(app.config.helper_enabled);
-}
-
-#[tokio::test]
-async fn toggling_helper_setting_under_runtime_syncs_in_background() {
-    let mut app = App::new();
-    app.config.helper_enabled = false;
-    app.system_actions.sync_helper_task = |enabled, _| {
-        if enabled {
-            Err("schtasks access denied".to_string())
-        } else {
-            Ok(())
-        }
-    };
-    app.select_setting(SettingId::HelperEnabled);
-    app.toggle_current_setting();
-
-    for _ in 0..50 {
-        app.process_background_events();
-        if !app.config.helper_enabled {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    assert!(!app.config.helper_enabled);
-    assert!(
-        app.status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("schtasks access denied"))
     );
 }
 
