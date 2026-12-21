@@ -18,7 +18,7 @@ import {
     SettingsState,
     ShortcutRow,
 } from "types.slint";
-import { TopNavigation, BannerStack, StatusBar } from "shell.slint";
+import { TopNavigation, BannerStack, ToastStack, StatusBar } from "shell.slint";
 import { EasyView } from "views/easy.slint";
 import { HomeView } from "views/home.slint";
 import { SettingsView } from "views/settings.slint";
@@ -88,6 +88,10 @@ export component MainWindow inherits Window {
     callback update-now();
     callback open-crash-report();
     callback dismiss-crash-offer();
+    callback minimize-restart-toast();
+    callback minimize-not-checked-toast();
+    callback minimize-crash-toast();
+    callback toggle-notifications();
 
     // Scan / Repair / Log callbacks
     callback start-scan();
@@ -113,6 +117,7 @@ export component MainWindow inherits Window {
     callback set-theme(int);
     callback toggle-setting(int);
     callback edit-setting(int);
+    callback check-for-updates();
     callback open-usage-preview();
     callback select-backup(int);
     callback restore-backup();
@@ -185,13 +190,8 @@ export component MainWindow inherits Window {
 
             BannerStack {
                 vertical-stretch: 0;
-                max-banner-height: Math.clamp(root.height * 0.30, 140px, 220px);
                 state: root.banners;
-                restart-now => { root.restart-now(); }
-                toggle-not-checked-details => { root.toggle-not-checked-details(); }
                 update-now => { root.update-now(); }
-                open-crash-report => { root.open-crash-report(); }
-                dismiss-crash-offer => { root.dismiss-crash-offer(); }
             }
 
             Rectangle {
@@ -247,6 +247,7 @@ export component MainWindow inherits Window {
                     set-theme(t) => { root.set-theme(t); }
                     toggle-setting(id) => { root.toggle-setting(id); }
                     edit-setting(id) => { root.edit-setting(id); }
+                    check-for-updates => { root.check-for-updates(); }
                     open-usage-preview => { root.open-usage-preview(); }
                     select-backup(p) => { root.select-backup(p); }
                     restore-backup => { root.restore-backup(); }
@@ -262,7 +263,28 @@ export component MainWindow inherits Window {
                 version-text: root.version-text;
                 is-busy: root.is-busy;
                 mode-text: root.advanced-mode ? "Advanced mode" : "Easy mode";
+                notification-total: root.banners.toast-total-count;
+                notification-minimized: root.banners.toast-minimized-count;
+                toggle-notifications => { root.toggle-notifications(); }
             }
+        }
+
+        // Bottom-right VS Code-style floating toasts above StatusBar and below
+        // ModalOverlay; unmounted when no toasts are visible so clicks never hit
+        // an empty overlay.
+        if root.banners.toast-total-count > root.banners.toast-minimized-count : ToastStack {
+            x: parent.width - self.width - 10px;
+            y: parent.height - self.height - 37px;
+            width: Math.min(384px, parent.width - 20px);
+            max-toast-height: Math.clamp(parent.height - 104px, 180px, 430px);
+            state: root.banners;
+            restart-now => { root.restart-now(); }
+            toggle-not-checked-details => { root.toggle-not-checked-details(); }
+            open-crash-report => { root.open-crash-report(); }
+            dismiss-crash-offer => { root.dismiss-crash-offer(); }
+            minimize-restart => { root.minimize-restart-toast(); }
+            minimize-not-checked => { root.minimize-not-checked-toast(); }
+            minimize-crash => { root.minimize-crash-toast(); }
         }
 
         // Stacked modal overlays above everything, inside root-focus so Esc
