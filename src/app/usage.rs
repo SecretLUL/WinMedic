@@ -48,22 +48,23 @@ impl App {
     /// Open the combined first-start setup modal (automatic update checks +
     /// anonymous usage data when a receiver is configured).
     ///
-    /// Both checkboxes start checked (`true`), while `config.share_usage_data`
-    /// MUST remain `false` and the deferred startup update check MUST wait
-    /// until the user explicitly confirms `Continue`.
+    /// The update box starts ticked, the usage-data box does not: a box
+    /// somebody else ticked is no consent. `config.share_usage_data` MUST
+    /// remain `false` and the deferred startup update check MUST wait until
+    /// the user explicitly confirms `Continue`.
     pub fn open_first_start_modal(&mut self) {
         self.usage.question = true;
         self.usage.is_first_start = true;
         self.usage.updates_checked = true;
-        self.usage.consent_checked = self.offers_usage_data();
+        self.usage.consent_checked = false;
     }
 
     /// Open the compact `UsageConsent` modal (usage data only, e.g. from
     /// Settings > General) when this build has a receiver.
     ///
-    /// The modal checkbox starts checked (`true`), while
-    /// `config.share_usage_data` MUST remain `false` until the user explicitly
-    /// confirms `Continue`.
+    /// The checkbox starts ticked, because the user has just switched the
+    /// setting on. `config.share_usage_data` MUST remain `false` until they
+    /// confirm `Continue`.
     pub fn open_usage_question(&mut self) {
         if self.offers_usage_data() {
             self.usage.question = true;
@@ -310,9 +311,7 @@ pub(crate) mod tests {
         let mut app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
         assert!(!app.config.advanced_mode && !app.config.share_usage_data);
         assert!(app.usage.question && app.usage.is_first_start && app.usage.updates_checked);
-        if app.offers_usage_data() {
-            assert!(app.usage.consent_checked);
-        }
+        assert!(!app.usage.consent_checked);
         app.start_update_check();
         app.start_crash_check();
         assert!(app.update.deferred_startup_check && app.overlays.deferred_crash_check);
@@ -324,6 +323,12 @@ pub(crate) mod tests {
         assert!(!app.config.check_for_updates && !app.update.deferred_startup_check);
         assert!(!app.overlays.deferred_crash_check);
         assert_eq!(app.config.share_usage_data, app.offers_usage_data());
+
+        // On a first start nobody has asked for it yet: Continue alone shares nothing.
+        let mut untouched = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        untouched.usage.receiver = Some(RECEIVER);
+        untouched.confirm_usage_question();
+        assert!(untouched.config.check_for_updates && !untouched.config.share_usage_data);
 
         // 2. Esc on first start turns both updates and usage data off and clears deferred check.
         let mut esc_first = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);

@@ -292,9 +292,9 @@ pub struct UsageState {
     /// Checkbox state for "Automatically check for updates (Recommended)"
     /// inside the first-start modal. Starts `true` when opened.
     pub updates_checked: bool,
-    /// Checkbox state inside the `UsageConsent` modal. Starts `true` when the
-    /// modal opens, while `config.share_usage_data` remains `false` until the
-    /// user explicitly clicks `Continue`.
+    /// Checkbox state inside the `UsageConsent` modal. Starts `false` on a
+    /// first start and `true` when the user switched the setting on;
+    /// `config.share_usage_data` changes only once they click `Continue`.
     pub consent_checked: bool,
     /// Where usage reports go. `None` in a build without a receiver, which
     /// neither asks nor offers the setting nor sends.
@@ -607,7 +607,7 @@ impl App {
                 question: false,
                 is_first_start: false,
                 updates_checked: true,
-                consent_checked: true,
+                consent_checked: false,
                 receiver: crate::utils::usage_data::RECEIVER,
                 preview: None,
                 last_report: None,
