@@ -32,6 +32,8 @@ pub struct UiModels {
     pub module_filter_labels: Rc<VecModel<SharedString>>,
     pub findings_items: Rc<VecModel<FindingItem>>,
     pub fix_steps: Rc<VecModel<SharedString>>,
+    pub fix_warnings: Rc<VecModel<SharedString>>,
+    pub fix_notes: Rc<VecModel<SharedString>>,
     pub settings: Rc<VecModel<SettingRow>>,
     pub backups: Rc<VecModel<BackupRow>>,
     pub restore_points: Rc<VecModel<SharedString>>,
@@ -51,6 +53,8 @@ impl Default for UiModels {
             module_filter_labels: Rc::new(VecModel::default()),
             findings_items: Rc::new(VecModel::default()),
             fix_steps: Rc::new(VecModel::default()),
+            fix_warnings: Rc::new(VecModel::default()),
+            fix_notes: Rc::new(VecModel::default()),
             settings: Rc::new(VecModel::default()),
             backups: Rc::new(VecModel::default()),
             restore_points: Rc::new(VecModel::default()),
@@ -141,6 +145,7 @@ pub struct UiState {
     pub prev_show_update: Option<bool>,
     pub prev_update_has_button: Option<bool>,
     pub prev_is_busy: Option<bool>,
+    pub prev_report_in_status: Option<bool>,
     pub prev_restore_points_loading: Option<bool>,
     pub prev_update_check_in_progress: Option<bool>,
     /// True when a minimized poll tick skipped `sync_to_window`; cleared on the
@@ -333,6 +338,10 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     findings_state.items = sync_model_rc(&ui.models.findings_items, &findings_state.items);
     findings_state.detail.fix_steps =
         sync_model_rc(&ui.models.fix_steps, &findings_state.detail.fix_steps);
+    findings_state.detail.fix_warnings =
+        sync_model_rc(&ui.models.fix_warnings, &findings_state.detail.fix_warnings);
+    findings_state.detail.fix_notes =
+        sync_model_rc(&ui.models.fix_notes, &findings_state.detail.fix_notes);
 
     let mut settings_state = views::settings::build_state(app);
     settings_state.settings = sync_model_rc(&ui.models.settings, &settings_state.settings);
@@ -393,6 +402,10 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     if window.get_status_message() != status_message {
         window.set_status_message(status_message);
     }
+    let report_in_status = app.report_in_status().is_some();
+    if window.get_report_in_status() != report_in_status {
+        window.set_report_in_status(report_in_status);
+    }
     let version_text: SharedString = format!("WinMedic {}", env!("CARGO_PKG_VERSION")).into();
     if window.get_version_text() != version_text {
         window.set_version_text(version_text);
@@ -433,6 +446,8 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
         && ui.prev_show_checks != Some(show_checks);
     let settings_page_changed =
         app.active_tab == TAB_SETTINGS && ui.prev_settings_page != Some(settings_page);
+    // The page rail outlives the page it switches.
+    let focus_left_with_page = settings_page_changed && !window.get_settings_rail_focused();
 
     let log_closed = ui.prev_log_open == Some(true) && !home_log_open;
     let search_clear_hidden = ui.prev_has_search_query == Some(true) && !has_search_query;
@@ -459,6 +474,7 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     let archived_shrank = ui
         .prev_archived_count
         .is_some_and(|prev| archived_count < prev);
+    let report_link_hidden = ui.prev_report_in_status == Some(true) && !report_in_status;
     let banner_control_hidden = (ui.prev_show_crash == Some(true) && !show_crash)
         || (ui.prev_show_restart == Some(true) && !show_restart)
         || (ui.prev_show_not_checked == Some(true) && !show_not_checked)
@@ -480,6 +496,7 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
         || easy_dry_run_hidden
         || easy_cta_changed
         || archived_shrank
+        || report_link_hidden
         || banner_control_hidden
         || control_disabled;
 
@@ -508,6 +525,7 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     ui.prev_show_update = Some(show_update);
     ui.prev_update_has_button = Some(update_has_button);
     ui.prev_is_busy = Some(is_busy);
+    ui.prev_report_in_status = Some(report_in_status);
     ui.prev_restore_points_loading = Some(restore_points_loading);
     ui.prev_update_check_in_progress = Some(update_check_in_progress);
 
@@ -525,13 +543,22 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
             || easy_stage_changed
             || home_stage_changed
             || show_checks_changed
-            || settings_page_changed
+            || focus_left_with_page
         {
             window.set_text_input_focused(false);
             window.invoke_focus_root();
         } else if conditional_control_removed && !window.get_text_input_focused() {
             window.invoke_focus_root();
         }
+    }
+}
+
+/// Opens folders for real only in the live window.
+fn folder_opener(app: &App) -> &'static dyn views::settings::FolderOpener {
+    if app.system_actions.persist_config {
+        &views::settings::SystemFolderOpener
+    } else {
+        &views::settings::InertFolderOpener
     }
 }
 
@@ -639,10 +666,11 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.toggle_advanced_mode();
     });
     on_bg!(on_export_report, |rt, _win| {
-        rt.app.status_message = Some(match rt.app.export_report() {
-            Ok(path) => format!("Report exported: {}", path.display()),
-            Err(err) => err,
-        });
+        rt.app.export_report_with_notice();
+    });
+    on_bg!(on_open_report_folder, |rt, _win| {
+        let opener = folder_opener(&rt.app);
+        views::settings::open_report_folder_with(&mut rt.app, opener);
     });
     on_bg!(on_copy_for_ai, |rt, _win| {
         let _ = rt.app.copy_for_ai();
@@ -680,24 +708,12 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         let has_not_checked = !rt.app.scan.is_scanning && !rt.app.scan.not_checked.is_empty();
         let has_crash = rt.app.overlays.crash_offer.is_some();
 
-        let any_minimized = (has_restart && rt.ui.restart_minimized)
-            || (has_not_checked && rt.ui.not_checked_minimized)
-            || (has_crash && rt.ui.crash_minimized);
-        if any_minimized {
-            rt.ui.restart_minimized = false;
-            rt.ui.not_checked_minimized = false;
-            rt.ui.crash_minimized = false;
-        } else {
-            if has_restart {
-                rt.ui.restart_minimized = true;
-            }
-            if has_not_checked {
-                rt.ui.not_checked_minimized = true;
-            }
-            if has_crash {
-                rt.ui.crash_minimized = true;
-            }
-        }
+        let any_open = (has_restart && !rt.ui.restart_minimized)
+            || (has_not_checked && !rt.ui.not_checked_minimized)
+            || (has_crash && !rt.ui.crash_minimized);
+        rt.ui.restart_minimized = has_restart && any_open;
+        rt.ui.not_checked_minimized = has_not_checked && any_open;
+        rt.ui.crash_minimized = has_crash && any_open;
     });
 
     // Scan / Repair / Log
@@ -849,11 +865,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.request_remove();
     });
     on_bg!(on_open_log_folder, |rt, _win| {
-        let opener: &dyn views::settings::FolderOpener = if rt.app.system_actions.persist_config {
-            &views::settings::SystemFolderOpener
-        } else {
-            &views::settings::InertFolderOpener
-        };
+        let opener = folder_opener(&rt.app);
         views::settings::open_log_folder_with(&mut rt.app, opener);
     });
 
@@ -1055,19 +1067,33 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
     let update_fraction_opt = app.update_download_fraction();
     let show_crash = app.overlays.crash_offer.is_some();
 
-    let toast_total_count =
-        i32::from(show_restart) + i32::from(show_not_checked) + i32::from(show_crash);
-    let toast_minimized_count = i32::from(show_restart && ui.restart_minimized)
-        + i32::from(show_not_checked && ui.not_checked_minimized)
-        + i32::from(show_crash && ui.crash_minimized);
+    // One toast at a time covers little of the page. The others wait behind
+    // the bell, and closing one brings up the next.
+    let waiting = [
+        (show_crash, ui.crash_minimized),
+        (show_restart, ui.restart_minimized),
+        (show_not_checked, ui.not_checked_minimized),
+    ];
+    let open = waiting
+        .iter()
+        .position(|(show, minimized)| *show && !minimized);
+    let toast_total_count = waiting.iter().filter(|(show, _)| *show).count() as i32;
+    let toast_minimized_count = toast_total_count - i32::from(open.is_some());
+    let toast_position = match open {
+        Some(slot) if toast_total_count > 1 => {
+            let place = waiting[..=slot].iter().filter(|(show, _)| *show).count();
+            format!("{place} of {toast_total_count}")
+        }
+        _ => String::new(),
+    };
 
     BannerState {
         show_restart,
-        restart_minimized: ui.restart_minimized,
+        restart_minimized: open != Some(1),
         restart_text: restart_text.into(),
         can_restart: !app.is_busy() && !app.is_updating,
         show_not_checked,
-        not_checked_minimized: ui.not_checked_minimized,
+        not_checked_minimized: open != Some(2),
         not_checked_summary: not_checked_summary.into(),
         not_checked_single,
         not_checked_expanded: ui.not_checked_expanded,
@@ -1081,7 +1107,8 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
         update_fraction: update_fraction_opt.unwrap_or(0.0),
         update_show_shortcut: app.active_tab != TAB_SETTINGS,
         show_crash,
-        crash_minimized: ui.crash_minimized,
+        crash_minimized: open != Some(0),
+        toast_position: toast_position.into(),
         toast_total_count,
         toast_minimized_count,
     }

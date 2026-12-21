@@ -6,61 +6,12 @@ import {
     FluentCheckbox,
     FluentDivider,
     FluentProgressBar,
+    FluentScrollbar,
     FluentSectionHeader,
     FluentSegmentedControl,
     StatusPill,
 } from "../components/mod.slint";
 import { FindingsView } from "findings.slint";
-
-// Lightweight vertical scrollbar for the module list and collapsible log panel.
-component HomeScrollbar inherits Rectangle {
-    in property <length> content-height;
-    in property <length> visible-height;
-    in-out property <length> content-y;
-
-    private property <length> max-scroll: Math.max(0px, root.content-height - root.visible-height);
-    private property <bool> scrollable: root.max-scroll > 1px;
-    private property <length> thumb-height: root.scrollable
-        ? Math.max(24px, root.height * (root.visible-height / Math.max(1px, root.content-height)))
-        : 0px;
-    private property <length> track-travel: Math.max(1px, root.height - root.thumb-height);
-    private property <float> ratio: root.scrollable
-        ? Math.clamp(-root.content-y / Math.max(1px, root.max-scroll), 0.0, 1.0)
-        : 0.0;
-    private property <length> drag-start-y: 0px;
-
-    width: root.scrollable ? 10px : 0px;
-    background: Colors.transparent;
-    visible: root.scrollable;
-
-    Rectangle {
-        x: 2px;
-        y: root.ratio * root.track-travel;
-        width: 6px;
-        height: root.thumb-height;
-        border-radius: 3px;
-        background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.border);
-
-        animate background { duration: Theme.anim-fast; }
-    }
-
-    bar-touch := TouchArea {
-        enabled: root.scrollable;
-        mouse-cursor: pointer;
-        pointer-event(ev) => {
-            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
-                root.drag-start-y = root.content-y;
-            }
-        }
-        moved => {
-            if (self.pressed && root.scrollable) {
-                let delta = self.mouse-y - self.pressed-y;
-                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
-                root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
-            }
-        }
-    }
-}
 
 // Advanced mode Home view — Windows 11 Fluent Petrol/Teal Master-Detail workspace.
 export component HomeView inherits Rectangle {
@@ -99,9 +50,6 @@ export component HomeView inherits Rectangle {
         else if (root.state.headline-tone == 4) { Theme.blue }
         else { Theme.text }
     };
-    private property <int> health-badge-tone: root.state.open-count == 0
-        ? 1
-        : root.state.headline-tone;
 
     VerticalLayout {
         padding: 12px;
@@ -137,7 +85,7 @@ export component HomeView inherits Rectangle {
                     if root.state.stage == 3 && root.state.health-text != "" : StatusPill {
                         y: (parent.height - self.height) / 2;
                         text: root.state.health-text;
-                        tone: root.health-badge-tone;
+                        tone: root.state.health-tone;
                     }
 
                     if root.state.stage == 3 && root.state.has-last-repair && root.state.last-repaired-text != "" : StatusPill {
@@ -176,7 +124,8 @@ export component HomeView inherits Rectangle {
                 text: root.state.body-text;
                 font-family: Theme.font-family;
                 font-size: Theme.font-caption;
-                color: Theme.muted;
+                font-weight: root.state.body-is-caution ? 600 : 400;
+                color: root.state.body-is-caution ? Theme.amber : Theme.muted;
                 wrap: word-wrap;
             }
 
@@ -325,13 +274,13 @@ export component HomeView inherits Rectangle {
                     }
 
                     FluentButton {
-                        text: "Logs (" + root.state.log-lines.length + ")";
+                        text: root.state.log-open ? "Hide logs" : ("Logs (" + root.state.log-lines.length + ")");
                         shortcut: "L";
-                        variant: root.state.log-open ? "primary" : "secondary";
+                        variant: "secondary";
                         expandable: true;
                         expanded: root.state.log-open;
                         accessible-label-override: (root.state.log-open ? "Hide" : "Show")
-                            + " live logs, " + root.state.log-lines.length + " entries";
+                            + " logs, " + root.state.log-lines.length + " entries";
                         clicked => { root.toggle-log-open(); }
                     }
                 }
@@ -365,11 +314,7 @@ export component HomeView inherits Rectangle {
                     }
 
                     Text {
-                        text: root.state.stage == 1
-                            ? "Running diagnostics in parallel..."
-                            : (root.state.stage == 3
-                                ? "All checks passed with no open findings"
-                                : "Ready to inspect your PC");
+                        text: root.state.checks-caption;
                         font-family: Theme.font-family;
                         font-size: Theme.font-caption;
                         color: Theme.muted;
@@ -413,12 +358,15 @@ export component HomeView inherits Rectangle {
                             spacing: 4px;
 
                             for item in root.state.checks : Rectangle {
-                                min-height: 44px;
+                                // Tall enough for both lines, so a row keeps
+                                // its height while its check starts and ends.
+                                min-height: root.state.stage == 1 ? 50px : 40px;
                                 border-radius: Theme.radius-md;
                                 background: Colors.transparent;
 
                                 accessible-role: list-item;
-                                accessible-label: item.name + ", " + item.status-text
+                                accessible-label: item.name
+                                    + (item.status-text != "" ? (", " + item.status-text) : "")
                                     + (item.step-text != "" ? (", " + item.step-text) : "");
 
                                 HorizontalLayout {
@@ -446,8 +394,9 @@ export component HomeView inherits Rectangle {
 
                                     // Module name + live step / elapsed text
                                     VerticalLayout {
-                                        horizontal-stretch: 0;
-                                        width: 240px;
+                                        horizontal-stretch: 1;
+                                        min-width: 300px;
+                                        max-width: root.state.stage == 1 ? 300px : 10000px;
                                         spacing: 2px;
                                         alignment: center;
 
@@ -467,6 +416,7 @@ export component HomeView inherits Rectangle {
                                             font-family: Theme.font-family;
                                             font-size: Theme.font-caption;
                                             color: item.has-failure ? Theme.red : Theme.muted;
+                                            wrap: root.state.stage == 1 ? no-wrap : word-wrap;
                                             overflow: elide;
                                         }
                                     }
@@ -484,24 +434,25 @@ export component HomeView inherits Rectangle {
                                         }
                                     }
 
-                                    if root.state.stage != 1 : Rectangle {
-                                        horizontal-stretch: 1;
-                                        background: Colors.transparent;
-                                    }
-
-                                    // Semantic status pill
-                                    StatusPill {
+                                    // Semantic status pill in a column of its own, so
+                                    // every bar ends at the same place.
+                                    HorizontalLayout {
                                         horizontal-stretch: 0;
-                                        y: (parent.height - self.height) / 2;
-                                        text: item.status-text;
-                                        tone: item.status-tone;
+                                        width: root.state.stage == 1 ? 116px : 230px;
+                                        alignment: end;
+
+                                        if item.status-text != "" : StatusPill {
+                                            y: (parent.height - self.height) / 2;
+                                            text: item.status-text;
+                                            tone: item.status-tone;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    HomeScrollbar {
+                    FluentScrollbar {
                         x: parent.width - 11px;
                         y: 6px;
                         height: parent.height - 12px;
@@ -535,7 +486,7 @@ export component HomeView inherits Rectangle {
 
         // ----------------------------------------------------------------- Collapsible Monospace Log Panel
         if root.state.log-open : Rectangle {
-            height: Math.clamp(root.height * 0.27, 132px, 210px);
+            height: Math.clamp(root.height * 0.21, 112px, 210px);
             background: Theme.card;
             border-width: 1px;
             border-color: Theme.border;
@@ -561,7 +512,7 @@ export component HomeView inherits Rectangle {
                         alignment: start;
 
                         Text {
-                            text: "Live output";
+                            text: root.state.stage == 1 || root.state.stage == 2 ? "Live output" : "Logs";
                             font-family: Theme.font-family;
                             font-size: Theme.font-body;
                             font-weight: 600;
@@ -591,7 +542,7 @@ export component HomeView inherits Rectangle {
                         text: "Hide";
                         shortcut: "L";
                         variant: "subtle";
-                        accessible-label-override: "Hide live log panel";
+                        accessible-label-override: "Hide the log panel";
                         clicked => {
                             root.blur-search();
                             root.toggle-log-open();
@@ -711,7 +662,7 @@ export component HomeView inherits Rectangle {
                             }
                         }
 
-                        HomeScrollbar {
+                        FluentScrollbar {
                             x: parent.width - 11px;
                             y: 6px;
                             height: parent.height - 12px;

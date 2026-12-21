@@ -7,7 +7,7 @@ use slint::{ModelRc, SharedString, VecModel};
 use std::path::Path;
 use std::rc::Rc;
 
-/// Inert-by-default OS seam for opening the log directory in File Explorer.
+/// Inert-by-default OS seam for opening WinMedic's own folders in File Explorer.
 pub trait FolderOpener {
     fn open_folder(&self, path: &Path) -> Result<(), String>;
 }
@@ -29,7 +29,7 @@ impl FolderOpener for InertFolderOpener {
 fn explorer_command(path: &Path) -> Result<std::process::Command, String> {
     use std::process::{Command, Stdio};
     let program = crate::utils::cmd::system_program("explorer.exe")
-        .map_err(|e| format!("Could not open log folder: {e}"))?;
+        .map_err(|e| format!("Could not open the folder: {e}"))?;
     let mut cmd = Command::new(program);
     cmd.arg(path)
         .stdin(Stdio::null())
@@ -59,12 +59,12 @@ fn prepare_log_folder_checked(
             true,
             true,
         )
-        .map_err(|e| format!("Could not prepare log folder: {e}"))?;
+        .map_err(|e| format!("Could not prepare the folder: {e}"))?;
         let canonical = pinned.path().to_path_buf();
         return Ok((crate::utils::fs_stats::PinnedDir::App(pinned), canonical));
     }
     crate::utils::fs_stats::open_pinned_dir(path, true)
-        .map_err(|e| format!("Could not prepare log folder: {e}"))
+        .map_err(|e| format!("Could not prepare the folder: {e}"))
 }
 
 /// Real Windows Explorer folder opener (`%SystemRoot%\explorer.exe`), intended
@@ -83,7 +83,7 @@ impl FolderOpener for SystemFolderOpener {
             let mut cmd = explorer_command(&canonical)?;
             cmd.spawn()
                 .map(|_| ())
-                .map_err(|e| format!("Could not open log folder: {e}"))
+                .map_err(|e| format!("Could not open the folder: {e}"))
         }
         #[cfg(not(windows))]
         {
@@ -104,6 +104,20 @@ pub fn open_log_folder_with(app: &mut App, opener: &dyn FolderOpener) {
         Ok(()) => format!("Opened log folder: {}", dir.display()),
         Err(err) => err,
     });
+}
+
+/// Open the folder of the report the status bar shows, through `opener`.
+pub fn open_report_folder_with(app: &mut App, opener: &dyn FolderOpener) {
+    let Some(dir) = app
+        .report_in_status()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+    else {
+        return;
+    };
+    if let Err(err) = opener.open_folder(&dir) {
+        app.status_message = Some(err);
+    }
 }
 
 pub fn page_index(page: SettingsPage) -> i32 {
@@ -229,6 +243,7 @@ pub fn build_state(app: &App) -> SettingsState {
         theme_index: app.config.theme.index() as i32,
         settings: ModelRc::from(Rc::new(VecModel::from(settings))),
         backups: ModelRc::from(Rc::new(VecModel::from(backups))),
+        selected_backup: app.safety.selected_backup_index as i32,
         backups_focused: app.backups_focused(),
         restore_points_loading: app.safety.restore_points_loading,
         restore_points: ModelRc::from(Rc::new(VecModel::from(restore_points))),
@@ -349,6 +364,19 @@ mod tests {
         open_log_folder_with(&mut app, &recorder);
         assert_eq!(recorder.0.borrow().as_slice(), &[temp_dir]);
         assert!(app.status_message.is_some());
+
+        // The report folder opens only while the status bar shows a report.
+        recorder.0.borrow_mut().clear();
+        open_report_folder_with(&mut app, &recorder);
+        assert!(recorder.0.borrow().is_empty());
+        app.export_report_with_notice();
+        let report = app.report_in_status().expect("exported").to_path_buf();
+        open_report_folder_with(&mut app, &recorder);
+        assert_eq!(
+            recorder.0.borrow().as_slice(),
+            &[report.parent().unwrap().to_path_buf()]
+        );
+        let _ = std::fs::remove_file(report);
     }
 
     #[cfg(windows)]

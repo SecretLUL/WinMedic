@@ -536,7 +536,7 @@ impl AppConfig {
         };
         match id {
             SettingId::CreateVssBeforeRepair => (
-                "Create a VSS restore point before repairs",
+                "Create a restore point before repairs",
                 on_off(self.create_vss_before_repair),
                 "Creates a Windows System Restore point before every repair run. [Space/Enter] Toggle.",
             ),
@@ -563,7 +563,7 @@ impl AppConfig {
             SettingId::TempCleanThresholdMb => (
                 "Cleanup / temp size threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
-                "Temp files, caches, and logs are reported as an issue past this total size. [Enter] Custom value, [+/-] ±100 MB.",
+                "Temp files, caches, and logs are reported as a finding past this total size. [Enter] Custom value, [+/-] ±100 MB.",
             ),
             SettingId::MaxEventLogHours => (
                 "Event log analysis window",
@@ -1138,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_id_indices_and_typed_methods_match_all_ten_settings() {
+    fn setting_id_indices_and_typed_methods_match_all_settings() {
         assert_eq!(SettingId::ALL.len(), AppConfig::SETTING_COUNT);
         for (expected_idx, id) in SettingId::ALL.into_iter().enumerate() {
             assert_eq!(id.index(), expected_idx);

@@ -2,14 +2,13 @@
 //! for the centered Windows 11 Fluent Easy Mode experience.
 
 use super::home::{
-    deletes_ticked_files, format_duration, format_scan_diff, has_scanned, plural, repair_label,
-    selected_for_repair,
+    deletes_ticked_files, failed_checks, format_duration, format_scan_diff, has_scanned,
+    health_rating, plural, repair_label, selected_for_repair,
 };
 use crate::app::App;
 use crate::app::state::{ModuleScanProgress, waits_for_restart};
 use crate::engine::issue::Severity;
 use crate::gui::EasyState;
-use crate::modules::ModuleStatus;
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use std::time::Duration;
@@ -131,6 +130,9 @@ fn patience_time(app: &App, elapsed: Duration) -> Option<String> {
 }
 
 pub fn build_state(app: &App) -> EasyState {
+    let failed_checks = failed_checks(app);
+    let (health_tone, health_word) =
+        health_rating(app.scan.health_score, !failed_checks.is_empty());
     let mut state = EasyState {
         stage: 0,
         headline: "This PC has not been checked yet".into(),
@@ -140,6 +142,8 @@ pub fn build_state(app: &App) -> EasyState {
                 .into(),
         health_score: i32::from(app.scan.health_score),
         has_health: false,
+        health_tone,
+        health_rating: health_word.into(),
         progress_fraction: 0.0,
         progress_indeterminate: false,
         progress_status: SharedString::new(),
@@ -148,6 +152,11 @@ pub fn build_state(app: &App) -> EasyState {
         reassurance_title: SharedString::new(),
         reassurance_detail: SharedString::new(),
         show_forecast: false,
+        forecast_heading: if app.dry_run {
+            "What a real repair would do".into()
+        } else {
+            "What Repair does".into()
+        },
         forecast_lines: ModelRc::default(),
         pace_text: SharedString::new(),
         can_repair: false,
@@ -284,16 +293,29 @@ pub fn build_state(app: &App) -> EasyState {
             .count();
 
         if problems == 0 {
-            state.headline_tone = 1;
+            state.headline_tone = if failed_checks.is_empty() { 1 } else { 2 };
             state.scan_is_primary = true;
+            // What could not be looked at is not known to be fine.
+            let incomplete = format!(
+                "{} could not run, so this result is incomplete.",
+                plural(failed_checks.len(), "check")
+            );
 
             if repaired_issues > 0 {
-                state.headline = "All problems are fixed".into();
-                state.subtitle = format!(
-                    "{} repaired successfully. Your PC is in good shape.",
+                state.headline = if failed_checks.is_empty() {
+                    "All problems are fixed".into()
+                } else {
+                    "The problems found are fixed".into()
+                };
+                let repaired = format!(
+                    "{} repaired successfully.",
                     plural(repaired_issues, "problem")
-                )
-                .into();
+                );
+                state.subtitle = if failed_checks.is_empty() {
+                    format!("{repaired} Your PC is in good shape.").into()
+                } else {
+                    format!("{repaired} {incomplete}").into()
+                };
                 state.safety_note = if !app.dry_run && app.config.create_vss_before_repair {
                     "Need to undo a change later? Open Settings → Undo changes to restore backups or restore points."
                         .into()
@@ -301,6 +323,10 @@ pub fn build_state(app: &App) -> EasyState {
                     "Registry backups are available in Settings → Undo changes if you ever need to roll back."
                         .into()
                 };
+            } else if !failed_checks.is_empty() {
+                state.headline = "No problems found so far".into();
+                state.subtitle = incomplete.into();
+                state.safety_note = "Scan again to repeat the checks that did not run.".into();
             } else {
                 state.headline = "Your PC is in good shape".into();
                 state.subtitle = match app.scan.duration {
@@ -311,8 +337,7 @@ pub fn build_state(app: &App) -> EasyState {
                     .into(),
                     None => "No problems were found across your Windows checks.".into(),
                 };
-                state.safety_note =
-                    "Everything checked out cleanly. You can run a fresh scan anytime.".into();
+                state.safety_note = "You can run a fresh scan anytime.".into();
             }
         } else {
             let worst = [Severity::Critical, Severity::Warning, Severity::Info]
@@ -336,10 +361,14 @@ pub fn build_state(app: &App) -> EasyState {
                 if app.dry_run {
                     "Simulation mode is on. Review what would run below.".into()
                 } else {
-                    "WinMedic can fix the recommended issues automatically.".into()
+                    "WinMedic can fix the recommended problems for you.".into()
                 }
             } else {
-                "None of these are repaired automatically.".into()
+                format!(
+                    "WinMedic does not repair {} by itself.",
+                    if problems == 1 { "it" } else { "them" }
+                )
+                .into()
             };
             state.can_repair = to_repair > 0;
             state.scan_is_primary = to_repair == 0;
@@ -387,9 +416,7 @@ pub fn build_state(app: &App) -> EasyState {
                 }
                 state.safety_note = note.join(" ").into();
             } else {
-                state.safety_note =
-                    "Review details in Advanced mode to inspect each finding and choose what to do."
-                        .into();
+                state.safety_note = SharedString::new();
             }
 
             let failed = app
@@ -403,22 +430,19 @@ pub fn build_state(app: &App) -> EasyState {
             }
             let left_alone = problems - to_repair;
             if left_alone > 0 {
-                state.left_alone_text = format!(
-                    "{left_alone} more {} your decision.",
-                    if left_alone == 1 { "needs" } else { "need" }
-                )
-                .into();
+                let needs = if left_alone == 1 { "needs" } else { "need" };
+                state.left_alone_text = if to_repair > 0 {
+                    format!("{left_alone} more {needs} your decision.").into()
+                } else if left_alone == 1 {
+                    "It needs your decision.".into()
+                } else {
+                    "They need your decision.".into()
+                };
             }
         }
     }
 
     if !app.scan.is_scanning {
-        let failed_checks: Vec<&str> = app
-            .module_statuses
-            .iter()
-            .filter(|(.., status)| matches!(status, ModuleStatus::Failed(_)))
-            .map(|(_, name, ..)| name.as_str())
-            .collect();
         if !failed_checks.is_empty() {
             state.failed_checks_text =
                 format!("Could not check {}.", failed_checks.join(", ")).into();
@@ -560,6 +584,29 @@ mod tests {
         assert_eq!(arch_state.stage, 3);
         assert_eq!(arch_state.headline_tone, 1);
         assert!(!arch_state.can_repair);
+    }
+
+    /// A check that could not run must never end in an all-clear.
+    #[test]
+    fn failed_checks_never_look_healthy() {
+        let mut app = App::new();
+        app.scan.duration = Some(Duration::from_secs(5));
+        app.scan.health_score = 100;
+        let healthy = build_state(&app);
+        assert_eq!((healthy.headline_tone, healthy.health_tone), (1, 1));
+
+        app.module_statuses[0].3 = crate::modules::ModuleStatus::Failed("access denied".into());
+        let mut repaired = sample_issue("fixed", Severity::Warning);
+        repaired.is_fixed = true;
+        for issues in [vec![], vec![repaired]] {
+            app.issues = issues;
+            let state = build_state(&app);
+            assert_eq!(
+                (state.stage, state.headline_tone, state.health_tone),
+                (3, 2, 2)
+            );
+            assert!(!state.failed_checks_text.is_empty() && state.show_advanced_link);
+        }
     }
 
     #[test]

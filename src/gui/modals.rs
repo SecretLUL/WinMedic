@@ -17,39 +17,54 @@ pub const MODAL_USAGE_CONSENT: i32 = 4;
 pub const MODAL_SETTING_INPUT: i32 = 5;
 pub const MODAL_HELP: i32 = 6;
 
-/// Key, description, and whether only Advanced mode binds it.
-pub const SHORTCUTS: &[(&str, &str, bool)] = &[
-    ("S", "Scan this PC", false),
-    ("F", "Repair the ticked findings", false),
-    ("F7", "Switch between Easy and Advanced mode", false),
-    ("D", "Simulate only: show what a repair would do", true),
+/// Key, description, and the one mode the row is for, `true` for Advanced and
+/// `None` for both.
+pub const SHORTCUTS: &[(&str, &str, Option<bool>)] = &[
+    ("S", "Scan this PC", None),
+    ("F", "Repair the recommended problems", Some(false)),
+    ("F", "Repair the selected findings", Some(true)),
+    ("F7", "Switch between Easy and Advanced mode", None),
+    (
+        "D",
+        "Simulate only: show what a repair would do",
+        Some(true),
+    ),
     (
         "Space / Enter",
-        "Tick or untick the highlighted finding",
-        true,
+        "Select or deselect the highlighted finding",
+        Some(true),
     ),
-    ("A / N", "Tick all or none", true),
-    ("Up / Down", "Move through the findings", true),
-    ("/", "Search the findings", true),
+    ("A / N", "Select all or none", Some(true)),
+    ("Up / Down", "Move through the findings", Some(true)),
+    ("/", "Search the findings", Some(true)),
     (
         "C / W / I",
         "Show only critical, warning or info findings",
-        true,
+        Some(true),
     ),
-    ("M / X", "Cycle the module filter, clear all filters", true),
-    ("L", "Show or hide live scan and repair logs", true),
-    ("1 / 2", "Scan & Repair, Settings", false),
-    ("E", "Export an HTML report", false),
-    ("P", "Copy a redacted diagnostic summary for AI", false),
-    ("U", "Roll back a registry backup (Settings)", false),
-    ("PgUp / PgDn", "Settings: the page before, the next", false),
-    ("B", "Settings: to the registry backups and back", false),
+    (
+        "M / X",
+        "Cycle the module filter, clear all filters",
+        Some(true),
+    ),
+    ("L", "Show or hide the scan and repair logs", Some(true)),
+    ("1 / 2", "Go to Scan & Repair or Settings", None),
+    ("E", "Export an HTML report", None),
+    ("P", "Copy a redacted diagnostic summary for AI", None),
+    ("U", "Settings: restore the selected registry backup", None),
+    ("PgUp / PgDn", "Settings: previous or next page", None),
+    (
+        "B",
+        "Settings: choose a registry backup with the arrow keys",
+        None,
+    ),
+    ("Esc", "Cancel a running scan or repair", Some(false)),
     (
         "Esc",
-        "Unwind: filters, then focus, then a running operation",
-        false,
+        "Clear the filters, then cancel a running scan or repair",
+        Some(true),
     ),
-    ("Q", "Quit", false),
+    ("Q", "Quit", None),
 ];
 
 /// Insert a zero-width space (`U+200B`) after path separators (`\`, `/`) so
@@ -169,7 +184,7 @@ pub fn build_state(app: &mut App) -> ModalState {
             let advanced = app.config.advanced_mode;
             let rows: Vec<ShortcutRow> = SHORTCUTS
                 .iter()
-                .filter(|(_, _, adv_only)| !*adv_only || advanced)
+                .filter(|(_, _, mode)| mode.is_none_or(|mode| mode == advanced))
                 .map(|(keys, desc, _)| ShortcutRow {
                     keys: (*keys).into(),
                     description: (*desc).into(),
