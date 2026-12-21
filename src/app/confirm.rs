@@ -8,16 +8,21 @@ use super::{BackgroundEvent, DropGuard};
 use crate::config::AppConfig;
 use crate::safety::reg_backup::{BackupRecord, RegBackupManager};
 use crate::safety::restore_point::RestorePointService;
+use crate::utils::cmd::SystemCommandRunner;
 use crate::utils::self_remove;
 use crate::utils::self_update::{
     self, InstallPlan, InstallProgress, SelfUpdateService, UpdateFailure,
 };
-use crate::utils::updater::{self, UpdateDownload};
+use crate::utils::updater::{self, UpdateCheckOutcome, UpdateDownload};
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 /// Boxed future returned by [`SystemActions::list_restore_points`].
 pub type RestorePointsFuture = Pin<Box<dyn Future<Output = Vec<String>> + Send>>;
+
+/// Boxed future returned by [`SystemActions::check_for_update`].
+pub type UpdateCheckFuture = Pin<Box<dyn Future<Output = UpdateCheckOutcome> + Send>>;
 
 /// Budget for each transfer an in-place update makes.
 ///
@@ -100,6 +105,27 @@ pub struct SystemActions {
     /// touch the maintainer's desktop clipboard; wired to Win32
     /// `CF_UNICODETEXT` only in [`SystemActions::real`].
     pub copy_to_clipboard_fn: fn(&str) -> Result<(), String>,
+    /// Query GitHub for a newer WinMedic release (`include_prereleases`).
+    /// Inert by default (returns [`UpdateCheckOutcome::UpToDate`]) so tests
+    /// never hit `api.github.com`.
+    pub check_for_update: fn(bool) -> UpdateCheckFuture,
+}
+
+fn real_check_for_update(include_prereleases: bool) -> UpdateCheckFuture {
+    Box::pin(async move {
+        let runner = SystemCommandRunner::new();
+        updater::check_for_update_outcome(
+            &runner,
+            env!("CARGO_PKG_VERSION"),
+            Duration::from_secs(5),
+            include_prereleases,
+        )
+        .await
+    })
+}
+
+fn inert_check_for_update(_include_prereleases: bool) -> UpdateCheckFuture {
+    Box::pin(async { UpdateCheckOutcome::UpToDate })
 }
 
 fn real_restore_registry(file_path: &str) -> Result<String, String> {
@@ -239,6 +265,7 @@ impl SystemActions {
             request_removal: crate::utils::self_remove::request,
             send_usage_data: crate::utils::usage_data::send_in_background,
             copy_to_clipboard_fn: write_win32_clipboard,
+            check_for_update: real_check_for_update,
         }
     }
 
@@ -262,6 +289,7 @@ impl SystemActions {
             request_removal: || {},
             send_usage_data: |_, _| {},
             copy_to_clipboard_fn: |_| Ok(()),
+            check_for_update: inert_check_for_update,
         }
     }
 }
