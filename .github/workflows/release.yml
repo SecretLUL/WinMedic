@@ -521,7 +521,7 @@ jobs:
         # A rehearsal is the only reason not to publish; the tag-driven paths
         # have no dry_run input to consult.
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{ needs.build.outputs.tag }}
           name: ${{ steps.notes.outputs.name }}
