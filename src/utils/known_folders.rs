@@ -53,6 +53,13 @@ pub fn roaming_app_data() -> Option<PathBuf> {
     }
 }
 
+/// `%APPDATA%\WinMedic` of the account WinMedic runs as, where versions before
+/// 1.1 kept settings and logs. Nothing reads it any more; removing WinMedic
+/// deletes it.
+pub fn legacy_app_data_dir() -> Option<PathBuf> {
+    roaming_app_data().map(|dir| dir.join("WinMedic"))
+}
+
 /// `%USERPROFILE%` (`FOLDERID_Profile`), asked directly from Windows.
 pub fn user_profile() -> Option<PathBuf> {
     #[cfg(windows)]
