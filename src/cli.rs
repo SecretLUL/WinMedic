@@ -546,6 +546,8 @@ pub fn crash_mode(args: &CliArgs) -> &'static str {
 pub struct UninstallEnv {
     pub config_path: PathBuf,
     pub backup_dir: PathBuf,
+    /// `%APPDATA%\WinMedic`, which a version before 1.1 may have left behind.
+    pub legacy_data_dir: Option<PathBuf>,
     pub end_running_helper: Box<dyn Fn()>,
     pub remove_helper_task: Box<dyn Fn() -> Result<(), String>>,
     pub remove_legacy_autostart: Box<dyn Fn() -> Result<bool, String>>,
@@ -557,6 +559,7 @@ impl UninstallEnv {
         Self {
             config_path: AppConfig::config_path(),
             backup_dir: reg_backup::default_backup_dir(),
+            legacy_data_dir: utils::known_folders::legacy_app_data_dir(),
             end_running_helper: Box::new(utils::background_task::end_running_helper),
             remove_helper_task: Box::new(|| utils::background_task::sync_helper_task(false, 0)),
             remove_legacy_autostart: Box::new(utils::background_task::remove_legacy_autostart),
@@ -604,7 +607,11 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
     if purge {
         let shared_dir = env.backup_dir.parent().map(Path::to_path_buf);
         let mut dirs_to_purge: Vec<PathBuf> = Vec::new();
-        for dir in data_dir.into_iter().chain(shared_dir) {
+        let own_dirs = data_dir
+            .into_iter()
+            .chain(shared_dir)
+            .chain(env.legacy_data_dir.clone());
+        for dir in own_dirs {
             let duplicate = dirs_to_purge.iter().any(|existing| {
                 existing
                     .to_string_lossy()
@@ -1902,6 +1909,7 @@ mod tests {
         let appdata = dir.create_dir(r"Roaming\WinMedic");
         let config_path = appdata.join("config.json");
         let backup_dir = dir.create_dir(r"ProgramData\WinMedic\backups");
+        let legacy = dir.create_dir(r"Legacy\WinMedic");
 
         let cfg = AppConfig {
             helper_enabled: true,
@@ -1912,6 +1920,7 @@ mod tests {
         let env = UninstallEnv {
             config_path: config_path.clone(),
             backup_dir,
+            legacy_data_dir: Some(legacy.clone()),
             end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(true)),
@@ -1924,7 +1933,7 @@ mod tests {
         assert_eq!(code, exit_code::OK);
         let (reloaded, _) = AppConfig::load_from(&config_path);
         assert!(!reloaded.helper_enabled);
-        assert!(appdata.exists());
+        assert!(appdata.exists() && legacy.exists());
     }
 
     #[test]
@@ -1942,10 +1951,14 @@ mod tests {
         let shared = dir.create_dir(r"ProgramData\WinMedic");
         let backup_dir = shared.join("backups");
         std::fs::create_dir_all(&backup_dir).unwrap();
+        // What a version before 1.1 left in %APPDATA%.
+        let legacy = dir.create_dir(r"Legacy\WinMedic");
+        std::fs::write(legacy.join("config.json"), "{}").unwrap();
 
         let env = UninstallEnv {
             config_path,
             backup_dir,
+            legacy_data_dir: Some(legacy.clone()),
             end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
@@ -1956,12 +1969,14 @@ mod tests {
         assert!(!snapshot_path.exists());
         assert!(!appdata.exists());
         assert!(!shared.exists());
+        assert!(!legacy.exists());
 
         // M1: relative `.\WinMedic` fallback (when dirs::config_dir() returns None)
         // must be refused instead of recursively deleting a relative directory.
         let unsafe_env = UninstallEnv {
             config_path: PathBuf::from(r".\WinMedic\config.json"),
             backup_dir: PathBuf::from(r"C:\NotWinMedic\backups"),
+            legacy_data_dir: None,
             end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
@@ -2000,6 +2015,7 @@ mod tests {
         let env = UninstallEnv {
             config_path: dangling.join("config.json"),
             backup_dir: dir.join(r"ProgramData\WinMedic\backups"),
+            legacy_data_dir: None,
             end_running_helper: Box::new(|| ()),
             remove_helper_task: Box::new(|| Ok(())),
             remove_legacy_autostart: Box::new(|| Ok(false)),
@@ -2030,6 +2046,7 @@ mod tests {
         let env = UninstallEnv {
             config_path,
             backup_dir,
+            legacy_data_dir: None,
             end_running_helper: {
                 let order = order.clone();
                 let appdata = appdata.clone();
@@ -2102,6 +2119,7 @@ mod tests {
         let env_keep = UninstallEnv {
             config_path: config_keep,
             backup_dir: dir_keep.create_dir(r"ProgramData\WinMedic\backups"),
+            legacy_data_dir: None,
             end_running_helper: {
                 let keep_order = keep_order.clone();
                 Box::new(move || keep_order.lock().unwrap().push("end_running_helper"))
