@@ -164,8 +164,68 @@ export component FluentSwitch inherits Rectangle {
     }
 }
 
+// Compact static vector icon for FluentSegmentedControl options (e.g.
+// Appearance: monitor / sun / moon). Uses pure Paths with zero transforms.
+component SegmentedIcon inherits Rectangle {
+    in property <string> kind: "";
+    in property <color> icon-color: Theme.text;
+
+    width: 14px;
+    height: 14px;
+    background: Colors.transparent;
+
+    // Desktop monitor (System)
+    if root.kind == "monitor" : Path {
+        width: 14px;
+        height: 14px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.icon-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: Colors.transparent;
+        commands: "M 2.0 3.0 L 14.0 3.0 L 14.0 10.6 L 2.0 10.6 Z M 8.0 10.6 L 8.0 13.2 M 5.2 13.2 L 10.8 13.2";
+    }
+
+    // Sun with rays (Light)
+    if root.kind == "sun" : Path {
+        width: 14px;
+        height: 14px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.icon-color;
+        stroke-width: 1.45px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: Colors.transparent;
+        commands: "M 10.8 8.0 A 2.8 2.8 0 1 1 5.2 8.0 A 2.8 2.8 0 1 1 10.8 8.0 Z M 8.0 1.8 L 8.0 3.2 M 8.0 12.8 L 8.0 14.2 M 1.8 8.0 L 3.2 8.0 M 12.8 8.0 L 14.2 8.0 M 3.6 3.6 L 4.6 4.6 M 11.4 11.4 L 12.4 12.4 M 12.4 3.6 L 11.4 4.6 M 4.6 11.4 L 3.6 12.4";
+    }
+
+    // Crescent moon (Dark)
+    if root.kind == "moon" : Path {
+        width: 14px;
+        height: 14px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.icon-color;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: Colors.transparent;
+        commands: "M 13.0 9.8 A 5.2 5.2 0 1 1 6.2 3.0 A 4.0 4.0 0 0 0 13.0 9.8 Z";
+    }
+}
+
 export component FluentSegmentedControl inherits Rectangle {
     in property <[string]> options;
+    in property <[string]> icons: [];
     in-out property <int> selected-index: 0;
     in property <bool> enabled: true;
     in property <bool> in-modal: false;
@@ -188,8 +248,9 @@ export component FluentSegmentedControl inherits Rectangle {
         padding: 3px;
         spacing: 2px;
 
-        for label[idx] in root.options : Rectangle {
+        for label[idx] in root.options : seg-item := Rectangle {
             private property <bool> active: idx == root.selected-index;
+            private property <string> icon-kind: idx < root.icons.length ? root.icons[idx] : "";
             min-width: 72px;
             border-radius: Theme.radius-sm;
             background: self.active ? Theme.card : (seg-touch.has-hover && root.interactive ? Theme.hover : Colors.transparent);
@@ -204,7 +265,7 @@ export component FluentSegmentedControl inherits Rectangle {
                 accessible-role: tab;
                 accessible-label: label;
                 accessible-item-selectable: true;
-                accessible-item-selected: parent.active;
+                accessible-item-selected: seg-item.active;
                 accessible-enabled: root.enabled;
                 accessible-action-default => {
                     if (root.interactive) {
@@ -229,14 +290,30 @@ export component FluentSegmentedControl inherits Rectangle {
                 }
             }
 
-            Text {
-                text: label;
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                font-weight: parent.active ? 600 : 400;
-                color: parent.active ? Theme.accent : Theme.text;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 6px;
+                alignment: center;
+
+                if seg-item.icon-kind != "" : VerticalLayout {
+                    alignment: center;
+
+                    SegmentedIcon {
+                        kind: seg-item.icon-kind;
+                        icon-color: seg-item.active ? Theme.accent : Theme.muted;
+                    }
+                }
+
+                Text {
+                    text: label;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    font-weight: seg-item.active ? 600 : 400;
+                    color: seg-item.active ? Theme.accent : Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
     }
