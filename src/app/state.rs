@@ -413,7 +413,7 @@ impl Default for App {
 }
 
 impl App {
-    /// An app that reads nothing from `%APPDATA%`: the default settings, no
+    /// An app that reads nothing from `%ProgramData%`: the default settings, no
     /// saved scan, no registry backups listed. What every test builds; the
     /// window builds [`Self::from_disk`].
     ///
