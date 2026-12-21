@@ -134,11 +134,11 @@ only for this:
 - **Anonymous usage data, only after you confirm:** on the very first start
   (no settings file and no saved scan), WinMedic opens Easy mode with a compact
   *Before you start* modal asking whether to check for updates automatically
-  and whether to share anonymous usage data. Both checkboxes start ticked,
-  **while sharing remains strictly off (`share_usage_data = false`) and no
-  startup update check is sent until you click *Continue***. Unticking a box
-  before *Continue* leaves that option off, and pressing **Esc** closes with
-  both off. You can change both switches under **Settings → General** at
+  and whether to share anonymous usage data. The update box starts ticked, the
+  usage-data box does not, **and sharing remains strictly off
+  (`share_usage_data = false`) and no startup update check is sent until you
+  click *Continue***. A box that is not ticked then leaves that option off, and
+  pressing **Esc** closes with both off. You can change both switches under **Settings → General** at
   any time. With it on, the window sends a short report after each scan and
   each repair: the WinMedic version, the Windows build number, Easy or Advanced
   mode, how long the scan or repair took, the health score, which check took

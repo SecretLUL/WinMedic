@@ -4,7 +4,7 @@
     Turn the winmedic.exe offsets in a crash log back into functions and lines.
 
 .DESCRIPTION
-    A crash log (%APPDATA%\WinMedic\logs\crash-*.log) gives its stack as
+    A crash log (%ProgramData%\WinMedic\logs\crash-*.log) gives its stack as
     module+offset, because the release ships without symbols. The release
     workflow keeps each release's PDB as the artifact winmedic-<tag>-pdb of its
     run. With that PDB and the release's winmedic.exe, Windows' own

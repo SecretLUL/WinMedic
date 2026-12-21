@@ -202,7 +202,7 @@ impl ScanDiff {
 /// Inert-by-default persistence seam for [`ScanSnapshot`].
 ///
 /// [`Default`] and [`Self::inert`] perform no filesystem I/O, ensuring tests
-/// never read or mutate `%APPDATA%\WinMedic`. Production entry points opt in
+/// never read or mutate `%ProgramData%\WinMedic`. Production entry points opt in
 /// explicitly via [`Self::real`], while tests can target a sandboxed path via
 /// [`Self::at_path`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
