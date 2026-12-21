@@ -965,26 +965,25 @@ fn version(tag: &str) -> String {
 }
 
 fn update_line(app: &App, update: &UpdateInfo) -> String {
-    let latest = version(&update.latest_version);
     if !app.is_updating {
         return format!(
-            "WinMedic {latest} is ready, you have {}.",
+            "Ready to install · You have {}",
             version(&update.current_version)
         );
     }
     match app.update.download {
         Some((received, total)) if received < total => format!(
-            "Downloading WinMedic {latest}: {} of {}",
+            "Downloading update: {} of {}",
             format_bytes(received),
             format_bytes(total)
         ),
-        Some((received, 0)) => format!("Downloading WinMedic {latest}: {}", format_bytes(received)),
+        Some((received, 0)) => format!("Downloading update: {}", format_bytes(received)),
         Some(_) => app
             .update
             .step
             .clone()
-            .unwrap_or_else(|| format!("Installing WinMedic {latest}...")),
-        None => format!("Downloading WinMedic {latest}..."),
+            .unwrap_or_else(|| "Installing update...".to_string()),
+        None => "Downloading update...".to_string(),
     }
 }
 
