@@ -2,8 +2,8 @@ import { Theme } from "../theme.slint";
 
 // Reusable Windows 11 Fluent button supporting primary, secondary, subtle,
 // danger, link, success, and ai appearances with optional keyboard shortcut
-// cap, full keyboard focusability (Tab + Enter/Space), crisp 2px accent focus
-// ring, and modal focus-trap awareness.
+// cap, full keyboard focusability (Tab + Enter/Space), crisp 2px focus ring
+// that also shows on filled buttons, and modal focus-trap awareness.
 export component FluentButton inherits Rectangle {
     in property <string> text;
     in property <string> shortcut: "";
@@ -28,6 +28,7 @@ export component FluentButton inherits Rectangle {
     private property <bool> is-link: root.variant == "link";
     private property <bool> is-success: root.variant == "success";
     private property <bool> is-ai: root.variant == "ai";
+    private property <bool> is-filled: root.is-primary || root.is-danger;
     private property <bool> interactive: root.enabled && (root.in-modal || !Theme.modal-open);
     private property <bool> show-focus-ring: focus.has-focus && root.interactive;
     // Snap the AI border width and outer/inner radii to whole physical pixels
@@ -61,7 +62,7 @@ export component FluentButton inherits Rectangle {
         ? 2px
         : ((root.is-primary || root.is-danger || root.is-subtle || root.is-link || root.is-ai) ? 0px : 1px);
     border-color: root.show-focus-ring
-        ? Theme.accent
+        ? (root.is-filled ? Theme.text : Theme.accent)
         : (root.is-success
             ? Theme.success-border
             : (touch.has-hover && root.interactive ? Theme.accent : Theme.border));
@@ -155,6 +156,18 @@ export component FluentButton inherits Rectangle {
         animate background { duration: Theme.anim-fast; }
     }
 
+    // An accent ring would vanish on the accent fill, so filled buttons get
+    // the text colour outside and a contrasting line inside.
+    if root.is-filled && root.show-focus-ring : Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: root.border-radius - 2px;
+        border-width: 1px;
+        border-color: root.is-danger ? Theme.on-danger : Theme.on-accent;
+    }
+
     focus := FocusScope {
         enabled: root.interactive;
 
@@ -235,7 +248,7 @@ export component FluentButton inherits Rectangle {
                 Text {
                     text: root.shortcut;
                     font-family: Theme.font-family;
-                    font-size: 11px;
+                    font-size: Theme.font-caption;
                     font-weight: 600;
                     color: root.is-primary ? Theme.on-accent : Theme.muted;
                     vertical-alignment: center;

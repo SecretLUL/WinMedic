@@ -495,7 +495,7 @@ fn put_back_if_unlocked(
 ///
 /// Skips restoring the limit if another WinMedic instance currently holds the
 /// cross-process restore-point lock (e.g. a GUI repair running concurrently
-/// with `WinMedicHelper` or `winmedic --scan`).
+/// with `winmedic --scan`).
 pub fn put_back_daily_limit() {
     let lock_dir = default_limit_lock_dir();
     put_back_if_unlocked(&lock_dir, true, || DailyLimit::of_this_windows(false));
@@ -1217,7 +1217,7 @@ mod tests {
         assert_eq!(frequency(&lifted.limit), Some(0));
         assert_eq!(note(&lifted.limit).as_deref(), Some("1440"));
 
-        // Instance B (`WinMedicHelper` or `winmedic --scan`) starts mid-flight
+        // Instance B (`winmedic --scan`) starts mid-flight
         // and calls `put_back_if_unlocked`: it MUST leave frequency at 0 and
         // preserve the note while Instance A holds the lock.
         put_back_if_unlocked(&lock_dir, false, || Some(daily_limit(&hive_name)));

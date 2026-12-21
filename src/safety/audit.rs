@@ -106,7 +106,7 @@ impl AuditLogger {
     ///
     /// Serialized with an exclusive lock file (`share_mode(0)` +
     /// `FILE_FLAG_DELETE_ON_CLOSE` on Windows) so concurrent GUI and
-    /// WinMedicHelper processes cannot shift generations twice and drop a
+    /// `winmedic --scan` processes cannot shift generations twice and drop a
     /// rotated file.
     fn rotate_if_needed(&self, canonical_dir: &Path, filename: &str, ext: &str) {
         let base_path = canonical_dir.join(format!("{}.{}", filename, ext));
@@ -940,8 +940,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(temp_dir);
     }
 
-    /// Writers appending at the same moment, as the window and the scheduled
-    /// background scan can: every entry stays on a line of its own.
+    /// Writers appending at the same moment, as the window and a
+    /// `winmedic --scan` can: every entry stays on a line of its own.
     #[test]
     fn writers_at_the_same_moment_keep_one_entry_per_line() {
         let temp_dir = std::env::temp_dir().join("winmedic_audit_test_writers");

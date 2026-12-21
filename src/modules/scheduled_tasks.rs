@@ -668,8 +668,7 @@ impl ScheduledTasksModule {
     /// and otherwise why there is nothing to switch off any more.
     ///
     /// The repair acted on the scan's verdict. The window offers the last
-    /// scan from disk, hours or days old, or the background scan's: a program
-    /// reinstalled since still had its task switched off. The Run-key repair
+    /// scan from disk, hours or days old: a program reinstalled since still had its task switched off. The Run-key repair
     /// and the tweaks look again; this one now does too.
     async fn settled_since_the_scan(&self, task: &TaskRef) -> Result<Option<String>, String> {
         let now = self.task_now(task).await?;

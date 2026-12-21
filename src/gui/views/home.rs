@@ -47,6 +47,29 @@ pub(super) fn has_scanned(app: &App) -> bool {
     app.scan.duration.is_some() || app.scan.last_timestamp.is_some() || !app.issues.is_empty()
 }
 
+/// The checks of the last scan that failed to run at all, by name.
+pub(super) fn failed_checks(app: &App) -> Vec<&str> {
+    app.module_statuses
+        .iter()
+        .filter(|(.., status)| matches!(status, ModuleStatus::Failed(_)))
+        .map(|(_, name, ..)| name.as_str())
+        .collect()
+}
+
+/// The tone and the word for a health score, the same in both modes:
+/// `1 = green` from 80, `2 = amber` from 50, `3 = red` below.
+///
+/// A score is only as good as the checks behind it, so while some of them
+/// could not run it is never green.
+pub(super) fn health_rating(score: u8, incomplete: bool) -> (i32, &'static str) {
+    match (score, incomplete) {
+        (80.., true) => (2, "Incomplete"),
+        (80.., false) => (1, "Good"),
+        (50.., _) => (2, "Fair"),
+        _ => (3, "Needs attention"),
+    }
+}
+
 pub(crate) fn plural(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("1 {noun}")
@@ -133,6 +156,9 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
     let open = app.issues.iter().filter(|i| !i.is_fixed).count();
     let selected = selected_for_repair(app);
     let scanned = has_scanned(app);
+    let failed_checks = failed_checks(app).len();
+    let (health_tone, health_word) = health_rating(app.scan.health_score, failed_checks > 0);
+    let show_checks = app.scan.is_scanning || app.issues.is_empty();
 
     let mut state = HomeState {
         stage: 0,
@@ -141,6 +167,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         body_text: "A scan checks system files, updates, network, storage, startup entries and \
                     more. It only reads — nothing is changed until you choose to repair."
             .into(),
+        body_is_caution: false,
         progress_fraction: 0.0,
         progress_indeterminate: false,
         progress_warn: false,
@@ -148,7 +175,8 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         cancel_label: SharedString::new(),
         cancel_show_esc: !app.has_active_filters(),
         last_scan_text: SharedString::new(),
-        health_text: format!("Health {} / 100", app.scan.health_score).into(),
+        health_text: format!("Health {} / 100 · {health_word}", app.scan.health_score).into(),
+        health_tone,
         has_last_repair: false,
         last_repaired_text: SharedString::new(),
         last_failed_text: SharedString::new(),
@@ -163,7 +191,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         diff_badge: SharedString::new(),
         diff_tone: 0,
         ai_copied: app.is_ai_copied(),
-        show_checks: app.scan.is_scanning || app.issues.is_empty(),
+        show_checks,
         checks_heading: if app.scan.is_scanning {
             format!(
                 "Diagnostic progress ({} modules)",
@@ -176,6 +204,17 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
                 app.scan.module_progress_list.len()
             )
             .into()
+        },
+        checks_caption: if app.scan.is_scanning {
+            "Checks run side by side".into()
+        } else if !scanned {
+            "Ready to inspect your PC".into()
+        } else if failed_checks > 0 {
+            format!("{} could not run", plural(failed_checks, "check")).into()
+        } else if !app.scan.not_checked.is_empty() {
+            "No findings, but some checks are incomplete".into()
+        } else {
+            "All checks passed".into()
         },
         checks: ModelRc::default(),
         log_open,
@@ -239,8 +278,17 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
     } else if scanned {
         state.stage = 3;
         if open == 0 {
-            state.headline = "No open findings".into();
-            state.headline_tone = 1;
+            if failed_checks > 0 {
+                state.headline = format!(
+                    "No open findings, but {} could not run",
+                    plural(failed_checks, "check")
+                )
+                .into();
+                state.headline_tone = 2;
+            } else {
+                state.headline = "No open findings".into();
+                state.headline_tone = 1;
+            }
             state.body_text = SharedString::new();
         } else {
             let worst = [Severity::Critical, Severity::Warning, Severity::Info]
@@ -270,6 +318,15 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
             } else {
                 "System Restore points are switched off in Settings.".into()
             };
+            let hidden = app.selected_but_hidden();
+            if hidden > 0 {
+                state.body_text = format!(
+                    "The filter hides {hidden} of the {} selected. Repair includes them.",
+                    plural(selected, "finding")
+                )
+                .into();
+                state.body_is_caution = true;
+            }
         }
 
         state.last_scan_text = match (&app.scan.last_timestamp, app.scan.duration) {
@@ -296,7 +353,8 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         }
     }
 
-    if !app.scan.is_scanning {
+    // With the list of checks on screen, each failed one says why in its row.
+    if !show_checks {
         let notices: Vec<SharedString> = app
             .module_statuses
             .iter()
@@ -327,25 +385,21 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
                 .iter()
                 .any(|n| n.module_id == module.id);
             let (status_text, status_tone) = if app.scan.is_scanning {
-                if let Some(ref err) = module.failure {
-                    (format!("Error: {err}"), 3)
+                if module.failure.is_some() {
+                    ("Failed".to_string(), 3)
                 } else if module.is_done {
                     match status {
                         Some(ModuleStatus::Passed) if partly => ("Partly checked".to_string(), 2),
                         Some(ModuleStatus::Passed) => ("Done".to_string(), 1),
-                        Some(ModuleStatus::Warning(n)) => {
-                            (with_gap(plural(*n, "warning"), partly), 2)
-                        }
-                        Some(ModuleStatus::Critical(n)) => {
-                            (with_gap(plural(*n, "critical"), partly), 3)
-                        }
-                        Some(ModuleStatus::Failed(err)) => (format!("Error: {err}"), 3),
+                        Some(ModuleStatus::Warning(n)) => (plural(*n, "warning"), 2),
+                        Some(ModuleStatus::Critical(n)) => (format!("{n} critical"), 3),
+                        Some(ModuleStatus::Failed(_)) => ("Failed".to_string(), 3),
                         _ => ("Done".to_string(), 1),
                     }
                 } else if !module.step.is_empty() || module.percent > 0 {
                     (format!("Running ({}%)", module.percent), 4)
                 } else {
-                    ("Pending".to_string(), 0)
+                    ("Waiting".to_string(), 0)
                 }
             } else {
                 match status {
@@ -355,13 +409,13 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
                     Some(ModuleStatus::Critical(n)) => {
                         (with_gap(plural(*n, "critical finding"), partly), 3)
                     }
-                    Some(ModuleStatus::Failed(err)) => (format!("Failed: {err}"), 3),
+                    Some(ModuleStatus::Failed(_)) => ("Failed".to_string(), 3),
                     Some(ModuleStatus::Scanning) => ("Running".to_string(), 4),
                     Some(ModuleStatus::Idle) | None => {
                         if scanned {
                             ("Skipped".to_string(), 0)
                         } else {
-                            ("Pending".to_string(), 0)
+                            (String::new(), 0)
                         }
                     }
                 }
@@ -384,14 +438,10 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
             };
 
             let step_text = if app.scan.is_scanning {
-                if let Some(ref err) = module.failure {
-                    err.clone()
-                } else if !module.step.is_empty() {
-                    module.step.clone()
-                } else if module.is_done {
-                    "Finished".to_string()
-                } else {
-                    "Waiting in queue".to_string()
+                match (&module.failure, status) {
+                    (Some(err), _) | (None, Some(ModuleStatus::Failed(err))) => err.clone(),
+                    _ if module.is_done => String::new(),
+                    _ => module.step.clone(),
                 }
             } else {
                 match status {

@@ -205,14 +205,7 @@ pub fn handle_key(app: &mut App, code: Key) {
             }
         }
 
-        Key::Char('e') | Key::Char('E') => match app.export_report() {
-            Ok(path) => {
-                app.status_message = Some(format!("Report exported: {}", path.display()));
-            }
-            Err(err) => {
-                app.status_message = Some(err);
-            }
-        },
+        Key::Char('e') | Key::Char('E') => app.export_report_with_notice(),
 
         Key::Char('p') | Key::Char('P') => {
             let _ = app.copy_for_ai();
@@ -279,9 +272,8 @@ pub fn handle_key(app: &mut App, code: Key) {
             app.clear_filters();
         }
 
-        Key::Left | Key::Char('h') => app.prev_tab(),
-        Key::Right => app.next_tab(),
-
+        // Left and Right switch tabs only while the tab bar has the focus, which
+        // `ui/shell.slint` handles: from a list or a page they were a surprise.
         Key::Char('+') | Key::Char('=') | Key::Char(']')
             if app.active_tab == TAB_SETTINGS && !app.backups_focused() =>
         {

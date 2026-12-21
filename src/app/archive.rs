@@ -1,7 +1,7 @@
 //! Archived findings: the ones the user chose to stop seeing.
 //!
-//! They are sorted out as findings come in (a scan, the last scan on disk,
-//! the background scan's results) into [`App::archived_issues`], so nothing
+//! They are sorted out as findings come in (a scan, the last scan on disk)
+//! into [`App::archived_issues`], so nothing
 //! that reads [`App::issues`] has to know about them: the list and its counts,
 //! Easy mode, the restart banner, a repair run and the health score leave them
 //! out by themselves. Settings lists them and brings them back.
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_and_background_scans_apply_current_archive_config_and_round_trip() {
+    fn saved_scans_apply_current_archive_config_and_round_trip() {
         // App::build sorts by current archived_findings rather than what was archived on save.
         let saved = ScanState::new(
             0,
@@ -270,22 +270,6 @@ mod tests {
         assert_eq!(ids(&app.issues), ["warn", "old"]);
         assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
         assert_eq!(app.scan.health_score, health(&app.issues));
-
-        // Background scan ingestion sorts the same way.
-        let mut bg_app = App::new();
-        bg_app.config.archived_findings.push(entry("crit"));
-        bg_app.take_in_background_scan(ScanState::new(
-            0,
-            vec![
-                finding("crit", Severity::Critical),
-                finding("warn", Severity::Warning),
-            ],
-            Vec::new(),
-            None,
-        ));
-        assert_eq!(ids(&bg_app.issues), ["warn"]);
-        assert_eq!(ids(&bg_app.scan.archived_issues), ["crit"]);
-        assert_eq!(bg_app.scan.health_score, health(&bg_app.issues));
 
         // Saved scan excludes archived findings from health_score and preserves them across reload.
         let mut app = scanned();

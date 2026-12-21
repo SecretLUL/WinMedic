@@ -23,10 +23,12 @@ fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
 }
 
 impl App {
-    /// Indices into `self.issues` that survive the active filters and search.
+    /// Indices into `self.issues` that survive the active filters and search,
+    /// the most severe first and otherwise in the order of the scan.
     pub fn filtered_issue_indices(&self) -> Vec<usize> {
         let query_lower = (!self.search_query.is_empty()).then(|| self.search_query.to_lowercase());
-        self.issues
+        let mut indices: Vec<usize> = self
+            .issues
             .iter()
             .enumerate()
             .filter(|(_idx, issue)| {
@@ -56,7 +58,24 @@ impl App {
                 true
             })
             .map(|(idx, _)| idx)
-            .collect()
+            .collect();
+        indices.sort_by_key(|&idx| match self.issues[idx].severity {
+            Severity::Critical => 0,
+            Severity::Warning => 1,
+            Severity::Info => 2,
+        });
+        indices
+    }
+
+    /// How many findings the next repair works on although the active filters
+    /// hide them from the list.
+    pub fn selected_but_hidden(&self) -> usize {
+        let shown = self.filtered_issue_indices();
+        self.issues
+            .iter()
+            .enumerate()
+            .filter(|(idx, issue)| issue.will_repair() && !shown.contains(idx))
+            .count()
     }
 
     pub fn clamp_filtered_selection(&mut self) {
@@ -343,6 +362,11 @@ mod tests {
         app.toggle_severity_filter(Severity::Critical);
         app.search_query = "DNS".to_string();
         assert!(app.filtered_issue_indices().is_empty());
+
+        // What the filter hides is still selected, and the next repair takes it.
+        let selected = app.issues.iter().filter(|i| i.will_repair()).count();
+        assert!(selected > 0);
+        assert_eq!(app.selected_but_hidden(), selected);
 
         app.clear_filters();
         assert!(!app.has_active_filters());

@@ -3,8 +3,7 @@
 //!
 //! It is asked for once in a compact consent modal on first start, and stays
 //! off until the user explicitly confirms `Continue` with the checkbox ticked.
-//! Only the window reports: `--scan`, `--auto-fix` and the background scan
-//! never do.
+//! Only the window reports: `--scan` and `--auto-fix` never do.
 
 use super::state::App;
 use crate::config::AppConfig;

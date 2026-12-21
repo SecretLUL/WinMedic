@@ -1,6 +1,5 @@
 pub mod acl;
 pub mod admin;
-pub mod background_task;
 pub mod cmd;
 pub mod cmd_mock;
 pub mod console;
@@ -12,6 +11,7 @@ pub mod event_xml;
 pub mod fs_stats;
 pub mod job;
 pub mod known_folders;
+pub mod legacy_registrations;
 pub mod pnp;
 pub mod progress;
 pub mod registry;
