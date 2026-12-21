@@ -238,7 +238,6 @@ pub fn build_state(app: &App) -> SettingsState {
         update_check_in_progress,
         update_check_note: update_check_note.into(),
         update_check_tone,
-        current_version: format!("v{}", env!("CARGO_PKG_VERSION")).into(),
         is_updating: app.is_updating,
         is_busy: app.is_busy(),
     }

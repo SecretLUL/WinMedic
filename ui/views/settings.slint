@@ -19,7 +19,6 @@ component SettingCard inherits FluentCard {
     in property <bool> update-check-in-progress: false;
     in property <string> update-check-note: "";
     in property <int> update-check-tone: 0;
-    in property <string> current-version: "";
     in property <bool> is-updating: false;
 
     callback toggle(int);
@@ -172,61 +171,48 @@ component SettingCard inherits FluentCard {
             FluentDivider {}
 
             HorizontalLayout {
-                spacing: 12px;
-                alignment: space-between;
+                spacing: 10px;
+                alignment: start;
 
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
-
-                    FluentButton {
-                        compact: true;
-                        text: root.update-check-in-progress ? "Checking..." : "Check for updates";
-                        variant: "secondary";
-                        enabled: !root.update-check-in-progress && !root.is-updating;
-                        clicked => { root.check-for-updates(); }
-                    }
-
-                    if root.update-check-note != "" : HorizontalLayout {
-                        spacing: 6px;
-                        alignment: start;
-
-                        if root.update-check-tone > 0 : VerticalLayout {
-                            alignment: center;
-
-                            Rectangle {
-                                width: 6px;
-                                height: 6px;
-                                border-radius: 3px;
-                                background: root.update-check-tone == 1
-                                    ? Theme.accent
-                                    : (root.update-check-tone == 2 ? Theme.green : Theme.amber);
-                            }
-                        }
-
-                        Text {
-                            text: root.update-check-note;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            font-weight: 600;
-                            color: root.update-check-tone == 1
-                                ? Theme.accent
-                                : (root.update-check-tone == 2
-                                    ? Theme.green
-                                    : (root.update-check-tone == 3 ? Theme.amber : Theme.muted));
-                            vertical-alignment: center;
-                            accessible-role: text;
-                            accessible-live-region: polite;
-                        }
-                    }
+                FluentButton {
+                    compact: true;
+                    text: root.update-check-in-progress ? "Checking..." : "Check for updates";
+                    variant: "secondary";
+                    enabled: !root.update-check-in-progress && !root.is-updating;
+                    clicked => { root.check-for-updates(); }
                 }
 
-                if root.current-version != "" : Text {
-                    text: "Current: " + root.current-version;
-                    font-family: Theme.mono-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    vertical-alignment: center;
+                if root.update-check-note != "" : HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    if root.update-check-tone > 0 : VerticalLayout {
+                        alignment: center;
+
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: root.update-check-tone == 1
+                                ? Theme.accent
+                                : (root.update-check-tone == 2 ? Theme.green : Theme.amber);
+                        }
+                    }
+
+                    Text {
+                        text: root.update-check-note;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-caption;
+                        font-weight: 600;
+                        color: root.update-check-tone == 1
+                            ? Theme.accent
+                            : (root.update-check-tone == 2
+                                ? Theme.green
+                                : (root.update-check-tone == 3 ? Theme.amber : Theme.muted));
+                        vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-live-region: polite;
+                    }
                 }
             }
         }
@@ -366,7 +352,7 @@ export component SettingsView inherits Rectangle {
             VerticalLayout {
                 padding: 12px;
                 spacing: 4px;
-                alignment: space-between;
+                alignment: start;
 
                 VerticalLayout {
                     spacing: 4px;
@@ -454,22 +440,6 @@ export component SettingsView inherits Rectangle {
                         }
                     }
                 }
-
-                // Quiet keyboard navigation hint at bottom of rail
-                VerticalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    padding-bottom: 4px;
-                    spacing: 2px;
-
-                    Text {
-                        text: "PgUp / PgDn switches pages";
-                        font-family: Theme.font-family;
-                        font-size: 11px;
-                        color: Theme.muted;
-                        wrap: word-wrap;
-                    }
-                }
             }
         }
 
@@ -545,6 +515,7 @@ export component SettingsView inherits Rectangle {
 
                         FluentSegmentedControl {
                             options: ["System", "Light", "Dark"];
+                            icons: ["monitor", "sun", "moon"];
                             selected-index: root.state.theme-index;
                             y: (parent.height - self.height) / 2;
                             selected(idx) => { root.set-theme(idx); }
@@ -558,7 +529,6 @@ export component SettingsView inherits Rectangle {
                     update-check-in-progress: root.state.update-check-in-progress;
                     update-check-note: root.state.update-check-note;
                     update-check-tone: root.state.update-check-tone;
-                    current-version: root.state.current-version;
                     is-updating: root.state.is-updating;
                     toggle(id) => { root.toggle-setting(id); }
                     edit(id) => { root.edit-setting(id); }
