@@ -206,7 +206,7 @@ line.
     crash archives, D3D shader & certificate caches, your Recycle Bin (this
     account's, on the fixed drives), system temp.
   - Superseded third-party OEM driver packages in `DriverStore\FileRepository` (`pnputil /enum-drivers` cross-checked against active bindings in `Win32_PnPSignedDriver`, reported only when reclaimable size is at least 100 MiB): flags strictly older numeric versions sharing the exact same Provider, Class GUID, Original INF, and optional Extension ID as an actively bound `oemXX.inf`, never touching bound packages or packages for unplugged devices.
-  - Expired `<SystemDrive>\Windows.old` folders strictly older than Windows' 10-day rollback window and at least 500 MiB in size (symlinks and junctions are refused and noted as unchecked).
+  - Expired `<SystemDrive>\Windows.old` folders strictly older than 60 days, the longest rollback window Windows can be set to (10 is the default), and at least 500 MiB in size (symlinks and junctions are refused and noted as unchecked).
   - To avoid repeating the multi-minute `DISM /AnalyzeComponentStore` run on
     consecutive scans, WinMedic keeps a short-term cache (up to 24 hours) in
     `%APPDATA%\WinMedic` keyed to the Component Based Servicing registry
