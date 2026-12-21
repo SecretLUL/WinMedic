@@ -82,6 +82,26 @@ export global Theme {
     out property <color> success-border: dark-mode ? #2f6140 : #9fd89c;
     out property <color> scrim: dark-mode ? #000000aa : #00000078;
 
+    // Gradient surfaces & icon badges for the top Update banner and bottom-right toasts
+    out property <color> banner-info-start: dark-mode ? #163744 : #d7f0f4;
+    out property <color> banner-info-mid: dark-mode ? #1d2b33 : #edf7f9;
+    out property <color> banner-info-end: dark-mode ? #23282c : #ffffff;
+    out property <color> banner-caution-start: dark-mode ? #3b2f16 : #ffefc0;
+    out property <color> banner-caution-mid: dark-mode ? #2c271d : #fff8e2;
+    out property <color> banner-caution-end: dark-mode ? #23282c : #ffffff;
+    out property <color> banner-subtle-start: dark-mode ? #2b3136 : #eef3f6;
+    out property <color> banner-subtle-mid: dark-mode ? #24292d : #f8fafb;
+    out property <color> banner-subtle-end: dark-mode ? #22272b : #ffffff;
+    out property <color> icon-info-bg: dark-mode ? #1b3d4a : #cfeef3;
+    out property <color> icon-caution-bg: dark-mode ? #453518 : #fce8b2;
+    out property <color> icon-subtle-bg: dark-mode ? #31383e : #e3eaee;
+
+    // Multi-layer soft elevation shadow for floating bottom-right toasts
+    // (deterministic in Slint's pure-CPU software renderer).
+    out property <color> toast-shadow-outer: dark-mode ? #00000024 : #0b14170c;
+    out property <color> toast-shadow-mid: dark-mode ? #0000003a : #0b141716;
+    out property <color> toast-shadow-inner: dark-mode ? #00000058 : #0b141722;
+
     // Curated Aurora/RGB border stops for the "Copy for AI" button (ordered
     // petrol/teal -> cyan -> violet -> magenta to avoid muted sRGB midpoints).
     out property <color> ai-aurora-1: dark-mode ? #14b8a6 : #0b7285;
