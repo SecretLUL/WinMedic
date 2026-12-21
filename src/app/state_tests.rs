@@ -239,7 +239,8 @@ async fn opening_settings_is_inert() {
 /// highest rights stays until the window takes it out.
 #[tokio::test]
 async fn opening_the_window_removes_what_an_earlier_version_registered() {
-    let outcomes: [(fn() -> Result<bool, String>, bool); 3] = [
+    type CleanUp = fn() -> Result<bool, String>;
+    let outcomes: [(CleanUp, bool); 3] = [
         (|| Ok(false), false),
         (|| Ok(true), true),
         (|| Err("access denied".to_string()), true),
