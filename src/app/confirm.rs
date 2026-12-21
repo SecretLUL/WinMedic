@@ -83,14 +83,12 @@ pub struct SystemActions {
     /// Whether settings may be written back to `%ProgramData%\WinMedic`.
     ///
     /// Off by default for the same reason: a test that changes a setting must
-    /// not rewrite the developer's own configuration — least of all the helper
-    /// switch the real app acts on.
+    /// not rewrite the developer's own configuration.
     pub persist_config: bool,
-    /// Synchronize the WinMedicHelper scheduled background task.
-    pub sync_helper_task: fn(bool, u32) -> Result<(), String>,
-    /// Repair the task when its setting is on, and remove the Run entry of
-    /// the "Start with Windows" setting older versions had.
-    pub reconcile_background: fn(&AppConfig, &std::path::Path) -> Result<(), String>,
+    /// Remove the scheduled task and the Run entry earlier versions left in
+    /// Windows, and say whether there was a task
+    /// ([`crate::utils::legacy_registrations`]).
+    pub clean_up_legacy_registrations: fn() -> Result<bool, String>,
     /// Note that WinMedic is to be removed from this PC. The window then
     /// closes, and `main` does the removing once it has
     /// ([`crate::utils::self_remove`]). Inert by default: a test that
@@ -260,8 +258,7 @@ impl SystemActions {
             restart_system: real_restart_system,
             persist_scan_state: true,
             persist_config: true,
-            sync_helper_task: crate::utils::background_task::sync_helper_task,
-            reconcile_background: crate::utils::background_task::reconcile,
+            clean_up_legacy_registrations: crate::utils::legacy_registrations::clean_up,
             request_removal: crate::utils::self_remove::request,
             send_usage_data: crate::utils::usage_data::send_in_background,
             copy_to_clipboard_fn: write_win32_clipboard,
@@ -284,8 +281,7 @@ impl SystemActions {
             restart_system: || Ok(()),
             persist_scan_state: false,
             persist_config: false,
-            sync_helper_task: |_, _| Ok(()),
-            reconcile_background: |_, _| Ok(()),
+            clean_up_legacy_registrations: || Ok(false),
             request_removal: || {},
             send_usage_data: |_, _| {},
             copy_to_clipboard_fn: |_| Ok(()),
@@ -488,7 +484,6 @@ impl ConfirmRequest {
             "WinMedic closes and deletes itself, with everything it keeps on this PC:".to_string(),
             String::new(),
             format!("  • the program: {}", shown(resolved)),
-            "  • the background scan task".to_string(),
         ];
         if config_dir == backup_root {
             body.push(format!(

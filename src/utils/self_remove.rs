@@ -7,10 +7,11 @@
 //! 1. The click only notes the wish ([`request`]) and closes the window, so
 //!    the window ends the way it always does: it persists its geometry, and
 //!    services a cancelled repair left stopped are started again.
-//! 2. `main` then calls [`remove_this_installation`]. It deletes the
-//!    background scan task, the two folders WinMedic keeps and its registry
-//!    key, in this process: with Rust's own `remove_dir_all`, which does not
-//!    follow a link out of the folder, and with an error it can show.
+//! 2. `main` then calls [`remove_this_installation`]. It deletes the two
+//!    folders WinMedic keeps, its registry key, and the scheduled task an
+//!    earlier version may have left, in this process: with Rust's own
+//!    `remove_dir_all`, which does not follow a link out of the folder, and
+//!    with an error it can show.
 //! 3. A running program cannot delete its own file. So the last step is
 //!    handed to a hidden PowerShell ([`Removal::cleanup_script`]) that waits
 //!    for this process to end and then deletes winmedic.exe. For a WinGet
@@ -22,8 +23,8 @@
 use crate::config::AppConfig;
 use crate::safety::reg_backup;
 use crate::utils::acl;
-use crate::utils::background_task;
 use crate::utils::cmd::{powershell_module_path, ps_single_quoted, system_dir, system_program};
+use crate::utils::legacy_registrations;
 use crate::utils::self_update::update_leftovers;
 
 use std::fmt::Write as _;
@@ -98,8 +99,7 @@ pub struct Removal {
     /// and the `%APPDATA%\WinMedic` a version before 1.1 left behind.
     pub folders: Vec<PathBuf>,
     /// The folder winmedic.exe is in, when it is one made for it, such as
-    /// the `C:\Program Files\WinMedic` the background scan asks for, or
-    /// the package folder Chocolatey made. It goes once it is empty;
+    /// `C:\Program Files\WinMedic`, or the package folder Chocolatey made. It goes once it is empty;
     /// anything else in it keeps it.
     pub program_folders: Vec<PathBuf>,
     pub winget: Option<WingetInstall>,
@@ -661,10 +661,10 @@ fn duplicate_handles_into_child(
 /// removal that stopped halfway can be started again from the window.
 pub fn remove_this_installation() -> Result<(), String> {
     let removal = Removal::of_this_pc()?;
-    // A background scan in flight holds winmedic.exe open.
-    background_task::end_running_helper();
-    background_task::sync_helper_task(false, 0)?;
-    background_task::remove_legacy_autostart()?;
+    // The background scan of an earlier version holds winmedic.exe open while
+    // it runs.
+    legacy_registrations::end_running_helper();
+    legacy_registrations::clean_up()?;
     removal.delete_folders()?;
     reg_backup::delete_machine_anchors()
         .map_err(|e| format!(r"could not delete HKLM\{}: {e}", reg_backup::MACHINE_KEY))?;

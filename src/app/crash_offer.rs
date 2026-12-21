@@ -1,7 +1,7 @@
 //! Offering WinMedic's own last crash, and sending the report (#236).
 //!
-//! Only the window offers; `--scan`, `--auto-fix` and the helper only leave
-//! their crash logs behind. Each crash is offered once, at the next start of
+//! Only the window offers; `--scan` and `--auto-fix` only leave their crash
+//! logs behind. Each crash is offered once, at the next start of
 //! the window, in a banner that takes no keys.
 
 use super::BackgroundEvent;

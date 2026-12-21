@@ -3,8 +3,7 @@
 //! Taking ownership of `C:\`, `C:\Program Files`, or `C:\Windows` — or granting
 //! `Users` / `Authenticated Users` Full Control there — creates a local
 //! privilege escalation risk, breaks Windows Update and Store apps, and causes
-//! WinMedic's own elevated auto-relaunch and background task security checks to
-//! refuse to run.
+//! WinMedic's own elevated auto-relaunch after an update to refuse to run.
 //!
 //! Detection reads each folder's security descriptor directly via Win32 SIDs
 //! and access masks ([`crate::utils::acl`]) without spawning subprocesses or

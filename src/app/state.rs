@@ -185,11 +185,6 @@ pub struct ScanSession {
     /// Inert-by-default persistence seam for `last_scan_snapshot.json`; wired
     /// to [`ScanSnapshotStore::real`] only in [`App::enable_real_system_actions`].
     pub snapshot_store: ScanSnapshotStore,
-    /// Cached `(modified, len)` of `last_scan.json` so background polling does
-    /// not re-read/parse unchanged JSON on every tick.
-    pub(super) external_file_stamp: Option<(std::time::SystemTime, u64)>,
-    /// True while an async `last_scan.json` check is already in flight.
-    pub(super) external_poll_in_flight: bool,
     pub event_rx: Option<Receiver<ScanEvent>>,
 }
 
@@ -341,15 +336,6 @@ pub struct UiOverlays {
     pub deferred_crash_check: bool,
 }
 
-/// Serializes background `schtasks.exe` syncs for `WinMedicHelper` so rapid
-/// toggles never race each other or let a stale failure revert `config.helper_enabled`.
-#[derive(Default)]
-pub(super) struct HelperSyncState {
-    pub(super) seq: u64,
-    pub(super) in_flight: bool,
-    pub(super) pending: Option<(crate::config::SettingId, bool, u32, String)>,
-}
-
 pub struct App {
     pub active_tab: usize,
     pub config: AppConfig,
@@ -401,7 +387,6 @@ pub struct App {
 
     /// Cancels whichever scan or repair run is currently active.
     pub(super) cancel_token: Option<CancellationToken>,
-    pub(super) helper_sync: HelperSyncState,
     pub(crate) bg_tx: UnboundedSender<BackgroundEvent>,
     pub(super) bg_rx: UnboundedReceiver<BackgroundEvent>,
 }
@@ -564,8 +549,6 @@ impl App {
                 health_score: saved_health,
                 last_diff: None,
                 snapshot_store: ScanSnapshotStore::inert(),
-                external_file_stamp: None,
-                external_poll_in_flight: false,
                 event_rx: None,
             },
             repair: RepairSession {
@@ -620,7 +603,6 @@ impl App {
             quit_when_repairs_end: false,
             settings_changed_while_busy: false,
             cancel_token: None,
-            helper_sync: HelperSyncState::default(),
             bg_tx,
             bg_rx,
         };
@@ -725,41 +707,39 @@ impl App {
         });
     }
 
-    /// Repair the scheduled task and the Run entry for the settings that are on.
+    /// Take out what an earlier version registered with Windows: the background
+    /// scan task, and the Run entry of "Start with Windows".
     ///
     /// Like [`App::start_update_check`], not part of [`App::new`]: the desktop
-    /// front end calls it once, after handing the app the real machine.
-    pub fn reconcile_background_integration(&mut self) {
-        let Ok(exe) = std::env::current_exe() else {
+    /// front end calls it once, after handing the app the real machine. Off the
+    /// UI thread, because asking Task Scheduler starts a program.
+    pub fn clean_up_legacy_registrations(&mut self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let reconcile = self.system_actions.reconcile_background;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let config = self.config.clone();
-            let tx = self.bg_tx.clone();
-            handle.spawn(async move {
-                let blocking = tokio::task::spawn_blocking(move || reconcile(&config, &exe));
-                let result = match tokio::time::timeout(Duration::from_secs(30), blocking).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(_)) => Err("background task reconciliation stopped unexpectedly".into()),
-                    Err(_) => Err("background task reconciliation timed out".into()),
-                };
-                let _ = tx.send(BackgroundEvent::BackgroundReconciled(result));
-            });
-            return;
-        }
-        let result = reconcile(&self.config, &exe);
-        self.finish_background_reconcile(result);
+        let clean_up = self.system_actions.clean_up_legacy_registrations;
+        let tx = self.bg_tx.clone();
+        handle.spawn_blocking(move || {
+            let _ = tx.send(BackgroundEvent::LegacyRegistrationsRemoved(clean_up()));
+        });
     }
 
-    pub(super) fn finish_background_reconcile(&mut self, result: Result<(), String>) {
-        if let Err(e) = result {
-            let problem = format!("The background scan could not be repaired: {e}");
-            self.status_message = Some(match self.status_message.take() {
-                Some(existing) if existing != "Ready" => format!("{existing} {problem}"),
-                _ => problem,
-            });
-        }
+    /// Say what [`Self::clean_up_legacy_registrations`] did, if there was
+    /// anything to do.
+    pub(super) fn finish_legacy_clean_up(&mut self, result: Result<bool, String>) {
+        let news = match result {
+            Ok(false) => return,
+            Ok(true) => "Removed the background scan of an earlier version. \
+                         WinMedic now runs only while its window is open."
+                .to_string(),
+            Err(e) => {
+                format!("The background scan of an earlier version could not be removed: {e}")
+            }
+        };
+        self.status_message = Some(match self.status_message.take() {
+            Some(existing) if existing != "Ready" => format!("{existing} {news}"),
+            _ => news,
+        });
     }
 
     /// How many repairs wait for a restart to finish. Windows' own pending
@@ -1104,10 +1084,8 @@ impl App {
     /// What [`Self::save_scan_state`] writes: the findings shown and the
     /// archived ones.
     pub(super) fn scan_to_save(&self) -> Option<ScanState> {
-        // Stamped with the scan's time, not the save's. A tick in triage is not
-        // a new scan, and [`Self::poll_external_scan_updates`] tells a scan from
-        // another process apart by exactly this timestamp. Nothing scanned,
-        // nothing to save — and nothing to overwrite a helper's results with.
+        // Stamped with the scan's time, not the save's: a tick in triage is not
+        // a new scan. Nothing scanned, nothing to save.
         let timestamp = self.scan.last_timestamp.clone()?;
         let mut state = ScanState::new(
             self.scan.health_score,
@@ -1119,90 +1097,6 @@ impl App {
         .with_not_checked(self.scan.not_checked.clone());
         state.timestamp = timestamp;
         Some(state)
-    }
-
-    /// Check if an external background scan (e.g. from WinMedicHelper) saved newer results.
-    ///
-    /// Gated on the background helper being enabled, offloaded off the UI thread
-    /// via `spawn_blocking`, and skipped while busy or while a confirmation
-    /// dialog is open so findings are never mutated underneath the user.
-    pub fn poll_external_scan_updates(&mut self) {
-        if !self.config.helper_enabled
-            || self.is_busy()
-            || self.pending_confirm.is_some()
-            || !self.system_actions.persist_scan_state
-            || self.scan.external_poll_in_flight
-        {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        self.scan.external_poll_in_flight = true;
-        let prev_stamp = self.scan.external_file_stamp;
-        let tx = self.bg_tx.clone();
-        handle.spawn_blocking(move || {
-            let guard_tx = tx.clone();
-            let guard = DropGuard::new(move || {
-                let _ = guard_tx.send(BackgroundEvent::ExternalScanChecked {
-                    stamp: prev_stamp,
-                    state: None,
-                });
-            });
-            let path = ScanState::file_path();
-            let stamp = std::fs::metadata(&path)
-                .ok()
-                .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
-            let state = if stamp.is_some() && stamp != prev_stamp {
-                ScanState::load_from(&path)
-            } else {
-                None
-            };
-            let _ = tx.send(BackgroundEvent::ExternalScanChecked { stamp, state });
-            guard.disarm();
-        });
-    }
-
-    /// Show the results a background scan saved, the archived ones sorted
-    /// out.
-    pub(super) fn take_in_background_scan(&mut self, mut saved: ScanState) {
-        let mut all = std::mem::take(&mut saved.issues);
-        all.append(&mut saved.archived_issues);
-        // No reboot can have happened in between — it would have ended this
-        // process — so a pending restart is still pending.
-        let known: Vec<Issue> = self
-            .issues
-            .iter()
-            .chain(&self.scan.archived_issues)
-            .cloned()
-            .collect();
-        carry_over(&mut all, &known);
-        keep_waiting(&mut all, &known);
-        let (shown, archived) = split_archived(all, &self.config.archived_findings);
-
-        let (module_progress_list, default_statuses) = Self::module_lists(&self.engine);
-        self.module_statuses =
-            Self::reconcile_module_statuses(&default_statuses, &saved.module_statuses);
-        self.scan.module_progress_list = module_progress_list;
-        self.scan.not_checked = std::mem::take(&mut saved.not_checked);
-        self.scan.health_score = DiagnosticEngine::calculate_health_score(&shown);
-        self.scan.last_diff = None;
-        self.repair.last_repair = None;
-        self.repair.last_simulation = None;
-        self.issues = shown;
-        self.scan.archived_issues = archived;
-        self.recount_module_statuses();
-        self.scan.duration = saved.scan_duration_secs.map(Duration::from_secs);
-        self.clamp_filtered_selection();
-
-        let message = format!(
-            "Loaded background scan from {} (health: {}/100).",
-            saved.timestamp, self.scan.health_score
-        );
-        self.scan.last_timestamp = Some(saved.timestamp);
-        self.clear_ai_copied_feedback();
-        self.push_scan_log(message.clone());
-        self.status_message = Some(message);
     }
 }
 
@@ -1264,19 +1158,6 @@ pub(crate) fn carry_over(fresh: &mut [Issue], known: &[Issue]) {
             issue.fix_error = known.fix_error.clone();
         }
     }
-}
-
-/// Add to `fresh` the repairs in `known` that wait for the restart and that
-/// `fresh` no longer reports. The page file, the service grouping threshold
-/// and the Winsock reset read as repaired the moment they are written, so a
-/// scan before the restart drops them; they still wait for it.
-pub(crate) fn keep_waiting(fresh: &mut Vec<Issue>, known: &[Issue]) {
-    let gone: Vec<Issue> = known
-        .iter()
-        .filter(|w| repair_waits_for_restart(w) && !fresh.iter().any(|i| i.id == w.id))
-        .cloned()
-        .collect();
-    fresh.extend(gone);
 }
 
 /// Whether restarting Windows settles `issue`: what waits for the restart,
