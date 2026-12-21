@@ -250,12 +250,18 @@ jobs:
         run: cargo build --locked
 
       # Verbose logging stamps when each module starts and finishes. The
-      # runner's settings are thrown away with it.
+      # runner's settings are thrown away with it. WinMedic only reads a data
+      # folder that belongs to Administrators and that nobody else can write
+      # to, which one made by New-Item under ProgramData is not.
       - name: Turn on verbose logging
         shell: pwsh
         run: |
-          $dir = Join-Path $env:APPDATA 'WinMedic'
+          $dir = Join-Path $env:ProgramData 'WinMedic'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          icacls $dir /setowner '*S-1-5-32-544'
+          if ($LASTEXITCODE -ne 0) { throw "icacls /setowner exited with $LASTEXITCODE" }
+          icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+          if ($LASTEXITCODE -ne 0) { throw "icacls /grant exited with $LASTEXITCODE" }
           Set-Content -Path (Join-Path $dir 'config.json') -Value '{ "verbose_logging": true }'
 
       # Each line is printed as it comes, so the log's timestamps say when:
