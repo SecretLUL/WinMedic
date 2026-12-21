@@ -17,6 +17,9 @@ pub const RECENT_ENTRIES: usize = 10;
 const FIRST_WINDOW_BYTES: u64 = 64 * 1024;
 /// Maximum number of rotated log backup files to keep.
 pub const MAX_ROTATED_FILES: usize = 5;
+/// The status of an entry written before a repair starts. The entry with its
+/// result follows; when none does, WinMedic or the PC went down during it.
+pub const STARTED: &str = "STARTED";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -24,7 +27,7 @@ pub struct AuditEntry {
     pub action_type: String, // "SCAN", "FIX", "BACKUP", "RESTORE", "DRYRUN"
     pub module_id: String,
     pub title: String,
-    pub status: String, // "SUCCESS", "FAILED", "WARNING", "INFO"
+    pub status: String, // "SUCCESS", "FAILED", "WARNING", "INFO", "STARTED"
     pub details: String,
     /// How long the action took in milliseconds, when measured. Omitted from
     /// JSON when absent so existing log consumers see the same schema.
@@ -180,6 +183,14 @@ impl AuditLogger {
         self.write_entry(action_type, module_id, title, status, details, Some(ms));
     }
 
+    /// Record that an action is about to start, so that one the PC does not
+    /// survive leaves a trace too. Returns whether the entry was written; the
+    /// inert logger has nothing to write and says yes.
+    pub fn log_started(&self, action_type: &str, module_id: &str, title: &str) -> bool {
+        self.write_entry(action_type, module_id, title, STARTED, "", None)
+    }
+
+    /// Returns whether both logs took the entry.
     fn write_entry(
         &self,
         action_type: &str,
@@ -188,15 +199,15 @@ impl AuditLogger {
         status: &str,
         details: &str,
         duration_ms: Option<u64>,
-    ) {
+    ) -> bool {
         let Some(dir) = self.log_dir.as_deref() else {
-            return;
+            return true;
         };
         // Hold the log directory open without FILE_SHARE_DELETE for the whole
         // write + rotation sequence and verify GetFinalPathNameByHandleW so no
         // unprivileged process can swap `logs` (or an ancestor) for a junction.
         let Some((_pinned_dir, canonical_dir)) = open_pinned_log_dir(dir, true) else {
-            return;
+            return false;
         };
         Self::migrate_legacy_json_pinned(&canonical_dir);
 
@@ -228,17 +239,18 @@ impl AuditLogger {
 
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
-        if let Ok(mut f) = open_verified_file(&canonical_dir, "audit.log", &mut opts, 0) {
-            let _ = f.write_all(line.as_bytes());
-        }
+        let text_written = open_verified_file(&canonical_dir, "audit.log", &mut opts, 0)
+            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .is_ok();
 
         // 2. Append-only JSONL log (history.jsonl)
         self.rotate_if_needed(&canonical_dir, "history", "jsonl");
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
-        if let Ok(mut f) = open_verified_file(&canonical_dir, "history.jsonl", &mut opts, 0) {
-            append_entry(&mut f, &entry);
-        }
+        let entry_written = open_verified_file(&canonical_dir, "history.jsonl", &mut opts, 0)
+            .and_then(|mut f| append_entry(&mut f, &entry))
+            .is_ok();
+        text_written && entry_written
     }
 
     /// The end of the history, oldest first: at least the last
@@ -249,7 +261,8 @@ impl AuditLogger {
     /// opened: the whole file, up to 5 MB, parsed on the UI thread and every
     /// entry kept, to show ten (#281).
     pub fn recent_history(&self) -> Vec<AuditEntry> {
-        self.history_end(|entries| entries.len() >= RECENT_ENTRIES)
+        // At most every second entry is a start that is left out.
+        without_finished_starts(self.history_end(|entries| entries.len() >= 2 * RECENT_ENTRIES))
     }
 
     /// The end of the history that reaches back to `since` (`%Y-%m-%d
@@ -276,7 +289,7 @@ impl AuditLogger {
             .first()
             .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since));
         if reached_before {
-            return active;
+            return without_finished_starts(active);
         }
 
         let mut combined = Vec::new();
@@ -292,7 +305,7 @@ impl AuditLogger {
             }
         }
         combined.extend(active);
-        combined
+        without_finished_starts(combined)
     }
 
     /// The entries at the end of the active file, oldest first: read from a
@@ -398,7 +411,7 @@ impl AuditLogger {
             opts.create(true).append(true);
             if let Ok(mut f) = open_verified_file(canonical_dir, "history.jsonl", &mut opts, 0) {
                 for entry in &legacy_entries {
-                    append_entry(&mut f, entry);
+                    let _ = append_entry(&mut f, entry);
                 }
             }
         }
@@ -608,11 +621,35 @@ fn entries_from(mut reader: impl BufRead, needle: Option<&str>, entries: &mut Ve
 /// Append `entry` and its line break with one write. As two writes, another
 /// writer's entry could land in between: both on one line, an empty line
 /// after them.
-fn append_entry(file: &mut File, entry: &AuditEntry) {
-    if let Ok(mut line) = serde_json::to_string(entry) {
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+fn append_entry(file: &mut File, entry: &AuditEntry) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    file.write_all(line.as_bytes())
+}
+
+/// `entries` (oldest first) without the [`STARTED`] ones whose result
+/// follows: a finished repair is one line, and a start that is left is a
+/// repair that never got to its end.
+pub fn without_finished_starts(entries: Vec<AuditEntry>) -> Vec<AuditEntry> {
+    let mut results = std::collections::HashSet::new();
+    let keep: Vec<bool> = entries
+        .iter()
+        .rev()
+        .map(|entry| {
+            let action = (&entry.action_type, &entry.module_id, &entry.title);
+            if entry.status == STARTED {
+                !results.remove(&action)
+            } else {
+                results.insert(action);
+                true
+            }
+        })
+        .collect();
+    entries
+        .into_iter()
+        .zip(keep.into_iter().rev())
+        .filter_map(|(entry, keep)| keep.then_some(entry))
+        .collect()
 }
 
 /// Human-readable duration for `audit.log` lines (`450ms`, `12s`, `4m 12s`).
@@ -739,7 +776,8 @@ mod tests {
                     details: "ä".repeat(450),
                     duration_ms: None,
                 },
-            );
+            )
+            .unwrap();
         }
         let logger = AuditLogger::with_dir_and_size(temp_dir.clone(), MAX_LOG_FILE_BYTES);
         (temp_dir, logger)
@@ -1116,12 +1154,12 @@ mod tests {
         };
         {
             let mut old = File::create(temp_dir.join("history.1.jsonl")).unwrap();
-            append_entry(&mut old, &make("2026-11-13 09:59:00", "Before run"));
-            append_entry(&mut old, &make("2026-11-13 10:00:05", "Early in run"));
+            append_entry(&mut old, &make("2026-11-13 09:59:00", "Before run")).unwrap();
+            append_entry(&mut old, &make("2026-11-13 10:00:05", "Early in run")).unwrap();
         }
         {
             let mut active = File::create(temp_dir.join("history.jsonl")).unwrap();
-            append_entry(&mut active, &make("2026-11-13 10:01:00", "After rotation"));
+            append_entry(&mut active, &make("2026-11-13 10:01:00", "After rotation")).unwrap();
         }
 
         let logger = AuditLogger::with_dir_and_size(temp_dir.clone(), MAX_LOG_FILE_BYTES);
@@ -1130,6 +1168,40 @@ mod tests {
         assert_eq!(titles, ["Before run", "Early in run", "After rotation"]);
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    /// A repair the PC did not survive left no trace. Its start is written
+    /// first now, and only a start without a result is shown.
+    #[test]
+    fn only_a_repair_that_never_ended_keeps_its_start() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("winmedic_audit_started_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let logger = AuditLogger::with_dir_and_size(temp_dir.clone(), MAX_LOG_FILE_BYTES);
+
+        // The first try at "A" was cut off, the second ended.
+        for (title, result) in [("A", None), ("B", Some("FAILED")), ("A", Some("SUCCESS"))] {
+            assert!(logger.log_started("FIX", "network", title));
+            if let Some(status) = result {
+                logger.log("FIX", "network", title, status, "");
+            }
+        }
+        assert_eq!(logger.get_history().len(), 5);
+        for shown in [
+            logger.recent_history(),
+            logger.history_since("2026-01-01 00:00:00"),
+        ] {
+            let shown: Vec<_> = shown.iter().map(|e| (&*e.title, &*e.status)).collect();
+            assert_eq!(shown, [("A", STARTED), ("B", "FAILED"), ("A", "SUCCESS")]);
+        }
+
+        // A file where the folder belongs: nothing can be written, and the
+        // caller hears of it.
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::write(&temp_dir, b"").unwrap();
+        assert!(!logger.log_started("FIX", "network", "A"));
+        assert!(AuditLogger::inert().log_started("FIX", "network", "A"));
+        let _ = std::fs::remove_file(temp_dir);
     }
 
     #[test]

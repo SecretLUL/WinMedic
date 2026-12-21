@@ -881,6 +881,7 @@ fn read_history_tail(path: &Path, limit: usize) -> std::io::Result<HistoryRead> 
 
         let mut entries = Vec::new();
         parse_history_entries(reader, &mut entries);
+        let mut entries = crate::safety::audit::without_finished_starts(entries);
 
         if whole_file || entries.len() >= limit || capped {
             let dropped = entries.len() > limit;
