@@ -442,12 +442,9 @@ pub fn build_state(app: &App) -> EasyState {
         }
     }
 
-    if !app.scan.is_scanning {
-        if !failed_checks.is_empty() {
-            state.failed_checks_text =
-                format!("Could not check {}.", failed_checks.join(", ")).into();
-            more = true;
-        }
+    if !app.scan.is_scanning && !failed_checks.is_empty() {
+        state.failed_checks_text = format!("Could not check {}.", failed_checks.join(", ")).into();
+        more = true;
     }
     state.show_advanced_link = more;
 
