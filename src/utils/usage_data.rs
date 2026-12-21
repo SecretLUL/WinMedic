@@ -115,6 +115,8 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
         "sys_clean_shader_certs" => "sys_clean_shader_certs",
         "sys_clean_recycle_bin" => "sys_clean_recycle_bin",
         "sys_clean_system_temp" => "sys_clean_system_temp",
+        "sys_clean_driver_store" => "sys_clean_driver_store",
+        "sys_clean_windows_old" => "sys_clean_windows_old",
         // system_integrity
         "sys_dism_corrupt" => "sys_dism_corrupt",
         "sys_dism_unrepairable" => "sys_dism_unrepairable",
@@ -139,6 +141,10 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
         "net_proxy_active" => "net_proxy_active",
         "net_winhttp_proxy_dead" => "net_winhttp_proxy_dead",
         "net_winsock_corrupt" => "net_winsock_corrupt",
+        "net_autoconfig_url" => "net_autoconfig_url",
+        "net_ncsi_probing_disabled" => "net_ncsi_probing_disabled",
+        "net_tcp_autotuning_disabled" => "net_tcp_autotuning_disabled",
+        "net_capi2_ctl_corrupt" => "net_capi2_ctl_corrupt",
         // devices
         "dev_print_queue_stuck" => "dev_print_queue_stuck",
         "dev_wu_drivers_excluded" => "dev_wu_drivers_excluded",
@@ -147,6 +153,8 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
         "storage_dirty_bit" => "storage_dirty_bit",
         "storage_temp_bloat" => "storage_temp_bloat",
         "storage_icon_cache_bloated" => "storage_icon_cache_bloated",
+        "storage_ssd_trim_disabled" => "storage_ssd_trim_disabled",
+        "storage_vss_shadowstorage_low" => "storage_vss_shadowstorage_low",
         // page_file
         "pagefile_disabled" => "pagefile_disabled",
         // tweaks
@@ -156,6 +164,30 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
         "tweak_policy_wu_blocked" => "tweak_policy_wu_blocked",
         "tweak_policy_no_auto_update" => "tweak_policy_no_auto_update",
         "tweak_policy_store_off" => "tweak_policy_store_off",
+        "tweak_policy_wu_check_hidden" => "tweak_policy_wu_check_hidden",
+        "tweak_policy_defender_off" => "tweak_policy_defender_off",
+        "tweak_policy_disable_taskmgr" => "tweak_policy_disable_taskmgr",
+        "tweak_policy_disable_regedit" => "tweak_policy_disable_regedit",
+        "tweak_policy_disable_cmd" => "tweak_policy_disable_cmd",
+        "tweak_policy_disable_root_auto_update" => "tweak_policy_disable_root_auto_update",
+        "tweak_policy_app_privacy_mic" => "tweak_policy_app_privacy_mic",
+        "tweak_policy_app_privacy_camera" => "tweak_policy_app_privacy_camera",
+        "tweak_firewall_profiles_disabled" => "tweak_firewall_profiles_disabled",
+        "tweak_firewall_block_all_outbound" => "tweak_firewall_block_all_outbound",
+        "tweak_file_assoc_exefile_open" => "tweak_file_assoc_exefile_open",
+        "tweak_file_assoc_lnk_userchoice" => "tweak_file_assoc_lnk_userchoice",
+        "tweak_winlogon_shell" => "tweak_winlogon_shell",
+        "tweak_winlogon_userinit" => "tweak_winlogon_userinit",
+        "tweak_tls12_disabled" => "tweak_tls12_disabled",
+        "tweak_uac_disabled" => "tweak_uac_disabled",
+        "tweak_pol_machine_corrupt" => "tweak_pol_machine_corrupt",
+        "tweak_pol_user_corrupt" => "tweak_pol_user_corrupt",
+        "tweak_appinit_dlls" => "tweak_appinit_dlls",
+        "tweak_msi_installer_lock" => "tweak_msi_installer_lock",
+        "tweak_system_path_env" => "tweak_system_path_env",
+        "tweak_hypervisor_launch_off" => "tweak_hypervisor_launch_off",
+        // search_index
+        "search_index_corrupt" => "search_index_corrupt",
         // clock_restart
         "clock_offset" => "clock_offset",
         "restart_overdue" => "restart_overdue",
@@ -166,6 +198,7 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
         "crash_bugcheck_history" => "crash_bugcheck_history",
         "crash_unexpected_shutdown" => "crash_unexpected_shutdown",
         "crash_what_changed" => "crash_what_changed",
+        "crash_cpu_ac_throttle_limit" => "crash_cpu_ac_throttle_limit",
         // event_log & whea_logger
         "evt_memory_test_failed" => "evt_memory_test_failed",
         "whea_cpu_cache_error" => "whea_cpu_cache_error",
@@ -178,10 +211,16 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
         id if id.starts_with("net_no_dhcp_") => "net_no_dhcp",
         id if id.starts_with("net_adapter_disabled_") => "net_adapter_disabled",
         id if id.starts_with("net_static_dns_dead_") => "net_static_dns_dead",
+        id if id.starts_with("net_nrpt_dead_") => "net_nrpt_dead",
+        id if id.starts_with("net_stale_route_") => "net_stale_route",
         id if id.starts_with("dev_no_driver_") => "dev_no_driver",
         id if id.starts_with("dev_failed_") => "dev_failed",
         id if id.starts_with("dev_cannot_start_") => "dev_cannot_start",
         id if id.starts_with("dev_opengl_") => "dev_opengl",
+        id if id.starts_with("dev_vulkan_orphan_") => "dev_vulkan_orphan",
+        id if id.starts_with("dev_vulkan_driver_") => "dev_vulkan_driver",
+        id if id.starts_with("audio_svc_stopped_") => "audio_svc_stopped",
+        id if id.starts_with("shell_folder_") => "shell_folder",
         id if id.starts_with("sched_orphaned_") => "sched_orphaned",
         id if id.starts_with("sched_failing_") => "sched_failing",
         id if id.starts_with("sched_reenable_") => "sched_reenable",
@@ -194,6 +233,9 @@ pub fn fix_kind(issue_id: &str) -> &'static str {
         id if id.starts_with("tweak_dev_") => "tweak_dev",
         id if id.starts_with("tweak_chain_") => "tweak_chain",
         id if id.starts_with("tweak_driver_off_") => "tweak_driver_off",
+        id if id.starts_with("tweak_bcd_") => "tweak_bcd",
+        id if id.starts_with("tweak_ifeo_") => "tweak_ifeo",
+        id if id.starts_with("tweak_system_acl_") => "tweak_system_acl",
         id if id.starts_with("crash_shellext_") => "crash_shellext",
         _ => "other",
     }
@@ -653,14 +695,22 @@ mod tests {
 
     #[test]
     fn fix_kind_and_failure_reason_strip_all_pc_specific_text() {
-        assert_eq!(fix_kind("sys_clean_winsxs"), "sys_clean_winsxs");
-        assert_eq!(fix_kind(r"dev_no_driver_USB\VID_046D_Bob"), "dev_no_driver");
-        assert_eq!(fix_kind("sched_failing_bobs_backup_1234"), "sched_failing");
-        assert_eq!(
-            fix_kind("reg_orphaned_hkcu_secret_app_abcd"),
-            "reg_orphaned_hkcu"
-        );
-        assert_eq!(fix_kind("C:\\Users\\Bob\\custom"), "other");
+        for (issue_id, kind) in [
+            ("sys_clean_winsxs", "sys_clean_winsxs"),
+            ("sys_clean_windows_old", "sys_clean_windows_old"),
+            (r"dev_no_driver_USB\VID_046D_Bob", "dev_no_driver"),
+            ("sched_failing_bobs_backup_1234", "sched_failing"),
+            ("reg_orphaned_hkcu_secret_app_abcd", "reg_orphaned_hkcu"),
+            ("net_nrpt_dead_corp_example_com", "net_nrpt_dead"),
+            ("net_stale_route_10_0_0_53", "net_stale_route"),
+            ("tweak_ifeo_bobs_tool_exe", "tweak_ifeo"),
+            ("audio_svc_stopped_audiosrv", "audio_svc_stopped"),
+            ("shell_folder_documents", "shell_folder"),
+            ("tweak_system_acl_program_data", "tweak_system_acl"),
+            (r"C:\Users\Bob\custom", "other"),
+        ] {
+            assert_eq!(fix_kind(issue_id), kind, "{issue_id}");
+        }
 
         assert_eq!(
             failure_reason_kind("Command 'dism.exe' timed out after 900s"),
