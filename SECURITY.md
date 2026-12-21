@@ -35,7 +35,7 @@ nothing but a request for a private contact channel — no details.
 - Reproduction steps, ideally the smallest sequence that triggers it
 - What an attacker gains — privilege escalation, arbitrary code execution as
   Administrator, destruction of data, or something else
-- The relevant excerpt from `%APPDATA%\WinMedic\logs\history.jsonl`
+- The relevant excerpt from `%ProgramData%\WinMedic\logs\history.jsonl`
 
 ## Response
 

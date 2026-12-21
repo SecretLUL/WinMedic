@@ -94,7 +94,8 @@ pub struct Removal {
     /// file reparse points in the post-exit script; all other entries must
     /// remain regular non-reparse files.
     pub link_files: Vec<PathBuf>,
-    /// `%ProgramData%\WinMedic` (settings, logs, reports, cache, tmp, backups).
+    /// `%ProgramData%\WinMedic` (settings, logs, reports, cache, tmp, backups),
+    /// and the `%APPDATA%\WinMedic` a version before 1.1 left behind.
     pub folders: Vec<PathBuf>,
     /// The folder winmedic.exe is in, when it is one made for it, such as
     /// the `C:\Program Files\WinMedic` the background scan asks for, or
@@ -123,6 +124,7 @@ impl Removal {
             reg_backup::default_backup_dir()
                 .parent()
                 .map(Path::to_path_buf),
+            crate::utils::known_folders::legacy_app_data_dir(),
         ];
         Self::of(
             &exe,
@@ -1181,7 +1183,7 @@ mod tests {
         assert!(exe.exists());
     }
 
-    /// `%APPDATA%\WinMedic` can be written by any program of the user. A
+    /// The old `%APPDATA%\WinMedic` can be written by any program of the user. A
     /// junction put there must go as a junction, not take its target along.
     #[cfg(windows)]
     #[test]

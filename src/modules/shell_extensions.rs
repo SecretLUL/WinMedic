@@ -28,6 +28,10 @@ const MIN_CRASHES: usize = 2;
 /// CLSID.
 pub const BLOCKED_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
+
+/// How the data of every value [`BLOCKED_KEY`] got from WinMedic starts. A
+/// rollback tells WinMedic's own blocks from other programs' by it.
+pub const BLOCKED_BY_WINMEDIC: &str = "Blocked by WinMedic: ";
 /// Where extensions are registered, for every user and for this one.
 const CLSID_KEYS: [&str; 2] = [
     r"HKLM\SOFTWARE\Classes\CLSID",
@@ -711,7 +715,7 @@ pub async fn block(
                     "/t",
                     "REG_SZ",
                     "/d",
-                    &format!("Blocked by WinMedic: {dll}"),
+                    &format!("{BLOCKED_BY_WINMEDIC}{dll}"),
                     "/f",
                 ],
                 Duration::from_secs(10),

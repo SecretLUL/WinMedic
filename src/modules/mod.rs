@@ -523,7 +523,7 @@ fn all_modules(
 /// Create every diagnostic module, configured from the user's settings using the default OS runner.
 ///
 /// Only here, with the machine's own DISM, does the cleaner remember what its
-/// last component store cleanup left, in `%APPDATA%\WinMedic`; built around
+/// last component store cleanup left, in `%ProgramData%\WinMedic`; built around
 /// any other runner it remembers nothing. And only here do the scheduled
 /// tasks read the real audit log, for the tasks WinMedic itself switched off:
 /// a read, never a write.

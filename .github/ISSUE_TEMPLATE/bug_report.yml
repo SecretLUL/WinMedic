@@ -70,7 +70,7 @@ body:
     attributes:
       label: Audit log excerpt
       description: |
-        The relevant lines from `%APPDATA%\WinMedic\logs\history.jsonl` — the
+        The relevant lines from `%ProgramData%\WinMedic\logs\history.jsonl` — the
         entries around the failure. This records every scan, fix and rollback
         and is the single most useful thing you can attach.
 

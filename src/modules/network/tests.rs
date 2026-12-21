@@ -1431,6 +1431,7 @@ async fn static_dns_repair_outcomes() {
     enum Outcome {
         OkBackedUp,
         BackupAborted,
+        Ipv6BackupAborted,
         ReadbackStays,
         AlreadyResolvesNoOp,
         StaticIpRefused,
@@ -1440,6 +1441,7 @@ async fn static_dns_repair_outcomes() {
     for (name, outcome) in [
         ("ok", Outcome::OkBackedUp),
         ("backup_fail", Outcome::BackupAborted),
+        ("ipv6_backup_fail", Outcome::Ipv6BackupAborted),
         ("readback_stays", Outcome::ReadbackStays),
         ("already_resolves", Outcome::AlreadyResolvesNoOp),
         ("static_ip_refused", Outcome::StaticIpRefused),
@@ -1482,6 +1484,21 @@ async fn static_dns_repair_outcomes() {
             ),
         };
 
+        if matches!(outcome, Outcome::Ipv6BackupAborted) {
+            // The interface has IPv6 servers of its own; only their export fails.
+            mock.on_command(|program, args| {
+                let key = args.get(1).filter(|key| key.contains(r"\Tcpip6\"))?;
+                match (program, args[0]) {
+                    ("reg.exe", "query") => Some(Ok(CmdOutput::ok(format!(
+                        "{}\r\n    NameServer    REG_SZ    2001:db8::53\r\n\r\n",
+                        key.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1)
+                    )))),
+                    ("reg.exe", "export") => Some(Ok(CmdOutput::with_output(1, "", "FEHLER"))),
+                    _ => None,
+                }
+            });
+        }
+
         let res = NetworkModule::with_runner(Arc::new(mock.clone()))
             .with_backup_dir(backups.path().to_path_buf())
             .fix(&issue_id, None)
@@ -1500,6 +1517,9 @@ async fn static_dns_repair_outcomes() {
             Outcome::BackupAborted => {
                 assert!(res.is_err() && export_pos.is_some() && reset_pos.is_none());
                 assert_eq!(backup_count(&backups), 0);
+            }
+            Outcome::Ipv6BackupAborted => {
+                assert!(res.is_err() && export_pos.is_some() && reset_pos.is_none());
             }
             Outcome::ReadbackStays => {
                 assert!(res.is_err() && export_pos.unwrap() < reset_pos.unwrap());

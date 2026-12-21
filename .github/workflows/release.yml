@@ -150,6 +150,9 @@ jobs:
           # The bump commit has to sit on top of real history, and a shallow
           # clone cannot push a branch update.
           fetch-depth: 0
+          # The build runs the build scripts of every dependency, and they
+          # could read a token left in .git/config. Only the tag push gets it.
+          persist-credentials: false
 
       # Nothing else stops a release from a commit whose CI failed or never
       # finished: branch protection guards merges, not this workflow. Checked
@@ -374,7 +377,7 @@ jobs:
 
       # --locked forbids Cargo from silently resolving different dependency
       # versions than the ones committed in Cargo.lock, so the published binary
-      # is reproducible from the tagged tree.
+      # is built from exactly the dependencies the tagged tree names.
       - name: Build Optimized Release Binary
         run: cargo build --locked --release
 
@@ -446,7 +449,8 @@ jobs:
         shell: pwsh
         env:
           TAG: ${{ steps.v.outputs.tag }}
-        run: git push origin "refs/tags/$env:TAG"
+          GH_TOKEN: ${{ github.token }}
+        run: git push "https://x-access-token:$($env:GH_TOKEN)@github.com/$($env:GITHUB_REPOSITORY).git" "refs/tags/$($env:TAG)"
 
   # Runs on Ubuntu once the Windows build has finished (and after `notes`, which
   # runs in parallel with the build and usually finishes first). A failure in
@@ -459,6 +463,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      # To sign and store the build provenance attestation.
+      id-token: write
+      attestations: write
     # Read by the `winget` job below (and by `prune`, `virustotal` and `chocolatey`),
     # which needs to know both which version
     # shipped and whether it actually reached the releases page.
@@ -516,6 +523,18 @@ jobs:
             "generate=true"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "name=$env:TAG"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
+
+      # Lets anyone check with `gh attestation verify` that the binary came out
+      # of this workflow. The checksum cannot show that: whoever could replace
+      # the binary on the releases page could replace its checksum too. The tag
+      # is pushed by now, so a failure here must not keep the release from
+      # being published; it stays visible as a warning on the run.
+      - name: Attest where the binary was built
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release-assets/winmedic-*.exe
 
       - name: Upload Binary to Release Assets
         # A rehearsal is the only reason not to publish; the tag-driven paths

@@ -188,7 +188,7 @@ impl ScanState {
     /// The window and the WinMedicHelper task both write this file, and the
     /// window re-reads it every second. Using `write_atomic_no_follow` avoids
     /// partial reads and prevents an unprivileged NTFS junction in
-    /// `%APPDATA%\WinMedic` (or a predictable temp path) from redirecting an
+    /// `%ProgramData%\WinMedic` (or a predictable temp path) from redirecting an
     /// elevated write.
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)

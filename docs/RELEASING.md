@@ -39,7 +39,7 @@ Preview locally: `./scripts/release-notes.ps1 -Tag v0.19.1 -ShowRequest` (no API
 ## VirusTotal & crash logs
 
 - **VirusTotal (`virustotal.yml`):** Called after publish (also supports manual `workflow_dispatch` with a release tag) and fails if any engine flags the unsigned `.exe`. Report false positives to [Microsoft WDSI](https://www.microsoft.com/en-us/wdsi/filesubmission) (*Software developer → Incorrectly detected*) and [VirusTotal's vendor list](https://docs.virustotal.com/docs/false-positive-contacts). Manual local scan: `./scripts/virustotal-scan.ps1 <file>`.
-- **Crash logs:** Panics write `%APPDATA%\WinMedic\logs\crash-*.log` (last 5 kept) with offsets. Download the exact run's PDB (`gh run download <run-id> -n winmedic-<tag>-pdb`) and symbolicate with the matching `.exe`:
+- **Crash logs:** Panics write `%ProgramData%\WinMedic\logs\crash-*.log` (last 5 kept) with offsets. Download the exact run's PDB (`gh run download <run-id> -n winmedic-<tag>-pdb`) and symbolicate with the matching `.exe`:
 
 ```powershell
 ./scripts/resolve-crash-log.ps1 crash-20261012-224107-1234-1.log -Exe winmedic-v0.12.0.exe -Pdb winmedic.pdb

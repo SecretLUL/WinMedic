@@ -2,16 +2,17 @@
 //!
 //! After a Windows feature update or in-place upgrade, Windows moves the
 //! previous OS installation into `<SystemDrive>\Windows.old` so the user can
-//! roll back within Windows' 10-day recovery window. Sometimes Windows fails
-//! to remove the folder automatically after that window expires, leaving tens
-//! of gigabytes behind.
+//! roll back within Windows' recovery window: 10 days, or up to 60 where
+//! `DISM /Set-OSUninstallWindow` set it. Sometimes Windows fails to remove
+//! the folder automatically after that window expires, leaving tens of
+//! gigabytes behind.
 //!
 //! Safety invariants enforced here:
 //! - Path is derived exclusively from an injectable seam (`CleanerPaths::sys_root`
 //!   or explicit [`WindowsOldConfig`]); an empty/inert `sys_root` never touches
 //!   `C:\Windows.old`.
-//! - Only flags `Windows.old` when its age is **strictly greater than 10 days**
-//!   (past Windows' rollback window; future or unreadable timestamps fail safe)
+//! - Only flags `Windows.old` when its age is **strictly greater than 60 days**
+//!   (past the longest rollback window; future or unreadable timestamps fail safe)
 //!   AND its size meets or exceeds [`WINDOWS_OLD_MIN_BYTES`] (500 MiB).
 //! - Finding is `RiskScore::High` (starts unticked), `RepairPhase::StorageAndCleanup`,
 //!   `deletes_files = true`, and clearly warns that rolling back to the previous
@@ -39,8 +40,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 /// Finding ID for an expired `<SystemDrive>\Windows.old` directory.
 pub const ISSUE_ID: &str = "sys_clean_windows_old";
 
-/// Windows' rollback window ("Go back" in Recovery settings) in days.
-pub const WINDOWS_OLD_MIN_AGE_DAYS: u64 = 10;
+/// The longest rollback window ("Go back" in Recovery settings) Windows can be
+/// set to, in days. The default is 10, but `DISM /Set-OSUninstallWindow` takes
+/// up to 60, and a folder still inside its window must not be offered for
+/// deletion.
+pub const WINDOWS_OLD_MIN_AGE_DAYS: u64 = 60;
 
 /// Strict minimum age before `Windows.old` may be flagged or removed.
 pub const WINDOWS_OLD_MIN_AGE: Duration =
@@ -233,7 +237,7 @@ pub fn windows_old_finding(
             Severity::Info,
             RiskScore::High,
             format!(
-                "An expired previous Windows installation remains in '{}' ({size_fmt}, {age_days} days old — past Windows' {min_age_days}-day rollback window). WARNING: deleting Windows.old is permanent; rolling back to the previous Windows version will no longer be possible, and any uncopied personal files still inside it will be lost.",
+                "An expired previous Windows installation remains in '{}' ({size_fmt}, {age_days} days old — past the {min_age_days} days Windows can keep a rollback open at most). WARNING: deleting Windows.old is permanent; rolling back to the previous Windows version will no longer be possible, and any uncopied personal files still inside it will be lost.",
                 dir.display()
             ),
             format!(
@@ -346,7 +350,7 @@ pub async fn fix_windows_old(sys_root: &Path, dbg: &DebugTrace) -> Result<Repair
 }
 
 /// Safely remove expired `Windows.old` using an explicit [`WindowsOldConfig`]
-/// seam, re-verifying symlink/junction safety and the > 10-day rollback window
+/// seam, re-verifying symlink/junction safety and the > 60-day rollback window
 /// before deleting, then reading back disk state after removal.
 pub async fn fix_windows_old_with_config(
     cfg: &WindowsOldConfig,
@@ -497,15 +501,15 @@ mod tests {
     }
 
     #[test]
-    fn rollback_window_check_requires_strictly_greater_than_10_days() {
+    fn rollback_window_check_requires_strictly_more_than_the_longest_window() {
         assert!(!is_past_rollback_window(None, WINDOWS_OLD_MIN_AGE));
         assert!(!is_past_rollback_window(
-            Some(Duration::from_secs(9 * 86_400)),
+            Some(Duration::from_secs(59 * 86_400)),
             WINDOWS_OLD_MIN_AGE
         ));
         assert!(
             !is_past_rollback_window(Some(WINDOWS_OLD_MIN_AGE), WINDOWS_OLD_MIN_AGE),
-            "exactly 10 days must still be treated as inside the rollback window"
+            "exactly 60 days must still be treated as inside the rollback window"
         );
         assert!(is_past_rollback_window(
             Some(WINDOWS_OLD_MIN_AGE + Duration::from_secs(1)),
@@ -521,37 +525,37 @@ mod tests {
 
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
 
-        // Within 10-day rollback window (5 days old) -> NO finding
+        // Past the default 10 days, but within a window set to 60 -> NO finding
         let young_cfg = WindowsOldConfig {
             dir: Some(win_old.clone()),
             min_age: WINDOWS_OLD_MIN_AGE,
             min_bytes: 1024,
             now: Some(now),
-            mtime_override: Some(now - Duration::from_secs(5 * 86_400)),
+            mtime_override: Some(now - Duration::from_secs(30 * 86_400)),
         };
         let young_res = scan_windows_old_with_config("system_cleaner", &young_cfg).await;
         assert!(young_res.issue.is_none());
         assert!(young_res.not_checked.is_empty());
 
-        // Expired (15 days old) but below size floor (2048 < 500 MiB) -> NO finding
+        // Expired (65 days old) but below size floor (2048 < 500 MiB) -> NO finding
         let small_cfg = WindowsOldConfig {
             dir: Some(win_old.clone()),
             min_age: WINDOWS_OLD_MIN_AGE,
             min_bytes: WINDOWS_OLD_MIN_BYTES,
             now: Some(now),
-            mtime_override: Some(now - Duration::from_secs(15 * 86_400)),
+            mtime_override: Some(now - Duration::from_secs(65 * 86_400)),
         };
         let small_res = scan_windows_old_with_config("system_cleaner", &small_cfg).await;
         assert!(small_res.issue.is_none());
         assert!(small_res.not_checked.is_empty());
 
-        // Expired (15 days old) and above floor -> raises High-risk unticked finding
+        // Expired (65 days old) and above floor -> raises High-risk unticked finding
         let expired_cfg = WindowsOldConfig {
             dir: Some(win_old.clone()),
             min_age: WINDOWS_OLD_MIN_AGE,
             min_bytes: 1024,
             now: Some(now),
-            mtime_override: Some(now - Duration::from_secs(15 * 86_400)),
+            mtime_override: Some(now - Duration::from_secs(65 * 86_400)),
         };
         let expired_res = scan_windows_old_with_config("system_cleaner", &expired_cfg).await;
         assert!(expired_res.not_checked.is_empty());
@@ -621,7 +625,7 @@ mod tests {
             min_age: WINDOWS_OLD_MIN_AGE,
             min_bytes: 1,
             now: Some(now),
-            mtime_override: Some(now - Duration::from_secs(20 * 86_400)),
+            mtime_override: Some(now - Duration::from_secs(70 * 86_400)),
         };
         let link_res = scan_windows_old_with_config("system_cleaner", &link_cfg).await;
         assert!(
@@ -664,7 +668,7 @@ mod tests {
             min_age: WINDOWS_OLD_MIN_AGE,
             min_bytes: 1024,
             now: Some(now),
-            mtime_override: Some(now - Duration::from_secs(25 * 86_400)),
+            mtime_override: Some(now - Duration::from_secs(75 * 86_400)),
         };
 
         let res = fix_windows_old_with_config(&cfg, &DebugTrace::disabled())
@@ -731,8 +735,8 @@ mod tests {
         assert!(cur_res.issue.is_none());
         assert!(cur_res.not_checked.is_empty());
 
-        // Advance injected `now` by 11 days relative to real filesystem mtime -> flagged!
-        let future_now = SystemTime::now() + Duration::from_secs(11 * 86_400);
+        // Advance injected `now` by 61 days relative to real filesystem mtime -> flagged!
+        let future_now = SystemTime::now() + Duration::from_secs(61 * 86_400);
         let expired_cfg = WindowsOldConfig {
             dir: Some(win_old),
             min_age: WINDOWS_OLD_MIN_AGE,
@@ -744,7 +748,7 @@ mod tests {
         assert!(expired_res.not_checked.is_empty());
         let issue = expired_res
             .issue
-            .expect("real mtime + 11 days injected clock must trigger finding");
+            .expect("real mtime + 61 days injected clock must trigger finding");
         assert_eq!(issue.id, ISSUE_ID);
     }
 
@@ -757,7 +761,7 @@ mod tests {
 
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
 
-        // 1. Inside rollback window (5 days < 10 days): must skip dir_stats_recursive
+        // 1. Inside rollback window (5 days < 60 days): must skip dir_stats_recursive
         // completely (0 files / 0 bytes reported despite 2 files / 4096 bytes on disk).
         let young_age = Duration::from_secs(5 * 86_400);
         let young_cfg = WindowsOldConfig {
@@ -787,7 +791,7 @@ mod tests {
                 age: Some(WINDOWS_OLD_MIN_AGE),
                 stats: DirStats::default(),
             },
-            "Windows.old at exact 10-day boundary must skip recursive dir_stats traversal"
+            "Windows.old at exact 60-day boundary must skip recursive dir_stats traversal"
         );
 
         // 3. Future timestamp (mtime > now -> age is None): fail safe & skip walk.
@@ -804,7 +808,7 @@ mod tests {
             "future timestamp must skip recursive dir_stats traversal"
         );
 
-        // 4. Past rollback window (10 days + 1s): MUST run dir_stats_recursive.
+        // 4. Past rollback window (60 days + 1s): MUST run dir_stats_recursive.
         let expired_age = WINDOWS_OLD_MIN_AGE + Duration::from_secs(1);
         let expired_cfg = WindowsOldConfig {
             mtime_override: Some(now - expired_age),

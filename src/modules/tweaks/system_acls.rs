@@ -47,6 +47,12 @@ const CAPABILITY_SID_PREFIX: &str = "S-1-15-3-";
 /// `FILE_APPEND_DATA`, `DELETE`, `GENERIC_ALL`, `GENERIC_WRITE`).
 const ADMIN_ACCESS_CHECK_BITS: u32 = 0x1000_0000 | 0x4000_0000 | 0x0001_0000 | 0x0002;
 
+/// How long one `icacls.exe` call may take. Windows passes an inheritable
+/// change on to every file and folder below, which on `C:\` can be millions,
+/// and a call stopped halfway leaves some of them with the old permissions
+/// and some with the new. So this is only there to end one that hangs.
+const ICACLS_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 /// Read-only security descriptor inspection seam so tests never touch real
 /// host system directories (`C:\`, `C:\Windows`, etc.).
 pub trait AclInspector: Send + Sync {
@@ -858,10 +864,8 @@ pub(crate) async fn fix(
 
     for cmd in &commands {
         let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-        // SetNamedSecurityInfoW propagates inherited (OI)(CI) changes to
-        // inheriting subtrees on C:\, so allow ample time on large drives.
         let out = runner
-            .run("icacls.exe", &arg_refs, Duration::from_secs(180))
+            .run("icacls.exe", &arg_refs, ICACLS_TIMEOUT)
             .await
             .map_err(|e| {
                 format!(

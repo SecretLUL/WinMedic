@@ -1335,6 +1335,18 @@ impl DiagnosticEngine {
             }
         });
 
+        if !self
+            .audit_logger
+            .log_started("FIX", &issue.module_id, &issue.title)
+        {
+            let _ = event_tx
+                .send(RepairEvent::FixOutput {
+                    issue_id: issue.id.clone(),
+                    line: "[WARNING] The audit log could not be written, so this repair may be missing from it.".to_string(),
+                })
+                .await;
+        }
+
         let fix_started = Instant::now();
         // In a task of its own, so that a repair that panics is reported
         // as failed, as a check that panics is, and the run goes on to the

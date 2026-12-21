@@ -644,7 +644,7 @@ impl NetworkModule {
                             .is_some_and(|v| !v.data.trim().is_empty())
                 })
             {
-                let _ = backup_mgr
+                backup_mgr
                     .export_key_with(
                         &*self.runner,
                         &key6,
@@ -653,7 +653,12 @@ impl NetworkModule {
                             adapter.name
                         ),
                     )
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Aborted: the registry backup of '{key6}' failed ({e}). Nothing was changed."
+                        )
+                    })?;
             }
         }
 
