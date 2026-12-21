@@ -16,8 +16,7 @@ use crate::modules::windows_updates::REBOOT_PENDING;
 use crate::modules::{ModuleStatus, NotChecked};
 use crate::safety::audit::{AuditEntry, AuditLogger};
 use crate::safety::reg_backup::{BackupRecord, RegBackupManager};
-use crate::utils::cmd::SystemCommandRunner;
-use crate::utils::updater::{self, UpdateInfo};
+use crate::utils::updater::{UpdateCheckOutcome, UpdateInfo};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -251,6 +250,17 @@ pub struct SafetyState {
     pub focus: SafetyFocus,
 }
 
+/// Status of the user-triggered "Check for updates" action in Settings > General.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ManualUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpdateAvailable,
+    UpToDate,
+    Failed,
+}
+
 /// In-place update download and deferred-restart state.
 #[derive(Default)]
 pub struct UpdateState {
@@ -267,6 +277,8 @@ pub struct UpdateState {
     /// check while the first-start modal was still open, deferring the network
     /// call until the user confirms `Continue`.
     pub deferred_startup_check: bool,
+    /// Progress/result of a manual update check from Settings > General.
+    pub manual_status: ManualUpdateStatus,
 }
 
 /// Anonymous usage reporting opt-in, first-start modal state, preview, and session identifier.
@@ -657,7 +669,7 @@ impl App {
         }
     }
 
-    /// Kick off the background GitHub release check.
+    /// Kick off the automatic background GitHub release check at startup.
     ///
     /// Deliberately *not* part of [`App::new`]: constructing an `App` must stay
     /// free of network I/O so the test suite — which builds dozens of them
@@ -674,21 +686,42 @@ impl App {
         if !self.config.check_for_updates {
             return;
         }
+        self.spawn_update_check(false);
+    }
+
+    /// Manually check GitHub for updates from Settings > General.
+    ///
+    /// Runs regardless of `config.check_for_updates` and respects
+    /// `config.check_for_prereleases`.
+    pub fn check_for_updates_now(&mut self) {
+        if self.update.manual_status == ManualUpdateStatus::Checking || self.is_updating {
+            return;
+        }
+        self.spawn_update_check(true);
+    }
+
+    fn spawn_update_check(&mut self, manual: bool) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        if manual {
+            self.update.manual_status = ManualUpdateStatus::Checking;
+            self.status_message = Some("Checking for updates...".to_string());
+        }
         let tx = self.bg_tx.clone();
         let include_prereleases = self.config.check_for_prereleases;
+        let check_fn = self.system_actions.check_for_update;
         handle.spawn(async move {
-            let runner = SystemCommandRunner::new();
-            let update_info = updater::check_for_update_with_prereleases(
-                &runner,
-                env!("CARGO_PKG_VERSION"),
-                Duration::from_secs(5),
-                include_prereleases,
-            )
-            .await;
-            let _ = tx.send(BackgroundEvent::UpdateChecked(update_info));
+            let guard_tx = tx.clone();
+            let guard = DropGuard::new(move || {
+                let _ = guard_tx.send(BackgroundEvent::UpdateChecked {
+                    manual,
+                    outcome: UpdateCheckOutcome::Failed,
+                });
+            });
+            let outcome = check_fn(include_prereleases).await;
+            let _ = tx.send(BackgroundEvent::UpdateChecked { manual, outcome });
+            guard.disarm();
         });
     }
 

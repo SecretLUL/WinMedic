@@ -19,7 +19,7 @@
 //! | [`settings`] | Settings navigation and persistence, the Easy / Advanced switch |
 
 use crate::utils::self_update::{InstalledUpdate, UpdateFailure};
-use crate::utils::updater::UpdateInfo;
+use crate::utils::updater::UpdateCheckOutcome;
 use std::collections::VecDeque;
 
 pub mod archive;
@@ -41,8 +41,8 @@ pub use input::{Key, handle_key};
 pub use scan_state::ScanState;
 pub use settings::SettingsPage;
 pub use state::{
-    App, RepairSession, SafetyFocus, SafetyState, ScanSession, SettingInput, UiOverlays,
-    UpdateState, UsageState,
+    App, ManualUpdateStatus, RepairSession, SafetyFocus, SafetyState, ScanSession, SettingInput,
+    UiOverlays, UpdateState, UsageState,
 };
 
 /// Maximum number of log lines kept in memory for scan and repair terminal buffers.
@@ -76,7 +76,10 @@ pub enum BackgroundEvent {
         success: bool,
         message: String,
     },
-    UpdateChecked(Option<UpdateInfo>),
+    UpdateChecked {
+        manual: bool,
+        outcome: UpdateCheckOutcome,
+    },
     /// One step of an in-place update, for the status line.
     UpdateInstallStep(String),
     /// How much of an in-place update's binary has arrived, of how much;

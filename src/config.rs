@@ -583,7 +583,7 @@ impl AppConfig {
             SettingId::CheckForPrereleases => (
                 "Search for pre-releases",
                 on_off(self.check_for_prereleases),
-                "Experimental preview builds that may be unfinished or unstable. Requires automatic update checks to be on. [Space/Enter] Toggle.",
+                "Experimental preview builds that may be unfinished or unstable. Applies to both automatic and manual update checks. [Space/Enter] Toggle.",
             ),
             SettingId::TempCleanThresholdMb => (
                 "Cleanup / temp size threshold",
@@ -620,13 +620,10 @@ impl AppConfig {
 
     /// Whether setting `id` is currently interactive.
     ///
-    /// `CheckForPrereleases` depends on `check_for_updates` and is disabled
-    /// (greyed out) whenever automatic update checks are switched off.
-    pub fn is_setting_enabled(&self, id: SettingId) -> bool {
-        match id {
-            SettingId::CheckForPrereleases => self.check_for_updates,
-            _ => true,
-        }
+    /// Every setting is independently interactive; `CheckForPrereleases`
+    /// applies to both automatic startup checks and manual update checks.
+    pub fn is_setting_enabled(&self, _id: SettingId) -> bool {
+        true
     }
 
     /// Toggle the boolean setting `id`. Returns `false` for numeric or disabled settings.
@@ -1257,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_setting_defaults_by_version_and_is_disabled_when_updates_are_off() {
+    fn prerelease_setting_defaults_by_version_and_stays_independent_of_auto_updates() {
         assert!(is_prerelease_version("1.0.0-pre.1"));
         assert!(is_prerelease_version("0.20.0-rc.1"));
         assert!(!is_prerelease_version("1.0.0"));
@@ -1267,19 +1264,15 @@ mod tests {
         assert_eq!(cfg.check_for_prereleases, is_prerelease_build());
         assert!(cfg.is_setting_enabled(SettingId::CheckForPrereleases));
 
-        // Turning off automatic update checks disables toggling pre-releases.
+        // Turning off automatic update checks keeps pre-releases enabled and
+        // toggleable for manual update checks.
         cfg.check_for_updates = false;
-        assert!(!cfg.is_setting_enabled(SettingId::CheckForPrereleases));
-        let before = cfg.check_for_prereleases;
-        assert!(!cfg.toggle_id(SettingId::CheckForPrereleases));
-        assert!(!cfg.adjust_id(SettingId::CheckForPrereleases, true));
-        assert_eq!(cfg.check_for_prereleases, before);
-
-        // Turning automatic update checks back on re-enables toggling pre-releases.
-        cfg.check_for_updates = true;
         assert!(cfg.is_setting_enabled(SettingId::CheckForPrereleases));
+        let before = cfg.check_for_prereleases;
         assert!(cfg.toggle_id(SettingId::CheckForPrereleases));
         assert_eq!(cfg.check_for_prereleases, !before);
+        assert!(cfg.adjust_id(SettingId::CheckForPrereleases, true));
+        assert_eq!(cfg.check_for_prereleases, before);
 
         // Older config files without `check_for_prereleases` deserialize cleanly.
         let older: AppConfig = serde_json::from_str(r#"{"check_for_updates": true}"#).unwrap();
