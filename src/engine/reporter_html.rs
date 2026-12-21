@@ -215,6 +215,7 @@ pub(super) fn render(
                 "DRYRUN" => "<span class=\"badge badge-warn\">DRYRUN</span>",
                 "CANCELLED" => "<span class=\"badge badge-warn\">CANCELLED</span>",
                 "PARTIAL" => "<span class=\"badge badge-warn\">PARTIAL</span>",
+                "STARTED" => "<span class=\"badge badge-warn\">STARTED</span>",
                 _ => "<span class=\"badge badge-info\">INFO</span>",
             };
             rows.push_str(&format!(
