@@ -14,6 +14,7 @@
 //! anyone: they decide whether a backup is still there, not whether it is
 //! genuine.
 
+use crate::modules::shell_extensions::{BLOCKED_BY_WINMEDIC, BLOCKED_KEY};
 use crate::utils::acl::{self, Part};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegValue};
@@ -601,6 +602,10 @@ impl RegBackupManager {
     /// anchor recorded, and it holds nothing but the anchored key and the
     /// keys below it. It is held open until `reg import` is done, so it
     /// cannot change after it was checked.
+    ///
+    /// `reg import` only writes the values the file has; one added since the
+    /// backup stays. That is all a block of an Explorer add-on does, so for
+    /// that key [`unblock_added_since`] takes the added values out again.
     pub async fn restore_key_with(
         &self,
         runner: &dyn CommandRunner,
@@ -640,14 +645,18 @@ impl RegBackupManager {
             )
             .await?;
 
-        if output.success {
-            Ok(format!("Successfully restored registry from {}", file_path))
-        } else {
-            Err(format!(
+        if !output.success {
+            return Err(format!(
                 "Registry import failed: {} ({})",
                 output.stderr, output.stdout
-            ))
+            ));
         }
+        if key_name(&anchor.record.key_path) == key_name(BLOCKED_KEY) {
+            unblock_added_since(runner, &bytes).await.map_err(|e| {
+                format!("{file_path} was imported, but the Explorer add-ons WinMedic blocked since are still blocked: {e}")
+            })?;
+        }
+        Ok(format!("Successfully restored registry from {}", file_path))
     }
 
     /// Every anchored backup, oldest first; none if the anchors cannot be
@@ -1189,6 +1198,44 @@ fn closes_string(rest: &str) -> bool {
 /// and strings.
 fn reg_quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+/// Delete the values WinMedic added to [`BLOCKED_KEY`] after `backup`, an
+/// export of that key, was made. Values without WinMedic's mark are left
+/// alone: another program put them there.
+async fn unblock_added_since(runner: &dyn CommandRunner, backup: &[u8]) -> Result<(), String> {
+    let saved = reg_export_text(backup)
+        .ok_or("the backup is not the UTF-16 text `reg export` writes")?
+        .to_ascii_lowercase();
+    let current = registry::query(runner, BLOCKED_KEY, false)
+        .await?
+        .unwrap_or_default();
+    let added = current
+        .iter()
+        .filter(|key| key_name(&key.key) == key_name(BLOCKED_KEY))
+        .flat_map(|key| &key.values)
+        .filter(|value| value.data.starts_with(BLOCKED_BY_WINMEDIC))
+        .filter(|value| {
+            !saved.contains(&format!("{}=", reg_quoted(&value.name)).to_ascii_lowercase())
+        });
+    for value in added {
+        let out = runner
+            .run(
+                "reg.exe",
+                &["delete", BLOCKED_KEY, "/v", &value.name, "/f"],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "{} could not be deleted (reg delete exit code {:?}): {}",
+                value.name,
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `path` with its root key spelt out, without a trailing backslash and in

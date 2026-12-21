@@ -1142,3 +1142,52 @@ async fn backup_dword_value_anchors_and_restores_without_reg_export() {
         vec![format!("reg.exe import {}", resolved(&record.file_path))]
     );
 }
+
+/// `reg import` leaves a value that was added after the backup, so undoing a
+/// block reported success and blocked on. Only WinMedic's own later blocks
+/// go: another program's, and those the backup holds, stay.
+#[tokio::test]
+async fn undoing_a_block_deletes_the_values_winmedic_added_since() {
+    const HAD: &str = "{11111111-0000-0000-0000-000000000000}";
+    const ADDED: &str = "{2222222A-0000-0000-0000-000000000000}";
+    const FOREIGN: &str = "{33333333-0000-0000-0000-000000000000}";
+    let long_key = BLOCKED_KEY.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
+    let export = reg_export_bytes(&format!(
+        "{REG_EXPORT_SIGNATURE}\r\n\r\n[{long_key}]\r\n\"{HAD}\"=\"{BLOCKED_BY_WINMEDIC}OLD.DLL\"\r\n\r\n"
+    ));
+    let now = format!(
+        "\r\n{long_key}\r\n    {HAD}    REG_SZ    {BLOCKED_BY_WINMEDIC}OLD.DLL\r\n    {ADDED}    REG_SZ    {BLOCKED_BY_WINMEDIC}NEW.DLL\r\n    {FOREIGN}    REG_SZ    \r\n\r\n"
+    );
+
+    for (case, deleted) in [("deleted", true), ("access denied", false)] {
+        let dir = TempDir::new("unblock");
+        let mgr = RegBackupManager::with_dir(dir.path.join("backups"));
+        let runner = reg(&export);
+        runner.add_response("reg.exe query", CmdOutput::ok(now.clone()));
+        runner.add_response(
+            "reg.exe delete",
+            if deleted {
+                CmdOutput::ok("")
+            } else {
+                CmdOutput::with_output(1, "", "denied")
+            },
+        );
+        let record = mgr
+            .export_key_with(&runner, BLOCKED_KEY, "Before blocking NEW.DLL")
+            .await
+            .unwrap();
+
+        let restored = mgr.restore_key_with(&runner, &record.file_path).await;
+        assert_eq!(restored.is_ok(), deleted, "{case}: {restored:?}");
+        let deletes: Vec<String> = runner
+            .executed()
+            .into_iter()
+            .filter(|c| c.starts_with("reg.exe delete"))
+            .collect();
+        assert_eq!(
+            deletes,
+            [format!("reg.exe delete {BLOCKED_KEY} /v {ADDED} /f")],
+            "{case}"
+        );
+    }
+}
