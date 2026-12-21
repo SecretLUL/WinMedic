@@ -16,9 +16,15 @@ import {
 // and right-aligned toggle or numeric edit control.
 component SettingCard inherits FluentCard {
     in property <SettingRow> item;
+    in property <bool> update-check-in-progress: false;
+    in property <string> update-check-note: "";
+    in property <int> update-check-tone: 0;
+    in property <string> current-version: "";
+    in property <bool> is-updating: false;
 
     callback toggle(int);
     callback edit(int);
+    callback check-for-updates();
     callback open-usage-preview();
 
     card-padding: 14px;
@@ -35,122 +41,192 @@ component SettingCard inherits FluentCard {
     accessible-item-selectable: true;
     accessible-item-selected: root.item.selected;
 
-    HorizontalLayout {
-        alignment: space-between;
-        spacing: 16px;
+    VerticalLayout {
+        spacing: 10px;
 
-        VerticalLayout {
-            spacing: 3px;
-            horizontal-stretch: 1;
-            alignment: center;
-            opacity: root.item.enabled ? 1.0 : 0.45;
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 16px;
 
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
+            VerticalLayout {
+                spacing: 3px;
+                horizontal-stretch: 1;
+                alignment: center;
+                opacity: root.item.enabled ? 1.0 : 0.45;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: root.item.label;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-body;
+                        font-weight: 600;
+                        color: root.item.is-caution && root.item.enabled ? Theme.amber : Theme.text;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    if root.item.is-caution : StatusPill {
+                        text: "Experimental";
+                        tone: root.item.enabled ? 2 : 0;
+                        bordered: root.item.enabled;
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
 
                 Text {
-                    text: root.item.label;
+                    text: root.item.description;
                     font-family: Theme.font-family;
-                    font-size: Theme.font-body;
-                    font-weight: 600;
-                    color: root.item.is-caution && root.item.enabled ? Theme.amber : Theme.text;
-                    vertical-alignment: center;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
                     wrap: word-wrap;
                 }
 
-                if root.item.is-caution : StatusPill {
-                    text: "Experimental";
-                    tone: root.item.enabled ? 2 : 0;
-                    bordered: root.item.enabled;
-                    y: (parent.height - self.height) / 2;
-                }
-            }
+                if root.item.is-usage-setting : HorizontalLayout {
+                    padding-top: 2px;
+                    alignment: start;
 
-            Text {
-                text: root.item.description;
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                color: Theme.muted;
-                wrap: word-wrap;
-            }
-
-            if root.item.is-usage-setting : HorizontalLayout {
-                padding-top: 2px;
-                alignment: start;
-
-                FluentButton {
-                    text: "Show exactly what is sent";
-                    variant: "link";
-                    clicked => { root.open-usage-preview(); }
-                }
-            }
-        }
-
-        if !root.item.is-numeric : HorizontalLayout {
-            spacing: 10px;
-            alignment: end;
-
-            Text {
-                text: root.item.checked ? "On" : "Off";
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                font-weight: 600;
-                color: root.item.checked && root.item.enabled
-                    ? (root.item.is-caution ? Theme.amber : Theme.accent)
-                    : Theme.muted;
-                opacity: root.item.enabled ? 1.0 : 0.45;
-                vertical-alignment: center;
-                min-width: 22px;
-                horizontal-alignment: right;
-            }
-
-            FluentSwitch {
-                checked: root.item.checked;
-                enabled: root.item.enabled;
-                caution: root.item.is-caution;
-                accessible-name: root.item.label;
-                y: (parent.height - self.height) / 2;
-                toggled(_) => { root.toggle(root.item.id-index); }
-            }
-        }
-
-        if root.item.is-numeric : HorizontalLayout {
-            spacing: 10px;
-            alignment: end;
-
-            Rectangle {
-                height: 28px;
-                y: (parent.height - self.height) / 2;
-                border-radius: Theme.radius-sm;
-                background: Theme.subtle;
-                border-width: 1px;
-                border-color: Theme.border;
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    alignment: center;
-
-                    Text {
-                        text: root.item.value-text;
-                        font-family: Theme.mono-family;
-                        font-size: Theme.font-caption;
-                        font-weight: 600;
-                        color: Theme.text;
-                        vertical-alignment: center;
+                    FluentButton {
+                        text: "Show exactly what is sent";
+                        variant: "link";
+                        clicked => { root.open-usage-preview(); }
                     }
                 }
             }
 
-            VerticalLayout {
-                alignment: center;
+            if !root.item.is-numeric : HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
 
-                FluentButton {
-                    text: "Change";
-                    variant: "secondary";
-                    accessible-label-override: "Change " + root.item.label;
-                    clicked => { root.edit(root.item.id-index); }
+                Text {
+                    text: root.item.checked ? "On" : "Off";
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-caption;
+                    font-weight: 600;
+                    color: root.item.checked && root.item.enabled
+                        ? (root.item.is-caution ? Theme.amber : Theme.accent)
+                        : Theme.muted;
+                    opacity: root.item.enabled ? 1.0 : 0.45;
+                    vertical-alignment: center;
+                    min-width: 22px;
+                    horizontal-alignment: right;
+                }
+
+                FluentSwitch {
+                    checked: root.item.checked;
+                    enabled: root.item.enabled;
+                    caution: root.item.is-caution;
+                    accessible-name: root.item.label;
+                    y: (parent.height - self.height) / 2;
+                    toggled(_) => { root.toggle(root.item.id-index); }
+                }
+            }
+
+            if root.item.is-numeric : HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+
+                Rectangle {
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.subtle;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: root.item.value-text;
+                            font-family: Theme.mono-family;
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    FluentButton {
+                        text: "Change";
+                        variant: "secondary";
+                        accessible-label-override: "Change " + root.item.label;
+                        clicked => { root.edit(root.item.id-index); }
+                    }
+                }
+            }
+        }
+
+        // Manual update check branch inside "Check for updates automatically"
+        if root.item.is-update-setting : VerticalLayout {
+            spacing: 10px;
+
+            FluentDivider {}
+
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    FluentButton {
+                        compact: true;
+                        text: root.update-check-in-progress ? "Checking..." : "Check for updates";
+                        variant: "secondary";
+                        enabled: !root.update-check-in-progress && !root.is-updating;
+                        clicked => { root.check-for-updates(); }
+                    }
+
+                    if root.update-check-note != "" : HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        if root.update-check-tone > 0 : VerticalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: root.update-check-tone == 1
+                                    ? Theme.accent
+                                    : (root.update-check-tone == 2 ? Theme.green : Theme.amber);
+                            }
+                        }
+
+                        Text {
+                            text: root.update-check-note;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: root.update-check-tone == 1
+                                ? Theme.accent
+                                : (root.update-check-tone == 2
+                                    ? Theme.green
+                                    : (root.update-check-tone == 3 ? Theme.amber : Theme.muted));
+                            vertical-alignment: center;
+                            accessible-role: text;
+                            accessible-live-region: polite;
+                        }
+                    }
+                }
+
+                if root.current-version != "" : Text {
+                    text: "Current: " + root.current-version;
+                    font-family: Theme.mono-family;
+                    font-size: Theme.font-caption;
+                    color: Theme.muted;
+                    vertical-alignment: center;
                 }
             }
         }
@@ -267,6 +343,7 @@ export component SettingsView inherits Rectangle {
     callback set-theme(int);
     callback toggle-setting(int);
     callback edit-setting(int);
+    callback check-for-updates();
     callback open-usage-preview();
     callback select-backup(int);
     callback restore-backup();
@@ -478,8 +555,14 @@ export component SettingsView inherits Rectangle {
                 // Active page setting cards (Repairs, Scans, Logs, General)
                 for row in root.state.settings : SettingCard {
                     item: row;
+                    update-check-in-progress: root.state.update-check-in-progress;
+                    update-check-note: root.state.update-check-note;
+                    update-check-tone: root.state.update-check-tone;
+                    current-version: root.state.current-version;
+                    is-updating: root.state.is-updating;
                     toggle(id) => { root.toggle-setting(id); }
                     edit(id) => { root.edit-setting(id); }
+                    check-for-updates => { root.check-for-updates(); }
                     open-usage-preview => { root.open-usage-preview(); }
                 }
 

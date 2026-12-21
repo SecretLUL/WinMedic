@@ -16,29 +16,37 @@ export struct NotCheckedGroup {
 }
 
 export struct BannerState {
-    // Restart pending banner
+    // Restart pending toast
     show-restart: bool,
+    restart-minimized: bool,
     restart-text: string,
     can-restart: bool,
 
-    // Partly not checked banner
+    // Partly not checked toast
     show-not-checked: bool,
+    not-checked-minimized: bool,
     not-checked-summary: string,
     not-checked-single: bool,
     not-checked-expanded: bool,
     not-checked-groups: [NotCheckedGroup],
 
-    // Update available / downloading banner
+    // Update available / downloading top banner
     show-update: bool,
     update-quote: string,
+    update-version: string,
     update-line: string,
     is-updating: bool,
     update-has-fraction: bool,
     update-fraction: float,
     update-show-shortcut: bool,
 
-    // Crash report offer banner
+    // Crash report offer toast
     show-crash: bool,
+    crash-minimized: bool,
+
+    // Bottom-right notification counters for the StatusBar bell
+    toast-total-count: int,
+    toast-minimized-count: int,
 }
 
 export struct EasyState {
@@ -222,6 +230,7 @@ export struct SettingRow {
     checked: bool,
     enabled: bool,
     is-numeric: bool,
+    is-update-setting: bool,
     is-usage-setting: bool,
     is-caution: bool,
     selected: bool,
@@ -268,6 +277,13 @@ export struct SettingsState {
     // Logs page
     audit-entries: [AuditRow],
     log-folder: string,
+    // General page: manual update check branch
+    update-check-in-progress: bool,
+    update-check-note: string,
+    // 0 = muted, 1 = accent ("Update available!"), 2 = green ("Up to date"), 3 = amber (failed)
+    update-check-tone: int,
+    current-version: string,
+    is-updating: bool,
     // Shared
     is-busy: bool,
 }

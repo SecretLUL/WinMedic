@@ -689,3 +689,101 @@ fn capture_module_dropdown_screenshots() {
         assert_ne!(top_buf, bottom_buf);
     }
 }
+
+/// Focused visual capture for the Petrol Gradient top Update banner, the
+/// bottom-right VS Code Gradient Toasts + StatusBar bell, and the manual
+/// "Check for updates" branch in Settings > General (Dark & Light, 960x640).
+#[test]
+#[ignore = "on-demand off-screen PNG screenshot capture"]
+fn capture_modern_banners_and_manual_update_screenshots() {
+    use crate::app::ManualUpdateStatus;
+    use crate::utils::updater::UpdateInfo;
+
+    let out_dir = std::env::var("WINMEDIC_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("winmedic_modern_banners_screenshots"));
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+    for (tag, theme) in [
+        ("dark", ThemePreference::Dark),
+        ("light", ThemePreference::Light),
+    ] {
+        // 1. Settings > General with auto-updates OFF, pre-releases ON (enabled!),
+        //    "Update available!" annotation, and Petrol Gradient top Update banner.
+        let mut settings_app = fresh_app();
+        settings_app.config.theme = theme;
+        settings_app.config.check_for_updates = false;
+        settings_app.config.check_for_prereleases = true;
+        settings_app.update.manual_status = ManualUpdateStatus::UpdateAvailable;
+        settings_app.available_update = Some(UpdateInfo {
+            current_version: env!("CARGO_PKG_VERSION").into(),
+            latest_version: "v1.2.0-pre.1".into(),
+            release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0-pre.1".into(),
+            release_name: None,
+            release_body: None,
+            download: None,
+        });
+        settings_app.active_tab = TAB_SETTINGS;
+        settings_app.open_settings_page(SettingsPage::General);
+        let h_set = GuiHarness::sized(settings_app, 960, 640);
+        let buf =
+            h_set.save_png(&out_dir.join(format!("settings_manual_update_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // 2. Update downloading progress in Petrol Gradient top banner (Home view).
+        let mut dl_app = easy_fresh_app();
+        dl_app.config.theme = theme;
+        dl_app.available_update = Some(UpdateInfo {
+            current_version: env!("CARGO_PKG_VERSION").into(),
+            latest_version: "v1.2.0".into(),
+            release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0".into(),
+            release_name: None,
+            release_body: None,
+            download: None,
+        });
+        dl_app.is_updating = true;
+        dl_app.update.download = Some((4_800_000, 7_500_000));
+        let h_dl = GuiHarness::sized(dl_app, 960, 640);
+        let buf = h_dl.save_png(&out_dir.join(format!("update_downloading_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // 3. Bottom-right VS Code Gradient Toasts (Crash + Not checked expanded + Restart)
+        //    alongside the Petrol Gradient top Update banner on Advanced Findings.
+        let mut toast_app = rich_advanced_findings_app(theme);
+        toast_app.available_update = Some(UpdateInfo {
+            current_version: env!("CARGO_PKG_VERSION").into(),
+            latest_version: "v1.2.0".into(),
+            release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0".into(),
+            release_name: None,
+            release_body: None,
+            download: None,
+        });
+        toast_app.issues.push({
+            let mut r = issue("pagefile_disabled", "Page file", Severity::Warning);
+            r.is_reboot_pending = true;
+            r
+        });
+        toast_app.scan.not_checked = crate::modules::NotChecked::of(
+            "storage",
+            &["SMART requires administrator privileges.".into()],
+        );
+        toast_app
+            .scan
+            .not_checked
+            .extend(crate::modules::NotChecked::of(
+                "windows_updates",
+                &["WUA service timed out after 15 s.".into()],
+            ));
+        let toast_app = crashed(toast_app);
+        let h_toasts = GuiHarness::sized(toast_app, 960, 640);
+        h_toasts.window.invoke_toggle_not_checked_details();
+        let buf = h_toasts.save_png(&out_dir.join(format!("toasts_expanded_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+
+        // 4. Minimize all toasts into the StatusBar notification bell (count badge = 3).
+        h_toasts.window.invoke_toggle_notifications();
+        let buf =
+            h_toasts.save_png(&out_dir.join(format!("toasts_minimized_bell_{tag}_960x640.png")));
+        assert!(distinct_pixel_colors(&buf) >= 5);
+    }
+}

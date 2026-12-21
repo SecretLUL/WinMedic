@@ -11,6 +11,7 @@ export component FluentButton inherits Rectangle {
     in property <string> variant: "secondary";
     in property <bool> enabled: true;
     in property <bool> large: false;
+    in property <bool> compact: false;
     in property <string> accessible-label-override: "";
     // Set true for buttons inside ModalOverlay so they stay focusable when
     // Theme.modal-open disables background controls.
@@ -53,8 +54,8 @@ export component FluentButton inherits Rectangle {
         }
     }
 
-    min-height: root.is-link ? 24px : (root.large ? 40px : 32px);
-    min-width: root.is-link ? 0px : (root.large ? 120px : 72px);
+    min-height: root.is-link ? 24px : (root.large ? 40px : (root.compact ? 28px : 32px));
+    min-width: root.is-link || root.compact ? 0px : (root.large ? 120px : 72px);
     border-radius: root.large ? Theme.radius-lg : Theme.radius-md;
     border-width: root.show-focus-ring
         ? 2px
@@ -188,17 +189,17 @@ export component FluentButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: root.is-link ? 4px : (root.large ? 20px : 12px);
-        padding-right: root.is-link ? 4px : (root.large ? 20px : 12px);
-        padding-top: root.is-link ? 2px : (root.large ? 8px : 5px);
-        padding-bottom: root.is-link ? 2px : (root.large ? 8px : 5px);
+        padding-left: root.is-link ? 4px : (root.large ? 20px : (root.compact ? 10px : 12px));
+        padding-right: root.is-link ? 4px : (root.large ? 20px : (root.compact ? 10px : 12px));
+        padding-top: root.is-link ? 2px : (root.large ? 8px : (root.compact ? 3px : 5px));
+        padding-bottom: root.is-link ? 2px : (root.large ? 8px : (root.compact ? 3px : 5px));
         spacing: 8px;
         alignment: center;
 
         Text {
             text: root.text;
             font-family: Theme.font-family;
-            font-size: root.large ? Theme.font-body-lg : Theme.font-body;
+            font-size: root.large ? Theme.font-body-lg : (root.compact ? Theme.font-caption : Theme.font-body);
             font-weight: (root.is-primary || root.is-danger || root.large) ? 600 : 400;
             color: {
                 if (root.is-primary) {

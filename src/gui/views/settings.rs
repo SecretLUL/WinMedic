@@ -1,6 +1,6 @@
 //! Settings & Safety view-model builder and inert-by-default log-folder seam.
 
-use crate::app::{App, SettingsPage};
+use crate::app::{App, ManualUpdateStatus, SettingsPage};
 use crate::config::SettingId;
 use crate::gui::{ArchivedRow, AuditRow, BackupRow, SettingRow, SettingsState};
 use slint::{ModelRc, SharedString, VecModel};
@@ -136,6 +136,7 @@ pub fn build_state(app: &App) -> SettingsState {
                 checked: value == "ON",
                 enabled: app.config.is_setting_enabled(id),
                 is_numeric: id.is_numeric(),
+                is_update_setting: id == SettingId::CheckForUpdates,
                 is_usage_setting: id == SettingId::ShareUsageData,
                 is_caution: id == SettingId::CheckForPrereleases,
                 selected,
@@ -206,6 +207,21 @@ pub fn build_state(app: &App) -> SettingsState {
         |dir| dir.to_string_lossy().into_owned(),
     );
 
+    let (update_check_in_progress, update_check_note, update_check_tone) =
+        match app.update.manual_status {
+            ManualUpdateStatus::Checking => (true, "", 0),
+            ManualUpdateStatus::UpdateAvailable => (false, "Update available!", 1),
+            ManualUpdateStatus::UpToDate => (false, "Up to date", 2),
+            ManualUpdateStatus::Failed => (false, "Could not check for updates", 3),
+            ManualUpdateStatus::Idle => {
+                if app.available_update.is_some() {
+                    (false, "Update available!", 1)
+                } else {
+                    (false, "", 0)
+                }
+            }
+        };
+
     SettingsState {
         active_page: page_index(page),
         page_title: page.title().into(),
@@ -219,6 +235,11 @@ pub fn build_state(app: &App) -> SettingsState {
         archived: ModelRc::from(Rc::new(VecModel::from(archived))),
         audit_entries: ModelRc::from(Rc::new(VecModel::from(audit_entries))),
         log_folder: log_folder.into(),
+        update_check_in_progress,
+        update_check_note: update_check_note.into(),
+        update_check_tone,
+        current_version: format!("v{}", env!("CARGO_PKG_VERSION")).into(),
+        is_updating: app.is_updating,
         is_busy: app.is_busy(),
     }
 }

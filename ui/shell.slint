@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { BannerState } from "types.slint";
-import { FluentButton, FluentBanner, FluentProgressBar } from "components/mod.slint";
+import { FluentButton, UpdateBanner, FluentToast, FluentProgressBar } from "components/mod.slint";
 
 // Individual tab trigger inside TopNavigation. The shared Petrol/Teal sliding
 // accent bar lives in the tab strip below so switching tabs glides smoothly
@@ -218,23 +218,86 @@ export component TopNavigation inherits Rectangle {
     }
 }
 
+// Top-of-window banner slot dedicated exclusively to WinMedic updates
+// (Petrol Gradient & Top-Highlight design).
 export component BannerStack inherits Rectangle {
     in property <BannerState> state;
-    in property <length> max-banner-height: 220px;
+
+    callback update-now();
+
+    vertical-stretch: 0;
+    height: root.state.show-update ? update-col.preferred-height : 0px;
+    clip: true;
+    background: Colors.transparent;
+
+    update-col := VerticalLayout {
+        width: 100%;
+        spacing: 0px;
+
+        if root.state.show-update : UpdateBanner {
+            title: root.state.update-quote;
+            version-badge: root.state.update-version;
+            detail: root.state.update-line;
+            primary-label: root.state.is-updating ? "" : "Update now";
+            primary-shortcut: root.state.update-show-shortcut ? "U" : "";
+            primary-clicked => { root.update-now(); }
+
+            if root.state.is-updating : HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-bottom: 10px;
+                spacing: 10px;
+                alignment: stretch;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+
+                    FluentProgressBar {
+                        progress: root.state.update-fraction;
+                        indeterminate: !root.state.update-has-fraction;
+                        bar-height: 6px;
+                    }
+                }
+
+                if root.state.update-has-fraction : Text {
+                    text: Math.round(Math.clamp(root.state.update-fraction, 0.0, 1.0) * 100) + "%";
+                    font-family: Theme.mono-family;
+                    font-size: Theme.font-caption;
+                    font-weight: 600;
+                    color: Theme.accent;
+                    vertical-alignment: center;
+                    min-width: 34px;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+    }
+}
+
+// Bottom-right VS Code-style floating notification stack for non-update
+// alerts (restart pending, partly not checked, crash report offer), styled
+// with the matching Gradient & 2px Top-Highlight look.
+export component ToastStack inherits Rectangle {
+    in property <BannerState> state;
+    in property <length> max-toast-height: 360px;
 
     callback restart-now();
     callback toggle-not-checked-details();
-    callback update-now();
     callback open-crash-report();
     callback dismiss-crash-offer();
+    callback minimize-restart();
+    callback minimize-not-checked();
+    callback minimize-crash();
 
-    private property <bool> any-visible: root.state.show-restart
-        || root.state.show-not-checked
-        || root.state.show-update
-        || root.state.show-crash;
+    private property <bool> show-restart-toast: root.state.show-restart && !root.state.restart-minimized;
+    private property <bool> show-not-checked-toast: root.state.show-not-checked && !root.state.not-checked-minimized;
+    private property <bool> show-crash-toast: root.state.show-crash && !root.state.crash-minimized;
+    private property <bool> any-visible: root.show-restart-toast
+        || root.show-not-checked-toast
+        || root.show-crash-toast;
 
-    vertical-stretch: 0;
-    height: root.any-visible ? Math.min(banners-col.preferred-height, root.max-banner-height) : 0px;
+    height: root.any-visible ? Math.min(toasts-col.preferred-height, root.max-toast-height) : 0px;
     clip: true;
     background: Colors.transparent;
 
@@ -243,50 +306,57 @@ export component BannerStack inherits Rectangle {
         height: 100%;
         content-width: self.visible-width;
         horizontal-scrollbar-policy: always-off;
-        vertical-scrollbar-policy: banners-col.preferred-height > root.max-banner-height
+        vertical-scrollbar-policy: toasts-col.preferred-height > root.max-toast-height
             ? ScrollBarPolicy.as-needed
             : ScrollBarPolicy.always-off;
 
-        banners-col := VerticalLayout {
+        toasts-col := VerticalLayout {
             width: 100%;
-            spacing: 0px;
+            spacing: 2px;
 
-            // 1. Restart pending banner
-            if root.state.show-restart : FluentBanner {
-                tone: "caution";
-                title: root.state.restart-text;
-                detail: root.state.can-restart ? "" : "Available once the current operation finishes.";
-                primary-label: "Restart now";
-                primary-enabled: root.state.can-restart;
-                primary-clicked => { root.restart-now(); }
+            // 1. Previous crash detected toast
+            if root.show-crash-toast : FluentToast {
+                tone: "subtle";
+                icon-kind: "crash";
+                title: "WinMedic ran into an error of its own last time";
+                detail: "Review the sanitized report before deciding whether to share it.";
+                source-label: "Crash report";
+                primary-label: "Review & send";
+                secondary-label: "Dismiss";
+                minimize-label: "Minimize crash report notification";
+                primary-clicked => { root.open-crash-report(); }
+                secondary-clicked => { root.dismiss-crash-offer(); }
+                minimize-clicked => { root.minimize-crash(); }
             }
 
-            // 2. Partly not checked banner with scrollable collapsible module details
-            if root.state.show-not-checked : FluentBanner {
+            // 2. Partly not checked toast with scrollable collapsible module details
+            if root.show-not-checked-toast : FluentToast {
                 tone: "caution";
+                icon-kind: "caution";
                 title: root.state.not-checked-summary;
+                detail: root.state.not-checked-single ? "" : "Some diagnostic checks could not complete.";
+                source-label: "Diagnostics";
                 primary-label: root.state.not-checked-single
                     ? ""
                     : (root.state.not-checked-expanded ? "Hide details" : "Show details");
                 primary-expandable: !root.state.not-checked-single;
                 primary-expanded: root.state.not-checked-expanded;
+                minimize-label: "Minimize partial scan notification";
                 primary-clicked => { root.toggle-not-checked-details(); }
+                minimize-clicked => { root.minimize-not-checked(); }
 
                 if root.state.not-checked-expanded && !root.state.not-checked-single : Rectangle {
-                    height: Math.min(details-content.preferred-height + 14px, 116px);
-                    background: Theme.caution-bg;
+                    height: Math.min(details-content.preferred-height + 8px, 124px);
+                    background: Colors.transparent;
                     clip: true;
 
                     VerticalLayout {
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        padding-bottom: 8px;
                         spacing: 0px;
 
                         Rectangle {
                             height: 1px;
                             background: Theme.caution-border;
-                            opacity: 0.6;
+                            opacity: 0.65;
                         }
 
                         ScrollView {
@@ -297,7 +367,7 @@ export component BannerStack inherits Rectangle {
                             details-content := VerticalLayout {
                                 width: 100%;
                                 padding-top: 6px;
-                                padding-bottom: 4px;
+                                padding-bottom: 2px;
                                 spacing: 5px;
 
                                 for group in root.state.not-checked-groups : Rectangle {
@@ -317,10 +387,10 @@ export component BannerStack inherits Rectangle {
 
                                         VerticalLayout {
                                             horizontal-stretch: 1;
-                                            padding-left: 10px;
-                                            padding-right: 10px;
-                                            padding-top: 5px;
-                                            padding-bottom: 5px;
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            padding-top: 4px;
+                                            padding-bottom: 4px;
                                             spacing: 2px;
 
                                             Text {
@@ -329,6 +399,7 @@ export component BannerStack inherits Rectangle {
                                                 font-size: Theme.font-caption;
                                                 font-weight: 600;
                                                 color: Theme.text;
+                                                wrap: word-wrap;
                                             }
 
                                             Text {
@@ -347,52 +418,18 @@ export component BannerStack inherits Rectangle {
                 }
             }
 
-            // 3. Update available / downloading banner with rotating quote & Fluent progress
-            if root.state.show-update : FluentBanner {
-                tone: "info";
-                title: root.state.update-quote;
-                detail: root.state.update-line;
-                primary-label: root.state.is-updating ? "" : "Update now";
-                primary-shortcut: root.state.update-show-shortcut ? "U" : "";
-                primary-clicked => { root.update-now(); }
-
-                if root.state.is-updating : HorizontalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    padding-bottom: 10px;
-                    spacing: 10px;
-                    alignment: stretch;
-
-                    FluentProgressBar {
-                        horizontal-stretch: 1;
-                        progress: root.state.update-fraction;
-                        indeterminate: !root.state.update-has-fraction;
-                        bar-height: 6px;
-                        y: (parent.height - self.height) / 2;
-                    }
-
-                    if root.state.update-has-fraction : Text {
-                        text: Math.round(Math.clamp(root.state.update-fraction, 0.0, 1.0) * 100) + "%";
-                        font-family: Theme.mono-family;
-                        font-size: Theme.font-caption;
-                        font-weight: 600;
-                        color: Theme.accent;
-                        vertical-alignment: center;
-                        min-width: 34px;
-                        horizontal-alignment: right;
-                    }
-                }
-            }
-
-            // 4. Previous crash detected banner
-            if root.state.show-crash : FluentBanner {
-                tone: "subtle";
-                title: "WinMedic ran into an error of its own last time.";
-                detail: "Review the sanitized report before deciding whether to share it.";
-                primary-label: "Review & send";
-                secondary-label: "Dismiss";
-                primary-clicked => { root.open-crash-report(); }
-                secondary-clicked => { root.dismiss-crash-offer(); }
+            // 3. Restart pending toast
+            if root.show-restart-toast : FluentToast {
+                tone: "caution";
+                icon-kind: "restart";
+                title: root.state.restart-text;
+                detail: root.state.can-restart ? "" : "Available once the current operation finishes.";
+                source-label: "Windows restart";
+                primary-label: "Restart now";
+                primary-enabled: root.state.can-restart;
+                minimize-label: "Minimize restart notification";
+                primary-clicked => { root.restart-now(); }
+                minimize-clicked => { root.minimize-restart(); }
             }
         }
     }
@@ -405,6 +442,11 @@ export component StatusBar inherits Rectangle {
     // Optional mode label (e.g. "Easy mode" / "Advanced mode"); hidden when empty
     // so existing callers remain backwards-compatible until wired.
     in property <string> mode-text: "";
+    // Notification bell state for bottom-right toasts (VS Code style)
+    in property <int> notification-total: 0;
+    in property <int> notification-minimized: 0;
+
+    callback toggle-notifications();
 
     height: 31px;
     vertical-stretch: 0;
@@ -508,6 +550,86 @@ export component StatusBar inherits Rectangle {
                 vertical-alignment: center;
                 accessible-role: text;
                 accessible-label: root.version-text;
+            }
+
+            if root.notification-total > 0 : VerticalLayout {
+                alignment: center;
+
+                bell-btn := Rectangle {
+                    private property <bool> has-minimized: root.notification-minimized > 0;
+
+                    height: 22px;
+                    border-radius: Theme.radius-sm;
+                    border-width: bell-focus.has-focus && !Theme.modal-open
+                        ? 2px
+                        : (self.has-minimized ? 1px : 0px);
+                    border-color: bell-focus.has-focus && !Theme.modal-open
+                        ? Theme.accent
+                        : Theme.info-border;
+                    background: bell-touch.pressed && !Theme.modal-open
+                        ? Theme.subtle
+                        : (self.has-minimized
+                            ? Theme.icon-info-bg
+                            : (bell-touch.has-hover && !Theme.modal-open ? Theme.hover : Colors.transparent));
+
+                    animate background { duration: Theme.anim-fast; }
+
+                    bell-focus := FocusScope {
+                        enabled: !Theme.modal-open;
+                        accessible-role: button;
+                        accessible-label: root.notification-minimized > 0
+                            ? ("Show " + root.notification-minimized + " hidden notifications")
+                            : ("Hide " + root.notification-total + " notifications");
+                        accessible-action-default => { root.toggle-notifications(); }
+
+                        key-pressed(event) => {
+                            if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
+                                root.toggle-notifications();
+                                accept
+                            } else {
+                                reject
+                            }
+                        }
+                    }
+
+                    bell-touch := TouchArea {
+                        enabled: !Theme.modal-open;
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-notifications(); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 4px;
+                        alignment: center;
+
+                        Path {
+                            width: 13px;
+                            height: 13px;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 16;
+                            viewbox-height: 16;
+                            stroke: bell-btn.has-minimized ? Theme.accent : Theme.muted;
+                            stroke-width: 1.5px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                            fill: Colors.transparent;
+                            commands: "M 12 6 A 4 4 0 1 0 4 6 C 4 10 2.2 11.5 2.2 11.5 L 13.8 11.5 C 13.8 11.5 12 10 12 6 Z M 9.4 13.5 A 1.6 1.6 0 0 1 6.6 13.5";
+                        }
+
+                        if bell-btn.has-minimized : Text {
+                            text: root.notification-minimized + "";
+                            font-family: Theme.mono-family;
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
             }
         }
     }

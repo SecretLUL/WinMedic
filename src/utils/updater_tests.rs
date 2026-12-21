@@ -753,6 +753,38 @@ async fn check_for_update_with_prereleases_picks_highest_non_draft_release() {
     assert!(parse_release_list(hostile, "1.0.0", true).is_none());
 }
 
+#[tokio::test]
+async fn check_for_update_outcome_distinguishes_up_to_date_from_failure() {
+    let up_to_date_mock = MockCommandRunner::new();
+    up_to_date_mock.add_response(
+        "curl.exe",
+        CmdOutput::ok(
+            r#"{"tag_name": "v0.19.0", "html_url": "https://github.com/SecretLUL/WinMedic/releases/tag/v0.19.0", "draft": false, "prerelease": false}"#,
+        ),
+    );
+    assert_eq!(
+        check_for_update_outcome(&up_to_date_mock, "0.19.0", Duration::from_secs(5), false).await,
+        UpdateCheckOutcome::UpToDate
+    );
+
+    let failed_mock = MockCommandRunner::new();
+    failed_mock.add_response(
+        "curl.exe",
+        CmdOutput::failed(6, "curl: (6) Could not resolve host"),
+    );
+    assert_eq!(
+        check_for_update_outcome(&failed_mock, "0.19.0", Duration::from_secs(5), true).await,
+        UpdateCheckOutcome::Failed
+    );
+
+    let malformed_mock = MockCommandRunner::new();
+    malformed_mock.add_response("curl.exe", CmdOutput::ok("not-json"));
+    assert_eq!(
+        check_for_update_outcome(&malformed_mock, "0.19.0", Duration::from_secs(5), true).await,
+        UpdateCheckOutcome::Failed
+    );
+}
+
 /// No test may call [`launch_browser`]: it hands the URL to the OS, so an
 /// assertion on its return value opens a real browser window on whoever runs
 /// the suite — every run, once per call, across parallel test binaries.
