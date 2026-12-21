@@ -356,6 +356,8 @@ pub struct App {
     pub dry_run: bool,
     pub selected_setting_index: usize,
     pub status_message: Option<String>,
+    /// Where the last report of this session was saved.
+    pub exported_report: Option<std::path::PathBuf>,
     pub pending_confirm: Option<ConfirmRequest>,
     pub available_update: Option<UpdateInfo>,
     /// True from the moment the user accepts an update until the download has
@@ -395,6 +397,11 @@ impl Default for App {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What the status bar says about a saved report.
+fn report_notice(path: &std::path::Path) -> String {
+    format!("Report saved: {}", path.display())
 }
 
 impl App {
@@ -479,10 +486,9 @@ impl App {
             }
             let (shown, archived) = split_archived(all, &config.archived_findings);
             let health = DiagnosticEngine::calculate_health_score(&shown);
-            let open_count = shown.iter().filter(|i| !i.is_fixed).count();
             let msg = format!(
-                "WinMedic initialised. Loaded previous scan from {} ({} open issues, health: {}/100).",
-                saved.timestamp, open_count, health
+                "Showing the scan from {}: health {} / 100",
+                saved.timestamp, health
             );
 
             let reconciled_statuses =
@@ -526,6 +532,7 @@ impl App {
             // interrupting the user's first glance for: their saved settings
             // are not in effect and the defaults silently re-enable things
             // they may have deliberately switched off.
+            exported_report: None,
             status_message: Some(
                 config_status
                     .warning()
@@ -954,6 +961,25 @@ impl App {
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string(),
         )
+    }
+
+    /// Export the report and say where it went.
+    pub fn export_report_with_notice(&mut self) {
+        self.status_message = Some(match self.export_report() {
+            Ok(path) => {
+                let notice = report_notice(&path);
+                self.exported_report = Some(path);
+                notice
+            }
+            Err(err) => err,
+        });
+    }
+
+    /// The report the status bar is talking about, until it says something else.
+    pub fn report_in_status(&self) -> Option<&std::path::Path> {
+        self.exported_report
+            .as_deref()
+            .filter(|path| self.status_message.as_deref() == Some(report_notice(path).as_str()))
     }
 
     /// Export the current scan/repair report as an HTML file in the reports directory.

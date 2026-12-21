@@ -1,0 +1,89 @@
+import { Theme } from "../theme.slint";
+
+// Vertical scrollbar for the Flickables of the window: click the track to jump,
+// drag the thumb to scroll. Takes no room while everything fits.
+export component FluentScrollbar inherits Rectangle {
+    in property <length> content-height;
+    in property <length> visible-height;
+    in-out property <length> content-y;
+
+    private property <length> max-scroll: Math.max(0px, root.content-height - root.visible-height);
+    private property <bool> scrollable: root.max-scroll > 1px;
+    private property <length> thumb-height: root.scrollable
+        ? Math.max(28px, root.height * (root.visible-height / Math.max(1px, root.content-height)))
+        : 0px;
+    private property <length> track-travel: Math.max(1px, root.height - root.thumb-height);
+    private property <float> ratio: root.scrollable
+        ? Math.clamp(-root.content-y / Math.max(1px, root.max-scroll), 0.0, 1.0)
+        : 0.0;
+    private property <length> drag-start-y: 0px;
+
+    width: root.scrollable ? 10px : 0px;
+    background: Colors.transparent;
+    visible: root.scrollable;
+
+    Rectangle {
+        x: 2px;
+        y: root.ratio * root.track-travel;
+        width: 6px;
+        height: root.thumb-height;
+        border-radius: 3px;
+        background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.scroll-thumb);
+
+        animate background { duration: Theme.anim-fast; }
+    }
+
+    bar-touch := TouchArea {
+        enabled: root.scrollable;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                let thumb-y = root.ratio * root.track-travel;
+                if (self.mouse-y < thumb-y || self.mouse-y > thumb-y + root.thumb-height) {
+                    let target-ratio = Math.clamp(
+                        (self.mouse-y - root.thumb-height / 2) / root.track-travel,
+                        0.0,
+                        1.0
+                    );
+                    root.content-y = -target-ratio * root.max-scroll;
+                }
+                root.drag-start-y = root.content-y;
+            }
+        }
+        moved => {
+            if (self.pressed && root.scrollable) {
+                let delta = self.mouse-y - self.pressed-y;
+                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
+                root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
+            }
+        }
+    }
+}
+
+// Scrolls its children up and down, with the scrollbar drawn over their right
+// edge. Stands in for the standard ScrollView, whose bar all but disappears in
+// dark mode. The content keeps about 14px free on the right for the bar.
+export component ScrollArea inherits Rectangle {
+    out property <length> visible-height: flick.height;
+    in-out property <length> content-y <=> flick.content-y;
+
+    clip: true;
+
+    flick := Flickable {
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        interactive: false;
+
+        @children
+    }
+
+    FluentScrollbar {
+        x: parent.width - 11px;
+        y: 4px;
+        height: parent.height - 8px;
+        content-height: flick.content-height;
+        visible-height: flick.height;
+        content-y <=> flick.content-y;
+    }
+}

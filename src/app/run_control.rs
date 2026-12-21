@@ -131,7 +131,7 @@ impl App {
 
         let selected_count = self.issues.iter().filter(|i| i.will_repair()).count();
         if selected_count == 0 {
-            self.status_message = Some("No open issues selected for repair.".to_string());
+            self.status_message = Some("Nothing is selected for repair.".to_string());
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -159,16 +159,19 @@ impl App {
         self.repair.console_lines.clear();
         self.push_repair_log(if self.dry_run {
             format!(
-                "SIMULATION: showing the planned steps for {} issues. Nothing will be changed.",
+                "SIMULATION: showing the planned steps for {} findings. Nothing will be changed.",
                 selected_count
             )
         } else if !create_vss {
             format!(
-                "Starting repairs for {} selected issues (without a restore point)...",
+                "Starting repairs for {} selected findings (without a restore point)...",
                 selected_count
             )
         } else {
-            format!("Starting repairs for {} selected issues...", selected_count)
+            format!(
+                "Starting repairs for {} selected findings...",
+                selected_count
+            )
         });
 
         let (tx, rx) = channel::<RepairEvent>(100);

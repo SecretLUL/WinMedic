@@ -752,25 +752,31 @@ fn theme_switch_shell_and_banner_ui_wiring() {
     hr.window.invoke_select_tab(TAB_SETTINGS as i32);
     assert!(hr.window.get_banners().show_restart);
 
+    // One toast is open at a time: the restart first, the skipped checks behind it.
+    let toasts = |h: &GuiHarness| {
+        let b = h.window.get_banners();
+        assert_eq!(b.toast_total_count, 2);
+        (
+            !b.restart_minimized,
+            !b.not_checked_minimized,
+            b.toast_minimized_count,
+        )
+    };
+    assert_eq!(toasts(&hr), (true, false, 1));
+    hr.window.invoke_minimize_restart_toast();
+    assert_eq!(toasts(&hr), (false, true, 1));
+
     // Not-checked toast expands/collapses multi-module groups via callback.
-    assert!(
-        hr.window.get_banners().show_not_checked && !hr.window.get_banners().not_checked_expanded
-    );
+    assert!(!hr.window.get_banners().not_checked_expanded);
     hr.window.invoke_toggle_not_checked_details();
     assert!(hr.window.get_banners().not_checked_expanded);
     assert_eq!(hr.window.get_banners().not_checked_groups.row_count(), 2);
 
-    // Bottom-right toasts can be minimized individually and toggled via StatusBar bell.
-    assert_eq!(hr.window.get_banners().toast_total_count, 2);
-    assert_eq!(hr.window.get_banners().toast_minimized_count, 0);
-    hr.window.invoke_minimize_restart_toast();
-    assert!(hr.window.get_banners().restart_minimized);
-    assert_eq!(hr.window.get_banners().toast_minimized_count, 1);
+    // The StatusBar bell hides what is open and brings it back from the first.
     hr.window.invoke_toggle_notifications();
-    assert!(!hr.window.get_banners().restart_minimized);
-    assert_eq!(hr.window.get_banners().toast_minimized_count, 0);
+    assert_eq!(toasts(&hr), (false, false, 2));
     hr.window.invoke_toggle_notifications();
-    assert_eq!(hr.window.get_banners().toast_minimized_count, 2);
+    assert_eq!(toasts(&hr), (true, false, 1));
 }
 
 #[test]
@@ -1047,7 +1053,7 @@ fn view_stage_page_and_conditional_control_teardown_preserve_shortcuts() {
     });
     let hs = GuiHarness::sized(set_app, MIN_WIDTH, MIN_HEIGHT);
     hs.render();
-    hs.dispatch_tabs(12);
+    hs.dispatch_tabs(17);
     hs.app_mut().open_settings_page(SettingsPage::Logs);
     hs.sync();
     hs.render();
@@ -1167,14 +1173,14 @@ fn slint_controls_ignore_key_repeat_for_space_and_enter() {
     h_cb.dispatch_text(" ");
     assert_eq!(h_cb.app().severity_filter, Some(Severity::Critical));
 
-    // 3. FluentSegmentedControl & FluentSwitch.
+    // 3. FluentSegmentedControl & FluentSwitch, after the five pages of the rail.
     let mut app_set = fresh_app();
     app_set.active_tab = TAB_SETTINGS;
     app_set.open_settings_page(SettingsPage::General);
     let initial_updates = app_set.config.check_for_updates;
     let h_set = GuiHarness::sized(app_set, DEFAULT_WIDTH, DEFAULT_HEIGHT);
     h_set.render();
-    h_set.dispatch_tabs(6);
+    h_set.dispatch_tabs(11);
     h_set.dispatch_repeat_text(" ");
     h_set.dispatch_repeat_key(SlintKey::Return);
     assert_eq!(h_set.app().config.theme, ThemePreference::Dark);

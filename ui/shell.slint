@@ -1,7 +1,6 @@
-import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { BannerState } from "types.slint";
-import { FluentButton, UpdateBanner, FluentToast, FluentProgressBar } from "components/mod.slint";
+import { FluentButton, UpdateBanner, FluentToast, FluentProgressBar, ScrollArea } from "components/mod.slint";
 
 // Individual tab trigger inside TopNavigation. The shared Petrol/Teal sliding
 // accent bar lives in the tab strip below so switching tabs glides smoothly
@@ -12,13 +11,15 @@ component NavTab inherits Rectangle {
     in property <string> shortcut;
 
     callback clicked();
+    callback go-left();
+    callback go-right();
 
     height: 36px;
     border-radius: Theme.radius-md;
-    border-width: focus.has-focus ? 2px : 0px;
-    border-color: Theme.accent;
+    border-width: focus.has-focus ? 2px : (root.selected ? 1px : 0px);
+    border-color: focus.has-focus ? Theme.accent : Theme.border;
     background: root.selected
-        ? Theme.selected
+        ? Theme.card
         : (touch.has-hover ? Theme.hover : Colors.transparent);
 
     animate background { duration: Theme.anim-fast; }
@@ -34,6 +35,12 @@ component NavTab inherits Rectangle {
         key-pressed(event) => {
             if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
                 root.clicked();
+                accept
+            } else if (event.text == Key.LeftArrow) {
+                root.go-left();
+                accept
+            } else if (event.text == Key.RightArrow) {
+                root.go-right();
                 accept
             } else {
                 reject
@@ -150,6 +157,7 @@ export component TopNavigation inherits Rectangle {
                         shortcut: "1";
                         selected: root.active-tab == 0;
                         clicked => { root.select-tab(0); }
+                        go-right => { root.select-tab(1); }
                     }
 
                     NavTab {
@@ -160,6 +168,7 @@ export component TopNavigation inherits Rectangle {
                         shortcut: "2";
                         selected: root.active-tab == 1;
                         clicked => { root.select-tab(1); }
+                        go-left => { root.select-tab(0); }
                     }
 
                     // Smooth sliding Petrol/Teal accent bar (x + width only)
@@ -183,7 +192,7 @@ export component TopNavigation inherits Rectangle {
                 alignment: end;
 
                 FluentButton {
-                    text: root.advanced-mode ? "Easy mode" : "Advanced mode";
+                    text: root.advanced-mode ? "Switch to Easy" : "Switch to Advanced";
                     shortcut: "F7";
                     variant: "secondary";
                     accessible-label-override: root.advanced-mode
@@ -293,6 +302,9 @@ export component ToastStack inherits Rectangle {
     private property <bool> show-restart-toast: root.state.show-restart && !root.state.restart-minimized;
     private property <bool> show-not-checked-toast: root.state.show-not-checked && !root.state.not-checked-minimized;
     private property <bool> show-crash-toast: root.state.show-crash && !root.state.crash-minimized;
+    private property <string> position: root.state.toast-position != ""
+        ? " · " + root.state.toast-position
+        : "";
     private property <bool> any-visible: root.show-restart-toast
         || root.show-not-checked-toast
         || root.show-crash-toast;
@@ -301,14 +313,9 @@ export component ToastStack inherits Rectangle {
     clip: true;
     background: Colors.transparent;
 
-    ScrollView {
+    ScrollArea {
         width: 100%;
         height: 100%;
-        content-width: self.visible-width;
-        horizontal-scrollbar-policy: always-off;
-        vertical-scrollbar-policy: toasts-col.preferred-height > root.max-toast-height
-            ? ScrollBarPolicy.as-needed
-            : ScrollBarPolicy.always-off;
 
         toasts-col := VerticalLayout {
             width: 100%;
@@ -320,7 +327,7 @@ export component ToastStack inherits Rectangle {
                 icon-kind: "crash";
                 title: "WinMedic ran into an error of its own last time";
                 detail: "Review the sanitized report before deciding whether to share it.";
-                source-label: "Crash report";
+                source-label: "Crash report" + root.position;
                 primary-label: "Review & send";
                 secondary-label: "Dismiss";
                 minimize-label: "Minimize crash report notification";
@@ -335,7 +342,7 @@ export component ToastStack inherits Rectangle {
                 icon-kind: "caution";
                 title: root.state.not-checked-summary;
                 detail: root.state.not-checked-single ? "" : "Some diagnostic checks could not complete.";
-                source-label: "Diagnostics";
+                source-label: "Diagnostics" + root.position;
                 primary-label: root.state.not-checked-single
                     ? ""
                     : (root.state.not-checked-expanded ? "Hide details" : "Show details");
@@ -359,14 +366,13 @@ export component ToastStack inherits Rectangle {
                             opacity: 0.65;
                         }
 
-                        ScrollView {
+                        ScrollArea {
                             vertical-stretch: 1;
-                            content-width: self.visible-width;
-                            horizontal-scrollbar-policy: always-off;
 
                             details-content := VerticalLayout {
                                 width: 100%;
                                 padding-top: 6px;
+                                padding-right: 14px;
                                 padding-bottom: 2px;
                                 spacing: 5px;
 
@@ -424,7 +430,7 @@ export component ToastStack inherits Rectangle {
                 icon-kind: "restart";
                 title: root.state.restart-text;
                 detail: root.state.can-restart ? "" : "Available once the current operation finishes.";
-                source-label: "Windows restart";
+                source-label: "Windows restart" + root.position;
                 primary-label: "Restart now";
                 primary-enabled: root.state.can-restart;
                 minimize-label: "Minimize restart notification";
@@ -439,14 +445,14 @@ export component StatusBar inherits Rectangle {
     in property <string> message: "Ready";
     in property <string> version-text: "WinMedic 0.19.0";
     in property <bool> is-busy: false;
-    // Optional mode label (e.g. "Easy mode" / "Advanced mode"); hidden when empty
-    // so existing callers remain backwards-compatible until wired.
-    in property <string> mode-text: "";
+    // Label of a link for what the message is about; hidden when empty.
+    in property <string> action-text: "";
     // Notification bell state for bottom-right toasts (VS Code style)
     in property <int> notification-total: 0;
     in property <int> notification-minimized: 0;
 
     callback toggle-notifications();
+    callback action-clicked();
 
     height: 31px;
     vertical-stretch: 0;
@@ -504,43 +510,32 @@ export component StatusBar inherits Rectangle {
                 color: Theme.muted;
                 vertical-alignment: center;
                 overflow: elide;
-                horizontal-stretch: 1;
+                horizontal-stretch: root.action-text == "" ? 1 : 0;
                 accessible-role: text;
                 accessible-label: "Status: " + root.message;
                 accessible-live-region: polite;
+            }
+
+            if root.action-text != "" : VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: start;
+
+                    FluentButton {
+                        text: root.action-text;
+                        variant: "link";
+                        compact: true;
+                        clicked => { root.action-clicked(); }
+                    }
+                }
             }
         }
 
         HorizontalLayout {
             spacing: 10px;
             alignment: end;
-
-            if root.mode-text != "" : VerticalLayout {
-                alignment: center;
-
-                Rectangle {
-                    height: 20px;
-                    border-radius: Theme.radius-sm;
-                    background: Theme.subtle;
-                    border-width: 1px;
-                    border-color: Theme.border;
-
-                    HorizontalLayout {
-                        padding-left: 7px;
-                        padding-right: 7px;
-                        alignment: center;
-
-                        Text {
-                            text: root.mode-text;
-                            font-family: Theme.font-family;
-                            font-size: 11px;
-                            font-weight: 600;
-                            color: Theme.muted;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
 
             Text {
                 text: root.version-text;
@@ -577,9 +572,9 @@ export component StatusBar inherits Rectangle {
                     bell-focus := FocusScope {
                         enabled: !Theme.modal-open;
                         accessible-role: button;
-                        accessible-label: root.notification-minimized > 0
-                            ? ("Show " + root.notification-minimized + " hidden notifications")
-                            : ("Hide " + root.notification-total + " notifications");
+                        accessible-label: root.notification-minimized == root.notification-total
+                            ? ("Show notifications, " + root.notification-total + " waiting")
+                            : ("Hide notifications, " + root.notification-total + " waiting");
                         accessible-action-default => { root.toggle-notifications(); }
 
                         key-pressed(event) => {
@@ -623,7 +618,7 @@ export component StatusBar inherits Rectangle {
                         if bell-btn.has-minimized : Text {
                             text: root.notification-minimized + "";
                             font-family: Theme.mono-family;
-                            font-size: 11px;
+                            font-size: Theme.font-caption;
                             font-weight: 600;
                             color: Theme.accent;
                             vertical-alignment: center;

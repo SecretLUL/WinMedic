@@ -44,6 +44,9 @@ export struct BannerState {
     show-crash: bool,
     crash-minimized: bool,
 
+    // Which of several waiting toasts is open ("1 of 3"); empty for a single one
+    toast-position: string,
+
     // Bottom-right notification counters for the StatusBar bell
     toast-total-count: int,
     toast-minimized-count: int,
@@ -58,6 +61,9 @@ export struct EasyState {
     subtitle: string,
     health-score: int,
     has-health: bool,
+    // 1 = green, 2 = amber, 3 = red
+    health-tone: int,
+    health-rating: string,
 
     // Scanning / Repairing progress
     progress-fraction: float,
@@ -70,6 +76,7 @@ export struct EasyState {
 
     // Result / Forecast
     show-forecast: bool,
+    forecast-heading: string,
     forecast-lines: [string],
     pace-text: string,
     can-repair: bool,
@@ -121,6 +128,7 @@ export struct HomeState {
     // 0 = neutral, 1 = green, 2 = amber, 3 = red, 4 = blue
     headline-tone: int,
     body-text: string,
+    body-is-caution: bool,
     progress-fraction: float,
     progress-indeterminate: bool,
     progress-warn: bool,
@@ -131,6 +139,8 @@ export struct HomeState {
     // Result metadata & actions
     last-scan-text: string,
     health-text: string,
+    // 1 = green, 2 = amber, 3 = red
+    health-tone: int,
     has-last-repair: bool,
     last-repaired-text: string,
     last-failed-text: string,
@@ -154,6 +164,7 @@ export struct HomeState {
     // Checks list vs Findings view
     show-checks: bool,
     checks-heading: string,
+    checks-caption: string,
     checks: [ModuleCheckItem],
 
     // Collapsible log drawer
@@ -189,7 +200,8 @@ export struct FindingDetail {
     severity: int,
     severity-label: string,
     risk-label: string,
-    risk-is-high: bool,
+    // 0 = muted, 1 = green, 2 = amber, 3 = red
+    risk-tone: int,
     can-archive: bool,
     description: string,
     fix-error: string,
@@ -198,6 +210,9 @@ export struct FindingDetail {
     fix-heading: string,
     recommended-fix: string,
     fix-steps: [string],
+    // What the repair costs or cannot undo, and what is merely good to know
+    fix-warnings: [string],
+    fix-notes: [string],
 }
 
 export struct ModuleFilterOption {
@@ -269,6 +284,7 @@ export struct SettingsState {
     settings: [SettingRow],
     // Undo page
     backups: [BackupRow],
+    selected-backup: int,
     backups-focused: bool,
     restore-points-loading: bool,
     restore-points: [string],

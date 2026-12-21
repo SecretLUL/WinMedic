@@ -238,9 +238,18 @@ impl App {
                     self.scan.is_scanning = false;
                     scan_ended = Some(ScanEnd::Completed);
                     self.scan.before_scan = None;
+                    let failed = self
+                        .module_statuses
+                        .iter()
+                        .filter(|(.., status)| matches!(status, ModuleStatus::Failed(_)))
+                        .count();
+                    let gap = match failed {
+                        0 => String::new(),
+                        1 => ", 1 check could not run".to_string(),
+                        n => format!(", {n} checks could not run"),
+                    };
                     self.status_message = Some(format!(
-                        "Scan finished: {} issues found (health: {}/100)",
-                        self.issues.len(),
+                        "Scan finished: health {} / 100{gap}",
                         self.scan.health_score
                     ));
                 }

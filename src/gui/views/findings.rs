@@ -18,21 +18,25 @@ fn severity_int(severity: Severity) -> i32 {
 
 fn severity_label(severity: Severity) -> &'static str {
     match severity {
-        Severity::Critical => "CRITICAL",
-        Severity::Warning => "WARNING",
-        Severity::Info => "INFO",
+        Severity::Critical => "Critical",
+        Severity::Warning => "Warning",
+        Severity::Info => "Info",
     }
 }
 
-fn risk_detail_text(issue: &Issue) -> &'static str {
+/// What a repair risks, in words and as a tone:
+/// `0 = muted`, `1 = green`, `2 = amber`, `3 = red`.
+fn risk_detail(issue: &Issue) -> (&'static str, i32) {
     if issue.advice_only {
-        return "Manual / Advice only";
+        return ("Manual, not repaired by WinMedic", 0);
     }
     match issue.risk_score {
-        RiskScore::Low => "Safe to repair",
-        RiskScore::Medium if issue.id == "sys_clean_recycle_bin" => "Caution · permanent cleanup",
-        RiskScore::Medium => "Caution · may restart a service",
-        RiskScore::High => "High risk · reboot or system change",
+        RiskScore::Low => ("Low risk", 1),
+        RiskScore::Medium if issue.id == "sys_clean_recycle_bin" => {
+            ("Some risk · deletes files for good", 2)
+        }
+        RiskScore::Medium => ("Some risk · may restart a service", 2),
+        RiskScore::High => ("High risk · reboot or system change", 3),
     }
 }
 
@@ -70,8 +74,8 @@ fn row_tag(issue: &Issue) -> (&'static str, i32) {
         ("Manual", 2)
     } else {
         match issue.risk_score {
-            RiskScore::Low => ("Safe", 4),
-            RiskScore::Medium => ("Caution", 3),
+            RiskScore::Low => ("Low risk", 4),
+            RiskScore::Medium => ("Some risk", 3),
             RiskScore::High => ("High risk", 1),
         }
     }
@@ -112,8 +116,16 @@ pub(crate) fn severity_counts(app: &App) -> (usize, usize, usize) {
     (crit, warn, info)
 }
 
-fn build_fix_steps(app: &App, issue: &Issue) -> Vec<SharedString> {
-    let mut steps: Vec<SharedString> = issue
+/// What a repair does, step by step, apart from what it costs or cannot undo
+/// and from what is merely good to know.
+struct FixText {
+    steps: Vec<SharedString>,
+    warnings: Vec<SharedString>,
+    notes: Vec<SharedString>,
+}
+
+fn build_fix_text(app: &App, issue: &Issue) -> FixText {
+    let steps = issue
         .fix_steps
         .iter()
         .enumerate()
@@ -126,29 +138,34 @@ fn build_fix_steps(app: &App, issue: &Issue) -> Vec<SharedString> {
         })
         .collect();
 
-    if let Some(bytes) = issue.reclaimable_bytes {
-        steps.push(format!("Note: Frees about {} on disk.", format_bytes(bytes)).into());
-    }
-    if issue.requires_reboot || issue.is_reboot_pending {
-        steps.push("Warning: Requires a Windows restart to finish applying.".into());
-    }
+    let mut warnings: Vec<SharedString> = Vec::new();
+    let mut notes: Vec<SharedString> = Vec::new();
     if !issue.advice_only {
         if super::home::deletes_files(issue) {
-            steps.push(
-                "Warning: Deletes files. A System Restore point cannot recover deleted files."
-                    .into(),
+            warnings.push(
+                "Deletes files. A System Restore point cannot bring deleted files back.".into(),
             );
         } else if app.config.create_vss_before_repair {
-            steps.push("Note: A System Restore point is created before this repair runs.".into());
+            notes.push("A System Restore point is created before this repair runs.".into());
         } else {
-            steps.push("Warning: System Restore points are switched off in Settings.".into());
+            warnings.push("System Restore points are switched off in Settings.".into());
         }
     }
+    if issue.requires_reboot || issue.is_reboot_pending {
+        warnings.push("Needs a Windows restart to finish.".into());
+    }
+    if let Some(bytes) = issue.reclaimable_bytes {
+        notes.push(format!("Frees about {} on the disk.", format_bytes(bytes)).into());
+    }
     if let Some(pace) = issue.pace {
-        steps.push(format!("Note: {}", pace.text()).into());
+        notes.push(pace.text().into());
     }
 
-    steps
+    FixText {
+        steps,
+        warnings,
+        notes,
+    }
 }
 
 pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
@@ -167,27 +184,16 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
         n => format!(" · {n} archived"),
     };
 
+    // The pills already count by severity.
     let summary_text = if total == 0 {
         format!("No findings{archived}")
     } else {
-        let mut sev_parts = Vec::new();
-        if crit_count > 0 {
-            sev_parts.push(format!("{crit_count} critical"));
-        }
-        if warn_count > 0 {
-            sev_parts.push(format!("{warn_count} warning"));
-        }
-        if info_count > 0 {
-            sev_parts.push(format!("{info_count} info"));
-        }
-        let sev_suffix = if sev_parts.is_empty() {
-            String::new()
+        let selected = format!("{selected_count} of {fixable} repairable selected");
+        if app.has_active_filters() {
+            format!("{shown} of {total} findings shown · {selected}{archived}")
         } else {
-            format!(" ({})", sev_parts.join(", "))
-        };
-        format!(
-            "{selected_count} of {fixable} fixable selected · {shown} of {total} shown{sev_suffix}{archived}"
-        )
+            format!("{selected}{archived}")
+        }
     };
 
     let all_modules_label = if total > 0 {
@@ -242,7 +248,8 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
     let detail = if let Some(&issue_index) = indices.get(app.selected_filtered_index) {
         let issue = &app.issues[issue_index];
         let module_name = module_display_name(app, &issue.module_id);
-        let steps = build_fix_steps(app, issue);
+        let fix = build_fix_text(app, issue);
+        let (risk_label, risk_tone) = risk_detail(issue);
         FindingDetail {
             has_selection: true,
             issue_index: issue_index as i32,
@@ -250,8 +257,8 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
             category_line: format_category_line(&issue.category, module_name).into(),
             severity: severity_int(issue.severity),
             severity_label: severity_label(issue.severity).into(),
-            risk_label: risk_detail_text(issue).into(),
-            risk_is_high: !issue.advice_only && issue.risk_score == RiskScore::High,
+            risk_label: risk_label.into(),
+            risk_tone,
             can_archive: !issue.is_fixed && !app.is_busy(),
             description: issue.description.clone().into(),
             fix_error: issue.fix_error.clone().unwrap_or_default().into(),
@@ -263,7 +270,9 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
                 "What Repair does".into()
             },
             recommended_fix: issue.recommended_fix.clone().into(),
-            fix_steps: ModelRc::from(Rc::new(VecModel::from(steps))),
+            fix_steps: ModelRc::from(Rc::new(VecModel::from(fix.steps))),
+            fix_warnings: ModelRc::from(Rc::new(VecModel::from(fix.warnings))),
+            fix_notes: ModelRc::from(Rc::new(VecModel::from(fix.notes))),
         }
     } else {
         FindingDetail {
@@ -274,7 +283,7 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
             severity: 0,
             severity_label: SharedString::new(),
             risk_label: SharedString::new(),
-            risk_is_high: false,
+            risk_tone: 0,
             can_archive: false,
             description: SharedString::new(),
             fix_error: SharedString::new(),
@@ -283,6 +292,8 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
             fix_heading: SharedString::new(),
             recommended_fix: SharedString::new(),
             fix_steps: ModelRc::default(),
+            fix_warnings: ModelRc::default(),
+            fix_notes: ModelRc::default(),
         }
     };
 
@@ -380,7 +391,8 @@ mod tests {
             .collect();
         assert_eq!(
             projected,
-            vec![(0, 4), (0, 3), (0, 1), (3, 2), (1, 4), (0, 1)]
+            vec![(0, 1), (0, 3), (0, 1), (0, 4), (3, 2), (1, 4)],
+            "most severe first, then in the order of the scan"
         );
 
         // Severity counts respect module filter but ignore active severity filter.
@@ -415,14 +427,16 @@ mod tests {
 
         let state0 = build_state(&app, 0);
         assert!(state0.detail.has_selection);
-        // Base step + reclaimable + reboot + file-deletion warnings.
-        assert!(state0.detail.fix_steps.row_count() >= 4);
+        // The step stays a step; reboot and file deletion warn, the space is a note.
+        assert_eq!(state0.detail.fix_steps.row_count(), 1);
+        assert_eq!(state0.detail.fix_warnings.row_count(), 2);
+        assert!(state0.detail.fix_notes.row_count() >= 1);
 
         app.selected_filtered_index = 1;
         let state1 = build_state(&app, 0);
         let row = state1.items.row_data(1).unwrap();
         assert_eq!(row.status_badge_tone, 3);
-        assert!(!row.is_selected && !state1.detail.risk_is_high);
-        assert!(state1.detail.fix_steps.row_count() >= 2);
+        assert!(!row.is_selected && state1.detail.risk_tone == 2);
+        assert!(state1.detail.fix_warnings.row_count() >= 1);
     }
 }

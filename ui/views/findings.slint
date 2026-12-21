@@ -4,6 +4,7 @@ import {
     FluentButton,
     FluentCheckbox,
     FluentDivider,
+    FluentScrollbar,
     KeyCap,
     SeverityBadge,
     StatusPill,
@@ -114,70 +115,11 @@ component SeverityPill inherits Rectangle {
                 Text {
                     text: root.shortcut;
                     font-family: Theme.font-family;
-                    font-size: 10px;
+                    font-size: Theme.font-caption;
                     font-weight: 600;
                     color: root.active ? root.dot-color : Theme.muted;
                     vertical-alignment: center;
                 }
-            }
-        }
-    }
-}
-
-// Lightweight Fluent vertical scrollbar bound strictly to `Theme`.
-component FluentScrollbar inherits Rectangle {
-    in property <length> content-height;
-    in property <length> visible-height;
-    in-out property <length> content-y;
-
-    private property <length> max-scroll: Math.max(0px, root.content-height - root.visible-height);
-    private property <bool> scrollable: root.max-scroll > 1px;
-    private property <length> thumb-height: root.scrollable
-        ? Math.max(28px, root.height * (root.visible-height / Math.max(1px, root.content-height)))
-        : 0px;
-    private property <length> track-travel: Math.max(1px, root.height - root.thumb-height);
-    private property <float> ratio: root.scrollable
-        ? Math.clamp(-root.content-y / Math.max(1px, root.max-scroll), 0.0, 1.0)
-        : 0.0;
-    private property <length> drag-start-y: 0px;
-
-    width: root.scrollable ? 10px : 0px;
-    background: Colors.transparent;
-    visible: root.scrollable;
-
-    Rectangle {
-        x: 2px;
-        y: root.ratio * root.track-travel;
-        width: 6px;
-        height: root.thumb-height;
-        border-radius: 3px;
-        background: bar-touch.pressed ? Theme.accent : (bar-touch.has-hover ? Theme.muted : Theme.border);
-
-        animate background { duration: Theme.anim-fast; }
-    }
-
-    bar-touch := TouchArea {
-        enabled: root.scrollable;
-        mouse-cursor: pointer;
-        pointer-event(ev) => {
-            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
-                let thumb-y = root.ratio * root.track-travel;
-                if (self.mouse-y < thumb-y || self.mouse-y > thumb-y + root.thumb-height) {
-                    let target-ratio = Math.clamp(
-                        (self.mouse-y - root.thumb-height / 2) / root.track-travel,
-                        0.0,
-                        1.0
-                    );
-                    root.content-y = -target-ratio * root.max-scroll;
-                }
-                root.drag-start-y = root.content-y;
-            }
-        }
-        moved => {
-            if (self.pressed && root.scrollable) {
-                let delta = self.mouse-y - self.pressed-y;
-                let scroll-delta = (delta / root.track-travel) * root.max-scroll;
-                root.content-y = Math.clamp(root.drag-start-y - scroll-delta, -root.max-scroll, 0px);
             }
         }
     }
@@ -641,6 +583,8 @@ export component FindingsView inherits Rectangle {
                             width: parent.width;
                             height: parent.height;
                             enabled: !Theme.modal-open;
+                            // Only listens for Esc from the field inside it.
+                            focus-on-tab-navigation: false;
                             key-pressed(event) => {
                                 if (search-input.has-focus && event.text == Key.Escape) {
                                     root.blur-search();
@@ -785,42 +729,15 @@ export component FindingsView inherits Rectangle {
             }
         }
 
-        // ----------------------------------------------------------------- Selection & summary bar
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: space-between;
-
-            Text {
-                text: root.state.summary-text;
-                font-family: Theme.font-family;
-                font-size: Theme.font-caption;
-                color: Theme.muted;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-                accessible-role: text;
-                accessible-label: root.state.summary-text;
-            }
-
-            HorizontalLayout {
-                spacing: 6px;
-
-                FluentButton {
-                    text: "Select all";
-                    shortcut: "A";
-                    variant: "subtle";
-                    enabled: !root.state.selection-locked && root.state.items.length > 0;
-                    clicked => { root.select-all(); }
-                }
-
-                FluentButton {
-                    text: "Select none";
-                    shortcut: "N";
-                    variant: "subtle";
-                    enabled: !root.state.selection-locked && root.state.items.length > 0;
-                    clicked => { root.select-none(); }
-                }
-            }
+        // ----------------------------------------------------------------- Summary line
+        Text {
+            text: root.state.summary-text;
+            font-family: Theme.font-family;
+            font-size: Theme.font-caption;
+            color: Theme.muted;
+            overflow: elide;
+            accessible-role: text;
+            accessible-label: root.state.summary-text;
         }
 
         // ----------------------------------------------------------------- Resizable Master-Detail Split
@@ -907,13 +824,61 @@ export component FindingsView inherits Rectangle {
                     width: 100%;
                     height: 100%;
 
+                    private property <length> list-top: 41px;
+
+                    // Ticks all or none of the rows below
+                    HorizontalLayout {
+                        x: 6px;
+                        y: 0px;
+                        width: parent.width - 12px;
+                        height: 40px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 4px;
+                        alignment: start;
+
+                        FluentButton {
+                            compact: true;
+                            text: "Select all";
+                            shortcut: "A";
+                            variant: "subtle";
+                            enabled: !root.state.selection-locked;
+                            clicked => { root.select-all(); }
+                        }
+
+                        FluentButton {
+                            compact: true;
+                            text: "Select none";
+                            shortcut: "N";
+                            variant: "subtle";
+                            enabled: !root.state.selection-locked;
+                            clicked => { root.select-none(); }
+                        }
+                    }
+
+                    Rectangle {
+                        x: 1px;
+                        y: 40px;
+                        width: parent.width - 2px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+
                     master-flick := Flickable {
                         x: 6px;
-                        y: 6px;
+                        y: parent.list-top + 4px;
                         width: parent.width - 18px;
-                        height: parent.height - 12px;
+                        height: parent.height - parent.list-top - 10px;
                         content-height: master-rows.preferred-height;
                         interactive: false;
+
+                        changed content-height => {
+                            self.content-y = Math.clamp(
+                                self.content-y,
+                                Math.min(0px, self.height - self.content-height),
+                                0px
+                            );
+                        }
 
                         master-rows := VerticalLayout {
                             spacing: 3px;
@@ -927,6 +892,18 @@ export component FindingsView inherits Rectangle {
                                     : (item.status-badge-tone == 3
                                         ? 2
                                         : (item.status-badge-tone == 4 ? 1 : 0));
+
+                                // The arrow keys move the selection, so the list follows it.
+                                private property <bool> current: item.highlighted;
+                                changed current => {
+                                    if (self.current) {
+                                        if (self.y < -master-flick.content-y) {
+                                            master-flick.content-y = -self.y;
+                                        } else if (self.y + self.height > master-flick.height - master-flick.content-y) {
+                                            master-flick.content-y = master-flick.height - self.y - self.height;
+                                        }
+                                    }
+                                }
 
                                 min-height: 52px;
                                 border-radius: Theme.radius-md;
@@ -1003,12 +980,28 @@ export component FindingsView inherits Rectangle {
                                             overflow: elide;
                                         }
 
-                                        if item.category != "" : Text {
-                                            text: item.category;
-                                            font-family: Theme.font-family;
-                                            font-size: Theme.font-caption;
-                                            color: Theme.muted;
-                                            overflow: elide;
+                                        // The severity in words too: the bar at the
+                                        // left says it by colour alone.
+                                        HorizontalLayout {
+                                            spacing: 5px;
+
+                                            Text {
+                                                horizontal-stretch: 0;
+                                                text: item.severity-label;
+                                                font-family: Theme.font-family;
+                                                font-size: Theme.font-caption;
+                                                font-weight: 600;
+                                                color: item.is-fixed ? Theme.muted : row.sev-color;
+                                            }
+
+                                            if item.category != "" : Text {
+                                                horizontal-stretch: 1;
+                                                text: "· " + item.category;
+                                                font-family: Theme.font-family;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.muted;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
 
@@ -1026,8 +1019,8 @@ export component FindingsView inherits Rectangle {
 
                     FluentScrollbar {
                         x: parent.width - 11px;
-                        y: 6px;
-                        height: parent.height - 12px;
+                        y: master-flick.y;
+                        height: master-flick.height;
                         content-height: master-flick.content-height;
                         visible-height: master-flick.height;
                         content-y <=> master-flick.content-y;
@@ -1137,6 +1130,10 @@ export component FindingsView inherits Rectangle {
                         vertical-stretch: 1;
                         clip: true;
 
+                        // Another finding is read from its top.
+                        private property <int> shown-issue: root.state.detail.issue-index;
+                        changed shown-issue => { detail-flick.content-y = 0px; }
+
                         detail-flick := Flickable {
                             x: 0px;
                             y: 0px;
@@ -1162,11 +1159,7 @@ export component FindingsView inherits Rectangle {
 
                                     if root.state.detail.risk-label != "" : StatusPill {
                                         text: root.state.detail.risk-label;
-                                        tone: root.state.detail.risk-is-high
-                                            ? 3
-                                            : (root.state.detail.risk-label == "Safe to repair"
-                                                ? 1
-                                                : (root.state.detail.risk-label == "Manual / Advice only" ? 0 : 2));
+                                        tone: root.state.detail.risk-tone;
                                     }
                                 }
 
@@ -1256,40 +1249,6 @@ export component FindingsView inherits Rectangle {
                                     wrap: word-wrap;
                                 }
 
-                                // Monospace Technical Details box
-                                if root.state.detail.technical-details != "" : VerticalLayout {
-                                    spacing: 6px;
-
-                                    Text {
-                                        text: "Technical details";
-                                        font-family: Theme.font-family;
-                                        font-size: Theme.font-caption;
-                                        font-weight: 600;
-                                        color: Theme.muted;
-                                    }
-
-                                    Rectangle {
-                                        background: Theme.log-bg;
-                                        border-width: 1px;
-                                        border-color: Theme.border;
-                                        border-radius: Theme.radius-md;
-
-                                        VerticalLayout {
-                                            padding: 10px;
-
-                                            Text {
-                                                text: root.state.detail.technical-details;
-                                                font-family: Theme.mono-family;
-                                                font-size: Theme.font-caption;
-                                                color: Theme.text;
-                                                wrap: char-wrap;
-                                                accessible-role: text;
-                                                accessible-label: "Technical details: " + root.state.detail.technical-details;
-                                            }
-                                        }
-                                    }
-                                }
-
                                 // What Repair does section
                                 if root.state.detail.recommended-fix != "" || root.state.detail.fix-steps.length > 0 : VerticalLayout {
                                     spacing: 6px;
@@ -1321,6 +1280,81 @@ export component FindingsView inherits Rectangle {
                                             font-size: Theme.font-caption;
                                             color: Theme.text;
                                             wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // What the repair costs or cannot undo
+                                if root.state.detail.fix-warnings.length > 0 : Rectangle {
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.caution-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.caution-border;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "Before you repair";
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            font-weight: 600;
+                                            color: Theme.amber;
+                                        }
+
+                                        for warning in root.state.detail.fix-warnings : Text {
+                                            text: warning;
+                                            font-family: Theme.font-family;
+                                            font-size: Theme.font-caption;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                if root.state.detail.fix-notes.length > 0 : VerticalLayout {
+                                    spacing: 4px;
+
+                                    for note in root.state.detail.fix-notes : Text {
+                                        text: note;
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-caption;
+                                        color: Theme.muted;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                // Monospace Technical Details box
+                                if root.state.detail.technical-details != "" : VerticalLayout {
+                                    spacing: 6px;
+
+                                    Text {
+                                        text: "Technical details";
+                                        font-family: Theme.font-family;
+                                        font-size: Theme.font-caption;
+                                        font-weight: 600;
+                                        color: Theme.muted;
+                                    }
+
+                                    Rectangle {
+                                        background: Theme.log-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        border-radius: Theme.radius-md;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+
+                                            Text {
+                                                text: root.state.detail.technical-details;
+                                                font-family: Theme.mono-family;
+                                                font-size: Theme.font-caption;
+                                                color: Theme.text;
+                                                wrap: char-wrap;
+                                                accessible-role: text;
+                                                accessible-label: "Technical details: " + root.state.detail.technical-details;
+                                            }
                                         }
                                     }
                                 }

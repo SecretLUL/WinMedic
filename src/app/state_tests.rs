@@ -137,10 +137,18 @@ fn time_left_report_export_log_eviction_and_tab_wrap() {
 
     // Export writes to temp dir in inert default App.
     let mut app = App::new();
-    let path = app.export_report().expect("export succeeds");
+    assert!(app.report_in_status().is_none());
+    app.export_report_with_notice();
+    let path = app
+        .report_in_status()
+        .expect("export succeeds")
+        .to_path_buf();
     assert!(path.starts_with(std::env::temp_dir()) && path.exists());
     assert!(!std::fs::read_to_string(&path).unwrap().is_empty());
     let _ = std::fs::remove_file(path);
+    // The status bar moved on, so nothing points at the report any more.
+    app.status_message = Some("Ready".into());
+    assert!(app.report_in_status().is_none());
 
     // Scan log evicts oldest entries past MAX_LOG_LINES.
     app.scan.log_messages.clear();

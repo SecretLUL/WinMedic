@@ -1,4 +1,3 @@
-import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ArchivedRow, AuditRow, BackupRow, SettingRow, SettingsState } from "../types.slint";
 import {
@@ -9,6 +8,7 @@ import {
     FluentSectionHeader,
     FluentSegmentedControl,
     FluentSwitch,
+    ScrollArea,
     StatusPill,
 } from "../components/mod.slint";
 
@@ -28,10 +28,12 @@ component SettingCard inherits FluentCard {
 
     card-padding: 14px;
     highlighted: root.item.selected;
-    background: root.item.is-caution && root.item.enabled
+    private property <bool> warns: root.item.is-caution && root.item.enabled && root.item.checked;
+
+    background: root.warns
         ? Theme.caution-bg
         : (root.item.selected ? Theme.selected : Theme.card);
-    border-color: root.item.is-caution && root.item.enabled
+    border-color: root.warns
         ? (root.item.selected ? Theme.amber : Theme.caution-border)
         : (root.item.selected ? Theme.accent : Theme.border);
     accessible-role: list-item;
@@ -62,15 +64,15 @@ component SettingCard inherits FluentCard {
                         font-family: Theme.font-family;
                         font-size: Theme.font-body;
                         font-weight: 600;
-                        color: root.item.is-caution && root.item.enabled ? Theme.amber : Theme.text;
+                        color: root.warns ? Theme.amber : Theme.text;
                         vertical-alignment: center;
                         wrap: word-wrap;
                     }
 
                     if root.item.is-caution : StatusPill {
                         text: "Experimental";
-                        tone: root.item.enabled ? 2 : 0;
-                        bordered: root.item.enabled;
+                        tone: root.warns ? 2 : 0;
+                        bordered: root.warns;
                         y: (parent.height - self.height) / 2;
                     }
                 }
@@ -338,6 +340,10 @@ export component SettingsView inherits Rectangle {
     callback request-remove();
     // Optional OS seam callback wired by app.slint/bridge.rs during integration.
     callback open-log-folder();
+    // The page rail gained or lost the keyboard focus.
+    callback rail-focus-changed(bool);
+
+    private property <bool> backups-have-focus: false;
 
     background: Theme.canvas;
 
@@ -361,25 +367,39 @@ export component SettingsView inherits Rectangle {
 
                     for page-label[idx] in ["Repairs", "Undo changes", "Scans", "Logs", "General"] : nav-item := Rectangle {
                         private property <bool> active: idx == root.state.active-page;
-                        private property <int> badge-count: idx == 1
-                            ? (root.state.backups.length + root.state.archived.length)
-                            : (idx == 3 ? root.state.audit-entries.length : 0);
 
                         height: 36px;
                         border-radius: Theme.radius-md;
+                        border-width: nav-focus.has-focus ? 2px : (self.active ? 1px : 0px);
+                        border-color: nav-focus.has-focus ? Theme.accent : Theme.border;
                         background: self.active
-                            ? Theme.selected
+                            ? Theme.card
                             : (nav-touch.has-hover ? Theme.hover : Colors.transparent);
 
                         animate background { duration: Theme.anim-fast; }
 
-                        accessible-role: tab;
-                        accessible-label: page-label;
-                        accessible-item-selectable: true;
-                        accessible-item-selected: self.active;
-                        accessible-action-default => { root.select-page(idx); }
+                        nav-focus := FocusScope {
+                            enabled: !Theme.modal-open;
+                            accessible-role: tab;
+                            accessible-label: page-label;
+                            accessible-item-selectable: true;
+                            accessible-item-selected: nav-item.active;
+                            accessible-action-default => { root.select-page(idx); }
+
+                            changed has-focus => { root.rail-focus-changed(self.has-focus); }
+
+                            key-pressed(event) => {
+                                if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
+                                    root.select-page(idx);
+                                    accept
+                                } else {
+                                    reject
+                                }
+                            }
+                        }
 
                         nav-touch := TouchArea {
+                            enabled: !Theme.modal-open;
                             mouse-cursor: pointer;
                             clicked => { root.select-page(idx); }
                         }
@@ -415,28 +435,6 @@ export component SettingsView inherits Rectangle {
                                 overflow: elide;
                             }
 
-                            if nav-item.badge-count > 0 : Rectangle {
-                                height: 18px;
-                                min-width: 22px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 9px;
-                                background: nav-item.active ? Theme.card : Theme.subtle;
-
-                                HorizontalLayout {
-                                    padding-left: 6px;
-                                    padding-right: 6px;
-                                    alignment: center;
-
-                                    Text {
-                                        text: nav-item.badge-count + "";
-                                        font-family: Theme.font-family;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: nav-item.active ? Theme.accent : Theme.muted;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -450,7 +448,11 @@ export component SettingsView inherits Rectangle {
         }
 
         // Right scrollable column of Windows 11 Fluent Setting Cards
-        ScrollView {
+        page-scroll := ScrollArea {
+            private property <int> page: root.state.active-page;
+
+            // Every page starts at its heading.
+            changed page => { self.content-y = 0px; }
             horizontal-stretch: 1;
             vertical-stretch: 1;
 
@@ -576,7 +578,7 @@ export component SettingsView inherits Rectangle {
                     }
                 }
 
-                // Page 1 (Undo changes): Registry Backups, System Restore (VSS), and Archived Findings
+                // Page 1 (Undo changes): Registry Backups, restore points, and Archived Findings
                 if root.state.active-page == 1 : VerticalLayout {
                     spacing: 16px;
 
@@ -603,10 +605,12 @@ export component SettingsView inherits Rectangle {
                                     y: (parent.height - self.height) / 2;
                                 }
 
-                                if root.state.backups-focused && root.state.backups.length > 0 : StatusPill {
-                                    text: "Keyboard focus (B)";
-                                    tone: 4;
-                                    y: (parent.height - self.height) / 2;
+                                if (root.state.backups-focused || root.backups-have-focus) && root.state.backups.length > 0 : Text {
+                                    text: "Choose with the arrow keys";
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.muted;
+                                    vertical-alignment: center;
                                 }
                             }
 
@@ -641,7 +645,36 @@ export component SettingsView inherits Rectangle {
 
                         if root.state.backups.length > 0 : FluentCard {
                             card-padding: 8px;
-                            highlighted: root.state.backups-focused;
+                            border-color: root.state.backups-focused || root.backups-have-focus
+                                ? Theme.accent
+                                : Theme.border;
+
+                            Rectangle {
+                                // One Tab stop for the list; the arrow keys choose in it.
+                                FocusScope {
+                                    enabled: !Theme.modal-open;
+                                    changed has-focus => { root.backups-have-focus = self.has-focus; }
+
+                                    key-pressed(event) => {
+                                        if (event.text == Key.UpArrow) {
+                                            root.select-backup(Math.max(0, root.state.selected-backup - 1));
+                                            accept
+                                        } else if (event.text == Key.DownArrow) {
+                                            root.select-backup(Math.min(
+                                                root.state.backups.length - 1,
+                                                root.state.selected-backup + 1
+                                            ));
+                                            accept
+                                        } else if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
+                                            if (!root.state.is-busy) {
+                                                root.restore-backup();
+                                            }
+                                            accept
+                                        } else {
+                                            reject
+                                        }
+                                    }
+                                }
 
                             VerticalLayout {
                                 spacing: 4px;
@@ -649,6 +682,19 @@ export component SettingsView inherits Rectangle {
                                 accessible-label: "Registry backups";
 
                                 for backup in root.state.backups : Rectangle {
+                                    // The page follows the selection.
+                                    private property <bool> current: backup.selected;
+                                    changed current => {
+                                        if (self.current) {
+                                            let top = self.absolute-position.y - page-scroll.absolute-position.y;
+                                            if (top < 0px) {
+                                                page-scroll.content-y -= top - 8px;
+                                            } else if (top + self.height > page-scroll.visible-height) {
+                                                page-scroll.content-y -= top + self.height - page-scroll.visible-height + 8px;
+                                            }
+                                        }
+                                    }
+
                                     border-radius: Theme.radius-md;
                                     background: backup.selected
                                         ? Theme.selected
@@ -709,10 +755,11 @@ export component SettingsView inherits Rectangle {
                                     }
                                 }
                             }
+                            }
                         }
                     }
 
-                    // System Restore / VSS section
+                    // Windows restore points section
                     VerticalLayout {
                         spacing: 8px;
 
@@ -721,7 +768,7 @@ export component SettingsView inherits Rectangle {
                             alignment: space-between;
 
                             FluentSectionHeader {
-                                text: "System Restore points (VSS)";
+                                text: "Windows restore points";
                                 vertical-alignment: center;
                             }
 
@@ -738,7 +785,7 @@ export component SettingsView inherits Rectangle {
                             card-padding: 14px;
 
                             Text {
-                                text: "Querying Windows System Restore points...";
+                                text: "Asking Windows for its restore points...";
                                 font-family: Theme.font-family;
                                 font-size: Theme.font-caption;
                                 color: Theme.muted;

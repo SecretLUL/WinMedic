@@ -270,7 +270,7 @@ impl App {
                 self.overlays.setting_input = Some(SettingInput {
                     setting_id: SettingId::MaxEventLogHours,
                     setting_name: "Event log analysis window".to_string(),
-                    unit: "Hours (h)".to_string(),
+                    unit: "hours".to_string(),
                     min_value: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MIN),
                     max_value: u64::from(AppConfig::MAX_EVENT_LOG_HOURS_MAX),
                     buffer: self.config.max_event_log_hours.to_string(),
