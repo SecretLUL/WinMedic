@@ -5,7 +5,8 @@
 //! it is the artifact the release published before it is allowed anywhere near
 //! that path. The order here is therefore fixed and has no shortcut:
 //!
-//! 1. fetch the release `.exe` into a staging file beside the current one,
+//! 1. fetch the release `.exe` into a staging file, in an admin-only folder
+//!    when elevated and beside the current one otherwise,
 //! 2. fetch the `.sha256` the release workflow publishes alongside it,
 //! 3. hash the staged bytes and require the two to agree,
 //! 4. reject a download whose Authenticode signature Windows itself rejects,

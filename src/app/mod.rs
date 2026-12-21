@@ -113,7 +113,7 @@ pub enum BackgroundEvent {
     },
     /// Background completion of startup scheduled-task reconciliation.
     BackgroundReconciled(Result<(), String>),
-    /// Background check of `%APPDATA%\WinMedic\last_scan.json` for external
+    /// Background check of `%ProgramData%\WinMedic\last_scan.json` for external
     /// updates saved by WinMedicHelper.
     ExternalScanChecked {
         stamp: Option<(std::time::SystemTime, u64)>,
