@@ -25,10 +25,11 @@ slint::include_modules!();
 
 pub use motion::{resolve_dark_mode, system_prefers_dark};
 
-use crate::app::App;
+use crate::app::{App, RealDesktopHost};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Poll interval while a scan, repair, restore, restore-point lookup, or update runs.
@@ -184,7 +185,7 @@ impl WinMedicRuntime {
     /// Persist the Advanced-Mode window geometry to `window_geometry.json` at
     /// most once per session, and only when disk persistence is enabled.
     pub fn persist_geometry_once(&mut self, window: &MainWindow) {
-        if self.geometry_saved || !self.app.system_actions.persist_config {
+        if self.geometry_saved || !self.app.host.persistence_enabled() {
             return;
         }
         self.geometry_saved = true;
@@ -192,8 +193,10 @@ impl WinMedicRuntime {
         if let Some(geom) = self
             .window_lock
             .geometry_to_persist(self.app.config.advanced_mode, current)
+            && geom.is_valid()
+            && let Ok(json) = serde_json::to_string_pretty(&geom)
         {
-            let _ = geom.save();
+            let _ = self.app.host.save_window_geometry(json.as_bytes());
         }
     }
 
@@ -251,10 +254,9 @@ pub fn run_native() -> Result<(), slint::PlatformError> {
 
     let main_window = MainWindow::new()?;
 
-    let mut app = App::from_disk();
-    // Only the live desktop front end enables real system actions and OS clipboard.
-    app.enable_real_system_actions();
-    modals::enable_real_clipboard();
+    // Only the live desktop front end constructs `RealDesktopHost`, injected
+    // once at `App` creation (single engine & backup initialization).
+    let mut app = App::from_disk(Arc::new(RealDesktopHost::new()));
     app.clean_up_legacy_registrations();
     app.start_update_check();
     app.start_crash_check();

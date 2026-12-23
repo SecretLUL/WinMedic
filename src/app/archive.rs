@@ -88,8 +88,8 @@ impl App {
         self.recount_module_statuses();
         self.clamp_filtered_selection();
         self.save_scan_state();
-        if self.system_actions.persist_config
-            && let Err(e) = self.config.save()
+        if self.host.persistence_enabled()
+            && let Err(e) = self.host.save_config(&self.config)
         {
             return format!(" The archive could not be saved: {e}");
         }
@@ -266,7 +266,12 @@ mod tests {
         .with_archived(vec![finding("old", Severity::Warning)]);
         let mut config = AppConfig::default();
         config.archived_findings.push(entry("crit"));
-        let app = App::build(config, ConfigStatus::Loaded, Some(saved), false);
+        let app = App::build(
+            config,
+            ConfigStatus::Loaded,
+            Some(saved),
+            std::sync::Arc::new(crate::app::InertDesktopHost),
+        );
         assert_eq!(ids(&app.issues), ["warn", "old"]);
         assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
         assert_eq!(app.scan.health_score, health(&app.issues));
@@ -286,7 +291,12 @@ mod tests {
         let path = dir.join("scan.json");
         state.save_to(&path).unwrap();
         let loaded = ScanState::load_from(&path);
-        let mut reopened = App::build(app.config.clone(), ConfigStatus::Loaded, loaded, false);
+        let mut reopened = App::build(
+            app.config.clone(),
+            ConfigStatus::Loaded,
+            loaded,
+            std::sync::Arc::new(crate::app::InertDesktopHost),
+        );
         assert_eq!(ids(&reopened.issues), ["warn"]);
         assert_eq!(ids(&reopened.scan.archived_issues), ["crit"]);
         reopened.show_archived_again("crit");

@@ -216,8 +216,8 @@ impl App {
         }
         self.config.theme = preference;
         let label = preference.label();
-        let unsaved = if self.system_actions.persist_config {
-            self.config.save().err()
+        let unsaved = if self.host.persistence_enabled() {
+            self.host.save_config(&self.config).err()
         } else {
             None
         };
@@ -342,8 +342,8 @@ impl App {
         } else {
             "Easy mode: only what needs doing"
         };
-        let unsaved = if self.system_actions.persist_config {
-            self.config.save().err()
+        let unsaved = if self.host.persistence_enabled() {
+            self.host.save_config(&self.config).err()
         } else {
             None
         };
@@ -356,10 +356,10 @@ impl App {
     /// Persist the config and rebuild the engine, so modules pick up new
     /// thresholds on the next scan.
     fn apply_config_change(&mut self) {
-        let message = if !self.system_actions.persist_config {
+        let message = if !self.host.persistence_enabled() {
             "Setting changed.".to_string()
         } else {
-            match self.config.save() {
+            match self.host.save_config(&self.config) {
                 Ok(()) => format!("Setting saved: {}", AppConfig::config_path().display()),
                 Err(e) => format!("Setting could not be saved: {}", e),
             }

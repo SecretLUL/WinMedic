@@ -1,4 +1,4 @@
-//! Settings & Safety view-model builder and inert-by-default log-folder seam.
+//! Settings & Safety view-model builder and folder-open actions.
 
 use crate::app::{App, ManualUpdateStatus, SettingsPage};
 use crate::config::SettingId;
@@ -7,107 +7,21 @@ use slint::{ModelRc, SharedString, VecModel};
 use std::path::Path;
 use std::rc::Rc;
 
-/// Inert-by-default OS seam for opening WinMedic's own folders in File Explorer.
-pub trait FolderOpener {
-    fn open_folder(&self, path: &Path) -> Result<(), String>;
-}
-
-/// No-op folder opener used in tests and off-screen renders.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct InertFolderOpener;
-
-impl FolderOpener for InertFolderOpener {
-    fn open_folder(&self, _path: &Path) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// Build the Windows File Explorer command using the OS-reported Windows
-/// directory (`GetSystemWindowsDirectoryW`) so an elevated portable executable
-/// never resolves a rogue `explorer.exe` placed next to `winmedic.exe`.
-#[cfg(windows)]
-fn explorer_command(path: &Path) -> Result<std::process::Command, String> {
-    use std::process::{Command, Stdio};
-    let program = crate::utils::cmd::system_program("explorer.exe")
-        .map_err(|e| format!("Could not open the folder: {e}"))?;
-    let mut cmd = Command::new(program);
-    cmd.arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    Ok(cmd)
-}
-
-/// Prepare and pin `path` without following reparse points before launching
-/// File Explorer. Routes real `%ProgramData%\WinMedic\logs` paths through the
-/// central admin-only gatekeeper automatically (and allows tests to enforce
-/// `require_admin_acl` on a sandbox directory).
-#[cfg(windows)]
-fn prepare_log_folder_checked(
-    path: &Path,
-    require_admin_acl: bool,
-) -> Result<(crate::utils::fs_stats::PinnedDir, std::path::PathBuf), String> {
-    if require_admin_acl {
-        let (root, sub) = match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-            (Some(parent), Some(name)) => (parent, Some(name)),
-            _ => (path, None),
-        };
-        let pinned = crate::utils::acl::open_app_dir_at(
-            root,
-            sub,
-            crate::utils::acl::DirAccess::AdminWriteUsersRead,
-            true,
-            true,
-        )
-        .map_err(|e| format!("Could not prepare the folder: {e}"))?;
-        let canonical = pinned.path().to_path_buf();
-        return Ok((crate::utils::fs_stats::PinnedDir::App(pinned), canonical));
-    }
-    crate::utils::fs_stats::open_pinned_dir(path, true)
-        .map_err(|e| format!("Could not prepare the folder: {e}"))
-}
-
-/// Real Windows Explorer folder opener (`%SystemRoot%\explorer.exe`), intended
-/// only for the live desktop front end when real system actions are enabled.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemFolderOpener;
-
-impl FolderOpener for SystemFolderOpener {
-    fn open_folder(&self, path: &Path) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            // Pin and verify the log folder (enforcing the central admin-only
-            // gatekeeper for `%ProgramData%\WinMedic\logs`) while spawning
-            // Explorer against the verified canonical path (#14).
-            let (_pinned, canonical) = prepare_log_folder_checked(path, false)?;
-            let mut cmd = explorer_command(&canonical)?;
-            cmd.spawn()
-                .map(|_| ())
-                .map_err(|e| format!("Could not open the folder: {e}"))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = path;
-            Err("Opening folders is only supported on Windows.".to_string())
-        }
-    }
-}
-
-/// Open WinMedic's log folder through an explicit [`FolderOpener`] seam and
-/// record the result in `app.status_message`.
-pub fn open_log_folder_with(app: &mut App, opener: &dyn FolderOpener) {
+/// Open WinMedic's log folder through `app.host` and record the result in
+/// `app.status_message`.
+pub fn open_log_folder(app: &mut App) {
     let Some(dir) = app.safety.audit_logger.log_dir().map(Path::to_path_buf) else {
         app.status_message = Some("No log folder is configured in this session.".to_string());
         return;
     };
-    app.status_message = Some(match opener.open_folder(&dir) {
+    app.status_message = Some(match app.host.open_folder(&dir) {
         Ok(()) => format!("Opened log folder: {}", dir.display()),
         Err(err) => err,
     });
 }
 
-/// Open the folder of the report the status bar shows, through `opener`.
-pub fn open_report_folder_with(app: &mut App, opener: &dyn FolderOpener) {
+/// Open the folder of the report the status bar shows, through `app.host`.
+pub fn open_report_folder(app: &mut App) {
     let Some(dir) = app
         .report_in_status()
         .and_then(Path::parent)
@@ -115,7 +29,7 @@ pub fn open_report_folder_with(app: &mut App, opener: &dyn FolderOpener) {
     else {
         return;
     };
-    if let Err(err) = opener.open_folder(&dir) {
+    if let Err(err) = app.host.open_folder(&dir) {
         app.status_message = Some(err);
     }
 }
@@ -261,21 +175,11 @@ pub fn build_state(app: &App) -> SettingsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::host::RecordingHost;
     use crate::config::{ArchivedFinding, ThemePreference};
     use crate::safety::audit::{AuditEntry, AuditLogger};
     use crate::safety::reg_backup::BackupRecord;
     use slint::Model;
-    use std::cell::RefCell;
-    use std::path::PathBuf;
-
-    struct RecordingOpener(RefCell<Vec<PathBuf>>);
-
-    impl FolderOpener for RecordingOpener {
-        fn open_folder(&self, path: &Path) -> Result<(), String> {
-            self.0.borrow_mut().push(path.to_path_buf());
-            Ok(())
-        }
-    }
 
     #[test]
     fn pages_general_undo_and_logs_project_cleanly() {
@@ -353,102 +257,29 @@ mod tests {
     }
 
     #[test]
-    fn open_log_folder_uses_inert_seam_and_handles_missing_dir() {
-        let mut app = App::new();
-        let recorder = RecordingOpener(RefCell::new(Vec::new()));
-        open_log_folder_with(&mut app, &recorder);
-        assert!(recorder.0.borrow().is_empty());
+    fn open_log_folder_uses_host_seam_and_handles_missing_dir() {
+        let host = RecordingHost::shared();
+        let mut app = App::with_host(host.clone());
+        open_log_folder(&mut app);
+        assert!(host.opened_folders().is_empty());
 
         let temp_dir = std::env::temp_dir().join("winmedic_settings_log_seam");
         app.safety.audit_logger = AuditLogger::with_dir_and_size(temp_dir.clone(), 1024);
-        open_log_folder_with(&mut app, &recorder);
-        assert_eq!(recorder.0.borrow().as_slice(), &[temp_dir]);
+        open_log_folder(&mut app);
+        assert_eq!(host.opened_folders(), vec![temp_dir]);
         assert!(app.status_message.is_some());
 
         // The report folder opens only while the status bar shows a report.
-        recorder.0.borrow_mut().clear();
-        open_report_folder_with(&mut app, &recorder);
-        assert!(recorder.0.borrow().is_empty());
+        host.clear_opened_folders();
+        open_report_folder(&mut app);
+        assert!(host.opened_folders().is_empty());
         app.export_report_with_notice();
         let report = app.report_in_status().expect("exported").to_path_buf();
-        open_report_folder_with(&mut app, &recorder);
+        open_report_folder(&mut app);
         assert_eq!(
-            recorder.0.borrow().as_slice(),
-            &[report.parent().unwrap().to_path_buf()]
+            host.opened_folders(),
+            vec![report.parent().unwrap().to_path_buf()]
         );
         let _ = std::fs::remove_file(report);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn explorer_command_uses_absolute_windows_explorer_path() {
-        let dir = std::env::temp_dir().join("winmedic_explorer_cmd_test");
-        let cmd = explorer_command(&dir).expect("resolve explorer.exe");
-        let program = Path::new(cmd.get_program());
-        assert!(program.is_absolute());
-        assert_eq!(
-            program
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_ascii_lowercase),
-            Some("explorer.exe".to_string())
-        );
-        assert_eq!(
-            program.parent(),
-            Some(crate::utils::cmd::windows_root().as_path())
-        );
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![dir.as_os_str()]);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn system_folder_opener_rejects_ntfs_junction_without_spawning_explorer() {
-        use std::os::windows::process::CommandExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_settings_folder_junc_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let (victim, link) = (root.join("victim"), root.join("logs_link"));
-        std::fs::create_dir_all(&victim).unwrap();
-
-        let made =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&link)
-                .arg(&victim)
-                .creation_flags(0x0800_0000)
-                .output()
-                .unwrap();
-        assert!(made.status.success(), "{made:?}");
-
-        let err = SystemFolderOpener
-            .open_folder(&link)
-            .expect_err("junction log folder must be rejected before spawning explorer");
-        assert!(err.contains("link or junction"), "unexpected err: {err}");
-
-        std::fs::remove_dir(&link).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn prepare_log_folder_rejects_user_owned_precreated_root_when_checked() {
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_settings_folder_acl_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let winmedic = root.join("WinMedic");
-        std::fs::create_dir_all(&winmedic).unwrap();
-        let logs = winmedic.join("logs");
-
-        let err = prepare_log_folder_checked(&logs, true)
-            .expect_err("user-owned pre-created WinMedic root must be rejected");
-        assert!(err.contains("can change"), "unexpected err: {err}");
-        assert!(!logs.exists());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

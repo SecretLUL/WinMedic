@@ -15,7 +15,7 @@ use crate::modules::clock_restart::RESTART_OVERDUE;
 use crate::modules::windows_updates::REBOOT_PENDING;
 use crate::modules::{ModuleStatus, NotChecked};
 use crate::safety::audit::{AuditEntry, AuditLogger};
-use crate::safety::reg_backup::{BackupRecord, RegBackupManager};
+use crate::safety::reg_backup::BackupRecord;
 use crate::utils::updater::{UpdateCheckOutcome, UpdateInfo};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -24,7 +24,8 @@ use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use super::archive::split as split_archived;
-use super::confirm::{ConfirmRequest, SystemActions};
+use super::confirm::ConfirmRequest;
+use super::host::{DesktopHost, InertDesktopHost};
 
 /// One module's dashboard row: id, name, icon and status.
 type ModuleStatusRow = (String, String, String, ModuleStatus);
@@ -182,8 +183,8 @@ pub struct ScanSession {
     pub health_score: u8,
     /// Delta between the previous completed scan snapshot and the latest scan.
     pub last_diff: Option<ScanDiff>,
-    /// Inert-by-default persistence seam for `last_scan_snapshot.json`; wired
-    /// to [`ScanSnapshotStore::real`] only in [`App::enable_real_system_actions`].
+    /// Inert-by-default persistence seam for `last_scan_snapshot.json`;
+    /// provided by [`DesktopHost::snapshot_store`] at `App` construction.
     pub snapshot_store: ScanSnapshotStore,
     pub event_rx: Option<Receiver<ScanEvent>>,
 }
@@ -372,13 +373,13 @@ pub struct App {
     pub usage: UsageState,
     pub overlays: UiOverlays,
 
-    /// What this app is allowed to do to the machine it runs on: browser
-    /// windows, UAC prompts, restore points.
+    /// Stateful, inert-by-default OS port for all desktop side effects
+    /// (clipboard, Explorer folders, persistence, crash probe, updates,
+    /// restore points, and engine construction).
     ///
-    /// Inert unless the caller opts in through
-    /// [`App::enable_real_system_actions`], which only the desktop front end
-    /// does — see [`SystemActions`].
-    pub system_actions: SystemActions,
+    /// Injected once at [`App`] construction; only [`crate::gui::run_native`]
+    /// passes [`crate::app::RealDesktopHost`].
+    pub host: Arc<dyn DesktopHost>,
     pub should_quit: bool,
     /// Set by [`App::request_quit`] while repairs/mutating operations run: the
     /// window closes once they have ended.
@@ -405,22 +406,26 @@ fn report_notice(path: &std::path::Path) -> String {
 }
 
 impl App {
-    /// An app that reads nothing from `%ProgramData%`: the default settings, no
-    /// saved scan, no registry backups listed. What every test builds; the
-    /// window builds [`Self::from_disk`].
-    ///
-    /// It used to read the developer's own config.json, move it aside if it
-    /// did not parse, and load their last scan into every test.
+    /// An app that reads nothing from `%ProgramData%` and performs no desktop
+    /// OS side effects: default settings, no saved scan, and
+    /// [`InertDesktopHost`]. What every test builds; the live window calls
+    /// [`Self::from_disk`].
     pub fn new() -> Self {
-        Self::build(AppConfig::default(), ConfigStatus::Missing, None, false)
+        Self::with_host(Arc::new(InertDesktopHost))
+    }
+
+    /// Build an in-memory app wired to an explicit [`DesktopHost`] port.
+    pub fn with_host(host: Arc<dyn DesktopHost>) -> Self {
+        Self::build(AppConfig::default(), ConfigStatus::Missing, None, host)
     }
 
     /// The app the window runs: the user's settings, their last scan and
-    /// their registry backups. A first start opens directly in Easy mode with
-    /// the compact usage-consent modal when a receiver is configured.
-    pub fn from_disk() -> Self {
+    /// their registry backups, wired once to `host`. A first start opens
+    /// directly in Easy mode with the compact usage-consent modal when a
+    /// receiver is configured.
+    pub fn from_disk(host: Arc<dyn DesktopHost>) -> Self {
         let (config, config_status) = AppConfig::load_reporting();
-        Self::opening(config, config_status, ScanState::load(), true)
+        Self::opening(config, config_status, ScanState::load(), host)
     }
 
     /// [`Self::build`], opening the compact first-start modal once on a first
@@ -429,10 +434,10 @@ impl App {
         config: AppConfig,
         config_status: ConfigStatus,
         saved: Option<ScanState>,
-        list_backups: bool,
+        host: Arc<dyn DesktopHost>,
     ) -> Self {
         let first_start = config_status == ConfigStatus::Missing && saved.is_none();
-        let mut app = Self::build(config, config_status, saved, list_backups);
+        let mut app = Self::build(config, config_status, saved, host);
         if first_start {
             app.open_first_start_modal();
         }
@@ -443,21 +448,13 @@ impl App {
         config: AppConfig,
         config_status: ConfigStatus,
         saved: Option<ScanState>,
-        list_backups: bool,
+        host: Arc<dyn DesktopHost>,
     ) -> Self {
-        let system_actions = SystemActions::default();
-        let audit_logger = AuditLogger::inert();
-        let engine = Arc::new(
-            DiagnosticEngine::new(&config)
-                .with_restore_points(system_actions.restore_point)
-                .with_audit_log(audit_logger.clone()),
-        );
+        let audit_logger = host.audit_logger();
+        let engine = Arc::new(host.build_engine(&config, audit_logger.clone()));
         let audit_entries = audit_logger.recent_history();
-        let backup_records = if list_backups {
-            RegBackupManager::new().list_backups()
-        } else {
-            Vec::new()
-        };
+        let backup_records = host.list_backups();
+        let snapshot_store = host.snapshot_store();
         let (bg_tx, bg_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let (module_progress_list, default_module_statuses) = Self::module_lists(&engine);
@@ -555,7 +552,7 @@ impl App {
                 before_scan: None,
                 health_score: saved_health,
                 last_diff: None,
-                snapshot_store: ScanSnapshotStore::inert(),
+                snapshot_store,
                 event_rx: None,
             },
             repair: RepairSession {
@@ -605,7 +602,7 @@ impl App {
                 session_since: now,
             },
             overlays: UiOverlays::default(),
-            system_actions,
+            host,
             should_quit: false,
             quit_when_repairs_end: false,
             settings_changed_while_busy: false,
@@ -619,34 +616,19 @@ impl App {
         app
     }
 
-    /// Hand this app the real machine.
-    ///
-    /// [`App::new`] builds an app that cannot touch it: confirming a dialog
-    /// opens no browser and raises no UAC prompt, a repair run asks Windows
-    /// for no restore point, and nothing is written to the audit log. That
-    /// default is what keeps `cargo test` — which builds dozens of `App`s —
-    /// off the developer's own desktop. The desktop front end is the one
-    /// caller that wants the real thing, so it is the one caller that opts in.
-    ///
-    /// The engine is rebuilt because it reads
-    /// [`SystemActions::restore_point`] and the audit log at construction
-    /// time.
-    pub fn enable_real_system_actions(&mut self) {
-        self.system_actions = SystemActions::real();
-        self.scan.snapshot_store = ScanSnapshotStore::real();
-        self.safety.audit_logger = AuditLogger::real();
-        self.safety.backup_records = (self.system_actions.list_backups)();
-        self.clamp_backup_selection();
-        self.rebuild_engine();
+    /// Stop all disk persistence for the remainder of this session (config,
+    /// scan state, scan snapshots, and window geometry).
+    pub fn disable_persistence(&mut self) {
+        self.host.disable_persistence();
+        self.scan.snapshot_store = ScanSnapshotStore::inert();
     }
 
-    /// Rebuild the engine from the current config, system actions and audit
+    /// Rebuild the engine from the current config, desktop host, and audit
     /// log.
     pub(super) fn rebuild_engine(&mut self) {
         self.engine = Arc::new(
-            DiagnosticEngine::new(&self.config)
-                .with_restore_points(self.system_actions.restore_point)
-                .with_audit_log(self.safety.audit_logger.clone()),
+            self.host
+                .build_engine(&self.config, self.safety.audit_logger.clone()),
         );
     }
 
@@ -699,7 +681,7 @@ impl App {
         }
         let tx = self.bg_tx.clone();
         let include_prereleases = self.config.check_for_prereleases;
-        let check_fn = self.system_actions.check_for_update;
+        let host = Arc::clone(&self.host);
         handle.spawn(async move {
             let guard_tx = tx.clone();
             let guard = DropGuard::new(move || {
@@ -708,7 +690,7 @@ impl App {
                     outcome: UpdateCheckOutcome::Failed,
                 });
             });
-            let outcome = check_fn(include_prereleases).await;
+            let outcome = host.check_for_update(include_prereleases).await;
             let _ = tx.send(BackgroundEvent::UpdateChecked { manual, outcome });
             guard.disarm();
         });
@@ -718,16 +700,18 @@ impl App {
     /// scan task, and the Run entry of "Start with Windows".
     ///
     /// Like [`App::start_update_check`], not part of [`App::new`]: the desktop
-    /// front end calls it once, after handing the app the real machine. Off the
-    /// UI thread, because asking Task Scheduler starts a program.
+    /// front end calls it once after construction. Off the UI thread, because
+    /// asking Task Scheduler starts a program.
     pub fn clean_up_legacy_registrations(&mut self) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let clean_up = self.system_actions.clean_up_legacy_registrations;
+        let host = Arc::clone(&self.host);
         let tx = self.bg_tx.clone();
         handle.spawn_blocking(move || {
-            let _ = tx.send(BackgroundEvent::LegacyRegistrationsRemoved(clean_up()));
+            let _ = tx.send(BackgroundEvent::LegacyRegistrationsRemoved(
+                host.clean_up_legacy_registrations(),
+            ));
         });
     }
 
@@ -989,7 +973,7 @@ impl App {
                 "Report export is not available while an operation is running.".to_string(),
             );
         }
-        let report_dir = (self.system_actions.reports_dir)();
+        let report_dir = self.host.reports_dir();
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
         let filename = format!("winmedic_report_{}.html", timestamp);
         let path = report_dir.join(filename);
@@ -1036,7 +1020,7 @@ impl App {
     }
 
     /// Copy a privacy-redacted, AI-ready diagnostic summary of the current
-    /// scan to the clipboard via [`SystemActions::copy_to_clipboard`].
+    /// scan to the clipboard via [`DesktopHost::copy_to_clipboard`].
     pub fn copy_for_ai(&mut self) -> Result<(), String> {
         let ctx = AiPromptContext::for_this_pc();
         self.copy_for_ai_with(&ctx).map(|_| ())
@@ -1078,7 +1062,7 @@ impl App {
             ctx,
         );
 
-        match self.system_actions.copy_to_clipboard(&prompt) {
+        match self.host.copy_to_clipboard(&prompt) {
             Ok(()) => {
                 self.overlays.ai_copied_at = Some(Instant::now());
                 self.status_message =
@@ -1096,14 +1080,14 @@ impl App {
 
     /// Persist the latest scan results, health score, and module statuses to disk.
     pub fn save_scan_state(&self) {
-        // Guarded by the same seam as the browser and the UAC prompt: an `App`
-        // that was never handed the real machine does not write to it, and an
-        // in-progress scan must never overwrite the last completed scan on disk.
-        if !self.system_actions.persist_scan_state || self.scan.is_scanning {
+        // Guarded by the desktop host port: an inert `App` never writes to
+        // disk, and an in-progress scan must never overwrite the last
+        // completed scan on disk.
+        if !self.host.persistence_enabled() || self.scan.is_scanning {
             return;
         }
         if let Some(state) = self.scan_to_save() {
-            let _ = state.save();
+            let _ = self.host.save_scan_state(&state);
         }
     }
 

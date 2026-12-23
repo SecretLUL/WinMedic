@@ -31,7 +31,7 @@ fn still_open(saved: ScanState) -> Vec<String> {
         AppConfig::default(),
         ConfigStatus::Missing,
         Some(saved),
-        false,
+        Arc::new(InertDesktopHost),
     );
     assert!(app.scan.archived_issues.is_empty());
     app.issues
@@ -239,16 +239,18 @@ async fn opening_settings_is_inert() {
 /// highest rights stays until the window takes it out.
 #[tokio::test]
 async fn opening_the_window_removes_what_an_earlier_version_registered() {
-    type CleanUp = fn() -> Result<bool, String>;
-    let outcomes: [(CleanUp, bool); 3] = [
-        (|| Ok(false), false),
-        (|| Ok(true), true),
-        (|| Err("access denied".to_string()), true),
+    use crate::app::host::RecordingHost;
+
+    let outcomes: [(Result<bool, String>, bool); 3] = [
+        (Ok(false), false),
+        (Ok(true), true),
+        (Err("access denied".to_string()), true),
     ];
-    for (clean_up, told) in outcomes {
-        let mut app = App::new();
+    for (outcome, told) in outcomes {
+        let host = RecordingHost::shared();
+        host.set_legacy_cleanup_result(outcome);
+        let mut app = App::with_host(host);
         app.status_message = None;
-        app.system_actions.clean_up_legacy_registrations = clean_up;
         app.clean_up_legacy_registrations();
         let event = tokio::time::timeout(Duration::from_secs(5), app.bg_rx.recv())
             .await

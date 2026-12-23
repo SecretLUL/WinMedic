@@ -116,8 +116,8 @@ impl App {
         if was_first_start {
             self.config.check_for_updates = check_updates;
         }
-        let unsaved = if self.system_actions.persist_config {
-            self.config.save().err()
+        let unsaved = if self.host.persistence_enabled() {
+            self.host.save_config(&self.config).err()
         } else {
             None
         };
@@ -264,7 +264,7 @@ impl App {
         }
         let sent = report.json(&self.usage.session, now, &crash_log::windows_build());
         self.usage.last_report = Some(sent.to_string());
-        (self.system_actions.send_usage_data)(receiver, sent.to_string());
+        self.host.send_usage_data(receiver, sent.to_string());
     }
 }
 
@@ -307,7 +307,12 @@ pub(crate) mod tests {
     #[test]
     fn first_start_and_usage_consent_gate_invariants() {
         // 1. First start opens Easy mode with combined modal, keeps sharing off, defers update check.
-        let mut app = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        let mut app = App::opening(
+            AppConfig::default(),
+            ConfigStatus::Missing,
+            None,
+            std::sync::Arc::new(crate::app::InertDesktopHost),
+        );
         assert!(!app.config.advanced_mode && !app.config.share_usage_data);
         assert!(app.usage.question && app.usage.is_first_start && app.usage.updates_checked);
         assert!(!app.usage.consent_checked);
@@ -324,13 +329,23 @@ pub(crate) mod tests {
         assert_eq!(app.config.share_usage_data, app.offers_usage_data());
 
         // On a first start nobody has asked for it yet: Continue alone shares nothing.
-        let mut untouched = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        let mut untouched = App::opening(
+            AppConfig::default(),
+            ConfigStatus::Missing,
+            None,
+            std::sync::Arc::new(crate::app::InertDesktopHost),
+        );
         untouched.usage.receiver = Some(RECEIVER);
         untouched.confirm_usage_question();
         assert!(untouched.config.check_for_updates && !untouched.config.share_usage_data);
 
         // 2. Esc on first start turns both updates and usage data off and clears deferred check.
-        let mut esc_first = App::opening(AppConfig::default(), ConfigStatus::Missing, None, false);
+        let mut esc_first = App::opening(
+            AppConfig::default(),
+            ConfigStatus::Missing,
+            None,
+            std::sync::Arc::new(crate::app::InertDesktopHost),
+        );
         esc_first.start_update_check();
         crate::app::handle_key(&mut esc_first, crate::app::Key::Esc);
         assert!(!esc_first.usage.question && !esc_first.usage.is_first_start);
@@ -357,7 +372,12 @@ pub(crate) mod tests {
                 None,
             ),
         ] {
-            let a = App::opening(AppConfig::default(), status, saved, false);
+            let a = App::opening(
+                AppConfig::default(),
+                status,
+                saved,
+                std::sync::Arc::new(crate::app::InertDesktopHost),
+            );
             assert!(!a.usage.question && !a.config.share_usage_data);
         }
 

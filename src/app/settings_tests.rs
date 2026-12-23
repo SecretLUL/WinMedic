@@ -227,32 +227,29 @@ fn numeric_setting_input_bounds_and_validation() {
 #[tokio::test]
 async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases() {
     use crate::app::ManualUpdateStatus;
+    use crate::app::host::RecordingHost;
     use crate::utils::updater::{UpdateCheckOutcome, UpdateInfo};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    static SAW_PRERELEASE_FLAG: AtomicBool = AtomicBool::new(false);
+    let host = RecordingHost::shared();
+    host.set_update_check_handler(|include_prereleases| {
+        if include_prereleases {
+            UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
+                current_version: "1.1.0".into(),
+                latest_version: "v1.2.0-pre.1".into(),
+                release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0-pre.1"
+                    .into(),
+                release_name: None,
+                release_body: None,
+                download: None,
+            })
+        } else {
+            UpdateCheckOutcome::UpToDate
+        }
+    });
 
-    let mut app = App::new();
+    let mut app = App::with_host(host.clone());
     app.config.check_for_updates = false;
     app.config.check_for_prereleases = true;
-    app.system_actions.check_for_update = |include_prereleases| {
-        SAW_PRERELEASE_FLAG.store(include_prereleases, Ordering::SeqCst);
-        Box::pin(async move {
-            if include_prereleases {
-                UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
-                    current_version: "1.1.0".into(),
-                    latest_version: "v1.2.0-pre.1".into(),
-                    release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0-pre.1"
-                        .into(),
-                    release_name: None,
-                    release_body: None,
-                    download: None,
-                })
-            } else {
-                UpdateCheckOutcome::UpToDate
-            }
-        })
-    };
 
     app.check_for_updates_now();
     assert_eq!(app.update.manual_status, ManualUpdateStatus::Checking);
@@ -264,7 +261,7 @@ async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    assert!(SAW_PRERELEASE_FLAG.load(Ordering::SeqCst));
+    assert_eq!(host.update_check_calls(), vec![true]);
     assert_eq!(
         app.update.manual_status,
         ManualUpdateStatus::UpdateAvailable
@@ -288,12 +285,12 @@ async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    assert!(!SAW_PRERELEASE_FLAG.load(Ordering::SeqCst));
+    assert_eq!(host.update_check_calls(), vec![true, false]);
     assert_eq!(app.update.manual_status, ManualUpdateStatus::UpToDate);
     assert!(app.available_update.is_none());
 
     // Network/parse failure surfaces Failed status cleanly.
-    app.system_actions.check_for_update = |_| Box::pin(async { UpdateCheckOutcome::Failed });
+    host.set_update_check_handler(|_| UpdateCheckOutcome::Failed);
     app.check_for_updates_now();
     for _ in 0..50 {
         app.process_background_events();

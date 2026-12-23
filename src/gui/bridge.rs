@@ -553,15 +553,6 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     }
 }
 
-/// Opens folders for real only in the live window.
-fn folder_opener(app: &App) -> &'static dyn views::settings::FolderOpener {
-    if app.system_actions.persist_config {
-        &views::settings::SystemFolderOpener
-    } else {
-        &views::settings::InertFolderOpener
-    }
-}
-
 /// Wire every Slint callback on [`MainWindow`] to [`WinMedicRuntime`].
 pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>) {
     macro_rules! on {
@@ -669,8 +660,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.export_report_with_notice();
     });
     on_bg!(on_open_report_folder, |rt, _win| {
-        let opener = folder_opener(&rt.app);
-        views::settings::open_report_folder_with(&mut rt.app, opener);
+        views::settings::open_report_folder(&mut rt.app);
     });
     on_bg!(on_copy_for_ai, |rt, _win| {
         let _ = rt.app.copy_for_ai();
@@ -865,8 +855,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.request_remove();
     });
     on_bg!(on_open_log_folder, |rt, _win| {
-        let opener = folder_opener(&rt.app);
-        views::settings::open_log_folder_with(&mut rt.app, opener);
+        views::settings::open_log_folder(&mut rt.app);
     });
 
     // Modals
@@ -878,7 +867,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     });
     on!(on_crash_send, |rt, _win| {
         if let Some(text) = rt.app.send_crash_report() {
-            modals::copy_to_clipboard(&text);
+            let _ = rt.app.host.copy_to_clipboard(&text);
         }
     });
     on!(on_crash_save, |rt, _win| {
@@ -889,14 +878,8 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     });
     on!(on_crash_copy, |rt, _win| {
         if let Some(preview) = rt.app.overlays.crash_report.as_ref().map(|r| r.preview()) {
-            let writer: &dyn modals::ClipboardWriter = if modals::real_clipboard_enabled() {
-                &modals::SystemClipboard
-            } else {
-                &modals::InertClipboard
-            };
             modals::copy_to_clipboard_for_app(
                 &mut rt.app,
-                writer,
                 &preview,
                 "Crash report copied to clipboard.",
             );
@@ -907,14 +890,8 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     });
     on!(on_usage_preview_copy, |rt, _win| {
         if let Some(text) = rt.app.usage.preview.clone() {
-            let writer: &dyn modals::ClipboardWriter = if modals::real_clipboard_enabled() {
-                &modals::SystemClipboard
-            } else {
-                &modals::InertClipboard
-            };
             modals::copy_to_clipboard_for_app(
                 &mut rt.app,
-                writer,
                 &text,
                 "Usage report JSON copied to clipboard.",
             );

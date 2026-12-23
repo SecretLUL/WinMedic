@@ -1403,6 +1403,52 @@ fn runtime_poll_interval_close_guard_pre_hwnd_and_weak_timer() {
 }
 
 #[test]
+fn desktop_host_routes_clipboard_folders_and_geometry_persistence_safely() {
+    use crate::app::host::RecordingHost;
+    use crate::safety::audit::AuditLogger;
+
+    let log_dir = std::env::temp_dir().join("winmedic_gui_host_seam_logs");
+    let host = RecordingHost::shared();
+    host.set_persistence(true);
+    host.set_audit_logger(AuditLogger::with_dir_and_size(log_dir.clone(), 1024 * 1024));
+
+    let mut app = App::with_host(host.clone());
+    app.config.advanced_mode = true;
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    let h = GuiHarness::new(app);
+
+    // Log folder callback routes through DesktopHost without touching OS Explorer.
+    h.window.invoke_open_log_folder();
+    assert_eq!(host.opened_folders(), vec![log_dir]);
+
+    // Modal copy callback routes through DesktopHost without global clipboard state.
+    h.window.invoke_open_usage_preview();
+    h.window.invoke_usage_preview_copy();
+    assert_eq!(host.copied_texts().len(), 1);
+    h.window.invoke_usage_preview_close();
+
+    // Window geometry persists through DesktopHost once while persistence is enabled.
+    {
+        let mut rt = h.runtime.borrow_mut();
+        rt.persist_geometry_once(&h.window);
+        rt.persist_geometry_once(&h.window);
+    }
+    assert_eq!(host.saved_window_geometries().len(), 1);
+
+    // Confirming removal disables persistence before closing so exit writes no geometry file.
+    let remove_host = RecordingHost::shared();
+    remove_host.set_persistence(true);
+    let mut remove_app = App::with_host(remove_host.clone());
+    remove_app.config.advanced_mode = true;
+    let h_remove = GuiHarness::new(remove_app);
+    h_remove.window.invoke_request_remove();
+    h_remove.window.invoke_confirm_accept();
+    assert!(h_remove.app().should_quit);
+    assert!(!h_remove.app().host.persistence_enabled());
+    assert!(remove_host.saved_window_geometries().is_empty());
+}
+
+#[test]
 fn runtime_minimized_sync_and_stale_callback_guards() {
     use crate::engine::runner::ScanEvent;
 
