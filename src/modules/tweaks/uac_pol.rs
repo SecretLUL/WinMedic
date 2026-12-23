@@ -209,47 +209,30 @@ pub trait PolicyFs: Send + Sync {
 }
 
 /// Production filesystem implementation refusing symlinks, junctions, and
-/// non-regular files.
+/// non-regular files through the central [`crate::utils::acl`] gatekeeper
+/// (`FILE_FLAG_OPEN_REPARSE_POINT` + parent directory pin + `same_final_path`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdPolicyFs;
 
-fn ensure_regular_non_reparse_file(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} could not be inspected: {e}", path.display())),
-    };
-    #[cfg(windows)]
-    let is_reparse = {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    };
-    #[cfg(not(windows))]
-    let is_reparse = meta.file_type().is_symlink();
-    if is_reparse {
-        return Err(format!("{} is a symbolic link or junction", path.display()));
-    }
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    Ok(Some(meta))
-}
-
 impl PolicyFs for StdPolicyFs {
     fn read_pol(&self, path: &Path) -> Result<PolFileRead, String> {
-        let Some(meta) = ensure_regular_non_reparse_file(path)? else {
-            return Ok(PolFileRead::Missing);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let mut file = match crate::utils::acl::open_file_no_follow(path, &mut opts, false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PolFileRead::Missing),
+            Err(e) => return Err(format!("{} could not be opened: {e}", path.display())),
         };
-        let len = meta.len();
+        let len = file
+            .metadata()
+            .map_err(|e| format!("{} could not be inspected: {e}", path.display()))?
+            .len();
         if len == 0 {
             return Ok(PolFileRead::Present {
                 len: 0,
                 header: Vec::new(),
             });
         }
-        let mut file = std::fs::File::open(path)
-            .map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
         let mut buf = [0u8; 8];
         let mut filled = 0usize;
         while filled < buf.len() {
@@ -267,9 +250,13 @@ impl PolicyFs for StdPolicyFs {
     }
 
     fn read_all(&self, path: &Path) -> Result<Vec<u8>, String> {
-        let Some(meta) = ensure_regular_non_reparse_file(path)? else {
-            return Err(format!("{} does not exist", path.display()));
-        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let file = crate::utils::acl::open_file_no_follow(path, &mut opts, false)
+            .map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{} could not be inspected: {e}", path.display()))?;
         if meta.len() > MAX_POL_BACKUP_BYTES {
             return Err(format!(
                 "{} is {} bytes, exceeding the {} byte automatic backup limit",
@@ -278,8 +265,6 @@ impl PolicyFs for StdPolicyFs {
                 MAX_POL_BACKUP_BYTES
             ));
         }
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
         let mut bytes = Vec::new();
         file.take(MAX_POL_BACKUP_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -295,11 +280,11 @@ impl PolicyFs for StdPolicyFs {
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), String> {
-        if ensure_regular_non_reparse_file(path)?.is_none() {
-            return Ok(());
+        match crate::utils::acl::remove_file_no_follow(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{} could not be removed: {e}", path.display())),
         }
-        std::fs::remove_file(path)
-            .map_err(|e| format!("{} could not be removed: {e}", path.display()))
     }
 }
 

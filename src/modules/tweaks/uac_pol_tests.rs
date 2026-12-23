@@ -825,3 +825,63 @@ fn std_policy_fs_and_path_probe_handle_temp_files_and_directories() {
     assert_eq!(probe.probe(&sub), PathProbe::Missing);
     assert_eq!(probe.probe(&missing), PathProbe::Missing);
 }
+
+#[cfg(windows)]
+#[test]
+fn std_policy_fs_rejects_junction_parent_and_leaf_without_touching_target() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let dir = TempDir::new("uac_pol_junction");
+    let victim = dir.create_dir("victim");
+    let victim_pol = victim.join("Registry.pol");
+    std::fs::write(&victim_pol, b"BADPOL").unwrap();
+
+    let parent_junc = dir.join("parent_link");
+    let made = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&parent_junc)
+        .arg(&victim)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+
+    let real_parent = dir.create_dir("real_parent");
+    let leaf_junc = real_parent.join("Registry.pol");
+    let made_leaf = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&leaf_junc)
+        .arg(&victim)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(made_leaf.status.success());
+
+    let fs = StdPolicyFs;
+    for (case, target) in [
+        (
+            "existing_behind_parent_junction",
+            parent_junc.join("Registry.pol"),
+        ),
+        (
+            "missing_behind_parent_junction",
+            parent_junc.join("Missing.pol"),
+        ),
+        ("leaf_junction", leaf_junc.clone()),
+    ] {
+        assert!(fs.read_pol(&target).is_err(), "read_pol case={case}");
+        assert!(fs.read_all(&target).is_err(), "read_all case={case}");
+        assert!(fs.remove_file(&target).is_err(), "remove_file case={case}");
+    }
+
+    // Non-link missing parent still reports Missing cleanly and removes as no-op.
+    let absent = dir.join(r"no_such_parent\Registry.pol");
+    assert_eq!(fs.read_pol(&absent).unwrap(), PolFileRead::Missing);
+    assert!(fs.remove_file(&absent).is_ok());
+
+    assert_eq!(std::fs::read(&victim_pol).unwrap(), b"BADPOL");
+
+    let _ = std::fs::remove_dir(&leaf_junc);
+    let _ = std::fs::remove_dir(&parent_junc);
+}

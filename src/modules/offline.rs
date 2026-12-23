@@ -2390,113 +2390,17 @@ fn random_sfc_log_nonce() -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
-#[cfg(windows)]
-fn handle_file_attributes(file: &std::fs::File) -> std::io::Result<u32> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(info.dwFileAttributes)
-}
-
-#[cfg(windows)]
-fn final_path_of_handle(file: &std::fs::File) -> std::io::Result<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-
-    let mut buffer = vec![0u16; 512];
-    loop {
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                0,
-            )
-        } as usize;
-        match len {
-            0 => return Err(std::io::Error::last_os_error()),
-            len if len < buffer.len() => {
-                buffer.truncate(len);
-                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
-                return Ok(crate::utils::acl::plain(&path));
-            }
-            len => buffer.resize(len, 0),
-        }
-    }
-}
-
-#[cfg(windows)]
-fn open_locked_sfc_log_dir(
-    dir: &Path,
-    label: &str,
-    require_admin_acl: bool,
-) -> Result<std::fs::File, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    // Omit `FILE_SHARE_DELETE` so nobody can rename or delete `dir` (or any
-    // ancestor) while offline SFC runs and while we read/clean up its log.
-    let handle = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .map_err(|e| format!("Could not open {label} folder '{}': {e}", dir.display()))?;
-
-    let attrs = handle_file_attributes(&handle)
-        .map_err(|e| format!("Could not inspect {label} folder '{}': {e}", dir.display()))?;
-    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!(
-            "Refusing to use {label} folder '{}': it is a symlink or junction.",
-            dir.display()
-        ));
-    }
-    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
-        return Err(format!(
-            "Refusing to use {label} path '{}': it is not a directory.",
-            dir.display()
-        ));
-    }
-    if require_admin_acl
-        && let Some(who) =
-            crate::utils::acl::who_else_can_change_file(&handle, crate::utils::acl::Part::Store)
-                .map_err(|e| {
-                    format!(
-                        "Could not verify permissions on {label} folder '{}': {e}",
-                        dir.display()
-                    )
-                })?
-    {
-        return Err(format!(
-            "Refusing to use {label} folder '{}': {who} can modify it.",
-            dir.display()
-        ));
-    }
-    Ok(handle)
-}
-
 /// RAII guard for an offline `sfc.exe /OFFLOGFILE=...` path.
 ///
 /// Holds the containing directory (and, under `%ProgramData%\WinMedic`, its
-/// parent folder) open without `FILE_SHARE_DELETE` for the duration of the SFC
-/// run so no other process can swap the directory for a junction, and removes
-/// the temporary log file safely on drop without following reparse points.
+/// parent folder) pinned open without `FILE_SHARE_DELETE` via the central `acl`
+/// gatekeeper for the duration of the SFC run so no other process can swap the
+/// directory for a junction, and removes the temporary log file safely on drop
+/// through a verified non-following handle.
 struct OfflineSfcLogGuard {
+    pinned_dir: crate::utils::acl::PinnedDir,
+    file_name: std::ffi::OsString,
     path: PathBuf,
-    #[cfg(windows)]
-    _parent_handle: Option<std::fs::File>,
-    #[cfg(windows)]
-    _dir_handle: std::fs::File,
 }
 
 impl OfflineSfcLogGuard {
@@ -2507,18 +2411,7 @@ impl OfflineSfcLogGuard {
 
 impl Drop for OfflineSfcLogGuard {
     fn drop(&mut self) {
-        // Refuse to unlink if something turned the path into a reparse point.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
-                && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            {
-                return;
-            }
-        }
-        let _ = std::fs::remove_file(&self.path);
+        let _ = self.pinned_dir.remove_file(&self.file_name);
     }
 }
 
@@ -2526,139 +2419,81 @@ fn prepare_offline_sfc_log(
     dir: &Path,
     require_admin_acl: bool,
 ) -> Result<OfflineSfcLogGuard, String> {
-    // Reject any pre-existing junction/symlink anywhere on the ancestor chain
-    // BEFORE creating missing folders so we never create directories beneath a
-    // link.
-    if let Some(existing_ancestor) = dir.ancestors().find(|p| p.exists())
-        && !crate::utils::fs_stats::reached_without_link(existing_ancestor)
+    // When admin ACL enforcement is enabled and `dir` sits beneath a non-root
+    // parent folder other than `%ProgramData%` (such as
+    // `%ProgramData%\WinMedic\offline_sfc`), pin and ACL-verify that parent
+    // BEFORE creating `dir` via `acl::open_app_dir_at`.
+    let program_data = crate::safety::reg_backup::program_data();
+    let pinned_dir = if require_admin_acl
+        && let Some(parent) = dir.parent()
+        && parent.parent().is_some()
+        && !parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&program_data.to_string_lossy())
+        && let Some(leaf) = dir.file_name().and_then(|n| n.to_str())
     {
-        return Err(format!(
-            "Refusing to use offline SFC log folder '{}': '{}' is reached through a symlink or junction.",
-            dir.display(),
-            existing_ancestor.display()
-        ));
+        crate::utils::acl::open_app_dir_at(
+            parent,
+            Some(leaf),
+            crate::utils::acl::DirAccess::AdminOnly,
+            true,
+            true,
+        )
+    } else {
+        crate::utils::acl::pin_dir(
+            dir,
+            true,
+            crate::utils::acl::DirAccess::AdminOnly,
+            require_admin_acl,
+        )
     }
+    .map_err(|e| {
+        format!(
+            "Refusing to use offline SFC log folder '{}': {e}",
+            dir.display()
+        )
+    })?;
 
-    #[cfg(windows)]
-    let (canonical_dir, parent_handle, dir_handle) = {
-        // When admin ACL enforcement is enabled and `dir` sits beneath a
-        // non-root parent folder (such as `%ProgramData%\WinMedic\offline_sfc`),
-        // create, pin (without FILE_SHARE_DELETE), and ACL-verify that parent
-        // BEFORE creating `dir` so an unprivileged user who pre-created the
-        // parent cannot race a reparse swap or own the parent of `dir`.
-        let program_data = crate::safety::reg_backup::program_data();
-        let parent_handle = if require_admin_acl
-            && let Some(parent) = dir.parent()
-            && parent.parent().is_some()
-            && !parent
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&program_data.to_string_lossy())
-        {
-            crate::utils::acl::create_admin_only_dir(parent).map_err(|e| {
-                format!(
-                    "Could not create admin-only offline SFC log parent '{}': {e}",
-                    parent.display()
-                )
-            })?;
-            Some(open_locked_sfc_log_dir(
-                parent,
-                "offline SFC log parent",
-                true,
-            )?)
-        } else {
-            None
-        };
-
-        if require_admin_acl {
-            crate::utils::acl::create_admin_only_dir(dir).map_err(|e| {
-                format!(
-                    "Could not create admin-only offline SFC log folder '{}': {e}",
-                    dir.display()
-                )
-            })?;
-        } else {
-            std::fs::create_dir_all(dir).map_err(|e| {
-                format!(
-                    "Could not create offline SFC log folder '{}': {e}",
-                    dir.display()
-                )
-            })?;
-        }
-
-        let dir_handle = open_locked_sfc_log_dir(dir, "offline SFC log", require_admin_acl)?;
-        if !crate::utils::fs_stats::reached_without_link(dir) {
-            return Err(format!(
-                "Refusing to use offline SFC log folder '{}': an ancestor is a symlink or junction.",
-                dir.display()
-            ));
-        }
-        let canonical = final_path_of_handle(&dir_handle).map_err(|e| {
-            format!(
-                "Could not resolve canonical path of offline SFC log folder '{}': {e}",
-                dir.display()
-            )
-        })?;
-        (canonical, parent_handle, dir_handle)
-    };
-
-    #[cfg(not(windows))]
-    let canonical_dir = {
-        std::fs::create_dir_all(dir).map_err(|e| {
-            format!(
-                "Could not create offline SFC log folder '{}': {e}",
-                dir.display()
-            )
-        })?;
-        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
-    };
-
-    // Reserve a fresh, unpredictable filename with `create_new(true)` (and
-    // `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) so a pre-planted file or link
-    // can never be reused.
-    let mut reserved: Option<PathBuf> = None;
+    // Reserve a fresh, unpredictable filename with `create_new(true)` via the
+    // pinned directory gatekeeper (`FILE_FLAG_OPEN_REPARSE_POINT` +
+    // `same_final_path`) so a pre-planted file or link can never be reused.
+    let mut reserved: Option<std::ffi::OsString> = None;
     for _ in 0..16 {
-        let candidate = canonical_dir.join(format!(
+        let file_name = std::ffi::OsString::from(format!(
             "winmedic_offline_sfc_{}.log",
             random_sfc_log_nonce()
         ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        match opts.open(&candidate) {
+        match pinned_dir.open_file(&file_name, &mut opts, 0, false) {
             Ok(file) => {
                 // Close the handle so `sfc.exe` can write to the reserved file.
                 drop(file);
-                reserved = Some(candidate);
+                reserved = Some(file_name);
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(format!(
                     "Could not create offline SFC log file '{}': {e}",
-                    candidate.display()
+                    pinned_dir.path().join(&file_name).display()
                 ));
             }
         }
     }
 
-    let path = reserved.ok_or_else(|| {
+    let file_name = reserved.ok_or_else(|| {
         format!(
             "Could not allocate a unique offline SFC log file under '{}'.",
-            canonical_dir.display()
+            pinned_dir.path().display()
         )
     })?;
+    let path = pinned_dir.path().join(&file_name);
 
     Ok(OfflineSfcLogGuard {
+        pinned_dir,
+        file_name,
         path,
-        #[cfg(windows)]
-        _parent_handle: parent_handle,
-        #[cfg(windows)]
-        _dir_handle: dir_handle,
     })
 }
 
@@ -2667,16 +2502,7 @@ fn prepare_offline_sfc_log(
 fn read_verified_sfc_log(path: &Path, require_admin_acl: bool) -> Result<String, String> {
     use std::io::Read;
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-
-    let mut file = match opts.open(path) {
+    let mut file = match crate::utils::acl::open_locked_read_file(path, require_admin_acl) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(e) => {
@@ -2686,48 +2512,6 @@ fn read_verified_sfc_log(path: &Path, require_admin_acl: bool) -> Result<String,
             ));
         }
     };
-
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        };
-        let attrs = handle_file_attributes(&file).map_err(|e| {
-            format!(
-                "Could not inspect offline SFC log '{}': {e}",
-                path.display()
-            )
-        })?;
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(format!(
-                "Refusing to read offline SFC log '{}': it is a symlink or reparse point.",
-                path.display()
-            ));
-        }
-        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return Err(format!(
-                "Refusing to read offline SFC log '{}': it is a directory.",
-                path.display()
-            ));
-        }
-        if require_admin_acl
-            && let Some(who) =
-                crate::utils::acl::who_else_can_change_file(&file, crate::utils::acl::Part::File)
-                    .map_err(|e| {
-                        format!(
-                            "Could not verify permissions on offline SFC log '{}': {e}",
-                            path.display()
-                        )
-                    })?
-        {
-            return Err(format!(
-                "Refusing to trust offline SFC log '{}': {who} can modify it.",
-                path.display()
-            ));
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = require_admin_acl;
 
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
@@ -4258,7 +4042,7 @@ path                    \\Windows\\system32\\winload.efi\r\n";
         let runner = sfc_log_mock(&[]);
         let module =
             OfflineModule::with_runner(target.clone(), runner.clone(), CancellationToken::new())
-                .with_sfc_log_dir(junction_dir);
+                .with_sfc_log_dir(junction_dir.clone());
         assert!(module.fix("offline_sfc_corrupt", None).await.is_err());
         assert!(
             runner.executed().is_empty(),
@@ -4282,8 +4066,14 @@ path                    \\Windows\\system32\\winload.efi\r\n";
             "sfc.exe must never run when admin ACL check fails"
         );
 
-        // 3. Reading a directory or reparse point through `read_verified_sfc_log` fails closed.
+        // 3. Reading a directory or a file behind a junction through
+        //    `read_verified_sfc_log` fails closed (verifying `same_final_path`).
         assert!(read_verified_sfc_log(&real_target_dir, false).is_err());
+        let real_log = real_target_dir.join("sfc.log");
+        std::fs::write(&real_log, b"ok").unwrap();
+        assert!(read_verified_sfc_log(&junction_dir.join("sfc.log"), false).is_err());
+        assert!(prepare_offline_sfc_log(&junction_dir.join("nested"), false).is_err());
+        assert!(!real_target_dir.join("nested").exists());
     }
 
     #[tokio::test]
