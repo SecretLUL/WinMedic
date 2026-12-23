@@ -68,28 +68,9 @@ impl CliOutcome {
         }
     }
 
-    /// Outcome that emits nothing and exits with `exit_code`.
-    pub fn silent(exit_code: u8) -> Self {
-        Self {
-            exit_code,
-            stdout: None,
-            stderr: None,
-        }
-    }
-
     /// Whether this outcome ended with a non-zero exit code.
     pub fn is_error(&self) -> bool {
         self.exit_code != exit_code::OK
-    }
-
-    /// Primary rendered payload (`stdout` if non-empty, otherwise `stderr`,
-    /// otherwise `""`).
-    pub fn primary_output(&self) -> &str {
-        self.stdout
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(self.stderr.as_deref())
-            .unwrap_or("")
     }
 
     /// Emit non-empty `stdout` / `stderr` content to the process streams and
@@ -230,19 +211,31 @@ pub fn render_json<T: Serialize>(
     serde_json::to_string_pretty(&json).map_err(|e| e.to_string())
 }
 
+fn redact_value_into<S: Serialize + ?Sized, D: DeserializeOwned>(
+    value: &S,
+    identity: &Identity,
+) -> Option<D> {
+    let mut json = serde_json::to_value(value).ok()?;
+    redact_json_value(&mut json, identity);
+    serde_json::from_value(json).ok()
+}
+
 /// Redact a typed value by round-tripping through `serde_json::Value` with
 /// enum-safe [`redact_json_value`].
 pub fn redact_via_json<T: Serialize + DeserializeOwned + Clone>(
     value: &T,
     identity: &Identity,
 ) -> T {
-    if let Ok(mut json) = serde_json::to_value(value) {
-        redact_json_value(&mut json, identity);
-        if let Ok(redacted) = serde_json::from_value(json) {
-            return redacted;
-        }
-    }
-    value.clone()
+    redact_value_into(value, identity).unwrap_or_else(|| value.clone())
+}
+
+/// Redact a slice of typed values by round-tripping through
+/// `serde_json::Value` with enum-safe [`redact_json_value`].
+pub fn redact_slice_via_json<T: Serialize + DeserializeOwned + Clone>(
+    items: &[T],
+    identity: &Identity,
+) -> Vec<T> {
+    redact_value_into(items, identity).unwrap_or_else(|| items.to_vec())
 }
 
 /// Render a structured report as either pretty JSON (always on `stdout`) or
@@ -664,7 +657,6 @@ mod tests {
                 "ok payload\n",
                 "",
                 false,
-                "ok payload",
             ),
             (
                 "stderr_only",
@@ -673,7 +665,6 @@ mod tests {
                 "",
                 "usage error\n",
                 true,
-                "usage error",
             ),
             (
                 "both_streams",
@@ -682,16 +673,18 @@ mod tests {
                 "summary\n",
                 "detail error\n",
                 true,
-                "summary",
             ),
             (
-                "silent",
-                CliOutcome::silent(exit_code::OK),
+                "no_streams",
+                CliOutcome {
+                    exit_code: exit_code::OK,
+                    stdout: None,
+                    stderr: None,
+                },
                 exit_code::OK,
                 "",
                 "",
                 false,
-                "",
             ),
             (
                 "empty_strings_suppressed",
@@ -700,26 +693,15 @@ mod tests {
                 "",
                 "",
                 true,
-                "",
             ),
         ];
 
-        for (
-            case,
-            outcome,
-            expected_code,
-            expected_out,
-            expected_err,
-            expected_is_err,
-            expected_primary,
-        ) in cases
-        {
+        for (case, outcome, expected_code, expected_out, expected_err, expected_is_err) in cases {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = outcome.emit_to(&mut out, &mut err);
             assert_eq!(code, expected_code, "{case}");
             assert_eq!(outcome.is_error(), expected_is_err, "{case}");
-            assert_eq!(outcome.primary_output(), expected_primary, "{case}");
             assert_eq!(String::from_utf8(out).unwrap(), expected_out, "{case}");
             assert_eq!(String::from_utf8(err).unwrap(), expected_err, "{case}");
         }

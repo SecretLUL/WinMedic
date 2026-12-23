@@ -11,12 +11,12 @@ pub mod output;
 
 pub use command::{
     CliArgs, CliCommand, InspectCommand, IssueIdError, MAX_ISSUE_ID_LEN, SafetyCommand, ScanAction,
-    ScanCommand, ScanTarget, TargetedFixCommand, TargetedFixMode, crash_mode, parse_issue_id_list,
+    ScanCommand, ScanTarget, TargetedFixCommand, TargetedFixMode, parse_issue_id_list,
     validate_issue_id,
 };
 pub use output::{
-    CliOutcome, OutputOptions, redact_json_str, redact_json_value, redact_str, redact_text,
-    redact_via_json,
+    CliOutcome, OutputOptions, redact_json_str, redact_json_value, redact_slice_via_json,
+    redact_str, redact_text, redact_via_json,
 };
 
 use crate::app;
@@ -44,6 +44,7 @@ use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::crash_report::Identity;
 use crate::utils::self_remove::remove_own_folder_checked;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -256,33 +257,6 @@ pub fn run_inspection_command_with(
     }
 }
 
-/// Run a read-only inspection command parsed into [`CliArgs`] against the live
-/// machine's saved files and registered modules.
-pub fn run_inspection(args: &CliArgs) -> u8 {
-    run_inspection_with(args, &cli_inspect::InspectEnv::real()).emit()
-}
-
-fn run_inspection_with(args: &CliArgs, env: &cli_inspect::InspectEnv) -> CliOutcome {
-    match CliCommand::resolve(args.clone()) {
-        Ok(CliCommand::Inspect { command, output }) => {
-            run_inspection_command_with(&command, output, env)
-        }
-        Ok(_) => CliOutcome::stderr(exit_code::USAGE, "No inspection command specified."),
-        Err(err) => CliOutcome::stderr(exit_code::USAGE, err),
-    }
-}
-
-/// Run a headless CLI invocation against the real machine.
-pub async fn run_headless(args: CliArgs) -> Result<u8, Box<dyn std::error::Error>> {
-    let command = match CliCommand::resolve(args) {
-        Ok(cmd) => cmd,
-        Err(err) => {
-            return Ok(CliOutcome::stderr(exit_code::USAGE, format!("WinMedic: {err}")).emit());
-        }
-    };
-    run_headless_command(command).await
-}
-
 /// Dispatch an already-resolved [`CliCommand`] against the real machine.
 pub async fn run_headless_command(command: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
     match command {
@@ -410,48 +384,141 @@ async fn run_headless_command_with(
     }
 }
 
-fn emit_scan_json(
-    issues: &[Issue],
-    health_score: u8,
-    audit_entries: &[crate::safety::audit::AuditEntry],
-    notes: &[String],
-    scan_diff: Option<&ScanDiff>,
-    redact: Option<&Identity>,
-    emit_json: &mut impl FnMut(&str),
-) {
-    let raw = DiagnosticReporter::to_json_with_diff(
-        issues,
-        health_score,
-        audit_entries,
-        notes,
-        scan_diff,
-    );
-    if let Some(identity) = redact {
-        emit_json(&redact_json_str(&raw, identity));
-    } else {
-        emit_json(&raw);
+struct PreparedScan<'a> {
+    engine: Arc<DiagnosticEngine>,
+    selected_modules: Option<Vec<Arc<dyn modules::DiagnosticModule>>>,
+    offline_dir: Option<&'a Path>,
+}
+
+struct ScanRenderCtx<'a> {
+    output: OutputOptions,
+    identity: &'a Identity,
+}
+
+impl ScanRenderCtx<'_> {
+    fn quiet(&self) -> bool {
+        self.output.json
+    }
+
+    fn redact(&self) -> bool {
+        self.output.redact
+    }
+
+    fn scrub<'s>(&self, text: &'s str) -> Cow<'s, str> {
+        redact_str(text, self.output.redact, self.identity)
+    }
+
+    fn emit_scan_json(
+        &self,
+        issues: &[Issue],
+        health_score: u8,
+        audit_entries: &[crate::safety::audit::AuditEntry],
+        notes: &[String],
+        scan_diff: Option<&ScanDiff>,
+        emit_json: &mut impl FnMut(&str),
+    ) {
+        let raw = DiagnosticReporter::to_json_with_diff(
+            issues,
+            health_score,
+            audit_entries,
+            notes,
+            scan_diff,
+        );
+        if self.output.redact {
+            emit_json(&redact_json_str(&raw, self.identity));
+        } else {
+            emit_json(&raw);
+        }
+    }
+
+    fn write_artifact<E: std::fmt::Display>(
+        &self,
+        path: &Path,
+        title_label: &str,
+        lower_label: &str,
+        scan_cancelled: bool,
+        write: impl FnOnce(&Path) -> Result<(), E>,
+    ) -> bool {
+        let display = path.display().to_string();
+        let safe_path = self.scrub(&display);
+        if scan_cancelled {
+            eprintln!(
+                "The {lower_label} was not written to '{safe_path}': the scan was cancelled."
+            );
+            return false;
+        }
+        match write(path) {
+            Ok(()) => {
+                if !self.quiet() {
+                    println!("{title_label} saved: {safe_path}");
+                }
+                false
+            }
+            Err(e) => {
+                let err_text = e.to_string();
+                eprintln!(
+                    "Could not save the {lower_label} to '{safe_path}': {}",
+                    self.scrub(&err_text)
+                );
+                true
+            }
+        }
     }
 }
 
-async fn run_scan_command(
-    scan: ScanCommand,
-    env: HeadlessEnv,
-    mut emit_json: impl FnMut(&str),
-) -> Result<u8, Box<dyn std::error::Error>> {
-    let quiet = scan.output.json;
-    let redact = scan.output.redact;
-    let is_offline = matches!(scan.target, ScanTarget::Offline { .. });
-    let is_filtered = matches!(scan.target, ScanTarget::Online { filter: Some(_) });
-    let runs_repairs = scan.runs_repairs();
-    let dry_run = scan.is_dry_run();
-    let no_vss = scan.no_vss();
+struct ReportPayload<'a> {
+    issues: Cow<'a, [Issue]>,
+    notes: Cow<'a, [String]>,
+    scan_diff: Option<Cow<'a, ScanDiff>>,
+}
 
-    let (active_engine, selected_modules, offline_dir) = match &scan.target {
+impl<'a> ReportPayload<'a> {
+    fn prepare(
+        issues: &'a [Issue],
+        notes: &'a [String],
+        scan_diff: Option<&'a ScanDiff>,
+        ctx: &ScanRenderCtx<'_>,
+    ) -> Self {
+        if ctx.redact() {
+            Self {
+                issues: Cow::Owned(redact_slice_via_json(issues, ctx.identity)),
+                notes: Cow::Owned(notes.iter().map(|n| redact_text(n, ctx.identity)).collect()),
+                scan_diff: scan_diff.map(|diff| Cow::Owned(redact_via_json(diff, ctx.identity))),
+            }
+        } else {
+            Self {
+                issues: Cow::Borrowed(issues),
+                notes: Cow::Borrowed(notes),
+                scan_diff: scan_diff.map(Cow::Borrowed),
+            }
+        }
+    }
+}
+
+struct ScanPhaseOutcome {
+    raw_issues: Vec<Issue>,
+    notes: Vec<String>,
+    failed_modules: HashMap<String, String>,
+    cancelled: bool,
+}
+
+struct RepairPhaseOutcome {
+    issues: Vec<Issue>,
+    fixed: usize,
+    failed: usize,
+    cancelled: bool,
+}
+
+fn prepare_scan_target<'a>(
+    target: &'a ScanTarget,
+    env: &HeadlessEnv,
+) -> Result<PreparedScan<'a>, u8> {
+    match target {
         ScanTarget::Offline { windows_dir } => {
             let target = match OfflineTarget::from_windows_dir(windows_dir) {
                 Ok(target) => target,
                 Err(err) => {
-                    return Ok(
+                    return Err(
                         CliOutcome::stderr(exit_code::USAGE, format!("WinMedic: {err}")).emit(),
                     );
                 }
@@ -466,14 +533,18 @@ async fn run_scan_command(
             let mut engine = DiagnosticEngine::with_modules(vec![Arc::new(offline_mod)])
                 .with_audit_log(env.audit_logger.clone());
             engine.verbose_logging = env.config.verbose_logging;
-            (Arc::new(engine), None, Some(windows_dir.as_path()))
+            Ok(PreparedScan {
+                engine: Arc::new(engine),
+                selected_modules: None,
+                offline_dir: Some(windows_dir.as_path()),
+            })
         }
         ScanTarget::Online { filter } => {
-            let selected = if let Some(filter) = filter {
+            let selected_modules = if let Some(filter) = filter {
                 match env.engine.filter_modules(filter) {
                     Ok(modules) => Some(modules),
                     Err(err) => {
-                        return Ok(CliOutcome::stderr(
+                        return Err(CliOutcome::stderr(
                             exit_code::USAGE,
                             format!("WinMedic: {err}"),
                         )
@@ -483,26 +554,42 @@ async fn run_scan_command(
             } else {
                 None
             };
-            (env.engine.clone(), selected, None)
+            Ok(PreparedScan {
+                engine: env.engine.clone(),
+                selected_modules,
+                offline_dir: None,
+            })
         }
-    };
+    }
+}
 
-    // A report covers what this run did, not the whole audit history.
-    let run_started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let this_run = || {
-        DiagnosticReporter::audit_since(&env.audit_logger.history_since(&run_started), &run_started)
-    };
+async fn flush_offline_hives(is_offline: bool, offline_live: bool) {
+    if is_offline {
+        // Ensure any Drop-triggered hive unload completes before exiting or
+        // starting offline DISM/SFC repairs.
+        flush_pending_unloads(Duration::from_secs(10)).await;
+        if offline_live {
+            unload_all_live_hives_sync();
+        }
+    }
+}
 
+async fn execute_scan_phase(
+    prepared: &PreparedScan<'_>,
+    dry_run: bool,
+    env: &HeadlessEnv,
+    ctx: &ScanRenderCtx<'_>,
+) -> Result<ScanPhaseOutcome, Box<dyn std::error::Error>> {
     let (tx, mut rx) = channel::<ScanEvent>(100);
 
-    if !quiet {
+    if !ctx.quiet() {
         DiagnosticReporter::print_banner();
-        if let Some(dir) = offline_dir {
+        if let Some(dir) = prepared.offline_dir {
             println!(
                 "Starting offline WinMedic diagnostics for {}...\n",
                 dir.display()
             );
-        } else if let Some(ref selected) = selected_modules {
+        } else if let Some(ref selected) = prepared.selected_modules {
             let ids = selected
                 .iter()
                 .map(|m| m.id())
@@ -518,8 +605,8 @@ async fn run_scan_command(
     }
 
     let scan_cancel = env.cancel.clone();
-    let engine_for_scan = active_engine.clone();
-    let scan_modules = selected_modules.clone();
+    let engine_for_scan = prepared.engine.clone();
+    let scan_modules = prepared.selected_modules.clone();
     let engine_handle = tokio::spawn(async move {
         match scan_modules {
             Some(modules) => {
@@ -531,14 +618,13 @@ async fn run_scan_command(
         }
     });
 
-    let mut scan_cancelled = false;
+    let mut cancelled = false;
     let mut failed_modules = HashMap::new();
     let mut not_checked = Vec::new();
-    let identity = &env.ai_prompt_context.identity;
 
     while let Some(evt) = rx.recv().await {
         match &evt {
-            ScanEvent::ScanCancelled { .. } => scan_cancelled = true,
+            ScanEvent::ScanCancelled { .. } => cancelled = true,
             ScanEvent::ModuleFinished {
                 module_id,
                 not_checked: notes,
@@ -549,14 +635,14 @@ async fn run_scan_command(
             }
             _ => {}
         }
-        if quiet {
+        if ctx.quiet() {
             continue;
         }
         match evt {
             ScanEvent::ModuleStarted(id) => println!("Scanning module '{}'...", id),
             ScanEvent::ModuleProgressUpdate(prog) => {
                 if let Some(msg) = prog.log_message {
-                    println!("   └─ {}", redact_str(&msg, redact, identity));
+                    println!("   └─ {}", ctx.scrub(&msg));
                 }
             }
             ScanEvent::ModuleFinished {
@@ -570,15 +656,11 @@ async fn run_scan_command(
                     issues.len()
                 );
                 for note in not_checked {
-                    println!("[!] {}", redact_str(&note, redact, identity));
+                    println!("[!] {}", ctx.scrub(&note));
                 }
             }
             ScanEvent::ModuleFailed { module_id, error } => {
-                println!(
-                    "[X] Module '{}' failed: {}",
-                    module_id,
-                    redact_str(&error, redact, identity)
-                );
+                println!("[X] Module '{}' failed: {}", module_id, ctx.scrub(&error));
             }
             ScanEvent::ScanCancelled {
                 completed_modules,
@@ -593,79 +675,295 @@ async fn run_scan_command(
         }
     }
 
-    let notes: Vec<String> = not_checked.iter().map(|n| n.note.clone()).collect();
-
-    // Archived findings are left out of everything below, as in the window:
-    // the score, the reports, the repairs and the exit code.
     let raw_issues = engine_handle.await?;
-    if is_offline {
-        // Ensure any Drop-triggered hive unload completes before exiting or
-        // starting offline DISM/SFC repairs.
-        flush_pending_unloads(Duration::from_secs(10)).await;
-        if env.offline_live {
-            unload_all_live_hives_sync();
-        }
-    }
-    let (mut issues, archived) = if is_offline {
-        (raw_issues, Vec::new())
-    } else {
-        app::archive::split(raw_issues, &env.config.archived_findings)
-    };
+    flush_offline_hives(prepared.offline_dir.is_some(), env.offline_live).await;
+    let notes = not_checked.into_iter().map(|n| n.note).collect();
 
-    let health_score = DiagnosticEngine::calculate_health_score(&issues);
+    Ok(ScanPhaseOutcome {
+        raw_issues,
+        notes,
+        failed_modules,
+        cancelled,
+    })
+}
 
+fn compute_scan_diff(
+    issues: &[Issue],
+    health_score: u8,
+    failed_modules: &HashMap<String, String>,
+    is_offline: bool,
+    is_filtered: bool,
+    scan_cancelled: bool,
+    snapshot_store: &ScanSnapshotStore,
+) -> Option<ScanDiff> {
     // Before/after scan diff against the previous completed full online scan.
     // Offline, filtered (--only/--skip), cancelled, or failed-module runs
     // never compute a misleading partial diff or overwrite the baseline.
-    let mut scan_diff: Option<ScanDiff> = if !is_offline && !is_filtered && !scan_cancelled {
-        let current_snapshot = ScanSnapshot::from_issues(&issues, health_score);
-        let diff = env
-            .snapshot_store
-            .load()
-            .map(|previous| ScanDiff::compute(&previous, &current_snapshot));
-        if failed_modules.is_empty()
-            && let Err(err) = env.snapshot_store.save(&current_snapshot)
-        {
-            eprintln!("WinMedic: could not save scan snapshot: {err}");
+    if is_offline || is_filtered || scan_cancelled {
+        return None;
+    }
+    let current_snapshot = ScanSnapshot::from_issues(issues, health_score);
+    let diff = snapshot_store
+        .load()
+        .map(|previous| ScanDiff::compute(&previous, &current_snapshot));
+    if failed_modules.is_empty()
+        && let Err(err) = snapshot_store.save(&current_snapshot)
+    {
+        eprintln!("WinMedic: could not save scan snapshot: {err}");
+    }
+    diff
+}
+
+async fn execute_repair_phase(
+    engine: Arc<DiagnosticEngine>,
+    mut issues: Vec<Issue>,
+    options: RepairOptions,
+    is_offline: bool,
+    env: &HeadlessEnv,
+    ctx: &ScanRenderCtx<'_>,
+) -> Result<RepairPhaseOutcome, Box<dyn std::error::Error>> {
+    let dry_run = options.dry_run;
+    if !ctx.quiet() {
+        println!(
+            "\n{}",
+            if dry_run {
+                "Simulating repairs (nothing will be changed)..."
+            } else {
+                "Starting automatic repairs..."
+            }
+        );
+    }
+
+    let (fix_tx, mut fix_rx) = channel(100);
+    let fix_cancel = env.cancel.clone();
+    let fix_handle = tokio::spawn(async move {
+        let outcome = engine
+            .run_repairs(&mut issues, options, fix_tx, fix_cancel)
+            .await;
+        (issues, outcome)
+    });
+
+    while let Some(evt) = fix_rx.recv().await {
+        if ctx.quiet() {
+            continue;
         }
-        diff
-    } else {
-        None
+        match evt {
+            RepairEvent::DryRunStarted { issue_count } => {
+                println!("Simulating {} issue(s).", issue_count)
+            }
+            RepairEvent::VssStarted => {
+                println!("Creating a Windows System Restore point...")
+            }
+            RepairEvent::VssCompleted { success, message } => println!(
+                "   └─ VSS Status: {} ({})",
+                if success { "Created" } else { "Notice" },
+                ctx.scrub(&message)
+            ),
+            RepairEvent::RestorePointMissing { message } => println!(
+                "[X] Nothing was repaired: {}\n    Run again with --no-vss to repair without a restore point.",
+                ctx.scrub(&message)
+            ),
+            RepairEvent::FixStarted { title, .. } => {
+                println!("Fix: {}", ctx.scrub(&title))
+            }
+            RepairEvent::FixStep { step, .. } => {
+                println!("   ... {}", ctx.scrub(&step))
+            }
+            RepairEvent::FixOutput { line, .. } => {
+                println!("   [LOG] {}", ctx.scrub(&line))
+            }
+            RepairEvent::FixFinished { result, .. } => match result {
+                Ok(repaired) => println!("   [OK] {}", ctx.scrub(&repaired.message())),
+                Err(message) => println!("   [X] Failed: {}", ctx.scrub(&message)),
+            },
+            RepairEvent::FixCancelled { .. } => {
+                println!("   [STOP] Cancelled by the user.")
+            }
+            RepairEvent::RepairsCancelled {
+                fixed_count,
+                failed_count,
+                remaining,
+            } => println!(
+                "\n[STOP] Cancelled: {} done, {} failed, {} skipped.",
+                fixed_count, failed_count, remaining
+            ),
+            RepairEvent::AllRepairsCompleted { .. } => {}
+        }
+    }
+
+    let (issues, outcome) = fix_handle.await?;
+    let (fixed, failed) = outcome.counts();
+    flush_offline_hives(is_offline, env.offline_live).await;
+
+    if !ctx.quiet() {
+        println!(
+            "\n{}: {} {}, {} failed.\n",
+            if dry_run {
+                "Simulation finished"
+            } else {
+                "Repairs finished"
+            },
+            fixed,
+            if dry_run { "planned" } else { "fixed" },
+            failed
+        );
+    }
+
+    Ok(RepairPhaseOutcome {
+        issues,
+        fixed,
+        failed,
+        cancelled: outcome.is_cancelled(),
+    })
+}
+
+struct ScanArtifacts<'a> {
+    issues: &'a [Issue],
+    archived_count: usize,
+    notes: &'a [String],
+    scan_diff: Option<&'a ScanDiff>,
+    scan_cancelled: bool,
+}
+
+fn write_scan_outputs(
+    scan: &ScanCommand,
+    artifacts: &ScanArtifacts<'_>,
+    audit_entries: impl FnOnce() -> Vec<crate::safety::audit::AuditEntry>,
+    env: &HeadlessEnv,
+    ctx: &ScanRenderCtx<'_>,
+) -> bool {
+    let mut report_missing = false;
+
+    if let Some(ref out_path) = scan.output_report {
+        report_missing |= ctx.write_artifact(
+            out_path,
+            "Report",
+            "report",
+            artifacts.scan_cancelled,
+            |path| {
+                let health = DiagnosticEngine::calculate_health_score(artifacts.issues);
+                let entries = audit_entries();
+                let payload = ReportPayload::prepare(
+                    artifacts.issues,
+                    artifacts.notes,
+                    artifacts.scan_diff,
+                    ctx,
+                );
+                let audit: Cow<'_, [crate::safety::audit::AuditEntry]> = if ctx.redact() {
+                    Cow::Owned(redact_slice_via_json(&entries, ctx.identity))
+                } else {
+                    Cow::Borrowed(&entries)
+                };
+                DiagnosticReporter::save_report_with_diff(
+                    path,
+                    &payload.issues,
+                    health,
+                    &audit,
+                    artifacts.archived_count,
+                    &payload.notes,
+                    payload.scan_diff.as_deref(),
+                )
+            },
+        );
+    }
+
+    if let Some(ref ai_path) = scan.output_ai {
+        report_missing |= ctx.write_artifact(
+            ai_path,
+            "AI summary",
+            "AI summary",
+            artifacts.scan_cancelled,
+            |path| {
+                let health = DiagnosticEngine::calculate_health_score(artifacts.issues);
+                let prompt = build_ai_prompt(
+                    &AiPromptInput {
+                        issues: artifacts.issues,
+                        health_score: health,
+                        scan_diff: artifacts.scan_diff,
+                        not_checked: artifacts.notes,
+                        archived_count: artifacts.archived_count,
+                    },
+                    &env.ai_prompt_context,
+                );
+                crate::utils::fs_stats::write_atomic_no_follow(path, prompt.as_bytes())
+            },
+        );
+    }
+
+    report_missing
+}
+
+async fn run_scan_command(
+    scan: ScanCommand,
+    env: HeadlessEnv,
+    mut emit_json: impl FnMut(&str),
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let ctx = ScanRenderCtx {
+        output: scan.output,
+        identity: &env.ai_prompt_context.identity,
     };
+    let is_offline = matches!(scan.target, ScanTarget::Offline { .. });
+    let is_filtered = matches!(scan.target, ScanTarget::Online { filter: Some(_) });
+    let runs_repairs = scan.runs_repairs();
+    let dry_run = scan.is_dry_run();
+    let no_vss = scan.no_vss();
+
+    let prepared = match prepare_scan_target(&scan.target, &env) {
+        Ok(prepared) => prepared,
+        Err(code) => return Ok(code),
+    };
+
+    // A report covers what this run did, not the whole audit history.
+    let run_started = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let this_run = || {
+        DiagnosticReporter::audit_since(&env.audit_logger.history_since(&run_started), &run_started)
+    };
+
+    let scan_phase = execute_scan_phase(&prepared, dry_run, &env, &ctx).await?;
+    let scan_cancelled = scan_phase.cancelled;
+    let failed_modules = scan_phase.failed_modules;
+    let notes = scan_phase.notes;
+
+    // Archived findings are left out of everything below, as in the window:
+    // the score, the reports, the repairs and the exit code.
+    let (mut issues, archived) = if is_offline {
+        (scan_phase.raw_issues, Vec::new())
+    } else {
+        app::archive::split(scan_phase.raw_issues, &env.config.archived_findings)
+    };
+
+    let health_score = DiagnosticEngine::calculate_health_score(&issues);
+    let mut scan_diff = compute_scan_diff(
+        &issues,
+        health_score,
+        &failed_modules,
+        is_offline,
+        is_filtered,
+        scan_cancelled,
+        &env.snapshot_store,
+    );
 
     // With repairs to follow, the JSON document is emitted at the very end so it
     // reflects the post-repair state instead of a snapshot that is already stale.
-    let defer_json = quiet && runs_repairs && !scan_cancelled;
-    if !quiet {
-        if redact {
-            let safe_issues = redact_via_json(&issues, identity);
-            let safe_notes: Vec<String> = notes.iter().map(|n| redact_text(n, identity)).collect();
-            let safe_diff = scan_diff
-                .as_ref()
-                .map(|diff| redact_via_json(diff, identity));
-            DiagnosticReporter::print_cli_report(
-                &safe_issues,
-                health_score,
-                archived.len(),
-                &safe_notes,
-            );
-            if let Some(ref diff) = safe_diff {
-                print_cli_scan_diff(diff);
-            }
-        } else {
-            DiagnosticReporter::print_cli_report(&issues, health_score, archived.len(), &notes);
-            if let Some(ref diff) = scan_diff {
-                print_cli_scan_diff(diff);
-            }
+    let defer_json = ctx.quiet() && runs_repairs && !scan_cancelled;
+    if !ctx.quiet() {
+        let payload = ReportPayload::prepare(&issues, &notes, scan_diff.as_ref(), &ctx);
+        DiagnosticReporter::print_cli_report(
+            &payload.issues,
+            health_score,
+            archived.len(),
+            &payload.notes,
+        );
+        if let Some(ref diff) = payload.scan_diff {
+            print_cli_scan_diff(diff);
         }
     } else if !defer_json {
-        emit_scan_json(
+        ctx.emit_scan_json(
             &issues,
             health_score,
             &this_run(),
             &notes,
             scan_diff.as_ref(),
-            redact.then_some(identity),
             &mut emit_json,
         );
     }
@@ -674,236 +972,51 @@ async fn run_scan_command(
     let mut repairs_cancelled = false;
 
     if runs_repairs && !scan_cancelled {
-        if !quiet {
-            println!(
-                "\n{}",
-                if dry_run {
-                    "Simulating repairs (nothing will be changed)..."
-                } else {
-                    "Starting automatic repairs..."
-                }
-            );
-        }
-
-        let (fix_tx, mut fix_rx) = channel(100);
         let options = RepairOptions {
             create_vss: !is_offline && !no_vss && env.config.create_vss_before_repair,
             dry_run,
             verbose_logging: env.config.verbose_logging,
         };
-
-        let fix_cancel = env.cancel.clone();
-        let engine_for_fix = active_engine.clone();
-        let mut issues_for_fix = std::mem::take(&mut issues);
-        let fix_handle = tokio::spawn(async move {
-            let outcome = engine_for_fix
-                .run_repairs(&mut issues_for_fix, options, fix_tx, fix_cancel)
-                .await;
-            (issues_for_fix, outcome)
-        });
-
-        while let Some(evt) = fix_rx.recv().await {
-            if quiet {
-                continue;
-            }
-            match evt {
-                RepairEvent::DryRunStarted { issue_count } => {
-                    println!("Simulating {} issue(s).", issue_count)
-                }
-                RepairEvent::VssStarted => {
-                    println!("Creating a Windows System Restore point...")
-                }
-                RepairEvent::VssCompleted { success, message } => println!(
-                    "   └─ VSS Status: {} ({})",
-                    if success { "Created" } else { "Notice" },
-                    redact_str(&message, redact, identity)
-                ),
-                RepairEvent::RestorePointMissing { message } => println!(
-                    "[X] Nothing was repaired: {}\n    Run again with --no-vss to repair without a restore point.",
-                    redact_str(&message, redact, identity)
-                ),
-                RepairEvent::FixStarted { title, .. } => {
-                    println!("Fix: {}", redact_str(&title, redact, identity))
-                }
-                RepairEvent::FixStep { step, .. } => {
-                    println!("   ... {}", redact_str(&step, redact, identity))
-                }
-                RepairEvent::FixOutput { line, .. } => {
-                    println!("   [LOG] {}", redact_str(&line, redact, identity))
-                }
-                RepairEvent::FixFinished { result, .. } => match result {
-                    Ok(repaired) => println!(
-                        "   [OK] {}",
-                        redact_str(&repaired.message(), redact, identity)
-                    ),
-                    Err(message) => {
-                        println!("   [X] Failed: {}", redact_str(&message, redact, identity))
-                    }
-                },
-                RepairEvent::FixCancelled { .. } => {
-                    println!("   [STOP] Cancelled by the user.")
-                }
-                RepairEvent::RepairsCancelled {
-                    fixed_count,
-                    failed_count,
-                    remaining,
-                } => println!(
-                    "\n[STOP] Cancelled: {} done, {} failed, {} skipped.",
-                    fixed_count, failed_count, remaining
-                ),
-                RepairEvent::AllRepairsCompleted { .. } => {}
-            }
-        }
-
-        let (fixed_issues, outcome) = fix_handle.await?;
-        let (fixed, failed) = outcome.counts();
-        issues = fixed_issues;
-        failed_fixes = failed;
-        repairs_cancelled = outcome.is_cancelled();
-        if !dry_run && fixed > 0 {
+        let repair_phase = execute_repair_phase(
+            prepared.engine.clone(),
+            std::mem::take(&mut issues),
+            options,
+            is_offline,
+            &env,
+            &ctx,
+        )
+        .await?;
+        issues = repair_phase.issues;
+        failed_fixes = repair_phase.failed;
+        repairs_cancelled = repair_phase.cancelled;
+        if !dry_run && repair_phase.fixed > 0 {
             // The pre-repair diff reflects the before-repair score and open
             // findings; clear it (matching the GUI) so post-repair reports
             // (--json, --output, --output-ai) do not contradict the updated
             // issues and health score.
             scan_diff = None;
         }
-        if is_offline {
-            // Ensure any Drop-triggered hive unload from offline repairs (e.g.
-            // cancelled Winlogon hive edits) completes before exiting.
-            flush_pending_unloads(Duration::from_secs(10)).await;
-            if env.offline_live {
-                unload_all_live_hives_sync();
-            }
-        }
-
-        if !quiet {
-            println!(
-                "\n{}: {} {}, {} failed.\n",
-                if dry_run {
-                    "Simulation finished"
-                } else {
-                    "Repairs finished"
-                },
-                fixed,
-                if dry_run { "planned" } else { "fixed" },
-                failed
-            );
-        }
     }
 
     if defer_json {
-        emit_scan_json(
+        ctx.emit_scan_json(
             &issues,
             DiagnosticEngine::calculate_health_score(&issues),
             &this_run(),
             &notes,
             scan_diff.as_ref(),
-            redact.then_some(identity),
             &mut emit_json,
         );
     }
 
-    let mut report_missing = false;
-    if let Some(ref out_path) = scan.output_report
-        && scan_cancelled
-    {
-        let display = out_path.display().to_string();
-        eprintln!(
-            "The report was not written to '{}': the scan was cancelled.",
-            redact_str(&display, redact, identity)
-        );
-    } else if let Some(ref out_path) = scan.output_report {
-        let health = DiagnosticEngine::calculate_health_score(&issues);
-        let audit_entries = this_run();
-        let save_result = if redact {
-            let safe_issues = redact_via_json(&issues, identity);
-            let safe_audit = redact_via_json(&audit_entries, identity);
-            let safe_notes: Vec<String> = notes.iter().map(|n| redact_text(n, identity)).collect();
-            let safe_diff = scan_diff
-                .as_ref()
-                .map(|diff| redact_via_json(diff, identity));
-            DiagnosticReporter::save_report_with_diff(
-                out_path,
-                &safe_issues,
-                health,
-                &safe_audit,
-                archived.len(),
-                &safe_notes,
-                safe_diff.as_ref(),
-            )
-        } else {
-            DiagnosticReporter::save_report_with_diff(
-                out_path,
-                &issues,
-                health,
-                &audit_entries,
-                archived.len(),
-                &notes,
-                scan_diff.as_ref(),
-            )
-        };
-        let display = out_path.display().to_string();
-        match save_result {
-            Ok(()) => {
-                if !quiet {
-                    println!("Report saved: {}", redact_str(&display, redact, identity));
-                }
-            }
-            Err(e) => {
-                report_missing = true;
-                let err_text = e.to_string();
-                eprintln!(
-                    "Could not save the report to '{}': {}",
-                    redact_str(&display, redact, identity),
-                    redact_str(&err_text, redact, identity)
-                );
-            }
-        }
-    }
-
-    if let Some(ref ai_path) = scan.output_ai
-        && scan_cancelled
-    {
-        let display = ai_path.display().to_string();
-        eprintln!(
-            "The AI summary was not written to '{}': the scan was cancelled.",
-            redact_str(&display, redact, identity)
-        );
-    } else if let Some(ref ai_path) = scan.output_ai {
-        let health = DiagnosticEngine::calculate_health_score(&issues);
-        let prompt = build_ai_prompt(
-            &AiPromptInput {
-                issues: &issues,
-                health_score: health,
-                scan_diff: scan_diff.as_ref(),
-                not_checked: &notes,
-                archived_count: archived.len(),
-            },
-            &env.ai_prompt_context,
-        );
-        let write_result =
-            crate::utils::fs_stats::write_atomic_no_follow(ai_path, prompt.as_bytes());
-        let display = ai_path.display().to_string();
-        match write_result {
-            Ok(()) => {
-                if !quiet {
-                    println!(
-                        "AI summary saved: {}",
-                        redact_str(&display, redact, identity)
-                    );
-                }
-            }
-            Err(e) => {
-                report_missing = true;
-                let err_text = e.to_string();
-                eprintln!(
-                    "Could not save the AI summary to '{}': {}",
-                    redact_str(&display, redact, identity),
-                    redact_str(&err_text, redact, identity)
-                );
-            }
-        }
-    }
+    let artifacts = ScanArtifacts {
+        issues: &issues,
+        archived_count: archived.len(),
+        notes: &notes,
+        scan_diff: scan_diff.as_ref(),
+        scan_cancelled,
+    };
+    let report_missing = write_scan_outputs(&scan, &artifacts, &this_run, &env, &ctx);
 
     let code = compute_headless_exit_code(
         &issues,
@@ -913,7 +1026,7 @@ async fn run_scan_command(
         report_missing,
     );
 
-    if !quiet {
+    if !ctx.quiet() {
         println!("Exit code {}: {}", code, exit_code::describe(code));
     }
 
@@ -945,37 +1058,40 @@ mod tests {
 
     #[test]
     fn cli_flags_and_modes_parse_accurately() {
-        let default = parse(&[]).unwrap();
+        let default = CliCommand::resolve(parse(&[]).unwrap()).unwrap();
         assert!(!default.is_headless());
         assert!(!default.runs_repairs());
-        assert_eq!(crash_mode(&default), "window");
+        assert_eq!(default.crash_mode(), "window");
 
-        let scan = parse(&["--scan", "--output", "out.html"]).unwrap();
+        let scan_args = parse(&["--scan", "--output", "out.html"]).unwrap();
+        assert_eq!(scan_args.output, Some(PathBuf::from("out.html")));
+        let scan = CliCommand::resolve(scan_args).unwrap();
         assert!(scan.is_headless());
         assert!(!scan.runs_repairs());
-        assert_eq!(scan.output, Some(PathBuf::from("out.html")));
-        assert_eq!(crash_mode(&scan), "--scan");
+        assert_eq!(scan.crash_mode(), "--scan");
 
-        let autofix = parse(&["--auto-fix", "--no-vss", "--json"]).unwrap();
+        let autofix_args = parse(&["--auto-fix", "--no-vss", "--json"]).unwrap();
+        assert!(autofix_args.no_vss);
+        assert!(autofix_args.json);
+        let autofix = CliCommand::resolve(autofix_args).unwrap();
         assert!(autofix.is_headless());
         assert!(autofix.runs_repairs());
-        assert!(autofix.no_vss);
-        assert!(autofix.json);
-        assert_eq!(crash_mode(&autofix), "--auto-fix");
+        assert_eq!(autofix.crash_mode(), "--auto-fix");
 
-        let dry = parse(&["--dry-run"]).unwrap();
+        let dry = CliCommand::resolve(parse(&["--dry-run"]).unwrap()).unwrap();
         assert!(dry.is_headless());
         assert!(dry.runs_repairs());
-        assert_eq!(crash_mode(&dry), "--dry-run");
+        assert_eq!(dry.crash_mode(), "--dry-run");
 
-        let helper = parse(&["--helper"]).unwrap();
+        let helper = CliCommand::resolve(parse(&["--helper"]).unwrap()).unwrap();
         assert!(helper.is_headless());
-        assert_eq!(crash_mode(&helper), "helper");
+        assert_eq!(helper.crash_mode(), "helper");
 
-        let uninstall = parse(&["--uninstall", "--purge"]).unwrap();
+        let uninstall_args = parse(&["--uninstall", "--purge"]).unwrap();
+        assert!(uninstall_args.uninstall && uninstall_args.purge);
+        let uninstall = CliCommand::resolve(uninstall_args).unwrap();
         assert!(!uninstall.is_headless());
-        assert!(uninstall.uninstall && uninstall.purge);
-        assert_eq!(crash_mode(&uninstall), "--uninstall");
+        assert_eq!(uninstall.crash_mode(), "--uninstall");
 
         // `--purge` without `--uninstall` is rejected with exit code USAGE (8).
         let err = parse(&["--purge"]).unwrap_err();
@@ -991,13 +1107,15 @@ mod tests {
             exit_code::OK
         );
 
-        let offline = parse(&["--offline", r"D:\Windows", "--auto-fix"]).unwrap();
+        let offline_args = parse(&["--offline", r"D:\Windows", "--auto-fix"]).unwrap();
+        assert_eq!(offline_args.offline, Some(PathBuf::from(r"D:\Windows")));
+        let offline = CliCommand::resolve(offline_args).unwrap();
         assert!(offline.is_headless());
         assert!(offline.runs_repairs());
-        assert_eq!(offline.offline, Some(PathBuf::from(r"D:\Windows")));
-        assert_eq!(crash_mode(&offline), "--offline");
+        assert_eq!(offline.crash_mode(), "--offline");
 
-        let offline_scan = parse(&["--offline", r"D:\Windows"]).unwrap();
+        let offline_scan =
+            CliCommand::resolve(parse(&["--offline", r"D:\Windows"]).unwrap()).unwrap();
         assert!(offline_scan.is_headless());
         assert!(!offline_scan.runs_repairs());
 
@@ -1005,11 +1123,12 @@ mod tests {
         assert!(parse(&["--offline", r"D:\Windows", "--uninstall"]).is_err());
 
         // `--output-ai` runs headless and conflicts with `--uninstall`.
-        let ai_out = parse(&["--output-ai", "ai_prompt.md"]).unwrap();
+        let ai_args = parse(&["--output-ai", "ai_prompt.md"]).unwrap();
+        assert_eq!(ai_args.output_ai, Some(PathBuf::from("ai_prompt.md")));
+        let ai_out = CliCommand::resolve(ai_args).unwrap();
         assert!(ai_out.is_headless());
         assert!(!ai_out.runs_repairs());
-        assert_eq!(ai_out.output_ai, Some(PathBuf::from("ai_prompt.md")));
-        assert_eq!(crash_mode(&ai_out), "--scan");
+        assert_eq!(ai_out.crash_mode(), "--scan");
         assert!(parse(&["--output-ai", "ai.md", "--uninstall"]).is_err());
     }
 
@@ -1099,10 +1218,11 @@ mod tests {
         assert!(parse(&["--offline", r"D:\Windows", "--auto-fix", "--no-vss"]).is_ok());
         assert!(parse(&["--offline", r"D:\Windows", "--dry-run"]).is_ok());
 
-        // Defensive: `is_headless()` includes `no_vss` even on hand-built structs.
+        // Defensive: hand-built `no_vss` without a repair target is rejected
+        // at resolve time (so it never falls through to `CliCommand::Gui`).
         let mut synthetic = parse(&[]).unwrap();
         synthetic.no_vss = true;
-        assert!(synthetic.is_headless());
+        assert!(CliCommand::resolve(synthetic).is_err());
     }
 
     #[test]
@@ -2081,12 +2201,13 @@ mod tests {
 
     #[test]
     fn cli_only_and_skip_parse_headless_and_enforce_conflicts() {
-        let only = parse(&["--only", " network, , STORAGE, "]).unwrap();
+        let only =
+            CliCommand::resolve(parse(&["--only", " network, , STORAGE, "]).unwrap()).unwrap();
         assert!(only.is_headless(), "--only must run headless, not open GUI");
         assert!(!only.runs_repairs());
-        assert_eq!(crash_mode(&only), "--scan");
+        assert_eq!(only.crash_mode(), "--scan");
         assert!(matches!(
-            CliCommand::resolve(only).unwrap(),
+            only,
             CliCommand::Scan(ScanCommand {
                 target: ScanTarget::Online {
                     filter: Some(ModuleFilter::Only(ref ids))
@@ -2095,12 +2216,14 @@ mod tests {
             }) if ids == &vec!["network".to_string(), "STORAGE".to_string()]
         ));
 
-        let skip = parse(&["--skip", "tweaks,event_log", "--dry-run"]).unwrap();
+        let skip =
+            CliCommand::resolve(parse(&["--skip", "tweaks,event_log", "--dry-run"]).unwrap())
+                .unwrap();
         assert!(skip.is_headless(), "--skip must run headless, not open GUI");
         assert!(skip.runs_repairs());
-        assert_eq!(crash_mode(&skip), "--dry-run");
+        assert_eq!(skip.crash_mode(), "--dry-run");
         assert!(matches!(
-            CliCommand::resolve(skip).unwrap(),
+            skip,
             CliCommand::Scan(ScanCommand {
                 target: ScanTarget::Online {
                     filter: Some(ModuleFilter::Skip(ref ids))
@@ -2110,10 +2233,12 @@ mod tests {
             }) if ids == &vec!["tweaks".to_string(), "event_log".to_string()]
         ));
 
-        let autofix = parse(&["--auto-fix", "--no-vss", "--only", "network"]).unwrap();
+        let autofix =
+            CliCommand::resolve(parse(&["--auto-fix", "--no-vss", "--only", "network"]).unwrap())
+                .unwrap();
         assert!(autofix.is_headless());
         assert!(autofix.runs_repairs());
-        assert_eq!(crash_mode(&autofix), "--auto-fix");
+        assert_eq!(autofix.crash_mode(), "--auto-fix");
 
         assert!(parse(&["--scan", "--only", "network", "--json"]).is_ok());
         assert!(parse(&["--scan", "--skip", "tweaks", "--output", "r.json"]).is_ok());
@@ -2506,18 +2631,16 @@ mod tests {
 
         for &(argv, headless, read_only, repairs, mode) in valid_cases {
             let parsed = parse(argv).unwrap_or_else(|e| panic!("expected ok for {argv:?}: {e}"));
-            assert_eq!(parsed.is_headless(), headless, "is_headless for {argv:?}");
+            let cmd = CliCommand::resolve(parsed)
+                .unwrap_or_else(|e| panic!("CliCommand::resolve for {argv:?}: {e}"));
+            assert_eq!(cmd.is_headless(), headless, "is_headless for {argv:?}");
             assert_eq!(
-                parsed.is_read_only_inspection(),
+                cmd.is_read_only_inspection(),
                 read_only,
                 "is_read_only_inspection for {argv:?}"
             );
-            assert_eq!(parsed.runs_repairs(), repairs, "runs_repairs for {argv:?}");
-            assert_eq!(crash_mode(&parsed), mode, "crash_mode for {argv:?}");
-            assert!(
-                CliCommand::resolve(parsed).is_ok(),
-                "CliCommand::resolve for {argv:?}"
-            );
+            assert_eq!(cmd.runs_repairs(), repairs, "runs_repairs for {argv:?}");
+            assert_eq!(cmd.crash_mode(), mode, "crash_mode for {argv:?}");
         }
 
         let repeated = parse(&["--fix", "a", "--fix", "b,c"]).unwrap();
@@ -2744,7 +2867,7 @@ mod tests {
         assert_eq!(fix_doc["results"][0]["issue_id"], "redact_issue_1");
         assert_eq!(fix_doc["results"][0]["verified_resolved"], true);
 
-        // 3. Hand-built `--list-modules` passed to `run_inspection_with` returns JSON cleanly.
+        // 3. Resolved `--list-modules` dispatched via `run_inspection_command_with`.
         let dir_insp = TempDir::new("cli_inspect_dispatch");
         let insp_env = cli_inspect::InspectEnv {
             scan_state_path: dir_insp.join("last_scan.json"),
@@ -2759,8 +2882,12 @@ mod tests {
             check_reboot_pending: Box::new(cli_inspect::RebootPendingStatus::default),
             list_modules: Box::new(Vec::new),
         };
-        let list_outcome =
-            run_inspection_with(&parse(&["--list-modules", "--json"]).unwrap(), &insp_env);
+        let CliCommand::Inspect { command, output } =
+            CliCommand::resolve(parse(&["--list-modules", "--json"]).unwrap()).unwrap()
+        else {
+            panic!("expected Inspect command");
+        };
+        let list_outcome = run_inspection_command_with(&command, output, &insp_env);
         assert_eq!(list_outcome.exit_code, exit_code::OK);
         assert!(!list_outcome.is_error());
         let list_doc: serde_json::Value =
