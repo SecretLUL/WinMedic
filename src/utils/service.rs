@@ -344,10 +344,6 @@ pub async fn running_dependents(
         .collect())
 }
 
-// ---------------------------------------------------------------------------
-// Scoped Stop -> Work -> Synchronous Restart
-// ---------------------------------------------------------------------------
-
 /// Policy options for [`with_stopped_services`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopedStopPolicy {
@@ -647,10 +643,6 @@ pub async fn started_again(limit: Duration) {
     let _ = tokio::time::timeout(limit, all).await;
 }
 
-// ---------------------------------------------------------------------------
-// Verified Re-enable (`sc config` -> `sc qc` -> conditional `net start` -> `sc query`)
-// ---------------------------------------------------------------------------
-
 /// Whether [`enable_service`] should start the service after verifying its new
 /// start type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -756,10 +748,6 @@ pub async fn enable_service(
         start,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Verified Ensure Running (`sc qc` -> `sc query` -> conditional `net start` -> `sc query`)
-// ---------------------------------------------------------------------------
 
 /// How [`ensure_running`] enforces `auto_restart_services`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

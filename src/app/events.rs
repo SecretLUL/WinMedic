@@ -277,8 +277,8 @@ impl App {
             // duration and is saved. A cancelled one leaves those of the
             // last complete scan, on screen and on disk.
             if end == ScanEnd::Completed {
-                // Freeze the clock. Left running, "DIAGNOSTICS COMPLETE"
-                // would go on counting up for as long as the app stayed open.
+                // Freeze elapsed scan duration so the completed scan readout
+                // stops counting up while the window stays open.
                 self.scan.duration = self.scan.started_at.map(|start| start.elapsed());
                 let completed_ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 self.scan.last_timestamp = Some(completed_ts.clone());
@@ -679,12 +679,11 @@ impl App {
     fn handle_update_checked(&mut self, manual: bool, outcome: UpdateCheckOutcome) {
         match outcome {
             UpdateCheckOutcome::UpdateAvailable(info) => {
-                // The check lands at an arbitrary point in the session, so it
-                // never raises the modal by itself. A confirmation dialog
-                // swallows every keystroke and maps `j`/Enter — this app's own
-                // list-navigation keys — onto "open a browser", which would
-                // fire whatever the user happened to press next. Park the
-                // notice and let them open it deliberately with [U].
+                // The check lands asynchronously, so it never raises a
+                // confirmation modal by itself — an unexpected modal swallows
+                // keyboard input and a stray `y`/`n`/`Esc` could confirm or
+                // dismiss it unintentionally. Park the notice and let the user
+                // open it deliberately with [U].
                 self.status_message = Some(format!(
                     "Update available: v{} (current: v{}) - [U] for details",
                     info.latest_version.trim_start_matches(['v', 'V']),

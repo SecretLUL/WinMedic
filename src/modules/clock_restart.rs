@@ -36,7 +36,7 @@ const CLOCK_CRITICAL_SECS: f64 = 3600.0;
 /// Running this long without a restart is worth a finding.
 const RESTART_OVERDUE_DAYS: u64 = 14;
 
-/// The finding for Windows running [`RESTART_OVERDUE_DAYS`] or longer. With
+/// The finding for Windows running `RESTART_OVERDUE_DAYS` or longer. With
 /// Fast Startup on (and not forced by policy) it is a warning whose repair
 /// turns Fast Startup off; with it off or policy-forced, information and
 /// advice: only the user can restart.
@@ -170,8 +170,6 @@ fn real_uptime() -> UptimeSource {
     Arc::new(|| sysinfo::System::uptime().ok().map(Duration::from_secs))
 }
 
-// What the window says after a scan that gave a part of this check up
-// (#338). Until then each was only a step text, gone when the check finished.
 const CLOCK_NOT_CHECKED: &str = "The clock was not checked: the time server did not answer.";
 const RESTART_NOT_CHECKED: &str =
     "The last restart was not checked: Windows did not say how long it has been running.";
@@ -182,7 +180,6 @@ pub struct ClockRestartModule {
     registry: Arc<dyn RegistryStore>,
     uptime: UptimeSource,
     backup_dir: PathBuf,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
@@ -206,7 +203,6 @@ impl ClockRestartModule {
         }
     }
 
-    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = registry;
         self
@@ -317,9 +313,7 @@ impl ClockRestartModule {
             .runner
             .run("w32tm.exe", &["/resync", "/force"], Duration::from_secs(60))
             .await;
-        // What w32tm itself said when it failed. It was thrown away, and a
-        // clock still off was always explained as "Windows may refuse to move
-        // the clock that far": a guess, whatever the reason had been.
+        // Preserve w32tm's own failure reason instead of guessing why the clock stayed off.
         let refused = resync_failure(&resync);
 
         match (self.clock_offset().await?, refused) {
@@ -552,8 +546,7 @@ impl DiagnosticModule for ClockRestartModule {
                 )
                 .with_advice_only()
             } else {
-                // Advice: as a repair it changed nothing, and then waited for
-                // the restart as if it had.
+                // Advice-only: with Fast Startup off there is nothing for a repair to change.
                 Issue::new(
                     RESTART_OVERDUE,
                     self.id(),

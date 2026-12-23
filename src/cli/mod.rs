@@ -52,8 +52,6 @@ use std::time::Duration;
 use tokio::sync::mpsc::channel;
 use tokio_util::sync::CancellationToken;
 
-// --------------------------------------------------------------- uninstall
-
 /// System side effects performed by `--uninstall`, abstracted for testing.
 pub struct UninstallEnv {
     pub config_path: PathBuf,
@@ -192,9 +190,6 @@ pub fn run_uninstall_with(purge: bool, env: &UninstallEnv) -> u8 {
     }
 }
 
-// ---------------------------------------------------------------- headless
-
-/// Compute the headless exit code from scan/repair/report outcomes.
 pub fn compute_headless_exit_code(
     issues: &[Issue],
     failed_fixes: usize,
@@ -1181,7 +1176,7 @@ mod tests {
             );
         }
 
-        // `--no-vss` requires `--auto-fix` and conflicts with `--dry-run`.
+        // `--no-vss` requires `--auto-fix` or `--fix` and conflicts with `--dry-run`.
         let no_vss_invalid: &[&[&str]] = &[
             &["--no-vss"],
             &["--scan", "--no-vss"],
@@ -1292,8 +1287,8 @@ mod tests {
         assert!(!shared.exists());
         assert!(!legacy.exists());
 
-        // M1: relative `.\WinMedic` fallback (when dirs::config_dir() returns None)
-        // must be refused instead of recursively deleting a relative directory.
+        // Relative `.\WinMedic` or non-WinMedic paths must be refused instead
+        // of recursively deleted.
         let unsafe_env = UninstallEnv {
             config_path: PathBuf::from(r".\WinMedic\config.json"),
             backup_dir: PathBuf::from(r"C:\NotWinMedic\backups"),

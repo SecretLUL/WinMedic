@@ -1067,8 +1067,6 @@ mod tests {
         }
     }
 
-    // -------------------------------------------------------------- folders
-
     #[test]
     fn only_a_folder_named_winmedic_inside_another_is_its_own() {
         assert!(is_own_folder(Path::new(
@@ -1263,8 +1261,6 @@ mod tests {
         assert!(keep.exists(), "untrusted folder must not be deleted");
     }
 
-    // ---------------------------------------------------------------- files
-
     #[test]
     fn the_program_goes_with_what_updates_left_beside_it() {
         let dir = TempDir::new("files");
@@ -1326,8 +1322,6 @@ mod tests {
         let err = Removal::of(Path::new("winmedic.exe"), vec![], 1, None).unwrap_err();
         assert!(err.contains("not a full path"), "{err}");
     }
-
-    // --------------------------------------------------------------- WinGet
 
     /// What WinGet wrote for a portable package on a real PC: the key's
     /// name, the folder's name and the product code are one and the same.
@@ -1434,8 +1428,6 @@ mod tests {
         assert_eq!(untrusted_per_user.winget, None);
         assert!(!untrusted_per_user.cleanup_script().contains("uninstall"));
     }
-
-    // ----------------------------------------------------------- Chocolatey
 
     /// A Chocolatey with the winmedic package in it, under the temp folder.
     /// Its `choco.exe` is a text file: nothing here may start it.
@@ -1553,8 +1545,6 @@ mod tests {
         assert_eq!(by_hand.chocolatey, None);
         assert!(!by_hand.cleanup_script().contains("uninstall"));
     }
-
-    // --------------------------------------------------------------- script
 
     #[test]
     fn the_script_waits_for_this_process_and_quotes_every_path() {
@@ -1846,8 +1836,6 @@ mod tests {
         // No test calls `request`: it would stay set for every test after.
         assert!(!requested());
     }
-
-    // --------------------------------------------------- H2 winget trust
 
     fn build_app_exec_link_buffer(tag: u32, version: u32, fields: &[&str]) -> Vec<u8> {
         let mut payload = Vec::new();

@@ -58,9 +58,7 @@ fn build_module(mock: MockCommandRunner, dir: &Path, auto_backup: bool) -> Tweak
     .with_windows_root(PathBuf::from(r"C:\Windows"))
 }
 
-// =============================================================================
-// 1. BCD / msconfig tweak traps
-// =============================================================================
+// BCD / msconfig tweak traps
 
 #[test]
 fn bcd_wmi_parser_maps_official_element_types_and_avoids_numproc_false_positives() {
@@ -543,9 +541,7 @@ fn non_ascii_utf8_boundaries_never_panic_in_tweaks_parsers() {
     assert_eq!(excl.paths.len(), 2);
 }
 
-// =============================================================================
-// 2. Temporary user profile (.bak bug)
-// =============================================================================
+// Temporary user profile (.bak bug)
 
 #[tokio::test]
 async fn temp_profile_bak_bug_raises_reassuring_advice_only_finding() {
@@ -607,9 +603,7 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-
     assert!(find_temp_profile(&healthy_profiles).is_none());
 }
 
-// =============================================================================
-// 3. Orphaned IFEO Debugger, Broken Winlogon\Shell & Non-Domain Policy Locks
-// =============================================================================
+// Orphaned IFEO Debugger, Broken Winlogon\Shell & Non-Domain Policy Locks
 
 #[tokio::test]
 async fn ifeo_flags_missing_target_and_ignores_existing_debugger_like_procexp() {
@@ -909,9 +903,7 @@ async fn tool_privacy_and_authroot_policies_respect_domain_join_and_repair_clean
     );
 }
 
-// =============================================================================
-// 4. TLS 1.2 Client & Broad Windows Defender Exclusions
-// =============================================================================
+// TLS 1.2 Client & Broad Windows Defender Exclusions
 
 #[tokio::test]
 async fn tls12_disabled_is_detected_backed_up_fixed_and_verified() {
@@ -1118,9 +1110,7 @@ async fn defender_broad_exclusions_scan_raises_warning_advice_only_and_ignores_p
     assert!(safe_issues.is_empty(), "{safe_issues:?}");
 }
 
-// =============================================================================
-// 5. Conditional services WlanSvc & bthserv
-// =============================================================================
+// Conditional services WlanSvc & bthserv
 
 #[tokio::test]
 async fn desktop_without_wlan_or_bluetooth_hardware_raises_no_false_positives() {
@@ -1415,10 +1405,8 @@ async fn defender_policy_broad_exclusions_and_unprivileged_not_checked() {
     );
 }
 
-// =============================================================================
 // SafeRegistry / InMemoryRegistryStore DisableRegistryTools recovery
 // (when reg.exe itself is blocked by policy)
-// =============================================================================
 
 #[tokio::test]
 async fn scan_detects_disable_regedit_and_marks_blocked_checks_unchecked_when_reg_exe_disabled() {
@@ -1606,9 +1594,7 @@ async fn fix_disable_regedit_direct_respects_local_gpo_and_fails_on_reapply() {
     assert!(err2.contains("still in effect"), "{err2}");
 }
 
-// =============================================================================
 // BitLocker rollback & PCR 11 safety during BCD repairs
-// =============================================================================
 
 fn build_bcd_module(runner: MockCommandRunner, dir: &Path) -> TweaksModule {
     std::fs::create_dir_all(dir).unwrap();

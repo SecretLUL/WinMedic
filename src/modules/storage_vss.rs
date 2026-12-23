@@ -69,16 +69,9 @@ const MAX_AUTO_RESIZE_PERCENT: u8 = 20;
 /// due to a user imposed limit").
 const VOLSNAP_EVENT_36_FILTER: &str = "Provider[@Name='volsnap'] and EventID=36";
 
-/// Lookback window in days for `volsnap` Event 36 entries.
 pub const VOLSNAP_LOOKBACK_DAYS: u64 = 30;
-
-/// Maximum number of recent `volsnap` Event 36 records queried.
 const VOLSNAP_EVENT_LIMIT: usize = 10;
-
-/// Timeout for `vssadmin` queries and resizes.
 const VSSADMIN_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Timeout for `wevtutil` System log queries.
 const WEVTUTIL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Parsed maximum shadow storage limit from `vssadmin list shadowstorage`.
@@ -137,7 +130,6 @@ pub enum VssParseOutcome {
     Unparseable,
 }
 
-/// Result of [`scan_vss_shadow_storage`].
 #[derive(Debug, Clone, Default)]
 pub struct VssScanResult {
     pub issue: Option<Issue>,
@@ -521,7 +513,6 @@ fn parse_localized_decimal(raw: &str, integer_unit: bool) -> Option<f64> {
     normalized.parse::<f64>().ok()
 }
 
-/// Estimate the effective percentage cap of a bounded shadow storage limit.
 fn effective_cap_percent(
     max_bytes: u64,
     reported_percent: Option<u8>,
@@ -541,7 +532,7 @@ fn effective_cap_percent(
 /// Returns `None` when shadow storage is already `Unbounded`, when neither
 /// `volume_total_bytes` nor a reported `percent` is known (refusing to guess
 /// and risk shrinking shadow storage), or when the current cap is already at
-/// or above [`MAX_AUTO_RESIZE_PERCENT`].
+/// or above `MAX_AUTO_RESIZE_PERCENT`.
 pub fn recommended_resize_percent(
     max_space: ShadowMaxSpace,
     volume_total_bytes: Option<u64>,
@@ -771,7 +762,6 @@ pub fn evaluate_vss_shadow_storage(
     )
 }
 
-/// Query `vssadmin list shadowstorage /for=<drive>` and parse the association.
 async fn query_vss_shadow_storage(
     runner: &Arc<dyn CommandRunner>,
     drive: &str,

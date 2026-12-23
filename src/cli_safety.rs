@@ -630,8 +630,6 @@ fn run_archive_action_with(
     finish_archive(report, opts, &env.identity)
 }
 
-// -------------------------------------------------- restore points & lookup
-
 async fn query_restore_points_with(
     runner: &dyn CommandRunner,
 ) -> Result<Vec<RestorePoint>, String> {
@@ -668,8 +666,6 @@ fn lookup_issue_title(scan_state_path: Option<&Path>, issue_id: &str) -> Option<
         .find(|issue| issue.id == issue_id)
         .map(|issue| issue.title.clone())
 }
-
-// -------------------------------------------------- redaction & formatting
 
 fn finish_rollback(
     report: RollbackReport,

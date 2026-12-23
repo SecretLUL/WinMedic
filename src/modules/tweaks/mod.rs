@@ -286,7 +286,8 @@ impl TweaksModule {
         self
     }
 
-    /// For tests: drive types (`GetDriveTypeW`) for IFEO/Winlogon path checks.
+    /// For tests: drive types (`GetDriveTypeW`) for IFEO, Winlogon,
+    /// `AppInit_DLLs`, and orphaned AV path checks.
     pub fn with_drive_type(mut self, drive_type: DriveTypeSource) -> Self {
         self.drive_type = drive_type;
         self
@@ -2766,31 +2767,15 @@ impl DiagnosticModule for TweaksModule {
         self.not_checked.clear();
         let safe_reg = self.safe_registry();
 
-        // 1. Services
         issues.extend(self.scan_services(&progress_tx).await);
-
-        // 2. Windows system devices & service grouping
         issues.extend(self.scan_devices_and_grouping(&progress_tx).await);
-
-        // 3. Policies (domain / Entra ID gated)
         issues.extend(self.scan_policies(&progress_tx).await);
-
-        // 4. Broad Microsoft Defender exclusions (advice-only warning)
         issues.extend(self.scan_defender_exclusions(&safe_reg, &progress_tx).await);
-
-        // 5. BCD / msconfig boot traps
         issues.extend(self.scan_bcd(&progress_tx).await);
-
-        // 6. Temporary user profile (.bak bug)
         issues.extend(self.scan_profiles(&safe_reg, &progress_tx).await);
-
-        // 7. Orphaned IFEO debuggers & broken Winlogon\Shell
         issues.extend(self.scan_shell_tools(&progress_tx).await);
-
-        // 8. TLS 1.2 Client disabled in SCHANNEL
         issues.extend(self.scan_tls12(&safe_reg, &progress_tx).await);
 
-        // 9. Windows traps & core environment (MSI lock, System PATH, file assoc/Winlogon/AppInit, Hypervisor BCD)
         send_progress(
             &progress_tx,
             self.id(),
@@ -2831,7 +2816,6 @@ impl DiagnosticModule for TweaksModule {
             .await,
         );
 
-        // 10. Security diagnostics (Firewall profiles/outbound, Secure Boot 2026 CA, HVCI blockers, critical folder ACLs)
         send_progress(
             &progress_tx,
             self.id(),
@@ -2862,7 +2846,6 @@ impl DiagnosticModule for TweaksModule {
             .await,
         );
 
-        // 11. hosts
         issues.extend(self.scan_hosts(&progress_tx).await);
 
         send_progress(&progress_tx, self.id(), 100, "Tweak check complete", None).await;

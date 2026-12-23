@@ -92,8 +92,8 @@ pub struct NetAdapterInfo {
 }
 
 impl NetAdapterInfo {
-    /// Custom alias helper: PowerShell emits `Virtual`, which is a Rust
-    /// keyword unless renamed. Handled via `RawNetAdapterInfo` below.
+    /// True for physical hardware NICs, falling back to name/description
+    /// heuristics when CIM omits both `HardwareInterface` and `Virtual`.
     pub fn is_physical(&self) -> bool {
         match (self.hardware_interface, self.virtual_adapter) {
             (Some(true), _) => true,
@@ -177,7 +177,7 @@ impl NetRouteInfo {
     }
 }
 
-/// Complete snapshot parsed from [`ROUTES_QUERY_SCRIPT`].
+/// Complete snapshot parsed from `ROUTES_QUERY_SCRIPT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteSnapshot {
     pub adapters: Vec<NetAdapterInfo>,
@@ -228,6 +228,7 @@ struct RawNetAdapterInfo {
     interface_description: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    // PowerShell emits `Virtual`, renamed here to avoid Rust's reserved keyword.
     #[serde(rename = "Virtual", default)]
     virtual_adapter: Option<bool>,
     #[serde(default)]
@@ -264,7 +265,7 @@ struct RawRouteSnapshot {
     routes: Vec<NetRouteInfo>,
 }
 
-/// Parse the JSON snapshot printed by [`ROUTES_QUERY_SCRIPT`].
+/// Parse the JSON snapshot printed by `ROUTES_QUERY_SCRIPT`.
 pub fn parse_route_snapshot(json: &str) -> Result<RouteSnapshot, String> {
     let trimmed = json.trim();
     if trimmed.is_empty() {
@@ -503,7 +504,7 @@ pub async fn query_route_snapshot(runner: &dyn CommandRunner) -> Result<RouteSna
     parse_route_snapshot(&out.stdout)
 }
 
-/// Scan entry point for `@integrator` inside `NetworkModule::scan`.
+/// Scan entry point called by `NetworkModule::scan`.
 pub(crate) async fn scan_routes(runner: &dyn CommandRunner, not_checked: &Unchecked) -> Vec<Issue> {
     let snapshot = match query_route_snapshot(runner).await {
         Ok(snapshot) => snapshot,
@@ -519,8 +520,8 @@ pub(crate) async fn scan_routes(runner: &dyn CommandRunner, not_checked: &Unchec
         .collect()
 }
 
-/// Repair entry point for `@integrator` inside `NetworkModule::fix` for IDs
-/// starting with [`ISSUE_PREFIX`].
+/// Repair entry point called by `NetworkModule::fix` for IDs starting with
+/// [`ISSUE_PREFIX`].
 ///
 /// Re-queries the live routing table and adapters first so a VPN that
 /// reconnected between scan and repair is never touched, removes the single

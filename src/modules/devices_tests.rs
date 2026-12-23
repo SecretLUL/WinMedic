@@ -79,7 +79,6 @@ fn brio_reporting(code: u32) -> Vec<Device> {
         .collect()
 }
 
-/// The id of the finding about the Brio while it reports `code`.
 fn brio_id(code: u32) -> String {
     brio(code).finding_id().unwrap()
 }
@@ -289,7 +288,6 @@ async fn without_the_policy_there_is_no_hint() {
     }
 }
 
-/// Every device has a driver: the policy costs nothing and is not asked.
 #[tokio::test]
 async fn the_policy_is_only_read_when_a_device_has_no_driver() {
     let (issues, executed) =
@@ -489,7 +487,6 @@ async fn still_no_driver_names_the_policy_that_keeps_drivers_out() {
     assert!(!err.contains("Optional updates"), "{err}");
 }
 
-/// A driver that turned up needs no policy: it is not asked.
 #[tokio::test]
 async fn the_policy_is_not_read_when_the_scan_found_a_driver() {
     let mock = scan_devices_mock(scanned(), brio_reporting(0));
@@ -843,8 +840,6 @@ async fn a_service_that_depends_on_the_spooler_is_stopped_first_and_started_agai
     assert!(scm.runs("spooler") && scm.runs("Fax"));
 }
 
-/// The jobs are deleted and the spooler runs, but Fax, stopped for it,
-/// does not start again: a failure that names it.
 #[tokio::test]
 async fn a_dependent_that_does_not_start_again_is_named() {
     let spool = Spool::new("dependent_down");
@@ -901,7 +896,6 @@ async fn settle() {
     }
 }
 
-/// How often `net start spooler` ran.
 fn spooler_starts(mock: &MockCommandRunner) -> usize {
     mock.executed()
         .iter()
@@ -944,8 +938,6 @@ impl CommandRunner for StuckAfterStop {
     }
 }
 
-/// A `sc query` that fails after the stop: the state check fails,
-/// and the spooler is still restarted synchronously inline before returning.
 #[tokio::test]
 async fn a_spooler_whose_state_cannot_be_read_after_the_stop_is_started_again() {
     let spool = Spool::new("unreadable");
@@ -964,7 +956,6 @@ async fn a_spooler_whose_state_cannot_be_read_after_the_stop_is_started_again() 
     assert_eq!(files_in(spool.path()), Ok(1));
 }
 
-/// The user cancels while the repair waits between the stop and the start.
 #[tokio::test]
 async fn a_repair_cancelled_while_the_spooler_is_stopped_starts_it_again() {
     let spool = Spool::new("cancelled");
@@ -1011,7 +1002,6 @@ async fn the_scan_finds_a_graphics_card_whose_opengl_driver_is_gone() {
     assert!(module.not_checked().is_empty());
 }
 
-/// A key that cannot be read is said in the log, and the scan goes on.
 #[tokio::test]
 async fn a_graphics_card_whose_key_cannot_be_read_is_not_checked() {
     let store = Store::new("devices_unread");
@@ -1027,7 +1017,6 @@ async fn a_graphics_card_whose_key_cannot_be_read_is_not_checked() {
     let module = module(&mock).with_driver_store(store.store());
     let issues = module.scan(Some(tx)).await.unwrap();
     assert!(issues.is_empty(), "{issues:?}");
-    // #338: the window is told, the log line is gone with the scan.
     assert_eq!(module.not_checked(), [OPENGL_NOT_CHECKED]);
     let mut log = Vec::new();
     while let Ok(progress) = rx.try_recv() {
@@ -1103,8 +1092,6 @@ async fn unchanged_opengl_repair_reports_nothing_to_remove() {
     assert!(issue.is_fixed);
 }
 
-/// The repair is handed the module's backup folder, and nothing to back
-/// up into while registry backups are switched off.
 #[tokio::test]
 async fn the_opengl_repair_backs_up_into_the_backup_folder_while_backups_are_on() {
     let store = Store::new("devices_fix");

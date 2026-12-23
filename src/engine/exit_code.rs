@@ -12,17 +12,17 @@ pub const OK: u8 = 0;
 pub const WARNINGS: u8 = 1;
 /// At least one unresolved critical issue.
 pub const CRITICAL: u8 = 2;
-/// At least one repair was attempted and failed.
+/// At least one repair, verification, or rollback failed.
 pub const FIX_FAILED: u8 = 3;
 /// WinMedic was started without Administrator privileges.
 pub const NEEDS_ADMIN: u8 = 4;
-/// WinMedic itself failed (terminal, I/O, task join, ...).
+/// WinMedic itself failed (I/O, task join, unreadable state/config, or report write failure).
 pub const INTERNAL_ERROR: u8 = 5;
 /// The run was aborted before finishing (Ctrl+C), so findings are incomplete.
 pub const CANCELLED: u8 = 6;
 /// At least one check could not run, so the findings are incomplete.
 pub const INCOMPLETE: u8 = 7;
-/// The command line was not understood; nothing was run.
+/// The command line was not understood or a targeted action was refused; nothing was changed.
 pub const USAGE: u8 = 8;
 
 /// The exit code of a command line clap did not turn into a run. `is_error`

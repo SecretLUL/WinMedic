@@ -68,7 +68,6 @@ fn escape_md(value: &str) -> String {
     escaped
 }
 
-/// The line a report adds when the user archived some of the findings.
 /// What a report says of a finding, decided as the window decides it: a
 /// repair that succeeded but waits for Windows to restart is neither fixed
 /// nor open, and the window marks it "Restart". One that found nothing to
@@ -127,6 +126,7 @@ pub(super) fn status_counts(issues: &[Issue]) -> (usize, usize, usize) {
     (fixed, restart, issues.len() - fixed - restart)
 }
 
+/// The line a report adds when the user archived some of the findings.
 pub(super) fn archived_note(archived: usize) -> Option<String> {
     match archived {
         0 => None,
@@ -181,7 +181,6 @@ fn append_md_diff_list(md: &mut String, heading: &str, items: &[SnapshotIssue]) 
 }
 
 impl DiagnosticReporter {
-    /// Print a styled banner in CLI mode
     pub fn print_banner() {
         println!(
             "{}",
@@ -369,7 +368,6 @@ impl DiagnosticReporter {
             md.push_str("**No issues found.** The system is in excellent shape.\n\n");
         } else {
             for (idx, issue) in issues.iter().enumerate() {
-                // The same three strings the GUI once carried a copy of.
                 let sev_str = issue.severity.badge();
                 let status_str = format!("[{}]", Status::of(issue).label());
 
@@ -598,8 +596,6 @@ mod tests {
         assert!(!header.contains("[+]"));
     }
 
-    /// Archived findings are left out, and the report says how many; the
-    /// JSON report stays as scripts know it.
     /// #337: a report of a scan that left a part unchecked read as a clean
     /// one. Every format says it, with the sentence shown as text.
     #[test]
@@ -642,6 +638,8 @@ mod tests {
         assert_eq!(json["issues_count"], 0);
     }
 
+    /// Archived findings are left out, and the report says how many; the
+    /// JSON report stays as scripts know it.
     #[test]
     fn a_report_says_how_many_archived_findings_it_leaves_out() {
         let issues = sample_issues();

@@ -95,7 +95,6 @@ pub fn first_of_series(mut logged: Vec<DateTime<Utc>>) -> Option<DateTime<Utc>> 
     (crashes >= MIN_SERIES).then(|| logged[0])
 }
 
-/// Where the week before `first_crash` starts.
 pub fn week_before(first_crash: DateTime<Utc>) -> DateTime<Utc> {
     first_crash - TimeDelta::days(WEEK_DAYS)
 }
@@ -261,8 +260,6 @@ pub fn finding(
     let mut steps: Vec<String> = kinds.into_iter().map(|k| k.undo().to_string()).collect();
     if let Some(point) = point {
         let when = point.time_in(&Local);
-        // Microsoft: System Restore reverts system files, registry settings
-        // and installed programs, without affecting personal files.
         description.push_str(&format!(
             " A restore point from {when} is older than the first crash. System Restore to it removes the programs, drivers and updates installed since, listed or not, and keeps personal files."
         ));

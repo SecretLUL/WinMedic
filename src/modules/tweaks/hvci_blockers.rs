@@ -454,7 +454,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
             continue;
         }
         let mut matched = false;
-        // 2. Direct filename correlation when 3089 carries FileNameBuffer/FileName.
+        // Direct filename correlation when 3089 carries FileNameBuffer/FileName.
         if let Some(ref sig_file) = sig.filename_lower {
             for ev in &mut block_events {
                 let conflicting_aid = sig.activity_id.is_some() && ev.activity_id.is_some();
@@ -467,7 +467,7 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
         if matched {
             continue;
         }
-        // 3. Fallback: closest 3004/3033 driver event within +/- CORRELATION_WINDOW_SECS,
+        // Closest 3004/3033 driver event within +/- CORRELATION_WINDOW_SECS,
         // only when ActivityID is absent on the 3089 event or on the blocker event and
         // the blocker has no exact ActivityID match yet.
         if let Some(sig_ts) = sig.logged {
@@ -916,8 +916,8 @@ pub(crate) async fn scan(runner: &dyn CommandRunner, not_checked: &Unchecked) ->
         .run("wevtutil.exe", &arg_refs, Duration::from_secs(20))
         .await;
 
-    // Validate exit code via `event_xml::read_events` first so refused/denied
-    // queries are recorded as Unchecked rather than silently healthy.
+    // Failed or refused wevtutil queries must be recorded as Unchecked rather
+    // than silently healthy.
     let xml = match out {
         Ok(ref cmd_out) if cmd_out.success => cmd_out.stdout.clone(),
         other => {

@@ -603,9 +603,9 @@ fn capture_copy_ai_and_diff_screenshots() {
     }
 }
 
-/// Focused visual capture for the combined first-start modal and the new
-/// update/pre-release settings (including the disabled/greyed-out state) in
-/// Dark and Light mode at minimum size (`960x640`).
+/// Focused visual capture for the combined first-start modal and the
+/// update/pre-release settings (with auto-updates both ON and OFF) in Dark and
+/// Light mode at minimum size (`960x640`).
 #[test]
 #[ignore = "on-demand off-screen PNG screenshot capture"]
 fn capture_first_start_and_update_settings_screenshots() {
@@ -637,7 +637,7 @@ fn capture_first_start_and_update_settings_screenshots() {
         let buf = h_on.save_png(&out_dir.join(format!("settings_general_on_{tag}_960x640.png")));
         assert!(distinct_pixel_colors(&buf) >= 5);
 
-        // 3. Settings > General with CheckForUpdates OFF (pre-releases greyed out) at 960x640
+        // 3. Settings > General with CheckForUpdates OFF (pre-releases remain enabled for manual checks) at 960x640
         let mut gen_off = fresh_app();
         gen_off.config.theme = theme;
         gen_off.config.check_for_updates = false;

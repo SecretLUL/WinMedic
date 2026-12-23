@@ -173,10 +173,6 @@ fn mklink_junction(link: &Path, target: &Path) {
     assert!(out.status.success(), "{out:?}");
 }
 
-// ============================================================================
-// SMART / Physical Disks & not_checked Boundaries
-// ============================================================================
-
 #[tokio::test]
 async fn physical_disk_parser_and_multi_disk_smart_findings() {
     let disks = parse_physical_disks(PHYSICAL_DISKS);
@@ -320,10 +316,6 @@ async fn smart_and_event_log_failures_report_not_checked_and_clear_when_healthy(
         }
     }
 }
-
-// ============================================================================
-// Storage Event Log Errors
-// ============================================================================
 
 #[test]
 fn storage_errors_finding_classifies_severity_limits_and_dedup() {
@@ -478,10 +470,6 @@ async fn storage_errors_scan_queries_filters_and_second_data_loss_pass() {
         [expected_primary, expected_data_loss]
     );
 }
-
-// ============================================================================
-// Dirty Bit, System Drive Selection, and chkdsk
-// ============================================================================
 
 #[test]
 fn dirty_bit_drive_and_chkdsk_parsers_handle_verdicts_negations_and_codes() {
@@ -801,10 +789,6 @@ async fn the_chkdsk_preflight_is_traced_only_in_verbose_mode() {
     }
 }
 
-// ============================================================================
-// Temp Files & Folder Deduplication
-// ============================================================================
-
 #[test]
 fn folder_deduplication_folds_case_separators_unicode_and_dotdot() {
     let upper = PathBuf::from(format!("{}\\", missing_folder("TEMP").display()));
@@ -898,10 +882,6 @@ async fn temp_file_scan_and_fix_respect_small_files_min_age_and_dedup() {
         .unwrap();
     assert_eq!(dup_issue.reclaimable_bytes, Some(3000));
 }
-
-// ============================================================================
-// Explorer Icon Cache & Zone-A Junction / Reparse Safety
-// ============================================================================
 
 #[tokio::test]
 async fn icon_cache_scan_respects_size_threshold() {
@@ -1083,10 +1063,6 @@ async fn the_icon_cache_script_parses_and_launches_explorer_non_elevated() {
         &win_root.join("explorer.exe").to_string_lossy()
     )));
 }
-
-// ============================================================================
-// System Drive Free Space, Special Partitions (ESP / WinRE), and SSD TRIM
-// ============================================================================
 
 #[test]
 fn parse_system_drive_space_handles_real_output_and_rejects_bad_input() {
@@ -1699,10 +1675,6 @@ async fn new_storage_powershell_scripts_parse_cleanly() {
         );
     }
 }
-
-// ============================================================================
-// VSS Shadow Storage Resize Regressions
-// ============================================================================
 
 #[tokio::test]
 async fn fix_and_repair_pass_volume_total_bytes_for_truncated_percentage() {

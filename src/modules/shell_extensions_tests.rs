@@ -683,8 +683,6 @@ const ALL_VISSHE: [&str; 3] = [
     "{D66DC78C-4F61-447F-942B-3FB6980118CF}",
 ];
 
-// The crashes stay in the log for 30 days. The finding came back on
-// every scan, and every repair "succeeded" without changing anything.
 #[tokio::test]
 async fn a_blocked_add_on_is_not_reported_again() {
     let backups = TempDir::new("shellext_blocked_again");
@@ -757,8 +755,6 @@ async fn an_add_on_blocked_in_part_is_still_reported() {
     assert_eq!(issues[0].id, visshe_issue_id());
 }
 
-// Uninstalling the program, as the finding advises, did not clear it,
-// and its repair then failed: "not registered".
 #[tokio::test]
 async fn an_add_on_that_is_no_longer_registered_is_not_reported() {
     let mock = MockCommandRunner::new();

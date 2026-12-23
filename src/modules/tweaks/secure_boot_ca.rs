@@ -145,7 +145,6 @@ pub async fn detect_firmware_type(
         });
     }
 
-    // Fallback to Confirm-SecureBootUEFI via PowerShell.
     let ps_out = runner
         .query_powershell(FIRMWARE_TYPE_SCRIPT, Duration::from_secs(15))
         .await;
@@ -643,14 +642,12 @@ mod tests {
         let servicing_text = decode_output_in(REAL_SECUREBOOT_SERVICING, CodePage::of("reg.exe"));
         let tpm_xml = decode_output_in(REAL_TPM_WMI_1808, CodePage::of("wevtutil.exe"));
 
-        // Verify real Servicing registry fixture decodes WindowsUEFICA2023Capable=2 & Updated.
         let parsed_servicing =
             parse_servicing_registry(&registry::parse_reg_query(&servicing_text));
         assert_eq!(parsed_servicing.status, Some(UefiCa2023Status::Updated));
         assert_eq!(parsed_servicing.capable, Some(2));
         assert_eq!(parsed_servicing.error_code, None);
 
-        // Verify real TPM-WMI Event 1808 fixture parses cleanly.
         let tpm_events = extract_tpm_wmi_events(&event_xml::parse_events(&tpm_xml));
         assert!(!tpm_events.is_empty(), "expected real Event 1808 records");
         assert!(tpm_events.iter().all(|e| e.event_id == 1808));

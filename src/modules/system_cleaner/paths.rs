@@ -194,7 +194,6 @@ pub fn discover_setup_log_dirs(sys_root: &Path) -> Vec<PathBuf> {
 pub fn discover_wer_and_dump_dirs(local_app_data: &Path, prog_data: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
-    // LocalAppData WER & CrashDumps
     if !local_app_data.as_os_str().is_empty() {
         let local_wer = local_app_data.join("Microsoft").join("Windows").join("WER");
         dirs.push(local_wer.join("ReportArchive"));
@@ -204,7 +203,6 @@ pub fn discover_wer_and_dump_dirs(local_app_data: &Path, prog_data: &Path) -> Ve
         dirs.push(local_app_data.join("CrashDumps"));
     }
 
-    // ProgramData WER
     if !prog_data.as_os_str().is_empty() {
         let pd_wer = prog_data.join("Microsoft").join("Windows").join("WER");
         dirs.push(pd_wer.join("ReportArchive"));

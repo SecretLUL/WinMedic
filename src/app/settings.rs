@@ -1,12 +1,7 @@
 use super::state::{App, SafetyFocus, SettingInput};
 use crate::config::{AppConfig, SettingId, ThemePreference};
 
-/// One page of the Settings view.
-///
-/// The view showed every setting, the backups, the restore points, the
-/// activity and the log folder at once, which in Easy mode's fixed window was
-/// two columns of small print. Now it shows one of these at a time, picked
-/// from a list on the left, as the Settings of Windows do.
+/// One page of the Settings view, selected from the left navigation rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     /// What a repair does before and while it changes something.
@@ -17,7 +12,7 @@ pub enum SettingsPage {
     Scans,
     /// What WinMedic did, and where it is written down.
     Logs,
-    /// Updates, and removing WinMedic.
+    /// Appearance, updates, usage data, and removing WinMedic.
     General,
 }
 
@@ -91,13 +86,11 @@ impl SettingsPage {
 }
 
 impl App {
-    /// Currently selected setting as a typed [`SettingId`].
     pub fn selected_setting(&self) -> SettingId {
         SettingId::from_index(self.selected_setting_index)
             .unwrap_or(SettingId::CreateVssBeforeRepair)
     }
 
-    /// Select setting `id` by typed [`SettingId`].
     pub fn select_setting(&mut self, id: SettingId) {
         self.selected_setting_index = id.index();
     }

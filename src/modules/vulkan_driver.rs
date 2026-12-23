@@ -17,7 +17,7 @@
 //!   advice-only finding advising a clean GPU driver reinstall.
 //! - If it is a dead leftover from an uninstalled/old GPU driver, offer a
 //!   `RiskScore::High` (unticked) cleanup repair that backs up the value via
-//!   [`RegBackupManager`], deletes the registry value, and verifies removal by
+//!   [`SafeRegistry`], deletes the registry value, and verifies removal by
 //!   reading it back.
 //!
 //! Entries on network shares, removable/mapped drives, or inaccessible/locked
@@ -48,8 +48,6 @@ pub const ORPHAN_ID_PREFIX: &str = "dev_vulkan_orphan_";
 /// Finding ID prefix for broken Vulkan drivers belonging to an active GPU (advice-only).
 pub const ACTIVE_ID_PREFIX: &str = "dev_vulkan_driver_";
 
-/// Unchecked note emitted when Vulkan ICD keys or active GPU driver keys
-/// cannot be inspected.
 pub const VULKAN_NOT_CHECKED: &str = "Vulkan ICD driver entries were not checked: the Khronos Vulkan or GPU driver registry keys could not be read.";
 
 /// Setup class GUID of Windows display adapters (same as `opengl_driver`).
@@ -228,13 +226,11 @@ impl BrokenVulkanIcd {
             .unwrap_or(&self.manifest_path)
     }
 
-    /// Stable finding ID for an orphaned Vulkan ICD entry.
     pub fn orphan_issue_id(&self) -> String {
         orphan_issue_id(self.arch, &self.manifest_path)
     }
 }
 
-/// Stable finding ID for an orphaned Vulkan ICD entry under `arch`.
 pub fn orphan_issue_id(arch: VulkanArch, manifest_path: &str) -> String {
     let file = manifest_path
         .rsplit(['\\', '/'])
@@ -258,7 +254,6 @@ pub fn orphan_issue_id(arch: VulkanArch, manifest_path: &str) -> String {
     )
 }
 
-/// Stable finding ID for an active graphics card whose Vulkan ICD is broken.
 pub fn active_gpu_issue_id(card: &PnpDevice) -> String {
     format!("{ACTIVE_ID_PREFIX}{}", slug(&card.instance_id))
 }
@@ -1005,7 +1000,6 @@ pub async fn repair_status(
     )))
 }
 
-/// Convenience wrapper around [`repair_status`] returning `Result<String, String>`.
 pub async fn repair(
     runner: &dyn CommandRunner,
     reg: &SafeRegistry,

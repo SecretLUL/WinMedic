@@ -374,8 +374,6 @@ fn test_launch_browser_rejects_unsafe_url() {
     assert!(validate_release_url("https://evil.example/x").is_err());
 }
 
-// ------------------------------------------------------ release assets
-
 const DOWNLOAD_BASE: &str = "https://github.com/SecretLUL/WinMedic/releases/download/v0.3.3";
 
 fn asset(name: &str, size: u64) -> ReleaseAsset {
@@ -543,8 +541,6 @@ fn is_safe_download_url_inherits_the_release_url_rules() {
     ));
 }
 
-// ------------------------------------------------------ checksum files
-
 #[test]
 fn the_workflows_own_checksum_layout_parses() {
     // Exactly what .github/workflows/release.yml writes.
@@ -596,8 +592,6 @@ fn is_sha256_hex_accepts_only_a_full_digest() {
     assert!(!is_sha256_hex(&"g".repeat(64)));
     assert!(!is_sha256_hex(""));
 }
-
-// --------------------------------------------- assets through the check
 
 #[tokio::test]
 async fn a_release_with_assets_carries_its_download_through_the_check() {

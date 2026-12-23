@@ -47,7 +47,6 @@ pub const FILE_ASSOC_LOGON_NOT_CHECKED: &str = "File associations, Winlogon User
 
 const EXEFILE_DEFAULT_CMD: &str = r#""%1" %*"#;
 
-/// Whether `issue_id` belongs to this submodule.
 pub(crate) fn handles_issue(issue_id: &str) -> bool {
     matches!(
         issue_id,
@@ -68,10 +67,6 @@ async fn read_string_value(
         .await
         .map_err(|e| e.to_string())
 }
-
-// =============================================================================
-// 1. .lnk UserChoice override
-// =============================================================================
 
 /// Evaluate `HKCU\...\FileExts\.lnk\UserChoice`.
 ///
@@ -157,10 +152,6 @@ async fn fix_lnk_userchoice(reg: &SafeRegistry, config: &ModuleConfig) -> Result
         }
     ))
 }
-
-// =============================================================================
-// 2. exefile\shell\open\command
-// =============================================================================
 
 /// Whether `raw` is Windows' canonical `"%1" %*` open command for `.exe` files.
 pub fn is_valid_exefile_open_command(raw: &str) -> bool {
@@ -359,10 +350,6 @@ async fn fix_exefile_open(reg: &SafeRegistry, config: &ModuleConfig) -> Result<S
     ))
 }
 
-// =============================================================================
-// 3. Winlogon\Userinit
-// =============================================================================
-
 /// Default `Winlogon\Userinit` value for `windows_root`, e.g.
 /// `C:\Windows\system32\userinit.exe,`.
 pub fn default_winlogon_userinit(windows_root: &Path) -> String {
@@ -465,10 +452,6 @@ async fn fix_winlogon_userinit(
     ))
 }
 
-// =============================================================================
-// 4. Dead fixed-drive AppInit_DLLs entries
-// =============================================================================
-
 /// Result of classifying every token in an `AppInit_DLLs` value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppInitPartition {
@@ -490,7 +473,6 @@ fn tokenize_appinit_dlls(
     windows_root: &Path,
     drive_type: &dyn Fn(char) -> u32,
 ) -> Vec<String> {
-    // First split on commas outside double quotes.
     let mut comma_segments = Vec::new();
     let mut start = 0usize;
     let mut in_quotes = false;
@@ -541,7 +523,6 @@ fn tokenize_appinit_dlls(
             }
         }
 
-        // Quote-aware whitespace tokenization.
         let mut cur = String::new();
         let mut quoted = false;
         for ch in trimmed.chars() {
@@ -709,10 +690,6 @@ async fn fix_appinit(
     ))
 }
 
-// =============================================================================
-// Combined scan / fix entrypoints
-// =============================================================================
-
 /// Scan `.lnk` `UserChoice`, `exefile\shell\open\command`, `Winlogon\Userinit`,
 /// and native/WOW64 `AppInit_DLLs`.
 pub(crate) async fn scan(
@@ -725,7 +702,6 @@ pub(crate) async fn scan(
     let mut issues = Vec::new();
     let mut had_error = false;
 
-    // 1. .lnk UserChoice override
     match reg
         .query_key(LNK_USERCHOICE_KEY, RegView::Default, false)
         .await
@@ -738,7 +714,6 @@ pub(crate) async fn scan(
         Err(_) => had_error = true,
     }
 
-    // 2. exefile\shell\open\command
     match read_exefile_open_state(reg).await {
         Ok(state) if state.is_broken() => {
             issues.push(exefile_open_issue(config, &state));
@@ -747,7 +722,6 @@ pub(crate) async fn scan(
         Err(_) => had_error = true,
     }
 
-    // 3. Winlogon\Userinit
     match read_string_value(reg, WINLOGON_KEY, "Userinit").await {
         Ok(Some(val)) => {
             if !is_valid_winlogon_userinit(&val.data, windows_root) {
@@ -764,7 +738,6 @@ pub(crate) async fn scan(
         Err(_) => had_error = true,
     }
 
-    // 4. Dead fixed-drive AppInit_DLLs (native + WOW6432Node)
     for (issue_id, key, label) in [
         (APPINIT_DLLS_ID, APPINIT_KEY, "native"),
         (APPINIT_DLLS_WOW64_ID, APPINIT_WOW64_KEY, "WOW6432Node"),

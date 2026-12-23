@@ -25,7 +25,7 @@ pub struct WinsockProvider {
 }
 
 /// The provider DLLs of the Winsock catalog, 64-bit entries first, from
-/// `reg query` of [`WINSOCK_CATALOG`] with its subkeys.
+/// `reg query` of `WINSOCK_CATALOG` with its subkeys.
 ///
 /// Each entry's `PackedCatalogItem` starts with the provider's path, in the
 /// ANSI code page and padded with zeros to `MAX_PATH` (260 bytes); its

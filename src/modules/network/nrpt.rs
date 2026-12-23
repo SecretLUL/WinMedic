@@ -32,7 +32,7 @@ pub enum NrptServersKind {
     Remote(Vec<String>),
 }
 
-/// One NRPT policy subkey directly under [`NRPT_KEY`].
+/// One NRPT policy subkey directly under `NRPT_KEY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NrptRule {
     /// Direct child subkey name under `DnsPolicyConfig` (typically `{GUID}`).
@@ -115,7 +115,7 @@ pub(super) fn is_safe_subkey_name(name: &str) -> bool {
 }
 
 /// Parse all direct child NRPT rule subkeys from a recursive `reg query` of
-/// [`NRPT_KEY`].
+/// `NRPT_KEY`.
 pub fn parse_nrpt_rules(keys: &[RegKeyValues]) -> Vec<NrptRule> {
     let prefix = format!(r"{}\", registry::expand_hive(NRPT_KEY));
     let mut rules = Vec::new();

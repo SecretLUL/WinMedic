@@ -78,7 +78,6 @@ pub struct AiPromptInput<'a> {
 pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> String {
     let mut out = String::with_capacity(2048);
 
-    // 1. Clear prompt header for the AI assistant.
     out.push_str(
         "Help me diagnose and fix this Windows PC based on this WinMedic scan.\n\
          Focus on root causes, prioritize open manual/advice-only and hardware/stability/security \
@@ -89,7 +88,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
          boot drivers, and crash timeline), and give concise step-by-step instructions.\n\n",
     );
 
-    // Categorize findings without mutating the caller's slice.
     let mut open: Vec<&Issue> = Vec::new();
     let mut fixed: Vec<&Issue> = Vec::new();
     let mut restart_pending: Vec<&Issue> = Vec::new();
@@ -107,7 +105,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
     let (crit_count, warn_count, info_count) = Severity::counts(open.iter().copied());
     let advice_count = open.iter().filter(|i| i.advice_only).count();
 
-    // 2. System context block.
     out.push_str("## System Context\n");
     let _ = writeln!(out, "- WinMedic: v{}", ctx.winmedic_version);
     let _ = writeln!(
@@ -136,7 +133,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
     }
     let _ = writeln!(out, "- Findings: {}", summary_parts.join(", "));
 
-    // 3. Before/after scan diff (if a previous scan snapshot existed).
     if let Some(diff) = input.scan_diff {
         out.push_str("\n## Changes Since Last Scan\n");
         let delta = diff.health_score_delta();
@@ -170,7 +166,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         );
     }
 
-    // 4. Incomplete checks (if any module left checks unverified).
     if !input.not_checked.is_empty() {
         out.push_str("\n## Incomplete Checks\n");
         for note in input.not_checked {
@@ -178,7 +173,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         }
     }
 
-    // 5. Open findings, prioritized so high-severity & advice/diagnostic issues come first.
     out.push_str("\n## Open Findings\n");
     if open.is_empty() {
         out.push_str("No open findings remain.\n");
@@ -247,7 +241,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         }
     }
 
-    // 6. Compact context on repairs waiting for restart or already fixed.
     if !restart_pending.is_empty() || !fixed.is_empty() {
         out.push_str("\n## Already Handled in This Session\n");
         if !restart_pending.is_empty() {
@@ -268,7 +261,6 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         }
     }
 
-    // 7. Compact CLI reference for coding agents (before final redaction).
     out.push_str(
         "\n## WinMedic CLI (for coding agents)\n\
          - Inspect full finding: `winmedic --show <id> --json --redact`\n\
@@ -327,12 +319,8 @@ fn finding_priority_key(issue: &Issue) -> (Severity, u8) {
     (issue.severity, focus_rank)
 }
 
-/// Whether `issue` carries rich diagnostic signals (stop codes, WHEA, SMART,
-/// storage/VSS/reliability/BitLocker, GPU TDR, Vulkan ICD, Audio APO crashes,
-/// CPU throttle, low virtual memory (OOM), Modern Standby/battery, UAC/pol,
-/// orphaned antivirus, Secure Boot 2026 CA, HVCI blockers, firewall lockouts,
-/// offline rescue, crash timeline, or manual advice) that deserve the larger
-/// technical-details budget.
+/// Whether `issue` receives the expanded technical-details budget
+/// (advice-only, failed repair, or a high-signal module/ID prefix).
 fn is_high_signal_diagnostic(issue: &Issue) -> bool {
     issue.advice_only
         || issue.fix_error.is_some()

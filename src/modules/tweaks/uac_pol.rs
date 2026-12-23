@@ -23,10 +23,6 @@
 //!    paths, URIs, unknown environment tokens, non-fixed/network/removable
 //!    drives, and unreadable paths are ignored. Systems without
 //!    `SecurityCenter2` (e.g. Windows Server) are skipped cleanly.
-//!
-//! Note on repair phases: all repairable findings in this module pin
-//! [`RepairPhase::PoliciesAndServices`], so no new `RepairPhase` variant is
-//! needed.
 
 use crate::engine::issue::{BY_HAND, Issue, RepairPhase, RiskScore, Severity};
 use crate::modules::registry_startup::{
@@ -252,7 +248,7 @@ impl PathExistence for StdPathExistence {
     }
 }
 
-/// Collection of injectable OS seams for [`scan`] and [`fix`].
+/// Collection of injectable OS seams for `scan` and `fix`.
 ///
 /// Use [`Self::production`] only in live runtime wiring and [`Self::inert`] in
 /// mock-runner unit tests that do not opt into these checks.
@@ -858,7 +854,6 @@ pub(crate) async fn scan(
 ) -> Vec<Issue> {
     let mut issues = Vec::new();
 
-    // 1. Disabled UAC (EnableLUA == 0)
     if let Some(reg) = &seams.uac_registry {
         let safe = SafeRegistry::new(Arc::clone(reg));
         match safe
@@ -871,7 +866,6 @@ pub(crate) async fn scan(
         }
     }
 
-    // 2. Corrupt or 0-byte local Group Policy Registry.pol files
     if let Some(fs) = &seams.policy_fs {
         let mut pol_unchecked = false;
         for scope in [PolScope::Machine, PolScope::User] {
@@ -890,7 +884,6 @@ pub(crate) async fn scan(
         }
     }
 
-    // 3. Orphaned third-party AV registrations (advice-only)
     if let Some(path_probe) = &seams.path_probe {
         let query_res = runner
             .query_powershell(AV_PRODUCTS_SCRIPT, Duration::from_secs(20))

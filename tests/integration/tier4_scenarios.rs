@@ -21,10 +21,6 @@ use winmedic::modules::{DiagnosticModule, Repaired};
 use winmedic::utils::cmd::CmdOutput;
 use winmedic::utils::updater::check_for_update;
 
-// ============================================================================
-// SCENARIO 1: Full System Scan & Dry-Run Triage across all 17 modules (F2–F12)
-// ============================================================================
-
 #[tokio::test]
 async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     let ws = TempWorkspace::new("scenario1_full_scan");
@@ -55,7 +51,6 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     let (tx, mut rx) = channel(100);
     let cancel = CancellationToken::new();
 
-    // 1. Execute Full Parallel Scan
     let scan_tx = tx.clone();
     let scan_cancel = cancel.clone();
     let scan_handle = tokio::spawn(async move { engine.run_scan(scan_tx, scan_cancel).await });
@@ -72,12 +67,11 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     assert_eq!(finished_modules, expected_modules);
     assert!(!issues.is_empty());
 
-    // 2. Triage state: verify issues present and select all
     for issue in issues.iter_mut() {
         issue.is_selected = true;
     }
 
-    // 3. Dry-Run simulation against the same sandboxed engine (inert audit log & restore points)
+    // Dry-run simulation against the same sandboxed engine (inert audit log & restore points).
     let (rep_tx, mut rep_rx) = channel(100);
     let rep_cancel = CancellationToken::new();
     let options = RepairOptions {
@@ -118,10 +112,6 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
     assert!(f_temp.exists());
 }
 
-// ============================================================================
-// SCENARIO 2: Selective Cleanup of Browser & Log Caches with Triage Deselection (F5, F6, F10, F11)
-// ============================================================================
-
 #[tokio::test]
 async fn test_scenario_2_selective_cleanup_browser_and_logs() {
     let ws = TempWorkspace::new("scenario2_selective");
@@ -133,7 +123,6 @@ async fn test_scenario_2_selective_cleanup_browser_and_logs() {
     let f_log = ws.create_file("Windows/Panther/setup.log", &[0xBB; 20000]);
     let f_temp = ws.create_file("Windows/SystemTemp/preserve.tmp", &[0xCC; 50000]);
 
-    // Setup issues representing the 3 categories
     let mut issues = vec![
         Issue::new(
             "sys_clean_browser_cache",
@@ -173,7 +162,6 @@ async fn test_scenario_2_selective_cleanup_browser_and_logs() {
         ),
     ];
 
-    // Granular selection in Triage: select Browser & Logs, deselect Temp
     issues[0].is_selected = true;
     issues[1].is_selected = true;
     issues[2].is_selected = false;
@@ -205,26 +193,20 @@ async fn test_scenario_2_selective_cleanup_browser_and_logs() {
 
     assert!(!f_chrome.exists());
     assert!(!f_log.exists());
-    // Unselected temp file remains intact!
     assert!(f_temp.exists());
 }
-
-// ============================================================================
-// SCENARIO 3: Startup Check Triggering Update Modal & Confirmation Browser Launch (F13, F14, F15, F16)
-// ============================================================================
 
 #[tokio::test]
 async fn test_scenario_3_startup_update_modal_and_confirm() {
     let runner = ProgrammableMockRunner::with_success("curl.exe", GITHUB_RELEASE_NEWER_JSON);
 
-    // 1. Background check detects newer version.
     let info = check_for_update(&runner, "0.1.0", Duration::from_secs(5))
         .await
         .expect("expected newer release");
     assert_eq!(info.latest_version, "v0.2.0");
 
-    // 2. A parked update never overwrites an active modal, and survives both
-    //    dismissing and accepting unrelated dialogs.
+    // A parked update never overwrites an active modal, and survives both
+    // dismissing and accepting unrelated dialogs.
     let mut app = App::new();
     app.config.check_for_updates = true;
     app.open_confirm(ConfirmRequest::Remove);
@@ -244,8 +226,8 @@ async fn test_scenario_3_startup_update_modal_and_confirm() {
     assert!(app.pending_confirm().is_none());
     assert!(app.available_update.is_some());
 
-    // 3. The user opens the update dialog deliberately; "Remind me later" keeps
-    //    it parked, while confirming retires the notice without OS side effects.
+    // The user opens the update dialog deliberately; "Remind me later" keeps
+    // it parked, while confirming retires the notice without OS side effects.
     app.show_update_notice();
     assert!(matches!(
         app.pending_confirm(),
@@ -266,10 +248,6 @@ async fn test_scenario_3_startup_update_modal_and_confirm() {
     assert!(app.available_update.is_none());
 }
 
-// ============================================================================
-// SCENARIO 4: Disabled Update Check Startup Verification & Settings Toggle Workflow (F13, F17)
-// ============================================================================
-
 #[tokio::test]
 async fn test_scenario_4_disabled_update_check_workflow() {
     let mut app = App::new();
@@ -281,7 +259,6 @@ async fn test_scenario_4_disabled_update_check_workflow() {
     assert!(app.available_update.is_none());
     assert!(app.pending_confirm().is_none());
 
-    // User navigates to Settings tab and toggles automatic update checks ON.
     app.active_tab = TAB_SETTINGS;
     app.selected_setting_index = 3;
     assert_eq!(app.config.describe_id(SettingId::CheckForUpdates).1, "OFF");
@@ -290,15 +267,10 @@ async fn test_scenario_4_disabled_update_check_workflow() {
     assert!(app.config.check_for_updates);
     assert_eq!(app.config.describe_id(SettingId::CheckForUpdates).1, "ON");
 
-    // Verify config round-trip persistence.
     let json = serde_json::to_string(&app.config).unwrap();
     let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
     assert!(reloaded.check_for_updates);
 }
-
-// ============================================================================
-// SCENARIO 5: Locked File Resilience during Browser, Temp, and Log Cleaning (F5, F6, F10, F11)
-// ============================================================================
 
 #[cfg(windows)]
 #[test]
@@ -332,7 +304,6 @@ fn test_scenario_5_locked_file_resilience() {
     drop(lock1);
     drop(lock2);
 
-    // Unlocked files are deleted; locked files survive.
     assert!(!unlocked_browser_file.exists());
     assert!(locked_browser_file.exists());
     assert!(!unlocked_log_file.exists());
@@ -348,10 +319,6 @@ fn test_scenario_5_locked_file_resilience() {
     assert_eq!(l_clean.freed_bytes, 4096);
 }
 
-// ============================================================================
-// SCENARIO 6: DISM Component Store Analysis & Cleanup Pipeline with German Locale (F2, F11, F12)
-// ============================================================================
-
 #[tokio::test]
 async fn test_scenario_6_dism_german_locale_pipeline() {
     let runner = Arc::new(ProgrammableMockRunner::new());
@@ -366,7 +333,6 @@ async fn test_scenario_6_dism_german_locale_pipeline() {
 
     let (_sandbox, module) = sandboxed_cleaner("tier4_scenarios_278", runner.clone());
 
-    // 1. Scan detects the WinSxS issue from German DISM output
     let issues = module.scan(None).await.expect("scan failed");
     let winsxs_issue = issues.iter().find(|i| i.id == "sys_clean_winsxs");
     assert!(winsxs_issue.is_some());
@@ -374,8 +340,8 @@ async fn test_scenario_6_dism_german_locale_pipeline() {
     assert!(issue.title.contains("5 reclaimable packages"));
     assert!(issue.technical_details.contains("9.45 GB"));
 
-    // 2. The repair executes StartComponentCleanup. DISM still reports the
-    // same 5 packages afterwards: nothing to remove, which is no failure.
+    // The repair executes StartComponentCleanup. DISM still reports the same
+    // 5 packages afterwards: nothing to remove, which is no failure.
     let repaired = module.repair("sys_clean_winsxs", None).await;
     assert!(
         matches!(repaired, Ok(Repaired::NothingToRemove(_))),
@@ -388,7 +354,6 @@ async fn test_scenario_6_dism_german_locale_pipeline() {
             .any(|args| args.iter().any(|arg| arg == "/StartComponentCleanup"))
     );
 
-    // 3. Post-repair exit code calculation
     let mut fixed_issues = issues.clone();
     fixed_issues[0].is_fixed = true;
     let exit = exit_code::from_issues(&fixed_issues, 0, 0);

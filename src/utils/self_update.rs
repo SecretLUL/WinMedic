@@ -1147,15 +1147,16 @@ pub fn start_installed(exe: &Path) -> Result<(), String> {
         .map_err(|e| format!("could not start {}: {e}", exe.display()))
 }
 
+/// A future produced by [`SelfUpdateService::install`].
+pub type InstallFuture =
+    Pin<Box<dyn Future<Output = Result<InstalledUpdate, UpdateFailure>> + Send>>;
+
 /// The app's seam onto replacing its own executable.
 ///
 /// Same shape and same reason as
 /// [`crate::safety::restore_point::RestorePointService`]: [`Self::inert`] is the
 /// default, so an [`crate::app::App`] built in a test cannot download or install
 /// anything, and only the desktop front end installs the real one.
-pub type InstallFuture =
-    Pin<Box<dyn Future<Output = Result<InstalledUpdate, UpdateFailure>> + Send>>;
-
 #[derive(Debug, Clone, Copy)]
 pub struct SelfUpdateService {
     install: fn(InstallPlan, Option<UnboundedSender<InstallProgress>>) -> InstallFuture,
@@ -1318,8 +1319,6 @@ fn notify_shell_icons_changed() {
     }
 }
 
-// ------------------------------------------------------------------ helpers
-
 fn step(progress: Option<&UnboundedSender<InstallProgress>>, message: impl Into<String>) {
     report(progress, InstallProgress::Step(message.into()));
 }
@@ -1481,8 +1480,6 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------- hashing
-
     /// The two shortest NIST vectors, so a wrong hash function cannot pass.
     #[test]
     fn sha256_matches_the_published_vectors() {
@@ -1542,8 +1539,6 @@ mod tests {
         assert!(err.reason().contains(&"0".repeat(64)));
     }
 
-    // ------------------------------------------------------------ manifest
-
     #[test]
     fn a_manifest_naming_another_file_is_rejected() {
         let dir = TempDir::new("manifest_other");
@@ -1576,8 +1571,6 @@ mod tests {
         let err = read_checksum_manifest_with_acl(&manifest, "winmedic.exe", false).unwrap_err();
         assert!(err.is_verification_failure());
     }
-
-    // ---------------------------------------------------------------- swap
 
     #[test]
     fn install_from_held_installs_the_new_binary_and_parks_the_old_one() {
@@ -1612,8 +1605,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "existing");
         assert!(!retired.exists());
     }
-
-    // ------------------------------------------------------------- cleanup
 
     #[test]
     fn cleanup_removes_only_this_executables_update_leftovers() {
@@ -1697,8 +1688,6 @@ mod tests {
         assert_eq!(clean_leftovers(&exe), 0);
         assert_eq!(dir.names(), vec!["winmedic.exe"]);
     }
-
-    // ------------------------------------------------------- curl arguments
 
     #[tokio::test]
     async fn the_download_pins_https_across_redirects_and_caps_the_size() {
@@ -1803,8 +1792,6 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    // ----------------------------------------------------------- signatures
-
     #[test]
     fn signature_statuses_map_onto_what_windows_reports() {
         assert_eq!(
@@ -1839,8 +1826,6 @@ mod tests {
             SignatureStatus::Unknown(_)
         ));
     }
-
-    // ------------------------------------------------------- orchestration
 
     #[tokio::test]
     async fn a_verified_download_replaces_the_binary_and_leaves_no_staging_files() {
@@ -2200,8 +2185,6 @@ mod tests {
         assert_eq!(steps_before_the_end, 1);
     }
 
-    // ------------------------------------------------------------- the seam
-
     #[tokio::test]
     async fn the_inert_service_installs_nothing() {
         let service = SelfUpdateService::default();
@@ -2240,8 +2223,6 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------- naming
-
     #[test]
     fn a_hostile_tag_cannot_escape_the_executables_directory() {
         let exe = Path::new(r"C:\Tools\winmedic.exe");
@@ -2279,8 +2260,6 @@ mod tests {
             "wm.exe.new-v0.3.3.sha256"
         );
     }
-
-    // --------------------------------------------------- H1 & failure paths
 
     #[tokio::test]
     async fn an_empty_staged_download_is_rejected() {

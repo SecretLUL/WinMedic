@@ -21,11 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
-/// Where Windows writes its minidumps: `Minidump` in the Windows folder, as
-/// Windows reports that folder. It was `C:\Windows\Minidump` whatever drive
-/// Windows is on: elsewhere no dump was read, crashes older than the event
-/// window were invisible and old dumps were never offered for cleanup
-/// (#278).
+/// Resolves `<WindowsDir>\Minidump` via Windows' reported root rather than
+/// hardcoding `C:\Windows\Minidump`.
 fn minidump_dir() -> PathBuf {
     minidump_dir_in(crate::utils::cmd::windows_dir())
 }
@@ -68,7 +65,6 @@ pub struct CrashEventRecord {
     pub bugcheck_code: Option<u32>,
     /// When it was logged, local time, `%Y-%m-%d %H:%M` like the dump times.
     pub when: Option<String>,
-    /// When it was logged.
     pub logged: Option<DateTime<Utc>>,
     /// The file name of the dump a bugcheck event points at, so the same
     /// crash is not counted once from the dump and again from the event.
@@ -128,14 +124,10 @@ pub struct CrashAnalysisModule {
     dump_dir: PathBuf,
     /// `%SystemRoot%`: a module Explorer crashed in inside it is Windows' own.
     windows_dir: String,
-    /// Where registry backups go.
     backup_dir: PathBuf,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
-// What the window says after a scan that gave a part of this check up
-// (#338). Until then it was a line of the verbose trace only.
 const EXPLORER_NOT_CHECKED: &str =
     "Explorer's crashes were not checked: the event log could not be read.";
 const GPU_TDR_NOT_CHECKED: &str =
@@ -175,7 +167,7 @@ const CPU_THROTTLE_EPISODE_GAP_SECS: i64 = 60;
 const PROCTHROTTLEMAX_GUID: &str = "bc5038f7-23e0-4960-96da-33abaf5935ec";
 
 /// System log query for Display Event 4101 (GPU driver TDR reset without BSOD)
-/// over the last [`GPU_TDR_DAYS`] days, newest first.
+/// over the last `GPU_TDR_DAYS` days, newest first.
 pub fn gpu_tdr_events_query() -> Vec<String> {
     system_log_query(
         &format!("Provider[@Name='{GPU_TDR_PROVIDER}'] and EventID={GPU_TDR_EVENT_ID}"),
@@ -185,7 +177,7 @@ pub fn gpu_tdr_events_query() -> Vec<String> {
 }
 
 /// System log query for Kernel-Processor-Power Event 37 (firmware/thermal CPU
-/// speed cap) over the last [`CPU_THROTTLE_DAYS`] days, newest first.
+/// speed cap) over the last `CPU_THROTTLE_DAYS` days, newest first.
 pub fn cpu_throttle_events_query() -> Vec<String> {
     system_log_query(
         &format!("Provider[@Name='{CPU_THROTTLE_PROVIDER}'] and EventID={CPU_THROTTLE_EVENT_ID}"),
@@ -201,8 +193,6 @@ struct StaleDumps {
     bytes: u64,
 }
 
-/// Whether a file last written at `modified` is older than the evidence
-/// window.
 fn is_stale(modified: std::time::SystemTime) -> bool {
     modified
         .elapsed()
@@ -230,7 +220,6 @@ impl CrashAnalysisModule {
         }
     }
 
-    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = registry;
         self
@@ -478,15 +467,12 @@ impl CrashAnalysisModule {
         })
     }
 
-    /// Deletes the kernel minidumps older than [`DUMP_EVIDENCE_DAYS`] and
-    /// prints `deleted|left`.
+    /// Deletes kernel minidumps in `self.dump_dir` older than [`DUMP_EVIDENCE_DAYS`]
+    /// and prints `deleted|left`.
     ///
-    /// Only those: they are what this module reads. It also counted and
-    /// deleted the old dumps in `%LOCALAPPDATA%\CrashDumps`, programs' dumps,
-    /// which it never reads and which the cleaner's "error reports & crash
-    /// dumps" finding empties. Both findings start ticked, so the same files
-    /// were promised twice in "Frees about", and this one said "Newer ones
-    /// are kept" about a folder the cleaner emptied in the same run.
+    /// Intentionally excludes `%LOCALAPPDATA%\CrashDumps` (user-mode app dumps):
+    /// `SystemCleanerModule` owns that folder, so touching it here would double-count
+    /// reclaimable bytes and conflict with the "newer dumps are kept" guarantee.
     fn delete_stale_dumps_script(&self) -> String {
         format!(
             "$ErrorActionPreference = 'Stop'; $dir = {0}; if (-not (Test-Path -LiteralPath $dir)) {{ '0|0'; exit 0 }}; $cut = (Get-Date).AddDays(-{DUMP_EVIDENCE_DAYS}); $deleted = 0; $left = 0; Get-ChildItem -LiteralPath $dir -Filter *.dmp -File -ErrorAction Stop | Where-Object {{ $_.LastWriteTime -lt $cut }} | ForEach-Object {{ try {{ Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop; $deleted++ }} catch {{ $left++ }} }}; '{{0}}|{{1}}' -f $deleted, $left",
@@ -497,7 +483,6 @@ impl CrashAnalysisModule {
     /// Non-BSOD stability checks: these happen without a blue screen, so they
     /// run before the early return for crash-free systems.
     async fn scan_non_bsod_stability(&self, dbg: &DebugTrace, issues: &mut Vec<Issue>) {
-        // Explorer crashing in a program's add-on
         let safe_reg = self.safe_registry();
         match shell_extensions::findings(
             &*self.runner,
@@ -516,8 +501,6 @@ impl CrashAnalysisModule {
             }
         }
 
-        // Windows Audio Device Graph Isolation (audiodg.exe) crashing in a
-        // third-party Audio Processing Object (APO)
         match crate::modules::audio_health::apo_findings(
             &*self.runner,
             self.id(),
@@ -534,22 +517,18 @@ impl CrashAnalysisModule {
             }
         }
 
-        // A. Recurring GPU TDR resets without BSOD (Display Event 4101)
         if let Some(issue) = self.scan_gpu_tdr_resets(dbg).await {
             issues.push(issue);
         }
 
-        // B. Firmware / thermal CPU throttling (Kernel-Processor-Power Event 37)
         if let Some(issue) = self.scan_cpu_firmware_throttling(dbg).await {
             issues.push(issue);
         }
 
-        // C. Active AC power plan PROCTHROTTLEMAX < 100%
         if let Some(issue) = self.scan_cpu_ac_throttle_limit(dbg).await {
             issues.push(issue);
         }
 
-        // D. Low virtual memory / out-of-commit events (Resource-Exhaustion-Detector Event 2004)
         match crate::modules::oom_events::oom_findings(&*self.runner, self.id()).await {
             Ok(found) => issues.extend(found),
             Err(err) => {
@@ -679,7 +658,6 @@ impl CrashAnalysisModule {
         )
     }
 
-    /// GPU / TDR crashes.
     fn build_video_tdr_issue(&self, video_crashes: &[&CrashInstance]) -> Issue {
         let count = video_crashes.len();
         let stop_lines = format_stop_codes(video_crashes);
@@ -709,7 +687,6 @@ impl CrashAnalysisModule {
         .with_advice_only()
     }
 
-    /// Memory-class stop codes.
     async fn build_memory_bugcheck_issue(&self, memory_crashes: &[&CrashInstance]) -> Issue {
         let count = memory_crashes.len();
         let stop_lines = format_stop_codes(memory_crashes);
@@ -743,7 +720,6 @@ impl CrashAnalysisModule {
         )
     }
 
-    /// Every other stop code.
     fn build_bugcheck_history_issue(&self, generic_crashes: &[&CrashInstance]) -> Issue {
         let count = generic_crashes.len();
         let severity = if count >= 3 {
@@ -995,7 +971,6 @@ impl DiagnosticModule for CrashAnalysisModule {
 
         self.scan_non_bsod_stability(&dbg, &mut issues).await;
 
-        // Step 1: read minidump files
         send_progress(
             &progress_tx,
             self.id(),
@@ -1022,7 +997,6 @@ impl DiagnosticModule for CrashAnalysisModule {
             issues.push(issue);
         }
 
-        // Step 2: correlate System event log (BugCheck 1001, Kernel-Power 41)
         send_progress(
             &progress_tx,
             self.id(),
@@ -1086,7 +1060,6 @@ impl DiagnosticModule for CrashAnalysisModule {
             return Ok(issues);
         }
 
-        // Step 3: classify crashes
         send_progress(
             &progress_tx,
             self.id(),
@@ -1124,7 +1097,6 @@ impl DiagnosticModule for CrashAnalysisModule {
             issues.push(self.build_unexpected_shutdown_issue(&unexpected_shutdowns, window_hours));
         }
 
-        // 5. What changed before the crashes began
         send_progress(
             &progress_tx,
             self.id(),
@@ -1165,9 +1137,8 @@ impl DiagnosticModule for CrashAnalysisModule {
             "crash_cpu_ac_throttle_limit" => {
                 self.fix_cpu_ac_throttle_limit(issue_id, progress_tx).await
             }
-            // The video, unexpected-shutdown and bugcheck-history findings
-            // are advice: a repair run never asks. Opening Device Manager
-            // and calling that a repair counted them as fixed.
+            // Video, unexpected-shutdown, and bugcheck-history findings are
+            // intentionally advice-only (launching Device Manager is not a repair).
             id if id.starts_with(shell_extensions::ID_PREFIX) => {
                 let safe_reg = self.safe_registry();
                 shell_extensions::block(
@@ -1285,10 +1256,8 @@ fn dump_dir_dmp_files(dir: &Path) -> Vec<PathBuf> {
 /// 96 bytes.
 const DUMP_HEADER_BYTES: u64 = 4096;
 
-/// The start of the dump at `path`, which holds its header.
-///
-/// Every dump of the last 30 days was read whole for it (#282): a minidump
-/// is a few megabytes, and a kernel dump copied into the folder far more.
+/// Reads only the leading [`DUMP_HEADER_BYTES`] of `path` to avoid loading
+/// multi-MB/GB kernel dumps into memory.
 fn read_dump_header(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut header = Vec::new();
@@ -1759,7 +1728,7 @@ pub fn gpu_tdr_resets_finding(
 ///
 /// On multi-core CPUs, a single firmware speed cap logs one Event 37 per
 /// logical processor within the same second. Clustering timestamps within
-/// [`CPU_THROTTLE_EPISODE_GAP_SECS`] keeps a single boot or power-adapter
+/// `CPU_THROTTLE_EPISODE_GAP_SECS` keeps a single boot or power-adapter
 /// artifact from counting as 8–32 separate incidents.
 pub fn cpu_throttle_episode_times(events: &[EventRecord]) -> Vec<Option<DateTime<Utc>>> {
     let mut timed: Vec<DateTime<Utc>> = events.iter().filter_map(logged_at).collect();
@@ -1779,8 +1748,8 @@ pub fn cpu_throttle_episode_times(events: &[EventRecord]) -> Vec<Option<DateTime
 }
 
 /// Advice-only finding when firmware/thermal CPU throttling (Event 37) has
-/// recurred in [`CPU_THROTTLE_MIN_EPISODES`] or more distinct episodes over
-/// the last [`CPU_THROTTLE_DAYS`] days.
+/// recurred in `CPU_THROTTLE_MIN_EPISODES` or more distinct episodes over
+/// the last `CPU_THROTTLE_DAYS` days.
 pub fn cpu_firmware_throttling_finding(module_id: &str, events: &[EventRecord]) -> Option<Issue> {
     let episodes = cpu_throttle_episode_times(events);
     if episodes.len() < CPU_THROTTLE_MIN_EPISODES {

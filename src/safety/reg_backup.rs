@@ -1139,7 +1139,7 @@ impl RegBackupManager {
     ///
     /// `reg import` only writes the values the file has; one added since the
     /// backup stays. That is all a block of an Explorer add-on does, so for
-    /// that key [`unblock_added_since`] takes the added values out again.
+    /// that key `unblock_added_since` takes the added values out again.
     pub async fn restore_key_with(
         &self,
         runner: &dyn CommandRunner,
@@ -1210,7 +1210,7 @@ impl RegBackupManager {
     /// named like a backup's, from the folder as this manager was given it.
     ///
     /// A copy of that name that is there already stays: the new one gets a
-    /// number, as [`free_name`] gives it.
+    /// number, as `free_name` gives it.
     pub fn save_copy(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         let (_folder, real) = self.open_folder_to_write()?;
         let name = match name.rsplit_once('.') {
