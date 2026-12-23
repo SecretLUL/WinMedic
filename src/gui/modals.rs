@@ -1,12 +1,10 @@
 //! Modal view-model projection in strict precedence order:
-//! `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`,
-//! plus an inert-by-default OS clipboard seam.
+//! `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`.
 
 use crate::app::{App, ConfirmRequest, TAB_SETTINGS};
 use crate::gui::{ModalState, ShortcutRow};
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Active modal identifiers mirrored in `ui/modals.slint`.
 pub const MODAL_NONE: i32 = 0;
@@ -198,80 +196,10 @@ pub fn build_state(app: &mut App) -> ModalState {
     state
 }
 
-// ------------------------------------------------------------ Clipboard Seam
-
-/// Process-wide opt-in for real OS clipboard writes.
-///
-/// Always `false` by default so unit tests, integration tests, and off-screen
-/// rendering harnesses NEVER overwrite the maintainer's desktop clipboard.
-/// Only the live desktop front end (`gui::run_native`) enables this alongside
-/// `App::enable_real_system_actions()`.
-static REAL_CLIPBOARD_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// Seam for writing UTF-8 text to the OS clipboard.
-pub trait ClipboardWriter {
-    fn write_text(&self, text: &str) -> Result<(), String>;
-}
-
-/// Inert default clipboard writer that accepts all writes without touching OS state.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct InertClipboard;
-
-impl ClipboardWriter for InertClipboard {
-    fn write_text(&self, _text: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// Real Win32 clipboard writer (`CF_UNICODETEXT`), intended strictly for live
-/// desktop runs where real system actions have been enabled.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemClipboard;
-
-impl ClipboardWriter for SystemClipboard {
-    fn write_text(&self, text: &str) -> Result<(), String> {
-        crate::app::confirm::write_win32_clipboard(text)
-    }
-}
-
-/// Opt into real Win32 clipboard writes for the current process.
-///
-/// Must only be called from the live desktop entrypoint (`gui::run_native`)
-/// alongside `App::enable_real_system_actions()`.
-pub fn enable_real_clipboard() {
-    REAL_CLIPBOARD_ENABLED.store(true, Ordering::Release);
-}
-
-/// Whether real OS clipboard writes have been explicitly enabled.
-pub fn real_clipboard_enabled() -> bool {
-    REAL_CLIPBOARD_ENABLED.load(Ordering::Acquire)
-}
-
-/// Write text through an explicit [`ClipboardWriter`] implementation.
-pub fn copy_to_clipboard_with(writer: &dyn ClipboardWriter, text: &str) -> Result<(), String> {
-    writer.write_text(text)
-}
-
-/// Write UTF-8 text to the clipboard using the active seam: inert by default,
-/// and only invoking [`SystemClipboard`] when [`enable_real_clipboard`] was
-/// explicitly called by the live desktop front end.
-pub fn copy_to_clipboard(text: &str) {
-    if real_clipboard_enabled() {
-        let _ = copy_to_clipboard_with(&SystemClipboard, text);
-    } else {
-        let _ = copy_to_clipboard_with(&InertClipboard, text);
-    }
-}
-
-/// Copy text using an explicit writer and update `app.status_message` with
+/// Copy text through `app.host` and update `app.status_message` with
 /// `success_message` (or the error message on failure).
-pub fn copy_to_clipboard_for_app(
-    app: &mut App,
-    writer: &dyn ClipboardWriter,
-    text: &str,
-    success_message: &str,
-) {
-    app.status_message = Some(match copy_to_clipboard_with(writer, text) {
+pub fn copy_to_clipboard_for_app(app: &mut App, text: &str, success_message: &str) {
+    app.status_message = Some(match app.host.copy_to_clipboard(text) {
         Ok(()) => success_message.to_string(),
         Err(err) => format!("Could not copy to clipboard: {err}"),
     });
@@ -280,20 +208,11 @@ pub fn copy_to_clipboard_for_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::host::RecordingHost;
     use crate::app::state::SettingInput;
     use crate::config::SettingId;
     use crate::utils::crash_report::{Crash, Identity, Report};
     use slint::Model;
-    use std::cell::RefCell;
-
-    struct RecordingClipboard(RefCell<Vec<String>>);
-
-    impl ClipboardWriter for RecordingClipboard {
-        fn write_text(&self, text: &str) -> Result<(), String> {
-            self.0.borrow_mut().push(text.to_string());
-            Ok(())
-        }
-    }
 
     fn dummy_crash_report() -> Report {
         let crash = Crash {
@@ -357,23 +276,16 @@ mod tests {
 
     #[test]
     fn help_shortcuts_clipboard_seam_and_path_wrapping_invariants() {
-        let mut app = App::new();
+        let host = RecordingHost::shared();
+        let mut app = App::with_host(host.clone());
         app.overlays.show_help = true;
         app.config.advanced_mode = false;
         let easy_count = build_state(&mut app).help_shortcuts.row_count();
         app.config.advanced_mode = true;
         assert!(build_state(&mut app).help_shortcuts.row_count() > easy_count);
 
-        assert!(!real_clipboard_enabled());
-        copy_to_clipboard("never-written-to-os-clipboard");
-        assert!(InertClipboard.write_text("noop").is_ok());
-
-        let recorder = RecordingClipboard(RefCell::new(Vec::new()));
-        copy_to_clipboard_for_app(&mut app, &recorder, r#"{"event":"scan"}"#, "Copied JSON.");
-        assert_eq!(
-            recorder.0.borrow().as_slice(),
-            &[r#"{"event":"scan"}"#.to_string()]
-        );
+        copy_to_clipboard_for_app(&mut app, r#"{"event":"scan"}"#, "Copied JSON.");
+        assert_eq!(host.copied_texts(), vec![r#"{"event":"scan"}"#.to_string()]);
         assert!(app.status_message.is_some());
 
         let wrapped = make_paths_breakable(r"C:\Users\AMMAR-PC\AppData\Roaming\WinMedic");

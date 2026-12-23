@@ -654,7 +654,7 @@ impl App {
             self.repair.event_rx = None;
             self.cancel_token = None;
             self.safety.audit_entries = self.safety.audit_logger.recent_history();
-            self.safety.backup_records = (self.system_actions.list_backups)();
+            self.safety.backup_records = self.host.list_backups();
             self.clamp_backup_selection();
             self.save_scan_state();
             if let Some(report) = self.repair_usage_report() {

@@ -5,6 +5,7 @@ use super::confirm::ConfirmRequest;
 use super::state::{App, SafetyFocus};
 use super::{BackgroundEvent, DropGuard};
 use crate::safety::reg_backup::BackupRecord;
+use std::sync::Arc;
 
 impl App {
     /// Refresh the audit log and backup list shown on the Settings tab.
@@ -13,7 +14,7 @@ impl App {
     /// jump, `[Tab]`, or the `←`/`→` arrows.
     pub fn load_safety_data(&mut self) {
         self.safety.audit_entries = self.safety.audit_logger.recent_history();
-        self.safety.backup_records = (self.system_actions.list_backups)();
+        self.safety.backup_records = self.host.list_backups();
         self.clamp_backup_selection();
 
         // Querying VSS costs a PowerShell round trip, so only do it the first
@@ -50,7 +51,7 @@ impl App {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let list_restore_points = self.system_actions.list_restore_points;
+        let host = Arc::clone(&self.host);
         self.safety.restore_points_requested = true;
         self.safety.restore_points_loading = true;
         let tx = self.bg_tx.clone();
@@ -59,7 +60,7 @@ impl App {
             let guard = DropGuard::new(move || {
                 let _ = guard_tx.send(BackgroundEvent::RestorePointsLoaded(Vec::new()));
             });
-            let points = list_restore_points().await;
+            let points = host.list_restore_points().await;
             let _ = tx.send(BackgroundEvent::RestorePointsLoaded(points));
             guard.disarm();
         });

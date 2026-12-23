@@ -8,6 +8,7 @@
 //! | Module | Responsibility |
 //! | --- | --- |
 //! | [`state`] | The [`App`] struct, construction, log buffers |
+//! | [`host`] | The stateful, inert-by-default [`DesktopHost`] OS port |
 //! | [`archive`] | Archived findings: sorted out as they come in, brought back from Settings |
 //! | [`input`] | Key dispatch — the only place a keystroke maps to an action |
 //! | [`run_control`] | Starting, cancelling and simulating scans and repairs |
@@ -27,6 +28,7 @@ pub mod confirm;
 pub mod crash_offer;
 pub mod events;
 pub mod filters;
+pub mod host;
 pub mod input;
 pub mod preview;
 pub mod run_control;
@@ -36,7 +38,11 @@ pub mod settings;
 pub mod state;
 pub mod usage;
 
-pub use confirm::{ConfirmRequest, SystemActions};
+pub use confirm::ConfirmRequest;
+pub use host::{
+    CrashProbeFuture, DesktopHost, InertDesktopHost, RealDesktopHost, RestorePointsFuture,
+    UpdateCheckFuture,
+};
 pub use input::{Key, handle_key};
 pub use scan_state::ScanState;
 pub use settings::SettingsPage;

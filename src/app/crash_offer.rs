@@ -6,12 +6,11 @@
 
 use super::BackgroundEvent;
 use super::state::App;
-use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::crash_log;
 use crate::utils::crash_report::{self, Crash, Identity, Report};
-use crate::utils::event_xml::{EventRecord, read_events};
+use crate::utils::event_xml::EventRecord;
 use chrono::{DateTime, Utc};
-use std::time::Duration;
+use std::sync::Arc;
 
 /// The crash the banner offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,26 +50,10 @@ impl App {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Some(dir) = crate::safety::audit::AuditLogger::real()
-            .log_dir()
-            .map(ToOwned::to_owned)
-        else {
-            return;
-        };
+        let host = Arc::clone(&self.host);
         let tx = self.bg_tx.clone();
         handle.spawn(async move {
-            let logs = crash_log::crash_logs(&dir)
-                .iter()
-                .filter_map(|path| read_bounded_crash_log(path))
-                .collect();
-            let query = crash_report::own_crashes_query();
-            let query: Vec<&str> = query.iter().map(String::as_str).collect();
-            let events = read_events(
-                SystemCommandRunner::new()
-                    .run("wevtutil.exe", &query, Duration::from_secs(20))
-                    .await,
-            )
-            .unwrap_or_default();
+            let (logs, events) = host.probe_crashes().await;
             let _ = tx.send(BackgroundEvent::CrashesFound { logs, events });
         });
     }
@@ -84,11 +67,10 @@ impl App {
             .unwrap_or(now - chrono::Duration::days(FIRST_LOOK_BACK_DAYS));
         let crashes = crash_report::crashes_since(logs, events, seen_until);
         self.config.crashes_offered_until = Some(now);
-        if self.system_actions.persist_config && !(self.usage.question && self.usage.is_first_start)
-        {
+        if self.host.persistence_enabled() && !(self.usage.question && self.usage.is_first_start) {
             // A failed save offers the same crash again at the next start,
             // which is better than not at all.
-            let _ = self.config.save();
+            let _ = self.host.save_config(&self.config);
         }
         self.overlays.crash_offer = crashes.first().map(|crash| CrashOffer {
             crash: crash.clone(),
@@ -119,7 +101,7 @@ impl App {
     /// clipboard, because the URL could not carry it.
     pub fn send_crash_report(&mut self) -> Option<String> {
         let draft = self.overlays.crash_report.as_ref()?.draft();
-        match (self.system_actions.open_issue_form)(&draft.url) {
+        match self.host.open_issue_form(&draft.url) {
             Ok(()) => {
                 self.status_message = Some(if draft.to_paste.is_some() {
                     "The bug report form is open in your browser. The crash log is on the clipboard: paste it into \"Anything else\".".to_string()
@@ -142,7 +124,7 @@ impl App {
         let Some(report) = &self.overlays.crash_report else {
             return;
         };
-        let dir = (self.system_actions.reports_dir)();
+        let dir = self.host.reports_dir();
         let path = dir.join(format!(
             "winmedic_crash_report_{}.txt",
             chrono::Local::now().format("%Y%m%d_%H%M%S")
@@ -159,12 +141,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::host::RecordingHost;
     use crate::utils::decode::decode_output;
     use crate::utils::event_xml::parse_events;
     use crate::utils::test_tmp::TempDir;
     use chrono::TimeZone;
-    use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::time::Duration;
 
     const OWN_CRASH: &[u8] =
         include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000_winmedic.bin");
@@ -228,8 +210,9 @@ mod tests {
         assert!(send_app.status_message.is_some());
 
         // Refused issue URL leaves report open with the rejection reason.
-        let mut refused = App::new();
-        refused.system_actions.open_issue_form = |_| Err("URL rejected".to_string());
+        let host = RecordingHost::shared();
+        host.set_issue_form_result(Err("URL rejected".to_string()));
+        let mut refused = App::with_host(host);
         refused.offer_crashes(&[], &own_crash(), a_day_after_it());
         refused.open_crash_report();
         assert_eq!(refused.send_crash_report(), None);
@@ -239,16 +222,13 @@ mod tests {
 
     #[test]
     fn saved_report_matches_preview_and_bounded_log_caps_oversized_files() {
-        thread_local! {
-            static REPORTS_DIR: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
-        }
         let dir = TempDir::new("crash_offer");
-        REPORTS_DIR.with(|d| *d.borrow_mut() = dir.path().to_path_buf());
+        let host = RecordingHost::shared();
+        host.set_reports_dir(dir.path().to_path_buf());
 
-        let mut app = App::new();
+        let mut app = App::with_host(host);
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
         app.open_crash_report();
-        app.system_actions.reports_dir = || REPORTS_DIR.with(|d| d.borrow().clone());
         app.save_crash_report();
 
         let saved: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
@@ -266,19 +246,46 @@ mod tests {
         assert_eq!(read.len(), MAX_CRASH_LOG_BYTES as usize);
     }
 
+    #[tokio::test]
+    async fn start_crash_check_routes_through_host_and_is_inert_by_default() {
+        // Default App::new() probes inertly without spawning wevtutil or reading real logs.
+        let mut inert_app = App::new();
+        inert_app.start_crash_check();
+        let event = tokio::time::timeout(Duration::from_secs(5), inert_app.bg_rx.recv())
+            .await
+            .expect("inert crash check completes")
+            .unwrap();
+        assert!(matches!(
+            event,
+            BackgroundEvent::CrashesFound { ref logs, ref events }
+                if logs.is_empty() && events.is_empty()
+        ));
+
+        // RecordingHost supplies crash probe results through the same port.
+        let host = RecordingHost::shared();
+        host.set_crash_probe_result(Vec::new(), own_crash());
+        let mut app = App::with_host(host.clone());
+        app.start_crash_check();
+        let event = tokio::time::timeout(Duration::from_secs(5), app.bg_rx.recv())
+            .await
+            .expect("recorded crash check completes")
+            .unwrap();
+        assert_eq!(host.crash_probe_calls(), 1);
+        assert!(matches!(
+            event,
+            BackgroundEvent::CrashesFound { ref logs, ref events }
+                if logs.is_empty() && events.len() == own_crash().len()
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn save_crash_report_rejects_ntfs_junction_reports_dir() {
         use std::os::windows::process::CommandExt;
 
-        thread_local! {
-            static JUNC_DIR: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
-        }
-
         let root = TempDir::new("crash_offer_junc");
         let victim = root.create_dir("victim");
         let link = root.join("reports_link");
-        JUNC_DIR.with(|d| *d.borrow_mut() = link.clone());
 
         let made =
             std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
@@ -290,10 +297,11 @@ mod tests {
                 .unwrap();
         assert!(made.status.success(), "{made:?}");
 
-        let mut app = App::new();
+        let host = RecordingHost::shared();
+        host.set_reports_dir(link.clone());
+        let mut app = App::with_host(host);
         app.offer_crashes(&[], &own_crash(), a_day_after_it());
         app.open_crash_report();
-        app.system_actions.reports_dir = || JUNC_DIR.with(|d| d.borrow().clone());
         app.save_crash_report();
 
         assert!(app.status_message.is_some());

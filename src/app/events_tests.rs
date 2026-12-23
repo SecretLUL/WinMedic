@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::host::RecordingHost;
 use crate::app::state::SettingInput;
 use crate::config::SettingId;
 use crate::engine::issue::{RiskScore, Severity};
@@ -8,8 +9,8 @@ use crate::safety::audit::AuditLogger;
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::self_update::{InstalledUpdate, SignatureStatus, UpdateFailure};
 use crate::utils::test_tmp::TempDir;
-use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{Sender, channel};
 
@@ -189,12 +190,20 @@ fn finish_repair_run(app: &mut App, first: &str, second: &str) {
 }
 
 fn app_with_scratch_audit_log() -> (App, TempDir) {
-    let dir = TempDir::new("events_audit");
-    let mut app = App::new();
-    app.safety.audit_logger =
-        AuditLogger::with_dir_and_size(dir.path().to_path_buf(), 5 * 1024 * 1024);
-    app.is_updating = true;
+    let (app, _host, dir) = app_with_scratch_audit_log_and_host();
     (app, dir)
+}
+
+fn app_with_scratch_audit_log_and_host() -> (App, Arc<RecordingHost>, TempDir) {
+    let dir = TempDir::new("events_audit");
+    let host = RecordingHost::shared();
+    host.set_audit_logger(AuditLogger::with_dir_and_size(
+        dir.path().to_path_buf(),
+        5 * 1024 * 1024,
+    ));
+    let mut app = App::with_host(host.clone());
+    app.is_updating = true;
+    (app, host, dir)
 }
 
 fn installed_update() -> InstalledUpdate {
@@ -343,22 +352,13 @@ fn overall_progress_weights_system_cleaner_above_other_modules() {
 
 #[test]
 fn self_update_install_retarget_active_run_wait_and_failure_audit() {
-    thread_local! {
-        static STARTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    }
-
     // 1. Standard install restarts into new binary and writes SUCCESS audit entry with SHA256.
-    STARTED.with(|s| *s.borrow_mut() = None);
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |exe| {
-        STARTED.with(|s| *s.borrow_mut() = Some(exe.to_path_buf()));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.is_updating && app.available_update.is_none() && app.should_quit);
     assert_eq!(
-        STARTED.with(|s| s.borrow().clone()).as_deref(),
-        Some(Path::new(r"C:\Tools\winmedic.exe"))
+        host.started_updates(),
+        vec![PathBuf::from(r"C:\Tools\winmedic.exe")]
     );
     let entry = app
         .safety
@@ -370,18 +370,15 @@ fn self_update_install_retarget_active_run_wait_and_failure_audit() {
     assert!(entry.details.contains(&"a".repeat(64)));
 
     // 2. A renamed install launches the new filename.
-    STARTED.with(|s| *s.borrow_mut() = None);
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |exe| {
-        STARTED.with(|s| *s.borrow_mut() = Some(exe.to_path_buf()));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     let mut renamed = installed_update();
     renamed.replaced = PathBuf::from(r"C:\Tools\winmedic-v0.1.0.exe");
     renamed.installed = PathBuf::from(r"C:\Tools\winmedic-v0.2.0.exe");
     finish_update(&mut app, Ok(renamed));
-    let expected = Some(Path::new(r"C:\Tools\winmedic-v0.2.0.exe"));
-    assert_eq!(STARTED.with(|s| s.borrow().clone()).as_deref(), expected);
+    assert_eq!(
+        host.started_updates().first().map(PathBuf::as_path),
+        Some(Path::new(r"C:\Tools\winmedic-v0.2.0.exe"))
+    );
 
     // 3. Active repair run defers restart until the run ends.
     let (mut app, _dir) = app_with_scratch_audit_log();
@@ -393,8 +390,8 @@ fn self_update_install_retarget_active_run_wait_and_failure_audit() {
     assert!(app.should_quit);
 
     // 4. Failed relaunch stays open and clears restart_into so it does not retry every frame.
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |_| Err("access denied".into());
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
+    host.set_start_update_result(Err("access denied".into()));
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.should_quit && app.update.restart_into.is_none() && app.status_message.is_some());
 
@@ -469,47 +466,29 @@ fn self_update_download_fraction_and_late_progress_cleanup() {
 
 #[test]
 fn explicit_quit_during_update_or_repair_never_relaunches_update() {
-    thread_local! {
-        static RELAUNCHED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    RELAUNCHED.with(|r| r.set(false));
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |_| {
-        RELAUNCHED.with(|r| r.set(true));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     app.request_quit();
     assert!(!app.should_quit && app.quit_when_repairs_end);
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.is_updating && app.should_quit && app.update.restart_into.is_none());
-    assert!(!RELAUNCHED.with(Cell::get));
+    assert!(host.started_updates().is_empty());
 
-    RELAUNCHED.with(|r| r.set(false));
-    let (mut app, tx) = repairing_app(1);
-    app.system_actions.start_installed_update = |_| {
-        RELAUNCHED.with(|r| r.set(true));
-        Ok(())
-    };
+    let host = RecordingHost::shared();
+    let mut app = App::with_host(host.clone());
+    let (tx, rx) = channel::<RepairEvent>(64);
+    app.repair.event_rx = Some(rx);
+    app.repair.is_fixing = true;
+    app.repair.total_to_fix = 1;
     app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic.exe"));
     app.request_quit();
     assert!(app.quit_when_repairs_end && app.update.restart_into.is_none());
     drain(&mut app, &tx, [repairs_cancelled(0, 0, 1)]);
-    assert!(app.should_quit && !RELAUNCHED.with(Cell::get));
+    assert!(app.should_quit && host.started_updates().is_empty());
 }
 
 #[test]
 fn deferred_self_update_waits_for_open_non_confirm_modals() {
-    thread_local! {
-        static RELAUNCH_COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-    RELAUNCH_COUNT.with(|c| c.set(0));
-
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |_| {
-        RELAUNCH_COUNT.with(|c| c.set(c.get() + 1));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     let crash_bytes =
         include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000_winmedic.bin");
     let crash_events =
@@ -522,7 +501,7 @@ fn deferred_self_update_waits_for_open_non_confirm_modals() {
 
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.should_quit && app.update.restart_into.is_some());
-    assert_eq!(RELAUNCH_COUNT.with(Cell::get), 0);
+    assert_eq!(host.started_updates().len(), 0);
 
     app.overlays.crash_report = None;
     app.overlays.setting_input = Some(SettingInput {
@@ -536,12 +515,12 @@ fn deferred_self_update_waits_for_open_non_confirm_modals() {
     });
     app.process_background_events();
     assert!(!app.should_quit && app.update.restart_into.is_some());
-    assert_eq!(RELAUNCH_COUNT.with(Cell::get), 0);
+    assert_eq!(host.started_updates().len(), 0);
 
     app.overlays.setting_input = None;
     app.process_background_events();
     assert!(app.should_quit && app.update.restart_into.is_none());
-    assert_eq!(RELAUNCH_COUNT.with(Cell::get), 1);
+    assert_eq!(host.started_updates().len(), 1);
 }
 
 #[test]
@@ -855,8 +834,9 @@ async fn quit_lifecycle_idle_scanning_repair_cancel_disconnect_and_rollback_pani
     assert!(!app.repair.is_fixing && app.repair.event_rx.is_none() && app.should_quit);
 
     // Rollback panic clears is_restoring via DropGuard and completes deferred quit.
-    let mut app = App::new();
-    app.system_actions.restore_registry = |_| panic!("simulated reg import crash");
+    let host = RecordingHost::shared();
+    host.set_restore_registry_handler(|_| panic!("simulated reg import crash"));
+    let mut app = App::with_host(host);
     app.pending_confirm = Some(ConfirmRequest::Rollback {
         description: "Test backup".into(),
         key_path: r"HKCU\Test".into(),
