@@ -165,17 +165,6 @@ impl Identity {
         }
     }
 
-    /// `text` with the profile folder, the user name and the computer name
-    /// replaced. A name counts only as a whole word, so that a user called
-    /// "Win" leaves "Windows" alone, and the profile path matches only on a
-    /// path boundary so `C:\Users\john` never corrupts `C:\Users\JohnSmith`
-    /// or `C:\Users\john.surname`.
-    pub fn scrub(&self, text: &str) -> String {
-        let mut text = replace_path_prefix_ignoring_case(text, &self.profile, "%USERPROFILE%");
-        text = replace_ignoring_case(&text, &self.computer, "<computer>", true);
-        replace_ignoring_case(&text, &self.user, "<user>", true)
-    }
-
     /// Strict privacy redaction for sharing scan summaries and public crash
     /// reports: replaces the profile path (including forward-slash and escaped
     /// double-backslash `{:?}` variants) on path boundaries, then redacts any
@@ -301,6 +290,57 @@ fn trailing_user_segment(raw_seg: &str) -> &str {
     trimmed[..end].trim_end_matches(['.', ':', '!', ' '])
 }
 
+fn is_user_segment_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | '/' | '"' | '\'' | '`' | '\n' | '\r' | '\t' | ',' | ';' | ')' | ']' | '}' | '>'
+    )
+}
+
+/// Classify the user folder segment immediately after `<Drive>:\Users\`.
+/// Returns `Some((consumed_bytes, None))` for an already-redacted `<user>`
+/// placeholder, `Some((consumed_bytes, Some(suffix)))` for a user segment to
+/// replace with `<user>{suffix}`, or `None` for empty/built-in folders.
+fn redact_user_segment(rest: &str) -> Option<(usize, Option<&str>)> {
+    // Preserve already-redacted `<user>` placeholders so repeated calls stay
+    // idempotent even though `>` is a delimiter below.
+    if rest
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<user>"))
+    {
+        return Some((6, None));
+    }
+    let seg_len = rest
+        .char_indices()
+        .find(|&(_, ch)| is_user_segment_delimiter(ch))
+        .map_or(rest.len(), |(idx, _)| idx);
+    let raw_seg = &rest[..seg_len];
+    let next_is_sep = rest
+        .as_bytes()
+        .get(seg_len)
+        .is_some_and(|b| matches!(b, b'\\' | b'/'));
+    let seg = if next_is_sep {
+        raw_seg
+    } else {
+        trailing_user_segment(raw_seg)
+    };
+    if seg.is_empty()
+        || BUILTIN_USER_FOLDERS
+            .iter()
+            .any(|&b| seg.eq_ignore_ascii_case(b))
+    {
+        return None;
+    }
+    // Preserve `.bak` suffix for temp-profile diagnostics.
+    let suffix = seg
+        .rfind('.')
+        .map(|dot| &seg[dot..])
+        .filter(|ext| ext.eq_ignore_ascii_case(".bak"))
+        .unwrap_or("");
+    Some((seg.len(), Some(suffix)))
+}
+
 /// Replace remaining `<Drive>:\Users\<account>`, `<Drive>:/Users/<account>`,
 /// and escaped `<Drive>:\\Users\\<account>` path segments with `<user>`
 /// (preserving `.bak` / `.000` temp-profile suffixes so profile-corruption
@@ -311,71 +351,19 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if let Some(prefix_end) = match_users_prefix(bytes, i) {
-            // Read the account folder segment until separator or path delimiter.
-            let rest = &text[prefix_end..];
-            // Preserve already-redacted `<user>` placeholders so repeated
-            // calls stay idempotent even though `>` is a delimiter below.
-            if rest
-                .as_bytes()
-                .get(..6)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<user>"))
-            {
-                out.push_str(&text[i..prefix_end + 6]);
-                i = prefix_end + 6;
-                continue;
-            }
-            let seg_len = rest
-                .char_indices()
-                .find(|&(_, ch)| {
-                    matches!(
-                        ch,
-                        '\\' | '/'
-                            | '"'
-                            | '\''
-                            | '`'
-                            | '\n'
-                            | '\r'
-                            | '\t'
-                            | ','
-                            | ';'
-                            | ')'
-                            | ']'
-                            | '}'
-                            | '>'
-                    )
-                })
-                .map_or(rest.len(), |(idx, _)| idx);
-
-            let raw_seg = &rest[..seg_len];
-            let next_is_sep = rest
-                .as_bytes()
-                .get(seg_len)
-                .is_some_and(|b| matches!(b, b'\\' | b'/'));
-            let seg = if next_is_sep {
-                raw_seg
-            } else {
-                trailing_user_segment(raw_seg)
-            };
-
-            if !seg.is_empty() {
-                let seg_lower = seg.to_ascii_lowercase();
-                let is_builtin = BUILTIN_USER_FOLDERS.iter().any(|&b| seg_lower == b);
-                if !is_builtin {
+        if let Some(prefix_end) = match_users_prefix(bytes, i)
+            && let Some((consumed, suffix)) = redact_user_segment(&text[prefix_end..])
+        {
+            match suffix {
+                None => out.push_str(&text[i..prefix_end + consumed]),
+                Some(ext) => {
                     out.push_str(&text[i..prefix_end]);
-                    // Preserve `.bak` suffix for temp-profile diagnostics.
-                    if let Some(dot_idx) = seg.rfind('.')
-                        && seg[dot_idx..].eq_ignore_ascii_case(".bak")
-                    {
-                        out.push_str("<user>");
-                        out.push_str(&seg[dot_idx..]);
-                    } else {
-                        out.push_str("<user>");
-                    }
-                    i = prefix_end + seg.len();
-                    continue;
+                    out.push_str("<user>");
+                    out.push_str(ext);
                 }
             }
+            i = prefix_end + consumed;
+            continue;
         }
 
         // Advance one UTF-8 char.
@@ -572,14 +560,29 @@ fn is_path_prefix_end_boundary(needle: &str, after: &str) -> bool {
     false
 }
 
-/// Replace every case-insensitive occurrence of profile path `needle` with
-/// `with`, requiring a start word boundary and a path boundary at the end.
-fn replace_path_prefix_ignoring_case(text: &str, needle: &str, with: &str) -> String {
+fn is_word_char(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Replace every case-insensitive occurrence of `needle` in `text` with `with`
+/// whenever `boundary(before, after)` accepts the match boundaries.
+///
+/// The search walks `text` itself and lowercases one character at a time. It
+/// used to look in a lowercased copy and, when that copy's length differed,
+/// give up on case: `İ` (U+0130) grows from two bytes to three, so one such
+/// letter anywhere in a crash log, as in Turkish tool output or an account
+/// called İbrahim, left the profile path, the user name and the computer name
+/// in the report (#270).
+fn replace_ignoring_case_if(
+    text: &str,
+    needle: &str,
+    with: &str,
+    mut boundary: impl FnMut(&str, &str) -> bool,
+) -> String {
     let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
     if needle_lower.is_empty() {
         return text.to_string();
     }
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
@@ -590,9 +593,7 @@ fn replace_path_prefix_ignoring_case(text: &str, needle: &str, with: &str) -> St
             let end = chars
                 .get(at + length)
                 .map_or(text.len(), |(offset, _)| *offset);
-            let start_ok = !word(text[..start].chars().last());
-            let end_ok = is_path_prefix_end_boundary(needle, &text[end..]);
-            if start_ok && end_ok {
+            if boundary(&text[..start], &text[end..]) {
                 out.push_str(&text[copied..start]);
                 out.push_str(with);
                 copied = end;
@@ -606,49 +607,24 @@ fn replace_path_prefix_ignoring_case(text: &str, needle: &str, with: &str) -> St
     out
 }
 
+/// Replace every case-insensitive occurrence of profile path `needle` with
+/// `with`, requiring a start word boundary and a path boundary at the end.
+fn replace_path_prefix_ignoring_case(text: &str, needle: &str, with: &str) -> String {
+    replace_ignoring_case_if(text, needle, with, |before, after| {
+        !is_word_char(before.chars().last()) && is_path_prefix_end_boundary(needle, after)
+    })
+}
+
 /// `text` with every `needle` replaced by `with`, whatever its letters' case.
-///
-/// The search walks the text itself and lowercases one character at a time.
-/// It used to look in a lowercased copy and, when that copy's length
-/// differed, give up on case: `İ` (U+0130) grows from two bytes to three, so
-/// one such letter anywhere in a crash log, as in Turkish tool output or an
-/// account called İbrahim, left the profile path, the user name and the
-/// computer name in the report (#270).
 pub(crate) fn replace_ignoring_case(
     text: &str,
     needle: &str,
     with: &str,
     whole_word: bool,
 ) -> String {
-    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle.is_empty() {
-        return text.to_string();
-    }
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    let mut at = 0;
-    while at < chars.len() {
-        if let Some(length) = matches_at(&chars[at..], &needle) {
-            let start = chars[at].0;
-            let end = chars
-                .get(at + length)
-                .map_or(text.len(), |(offset, _)| *offset);
-            let alone = !whole_word
-                || (!word(text[..start].chars().last()) && !word(text[end..].chars().next()));
-            if alone {
-                out.push_str(&text[copied..start]);
-                out.push_str(with);
-                copied = end;
-                at += length;
-                continue;
-            }
-        }
-        at += 1;
-    }
-    out.push_str(&text[copied..]);
-    out
+    replace_ignoring_case_if(text, needle, with, |before, after| {
+        !whole_word || (!is_word_char(before.chars().last()) && !is_word_char(after.chars().next()))
+    })
 }
 
 /// How many characters at the start of `chars` spell `needle`, which is in
@@ -1031,7 +1007,7 @@ mod tests {
 
     #[test]
     fn the_user_and_the_pc_are_replaced_and_windows_is_not() {
-        let scrubbed = identity().scrub(
+        let scrubbed = identity().scrub_for_sharing(
             r"C:\Users\AMMAR-PC\AppData\Local\Temp\x, c:\users\ammar-pc\Downloads, AMMAR-PC on DESKTOP-416752K, Windows",
         );
         assert_eq!(
@@ -1043,7 +1019,10 @@ mod tests {
             user: "Win".to_string(),
             ..Identity::default()
         };
-        assert_eq!(short.scrub("Win runs Windows"), "<user> runs Windows");
+        assert_eq!(
+            short.scrub_for_sharing("Win runs Windows"),
+            "<user> runs Windows"
+        );
     }
 
     /// #270. Letters whose lower case has another length in UTF-8: `İ` grows,
@@ -1052,7 +1031,7 @@ mod tests {
     #[test]
     fn a_letter_that_changes_length_in_lower_case_hides_no_name() {
         let turkish = "\u{130}\u{15f}lem ba\u{15f}ar\u{131}yla tamamland\u{131}.";
-        let scrubbed = identity().scrub(&format!(
+        let scrubbed = identity().scrub_for_sharing(&format!(
             r"{turkish} C:\Users\AMMAR-PC\x on DESKTOP-416752K, 300 {} for AMMAR-PC",
             '\u{212a}'
         ));
@@ -1072,7 +1051,7 @@ mod tests {
             domain: String::new(),
         };
         assert_eq!(
-            ibrahim.scrub("C:\\USERS\\\u{130}BRAHIM\\Downloads, \u{130}brahim on pc-1"),
+            ibrahim.scrub_for_sharing("C:\\USERS\\\u{130}BRAHIM\\Downloads, \u{130}brahim on pc-1"),
             r"%USERPROFILE%\Downloads, <user> on <computer>"
         );
     }
@@ -1375,10 +1354,14 @@ mod tests {
             );
         }
 
-        // Plain `scrub` also leaves `C:\Users\JohnSmith\AppData` intact rather
-        // than corrupting it into `%USERPROFILE%Smith\AppData`.
+        // Direct profile prefix replacement also leaves `C:\Users\JohnSmith\AppData`
+        // intact rather than corrupting it into `%USERPROFILE%Smith\AppData`.
         assert_eq!(
-            id.scrub(r"C:\Users\JohnSmith\AppData and C:\Users\john\AppData"),
+            replace_path_prefix_ignoring_case(
+                r"C:\Users\JohnSmith\AppData and C:\Users\john\AppData",
+                &id.profile,
+                "%USERPROFILE%",
+            ),
             r"C:\Users\JohnSmith\AppData and %USERPROFILE%\AppData"
         );
     }
