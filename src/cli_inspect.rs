@@ -11,56 +11,24 @@
 //! `%ProgramData%` paths and Windows registry checks; unit tests construct
 //! [`InspectEnv`] directly against temporary directories.
 
-use crate::app::scan_state::{MAX_SCAN_STATE_BYTES, ScanState};
+use crate::app::scan_state::{ScanState, ScanStateLoadError};
+use crate::cli::output::{self, CliOutcome, render_report_outcome};
+pub use crate::cli::output::{OutputOptions as InspectOptions, redact_json_value, redact_text};
 use crate::engine::exit_code;
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot, ScanSnapshotStore};
 use crate::modules::{self, ModuleConfig, ModuleStatus, NotChecked};
-use crate::safety::audit::AuditEntry;
+use crate::safety::audit::{AuditEntry, AuditLogger, HISTORY_FILE_NAME, HistoryReadError};
 use crate::utils::cmd::MockCommandRunner;
 use crate::utils::crash_report::Identity;
-use crate::utils::fs_stats;
 
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Default number of entries returned by `--history` when `--last` is omitted.
 pub const DEFAULT_HISTORY_LIMIT: usize = 20;
-
-/// Initial tail-read window when scanning `history.jsonl` from the end.
-const FIRST_HISTORY_WINDOW_BYTES: u64 = 64 * 1024;
-
-/// Upper bound on bytes scanned from the tail of `history.jsonl` so a corrupt
-/// multi-gigabyte file can never exhaust memory.
-const MAX_HISTORY_SCAN_BYTES: u64 = 64 * 1024 * 1024;
-
-/// History file name under `%ProgramData%\WinMedic\logs`.
-const HISTORY_FILE_NAME: &str = "history.jsonl";
-
-/// Formatting options shared by every inspection command.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct InspectOptions {
-    pub json: bool,
-    pub redact: bool,
-}
-
-/// Structured output returned by inspection commands so callers (`cli.rs` and
-/// unit tests) control stdout/stderr routing and exit codes cleanly.
-///
-/// When `is_error && !json`, CLI callers should print `output` to stderr;
-/// otherwise print `output` to stdout (so `--json` always emits valid JSON on
-/// stdout even for structured errors).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InspectOutcome {
-    pub exit_code: u8,
-    pub output: String,
-    pub is_error: bool,
-}
 
 /// Result of checking whether Windows is waiting for a restart.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,39 +192,6 @@ pub struct InspectError {
     pub issue_id: Option<String>,
 }
 
-// --------------------------------------------------------- redaction helpers
-
-/// Scrub sensitive identity tokens (user profile paths, other `<Drive>:\Users\`
-/// paths, computer name, AD domain, username, SIDs, and URL query secrets) from
-/// plain text using [`Identity::scrub_for_sharing`].
-pub fn redact_text(text: &str, identity: &Identity) -> String {
-    identity.scrub_for_sharing(text)
-}
-
-/// Recursively scrub all JSON string values using [`redact_text`].
-///
-/// Object keys and non-string primitives (booleans, numbers, null) are left
-/// untouched so schema field names can never be corrupted if a username matches
-/// a field name.
-pub fn redact_json_value(value: &mut serde_json::Value, identity: &Identity) {
-    match value {
-        serde_json::Value::String(s) => {
-            *s = redact_text(s, identity);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_json_value(item, identity);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for val in map.values_mut() {
-                redact_json_value(val, identity);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
-    }
-}
-
 // --------------------------------------------------------- module metadata
 
 /// Return metadata for all registered diagnostic modules without touching the
@@ -276,13 +211,13 @@ pub fn registered_modules() -> Vec<ModuleInfo> {
 // --------------------------------------------------------- public entrypoints
 
 /// Run `--status` against the live machine's saved scan state.
-pub fn run_status(options: InspectOptions) -> InspectOutcome {
+pub fn run_status(options: InspectOptions) -> CliOutcome {
     run_status_with(options, &InspectEnv::real())
 }
 
 /// Testable implementation of `--status` using an injected [`InspectEnv`].
-pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> InspectOutcome {
-    let state = match load_scan_state_checked(&env.scan_state_path) {
+pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> CliOutcome {
+    let state = match ScanState::load_from_checked(&env.scan_state_path) {
         Ok(state) => state,
         Err(err) => return scan_state_error_outcome(err, options, &env.identity),
     };
@@ -296,22 +231,15 @@ pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> InspectOutc
         .map(|previous| previous.diff_against(&current_snapshot));
 
     let report = build_status_report(state, reboot, scan_diff);
-    let rendered = if options.json {
-        render_json(&report, options.redact, &env.identity)
-    } else {
-        Ok(render_text_maybe_redacted(
-            &render_status_text(&report),
-            options.redact,
-            &env.identity,
-        ))
-    };
-
-    match rendered {
-        Ok(output) => InspectOutcome {
-            exit_code: exit_code::OK,
-            output,
-            is_error: false,
-        },
+    match render_report_outcome(
+        exit_code::OK,
+        &report,
+        options,
+        &env.identity,
+        false,
+        render_status_text,
+    ) {
+        Ok(outcome) => outcome,
         Err(err) => error_outcome(
             exit_code::INTERNAL_ERROR,
             "serialization_error",
@@ -324,29 +252,32 @@ pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> InspectOutc
 }
 
 /// Run `--show <issue_id>` against the live machine's saved scan state.
-pub fn run_show(issue_id: &str, options: InspectOptions) -> InspectOutcome {
+pub fn run_show(issue_id: &str, options: InspectOptions) -> CliOutcome {
     run_show_with(issue_id, options, &InspectEnv::real())
 }
 
 /// Testable implementation of `--show <issue_id>` using an injected [`InspectEnv`].
 ///
-/// Searches active findings first, then archived findings. Returns exit code
-/// [`exit_code::USAGE`] (`8`) when `issue_id` is empty/whitespace or not found
-/// in the saved scan state.
-pub fn run_show_with(issue_id: &str, options: InspectOptions, env: &InspectEnv) -> InspectOutcome {
-    let trimmed = issue_id.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return error_outcome(
-            exit_code::USAGE,
-            "invalid_issue_id",
-            format!("Invalid issue ID '{issue_id}'."),
-            Some(issue_id.to_string()),
-            options,
-            &env.identity,
-        );
-    }
+/// Validates `issue_id` via the canonical [`crate::cli::validate_issue_id`]
+/// rule, searches active findings first and archived findings second, and
+/// returns exit code [`exit_code::USAGE`] (`8`) when `issue_id` is invalid or
+/// absent from the saved scan state.
+pub fn run_show_with(issue_id: &str, options: InspectOptions, env: &InspectEnv) -> CliOutcome {
+    let validated_id = match crate::cli::validate_issue_id(issue_id) {
+        Ok(id) => id,
+        Err(err) => {
+            return error_outcome(
+                exit_code::USAGE,
+                "invalid_issue_id",
+                err.to_string(),
+                Some(issue_id.to_string()),
+                options,
+                &env.identity,
+            );
+        }
+    };
 
-    let state = match load_scan_state_checked(&env.scan_state_path) {
+    let state = match ScanState::load_from_checked(&env.scan_state_path) {
         Ok(state) => state,
         Err(err) => return scan_state_error_outcome(err, options, &env.identity),
     };
@@ -354,13 +285,13 @@ pub fn run_show_with(issue_id: &str, options: InspectOptions, env: &InspectEnv) 
     let found = state
         .issues
         .iter()
-        .find(|issue| issue.id == trimmed)
+        .find(|issue| issue.id == validated_id)
         .map(|issue| (issue, false))
         .or_else(|| {
             state
                 .archived_issues
                 .iter()
-                .find(|issue| issue.id == trimmed)
+                .find(|issue| issue.id == validated_id)
                 .map(|issue| (issue, true))
         });
 
@@ -368,35 +299,28 @@ pub fn run_show_with(issue_id: &str, options: InspectOptions, env: &InspectEnv) 
         return error_outcome(
             exit_code::USAGE,
             "issue_not_found",
-            format!("Issue '{trimmed}' was not found in the saved scan state."),
-            Some(trimmed.to_string()),
+            format!("Issue '{validated_id}' was not found in the saved scan state."),
+            Some(validated_id.to_string()),
             options,
             &env.identity,
         );
     };
 
     let report = build_show_issue_report(issue, &state.timestamp, archived);
-    let rendered = if options.json {
-        render_json(&report, options.redact, &env.identity)
-    } else {
-        Ok(render_text_maybe_redacted(
-            &render_show_text(&report),
-            options.redact,
-            &env.identity,
-        ))
-    };
-
-    match rendered {
-        Ok(output) => InspectOutcome {
-            exit_code: exit_code::OK,
-            output,
-            is_error: false,
-        },
+    match render_report_outcome(
+        exit_code::OK,
+        &report,
+        options,
+        &env.identity,
+        false,
+        render_show_text,
+    ) {
+        Ok(outcome) => outcome,
         Err(err) => error_outcome(
             exit_code::INTERNAL_ERROR,
             "serialization_error",
             format!("Failed to serialize issue report: {err}"),
-            Some(trimmed.to_string()),
+            Some(validated_id.to_string()),
             options,
             &env.identity,
         ),
@@ -404,34 +328,27 @@ pub fn run_show_with(issue_id: &str, options: InspectOptions, env: &InspectEnv) 
 }
 
 /// Run `--list-modules` against all registered diagnostic modules.
-pub fn run_list_modules(options: InspectOptions) -> InspectOutcome {
+pub fn run_list_modules(options: InspectOptions) -> CliOutcome {
     run_list_modules_with(options, &InspectEnv::real())
 }
 
 /// Testable implementation of `--list-modules` using an injected [`InspectEnv`].
-pub fn run_list_modules_with(options: InspectOptions, env: &InspectEnv) -> InspectOutcome {
+pub fn run_list_modules_with(options: InspectOptions, env: &InspectEnv) -> CliOutcome {
     let modules = (env.list_modules)();
     let report = ListModulesReport {
         count: modules.len(),
         modules,
     };
 
-    let rendered = if options.json {
-        render_json(&report, options.redact, &env.identity)
-    } else {
-        Ok(render_text_maybe_redacted(
-            &render_modules_text(&report),
-            options.redact,
-            &env.identity,
-        ))
-    };
-
-    match rendered {
-        Ok(output) => InspectOutcome {
-            exit_code: exit_code::OK,
-            output,
-            is_error: false,
-        },
+    match render_report_outcome(
+        exit_code::OK,
+        &report,
+        options,
+        &env.identity,
+        false,
+        render_modules_text,
+    ) {
+        Ok(outcome) => outcome,
         Err(err) => error_outcome(
             exit_code::INTERNAL_ERROR,
             "serialization_error",
@@ -444,7 +361,7 @@ pub fn run_list_modules_with(options: InspectOptions, env: &InspectEnv) -> Inspe
 }
 
 /// Run `--history [--last N]` against the live machine's `history.jsonl`.
-pub fn run_history(last: Option<usize>, options: InspectOptions) -> InspectOutcome {
+pub fn run_history(last: Option<usize>, options: InspectOptions) -> CliOutcome {
     run_history_with(last, options, &InspectEnv::real())
 }
 
@@ -459,16 +376,16 @@ pub fn run_history_with(
     last: Option<usize>,
     options: InspectOptions,
     env: &InspectEnv,
-) -> InspectOutcome {
+) -> CliOutcome {
     let limit = last.unwrap_or(DEFAULT_HISTORY_LIMIT);
-    let read = match read_history_tail(&env.history_path, limit) {
+    let read = match AuditLogger::read_tail_from(&env.history_path, limit) {
         Ok(read) => read,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(HistoryReadError::UnsafeOrDenied(detail)) => {
             return error_outcome(
                 exit_code::INTERNAL_ERROR,
                 "history_unsafe_or_denied",
                 format!(
-                    "Refusing to read history at '{}': {err}",
+                    "Refusing to read history at '{}': {detail}",
                     env.history_path.display()
                 ),
                 None,
@@ -476,12 +393,12 @@ pub fn run_history_with(
                 &env.identity,
             );
         }
-        Err(err) => {
+        Err(HistoryReadError::Io(detail)) => {
             return error_outcome(
                 exit_code::INTERNAL_ERROR,
                 "history_io_error",
                 format!(
-                    "Failed to read history at '{}': {err}",
+                    "Failed to read history at '{}': {detail}",
                     env.history_path.display()
                 ),
                 None,
@@ -499,22 +416,15 @@ pub fn run_history_with(
         entries: read.entries,
     };
 
-    let rendered = if options.json {
-        render_json(&report, options.redact, &env.identity)
-    } else {
-        Ok(render_text_maybe_redacted(
-            &render_history_text(&report),
-            options.redact,
-            &env.identity,
-        ))
-    };
-
-    match rendered {
-        Ok(output) => InspectOutcome {
-            exit_code: exit_code::OK,
-            output,
-            is_error: false,
-        },
+    match render_report_outcome(
+        exit_code::OK,
+        &report,
+        options,
+        &env.identity,
+        false,
+        render_history_text,
+    ) {
+        Ok(outcome) => outcome,
         Err(err) => error_outcome(
             exit_code::INTERNAL_ERROR,
             "serialization_error",
@@ -528,67 +438,11 @@ pub fn run_history_with(
 
 // --------------------------------------------------------- internal helpers
 
-enum ScanStateLoadError {
-    Missing { path: PathBuf },
-    UnsafeOrDenied { path: PathBuf, detail: String },
-    Corrupt { path: PathBuf, detail: String },
-    IncompatibleFormat { path: PathBuf, found: u32 },
-    Io { path: PathBuf, detail: String },
-}
-
-/// Read `last_scan.json` safely without following symlinks or junctions, then
-/// delegate successful loads to [`ScanState::load_from`] so legacy finding
-/// migrations and format checks stay in one place.
-fn load_scan_state_checked(path: &Path) -> Result<ScanState, ScanStateLoadError> {
-    let raw = match fs_stats::read_to_string_bounded_no_follow(path, MAX_SCAN_STATE_BYTES) {
-        Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ScanStateLoadError::Missing {
-                path: path.to_path_buf(),
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(ScanStateLoadError::UnsafeOrDenied {
-                path: path.to_path_buf(),
-                detail: err.to_string(),
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-            return Err(ScanStateLoadError::Corrupt {
-                path: path.to_path_buf(),
-                detail: err.to_string(),
-            });
-        }
-        Err(err) => {
-            return Err(ScanStateLoadError::Io {
-                path: path.to_path_buf(),
-                detail: err.to_string(),
-            });
-        }
-    };
-
-    if let Some(loaded) = ScanState::load_from(path) {
-        return Ok(loaded);
-    }
-
-    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    match serde_json::from_str::<ScanState>(clean) {
-        Ok(parsed) => Err(ScanStateLoadError::IncompatibleFormat {
-            path: path.to_path_buf(),
-            found: parsed.format,
-        }),
-        Err(err) => Err(ScanStateLoadError::Corrupt {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        }),
-    }
-}
-
 fn scan_state_error_outcome(
     err: ScanStateLoadError,
     options: InspectOptions,
     identity: &Identity,
-) -> InspectOutcome {
+) -> CliOutcome {
     let (code, message) = match err {
         ScanStateLoadError::Missing { path } => (
             "scan_state_missing",
@@ -809,113 +663,6 @@ fn module_status_label(status: &ModuleStatus) -> String {
     }
 }
 
-struct HistoryRead {
-    entries: Vec<AuditEntry>,
-    truncated: bool,
-    file_present: bool,
-}
-
-/// Read up to the last `limit` structured entries from `path` without following
-/// directory junctions or file symlinks, tolerating torn UTF-8 lines and
-/// multiple glued JSON entries per line just like [`crate::safety::audit`].
-fn read_history_tail(path: &Path, limit: usize) -> std::io::Result<HistoryRead> {
-    let dir = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let name: &OsStr = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "history path has no file name",
-        )
-    })?;
-
-    let (_pinned, canonical_dir) = match fs_stats::open_pinned_dir(dir, false) {
-        Ok(pair) => pair,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HistoryRead {
-                entries: Vec::new(),
-                truncated: false,
-                file_present: false,
-            });
-        }
-        Err(err) => return Err(err),
-    };
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut file = match fs_stats::open_verified_file(&canonical_dir, name, &mut opts, 0) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HistoryRead {
-                entries: Vec::new(),
-                truncated: false,
-                file_present: false,
-            });
-        }
-        Err(err) => return Err(err),
-    };
-
-    let len = file.metadata()?.len();
-    if limit == 0 {
-        return Ok(HistoryRead {
-            entries: Vec::new(),
-            truncated: len > 0,
-            file_present: true,
-        });
-    }
-
-    let mut window = FIRST_HISTORY_WINDOW_BYTES;
-    loop {
-        let capped = window >= MAX_HISTORY_SCAN_BYTES;
-        let effective_window = window.min(MAX_HISTORY_SCAN_BYTES);
-        let start = len.saturating_sub(effective_window);
-        let whole_file = start == 0;
-
-        file.seek(SeekFrom::Start(start))?;
-        let mut reader = BufReader::new(&file);
-        if start > 0 {
-            let mut discard = Vec::new();
-            reader.read_until(b'\n', &mut discard)?;
-        }
-
-        let mut entries = Vec::new();
-        parse_history_entries(reader, &mut entries);
-        let mut entries = crate::safety::audit::without_finished_starts(entries);
-
-        if whole_file || entries.len() >= limit || capped {
-            let dropped = entries.len() > limit;
-            if dropped {
-                entries.drain(0..entries.len() - limit);
-            }
-            return Ok(HistoryRead {
-                entries,
-                truncated: !whole_file || dropped,
-                file_present: true,
-            });
-        }
-
-        window = window.saturating_mul(4);
-    }
-}
-
-fn parse_history_entries(mut reader: impl BufRead, entries: &mut Vec<AuditEntry>) {
-    let mut line = Vec::new();
-    while reader
-        .read_until(b'\n', &mut line)
-        .is_ok_and(|read| read > 0)
-    {
-        let text = String::from_utf8_lossy(&line);
-        entries.extend(
-            serde_json::Deserializer::from_str(&text)
-                .into_iter::<AuditEntry>()
-                .map_while(Result::ok),
-        );
-        drop(text);
-        line.clear();
-    }
-}
-
 /// Check live Windows reboot-pending registry keys using the same signal rules
 /// as `windows_updates::pending_reboot_reason` (empty CBS key and
 /// `PendingFileRenameOperations` do not count).
@@ -959,55 +706,29 @@ fn live_reboot_pending() -> RebootPendingStatus {
 
 // --------------------------------------------------------- rendering helpers
 
-fn render_json<T: Serialize>(
-    value: &T,
-    redact: bool,
-    identity: &Identity,
-) -> Result<String, String> {
-    let mut json = serde_json::to_value(value).map_err(|e| e.to_string())?;
-    if redact {
-        redact_json_value(&mut json, identity);
-    }
-    serde_json::to_string_pretty(&json).map_err(|e| e.to_string())
-}
-
-fn render_text_maybe_redacted(text: &str, redact: bool, identity: &Identity) -> String {
-    if redact {
-        redact_text(text, identity)
-    } else {
-        text.to_string()
-    }
-}
-
 fn error_outcome(
-    exit_code: u8,
+    code: u8,
     error_code: &str,
     message: String,
     issue_id: Option<String>,
     options: InspectOptions,
     identity: &Identity,
-) -> InspectOutcome {
-    let output = if options.json {
+) -> CliOutcome {
+    if options.json {
         let payload = InspectError {
             error_code: error_code.to_string(),
             error: message,
             issue_id,
         };
-        render_json(&payload, options.redact, identity).unwrap_or_else(|_| {
+        let json = output::render_json(&payload, options.redact, identity).unwrap_or_else(|_| {
             r#"{"error_code":"serialization_error","error":"failed to serialize error"}"#
                 .to_string()
-        })
+        });
+        CliOutcome::stdout(code, json)
     } else {
-        render_text_maybe_redacted(
-            &format!("Error [{error_code}]: {message}"),
-            options.redact,
-            identity,
-        )
-    };
-    InspectOutcome {
-        exit_code,
-        output,
-        is_error: true,
+        let raw = format!("Error [{error_code}]: {message}");
+        let text = output::redact_str(&raw, options.redact, identity).into_owned();
+        CliOutcome::stderr(code, text)
     }
 }
 
@@ -1204,6 +925,7 @@ fn render_history_text(report: &HistoryReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::scan_state::MAX_SCAN_STATE_BYTES;
     use crate::utils::test_tmp::TempDir;
     use std::collections::HashSet;
 
@@ -1375,10 +1097,12 @@ mod tests {
             );
             let outcome = run_status_with(InspectOptions { json, redact }, &env);
             assert_eq!(outcome.exit_code, exit_code::OK);
-            assert!(!outcome.is_error);
+            assert!(!outcome.is_error());
+            assert_eq!(outcome.stderr, None);
+            let output = outcome.stdout.as_deref().unwrap();
 
             if json {
-                let parsed: StatusReport = serde_json::from_str(&outcome.output).unwrap();
+                let parsed: StatusReport = serde_json::from_str(output).unwrap();
                 assert_eq!(parsed.health_score, 70);
                 assert_eq!(parsed.scan_duration_secs, Some(18));
                 assert_eq!(parsed.reboot_pending, pending);
@@ -1406,7 +1130,7 @@ mod tests {
             }
 
             if redact {
-                let lower = outcome.output.to_lowercase();
+                let lower = output.to_lowercase();
                 for leaked in ["alicedev", "workstation-99", "bobadmin"] {
                     assert!(!lower.contains(leaked), "leaked '{leaked}' in output");
                 }
@@ -1460,8 +1184,10 @@ mod tests {
                 exit_code::INTERNAL_ERROR,
                 "status case={label}"
             );
-            assert!(status_out.is_error);
-            let status_err: InspectError = serde_json::from_str(&status_out.output).unwrap();
+            assert!(status_out.is_error());
+            assert_eq!(status_out.stderr, None);
+            let status_err: InspectError =
+                serde_json::from_str(status_out.stdout.as_deref().unwrap()).unwrap();
             assert_eq!(status_err.error_code, *expected_code, "status case={label}");
 
             let show_out = run_show_with(
@@ -1477,8 +1203,10 @@ mod tests {
                 exit_code::INTERNAL_ERROR,
                 "show case={label}"
             );
-            assert!(show_out.is_error);
-            let show_err: InspectError = serde_json::from_str(&show_out.output).unwrap();
+            assert!(show_out.is_error());
+            assert_eq!(show_out.stderr, None);
+            let show_err: InspectError =
+                serde_json::from_str(show_out.stdout.as_deref().unwrap()).unwrap();
             assert_eq!(show_err.error_code, *expected_code, "show case={label}");
         }
     }
@@ -1537,8 +1265,8 @@ mod tests {
             &env,
         );
         assert_eq!(out.exit_code, exit_code::OK);
-        assert!(!out.is_error);
-        let parsed: ShowIssueReport = serde_json::from_str(&out.output).unwrap();
+        assert!(!out.is_error());
+        let parsed: ShowIssueReport = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
         assert_eq!(parsed.id, "tweak_example");
         assert_eq!(parsed.module, "tweaks");
         assert_eq!(parsed.severity, Severity::Critical);
@@ -1562,10 +1290,11 @@ mod tests {
             &env,
         );
         assert_eq!(redacted_json.exit_code, exit_code::OK);
-        let redacted_lower = redacted_json.output.to_lowercase();
+        let redacted_json_str = redacted_json.stdout.as_deref().unwrap();
+        let redacted_lower = redacted_json_str.to_lowercase();
         assert!(!redacted_lower.contains("alicedev"));
         assert!(!redacted_lower.contains("workstation-99"));
-        let redacted_parsed: ShowIssueReport = serde_json::from_str(&redacted_json.output).unwrap();
+        let redacted_parsed: ShowIssueReport = serde_json::from_str(redacted_json_str).unwrap();
         assert_eq!(redacted_parsed.id, "tweak_example");
         assert_eq!(redacted_parsed.fix_steps.len(), 8);
 
@@ -1578,14 +1307,10 @@ mod tests {
             &env,
         );
         assert_eq!(redacted_text.exit_code, exit_code::OK);
-        assert!(redacted_text.output.contains("DETAIL_LINE_40"));
-        assert!(!redacted_text.output.to_lowercase().contains("alicedev"));
-        assert!(
-            !redacted_text
-                .output
-                .to_lowercase()
-                .contains("workstation-99")
-        );
+        let redacted_text_str = redacted_text.stdout.as_deref().unwrap();
+        assert!(redacted_text_str.contains("DETAIL_LINE_40"));
+        assert!(!redacted_text_str.to_lowercase().contains("alicedev"));
+        assert!(!redacted_text_str.to_lowercase().contains("workstation-99"));
 
         let arch_out = run_show_with(
             "archived_item",
@@ -1596,15 +1321,21 @@ mod tests {
             &env,
         );
         assert_eq!(arch_out.exit_code, exit_code::OK);
-        let arch_parsed: ShowIssueReport = serde_json::from_str(&arch_out.output).unwrap();
+        let arch_parsed: ShowIssueReport =
+            serde_json::from_str(arch_out.stdout.as_deref().unwrap()).unwrap();
         assert_eq!(arch_parsed.id, "archived_item");
         assert!(arch_parsed.archived);
         assert!(arch_parsed.advice_only);
 
+        let too_long = "x".repeat(crate::cli::MAX_ISSUE_ID_LEN + 1);
         for (bad_id, expected_error_code) in [
             ("", "invalid_issue_id"),
             ("   ", "invalid_issue_id"),
             ("two words", "invalid_issue_id"),
+            ("../escape", "invalid_issue_id"),
+            ("-flag", "invalid_issue_id"),
+            ("a..b", "invalid_issue_id"),
+            (too_long.as_str(), "invalid_issue_id"),
             ("does_not_exist", "issue_not_found"),
         ] {
             let err_out = run_show_with(
@@ -1616,9 +1347,24 @@ mod tests {
                 &env,
             );
             assert_eq!(err_out.exit_code, exit_code::USAGE, "id={bad_id:?}");
-            assert!(err_out.is_error);
-            let err_payload: InspectError = serde_json::from_str(&err_out.output).unwrap();
+            assert!(err_out.is_error());
+            assert_eq!(err_out.stderr, None);
+            let err_payload: InspectError =
+                serde_json::from_str(err_out.stdout.as_deref().unwrap()).unwrap();
             assert_eq!(err_payload.error_code, expected_error_code, "id={bad_id:?}");
+
+            // Text-mode errors route cleanly to stderr rather than stdout.
+            let text_err = run_show_with(
+                bad_id,
+                InspectOptions {
+                    json: false,
+                    redact: false,
+                },
+                &env,
+            );
+            assert_eq!(text_err.exit_code, exit_code::USAGE, "text id={bad_id:?}");
+            assert_eq!(text_err.stdout, None);
+            assert!(text_err.stderr.is_some());
         }
     }
 
@@ -1635,9 +1381,10 @@ mod tests {
             &env,
         );
         assert_eq!(json_out.exit_code, exit_code::OK);
-        assert!(!json_out.is_error);
+        assert!(!json_out.is_error());
 
-        let report: ListModulesReport = serde_json::from_str(&json_out.output).unwrap();
+        let report: ListModulesReport =
+            serde_json::from_str(json_out.stdout.as_deref().unwrap()).unwrap();
         let expected = registered_modules();
         assert!(!report.modules.is_empty());
         assert_eq!(report.count, report.modules.len());
@@ -1659,9 +1406,10 @@ mod tests {
             &env,
         );
         assert_eq!(text_out.exit_code, exit_code::OK);
-        assert!(!text_out.is_error);
+        assert!(!text_out.is_error());
+        let text_body = text_out.stdout.as_deref().unwrap();
         for module in &report.modules {
-            assert!(text_out.output.contains(&module.id));
+            assert!(text_body.contains(&module.id));
         }
     }
 
@@ -1680,8 +1428,9 @@ mod tests {
             &env,
         );
         assert_eq!(missing.exit_code, exit_code::OK);
-        assert!(!missing.is_error);
-        let missing_report: HistoryReport = serde_json::from_str(&missing.output).unwrap();
+        assert!(!missing.is_error());
+        let missing_report: HistoryReport =
+            serde_json::from_str(missing.stdout.as_deref().unwrap()).unwrap();
         assert!(!missing_report.history_found);
         assert!(!missing_report.truncated);
         assert_eq!(missing_report.returned, 0);
@@ -1728,8 +1477,9 @@ mod tests {
                 &env,
             );
             assert_eq!(out.exit_code, exit_code::OK, "last={last:?}");
-            assert!(!out.is_error);
-            let report: HistoryReport = serde_json::from_str(&out.output).unwrap();
+            assert!(!out.is_error());
+            let body = out.stdout.as_deref().unwrap();
+            let report: HistoryReport = serde_json::from_str(body).unwrap();
             assert!(report.history_found);
             assert_eq!(report.limit, expected_limit);
             assert_eq!(report.returned, expected_returned);
@@ -1744,7 +1494,7 @@ mod tests {
                     Some("entry_26")
                 );
             }
-            let lower = out.output.to_lowercase();
+            let lower = body.to_lowercase();
             assert!(!lower.contains("alicedev"));
             assert!(!lower.contains("workstation-99"));
         }
@@ -1758,10 +1508,102 @@ mod tests {
             &env,
         );
         assert_eq!(text_out.exit_code, exit_code::OK);
-        assert!(!text_out.is_error);
-        assert!(text_out.output.contains("entry_26"));
-        assert!(!text_out.output.to_lowercase().contains("alicedev"));
-        assert!(!text_out.output.to_lowercase().contains("workstation-99"));
+        assert!(!text_out.is_error());
+        let text_body = text_out.stdout.as_deref().unwrap();
+        assert!(text_body.contains("entry_26"));
+        assert!(!text_body.to_lowercase().contains("alicedev"));
+        assert!(!text_body.to_lowercase().contains("workstation-99"));
+    }
+
+    #[test]
+    fn inspect_json_redaction_preserves_enums_when_identity_collides() {
+        let dir = TempDir::new("cli_inspect_enum_collision");
+        let issue = Issue::new(
+            "net_dns_failure",
+            "network",
+            r"Critical failure on Low for C:\Users\Critical\net.log",
+            "Network",
+            Severity::Critical,
+            RiskScore::Low,
+            "Critical description on Low",
+            r"Path C:\Users\Critical\details.log on Low",
+            "Repair on Low",
+            vec![r"Clean C:\Users\Critical\tmp".to_string()],
+        )
+        .with_benefit(RepairBenefit::Internet)
+        .with_pace(RepairPace::Quick)
+        .with_repair_phase(RepairPhase::NetworkAndTime);
+
+        ScanState::new(
+            75,
+            vec![issue],
+            vec![
+                (
+                    "network".to_string(),
+                    "Network".to_string(),
+                    "[N]".to_string(),
+                    ModuleStatus::Passed,
+                ),
+                (
+                    "storage".to_string(),
+                    "Storage".to_string(),
+                    "[S]".to_string(),
+                    ModuleStatus::Failed(
+                        r"Error on Low for C:\Users\Critical\disk.log".to_string(),
+                    ),
+                ),
+            ],
+            Some(4),
+        )
+        .save_to(&dir.join("last_scan.json"))
+        .unwrap();
+
+        let env = InspectEnv {
+            scan_state_path: dir.join("last_scan.json"),
+            snapshot_store: ScanSnapshotStore::inert(),
+            history_path: dir.join(HISTORY_FILE_NAME),
+            identity: Identity {
+                profile: r"C:\Users\Critical".to_string(),
+                user: "Critical".to_string(),
+                computer: "Low".to_string(),
+                domain: "Passed".to_string(),
+            },
+            check_reboot_pending: Box::new(RebootPendingStatus::default),
+            list_modules: Box::new(Vec::new),
+        };
+        let opts = InspectOptions {
+            json: true,
+            redact: true,
+        };
+
+        let status_out = run_status_with(opts, &env);
+        assert_eq!(status_out.exit_code, exit_code::OK);
+        let status: StatusReport =
+            serde_json::from_str(status_out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(status.issues[0].severity, Severity::Critical);
+        assert_eq!(status.issues[0].risk_score, RiskScore::Low);
+        assert_eq!(status.module_statuses[0].status, ModuleStatus::Passed);
+        assert!(!status.issues[0].title.contains("Critical"));
+        assert!(!status.issues[0].title.contains("Low"));
+        match &status.module_statuses[1].status {
+            ModuleStatus::Failed(msg) => {
+                assert!(!msg.contains("Critical"));
+                assert!(!msg.contains("Low"));
+            }
+            other => panic!("expected ModuleStatus::Failed, got {other:?}"),
+        }
+
+        let show_out = run_show_with("net_dns_failure", opts, &env);
+        assert_eq!(show_out.exit_code, exit_code::OK);
+        let show: ShowIssueReport =
+            serde_json::from_str(show_out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(show.severity, Severity::Critical);
+        assert_eq!(show.risk_score, RiskScore::Low);
+        assert_eq!(show.repair_phase, RepairPhase::NetworkAndTime);
+        assert_eq!(show.benefit, Some(RepairBenefit::Internet));
+        assert_eq!(show.pace, Some(RepairPace::Quick));
+        assert!(!show.technical_details.contains("Critical"));
+        assert!(!show.technical_details.contains("Low"));
     }
 
     #[cfg(windows)]
@@ -1817,7 +1659,7 @@ mod tests {
         let status = run_status_with(opts, &env);
         assert_eq!(status.exit_code, exit_code::INTERNAL_ERROR);
         assert_eq!(
-            serde_json::from_str::<InspectError>(&status.output)
+            serde_json::from_str::<InspectError>(status.stdout.as_deref().unwrap())
                 .unwrap()
                 .error_code,
             "scan_state_unsafe_or_denied"
@@ -1826,7 +1668,7 @@ mod tests {
         let show = run_show_with("any_id", opts, &env);
         assert_eq!(show.exit_code, exit_code::INTERNAL_ERROR);
         assert_eq!(
-            serde_json::from_str::<InspectError>(&show.output)
+            serde_json::from_str::<InspectError>(show.stdout.as_deref().unwrap())
                 .unwrap()
                 .error_code,
             "scan_state_unsafe_or_denied"
@@ -1835,7 +1677,7 @@ mod tests {
         let history = run_history_with(Some(5), opts, &env);
         assert_eq!(history.exit_code, exit_code::INTERNAL_ERROR);
         assert_eq!(
-            serde_json::from_str::<InspectError>(&history.output)
+            serde_json::from_str::<InspectError>(history.stdout.as_deref().unwrap())
                 .unwrap()
                 .error_code,
             "history_unsafe_or_denied"

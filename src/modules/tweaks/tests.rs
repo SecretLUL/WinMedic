@@ -16,6 +16,7 @@ use crate::modules::service_chain::test_support::{
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
 use crate::utils::pnp::slug;
+use crate::utils::registry;
 use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
 use crate::utils::test_tmp::TempDir;
 use std::path::Path;

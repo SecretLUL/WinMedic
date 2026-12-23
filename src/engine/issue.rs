@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 /// counted every one of them among the steps that "would run".
 pub const BY_HAND: &str = "By hand: ";
 
+/// Longest finding ID the command line accepts (`--show`, `--fix`,
+/// `--archive`, `--unarchive`), and so the longest a module may make.
+pub const MAX_ISSUE_ID_LEN: usize = 256;
+
+/// `{prefix}{slug}_{hash}`, the ASCII `slug` cut so that the ID stays within
+/// [`MAX_ISSUE_ID_LEN`]. The hash of the full name keeps a cut ID unique.
+pub fn hashed_issue_id(prefix: &str, slug: &str, hash: &str) -> String {
+    let room = MAX_ISSUE_ID_LEN.saturating_sub(prefix.len() + 1 + hash.len());
+    let slug: String = slug.chars().take(room).collect();
+    format!("{prefix}{slug}_{hash}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
     Critical, // Coral Red (#EF4444)

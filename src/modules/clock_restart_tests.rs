@@ -366,7 +366,10 @@ async fn fix_restart_uses_runner_for_registry_backup_and_fails_closed() {
     )
     .with_backup_dir(dir_fail.path().to_path_buf());
     let err = m_fail.fix(RESTART_OVERDUE, None).await.unwrap_err();
-    assert!(err.contains("registry backup failed"), "{err}");
+    assert!(
+        err.starts_with("Aborted:") && err.contains("Nothing was changed"),
+        "{err}"
+    );
     assert!(
         !mock_fail
             .executed()
@@ -383,7 +386,10 @@ async fn a_value_that_does_not_change_is_a_failure() {
         .fix("restart_overdue", None)
         .await
         .unwrap_err();
-    assert!(err.contains("still reads as on"), "{err}");
+    assert!(
+        err.contains("HiberbootEnabled") && err.contains("0x1"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -422,7 +428,16 @@ fn clock_mock_with(time_service: u32, resync: CmdOutput, after_resync: &str) -> 
         "sc.exe qc",
         CmdOutput::ok(sc_qc_output("W32Time", time_service)),
     );
-    mock.add_response("sc.exe start", CmdOutput::ok(""));
+    mock.add_response(
+        "sc.exe query",
+        CmdOutput::ok(sc_query_output("W32Time", service::SERVICE_STOPPED)),
+    );
+    mock.add_response_after(
+        "net.exe start W32Time",
+        "sc.exe query",
+        CmdOutput::ok(sc_query_output("W32Time", service::SERVICE_RUNNING)),
+    );
+    mock.add_response("net.exe start W32Time", CmdOutput::ok(""));
     mock.add_response("/resync", resync);
     mock.add_response("/stripchart", CmdOutput::ok(stripchart("+185.0000000s")));
     mock.add_response_after(
@@ -478,24 +493,40 @@ async fn a_resync_that_failed_is_reported_with_its_own_reason() {
     );
 }
 
-/// `sc start` returns while the service is still starting: the resync
-/// waits until it is no longer.
+/// When `W32Time` reports `SERVICE_START_PENDING` after `net start`, the
+/// resync waits until `sc query` reports `SERVICE_RUNNING`.
 #[tokio::test]
 async fn the_resync_waits_for_a_time_service_that_is_still_starting() {
-    let mock = clock_mock(3, "+00.0123000s");
-    mock.add_response("sc.exe query", CmdOutput::ok(sc_query_output("W32Time", 2)));
-    mock.add_response_after(
+    let mock = MockCommandRunner::new();
+    mock.add_response("sc.exe qc", CmdOutput::ok(sc_qc_output("W32Time", 3)));
+    mock.add_sequence(
         "sc.exe query",
-        "sc.exe query",
-        CmdOutput::ok(sc_query_output("W32Time", 4)),
+        [
+            Ok(CmdOutput::ok(sc_query_output(
+                "W32Time",
+                service::SERVICE_STOPPED,
+            ))),
+            Ok(CmdOutput::ok(sc_query_output(
+                "W32Time",
+                service::SERVICE_START_PENDING,
+            ))),
+            Ok(CmdOutput::ok(sc_query_output(
+                "W32Time",
+                service::SERVICE_RUNNING,
+            ))),
+        ],
     );
+    mock.add_response("net.exe start W32Time", CmdOutput::ok(""));
+    mock.add_response("/resync", CmdOutput::ok(""));
+    mock.add_response("/stripchart", CmdOutput::ok(stripchart("+00.0123000s")));
+
     module(&mock, 0).fix("clock_offset", None).await.unwrap();
     let executed = mock.executed();
     let queries = executed
         .iter()
         .filter(|c| c.contains("sc.exe query"))
         .count();
-    assert_eq!(queries, 2, "{executed:?}");
+    assert_eq!(queries, 3, "{executed:?}");
     let resync = executed.iter().position(|c| c.contains("/resync")).unwrap();
     let last_query = executed
         .iter()
@@ -540,12 +571,15 @@ async fn the_time_service_is_not_started_when_services_may_not_be() {
         !stopped
             .executed()
             .iter()
-            .any(|c| c.contains("sc.exe start"))
+            .any(|c| c.starts_with("net.exe start") || c.contains("sc.exe start"))
     );
     assert!(!stopped.executed().iter().any(|c| c.contains("/resync")));
 
-    let running = clock_mock(3, "+00.0123000s");
+    let running = MockCommandRunner::new();
+    running.add_response("sc.exe qc", CmdOutput::ok(sc_qc_output("W32Time", 3)));
     running.add_response("sc.exe query", CmdOutput::ok(sc_query_output("W32Time", 4)));
+    running.add_response("/resync", CmdOutput::ok(""));
+    running.add_response("/stripchart", CmdOutput::ok(stripchart("+00.0123000s")));
     let msg = no_restart(&running)
         .fix("clock_offset", None)
         .await
@@ -555,8 +589,25 @@ async fn the_time_service_is_not_started_when_services_may_not_be() {
         !running
             .executed()
             .iter()
-            .any(|c| c.contains("sc.exe start"))
+            .any(|c| c.starts_with("net.exe start") || c.contains("sc.exe start"))
     );
+}
+
+#[tokio::test]
+async fn a_time_service_that_fails_to_start_aborts_before_resync() {
+    let mock = MockCommandRunner::new();
+    mock.add_response("sc.exe qc", CmdOutput::ok(sc_qc_output("W32Time", 3)));
+    mock.add_response(
+        "sc.exe query",
+        CmdOutput::ok(sc_query_output("W32Time", service::SERVICE_STOPPED)),
+    );
+    mock.add_response(
+        "net.exe start W32Time",
+        CmdOutput::failed(2, "The service could not be started."),
+    );
+    let res = module(&mock, 0).fix("clock_offset", None).await;
+    assert!(res.is_err(), "{res:?}");
+    assert!(!mock.executed().iter().any(|c| c.contains("/resync")));
 }
 
 #[tokio::test]

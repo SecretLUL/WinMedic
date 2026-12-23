@@ -216,8 +216,8 @@ impl App {
         }
         self.config.theme = preference;
         let label = preference.label();
-        let unsaved = if self.system_actions.persist_config {
-            self.config.save().err()
+        let unsaved = if self.host.persistence_enabled() {
+            self.host.save_config(&self.config).err()
         } else {
             None
         };
@@ -252,11 +252,25 @@ impl App {
         }
     }
 
+    /// Currently active numeric setting input modal, if any.
+    pub fn setting_input(&self) -> Option<&SettingInput> {
+        self.modals.setting_input.as_ref()
+    }
+
+    /// Update the text buffer of the active numeric setting input modal and
+    /// clear any previous validation error.
+    pub fn set_setting_input_buffer(&mut self, value: impl Into<String>) {
+        if let Some(input) = self.modals.setting_input.as_mut() {
+            input.buffer = value.into();
+            input.error_msg = None;
+        }
+    }
+
     /// Open a numeric input modal for threshold settings, or toggle boolean settings.
     pub fn open_setting_input(&mut self) {
         match self.selected_setting() {
             SettingId::TempCleanThresholdMb => {
-                self.overlays.setting_input = Some(SettingInput {
+                self.modals.setting_input = Some(SettingInput {
                     setting_id: SettingId::TempCleanThresholdMb,
                     setting_name: "Cleanup / temp size threshold".to_string(),
                     unit: "MB".to_string(),
@@ -267,7 +281,7 @@ impl App {
                 });
             }
             SettingId::MaxEventLogHours => {
-                self.overlays.setting_input = Some(SettingInput {
+                self.modals.setting_input = Some(SettingInput {
                     setting_id: SettingId::MaxEventLogHours,
                     setting_name: "Event log analysis window".to_string(),
                     unit: "hours".to_string(),
@@ -285,7 +299,7 @@ impl App {
 
     /// Validate and apply the value in the active setting input modal.
     pub fn submit_setting_input(&mut self) -> bool {
-        let Some(input) = self.overlays.setting_input.as_mut() else {
+        let Some(input) = self.modals.setting_input.as_mut() else {
             return false;
         };
 
@@ -319,14 +333,14 @@ impl App {
             _ => {}
         }
 
-        self.overlays.setting_input = None;
+        self.modals.setting_input = None;
         self.apply_config_change();
         true
     }
 
     /// Close the active setting input modal without applying changes.
     pub fn cancel_setting_input(&mut self) {
-        self.overlays.setting_input = None;
+        self.modals.setting_input = None;
     }
 
     /// Switch between Easy and Advanced mode — F7, as in a BIOS setup screen
@@ -342,8 +356,8 @@ impl App {
         } else {
             "Easy mode: only what needs doing"
         };
-        let unsaved = if self.system_actions.persist_config {
-            self.config.save().err()
+        let unsaved = if self.host.persistence_enabled() {
+            self.host.save_config(&self.config).err()
         } else {
             None
         };
@@ -356,10 +370,10 @@ impl App {
     /// Persist the config and rebuild the engine, so modules pick up new
     /// thresholds on the next scan.
     fn apply_config_change(&mut self) {
-        let message = if !self.system_actions.persist_config {
+        let message = if !self.host.persistence_enabled() {
             "Setting changed.".to_string()
         } else {
-            match self.config.save() {
+            match self.host.save_config(&self.config) {
                 Ok(()) => format!("Setting saved: {}", AppConfig::config_path().display()),
                 Err(e) => format!("Setting could not be saved: {}", e),
             }

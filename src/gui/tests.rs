@@ -160,12 +160,7 @@ impl GuiHarness {
     }
 
     fn sync(&self) {
-        let mut rt = self.runtime.borrow_mut();
-        {
-            let WinMedicRuntime { app, ui, .. } = &mut *rt;
-            bridge::sync_to_window(&self.window, app, ui);
-        }
-        rt.sync_platform_state(&self.window);
+        self.runtime.borrow_mut().sync_all(&self.window);
     }
 
     fn render(&self) -> Vec<Rgb8Pixel> {
@@ -360,7 +355,6 @@ fn scanned_app() -> App {
         issue("a", "DNS cache full", Severity::Critical),
         issue("b", "Temp bloat files", Severity::Warning),
     ];
-    app.scan.health_score = 60;
     app.scan.last_timestamp = Some("2026-09-22 14:30:00".into());
     app.scan.duration = Some(Duration::from_secs(74));
     app.push_scan_log("Module 'network' finished.");
@@ -601,7 +595,7 @@ fn first_start_and_usage_consent_ui_safety_barrier() {
 
     // Return never silently accepts; UsagePreview overlays consent and Esc unwinds back to consent.
     h.press_slint_key(SlintKey::Return);
-    assert!(h.app().usage.question && !h.app().config.share_usage_data);
+    assert!(h.app().usage_consent().is_some() && !h.app().config.share_usage_data);
 
     h.window.invoke_open_usage_preview();
     assert_eq!(
@@ -650,8 +644,8 @@ fn pending_confirmation_draws_over_every_tab_blocks_shortcuts_and_dismisses() {
     for tab in 0..TAB_COUNT {
         let mut app = fresh_app();
         app.active_tab = tab;
-        app.overlays.show_help = true;
-        app.pending_confirm = Some(ConfirmRequest::Remove);
+        app.open_help();
+        app.open_confirm(ConfirmRequest::Remove);
         let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
 
         let m = h.window.get_modals();
@@ -661,10 +655,10 @@ fn pending_confirmation_draws_over_every_tab_blocks_shortcuts_and_dismisses() {
         let other = if tab == TAB_HOME { "2" } else { "1" };
         h.press_key(other);
         assert_eq!(h.app().active_tab, tab);
-        assert!(h.app().pending_confirm.is_some());
+        assert!(h.app().pending_confirm().is_some());
 
         h.window.invoke_confirm_dismiss();
-        assert!(h.app().pending_confirm.is_none());
+        assert!(h.app().pending_confirm().is_none());
         assert_eq!(h.window.get_modals().active_modal, modals::MODAL_HELP);
     }
 }
@@ -691,7 +685,7 @@ fn modal_traps_tab_focus_and_blocks_background_actions() {
     assert!(!h.window.global::<Theme>().get_modal_open() && !h.app().config.share_usage_data);
 
     let mut adv = scanned_app();
-    adv.overlays.show_help = true;
+    adv.open_help();
     let h2 = GuiHarness::sized(adv, MIN_WIDTH, MIN_HEIGHT);
     h2.render();
     for _ in 0..12 {
@@ -899,12 +893,12 @@ fn search_input_focus_clear_escape_f7_and_detail_checkbox_recovery() {
     h.dispatch_text("/");
     h.dispatch_text("d");
     h.dispatch_key(SlintKey::Backspace);
-    assert!(h.app().search_query.is_empty() && h.window.get_text_input_focused());
+    assert!(h.app().search_query().is_empty() && h.window.get_text_input_focused());
     h.dispatch_text("d");
     h.dispatch_key(SlintKey::Tab);
     assert!(!h.window.get_text_input_focused());
     h.dispatch_key(SlintKey::Return);
-    assert!(h.app().search_query.is_empty());
+    assert!(h.app().search_query().is_empty());
     assert_help_shortcut_alive(&h, "search clear x button");
 
     // 2. External clear_filters resets visible TextInput text; Esc blurs before clearing filter.
@@ -913,16 +907,16 @@ fn search_input_focus_clear_escape_f7_and_detail_checkbox_recovery() {
     h.window.invoke_clear_filters();
     h.render();
     h.dispatch_text("z");
-    assert_eq!(h.app().search_query, "z");
+    assert_eq!(h.app().search_query(), "z");
 
-    h.app_mut().severity_filter = Some(Severity::Warning);
+    h.app_mut().toggle_severity_filter(Severity::Warning);
     h.sync();
     h.dispatch_key(SlintKey::Escape);
     assert!(!h.window.get_text_input_focused());
-    assert_eq!(h.app().severity_filter, Some(Severity::Warning));
+    assert_eq!(h.app().severity_filter(), Some(Severity::Warning));
     assert_help_shortcut_alive(&h, "Esc blurring search");
     h.dispatch_key(SlintKey::Escape);
-    assert_eq!(h.app().severity_filter, None);
+    assert_eq!(h.app().severity_filter(), None);
     h.window.invoke_clear_filters();
     h.render();
 
@@ -951,9 +945,9 @@ fn search_input_focus_clear_escape_f7_and_detail_checkbox_recovery() {
     h.dispatch_text(" ");
     assert_eq!(h.app().issues[0].is_selected, !before);
     h.dispatch_key(SlintKey::DownArrow);
-    assert_eq!(h.app().selected_filtered_index, 1);
+    assert_eq!(h.app().selected_filtered_index(), 1);
     h.dispatch_key(SlintKey::UpArrow);
-    assert_eq!(h.app().selected_filtered_index, 0);
+    assert_eq!(h.app().selected_filtered_index(), 0);
     assert_help_shortcut_alive(&h, "detail checkbox teardown");
 
     // 5. F7 from focused search switches mode, resets focus, and preserves shortcuts.
@@ -1121,10 +1115,10 @@ fn checkbox_and_finding_row_clicks_succeed_across_mid_click_sync() {
     assert!(!h.app().issues[0].is_selected);
 
     click_with_mid_sync(200.0, row0_y + 55.0);
-    assert_eq!(h.app().selected_filtered_index, 1);
+    assert_eq!(h.app().selected_filtered_index(), 1);
 
     click_with_mid_sync(42.0, row0_y + 110.0);
-    assert_eq!(h.app().selected_filtered_index, 2);
+    assert_eq!(h.app().selected_filtered_index(), 2);
     assert!(!h.app().issues[2].is_selected);
 }
 
@@ -1169,9 +1163,9 @@ fn slint_controls_ignore_key_repeat_for_space_and_enter() {
     h_cb.dispatch_key(SlintKey::Tab);
     h_cb.dispatch_repeat_text(" ");
     h_cb.dispatch_repeat_key(SlintKey::Return);
-    assert_eq!(h_cb.app().severity_filter, None);
+    assert_eq!(h_cb.app().severity_filter(), None);
     h_cb.dispatch_text(" ");
-    assert_eq!(h_cb.app().severity_filter, Some(Severity::Critical));
+    assert_eq!(h_cb.app().severity_filter(), Some(Severity::Critical));
 
     // 3. FluentSegmentedControl & FluentSwitch, after the five pages of the rail.
     let mut app_set = fresh_app();
@@ -1300,32 +1294,29 @@ fn module_dropdown_keyboard_navigation_scrolls_into_view() {
     h.dispatch_key(SlintKey::End);
     assert_ne!(frame_top, h.render());
     h.dispatch_key(SlintKey::Return);
-    assert_eq!(h.app().module_filter.as_deref(), Some(last_id.as_str()));
+    assert_eq!(h.app().module_filter(), Some(last_id.as_str()));
 
     h.dispatch_key(SlintKey::DownArrow);
     assert_ne!(frame_top, h.render());
     h.dispatch_key(SlintKey::UpArrow);
     h.dispatch_key(SlintKey::Return);
-    assert_eq!(h.app().module_filter.as_deref(), Some(prev_id.as_str()));
+    assert_eq!(h.app().module_filter(), Some(prev_id.as_str()));
 
     h.dispatch_key(SlintKey::DownArrow);
     h.dispatch_key(SlintKey::Home);
     h.dispatch_key(SlintKey::Return);
-    assert_eq!(h.app().module_filter, None);
+    assert_eq!(h.app().module_filter(), None);
 
     h.dispatch_key(SlintKey::DownArrow);
     h.dispatch_key(SlintKey::PageDown);
     assert_ne!(frame_top, h.render());
     h.dispatch_key(SlintKey::Return);
-    assert_eq!(
-        h.app().module_filter.as_deref(),
-        Some(page_down_id.as_str())
-    );
+    assert_eq!(h.app().module_filter(), Some(page_down_id.as_str()));
 
     h.dispatch_key(SlintKey::DownArrow);
     h.dispatch_key(SlintKey::PageUp);
     h.dispatch_key(SlintKey::Return);
-    assert_eq!(h.app().module_filter, None);
+    assert_eq!(h.app().module_filter(), None);
 }
 
 // ----------------------------------------------------------------- E. GUI Runtime, Close-Guard & Minimized Sync
@@ -1400,6 +1391,52 @@ fn runtime_poll_interval_close_guard_pre_hwnd_and_weak_timer() {
         drop(runtime);
         assert!(weak.upgrade().is_none());
     }
+}
+
+#[test]
+fn desktop_host_routes_clipboard_folders_and_geometry_persistence_safely() {
+    use crate::app::host::RecordingHost;
+    use crate::safety::audit::AuditLogger;
+
+    let log_dir = std::env::temp_dir().join("winmedic_gui_host_seam_logs");
+    let host = RecordingHost::shared();
+    host.set_persistence(true);
+    host.set_audit_logger(AuditLogger::with_dir_and_size(log_dir.clone(), 1024 * 1024));
+
+    let mut app = App::with_host(host.clone());
+    app.config.advanced_mode = true;
+    app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    let h = GuiHarness::new(app);
+
+    // Log folder callback routes through DesktopHost without touching OS Explorer.
+    h.window.invoke_open_log_folder();
+    assert_eq!(host.opened_folders(), vec![log_dir]);
+
+    // Modal copy callback routes through DesktopHost without global clipboard state.
+    h.window.invoke_open_usage_preview();
+    h.window.invoke_usage_preview_copy();
+    assert_eq!(host.copied_texts().len(), 1);
+    h.window.invoke_usage_preview_close();
+
+    // Window geometry persists through DesktopHost once while persistence is enabled.
+    {
+        let mut rt = h.runtime.borrow_mut();
+        rt.persist_geometry_once(&h.window);
+        rt.persist_geometry_once(&h.window);
+    }
+    assert_eq!(host.saved_window_geometries().len(), 1);
+
+    // Confirming removal disables persistence before closing so exit writes no geometry file.
+    let remove_host = RecordingHost::shared();
+    remove_host.set_persistence(true);
+    let mut remove_app = App::with_host(remove_host.clone());
+    remove_app.config.advanced_mode = true;
+    let h_remove = GuiHarness::new(remove_app);
+    h_remove.window.invoke_request_remove();
+    h_remove.window.invoke_confirm_accept();
+    assert!(h_remove.app().should_quit);
+    assert!(!h_remove.app().host.persistence_enabled());
+    assert!(remove_host.saved_window_geometries().is_empty());
 }
 
 #[test]
@@ -1482,7 +1519,6 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
         };
         app.config.theme = ThemePreference::Dark;
         app.scan.duration = Some(Duration::from_secs(12));
-        app.scan.health_score = 72;
         app.issues = vec![issue("a", "DNS cache full", Severity::Warning)];
         app
     };
@@ -1689,4 +1725,77 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
         "Resumed rotation should advance past the paused angle rather than restarting \
          (rest={rest_samples:?}, resumed={resumed_samples:?})"
     );
+}
+
+#[test]
+fn read_only_bridge_projection_uses_throttled_appearance_without_os_poll_bypass() {
+    ensure_offscreen_platform();
+    let window = MainWindow::new().expect("MainWindow");
+
+    // Build an immutable App with a Remove confirmation (body precomputed on open)
+    // and search focus tick > 0, then project strictly through `&App`.
+    let mut app = scanned_app();
+    app.config.theme = ThemePreference::System;
+    app.request_search_focus();
+    app.open_confirm(ConfirmRequest::Remove);
+    let app: &App = &app;
+
+    let mut ui = bridge::UiState::default();
+    let mut watcher = motion::AppearanceWatcher::new();
+    let t0 = Instant::now();
+    let mut dark_polls = 0usize;
+    let mut motion_polls = 0usize;
+
+    // Simulate 25 busy 40 ms ticks (0 ms .. 960 ms): AppearanceWatcher must poll
+    // the OS exactly once, and bridge::sync_to_window must strictly project the
+    // passed AppearanceState rather than calling Win32 directly.
+    for tick in 0..25 {
+        let now = t0 + BUSY_POLL * tick;
+        let state = watcher.sample_with(
+            app.config.theme,
+            now,
+            || {
+                dark_polls += 1;
+                false
+            },
+            || {
+                motion_polls += 1;
+                motion::MotionPreference::Reduced
+            },
+        );
+        bridge::sync_to_window(&window, app, &state, &mut ui);
+    }
+    assert_eq!((dark_polls, motion_polls), (1, 1));
+    assert!(!window.global::<Theme>().get_dark_mode());
+    assert!(window.global::<Theme>().get_reduced_motion());
+    assert_eq!(window.get_modals().active_modal, modals::MODAL_CONFIRM);
+    assert!(!window.get_modals().confirm_body.is_empty());
+    assert_eq!(window.get_findings().focus_search_tick, 1);
+
+    // Persistent UiModels keep identical ModelRc handles across repeated syncs.
+    let items_rc = window.get_findings().items;
+    let checks_rc = window.get_home().checks;
+    let settings_rc = window.get_settings().settings;
+
+    // After 1 second, the watcher samples the OS again and propagates the flip
+    // across the bridge seam without mutating App.
+    let flipped = watcher.sample_with(
+        app.config.theme,
+        t0 + IDLE_POLL,
+        || {
+            dark_polls += 1;
+            true
+        },
+        || {
+            motion_polls += 1;
+            motion::MotionPreference::Normal
+        },
+    );
+    bridge::sync_to_window(&window, app, &flipped, &mut ui);
+    assert_eq!((dark_polls, motion_polls), (2, 2));
+    assert!(window.global::<Theme>().get_dark_mode());
+    assert!(!window.global::<Theme>().get_reduced_motion());
+    assert_eq!(window.get_findings().items, items_rc);
+    assert_eq!(window.get_home().checks, checks_rc);
+    assert_eq!(window.get_settings().settings, settings_rc);
 }

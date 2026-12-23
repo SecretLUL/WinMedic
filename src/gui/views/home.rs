@@ -3,20 +3,15 @@
 use crate::app::App;
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::scan_diff::ScanDiff;
-use crate::gui::bridge::LogKind;
+use crate::gui::bridge::{LogKind, UiModels, sync_vec_model};
 use crate::gui::{HomeState, LogLine, ModuleCheckItem};
 use crate::modules::ModuleStatus;
 use crate::modules::devices::PRINT_QUEUE_STUCK;
-use slint::{ModelRc, SharedString, VecModel};
-use std::rc::Rc;
+use slint::{ModelRc, SharedString};
 use std::time::Duration;
 
 /// Maximum number of log lines projected into the Slint collapsible log drawer.
 const MAX_VISIBLE_LOG_LINES: usize = 500;
-
-pub(super) fn selected_for_repair(app: &App) -> usize {
-    app.issues.iter().filter(|i| i.will_repair()).count()
-}
 
 /// What the repair button says: how many, and whether it only simulates.
 pub(super) fn repair_label(dry_run: bool, selected: usize, noun: &str) -> String {
@@ -41,10 +36,6 @@ pub(super) fn deletes_ticked_files(app: &App) -> bool {
     app.issues
         .iter()
         .any(|i| i.will_repair() && deletes_files(i))
-}
-
-pub(super) fn has_scanned(app: &App) -> bool {
-    app.scan.duration.is_some() || app.scan.last_timestamp.is_some() || !app.issues.is_empty()
 }
 
 /// The checks of the last scan that failed to run at all, by name.
@@ -152,13 +143,28 @@ pub(crate) fn format_scan_diff(diff: &ScanDiff) -> (String, String, i32) {
     (summary, badge, tone)
 }
 
-pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
-    let open = app.issues.iter().filter(|i| !i.is_fixed).count();
-    let selected = selected_for_repair(app);
-    let scanned = has_scanned(app);
+pub fn build_state(app: &App, log_open: bool, log_kind: LogKind, models: &UiModels) -> HomeState {
+    let open = app.open_issue_count();
+    let selected = app.selected_for_repair_count();
+    let scanned = app.has_scanned();
     let failed_checks = failed_checks(app).len();
-    let (health_tone, health_word) = health_rating(app.scan.health_score, failed_checks > 0);
+    let health_score = app.health_score();
+    let (health_tone, health_word) = health_rating(health_score, failed_checks > 0);
     let show_checks = app.scan.is_scanning || app.issues.is_empty();
+
+    let failed_notices_vec: Vec<SharedString> = if show_checks {
+        Vec::new()
+    } else {
+        app.module_statuses
+            .iter()
+            .filter_map(|(_, name, _, status)| match status {
+                ModuleStatus::Failed(reason) => {
+                    Some(format!("{name} could not be checked: {reason}").into())
+                }
+                _ => None,
+            })
+            .collect()
+    };
 
     let mut state = HomeState {
         stage: 0,
@@ -175,7 +181,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         cancel_label: SharedString::new(),
         cancel_show_esc: !app.has_active_filters(),
         last_scan_text: SharedString::new(),
-        health_text: format!("Health {} / 100 · {health_word}", app.scan.health_score).into(),
+        health_text: format!("Health {} / 100 · {health_word}", health_score).into(),
         health_tone,
         has_last_repair: false,
         last_repaired_text: SharedString::new(),
@@ -186,7 +192,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         repair_label: repair_label(app.dry_run, selected, "finding").into(),
         dry_run: app.dry_run,
         is_busy: app.is_busy(),
-        failed_notices: ModelRc::default(),
+        failed_notices: sync_vec_model(&models.failed_notices, &failed_notices_vec),
         diff_summary: SharedString::new(),
         diff_badge: SharedString::new(),
         diff_tone: 0,
@@ -353,21 +359,6 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         }
     }
 
-    // With the list of checks on screen, each failed one says why in its row.
-    if !show_checks {
-        let notices: Vec<SharedString> = app
-            .module_statuses
-            .iter()
-            .filter_map(|(_, name, _, status)| match status {
-                ModuleStatus::Failed(reason) => {
-                    Some(format!("{name} could not be checked: {reason}").into())
-                }
-                _ => None,
-            })
-            .collect();
-        state.failed_notices = ModelRc::from(Rc::new(VecModel::from(notices)));
-    }
-
     // Build per-module progress / status rows.
     let checks: Vec<ModuleCheckItem> = app
         .scan
@@ -487,7 +478,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
             }
         })
         .collect();
-    state.checks = ModelRc::from(Rc::new(VecModel::from(checks)));
+    state.checks = sync_vec_model(&models.checks, &checks);
 
     // Always project active log lines so the header card's `Logs (N)` counter
     // stays live even when the collapsible log drawer is closed.
@@ -504,7 +495,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
             tone: classify_log_tone(line),
         })
         .collect();
-    state.log_lines = ModelRc::from(Rc::new(VecModel::from(lines)));
+    state.log_lines = sync_vec_model(&models.log_lines, &lines);
 
     state
 }
@@ -532,6 +523,10 @@ mod tests {
         issue
     }
 
+    fn build(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
+        build_state(app, log_open, log_kind, &UiModels::default())
+    }
+
     #[test]
     fn stages_logs_and_module_progress_project_cleanly() {
         // Stage 0: unscanned + collapsed log tones.
@@ -540,7 +535,7 @@ mod tests {
         for msg in ["[OK] Passed", "[WARN] Cache", "[X] Failed"] {
             app.scan.log_messages.push_back(msg.into());
         }
-        let s0 = build_state(&app, false, LogKind::Scan);
+        let s0 = build(&app, false, LogKind::Scan);
         assert_eq!(s0.stage, 0);
         assert!(s0.show_checks && s0.checks.row_count() > 0 && !s0.log_open);
         assert_eq!(
@@ -565,7 +560,7 @@ mod tests {
             m.is_done = true;
             m.failure = Some("Access denied".into());
         }
-        let s1 = build_state(&app, false, LogKind::Scan);
+        let s1 = build(&app, false, LogKind::Scan);
         assert_eq!(s1.stage, 1);
         assert!(s1.show_checks);
         assert_eq!(s1.checks.row_data(0).unwrap().status_tone, 1);
@@ -581,7 +576,7 @@ mod tests {
             sample_issue("b", Severity::Warning, true),
             sample_issue("c", Severity::Info, false),
         ];
-        let s3 = build_state(&app, false, LogKind::Scan);
+        let s3 = build(&app, false, LogKind::Scan);
         assert_eq!(s3.stage, 3);
         assert!(!s3.show_checks && s3.headline_tone == 3);
         assert_eq!((s3.open_count, s3.selected_count), (3, 2));
@@ -601,7 +596,7 @@ mod tests {
             first.failure = Some("DISM timed out".into());
             first.step = "Failed - DISM timed out".into();
         }
-        let clean = build_state(&app, false, LogKind::Scan);
+        let clean = build(&app, false, LogKind::Scan);
         assert!(clean.show_checks);
         for idx in 0..clean.checks.row_count() {
             let row = clean.checks.row_data(idx).unwrap();
@@ -612,7 +607,7 @@ mod tests {
         // A module with not_checked entries must NOT appear as Passed (tone 1).
         app.scan.not_checked =
             crate::modules::NotChecked::of("system_cleaner", &["DISM skipped".into()]);
-        let partial = build_state(&app, false, LogKind::Scan);
+        let partial = build(&app, false, LogKind::Scan);
         let cleaner = (0..partial.checks.row_count())
             .map(|i| partial.checks.row_data(i).unwrap())
             .find(|c| c.id.as_str() == "system_cleaner")

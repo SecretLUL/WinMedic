@@ -32,7 +32,7 @@
 //! ([`sweep_leftovers_beside_current_exe`]). A file still named after its
 //! release takes the new release's name on the way ([`install_target`]).
 
-use crate::utils::acl::{self, Part};
+use crate::utils::acl;
 use crate::utils::admin;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
 use crate::utils::updater::{
@@ -295,7 +295,7 @@ pub async fn curl_download(
     };
 
     // Refuse to overwrite or remove a symlink/reparse point planted at `dest`.
-    if is_reparse_point(&request.dest) {
+    if acl::is_reparse_path(&request.dest) {
         return Err(UpdateFailure::Verification(format!(
             "refused to download into a link or junction at {}",
             request.dest.display()
@@ -466,35 +466,25 @@ pub async fn install(
     result
 }
 
-/// Keeps the admin staging directory and its parent (`%ProgramData%\WinMedic`)
-/// open without `FILE_SHARE_DELETE` for the entire lifetime of an elevated
-/// self-update so no unprivileged process can rename, delete, or retarget
-/// either directory during download or verification.
-struct StagingGuard {
-    #[cfg(windows)]
-    _parent: fs::File,
-    #[cfg(windows)]
-    _dir: fs::File,
-}
-
 /// Choose unpredictable staging paths for the binary and its checksum manifest.
 ///
 /// When running elevated, staging happens inside an admin-only directory
 /// (`%ProgramData%\WinMedic\staging`) whose ACL and parent ACL are verified on
-/// open non-following handles held without `FILE_SHARE_DELETE` so no
-/// medium-integrity process can plant symlinks, rename the parent, or tamper
-/// with files during download. When running unelevated (e.g. unit tests), a
-/// unique random sibling path beside `plan.exe` is used instead.
+/// open non-following handles held without `FILE_SHARE_DELETE` via the central
+/// [`acl::open_app_dir_at`] gatekeeper so no medium-integrity process can plant
+/// symlinks, rename the parent, or tamper with files during download. When
+/// running unelevated (e.g. unit tests), a unique random sibling path beside
+/// `plan.exe` is used instead.
 fn prepare_staging_paths(
     plan: &InstallPlan,
-) -> Result<(PathBuf, PathBuf, Option<StagingGuard>), UpdateFailure> {
+) -> Result<(PathBuf, PathBuf, Option<acl::PinnedAppDir>), UpdateFailure> {
     let nonce = random_nonce();
     let tag = tag_slug(&plan.tag);
 
     #[cfg(windows)]
     if admin::is_admin() {
-        let (dir, guard) = ensure_admin_staging_dir()?;
-        let staged = dir.join(format!("winmedic-{tag}-{nonce}.new"));
+        let guard = ensure_admin_staging_dir()?;
+        let staged = guard.path().join(format!("winmedic-{tag}-{nonce}.new"));
         let manifest = with_suffix(&staged, ".sha256");
         return Ok((staged, manifest, Some(guard)));
     }
@@ -517,84 +507,24 @@ fn random_nonce() -> String {
 }
 
 #[cfg(windows)]
-fn open_locked_admin_dir(dir: &Path, label: &str) -> Result<(fs::File, PathBuf), UpdateFailure> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    // Explicitly omit `FILE_SHARE_DELETE` so neither `dir` nor any ancestor
-    // can be renamed or deleted while the returned handle is held open.
-    let handle = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .map_err(|e| {
-            UpdateFailure::Environment(format!(
-                "could not open {label} folder {}: {e}",
-                dir.display()
-            ))
-        })?;
-    if is_handle_reparse_point(&handle) {
-        return Err(UpdateFailure::Verification(format!(
-            "{label} folder {} is a link or junction",
-            dir.display()
-        )));
-    }
-    let canonical = acl::final_path_of_file(&handle).map_err(|e| {
-        UpdateFailure::Environment(format!(
-            "could not resolve canonical path of {label} folder {}: {e}",
-            dir.display()
-        ))
-    })?;
-    if !acl::same_final_path(dir, &canonical) {
-        return Err(UpdateFailure::Verification(format!(
-            "{label} folder {} leads to {} through a link or junction",
-            dir.display(),
-            canonical.display()
-        )));
-    }
-    if let Some(who) =
-        acl::who_else_can_change_file(&handle, Part::Store).map_err(UpdateFailure::Environment)?
-    {
-        return Err(UpdateFailure::Verification(format!(
-            "{who} can change the {label} folder {}",
-            dir.display()
-        )));
-    }
-    Ok((handle, canonical))
-}
-
-#[cfg(windows)]
-fn ensure_admin_staging_dir() -> Result<(PathBuf, StagingGuard), UpdateFailure> {
+fn ensure_admin_staging_dir() -> Result<acl::PinnedAppDir, UpdateFailure> {
     let program_data = crate::safety::reg_backup::program_data();
     ensure_admin_staging_dir_at(&program_data)
 }
 
 #[cfg(windows)]
-fn ensure_admin_staging_dir_at(
-    program_data: &Path,
-) -> Result<(PathBuf, StagingGuard), UpdateFailure> {
-    let parent = program_data.join("WinMedic");
-    let dir = parent.join("staging");
-
-    // Create, pin, and verify `WinMedic` BEFORE creating `staging` so a
-    // pre-planted junction or user-owned `%ProgramData%\WinMedic` can never
-    // redirect `CreateDirectoryW` into another location.
-    acl::create_admin_only_dir(&parent).map_err(UpdateFailure::Environment)?;
-    let (parent_handle, _parent_canonical) = open_locked_admin_dir(&parent, "staging parent")?;
-
-    acl::create_admin_only_dir(&dir).map_err(UpdateFailure::Environment)?;
-    let (dir_handle, canonical) = open_locked_admin_dir(&dir, "staging")?;
-
-    Ok((
-        canonical,
-        StagingGuard {
-            _parent: parent_handle,
-            _dir: dir_handle,
-        },
-    ))
+fn ensure_admin_staging_dir_at(program_data: &Path) -> Result<acl::PinnedAppDir, UpdateFailure> {
+    acl::open_app_dir_at(
+        &program_data.join("WinMedic"),
+        Some("staging"),
+        acl::DirAccess::AdminOnly,
+        true,
+        true,
+    )
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => UpdateFailure::Verification(e.to_string()),
+        _ => UpdateFailure::Environment(e.to_string()),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -686,51 +616,27 @@ fn open_staged_locked(
     staged: &Path,
     require_admin_acl: bool,
 ) -> Result<(fs::File, u64), UpdateFailure> {
-    #[cfg(not(windows))]
-    let _ = require_admin_acl;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        opts.share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts.open(staged).map_err(|e| {
-        UpdateFailure::Download(format!(
-            "the download produced no readable file at {}: {}",
-            staged.display(),
-            e
-        ))
+    let file = acl::open_locked_read_file(staged, require_admin_acl).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            UpdateFailure::Verification(format!(
+                "the staged download at {} failed security verification: {e}",
+                staged.display()
+            ))
+        } else {
+            UpdateFailure::Download(format!(
+                "the download produced no readable file at {}: {e}",
+                staged.display()
+            ))
+        }
     })?;
-    if is_handle_reparse_point(&file) {
-        return Err(UpdateFailure::Verification(format!(
-            "the staged download at {} is a link or junction",
-            staged.display()
-        )));
-    }
-    #[cfg(windows)]
-    if require_admin_acl
-        && let Some(who) =
-            acl::who_else_can_change_file(&file, Part::File).map_err(UpdateFailure::Environment)?
-    {
-        return Err(UpdateFailure::Verification(format!(
-            "{who} can change the staged download at {}",
-            staged.display()
-        )));
-    }
     // curl's --max-filesize only fires when the server announced a length, so
     // the size the download actually reached is checked on the locked handle.
     let downloaded = file
         .metadata()
         .map_err(|e| {
             UpdateFailure::Download(format!(
-                "the download metadata at {} could not be read: {}",
-                staged.display(),
-                e
+                "the download metadata at {} could not be read: {e}",
+                staged.display()
             ))
         })?
         .len();
@@ -741,35 +647,10 @@ fn open_staged_locked(
     }
     if downloaded > MAX_UPDATE_BYTES {
         return Err(UpdateFailure::Download(format!(
-            "the download reached {} bytes, past the {} byte ceiling",
-            downloaded, MAX_UPDATE_BYTES
+            "the download reached {downloaded} bytes, past the {MAX_UPDATE_BYTES} byte ceiling"
         )));
     }
     Ok((file, downloaded))
-}
-
-fn is_reparse_point(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
-#[cfg(windows)]
-fn is_handle_reparse_point(file: &fs::File) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
-    };
-
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        // Fail closed if attributes cannot be read.
-        return true;
-    }
-    info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_handle_reparse_point(_file: &fs::File) -> bool {
-    false
 }
 
 /// Fetch `request`, reporting how much of it is on disk while it runs.
@@ -820,54 +701,29 @@ fn read_checksum_manifest_with_acl(
     binary_name: &str,
     require_admin_acl: bool,
 ) -> Result<String, UpdateFailure> {
-    #[cfg(not(windows))]
-    let _ = require_admin_acl;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        opts.share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = opts.open(manifest).map_err(|e| {
-        UpdateFailure::Download(format!("the checksum file could not be read: {}", e))
+    let mut file = acl::open_locked_read_file(manifest, require_admin_acl).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            UpdateFailure::Verification(format!(
+                "the checksum file at {} failed security verification: {e}",
+                manifest.display()
+            ))
+        } else {
+            UpdateFailure::Download(format!("the checksum file could not be read: {e}"))
+        }
     })?;
-    if is_handle_reparse_point(&file) {
-        return Err(UpdateFailure::Verification(format!(
-            "the checksum file at {} is a link or junction",
-            manifest.display()
-        )));
-    }
-    #[cfg(windows)]
-    if require_admin_acl
-        && let Some(who) =
-            acl::who_else_can_change_file(&file, Part::File).map_err(UpdateFailure::Environment)?
-    {
-        return Err(UpdateFailure::Verification(format!(
-            "{who} can change the checksum file at {}",
-            manifest.display()
-        )));
-    }
     let size = file
         .metadata()
-        .map_err(|e| {
-            UpdateFailure::Download(format!("the checksum file could not be read: {}", e))
-        })?
+        .map_err(|e| UpdateFailure::Download(format!("the checksum file could not be read: {e}")))?
         .len();
     if size > MAX_CHECKSUM_BYTES {
         return Err(UpdateFailure::Verification(format!(
-            "the checksum file is {} bytes; a sha256sum line is under a hundred",
-            size
+            "the checksum file is {size} bytes; a sha256sum line is under a hundred"
         )));
     }
 
     let mut content = String::new();
     file.read_to_string(&mut content).map_err(|e| {
-        UpdateFailure::Download(format!("the checksum file could not be read: {}", e))
+        UpdateFailure::Download(format!("the checksum file could not be read: {e}"))
     })?;
 
     parse_sha256_manifest(&content, binary_name).map_err(UpdateFailure::Verification)
@@ -1039,7 +895,8 @@ pub fn swap_in_place(
     retired: &Path,
     target: &Path,
 ) -> Result<(), UpdateFailure> {
-    if is_reparse_point(staged) || is_reparse_point(retired) || is_reparse_point(target) {
+    if acl::is_reparse_path(staged) || acl::is_reparse_path(retired) || acl::is_reparse_path(target)
+    {
         return Err(UpdateFailure::Verification(
             "refused to install through a link or junction".to_string(),
         ));
@@ -1099,7 +956,7 @@ fn install_from_held(
     retired: &Path,
     target: &Path,
 ) -> Result<(), UpdateFailure> {
-    if is_reparse_point(retired) || is_reparse_point(target) {
+    if acl::is_reparse_path(retired) || acl::is_reparse_path(target) {
         return Err(UpdateFailure::Verification(
             "refused to install through a link or junction".to_string(),
         ));
@@ -1122,11 +979,8 @@ fn install_from_held(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        opts.share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        opts.share_mode(FILE_SHARE_READ);
     }
 
     let rollback = |e: std::io::Error| -> UpdateFailure {
@@ -1147,7 +1001,7 @@ fn install_from_held(
     // Never remove `target` when `create_new` itself fails (e.g. AlreadyExists):
     // this call did not create `target`, so deleting it would destroy a
     // pre-existing file.
-    let mut dest = match opts.open(target) {
+    let mut dest = match acl::open_file_no_follow(target, &mut opts, false) {
         Ok(file) => file,
         Err(e) => return Err(rollback(e)),
     };
@@ -2859,8 +2713,7 @@ mod tests {
         assert!(made.status.success());
 
         let err = ensure_admin_staging_dir_at(&fake_program_data)
-            .err()
-            .expect("junction at WinMedic must be rejected");
+            .expect_err("junction at WinMedic must be rejected");
         assert!(
             err.reason().contains("link or junction"),
             "{}",

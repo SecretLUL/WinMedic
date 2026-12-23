@@ -132,6 +132,211 @@ pub enum RepairEvent {
     },
 }
 
+/// Boxed future returned by a [`PostRepairCleanup`] hook.
+pub type CleanupFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Post-repair cleanup seam executed by [`DiagnosticEngine::run_repairs`] after
+/// every live repair run — both on normal completion and on cancellation.
+///
+/// Inert on every engine constructor so unit tests never touch host Windows
+/// services or mounted ISOs. Only live entry points
+/// ([`crate::app::RealDesktopHost::build_engine`] and [`crate::cli::run_headless`])
+/// opt in via [`DiagnosticEngine::with_post_repair_cleanup`].
+#[derive(Clone)]
+pub struct PostRepairCleanup {
+    action: Option<Arc<dyn Fn() -> CleanupFuture + Send + Sync>>,
+}
+
+impl PostRepairCleanup {
+    /// Inert cleanup seam (default): performs zero OS work.
+    pub fn inert() -> Self {
+        Self { action: None }
+    }
+
+    /// Live Windows cleanup: waits for any services stopped by a cancelled
+    /// repair to restart and for any mounted Windows ISOs to dismount.
+    pub fn real() -> Self {
+        Self::custom(|| {
+            Box::pin(async {
+                tokio::join!(
+                    crate::utils::service::started_again(crate::utils::service::START_AGAIN_LIMIT),
+                    crate::modules::system_integrity::pending_dismounts(Duration::from_secs(60)),
+                );
+            })
+        })
+    }
+
+    /// Custom cleanup hook for tests (zero OS side effects).
+    pub fn custom<F>(hook: F) -> Self
+    where
+        F: Fn() -> CleanupFuture + Send + Sync + 'static,
+    {
+        Self {
+            action: Some(Arc::new(hook)),
+        }
+    }
+
+    /// Whether this cleanup seam performs work when a live repair run ends.
+    pub fn is_live(&self) -> bool {
+        self.action.is_some()
+    }
+
+    async fn run(&self) {
+        if let Some(ref action) = self.action {
+            action().await;
+        }
+    }
+}
+
+/// Final outcome category for a single selected issue in a repair run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueRepairDisposition {
+    /// Live repair changed the system and settled the issue.
+    Fixed { message: String },
+    /// Live repair ran and found nothing Windows would remove.
+    NothingToRemove { reason: String },
+    /// Live repair succeeded and requires a Windows restart to finalize.
+    RebootPending { message: String },
+    /// Dry-run simulation produced a planned step summary (issue untouched).
+    Simulated { message: String },
+    /// Repair failed with an error message.
+    Failed { error: String },
+    /// Repair was cancelled while running (`was_started: true`) or never started
+    /// because the run was cancelled earlier (`was_started: false`).
+    Cancelled { reason: String, was_started: bool },
+    /// Repair was not started because Windows created no restore point.
+    SkippedVssMissing { reason: String },
+}
+
+/// Authoritative per-issue result produced by [`DiagnosticEngine::run_repairs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRepairOutcome {
+    pub issue_id: String,
+    pub module_id: String,
+    pub title: String,
+    pub disposition: IssueRepairDisposition,
+    /// Final `is_fixed` value applied to the issue (`false` in dry-run).
+    pub is_fixed: bool,
+    /// Final `is_reboot_pending` value applied to the issue.
+    pub is_reboot_pending: bool,
+    /// Final `is_selected` value applied to the issue.
+    pub is_selected: bool,
+    /// Final `fix_error` value of the engine's own copy of the issue. For
+    /// [`IssueRepairDisposition::SkippedVssMissing`] it is a note, not a failed
+    /// repair, and [`RepairRunOutcome::apply_to_issues`] leaves it out.
+    pub fix_error: Option<String>,
+    /// Final `nothing_to_remove` note applied to the issue.
+    pub nothing_to_remove: Option<String>,
+    /// Elapsed time spent executing this issue's repair step, if it ran.
+    pub elapsed: Option<Duration>,
+}
+
+impl IssueRepairOutcome {
+    fn from_issue(
+        issue: &Issue,
+        disposition: IssueRepairDisposition,
+        elapsed: Option<Duration>,
+    ) -> Self {
+        Self {
+            issue_id: issue.id.clone(),
+            module_id: issue.module_id.clone(),
+            title: issue.title.clone(),
+            disposition,
+            is_fixed: issue.is_fixed,
+            is_reboot_pending: issue.is_reboot_pending,
+            is_selected: issue.is_selected,
+            fix_error: issue.fix_error.clone(),
+            nothing_to_remove: issue.nothing_to_remove.clone(),
+            elapsed,
+        }
+    }
+}
+
+/// Outcome of the pre-repair Windows System Restore (VSS) checkpoint gate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VssRunOutcome {
+    /// Whether `restore_point.create(...)` was actually invoked.
+    pub requested: bool,
+    /// Whether restore point creation succeeded (`Some(true)`), failed (`Some(false)`),
+    /// or did not complete (`None`).
+    pub success: Option<bool>,
+    /// True when remaining repairs were aborted because no restore point could be created.
+    pub missing_aborted: bool,
+    /// Status or failure message reported by VSS or its prerequisite check.
+    pub message: Option<String>,
+    /// Elapsed time spent creating the restore point, when attempted.
+    pub elapsed: Option<Duration>,
+}
+
+/// How the overall repair run terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairTermination {
+    Completed,
+    Cancelled { remaining: usize },
+    RestorePointMissing,
+}
+
+/// Complete structured outcome returned by [`DiagnosticEngine::run_repairs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairRunOutcome {
+    pub dry_run: bool,
+    pub termination: RepairTermination,
+    pub fixed_count: usize,
+    /// Total failed/unrepaired count (attempted failures plus unstarted issues
+    /// blocked by a missing restore point).
+    pub failed_count: usize,
+    pub vss: VssRunOutcome,
+    /// Per-issue outcomes in execution order (followed by any unstarted selected
+    /// issues in their planned phase order).
+    pub issues: Vec<IssueRepairOutcome>,
+}
+
+impl RepairRunOutcome {
+    /// `(fixed_count, failed_count)` summary tuple.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.fixed_count, self.failed_count)
+    }
+
+    /// Whether the repair run terminated due to cancellation.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self.termination, RepairTermination::Cancelled { .. })
+    }
+
+    /// Number of issues that actually ran and failed (excluding issues never
+    /// started because a restore point was missing).
+    pub fn attempted_failed_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|item| matches!(item.disposition, IssueRepairDisposition::Failed { .. }))
+            .count()
+    }
+
+    /// Apply the authoritative final per-issue repair state to `target`.
+    ///
+    /// Dry-run outcomes leave `target` completely untouched. A repair that was
+    /// never started for want of a restore point has not failed, so it keeps
+    /// the `fix_error` it had.
+    pub fn apply_to_issues(&self, target: &mut [Issue]) {
+        if self.dry_run {
+            return;
+        }
+        for outcome in &self.issues {
+            if let Some(issue) = target.iter_mut().find(|i| i.id == outcome.issue_id) {
+                issue.is_fixed = outcome.is_fixed;
+                issue.is_reboot_pending = outcome.is_reboot_pending;
+                issue.is_selected = outcome.is_selected;
+                if !matches!(
+                    outcome.disposition,
+                    IssueRepairDisposition::SkippedVssMissing { .. }
+                ) {
+                    issue.fix_error = outcome.fix_error.clone();
+                }
+                issue.nothing_to_remove = outcome.nothing_to_remove.clone();
+            }
+        }
+    }
+}
+
 /// How a repair run should behave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairOptions {
@@ -356,6 +561,11 @@ pub struct DiagnosticEngine {
     /// machine it happens to be running on. The entry points opt in through
     /// [`DiagnosticEngine::with_restore_points`].
     restore_point: RestorePointService,
+    /// Post-repair cleanup hook (restarting stopped services and dismounting
+    /// mounted ISOs) run deterministically at the end of every live repair run.
+    /// Inert on every constructor; live entry points opt in via
+    /// [`DiagnosticEngine::with_post_repair_cleanup`].
+    post_repair_cleanup: PostRepairCleanup,
 }
 
 impl DiagnosticEngine {
@@ -379,6 +589,7 @@ impl DiagnosticEngine {
             audit_logger: AuditLogger::inert(),
             verbose_logging,
             restore_point: RestorePointService::inert(),
+            post_repair_cleanup: PostRepairCleanup::inert(),
         }
     }
 
@@ -386,7 +597,7 @@ impl DiagnosticEngine {
     ///
     /// Only the two entry points that repair a real machine pass
     /// [`RestorePointService::real`] here — the desktop front end (through
-    /// [`crate::app::SystemActions`]) and the `--auto-fix` command line.
+    /// [`crate::app::RealDesktopHost`]) and the headless CLI.
     pub fn with_restore_points(mut self, service: RestorePointService) -> Self {
         self.restore_point = service;
         self
@@ -412,6 +623,20 @@ impl DiagnosticEngine {
         self.audit_logger.is_live()
     }
 
+    /// Configure the post-repair cleanup seam run after live repair runs.
+    ///
+    /// Only the live entry points pass [`PostRepairCleanup::real`]; tests keep
+    /// the inert default or inject [`PostRepairCleanup::custom`].
+    pub fn with_post_repair_cleanup(mut self, cleanup: PostRepairCleanup) -> Self {
+        self.post_repair_cleanup = cleanup;
+        self
+    }
+
+    /// Whether this engine runs a post-repair cleanup hook after live repairs.
+    pub fn runs_post_repair_cleanup(&self) -> bool {
+        self.post_repair_cleanup.is_live()
+    }
+
     /// Build an engine over an explicit module list.
     ///
     /// Lets a caller substitute modules that are pointed somewhere other than
@@ -423,6 +648,7 @@ impl DiagnosticEngine {
             audit_logger: AuditLogger::inert(),
             verbose_logging: false,
             restore_point: RestorePointService::inert(),
+            post_repair_cleanup: PostRepairCleanup::inert(),
         }
     }
 
@@ -879,18 +1105,61 @@ impl DiagnosticEngine {
     }
 
     /// Execute (or simulate) repairs for the selected issues in deterministic
-    /// dependency-phase order.
+    /// dependency-phase order, returning the complete structured outcome.
+    ///
+    /// Live runs always execute the configured [`PostRepairCleanup`] seam
+    /// before emitting the terminal [`RepairEvent`] and returning — covering
+    /// normal completion, cancellation, and restore-point aborts identically.
     pub async fn run_repairs(
         &self,
         issues: &mut [Issue],
         options: RepairOptions,
         event_tx: Sender<RepairEvent>,
         cancel: CancellationToken,
-    ) -> (usize, usize) {
+    ) -> RepairRunOutcome {
+        let outcome = self
+            .run_repairs_inner(issues, options, &event_tx, cancel)
+            .await;
+        if !options.dry_run {
+            self.post_repair_cleanup.run().await;
+        }
+        self.emit_terminal_repair_event(&event_tx, &outcome).await;
+        outcome
+    }
+
+    async fn emit_terminal_repair_event(
+        &self,
+        event_tx: &Sender<RepairEvent>,
+        outcome: &RepairRunOutcome,
+    ) {
+        let event = match outcome.termination {
+            RepairTermination::Completed => RepairEvent::AllRepairsCompleted {
+                fixed_count: outcome.fixed_count,
+                failed_count: outcome.failed_count,
+            },
+            RepairTermination::Cancelled { remaining } => RepairEvent::RepairsCancelled {
+                fixed_count: outcome.fixed_count,
+                failed_count: outcome.failed_count,
+                remaining,
+            },
+            RepairTermination::RestorePointMissing => RepairEvent::RestorePointMissing {
+                message: outcome.vss.message.clone().unwrap_or_default(),
+            },
+        };
+        let _ = event_tx.send(event).await;
+    }
+
+    async fn run_repairs_inner(
+        &self,
+        issues: &mut [Issue],
+        options: RepairOptions,
+        event_tx: &Sender<RepairEvent>,
+        cancel: CancellationToken,
+    ) -> RepairRunOutcome {
         let mut order = repair_order(issues);
         let pending = order.len();
 
-        let run_trace = RepairTrace::new(&event_tx, "engine", options.verbose_logging);
+        let run_trace = RepairTrace::new(event_tx, "engine", options.verbose_logging);
         run_trace.section("repair run environment").await;
         run_trace.kv("winmedic", env!("CARGO_PKG_VERSION")).await;
         run_trace.kv("architecture", std::env::consts::ARCH).await;
@@ -922,6 +1191,8 @@ impl DiagnosticEngine {
         let mut fixed_count = 0;
         let mut failed_count = 0;
         let mut processed = 0;
+        let mut vss = VssRunOutcome::default();
+        let mut outcomes: Vec<IssueRepairOutcome> = Vec::with_capacity(pending);
 
         if options.dry_run {
             let _ = event_tx
@@ -950,13 +1221,7 @@ impl DiagnosticEngine {
                 .await;
         } else if options.create_vss {
             if cancel.is_cancelled() {
-                let _ = event_tx
-                    .send(RepairEvent::RepairsCancelled {
-                        fixed_count: 0,
-                        failed_count: 0,
-                        remaining: pending,
-                    })
-                    .await;
+                push_unstarted_cancelled(&mut outcomes, issues, &order);
                 self.audit_logger.log(
                     "FIX",
                     "engine",
@@ -964,7 +1229,14 @@ impl DiagnosticEngine {
                     "WARNING",
                     &format!("Cancelled before creating restore point ({pending} still open)."),
                 );
-                return (0, 0);
+                return RepairRunOutcome {
+                    dry_run: false,
+                    termination: RepairTermination::Cancelled { remaining: pending },
+                    fixed_count: 0,
+                    failed_count: 0,
+                    vss,
+                    issues: outcomes,
+                };
             }
 
             // Special case: if the Volume Shadow Copy (VSS) service itself is
@@ -985,42 +1257,45 @@ impl DiagnosticEngine {
                         "VSS prerequisite repair selected; preparing VSS before creating the restore point",
                     )
                     .await;
-                for idx in vss_indices {
+                for (vss_pos, &idx) in vss_indices.iter().enumerate() {
                     if cancel.is_cancelled() {
-                        let _ = event_tx
-                            .send(RepairEvent::RepairsCancelled {
-                                fixed_count,
-                                failed_count,
-                                remaining: pending.saturating_sub(processed),
-                            })
-                            .await;
+                        push_unstarted_cancelled(&mut outcomes, issues, &vss_indices[vss_pos..]);
+                        push_unstarted_cancelled(&mut outcomes, issues, &order);
+                        let remaining = pending.saturating_sub(processed);
                         self.audit_logger.log(
                             "FIX",
                             "engine",
                             "Repair run",
                             "WARNING",
                             &format!(
-                                "Cancelled before creating restore point ({} still open).",
-                                pending.saturating_sub(processed)
+                                "Cancelled before creating restore point ({remaining} still open)."
                             ),
                         );
-                        return (fixed_count, failed_count);
+                        return RepairRunOutcome {
+                            dry_run: false,
+                            termination: RepairTermination::Cancelled { remaining },
+                            fixed_count,
+                            failed_count,
+                            vss,
+                            issues: outcomes,
+                        };
                     }
                     processed += 1;
                     let is_shadow_storage = issues[idx]
                         .id
                         .eq_ignore_ascii_case("storage_vss_shadowstorage_low");
-                    match self
+                    let (step_outcome, issue_outcome) = self
                         .execute_single_repair(
                             &mut issues[idx],
                             processed,
                             pending,
                             options,
-                            &event_tx,
+                            event_tx,
                             &cancel,
                         )
-                        .await
-                    {
+                        .await;
+                    outcomes.push(issue_outcome);
+                    match step_outcome {
                         SingleRepairOutcome::Fixed => fixed_count += 1,
                         SingleRepairOutcome::Failed(err) => {
                             failed_count += 1;
@@ -1029,14 +1304,22 @@ impl DiagnosticEngine {
                             }
                         }
                         SingleRepairOutcome::Cancelled => {
-                            let _ = event_tx
-                                .send(RepairEvent::RepairsCancelled {
-                                    fixed_count,
-                                    failed_count,
+                            push_unstarted_cancelled(
+                                &mut outcomes,
+                                issues,
+                                &vss_indices[vss_pos + 1..],
+                            );
+                            push_unstarted_cancelled(&mut outcomes, issues, &order);
+                            return RepairRunOutcome {
+                                dry_run: false,
+                                termination: RepairTermination::Cancelled {
                                     remaining: pending.saturating_sub(processed),
-                                })
-                                .await;
-                            return (fixed_count, failed_count);
+                                },
+                                fixed_count,
+                                failed_count,
+                                vss,
+                                issues: outcomes,
+                            };
                         }
                     }
                 }
@@ -1073,6 +1356,13 @@ impl DiagnosticEngine {
                     let note = format!("Nothing else was repaired: {message}");
                     for &idx in &order {
                         issues[idx].fix_error = Some(note.clone());
+                        outcomes.push(IssueRepairOutcome::from_issue(
+                            &issues[idx],
+                            IssueRepairDisposition::SkippedVssMissing {
+                                reason: note.clone(),
+                            },
+                            None,
+                        ));
                     }
                     self.audit_logger.log(
                         "FIX",
@@ -1081,10 +1371,17 @@ impl DiagnosticEngine {
                         "WARNING",
                         &format!("{note} {unstarted} remaining selected repairs were not started."),
                     );
-                    let _ = event_tx
-                        .send(RepairEvent::RestorePointMissing { message })
-                        .await;
-                    return (fixed_count, failed_count + unstarted);
+                    vss.success = Some(false);
+                    vss.missing_aborted = true;
+                    vss.message = Some(message);
+                    return RepairRunOutcome {
+                        dry_run: false,
+                        termination: RepairTermination::RestorePointMissing,
+                        fixed_count,
+                        failed_count: failed_count + unstarted,
+                        vss,
+                        issues: outcomes,
+                    };
                 }
             } else if order.is_empty() {
                 // Only VSS itself was selected and it has now been enabled;
@@ -1093,6 +1390,7 @@ impl DiagnosticEngine {
                     .hint("VSS was the only selected repair; no restore point is needed after it")
                     .await;
             } else {
+                vss.requested = true;
                 let _ = event_tx.send(RepairEvent::VssStarted).await;
                 let vss_started = Instant::now();
                 let vss_outcome = tokio::select! {
@@ -1103,26 +1401,31 @@ impl DiagnosticEngine {
                         .create("WinMedic Auto-Restore Point (before repairs)") => Some(res),
                 };
                 let Some(vss_res) = vss_outcome else {
-                    let _ = event_tx
-                        .send(RepairEvent::RepairsCancelled {
-                            fixed_count,
-                            failed_count,
-                            remaining: pending.saturating_sub(processed),
-                        })
-                        .await;
+                    vss.elapsed = Some(vss_started.elapsed());
+                    push_unstarted_cancelled(&mut outcomes, issues, &order);
+                    let remaining = pending.saturating_sub(processed);
                     self.audit_logger.log(
                         "FIX",
                         "engine",
                         "Repair run",
                         "WARNING",
                         &format!(
-                            "Cancelled while creating restore point ({} still open).",
-                            pending.saturating_sub(processed)
+                            "Cancelled while creating restore point ({remaining} still open)."
                         ),
                     );
-                    return (fixed_count, failed_count);
+                    return RepairRunOutcome {
+                        dry_run: false,
+                        termination: RepairTermination::Cancelled { remaining },
+                        fixed_count,
+                        failed_count,
+                        vss,
+                        issues: outcomes,
+                    };
                 };
                 let vss_took = vss_started.elapsed();
+                vss.elapsed = Some(vss_took);
+                vss.success = Some(vss_res.success);
+                vss.message = Some(vss_res.message.clone());
                 run_trace
                     .time(format!("restore point took {:.2?}", vss_took))
                     .await;
@@ -1156,89 +1459,101 @@ impl DiagnosticEngine {
                         .hint("no repair runs without a new restore point unless the user says so")
                         .await;
                     let unstarted = order.len();
-                    let message = if fixed_count == 0 {
+                    let note = if fixed_count == 0 {
                         format!("Nothing was repaired: {}", vss_res.message)
                     } else {
                         format!("No further repairs were started: {}", vss_res.message)
                     };
                     for &idx in &order {
-                        issues[idx].fix_error = Some(message.clone());
+                        issues[idx].fix_error = Some(note.clone());
+                        outcomes.push(IssueRepairOutcome::from_issue(
+                            &issues[idx],
+                            IssueRepairDisposition::SkippedVssMissing {
+                                reason: note.clone(),
+                            },
+                            None,
+                        ));
                     }
                     self.audit_logger.log(
                         "FIX",
                         "engine",
                         "Repair run",
                         "WARNING",
-                        &format!("{message} {unstarted} selected repairs were not started."),
+                        &format!("{note} {unstarted} selected repairs were not started."),
                     );
-                    let _ = event_tx
-                        .send(RepairEvent::RestorePointMissing {
-                            message: vss_res.message,
-                        })
-                        .await;
-                    return (fixed_count, failed_count + unstarted);
+                    vss.missing_aborted = true;
+                    return RepairRunOutcome {
+                        dry_run: false,
+                        termination: RepairTermination::RestorePointMissing,
+                        fixed_count,
+                        failed_count: failed_count + unstarted,
+                        vss,
+                        issues: outcomes,
+                    };
                 }
             }
         }
 
-        for idx in order {
+        for (pos, &idx) in order.iter().enumerate() {
             if cancel.is_cancelled() {
-                let _ = event_tx
-                    .send(RepairEvent::RepairsCancelled {
-                        fixed_count,
-                        failed_count,
-                        remaining: pending.saturating_sub(processed),
-                    })
-                    .await;
+                push_unstarted_cancelled(&mut outcomes, issues, &order[pos..]);
+                let remaining = pending.saturating_sub(processed);
                 self.audit_logger.log(
                     "FIX",
                     "engine",
                     "Repair run",
                     "WARNING",
-                    &format!(
-                        "Cancelled after {} repairs ({} still open).",
-                        processed,
-                        pending.saturating_sub(processed)
-                    ),
+                    &format!("Cancelled after {processed} repairs ({remaining} still open)."),
                 );
-                return (fixed_count, failed_count);
+                return RepairRunOutcome {
+                    dry_run: options.dry_run,
+                    termination: RepairTermination::Cancelled { remaining },
+                    fixed_count,
+                    failed_count,
+                    vss,
+                    issues: outcomes,
+                };
             }
 
             processed += 1;
-            match self
+            let (step_outcome, issue_outcome) = self
                 .execute_single_repair(
                     &mut issues[idx],
                     processed,
                     pending,
                     options,
-                    &event_tx,
+                    event_tx,
                     &cancel,
                 )
-                .await
-            {
+                .await;
+            outcomes.push(issue_outcome);
+            match step_outcome {
                 SingleRepairOutcome::Fixed => fixed_count += 1,
                 SingleRepairOutcome::Failed(_) => failed_count += 1,
                 SingleRepairOutcome::Cancelled => {
-                    let _ = event_tx
-                        .send(RepairEvent::RepairsCancelled {
-                            fixed_count,
-                            failed_count,
+                    push_unstarted_cancelled(&mut outcomes, issues, &order[pos + 1..]);
+                    return RepairRunOutcome {
+                        dry_run: options.dry_run,
+                        termination: RepairTermination::Cancelled {
                             remaining: pending.saturating_sub(processed),
-                        })
-                        .await;
-                    return (fixed_count, failed_count);
+                        },
+                        fixed_count,
+                        failed_count,
+                        vss,
+                        issues: outcomes,
+                    };
                 }
             }
         }
 
-        let _ = event_tx
-            .send(RepairEvent::AllRepairsCompleted {
-                fixed_count,
-                failed_count,
-            })
-            .await;
-
-        (fixed_count, failed_count)
+        RepairRunOutcome {
+            dry_run: options.dry_run,
+            termination: RepairTermination::Completed,
+            fixed_count,
+            failed_count,
+            vss,
+            issues: outcomes,
+        }
     }
 
     async fn execute_single_repair(
@@ -1249,7 +1564,7 @@ impl DiagnosticEngine {
         options: RepairOptions,
         event_tx: &Sender<RepairEvent>,
         cancel: &CancellationToken,
-    ) -> SingleRepairOutcome {
+    ) -> (SingleRepairOutcome, IssueRepairOutcome) {
         let _ = event_tx
             .send(RepairEvent::FixStarted {
                 issue_id: issue.id.clone(),
@@ -1284,8 +1599,13 @@ impl DiagnosticEngine {
         }
 
         if options.dry_run {
-            self.simulate_fix(issue, event_tx).await;
-            return SingleRepairOutcome::Fixed;
+            let message = self.simulate_fix(issue, event_tx).await;
+            let outcome = IssueRepairOutcome::from_issue(
+                issue,
+                IssueRepairDisposition::Simulated { message },
+                None,
+            );
+            return (SingleRepairOutcome::Fixed, outcome);
         }
 
         let mod_opt = self.modules.iter().find(|m| m.id() == issue.module_id);
@@ -1301,7 +1621,14 @@ impl DiagnosticEngine {
                     result: err_result,
                 })
                 .await;
-            return SingleRepairOutcome::Failed(err_msg);
+            let outcome = IssueRepairOutcome::from_issue(
+                issue,
+                IssueRepairDisposition::Failed {
+                    error: err_msg.clone(),
+                },
+                Some(Duration::ZERO),
+            );
+            return (SingleRepairOutcome::Failed(err_msg), outcome);
         };
 
         let (prog_tx, mut prog_rx) = channel::<FixProgress>(50);
@@ -1377,7 +1704,10 @@ impl DiagnosticEngine {
             .await;
 
         let Some(result) = outcome else {
-            issue.fix_error = Some("Repair cancelled by the user.".to_string());
+            let reason = "Repair cancelled by the user.".to_string();
+            issue.is_fixed = false;
+            issue.is_reboot_pending = false;
+            issue.fix_error = Some(reason.clone());
             let _ = event_tx
                 .send(RepairEvent::FixCancelled {
                     issue_id: issue.id.clone(),
@@ -1388,26 +1718,60 @@ impl DiagnosticEngine {
                 &issue.module_id,
                 &issue.title,
                 "WARNING",
-                "Repair cancelled by the user.",
+                &reason,
                 fix_elapsed,
             );
-            return SingleRepairOutcome::Cancelled;
+            let issue_outcome = IssueRepairOutcome::from_issue(
+                issue,
+                IssueRepairDisposition::Cancelled {
+                    reason,
+                    was_started: true,
+                },
+                Some(fix_elapsed),
+            );
+            return (SingleRepairOutcome::Cancelled, issue_outcome);
         };
 
         issue.record_repair(&result);
         // A repair that found nothing to remove counts as done: nothing
         // failed, and the finding is settled.
-        let (status, details, outcome_kind) = match &result {
-            Ok(repaired) => ("SUCCESS", repaired.message(), SingleRepairOutcome::Fixed),
+        let (status, details, outcome_kind, disposition) = match &result {
+            Ok(Repaired::NothingToRemove(why)) => (
+                "SUCCESS",
+                Repaired::NothingToRemove(why.clone()).message(),
+                SingleRepairOutcome::Fixed,
+                IssueRepairDisposition::NothingToRemove {
+                    reason: why.clone(),
+                },
+            ),
+            Ok(Repaired::Changed(msg)) if issue.is_reboot_pending => (
+                "SUCCESS",
+                msg.clone(),
+                SingleRepairOutcome::Fixed,
+                IssueRepairDisposition::RebootPending {
+                    message: msg.clone(),
+                },
+            ),
+            Ok(Repaired::Changed(msg)) => (
+                "SUCCESS",
+                msg.clone(),
+                SingleRepairOutcome::Fixed,
+                IssueRepairDisposition::Fixed {
+                    message: msg.clone(),
+                },
+            ),
             Err(err) => {
                 trace.explain_failure(err).await;
                 (
                     "FAILED",
                     err.clone(),
                     SingleRepairOutcome::Failed(err.clone()),
+                    IssueRepairDisposition::Failed { error: err.clone() },
                 )
             }
         };
+
+        let issue_outcome = IssueRepairOutcome::from_issue(issue, disposition, Some(fix_elapsed));
 
         let _ = event_tx
             .send(RepairEvent::FixFinished {
@@ -1425,14 +1789,14 @@ impl DiagnosticEngine {
             fix_elapsed,
         );
 
-        outcome_kind
+        (outcome_kind, issue_outcome)
     }
 
     /// Report the planned steps for `issue` without touching the system.
     ///
     /// Deliberately leaves `is_fixed` untouched so a simulation never makes the
     /// health score look better than the machine actually is.
-    async fn simulate_fix(&self, issue: &Issue, event_tx: &Sender<RepairEvent>) {
+    async fn simulate_fix(&self, issue: &Issue, event_tx: &Sender<RepairEvent>) -> String {
         let emit = |line: String| async {
             let _ = event_tx
                 .send(RepairEvent::FixOutput {
@@ -1461,6 +1825,26 @@ impl DiagnosticEngine {
 
         self.audit_logger
             .log("DRYRUN", &issue.module_id, &issue.title, "INFO", &message);
+
+        message
+    }
+}
+
+fn push_unstarted_cancelled(
+    outcomes: &mut Vec<IssueRepairOutcome>,
+    issues: &[Issue],
+    remaining_indices: &[usize],
+) {
+    let reason = "Repair was not started because the run was cancelled.";
+    for &idx in remaining_indices {
+        outcomes.push(IssueRepairOutcome::from_issue(
+            &issues[idx],
+            IssueRepairDisposition::Cancelled {
+                reason: reason.to_string(),
+                was_started: false,
+            },
+            None,
+        ));
     }
 }
 
@@ -1604,12 +1988,12 @@ mod tests {
             dry_run: true,
             verbose_logging: false,
         };
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!(fixed, 2, "both issues should be simulated");
-        assert_eq!(failed, 0);
+        assert_eq!(outcome.fixed_count, 2, "both issues should be simulated");
+        assert_eq!(outcome.failed_count, 0);
         assert!(
             issues.iter().all(|i| !i.is_fixed),
             "a simulation must not mark anything as fixed"
@@ -1837,11 +2221,11 @@ mod tests {
         let mut issues = vec![panicking, answered_issue()];
         let (tx, mut rx) = channel::<RepairEvent>(100);
 
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (1, 1));
+        assert_eq!(outcome.counts(), (1, 1));
         assert!(
             issues[0].fix_error.as_deref().is_some_and(|e| {
                 e.starts_with("The repair stopped unexpectedly: ")
@@ -1904,11 +2288,15 @@ mod tests {
             ..LIVE
         };
 
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (0, 1), "the exit code counts it as failed");
+        assert_eq!(
+            outcome.counts(),
+            (0, 1),
+            "the exit code counts it as failed"
+        );
         let mut missing = None;
         while let Ok(event) = rx.try_recv() {
             match event {
@@ -2043,11 +2431,11 @@ mod tests {
             ..LIVE
         };
 
-        let counts = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!(counts, (0, 0));
+        assert_eq!(outcome.counts(), (0, 0));
         let mut completed = false;
         while let Ok(event) = rx.try_recv() {
             match event {
@@ -2070,11 +2458,11 @@ mod tests {
         let mut issues = vec![answered_issue()];
         let (tx, _rx) = channel(50);
 
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (1, 0));
+        assert_eq!(outcome.counts(), (1, 0));
     }
 
     fn answered_issue() -> Issue {
@@ -2112,11 +2500,11 @@ mod tests {
         let mut issues = vec![answered_issue()];
         let (tx, mut rx) = channel::<RepairEvent>(100);
 
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (0, 1));
+        assert_eq!(outcome.counts(), (0, 1));
         assert!(!issues[0].is_fixed);
         assert_eq!(issues[0].fix_error.as_deref(), Some(error));
 
@@ -2159,11 +2547,11 @@ mod tests {
         let mut issues = vec![issue];
         let (tx, _rx) = channel::<RepairEvent>(100);
 
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (1, 0));
+        assert_eq!(outcome.counts(), (1, 0));
         assert!(issues[0].is_reboot_pending);
         assert!(!issues[0].is_fixed);
         assert!(!issues[0].will_repair());
@@ -2233,11 +2621,11 @@ mod tests {
         }];
         let (tx, mut rx) = channel::<RepairEvent>(100);
 
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (1, 0));
+        assert_eq!(outcome.counts(), (1, 0));
         assert!(issues[0].is_fixed);
         assert!(!issues[0].is_reboot_pending);
         assert_eq!(issues[0].fix_error, None);
@@ -2279,9 +2667,9 @@ mod tests {
             dry_run: false,
             verbose_logging: false,
         };
-        let (fixed, failed) = engine.run_repairs(&mut issues, options, tx, cancel).await;
+        let outcome = engine.run_repairs(&mut issues, options, tx, cancel).await;
 
-        assert_eq!((fixed, failed), (0, 0));
+        assert_eq!(outcome.counts(), (0, 0));
         assert!(issues.iter().all(|i| !i.is_fixed));
 
         let mut cancelled_remaining = None;
@@ -2308,8 +2696,8 @@ mod tests {
             dry_run: false,
             verbose_logging: false,
         };
-        let (fixed, failed) = engine.run_repairs(&mut issues, options, tx, cancel).await;
-        assert_eq!((fixed, failed), (0, 0));
+        let outcome = engine.run_repairs(&mut issues, options, tx, cancel).await;
+        assert_eq!(outcome.counts(), (0, 0));
         let mut saw_vss = false;
         let mut cancelled_remaining = None;
         while let Ok(evt) = rx.try_recv() {
@@ -2332,8 +2720,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             trigger.cancel();
         });
-        let (fixed2, failed2) = engine.run_repairs(&mut issues, options, tx2, cancel2).await;
-        assert_eq!((fixed2, failed2), (0, 0));
+        let outcome2 = engine.run_repairs(&mut issues, options, tx2, cancel2).await;
+        assert_eq!(outcome2.counts(), (0, 0));
         let mut saw_vss2 = false;
         let mut cancelled_remaining2 = None;
         while let Ok(evt) = rx2.try_recv() {
@@ -2377,11 +2765,11 @@ mod tests {
             dry_run: false,
             verbose_logging: false,
         };
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (0, 1));
+        assert_eq!(outcome.counts(), (0, 1));
         assert_eq!(issues[0].fix_error.as_deref(), Some("Module not found"));
         let history = audit.get_history();
         assert_eq!(history.len(), 1);
@@ -2725,11 +3113,11 @@ mod tests {
         ];
 
         let (tx, _rx) = channel::<RepairEvent>(200);
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (11, 0));
+        assert_eq!(outcome.counts(), (11, 0));
         let executed = log.lock().unwrap().clone();
         assert_eq!(
             executed,
@@ -2854,11 +3242,11 @@ mod tests {
             create_vss: true,
             ..LIVE
         };
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (3, 0));
+        assert_eq!(outcome.counts(), (3, 0));
 
         // Verify event timeline: FixStarted(sys_vss_disabled) -> FixFinished -> VssStarted -> VssCompleted -> net_dns_failure -> sys_sfc_corrupt
         let mut timeline = Vec::new();
@@ -2909,11 +3297,11 @@ mod tests {
             create_vss: true,
             ..LIVE
         };
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (0, 2));
+        assert_eq!(outcome.counts(), (0, 2));
         assert_eq!(
             *log.lock().unwrap(),
             vec!["sys_vss_disabled"],
@@ -2955,11 +3343,11 @@ mod tests {
             create_vss: true,
             ..LIVE
         };
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (1, 1));
+        assert_eq!(outcome.counts(), (1, 1));
         assert_eq!(*log.lock().unwrap(), vec!["sys_vss_disabled"]);
         assert!(issues[1].is_fixed);
         assert!(!issues[0].is_fixed);
@@ -2993,11 +3381,11 @@ mod tests {
             create_vss: true,
             ..LIVE
         };
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (1, 0));
+        assert_eq!(outcome.counts(), (1, 0));
         assert!(issues[0].is_fixed);
         while let Ok(evt) = rx.try_recv() {
             assert!(
@@ -3031,11 +3419,11 @@ mod tests {
             create_vss: true,
             ..LIVE
         };
-        let (fixed, failed) = engine
+        let outcome = engine
             .run_repairs(&mut issues, options, tx, CancellationToken::new())
             .await;
 
-        assert_eq!((fixed, failed), (3, 0));
+        assert_eq!(outcome.counts(), (3, 0));
 
         let mut timeline = Vec::new();
         while let Ok(evt) = rx.try_recv() {
@@ -3120,7 +3508,7 @@ mod tests {
         .await
         .expect("run_repairs must not hang when log_tx is leaked");
 
-        assert_eq!(completed, (1, 0));
+        assert_eq!(completed.counts(), (1, 0));
         assert!(issues[0].is_fixed);
 
         let mut saw_output = false;
@@ -3434,5 +3822,298 @@ mod tests {
             "cancelled filtered scan should log module_id 'filtered': {:?}",
             cancel_logger.get_history()
         );
+    }
+
+    #[tokio::test]
+    async fn repair_run_outcome_preserves_dispositions_vss_and_apply_parity() {
+        // 1. Live completion with Fixed, RebootPending, NothingToRemove, and Failed.
+        let engine = DiagnosticEngine::with_modules(vec![
+            Arc::new(Answers(Ok("fixed ok"))),
+            Arc::new(FindsNothing),
+        ])
+        .with_restore_points(RestorePointService::created());
+
+        let mut reboot = answered_issue().with_requires_reboot(true);
+        reboot.id = "answers_reboot".into();
+        reboot.is_selected = true;
+        let mut ntr = answered_issue();
+        ntr.id = "finds_nothing_issue".into();
+        ntr.module_id = "finds_nothing".into();
+        let mut missing_mod = answered_issue();
+        missing_mod.id = "missing_mod_issue".into();
+        missing_mod.module_id = "absent".into();
+
+        let original = vec![answered_issue(), reboot, ntr, missing_mod];
+        let mut issues = original.clone();
+        let mut mirror = original.clone();
+
+        let (tx, _rx) = channel(64);
+        let outcome = engine
+            .run_repairs(
+                &mut issues,
+                RepairOptions {
+                    create_vss: true,
+                    ..LIVE
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(outcome.termination, RepairTermination::Completed);
+        assert_eq!(outcome.counts(), (3, 1));
+        assert_eq!(outcome.attempted_failed_count(), 1);
+        assert!(outcome.vss.requested && outcome.vss.success == Some(true));
+        assert!(!outcome.vss.missing_aborted && outcome.vss.elapsed.is_some());
+        assert!(matches!(
+            &outcome.issues[0].disposition,
+            IssueRepairDisposition::Fixed { .. }
+        ));
+        assert!(matches!(
+            &outcome.issues[1].disposition,
+            IssueRepairDisposition::RebootPending { .. }
+        ));
+        assert!(matches!(
+            &outcome.issues[2].disposition,
+            IssueRepairDisposition::NothingToRemove { .. }
+        ));
+        assert!(matches!(
+            &outcome.issues[3].disposition,
+            IssueRepairDisposition::Failed { .. }
+        ));
+
+        outcome.apply_to_issues(&mut mirror);
+        assert_eq!(mirror, issues);
+
+        // 2. RestorePointMissing leaves unstarted issues as they were: a repair that never
+        //    ran has not failed.
+        let vss_engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("fixed ok")))])
+            .with_restore_points(RestorePointService::declined());
+        let vss_original = vec![answered_issue()];
+        let mut vss_issues = vss_original.clone();
+        let mut vss_mirror = vss_original.clone();
+        let (tx, _rx) = channel(16);
+        let vss_outcome = vss_engine
+            .run_repairs(
+                &mut vss_issues,
+                RepairOptions {
+                    create_vss: true,
+                    ..LIVE
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(
+            vss_outcome.termination,
+            RepairTermination::RestorePointMissing
+        );
+        assert_eq!(vss_outcome.counts(), (0, 1));
+        assert_eq!(vss_outcome.attempted_failed_count(), 0);
+        assert!(vss_outcome.vss.requested && vss_outcome.vss.missing_aborted);
+        assert!(matches!(
+            &vss_outcome.issues[0].disposition,
+            IssueRepairDisposition::SkippedVssMissing { .. }
+        ));
+        vss_outcome.apply_to_issues(&mut vss_mirror);
+        assert_eq!(vss_mirror, vss_original);
+
+        // 3. Dry-run outcome leaves target issues untouched when applied.
+        let mut dry_issues = vss_original.clone();
+        let mut dry_mirror = vss_original.clone();
+        let (tx, _rx) = channel(16);
+        let dry_outcome = vss_engine
+            .run_repairs(
+                &mut dry_issues,
+                RepairOptions {
+                    dry_run: true,
+                    ..LIVE
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(dry_outcome.dry_run && dry_outcome.counts() == (1, 0));
+        assert!(matches!(
+            &dry_outcome.issues[0].disposition,
+            IssueRepairDisposition::Simulated { .. }
+        ));
+        dry_outcome.apply_to_issues(&mut dry_mirror);
+        assert_eq!(dry_mirror, vss_original);
+    }
+
+    #[tokio::test]
+    async fn post_repair_cleanup_seam_runs_on_completion_cancel_and_vss_abort_but_not_dry_run() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Default constructors are always inert.
+        assert!(!DiagnosticEngine::with_modules(Vec::new()).runs_post_repair_cleanup());
+        assert!(
+            !DiagnosticEngine::with_runner(
+                &AppConfig::default(),
+                Arc::new(crate::utils::cmd::MockCommandRunner::new()),
+            )
+            .runs_post_repair_cleanup()
+        );
+
+        struct BlockingModule {
+            started: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl DiagnosticModule for BlockingModule {
+            fn id(&self) -> &'static str {
+                "blocking"
+            }
+            fn name(&self) -> &'static str {
+                "Blocking"
+            }
+            fn description(&self) -> &'static str {
+                ""
+            }
+            fn icon(&self) -> &'static str {
+                ""
+            }
+            async fn scan(
+                &self,
+                _progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                Ok(Vec::new())
+            }
+            async fn fix(
+                &self,
+                _issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            async fn repair_cancellable(
+                &self,
+                _issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+                cancel: CancellationToken,
+            ) -> Option<Result<Repaired, String>> {
+                self.started.notify_one();
+                cancel.cancelled().await;
+                None
+            }
+        }
+
+        let make_cleanup = |counter: Arc<AtomicUsize>| {
+            PostRepairCleanup::custom(move || {
+                let counter = Arc::clone(&counter);
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+        };
+
+        // Table-driven coverage: (case, dry_run, create_vss, pre_cancel, expected_cleanup_calls, expected_term)
+        let cases = [
+            (
+                "live_completed",
+                false,
+                false,
+                false,
+                1usize,
+                RepairTermination::Completed,
+            ),
+            (
+                "dry_run_skips_cleanup",
+                true,
+                false,
+                false,
+                0,
+                RepairTermination::Completed,
+            ),
+            (
+                "live_pre_cancelled",
+                false,
+                false,
+                true,
+                1,
+                RepairTermination::Cancelled { remaining: 1 },
+            ),
+            (
+                "vss_missing_runs_cleanup",
+                false,
+                true,
+                false,
+                1,
+                RepairTermination::RestorePointMissing,
+            ),
+        ];
+
+        for (case, dry_run, create_vss, pre_cancel, expected_calls, expected_term) in cases {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("fixed")))])
+                .with_restore_points(RestorePointService::declined())
+                .with_post_repair_cleanup(make_cleanup(Arc::clone(&calls)));
+            assert!(engine.runs_post_repair_cleanup(), "{case}");
+
+            let mut issues = vec![answered_issue()];
+            let cancel = CancellationToken::new();
+            if pre_cancel {
+                cancel.cancel();
+            }
+            let (tx, _rx) = channel(16);
+            let outcome = engine
+                .run_repairs(
+                    &mut issues,
+                    RepairOptions {
+                        create_vss,
+                        dry_run,
+                        verbose_logging: false,
+                    },
+                    tx,
+                    cancel,
+                )
+                .await;
+
+            assert_eq!(outcome.termination, expected_term, "{case}");
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{case}");
+        }
+
+        // Mid-flight cancellation executes cleanup BEFORE returning outcome and emitting terminal event.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let engine = DiagnosticEngine::with_modules(vec![Arc::new(BlockingModule {
+            started: Arc::clone(&started),
+        })])
+        .with_post_repair_cleanup(make_cleanup(Arc::clone(&calls)));
+
+        let mut issue = answered_issue();
+        issue.module_id = "blocking".into();
+        let mut issues = vec![issue];
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let started_wait = Arc::clone(&started);
+        tokio::spawn(async move {
+            started_wait.notified().await;
+            cancel_trigger.cancel();
+        });
+
+        let (tx, mut rx) = channel(16);
+        let outcome = engine.run_repairs(&mut issues, LIVE, tx, cancel).await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outcome.termination,
+            RepairTermination::Cancelled { remaining: 0 }
+        );
+        assert!(matches!(
+            &outcome.issues[0].disposition,
+            IssueRepairDisposition::Cancelled {
+                was_started: true,
+                ..
+            }
+        ));
+        let mut saw_cancelled_evt = false;
+        while let Ok(evt) = rx.try_recv() {
+            if matches!(evt, RepairEvent::RepairsCancelled { .. }) {
+                saw_cancelled_evt = true;
+            }
+        }
+        assert!(saw_cancelled_evt);
     }
 }

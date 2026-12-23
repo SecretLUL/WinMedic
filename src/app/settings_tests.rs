@@ -122,23 +122,23 @@ fn enabling_usage_data_in_settings_always_opens_consent_modal() {
     app.select_setting(SettingId::ShareUsageData);
 
     app.toggle_current_setting();
-    assert!(app.usage.question && !app.config.share_usage_data);
+    assert!(app.usage_consent().is_some() && !app.config.share_usage_data);
     app.answer_usage_question(false);
 
     for increase in [true, false] {
         app.adjust_current_setting(increase);
-        assert!(app.usage.question && !app.config.share_usage_data);
+        assert!(app.usage_consent().is_some() && !app.config.share_usage_data);
         app.answer_usage_question(false);
     }
 
     app.open_setting_input();
-    assert!(app.usage.question);
+    assert!(app.usage_consent().is_some());
     app.answer_usage_question(true);
     assert!(app.config.share_usage_data);
 
     // Switching off needs no confirmation modal.
     app.toggle_current_setting();
-    assert!(!app.config.share_usage_data && !app.usage.question);
+    assert!(!app.config.share_usage_data && app.usage_consent().is_none());
 }
 
 #[test]
@@ -186,31 +186,24 @@ fn numeric_setting_input_bounds_and_validation() {
         } = case;
         app.select_setting(id);
         app.open_setting_input();
-        let input = app.overlays.setting_input.as_ref().expect("input modal");
+        let input = app.setting_input().expect("input modal");
         assert_eq!(input.setting_id, id);
         assert_eq!(input.buffer, initial_buf);
         assert_eq!((input.min_value, input.max_value), (min_val, max_val));
 
         for bad in invalid {
-            app.overlays.setting_input.as_mut().unwrap().buffer = (*bad).to_string();
+            app.set_setting_input_buffer(*bad);
             assert!(!app.submit_setting_input(), "{id:?} must reject {bad:?}");
-            assert!(
-                app.overlays
-                    .setting_input
-                    .as_ref()
-                    .unwrap()
-                    .error_msg
-                    .is_some()
-            );
+            assert!(app.setting_input().unwrap().error_msg.is_some());
         }
         app.cancel_setting_input();
-        assert!(app.overlays.setting_input.is_none());
+        assert!(app.setting_input().is_none());
 
         for good in valid {
             app.open_setting_input();
-            app.overlays.setting_input.as_mut().unwrap().buffer = (*good).to_string();
+            app.set_setting_input_buffer(*good);
             assert!(app.submit_setting_input(), "{id:?} must accept {good:?}");
-            assert!(app.overlays.setting_input.is_none());
+            assert!(app.setting_input().is_none());
         }
     }
 
@@ -227,32 +220,29 @@ fn numeric_setting_input_bounds_and_validation() {
 #[tokio::test]
 async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases() {
     use crate::app::ManualUpdateStatus;
+    use crate::app::host::RecordingHost;
     use crate::utils::updater::{UpdateCheckOutcome, UpdateInfo};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    static SAW_PRERELEASE_FLAG: AtomicBool = AtomicBool::new(false);
+    let host = RecordingHost::shared();
+    host.set_update_check_handler(|include_prereleases| {
+        if include_prereleases {
+            UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
+                current_version: "1.1.0".into(),
+                latest_version: "v1.2.0-pre.1".into(),
+                release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0-pre.1"
+                    .into(),
+                release_name: None,
+                release_body: None,
+                download: None,
+            })
+        } else {
+            UpdateCheckOutcome::UpToDate
+        }
+    });
 
-    let mut app = App::new();
+    let mut app = App::with_host(host.clone());
     app.config.check_for_updates = false;
     app.config.check_for_prereleases = true;
-    app.system_actions.check_for_update = |include_prereleases| {
-        SAW_PRERELEASE_FLAG.store(include_prereleases, Ordering::SeqCst);
-        Box::pin(async move {
-            if include_prereleases {
-                UpdateCheckOutcome::UpdateAvailable(UpdateInfo {
-                    current_version: "1.1.0".into(),
-                    latest_version: "v1.2.0-pre.1".into(),
-                    release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0-pre.1"
-                        .into(),
-                    release_name: None,
-                    release_body: None,
-                    download: None,
-                })
-            } else {
-                UpdateCheckOutcome::UpToDate
-            }
-        })
-    };
 
     app.check_for_updates_now();
     assert_eq!(app.update.manual_status, ManualUpdateStatus::Checking);
@@ -264,7 +254,7 @@ async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    assert!(SAW_PRERELEASE_FLAG.load(Ordering::SeqCst));
+    assert_eq!(host.update_check_calls(), vec![true]);
     assert_eq!(
         app.update.manual_status,
         ManualUpdateStatus::UpdateAvailable
@@ -288,12 +278,12 @@ async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    assert!(!SAW_PRERELEASE_FLAG.load(Ordering::SeqCst));
+    assert_eq!(host.update_check_calls(), vec![true, false]);
     assert_eq!(app.update.manual_status, ManualUpdateStatus::UpToDate);
     assert!(app.available_update.is_none());
 
     // Network/parse failure surfaces Failed status cleanly.
-    app.system_actions.check_for_update = |_| Box::pin(async { UpdateCheckOutcome::Failed });
+    host.set_update_check_handler(|_| UpdateCheckOutcome::Failed);
     app.check_for_updates_now();
     for _ in 0..50 {
         app.process_background_events();

@@ -25,10 +25,11 @@ slint::include_modules!();
 
 pub use motion::{resolve_dark_mode, system_prefers_dark};
 
-use crate::app::App;
+use crate::app::{App, RealDesktopHost};
 use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Poll interval while a scan, repair, restore, restore-point lookup, or update runs.
@@ -122,6 +123,7 @@ impl WinMedicRuntime {
 
         let restored = self.was_minimized && !minimized;
         self.was_minimized = minimized;
+        let appearance = self.appearance.sample(self.app.config.theme);
 
         // Skip 40 ms progress repaints only while iconic AND actively polling.
         // Idle ticks and the tick where a scan/repair/restore/update finishes still sync to
@@ -130,11 +132,22 @@ impl WinMedicRuntime {
         let skip_sync = minimized && self.is_polling_active();
         if !skip_sync || restored {
             let WinMedicRuntime { app, ui, .. } = self;
-            bridge::sync_to_window(window, app, ui);
+            bridge::sync_to_window(window, app, &appearance, ui);
         } else {
             self.ui.sync_pending = true;
         }
-        self.sync_platform_state(window);
+        self.sync_platform_state_with(window, appearance);
+    }
+
+    /// Project read-only [`App`] state and throttled [`motion::AppearanceState`]
+    /// into `window`, then synchronize native platform state.
+    pub(crate) fn sync_all(&mut self, window: &MainWindow) {
+        let appearance = self.appearance.sample(self.app.config.theme);
+        {
+            let WinMedicRuntime { app, ui, .. } = self;
+            bridge::sync_to_window(window, app, &appearance, ui);
+        }
+        self.sync_platform_state_with(window, appearance);
     }
 
     /// Stop and release the polling timer on shutdown so `WinMedicRuntime`
@@ -184,7 +197,7 @@ impl WinMedicRuntime {
     /// Persist the Advanced-Mode window geometry to `window_geometry.json` at
     /// most once per session, and only when disk persistence is enabled.
     pub fn persist_geometry_once(&mut self, window: &MainWindow) {
-        if self.geometry_saved || !self.app.system_actions.persist_config {
+        if self.geometry_saved || !self.app.host.persistence_enabled() {
             return;
         }
         self.geometry_saved = true;
@@ -192,8 +205,10 @@ impl WinMedicRuntime {
         if let Some(geom) = self
             .window_lock
             .geometry_to_persist(self.app.config.advanced_mode, current)
+            && geom.is_valid()
+            && let Ok(json) = serde_json::to_string_pretty(&geom)
         {
-            let _ = geom.save();
+            let _ = self.app.host.save_window_geometry(json.as_bytes());
         }
     }
 
@@ -204,9 +219,17 @@ impl WinMedicRuntime {
     /// Called automatically on startup and every timer tick, and can also be
     /// called immediately after `bridge::sync_to_window` from UI callbacks.
     pub fn sync_platform_state(&mut self, window: &MainWindow) {
+        let appearance = self.appearance.sample(self.app.config.theme);
+        self.sync_platform_state_with(window, appearance);
+    }
+
+    fn sync_platform_state_with(
+        &mut self,
+        window: &MainWindow,
+        appearance: motion::AppearanceState,
+    ) {
         self.attach_native_window(window);
 
-        let appearance = self.appearance.sample(self.app.config.theme);
         let theme = window.global::<Theme>();
         if theme.get_dark_mode() != appearance.dark_mode {
             theme.set_dark_mode(appearance.dark_mode);
@@ -251,10 +274,9 @@ pub fn run_native() -> Result<(), slint::PlatformError> {
 
     let main_window = MainWindow::new()?;
 
-    let mut app = App::from_disk();
-    // Only the live desktop front end enables real system actions and OS clipboard.
-    app.enable_real_system_actions();
-    modals::enable_real_clipboard();
+    // Only the live desktop front end constructs `RealDesktopHost`, injected
+    // once at `App` creation (single engine & backup initialization).
+    let mut app = App::from_disk(Arc::new(RealDesktopHost::new()));
     app.clean_up_legacy_registrations();
     app.start_update_check();
     app.start_crash_check();
@@ -269,8 +291,10 @@ pub fn run_native() -> Result<(), slint::PlatformError> {
     bridge::bind_callbacks(&main_window, Rc::clone(&runtime));
     {
         let mut rt = runtime.borrow_mut();
+        let theme = rt.app.config.theme;
+        let appearance = rt.appearance.sample(theme);
         let WinMedicRuntime { app, ui, .. } = &mut *rt;
-        bridge::sync_to_window(&main_window, app, ui);
+        bridge::sync_to_window(&main_window, app, &appearance, ui);
     }
 
     // Intercept window close while a mutating operation runs; persist window
@@ -283,9 +307,7 @@ pub fn run_native() -> Result<(), slint::PlatformError> {
             let response = rt.handle_close_request();
             if let Some(win) = weak.upgrade() {
                 if response == CloseRequestResponse::KeepWindowShown {
-                    let WinMedicRuntime { app, ui, .. } = &mut *rt;
-                    bridge::sync_to_window(&win, app, ui);
-                    rt.sync_platform_state(&win);
+                    rt.sync_all(&win);
                 } else {
                     rt.persist_geometry_once(&win);
                 }

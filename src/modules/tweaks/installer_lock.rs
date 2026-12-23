@@ -12,11 +12,9 @@
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
-use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::CommandRunner;
-use crate::utils::registry;
+use crate::utils::registry::{self, BackupSpec, RegView, SafeRegistry};
 use serde::Deserialize;
-use std::path::Path;
 use std::time::Duration;
 
 pub const INSTALLER_INPROGRESS_KEY: &str =
@@ -106,9 +104,13 @@ pub fn parse_msiexec_processes_json(stdout: &str) -> Result<MsiexecProcessState,
 }
 
 async fn query_inprogress_key(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
 ) -> Result<Option<Vec<registry::RegKeyValues>>, String> {
-    match registry::query(runner, INSTALLER_INPROGRESS_KEY, false).await? {
+    match reg
+        .query_key(INSTALLER_INPROGRESS_KEY, RegView::Default, false)
+        .await
+        .map_err(|e| e.to_string())?
+    {
         Some(keys) if !keys.is_empty() => Ok(Some(keys)),
         _ => Ok(None),
     }
@@ -183,10 +185,11 @@ pub(crate) fn handles_issue(issue_id: &str) -> bool {
 /// process is active.
 pub(crate) async fn scan(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
     not_checked: &Unchecked,
 ) -> Vec<Issue> {
-    let keys = match query_inprogress_key(runner).await {
+    let keys = match query_inprogress_key(reg).await {
         Ok(Some(keys)) => keys,
         Ok(None) => return Vec::new(),
         Err(_) => {
@@ -210,10 +213,10 @@ pub(crate) async fn scan(
 /// `config.auto_backup_registry` is enabled, and reading back to verify removal.
 pub(crate) async fn fix(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
 ) -> Result<String, String> {
-    if query_inprogress_key(runner).await?.is_none() {
+    if query_inprogress_key(reg).await?.is_none() {
         return Ok(
             "The Windows Installer InProgress lock key is already gone - nothing to change."
                 .to_string(),
@@ -232,41 +235,17 @@ pub(crate) async fn fix(
         ));
     }
 
-    if config.auto_backup_registry {
-        RegBackupManager::with_dir(backup_dir.to_path_buf())
-            .export_key_with(
-                runner,
-                INSTALLER_INPROGRESS_KEY,
-                "Before removing stuck Windows Installer InProgress lock key",
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Aborted: the registry backup of '{INSTALLER_INPROGRESS_KEY}' failed ({e}). Nothing was changed."
-                )
-            })?;
-    }
-
-    let out = runner
-        .run(
-            "reg.exe",
-            &["delete", INSTALLER_INPROGRESS_KEY, "/f"],
-            Duration::from_secs(10),
-        )
-        .await?;
-    if !out.success {
-        return Err(format!(
-            "Could not delete {INSTALLER_INPROGRESS_KEY} (exit code {:?}): {}",
-            out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        ));
-    }
-
-    if query_inprogress_key(runner).await?.is_some() {
-        return Err(format!(
-            "{INSTALLER_INPROGRESS_KEY} was deleted but is still present - something recreated it or blocked deletion."
-        ));
-    }
+    reg.delete_key_verified(
+        INSTALLER_INPROGRESS_KEY,
+        RegView::Default,
+        Some(BackupSpec::key(
+            INSTALLER_INPROGRESS_KEY,
+            RegView::Default,
+            "Before removing stuck Windows Installer InProgress lock key",
+        )),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(format!(
         "Removed the stuck Windows Installer InProgress lock key.{}",
@@ -281,10 +260,26 @@ pub(crate) async fn fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety::reg_backup::RegBackupManager;
     use crate::safety::reg_backup::test_support::utf16;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner, powershell_parse_errors};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn reg_for(
+        mock: &MockCommandRunner,
+        cfg: &ModuleConfig,
+        backup_dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
+            .with_auto_backup(cfg.auto_backup_registry);
+        if let Some(dir) = backup_dir {
+            reg = reg.with_backup_dir(dir.to_path_buf());
+        }
+        reg
+    }
 
     /// Real Windows 11 Pro `MSIEXEC_PROCESS_SCRIPT` raw UTF-8 pipe bytes (0 running msiexec.exe).
     const POWERSHELL_MSIEXEC_IDLE_REAL: &[u8] =
@@ -362,8 +357,9 @@ mod tests {
                 "ERROR: The system was unable to find the specified registry key.",
             ),
         );
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &unchecked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
         assert!(issues.is_empty());
         assert!(unchecked.notes().is_empty());
         // Should not even invoke PowerShell when no lock key exists.
@@ -378,8 +374,9 @@ mod tests {
             "Win32_Process",
             CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
         );
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &unchecked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
         assert!(unchecked.notes().is_empty());
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
@@ -402,8 +399,9 @@ mod tests {
             "Win32_Process",
             CmdOutput::ok(r#"{"ok":true,"count":1,"pids":5120}"#),
         );
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &unchecked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
         assert!(issues.is_empty());
         assert!(unchecked.notes().is_empty());
     }
@@ -417,8 +415,9 @@ mod tests {
             "Win32_Process",
             CmdOutput::ok(r#"{"ok":false,"error":"Access denied"}"#),
         );
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &unchecked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
         assert!(issues.is_empty());
         assert_eq!(unchecked.notes(), vec![INSTALLER_LOCK_NOT_CHECKED]);
 
@@ -428,8 +427,9 @@ mod tests {
             "Installer\\InProgress",
             CmdOutput::with_output(1, "", "ERROR: Access is denied."),
         );
+        let cfg2 = ModuleConfig::default();
         let unchecked2 = Unchecked::default();
-        let issues2 = scan(&mock2, &ModuleConfig::default(), &unchecked2).await;
+        let issues2 = scan(&mock2, &reg_for(&mock2, &cfg2, None), &cfg2, &unchecked2).await;
         assert!(issues2.is_empty());
         assert_eq!(unchecked2.notes(), vec![INSTALLER_LOCK_NOT_CHECKED]);
     }
@@ -464,7 +464,9 @@ mod tests {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        let msg = fix(&mock, &cfg, &backup_dir).await.unwrap();
+        let msg = fix(&mock, &reg_for(&mock, &cfg, Some(&backup_dir)), &cfg)
+            .await
+            .unwrap();
         assert!(msg.contains("Removed"), "{msg}");
         assert!(msg.contains("backup"), "{msg}");
 
@@ -483,7 +485,8 @@ mod tests {
             CmdOutput::ok(r#"{"ok":true,"count":2,"pids":[111,222]}"#),
         );
 
-        let err = fix(&mock, &ModuleConfig::default(), dir.path())
+        let cfg = ModuleConfig::default();
+        let err = fix(&mock, &reg_for(&mock, &cfg, Some(dir.path())), &cfg)
             .await
             .unwrap_err();
         assert!(err.contains("msiexec.exe is currently running"), "{err}");
@@ -504,13 +507,14 @@ mod tests {
             CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
         );
         mock.add_response("reg.exe export", CmdOutput::failed(1, "export denied"));
+        let cfg = ModuleConfig {
+            auto_backup_registry: true,
+            ..ModuleConfig::default()
+        };
         let err = fix(
             &mock,
-            &ModuleConfig {
-                auto_backup_registry: true,
-                ..ModuleConfig::default()
-            },
-            &dir.path().join("backups"),
+            &reg_for(&mock, &cfg, Some(&dir.path().join("backups"))),
+            &cfg,
         )
         .await
         .unwrap_err();
@@ -525,16 +529,13 @@ mod tests {
             CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
         );
         mock2.add_response("reg.exe delete", CmdOutput::ok(""));
-        let err2 = fix(
-            &mock2,
-            &ModuleConfig {
-                auto_backup_registry: false,
-                ..ModuleConfig::default()
-            },
-            dir.path(),
-        )
-        .await
-        .unwrap_err();
+        let cfg2 = ModuleConfig {
+            auto_backup_registry: false,
+            ..ModuleConfig::default()
+        };
+        let err2 = fix(&mock2, &reg_for(&mock2, &cfg2, Some(dir.path())), &cfg2)
+            .await
+            .unwrap_err();
         assert!(err2.contains("still present"), "{err2}");
     }
 }

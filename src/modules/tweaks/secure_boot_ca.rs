@@ -20,7 +20,7 @@ use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
 use crate::modules::Unchecked;
 use crate::utils::cmd::CommandRunner;
 use crate::utils::event_xml::{self, EventRecord};
-use crate::utils::registry::{self, RegKeyValues};
+use crate::utils::registry::{self, RegKeyValues, RegView, SafeRegistry};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -105,10 +105,20 @@ pub fn parse_firmware_powershell_json(stdout: &str) -> Result<FirmwareType, Stri
 /// Detect UEFI vs. Legacy BIOS using registry values first (`PEFirmwareType`,
 /// `Control\SecureBoot\State\UEFISecureBootEnabled`) and `Confirm-SecureBootUEFI`
 /// as a fallback.
-pub async fn detect_firmware_type(runner: &dyn CommandRunner) -> Result<FirmwareType, String> {
-    let pe_type = registry::query_value(runner, CONTROL_KEY, "PEFirmwareType").await;
-    let sb_state =
-        registry::query_value(runner, SECURE_BOOT_STATE_KEY, "UEFISecureBootEnabled").await;
+pub async fn detect_firmware_type(
+    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
+) -> Result<FirmwareType, String> {
+    let pe_type = reg
+        .read_value(CONTROL_KEY, "PEFirmwareType", RegView::Default)
+        .await;
+    let sb_state = reg
+        .read_value(
+            SECURE_BOOT_STATE_KEY,
+            "UEFISecureBootEnabled",
+            RegView::Default,
+        )
+        .await;
 
     let secure_boot_enabled = sb_state
         .as_ref()
@@ -537,8 +547,12 @@ pub fn build_rollover_issue(finding: &RolloverFinding) -> Issue {
 }
 
 /// Scan UEFI Secure Boot 2026 CA rollover status and `TPM-WMI` events.
-pub(crate) async fn scan(runner: &dyn CommandRunner, not_checked: &Unchecked) -> Vec<Issue> {
-    let firmware = match detect_firmware_type(runner).await {
+pub(crate) async fn scan(
+    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
+    not_checked: &Unchecked,
+) -> Vec<Issue> {
+    let firmware = match detect_firmware_type(runner, reg).await {
         Ok(FirmwareType::LegacyBios) => return Vec::new(),
         Ok(uefi @ FirmwareType::Uefi { .. }) => uefi,
         Err(_) => {
@@ -547,7 +561,9 @@ pub(crate) async fn scan(runner: &dyn CommandRunner, not_checked: &Unchecked) ->
         }
     };
 
-    let servicing_res = registry::query(runner, SECURE_BOOT_SERVICING_KEY, false).await;
+    let servicing_res = reg
+        .query_key(SECURE_BOOT_SERVICING_KEY, RegView::Default, false)
+        .await;
     let servicing = match &servicing_res {
         Ok(Some(keys)) => parse_servicing_registry(keys),
         Ok(None) => SecureBootServicingState::default(),
@@ -596,6 +612,11 @@ mod tests {
     use super::*;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
+    use std::sync::Arc;
+
+    fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
+        SafeRegistry::via_runner(Arc::new(mock.clone()))
+    }
 
     // Real Windows 11 captures (see tests/fixtures/README.md).
     const REAL_SECUREBOOT_STATE: &[u8] =
@@ -652,7 +673,7 @@ mod tests {
         mock.add_response("wevtutil.exe", CmdOutput::ok(tpm_xml));
 
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
         assert!(issues.is_empty(), "{issues:?}");
         assert!(not_checked.notes().is_empty(), "{:?}", not_checked.notes());
     }
@@ -685,7 +706,7 @@ mod tests {
         );
 
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
         assert!(issues.is_empty());
         assert!(not_checked.notes().is_empty());
         assert!(
@@ -702,7 +723,7 @@ mod tests {
             CmdOutput::ok(r#"{"ok":true,"firmware":"BIOS","secure_boot":false}"#),
         );
         let not_checked_ps = Unchecked::default();
-        let issues_ps = scan(&mock_ps, &not_checked_ps).await;
+        let issues_ps = scan(&mock_ps, &reg_for(&mock_ps), &not_checked_ps).await;
         assert!(issues_ps.is_empty());
         assert!(not_checked_ps.notes().is_empty());
     }
@@ -716,7 +737,7 @@ mod tests {
             CmdOutput::ok(r#"{"ok":false,"error":"Access denied"}"#),
         );
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
         assert!(issues.is_empty());
         assert_eq!(not_checked.notes(), vec![SECURE_BOOT_CA_NOT_CHECKED]);
     }
@@ -755,7 +776,7 @@ mod tests {
         );
 
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
         assert!(not_checked.notes().is_empty());
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
@@ -879,7 +900,7 @@ mod tests {
         mock.add_response("wevtutil.exe", CmdOutput::failed(5, "Access is denied."));
 
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
         assert!(issues.is_empty());
         assert_eq!(not_checked.notes(), vec![SECURE_BOOT_EVENTS_NOT_CHECKED]);
     }

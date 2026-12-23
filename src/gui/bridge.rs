@@ -1,13 +1,13 @@
 //! State synchronization and callback wiring between [`crate::app::App`] and
 //! Slint's [`crate::gui::MainWindow`].
 
-use crate::app::{App, Key, SafetyFocus, TAB_HOME, TAB_SETTINGS, handle_key};
+use crate::app::{ActiveModalKind, App, Key, SafetyFocus, TAB_HOME, TAB_SETTINGS, handle_key};
 use crate::config::{SettingId, ThemePreference};
 use crate::engine::issue::Severity;
 use crate::gui::{
-    ArchivedRow, AuditRow, BackupRow, BannerState, FindingItem, LogLine, MainWindow,
-    ModuleCheckItem, NotCheckedGroup, SettingRow, ShortcutRow, Theme, WinMedicRuntime, keys,
-    modals, motion, resolve_dark_mode, views,
+    ArchivedRow, AuditRow, BackupRow, BannerState, EasyState, FindingItem, FindingsState,
+    HomeState, LogLine, MainWindow, ModalState, ModuleCheckItem, NotCheckedGroup, SettingRow,
+    SettingsState, ShortcutRow, Theme, WinMedicRuntime, keys, modals, motion, views,
 };
 use crate::utils::fs_stats::format_bytes;
 use crate::utils::updater::UpdateInfo;
@@ -71,8 +71,13 @@ impl fmt::Debug for UiModels {
     }
 }
 
-/// Update `model` in-place so only changed rows notify Slint's `Repeater`.
-pub(crate) fn sync_vec_model<T: PartialEq + Clone + 'static>(model: &VecModel<T>, next: &[T]) {
+/// Update `model` in-place so only changed rows notify Slint's `Repeater`,
+/// returning a [`ModelRc`] backed by the same persistent model without
+/// allocating throwaway `VecModel`s on every tick.
+pub(crate) fn sync_vec_model<T: PartialEq + Clone + 'static>(
+    model: &Rc<VecModel<T>>,
+    next: &[T],
+) -> ModelRc<T> {
     let old_len = model.row_count();
     let new_len = next.len();
     let common = old_len.min(new_len);
@@ -90,15 +95,7 @@ pub(crate) fn sync_vec_model<T: PartialEq + Clone + 'static>(model: &VecModel<T>
             model.remove(i);
         }
     }
-}
-
-fn sync_model_rc<T: PartialEq + Clone + 'static>(
-    persistent: &Rc<VecModel<T>>,
-    fresh: &ModelRc<T>,
-) -> ModelRc<T> {
-    let next: Vec<T> = fresh.iter().collect();
-    sync_vec_model(persistent, &next);
-    ModelRc::from(Rc::clone(persistent))
+    ModelRc::from(Rc::clone(model))
 }
 
 /// Which log the Advanced log drawer shows; UI-only ephemeral state.
@@ -117,42 +114,208 @@ pub struct UiState {
     pub crash_minimized: bool,
     pub log_open: bool,
     pub log_kind: Option<LogKind>,
-    pub focus_search_tick: i32,
-    pub prev_tab: Option<usize>,
-    pub prev_advanced: Option<bool>,
-    pub prev_easy_stage: Option<i32>,
-    pub prev_home_stage: Option<i32>,
-    pub prev_show_checks: Option<bool>,
-    pub prev_settings_page: Option<i32>,
-    pub prev_modal: i32,
-    // Conditional/repeater widget state tracked to recover root keyboard focus
-    // whenever a focused `if`-gated or Repeater control disappears.
-    pub prev_log_open: Option<bool>,
-    pub prev_has_search_query: Option<bool>,
-    pub prev_has_active_filters: Option<bool>,
-    pub prev_findings_count: Option<usize>,
-    pub prev_selected_finding: Option<(usize, i32, i32)>,
-    pub prev_detail_has_selection: Option<bool>,
-    pub prev_home_has_open: Option<bool>,
-    pub prev_easy_dry_run: Option<bool>,
-    pub prev_easy_can_repair: Option<bool>,
-    pub prev_easy_show_copy_for_ai: Option<bool>,
-    pub prev_archived_count: Option<usize>,
-    pub prev_show_crash: Option<bool>,
-    pub prev_show_restart: Option<bool>,
-    pub prev_show_not_checked: Option<bool>,
-    pub prev_not_checked_has_button: Option<bool>,
-    pub prev_show_update: Option<bool>,
-    pub prev_update_has_button: Option<bool>,
-    pub prev_is_busy: Option<bool>,
-    pub prev_report_in_status: Option<bool>,
-    pub prev_restore_points_loading: Option<bool>,
-    pub prev_update_check_in_progress: Option<bool>,
+    /// True once `sync_to_window` has projected at least one frame to `MainWindow`.
+    pub has_synced: bool,
     /// True when a minimized poll tick skipped `sync_to_window`; cleared on the
     /// next `sync_to_window`. While set, index-bearing UI callbacks refuse to
     /// mutate `App` using stale view-model indices and instead resync first.
     pub sync_pending: bool,
     pub models: UiModels,
+}
+
+/// Ephemeral before/after snapshot of focus-relevant Slint window properties,
+/// derived directly from `MainWindow` + `UiModels` on each sync so [`UiState`]
+/// keeps zero shadow `prev_*` diff fields.
+struct FocusSnapshot {
+    active_tab: i32,
+    advanced_mode: bool,
+    active_modal: i32,
+    easy_stage: i32,
+    home_stage: i32,
+    show_checks: bool,
+    settings_page: i32,
+    log_open: bool,
+    has_search_query: bool,
+    has_active_filters: bool,
+    findings_count: usize,
+    selected_finding: Option<(usize, i32, i32)>,
+    detail_has_selection: bool,
+    home_has_open: bool,
+    easy_dry_run: bool,
+    easy_can_repair: bool,
+    easy_show_copy_for_ai: bool,
+    archived_count: usize,
+    show_crash: bool,
+    show_restart: bool,
+    show_not_checked: bool,
+    not_checked_has_button: bool,
+    show_update: bool,
+    update_has_button: bool,
+    is_busy: bool,
+    report_in_status: bool,
+    restore_points_loading: bool,
+    update_check_in_progress: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusAction {
+    None,
+    FocusModal,
+    FocusRootClearText,
+    FocusRoot,
+}
+
+fn highlighted_finding(model: &VecModel<FindingItem>) -> Option<(usize, i32, i32)> {
+    model
+        .iter()
+        .enumerate()
+        .find(|(_, item)| item.highlighted)
+        .map(|(pos, item)| (pos, item.issue_index, item.row_mode))
+}
+
+impl FocusSnapshot {
+    #[allow(clippy::too_many_arguments)]
+    fn capture(
+        active_tab: i32,
+        advanced_mode: bool,
+        is_busy: bool,
+        report_in_status: bool,
+        banners: &BannerState,
+        easy: &EasyState,
+        home: &HomeState,
+        findings: &FindingsState,
+        settings: &SettingsState,
+        modals: &ModalState,
+        models: &UiModels,
+    ) -> Self {
+        let show_not_checked = banners.show_not_checked && !banners.not_checked_minimized;
+        Self {
+            active_tab,
+            advanced_mode,
+            active_modal: modals.active_modal,
+            easy_stage: easy.stage,
+            home_stage: home.stage,
+            show_checks: home.show_checks,
+            settings_page: settings.active_page,
+            log_open: home.log_open,
+            has_search_query: !findings.search_query.is_empty(),
+            has_active_filters: findings.has_active_filters,
+            findings_count: models.findings_items.row_count(),
+            selected_finding: highlighted_finding(&models.findings_items),
+            detail_has_selection: findings.detail.has_selection,
+            home_has_open: home.open_count > 0,
+            easy_dry_run: easy.dry_run,
+            easy_can_repair: easy.can_repair,
+            easy_show_copy_for_ai: easy.show_copy_for_ai,
+            archived_count: models.archived.row_count(),
+            show_crash: banners.show_crash && !banners.crash_minimized,
+            show_restart: banners.show_restart && !banners.restart_minimized,
+            show_not_checked,
+            not_checked_has_button: show_not_checked && !banners.not_checked_single,
+            show_update: banners.show_update,
+            update_has_button: banners.show_update && !banners.is_updating,
+            is_busy,
+            report_in_status,
+            restore_points_loading: settings.restore_points_loading,
+            update_check_in_progress: settings.update_check_in_progress,
+        }
+    }
+}
+
+/// Decide whether Slint keyboard focus must be recovered after a state transition
+/// that opened/closed a modal or tore down a focused view/conditional control.
+fn decide_focus_action(
+    prev: Option<&FocusSnapshot>,
+    next: &FocusSnapshot,
+    settings_rail_focused: bool,
+    text_input_focused: bool,
+) -> FocusAction {
+    let Some(prev) = prev else {
+        return if next.active_modal != modals::MODAL_NONE {
+            FocusAction::FocusModal
+        } else {
+            FocusAction::FocusRootClearText
+        };
+    };
+
+    if prev.active_modal != next.active_modal {
+        return if next.active_modal == modals::MODAL_NONE {
+            FocusAction::FocusRootClearText
+        } else {
+            FocusAction::FocusModal
+        };
+    }
+
+    if next.active_modal != modals::MODAL_NONE {
+        return FocusAction::None;
+    }
+
+    let on_home = next.active_tab == TAB_HOME as i32;
+    let on_settings = next.active_tab == TAB_SETTINGS as i32;
+    let tab_changed = prev.active_tab != next.active_tab;
+    let mode_changed = prev.advanced_mode != next.advanced_mode;
+    let easy_stage_changed = !next.advanced_mode && on_home && prev.easy_stage != next.easy_stage;
+    let home_stage_changed = next.advanced_mode && on_home && prev.home_stage != next.home_stage;
+    let show_checks_changed = next.advanced_mode && on_home && prev.show_checks != next.show_checks;
+    let settings_page_changed = on_settings && prev.settings_page != next.settings_page;
+    // The page rail outlives the page it switches.
+    let focus_left_with_page = settings_page_changed && !settings_rail_focused;
+
+    if tab_changed
+        || mode_changed
+        || easy_stage_changed
+        || home_stage_changed
+        || show_checks_changed
+        || focus_left_with_page
+    {
+        return FocusAction::FocusRootClearText;
+    }
+
+    let log_closed = prev.log_open && !next.log_open;
+    let search_clear_hidden = prev.has_search_query && !next.has_search_query;
+    let filter_clear_hidden = prev.has_active_filters && !next.has_active_filters;
+    let findings_shrank = next.findings_count < prev.findings_count;
+    let findings_emptiness_changed = (prev.findings_count == 0) != (next.findings_count == 0);
+    let selected_finding_changed =
+        prev.selected_finding.is_some() && prev.selected_finding != next.selected_finding;
+    let detail_selection_lost = prev.detail_has_selection && !next.detail_has_selection;
+    let home_repair_hidden = prev.home_has_open && !next.home_has_open;
+    let easy_dry_run_hidden = !next.advanced_mode && prev.easy_dry_run && !next.easy_dry_run;
+    let easy_cta_changed = !next.advanced_mode
+        && (prev.easy_can_repair != next.easy_can_repair
+            || prev.easy_show_copy_for_ai != next.easy_show_copy_for_ai);
+    let archived_shrank = next.archived_count < prev.archived_count;
+    let report_link_hidden = prev.report_in_status && !next.report_in_status;
+    let banner_control_hidden = (prev.show_crash && !next.show_crash)
+        || (prev.show_restart && !next.show_restart)
+        || (prev.show_not_checked && !next.show_not_checked)
+        || (prev.not_checked_has_button && !next.not_checked_has_button)
+        || (prev.show_update && !next.show_update)
+        || (prev.update_has_button && !next.update_has_button);
+    let control_disabled = (!prev.is_busy && next.is_busy)
+        || (!prev.restore_points_loading && next.restore_points_loading)
+        || (!prev.update_check_in_progress && next.update_check_in_progress);
+
+    let conditional_control_removed = log_closed
+        || search_clear_hidden
+        || filter_clear_hidden
+        || findings_shrank
+        || findings_emptiness_changed
+        || selected_finding_changed
+        || detail_selection_lost
+        || home_repair_hidden
+        || easy_dry_run_hidden
+        || easy_cta_changed
+        || archived_shrank
+        || report_link_hidden
+        || banner_control_hidden
+        || control_disabled;
+
+    if conditional_control_removed && !text_input_focused {
+        FocusAction::FocusRoot
+    } else {
+        FocusAction::None
+    }
 }
 
 impl UiState {
@@ -173,7 +336,7 @@ pub(crate) fn app_contains_cjk(app: &App) -> bool {
         .status_message
         .as_deref()
         .is_some_and(motion::contains_cjk_ideographs)
-        || motion::contains_cjk_ideographs(&app.search_query)
+        || motion::contains_cjk_ideographs(app.search_query())
     {
         return true;
     }
@@ -274,8 +437,16 @@ pub(crate) fn effective_status_message(app: &App) -> String {
     "Ready".to_string()
 }
 
-/// Push all relevant [`App`] and [`UiState`] fields into Slint's [`MainWindow`].
-pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
+/// Read-only projection of [`App`] and throttled [`motion::AppearanceState`]
+/// into Slint's [`MainWindow`] and persistent [`UiModels`].
+///
+/// Never mutates [`App`] and never polls Win32 theme/motion settings directly.
+pub fn sync_to_window(
+    window: &MainWindow,
+    app: &App,
+    appearance: &motion::AppearanceState,
+    ui: &mut UiState,
+) {
     ui.sync_pending = false;
     if app.scan.is_scanning {
         ui.not_checked_expanded = false;
@@ -287,13 +458,32 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     if app.overlays.crash_offer.is_none() {
         ui.crash_minimized = false;
     }
-    if app.overlays.focus_search {
-        ui.focus_search_tick = ui.focus_search_tick.wrapping_add(1);
-        app.overlays.focus_search = false;
-    }
 
-    let dark = resolve_dark_mode(app.config.theme);
-    let reduced = motion::reduced_motion();
+    // Snapshot previous window + model state BEFORE mutating persistent models.
+    let prev_banners = window.get_banners();
+    let prev_easy = window.get_easy();
+    let prev_home = window.get_home();
+    let prev_findings = window.get_findings();
+    let prev_settings = window.get_settings();
+    let prev_modals = window.get_modals();
+    let prev_focus = ui.has_synced.then(|| {
+        FocusSnapshot::capture(
+            window.get_active_tab(),
+            window.get_advanced_mode(),
+            window.get_is_busy(),
+            window.get_report_in_status(),
+            &prev_banners,
+            &prev_easy,
+            &prev_home,
+            &prev_findings,
+            &prev_settings,
+            &prev_modals,
+            &ui.models,
+        )
+    });
+
+    let dark = appearance.dark_mode;
+    let reduced = appearance.motion.is_reduced();
     let (ui_font, mono_font) = effective_ui_fonts(app);
     let modal_open = app.dialog_open();
     let theme = window.global::<Theme>();
@@ -313,88 +503,37 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
         theme.set_modal_open(modal_open);
     }
 
-    let mut banners_state = build_banners(app, ui);
-    banners_state.not_checked_groups = sync_model_rc(
-        &ui.models.not_checked_groups,
-        &banners_state.not_checked_groups,
-    );
-
-    let mut easy_state = views::easy::build_state(app);
-    easy_state.forecast_lines =
-        sync_model_rc(&ui.models.forecast_lines, &easy_state.forecast_lines);
-
+    let banners_state = build_banners(app, ui);
+    let easy_state = views::easy::build_state(app, &ui.models);
     let log_kind = ui.effective_log_kind(app);
-    let mut home_state = views::home::build_state(app, ui.log_open, log_kind);
-    home_state.failed_notices =
-        sync_model_rc(&ui.models.failed_notices, &home_state.failed_notices);
-    home_state.checks = sync_model_rc(&ui.models.checks, &home_state.checks);
-    home_state.log_lines = sync_model_rc(&ui.models.log_lines, &home_state.log_lines);
-
-    let mut findings_state = views::findings::build_state(app, ui.focus_search_tick);
-    findings_state.module_filter_labels = sync_model_rc(
-        &ui.models.module_filter_labels,
-        &findings_state.module_filter_labels,
-    );
-    findings_state.items = sync_model_rc(&ui.models.findings_items, &findings_state.items);
-    findings_state.detail.fix_steps =
-        sync_model_rc(&ui.models.fix_steps, &findings_state.detail.fix_steps);
-    findings_state.detail.fix_warnings =
-        sync_model_rc(&ui.models.fix_warnings, &findings_state.detail.fix_warnings);
-    findings_state.detail.fix_notes =
-        sync_model_rc(&ui.models.fix_notes, &findings_state.detail.fix_notes);
-
-    let mut settings_state = views::settings::build_state(app);
-    settings_state.settings = sync_model_rc(&ui.models.settings, &settings_state.settings);
-    settings_state.backups = sync_model_rc(&ui.models.backups, &settings_state.backups);
-    settings_state.restore_points =
-        sync_model_rc(&ui.models.restore_points, &settings_state.restore_points);
-    settings_state.archived = sync_model_rc(&ui.models.archived, &settings_state.archived);
-    settings_state.audit_entries =
-        sync_model_rc(&ui.models.audit_entries, &settings_state.audit_entries);
-
-    let mut modal_state = modals::build_state(app);
-    modal_state.help_shortcuts =
-        sync_model_rc(&ui.models.help_shortcuts, &modal_state.help_shortcuts);
-
-    let active_modal = modal_state.active_modal;
-    let easy_stage = easy_state.stage;
-    let easy_dry_run = easy_state.dry_run;
-    let easy_can_repair = easy_state.can_repair;
-    let easy_show_copy_for_ai = easy_state.show_copy_for_ai;
-    let home_stage = home_state.stage;
-    let show_checks = home_state.show_checks;
-    let home_log_open = home_state.log_open;
-    let home_has_open = home_state.open_count > 0;
-    let settings_page = settings_state.active_page;
-    let restore_points_loading = settings_state.restore_points_loading;
-    let archived_count = ui.models.archived.row_count();
-    let has_search_query = !findings_state.search_query.is_empty();
-    let has_active_filters = findings_state.has_active_filters;
-    let findings_count = ui.models.findings_items.row_count();
-    let selected_finding = ui
-        .models
-        .findings_items
-        .iter()
-        .enumerate()
-        .find(|(_, item)| item.highlighted)
-        .map(|(pos, item)| (pos, item.issue_index, item.row_mode));
-    let detail_has_selection = findings_state.detail.has_selection;
-    let show_crash = banners_state.show_crash && !banners_state.crash_minimized;
-    let show_restart = banners_state.show_restart && !banners_state.restart_minimized;
-    let show_not_checked = banners_state.show_not_checked && !banners_state.not_checked_minimized;
-    let not_checked_has_button = show_not_checked && !banners_state.not_checked_single;
-    let show_update = banners_state.show_update;
-    let update_has_button = show_update && !banners_state.is_updating;
-    let update_check_in_progress = settings_state.update_check_in_progress;
+    let home_state = views::home::build_state(app, ui.log_open, log_kind, &ui.models);
+    let findings_state = views::findings::build_state(app, &ui.models);
+    let settings_state = views::settings::build_state(app, &ui.models);
+    let modal_state = modals::build_state(app, &ui.models);
 
     let active_tab = app.active_tab as i32;
+    let is_busy = app.is_busy();
+    let report_in_status = app.report_in_status().is_some();
+    let next_focus = FocusSnapshot::capture(
+        active_tab,
+        app.config.advanced_mode,
+        is_busy,
+        report_in_status,
+        &banners_state,
+        &easy_state,
+        &home_state,
+        &findings_state,
+        &settings_state,
+        &modal_state,
+        &ui.models,
+    );
+
     if window.get_active_tab() != active_tab {
         window.set_active_tab(active_tab);
     }
     if window.get_advanced_mode() != app.config.advanced_mode {
         window.set_advanced_mode(app.config.advanced_mode);
     }
-    let is_busy = app.is_busy();
     if window.get_is_busy() != is_busy {
         window.set_is_busy(is_busy);
     }
@@ -402,7 +541,6 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
     if window.get_status_message() != status_message {
         window.set_status_message(status_message);
     }
-    let report_in_status = app.report_in_status().is_some();
     if window.get_report_in_status() != report_in_status {
         window.set_report_in_status(report_in_status);
     }
@@ -411,154 +549,45 @@ pub fn sync_to_window(window: &MainWindow, app: &mut App, ui: &mut UiState) {
         window.set_version_text(version_text);
     }
 
-    if window.get_banners() != banners_state {
+    let first_sync = !ui.has_synced;
+    if first_sync || prev_banners != banners_state {
         window.set_banners(banners_state);
     }
-    if window.get_easy() != easy_state {
+    if first_sync || prev_easy != easy_state {
         window.set_easy(easy_state);
     }
-    if window.get_home() != home_state {
+    if first_sync || prev_home != home_state {
         window.set_home(home_state);
     }
-    if window.get_findings() != findings_state {
+    if first_sync || prev_findings != findings_state {
         window.set_findings(findings_state);
     }
-    if window.get_settings() != settings_state {
+    if first_sync || prev_settings != settings_state {
         window.set_settings(settings_state);
     }
-    if window.get_modals() != modal_state {
+    if first_sync || prev_modals != modal_state {
         window.set_modals(modal_state);
     }
+    ui.has_synced = true;
 
-    // Recover keyboard focus whenever a modal opens/closes or a view/stage/
-    // conditional-control transition tears down a previously focused widget.
-    let modal_changed = ui.prev_modal != active_modal;
-    let tab_changed = ui.prev_tab != Some(app.active_tab);
-    let mode_changed = ui.prev_advanced != Some(app.config.advanced_mode);
-    let easy_stage_changed = !app.config.advanced_mode
-        && app.active_tab == TAB_HOME
-        && ui.prev_easy_stage != Some(easy_stage);
-    let home_stage_changed = app.config.advanced_mode
-        && app.active_tab == TAB_HOME
-        && ui.prev_home_stage != Some(home_stage);
-    let show_checks_changed = app.config.advanced_mode
-        && app.active_tab == TAB_HOME
-        && ui.prev_show_checks != Some(show_checks);
-    let settings_page_changed =
-        app.active_tab == TAB_SETTINGS && ui.prev_settings_page != Some(settings_page);
-    // The page rail outlives the page it switches.
-    let focus_left_with_page = settings_page_changed && !window.get_settings_rail_focused();
-
-    let log_closed = ui.prev_log_open == Some(true) && !home_log_open;
-    let search_clear_hidden = ui.prev_has_search_query == Some(true) && !has_search_query;
-    let filter_clear_hidden = ui.prev_has_active_filters == Some(true) && !has_active_filters;
-    let findings_shrank = ui
-        .prev_findings_count
-        .is_some_and(|prev| findings_count < prev);
-    let findings_emptiness_changed = ui
-        .prev_findings_count
-        .is_some_and(|prev| (prev == 0) != (findings_count == 0));
-    let selected_finding_changed =
-        ui.prev_selected_finding.is_some() && ui.prev_selected_finding != selected_finding;
-    let detail_selection_lost = ui.prev_detail_has_selection == Some(true) && !detail_has_selection;
-    let home_repair_hidden = ui.prev_home_has_open == Some(true) && !home_has_open;
-    let easy_dry_run_hidden =
-        !app.config.advanced_mode && ui.prev_easy_dry_run == Some(true) && !easy_dry_run;
-    let easy_cta_changed = !app.config.advanced_mode
-        && (ui
-            .prev_easy_can_repair
-            .is_some_and(|prev| prev != easy_can_repair)
-            || ui
-                .prev_easy_show_copy_for_ai
-                .is_some_and(|prev| prev != easy_show_copy_for_ai));
-    let archived_shrank = ui
-        .prev_archived_count
-        .is_some_and(|prev| archived_count < prev);
-    let report_link_hidden = ui.prev_report_in_status == Some(true) && !report_in_status;
-    let banner_control_hidden = (ui.prev_show_crash == Some(true) && !show_crash)
-        || (ui.prev_show_restart == Some(true) && !show_restart)
-        || (ui.prev_show_not_checked == Some(true) && !show_not_checked)
-        || (ui.prev_not_checked_has_button == Some(true) && !not_checked_has_button)
-        || (ui.prev_show_update == Some(true) && !show_update)
-        || (ui.prev_update_has_button == Some(true) && !update_has_button);
-    let control_disabled = (ui.prev_is_busy == Some(false) && is_busy)
-        || (ui.prev_restore_points_loading == Some(false) && restore_points_loading)
-        || (ui.prev_update_check_in_progress == Some(false) && update_check_in_progress);
-
-    let conditional_control_removed = log_closed
-        || search_clear_hidden
-        || filter_clear_hidden
-        || findings_shrank
-        || findings_emptiness_changed
-        || selected_finding_changed
-        || detail_selection_lost
-        || home_repair_hidden
-        || easy_dry_run_hidden
-        || easy_cta_changed
-        || archived_shrank
-        || report_link_hidden
-        || banner_control_hidden
-        || control_disabled;
-
-    ui.prev_modal = active_modal;
-    ui.prev_tab = Some(app.active_tab);
-    ui.prev_advanced = Some(app.config.advanced_mode);
-    ui.prev_easy_stage = Some(easy_stage);
-    ui.prev_home_stage = Some(home_stage);
-    ui.prev_show_checks = Some(show_checks);
-    ui.prev_settings_page = Some(settings_page);
-    ui.prev_log_open = Some(home_log_open);
-    ui.prev_has_search_query = Some(has_search_query);
-    ui.prev_has_active_filters = Some(has_active_filters);
-    ui.prev_findings_count = Some(findings_count);
-    ui.prev_selected_finding = selected_finding;
-    ui.prev_detail_has_selection = Some(detail_has_selection);
-    ui.prev_home_has_open = Some(home_has_open);
-    ui.prev_easy_dry_run = Some(easy_dry_run);
-    ui.prev_easy_can_repair = Some(easy_can_repair);
-    ui.prev_easy_show_copy_for_ai = Some(easy_show_copy_for_ai);
-    ui.prev_archived_count = Some(archived_count);
-    ui.prev_show_crash = Some(show_crash);
-    ui.prev_show_restart = Some(show_restart);
-    ui.prev_show_not_checked = Some(show_not_checked);
-    ui.prev_not_checked_has_button = Some(not_checked_has_button);
-    ui.prev_show_update = Some(show_update);
-    ui.prev_update_has_button = Some(update_has_button);
-    ui.prev_is_busy = Some(is_busy);
-    ui.prev_report_in_status = Some(report_in_status);
-    ui.prev_restore_points_loading = Some(restore_points_loading);
-    ui.prev_update_check_in_progress = Some(update_check_in_progress);
-
-    if modal_changed {
-        if active_modal == modals::MODAL_NONE {
-            window.set_text_input_focused(false);
-            window.invoke_focus_root();
-        } else {
+    match decide_focus_action(
+        prev_focus.as_ref(),
+        &next_focus,
+        window.get_settings_rail_focused(),
+        window.get_text_input_focused(),
+    ) {
+        FocusAction::None => {}
+        FocusAction::FocusModal => {
             window.set_text_input_focused(false);
             window.invoke_focus_modal();
         }
-    } else if active_modal == modals::MODAL_NONE {
-        if tab_changed
-            || mode_changed
-            || easy_stage_changed
-            || home_stage_changed
-            || show_checks_changed
-            || focus_left_with_page
-        {
+        FocusAction::FocusRootClearText => {
             window.set_text_input_focused(false);
             window.invoke_focus_root();
-        } else if conditional_control_removed && !window.get_text_input_focused() {
+        }
+        FocusAction::FocusRoot => {
             window.invoke_focus_root();
         }
-    }
-}
-
-/// Opens folders for real only in the live window.
-fn folder_opener(app: &App) -> &'static dyn views::settings::FolderOpener {
-    if app.system_actions.persist_config {
-        &views::settings::SystemFolderOpener
-    } else {
-        &views::settings::InertFolderOpener
     }
 }
 
@@ -572,9 +601,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
                 let mut $rt = rt.borrow_mut();
                 if let Some($win) = weak.upgrade() {
                     $body
-                    let WinMedicRuntime { app, ui, .. } = &mut *$rt;
-                    sync_to_window(&$win, app, ui);
-                    $rt.sync_platform_state(&$win);
+                    $rt.sync_all(&$win);
                 }
             });
         }};
@@ -585,9 +612,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
                 let mut $rt = rt.borrow_mut();
                 if let Some($win) = weak.upgrade() {
                     $body
-                    let WinMedicRuntime { app, ui, .. } = &mut *$rt;
-                    sync_to_window(&$win, app, ui);
-                    $rt.sync_platform_state(&$win);
+                    $rt.sync_all(&$win);
                 }
             });
         }};
@@ -649,9 +674,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             } else {
                 handle_key(&mut rt.app, key);
             }
-            let WinMedicRuntime { app, ui, .. } = &mut *rt;
-            sync_to_window(&win, app, ui);
-            rt.sync_platform_state(&win);
+            rt.sync_all(&win);
             slint::private_unstable_api::re_exports::EventResult::Accept
         });
     }
@@ -669,14 +692,13 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.export_report_with_notice();
     });
     on_bg!(on_open_report_folder, |rt, _win| {
-        let opener = folder_opener(&rt.app);
-        views::settings::open_report_folder_with(&mut rt.app, opener);
+        views::settings::open_report_folder(&mut rt.app);
     });
     on_bg!(on_copy_for_ai, |rt, _win| {
         let _ = rt.app.copy_for_ai();
     });
     on_bg!(on_open_help, |rt, _win| {
-        rt.app.overlays.show_help = true;
+        rt.app.open_help();
     });
     on_bg!(on_restart_now, |rt, _win| {
         rt.app.show_reboot_notice();
@@ -742,8 +764,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
 
     // Findings
     on_bg!(on_search_changed, |rt, _win, query| {
-        rt.app.search_query = query.to_string();
-        rt.app.clamp_filtered_selection();
+        rt.app.set_search_query(query.as_str());
     });
     on_bg!(on_toggle_severity_filter, |rt, _win, sev| {
         let severity = match sev {
@@ -754,13 +775,10 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.toggle_severity_filter(severity);
     });
     on_bg!(on_select_module_filter, |rt, _win, idx| {
-        if !rt.ui.sync_pending {
-            rt.app.module_filter = usize::try_from(idx)
-                .ok()
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|i| rt.app.module_statuses.get(i))
-                .map(|(id, ..)| id.clone());
-            rt.app.clamp_filtered_selection();
+        if !rt.ui.sync_pending
+            && let Ok(i) = usize::try_from(idx)
+        {
+            rt.app.select_module_filter_index(i);
         }
     });
     on_bg!(on_clear_filters, |rt, _win| {
@@ -776,22 +794,14 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         if !rt.ui.sync_pending
             && let Ok(position) = usize::try_from(pos)
         {
-            rt.app.selected_filtered_index = position;
-            rt.app.clamp_filtered_selection();
+            rt.app.select_filtered_row(position);
         }
     });
     on_bg!(on_toggle_issue, |rt, _win, pos, issue_index| {
         if !rt.ui.sync_pending
-            && !rt.app.selection_locked()
             && let (Ok(position), Ok(idx)) = (usize::try_from(pos), usize::try_from(issue_index))
-            && let Some(issue) = rt.app.issues.get_mut(idx)
-            && !issue.is_fixed
-            && !issue.advice_only
-            && !issue.is_reboot_pending
         {
-            issue.is_selected = !issue.is_selected;
-            rt.app.selected_filtered_index = position;
-            rt.app.save_scan_state();
+            rt.app.toggle_issue(position, idx);
         }
     });
     on_bg!(on_archive_issue, |rt, _win, issue_index| {
@@ -837,7 +847,10 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.check_for_updates_now();
     });
     on!(on_open_usage_preview, |rt, _win| {
-        if rt.app.dialog_open() && !rt.app.usage.question {
+        if !matches!(
+            rt.app.active_modal_kind(),
+            None | Some(ActiveModalKind::UsageConsent)
+        ) {
             return;
         }
         rt.app.open_usage_preview();
@@ -865,8 +878,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.request_remove();
     });
     on_bg!(on_open_log_folder, |rt, _win| {
-        let opener = folder_opener(&rt.app);
-        views::settings::open_log_folder_with(&mut rt.app, opener);
+        views::settings::open_log_folder(&mut rt.app);
     });
 
     // Modals
@@ -878,7 +890,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     });
     on!(on_crash_send, |rt, _win| {
         if let Some(text) = rt.app.send_crash_report() {
-            modals::copy_to_clipboard(&text);
+            let _ = rt.app.host.copy_to_clipboard(&text);
         }
     });
     on!(on_crash_save, |rt, _win| {
@@ -888,15 +900,9 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.close_crash_report();
     });
     on!(on_crash_copy, |rt, _win| {
-        if let Some(preview) = rt.app.overlays.crash_report.as_ref().map(|r| r.preview()) {
-            let writer: &dyn modals::ClipboardWriter = if modals::real_clipboard_enabled() {
-                &modals::SystemClipboard
-            } else {
-                &modals::InertClipboard
-            };
+        if let Some(preview) = rt.app.crash_report().map(|r| r.preview()) {
             modals::copy_to_clipboard_for_app(
                 &mut rt.app,
-                writer,
                 &preview,
                 "Crash report copied to clipboard.",
             );
@@ -906,15 +912,9 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.close_usage_preview();
     });
     on!(on_usage_preview_copy, |rt, _win| {
-        if let Some(text) = rt.app.usage.preview.clone() {
-            let writer: &dyn modals::ClipboardWriter = if modals::real_clipboard_enabled() {
-                &modals::SystemClipboard
-            } else {
-                &modals::InertClipboard
-            };
+        if let Some(text) = rt.app.usage_preview().map(str::to_owned) {
             modals::copy_to_clipboard_for_app(
                 &mut rt.app,
-                writer,
                 &text,
                 "Usage report JSON copied to clipboard.",
             );
@@ -930,10 +930,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.confirm_usage_question();
     });
     on!(on_setting_input_changed, |rt, _win, value| {
-        if let Some(input) = rt.app.overlays.setting_input.as_mut() {
-            input.buffer = value.to_string();
-            input.error_msg = None;
-        }
+        rt.app.set_setting_input_buffer(value.as_str());
     });
     on!(on_setting_input_submit, |rt, _win| {
         rt.app.submit_setting_input();
@@ -942,7 +939,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         rt.app.cancel_setting_input();
     });
     on!(on_help_close, |rt, _win| {
-        rt.app.overlays.show_help = false;
+        rt.app.close_help();
     });
 }
 
@@ -1097,7 +1094,7 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
         not_checked_summary: not_checked_summary.into(),
         not_checked_single,
         not_checked_expanded: ui.not_checked_expanded,
-        not_checked_groups: ModelRc::from(Rc::new(VecModel::from(not_checked_groups))),
+        not_checked_groups: sync_vec_model(&ui.models.not_checked_groups, &not_checked_groups),
         show_update,
         update_quote: SharedString::from(update_quote_str),
         update_version: update_version_str.into(),

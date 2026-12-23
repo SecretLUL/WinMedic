@@ -9,22 +9,24 @@ use crate::config::{AppConfig, ConfigStatus, SettingId};
 use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::reporter::DiagnosticReporter;
-use crate::engine::runner::{DiagnosticEngine, RepairEvent, ScanEvent};
+use crate::engine::runner::{DiagnosticEngine, RepairEvent, RepairRunOutcome, ScanEvent};
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshotStore};
 use crate::modules::clock_restart::RESTART_OVERDUE;
 use crate::modules::windows_updates::REBOOT_PENDING;
 use crate::modules::{ModuleStatus, NotChecked};
 use crate::safety::audit::{AuditEntry, AuditLogger};
-use crate::safety::reg_backup::{BackupRecord, RegBackupManager};
+use crate::safety::reg_backup::BackupRecord;
 use crate::utils::updater::{UpdateCheckOutcome, UpdateInfo};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::split as split_archived;
-use super::confirm::{ConfirmRequest, SystemActions};
+use super::confirm::ConfirmRequest;
+use super::host::{DesktopHost, InertDesktopHost};
 
 /// One module's dashboard row: id, name, icon and status.
 type ModuleStatusRow = (String, String, String, ModuleStatus);
@@ -148,7 +150,6 @@ pub(super) struct BeforeScan {
     pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
     pub module_progress_list: Vec<ModuleScanProgress>,
     pub not_checked: Vec<NotChecked>,
-    pub health_score: u8,
     pub last_diff: Option<ScanDiff>,
     pub last_repair: Option<(usize, usize)>,
     pub last_simulation: Option<usize>,
@@ -179,11 +180,10 @@ pub struct ScanSession {
     /// What the running scan took off the screen, for a scan that is
     /// cancelled; see [`BeforeScan`].
     pub(super) before_scan: Option<BeforeScan>,
-    pub health_score: u8,
     /// Delta between the previous completed scan snapshot and the latest scan.
     pub last_diff: Option<ScanDiff>,
-    /// Inert-by-default persistence seam for `last_scan_snapshot.json`; wired
-    /// to [`ScanSnapshotStore::real`] only in [`App::enable_real_system_actions`].
+    /// Inert-by-default persistence seam for `last_scan_snapshot.json`;
+    /// provided by [`DesktopHost::snapshot_store`] at `App` construction.
     pub snapshot_store: ScanSnapshotStore,
     pub event_rx: Option<Receiver<ScanEvent>>,
 }
@@ -212,10 +212,6 @@ pub struct RepairSession {
         std::collections::BTreeMap<String, crate::utils::usage_data::CheckRepairCounts>,
     /// When the current repair run started, for its total duration.
     pub(super) started_at: Option<Instant>,
-    /// When the current issue's repair started (not reset on sub-steps).
-    pub(super) fix_started_at: Option<Instant>,
-    /// When the pre-repair restore point step started.
-    pub(super) vss_started_at: Option<Instant>,
     /// How many seconds the pre-repair restore point took, when it ran.
     pub(super) vss_seconds: Option<u64>,
     /// True when the repair run stopped because Windows created no restore point.
@@ -229,6 +225,9 @@ pub struct RepairSession {
     /// Built-in fix kind of a repair cancelled mid-flight, if any.
     pub(super) cancelled_fix: Option<&'static str>,
     pub event_rx: Option<Receiver<RepairEvent>>,
+    /// Authoritative structured outcome delivered once `DiagnosticEngine::run_repairs`
+    /// finishes (after post-repair cleanup).
+    pub(super) outcome_rx: Option<oneshot::Receiver<RepairRunOutcome>>,
 }
 
 /// Safety surface state: audit log, registry backups, restore points, rollback.
@@ -276,10 +275,24 @@ pub struct UpdateState {
     pub manual_status: ManualUpdateStatus,
 }
 
-/// Anonymous usage reporting opt-in, first-start modal state, preview, and session identifier.
-pub struct UsageState {
-    /// The compact first-start / usage-consent modal on screen ([`super::usage`]).
-    pub question: bool,
+/// A confirmation dialog paired with its body lines precomputed on open so
+/// read-only GUI projection never runs Win32/FS queries or rebuilds text per frame.
+#[derive(Debug, Clone)]
+pub struct ConfirmModal {
+    pub request: ConfirmRequest,
+    pub body: Vec<String>,
+}
+
+impl ConfirmModal {
+    pub fn new(request: ConfirmRequest) -> Self {
+        let body = request.body();
+        Self { request, body }
+    }
+}
+
+/// State of the first-start / usage-consent modal while open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageConsentState {
     /// `true` when opened on a first start (shows both automatic update checks
     /// and usage data); `false` when opened later from Settings > General
     /// (shows usage data only).
@@ -291,11 +304,98 @@ pub struct UsageState {
     /// first start and `true` when the user switched the setting on;
     /// `config.share_usage_data` changes only once they click `Continue`.
     pub consent_checked: bool,
+}
+
+/// The single highest-precedence modal currently active on screen.
+///
+/// Precedence is owned exclusively by [`ModalStack::active`]:
+/// `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`.
+#[derive(Debug)]
+pub enum ActiveModal<'a> {
+    Confirm(&'a ConfirmModal),
+    CrashReport(&'a crate::utils::crash_report::Report),
+    UsagePreview(&'a str),
+    UsageConsent(&'a UsageConsentState),
+    SettingInput(&'a SettingInput),
+    Help,
+}
+
+impl ActiveModal<'_> {
+    pub const fn kind(&self) -> ActiveModalKind {
+        match self {
+            Self::Confirm(_) => ActiveModalKind::Confirm,
+            Self::CrashReport(_) => ActiveModalKind::CrashReport,
+            Self::UsagePreview(_) => ActiveModalKind::UsagePreview,
+            Self::UsageConsent(_) => ActiveModalKind::UsageConsent,
+            Self::SettingInput(_) => ActiveModalKind::SettingInput,
+            Self::Help => ActiveModalKind::Help,
+        }
+    }
+}
+
+/// Copy tag identifying the active modal kind for input dispatch and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModalKind {
+    Confirm,
+    CrashReport,
+    UsagePreview,
+    UsageConsent,
+    SettingInput,
+    Help,
+}
+
+/// Single owner of all modal slots and precedence inside [`App`].
+///
+/// Underlying modals (such as `UsageConsent` beneath `UsagePreview`, or `Help`
+/// beneath `Confirm`) remain preserved until dismissed, while [`Self::active`]
+/// resolves the single highest-precedence modal on screen.
+#[derive(Default)]
+pub(super) struct ModalStack {
+    pub(super) confirm: Option<ConfirmModal>,
+    /// Confirmation request that arrived while another confirmation modal was
+    /// already open (e.g. `RestorePointMissing` arriving during
+    /// `UpdateAvailable`); promoted once the active confirmation closes.
+    pub(super) deferred_confirm: Option<ConfirmRequest>,
+    pub(super) crash_report: Option<crate::utils::crash_report::Report>,
+    pub(super) usage_preview: Option<String>,
+    pub(super) usage_consent: Option<UsageConsentState>,
+    pub(super) setting_input: Option<SettingInput>,
+    pub(super) help: bool,
+}
+
+impl ModalStack {
+    pub(super) fn active(&self) -> Option<ActiveModal<'_>> {
+        if let Some(confirm) = self.confirm.as_ref() {
+            Some(ActiveModal::Confirm(confirm))
+        } else if let Some(report) = self.crash_report.as_ref() {
+            Some(ActiveModal::CrashReport(report))
+        } else if let Some(preview) = self.usage_preview.as_deref() {
+            Some(ActiveModal::UsagePreview(preview))
+        } else if let Some(consent) = self.usage_consent.as_ref() {
+            Some(ActiveModal::UsageConsent(consent))
+        } else if let Some(input) = self.setting_input.as_ref() {
+            Some(ActiveModal::SettingInput(input))
+        } else if self.help {
+            Some(ActiveModal::Help)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn active_kind(&self) -> Option<ActiveModalKind> {
+        self.active().map(|modal| modal.kind())
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.active().is_some()
+    }
+}
+
+/// Anonymous usage reporting receiver, last sent payload, and session identifier.
+pub struct UsageState {
     /// Where usage reports go. `None` in a build without a receiver, which
     /// neither asks nor offers the setting nor sends.
     pub receiver: Option<crate::utils::usage_data::Receiver>,
-    /// "Show what is sent", on screen: the report as text.
-    pub preview: Option<String>,
     /// The last report handed to the sender, as it went out.
     pub last_report: Option<String>,
     /// The number this start's reports carry
@@ -307,26 +407,16 @@ pub struct UsageState {
     pub(super) session_since: chrono::DateTime<chrono::Utc>,
 }
 
-/// Ephemeral UI overlays, modal state, and one-shot focus requests.
+/// Ephemeral non-modal UI overlays, banners, and one-shot focus counters.
 #[derive(Default)]
 pub struct UiOverlays {
-    /// A one-shot request from the `/` binding: put the caret in the triage
-    /// search box.
-    pub focus_search: bool,
-    pub setting_input: Option<SettingInput>,
-    pub show_help: bool,
+    /// Monotonic counter incremented by the `/` binding (`request_search_focus`)
+    /// and reset by `clear_filters`; read-only projected into Slint so bridge
+    /// sync never mutates [`App`].
+    pub(super) focus_search_tick: i32,
     /// WinMedic's newest crash since the last start, in a banner until the
     /// user sends or dismisses it.
     pub crash_offer: Option<super::crash_offer::CrashOffer>,
-    /// The report on screen before it is sent.
-    pub crash_report: Option<crate::utils::crash_report::Report>,
-    /// Confirmation request that arrived while another confirmation modal was
-    /// already open (e.g. `RestorePointMissing` arriving during
-    /// `UpdateAvailable`); promoted once the active modal closes.
-    pub(super) deferred_confirm: Option<ConfirmRequest>,
-    /// Precomputed body lines for [`ConfirmRequest::Remove`] so the modal does
-    /// not run Win32/FS calls on every GUI frame.
-    pub(super) cached_remove_body: Option<Vec<String>>,
     /// Timestamp when "Copy for AI" last succeeded, used for calm temporary
     /// "Copied for AI" UI feedback.
     pub ai_copied_at: Option<Instant>,
@@ -346,11 +436,11 @@ pub struct App {
     pub issues: Vec<Issue>,
     pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
 
-    // Issue Filtering & Search
-    pub severity_filter: Option<Severity>,
-    pub module_filter: Option<String>,
-    pub search_query: String,
-    pub selected_filtered_index: usize,
+    // Issue Filtering & Search (read/mutated via `App` triage methods)
+    pub(super) severity_filter: Option<Severity>,
+    pub(super) module_filter: Option<String>,
+    pub(super) search_query: String,
+    pub(super) selected_filtered_index: usize,
 
     /// Simulate repairs instead of executing them.
     pub dry_run: bool,
@@ -358,7 +448,6 @@ pub struct App {
     pub status_message: Option<String>,
     /// Where the last report of this session was saved.
     pub exported_report: Option<std::path::PathBuf>,
-    pub pending_confirm: Option<ConfirmRequest>,
     pub available_update: Option<UpdateInfo>,
     /// True from the moment the user accepts an update until the download has
     /// either been installed or given up on.
@@ -371,14 +460,15 @@ pub struct App {
     pub update: UpdateState,
     pub usage: UsageState,
     pub overlays: UiOverlays,
+    pub(super) modals: ModalStack,
 
-    /// What this app is allowed to do to the machine it runs on: browser
-    /// windows, UAC prompts, restore points.
+    /// Stateful, inert-by-default OS port for all desktop side effects
+    /// (clipboard, Explorer folders, persistence, crash probe, updates,
+    /// restore points, and engine construction).
     ///
-    /// Inert unless the caller opts in through
-    /// [`App::enable_real_system_actions`], which only the desktop front end
-    /// does — see [`SystemActions`].
-    pub system_actions: SystemActions,
+    /// Injected once at [`App`] construction; only [`crate::gui::run_native`]
+    /// passes [`crate::app::RealDesktopHost`].
+    pub host: Arc<dyn DesktopHost>,
     pub should_quit: bool,
     /// Set by [`App::request_quit`] while repairs/mutating operations run: the
     /// window closes once they have ended.
@@ -405,22 +495,26 @@ fn report_notice(path: &std::path::Path) -> String {
 }
 
 impl App {
-    /// An app that reads nothing from `%ProgramData%`: the default settings, no
-    /// saved scan, no registry backups listed. What every test builds; the
-    /// window builds [`Self::from_disk`].
-    ///
-    /// It used to read the developer's own config.json, move it aside if it
-    /// did not parse, and load their last scan into every test.
+    /// An app that reads nothing from `%ProgramData%` and performs no desktop
+    /// OS side effects: default settings, no saved scan, and
+    /// [`InertDesktopHost`]. What every test builds; the live window calls
+    /// [`Self::from_disk`].
     pub fn new() -> Self {
-        Self::build(AppConfig::default(), ConfigStatus::Missing, None, false)
+        Self::with_host(Arc::new(InertDesktopHost))
+    }
+
+    /// Build an in-memory app wired to an explicit [`DesktopHost`] port.
+    pub fn with_host(host: Arc<dyn DesktopHost>) -> Self {
+        Self::build(AppConfig::default(), ConfigStatus::Missing, None, host)
     }
 
     /// The app the window runs: the user's settings, their last scan and
-    /// their registry backups. A first start opens directly in Easy mode with
-    /// the compact usage-consent modal when a receiver is configured.
-    pub fn from_disk() -> Self {
+    /// their registry backups, wired once to `host`. A first start opens
+    /// directly in Easy mode with the compact usage-consent modal when a
+    /// receiver is configured.
+    pub fn from_disk(host: Arc<dyn DesktopHost>) -> Self {
         let (config, config_status) = AppConfig::load_reporting();
-        Self::opening(config, config_status, ScanState::load(), true)
+        Self::opening(config, config_status, ScanState::load(), host)
     }
 
     /// [`Self::build`], opening the compact first-start modal once on a first
@@ -429,10 +523,10 @@ impl App {
         config: AppConfig,
         config_status: ConfigStatus,
         saved: Option<ScanState>,
-        list_backups: bool,
+        host: Arc<dyn DesktopHost>,
     ) -> Self {
         let first_start = config_status == ConfigStatus::Missing && saved.is_none();
-        let mut app = Self::build(config, config_status, saved, list_backups);
+        let mut app = Self::build(config, config_status, saved, host);
         if first_start {
             app.open_first_start_modal();
         }
@@ -443,21 +537,13 @@ impl App {
         config: AppConfig,
         config_status: ConfigStatus,
         saved: Option<ScanState>,
-        list_backups: bool,
+        host: Arc<dyn DesktopHost>,
     ) -> Self {
-        let system_actions = SystemActions::default();
-        let audit_logger = AuditLogger::inert();
-        let engine = Arc::new(
-            DiagnosticEngine::new(&config)
-                .with_restore_points(system_actions.restore_point)
-                .with_audit_log(audit_logger.clone()),
-        );
+        let audit_logger = host.audit_logger();
+        let engine = Arc::new(host.build_engine(&config, audit_logger.clone()));
         let audit_entries = audit_logger.recent_history();
-        let backup_records = if list_backups {
-            RegBackupManager::new().list_backups()
-        } else {
-            Vec::new()
-        };
+        let backup_records = host.list_backups();
+        let snapshot_store = host.snapshot_store();
         let (bg_tx, bg_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let (module_progress_list, default_module_statuses) = Self::module_lists(&engine);
@@ -468,7 +554,6 @@ impl App {
         let (
             saved_issues,
             archived_issues,
-            saved_health,
             module_statuses,
             saved_duration,
             saved_timestamp,
@@ -497,7 +582,6 @@ impl App {
             (
                 shown,
                 archived,
-                health,
                 reconciled_statuses,
                 saved.scan_duration_secs.map(Duration::from_secs),
                 Some(saved.timestamp),
@@ -507,7 +591,6 @@ impl App {
             (
                 Vec::new(),
                 Vec::new(),
-                100,
                 default_module_statuses,
                 None,
                 None,
@@ -538,7 +621,6 @@ impl App {
                     .warning()
                     .unwrap_or_else(|| "Ready".to_string()),
             ),
-            pending_confirm: None,
             available_update: None,
             is_updating: false,
             scan: ScanSession {
@@ -553,9 +635,8 @@ impl App {
                 archived_issues,
                 last_findings: Vec::new(),
                 before_scan: None,
-                health_score: saved_health,
                 last_diff: None,
-                snapshot_store: ScanSnapshotStore::inert(),
+                snapshot_store,
                 event_rx: None,
             },
             repair: RepairSession {
@@ -571,8 +652,6 @@ impl App {
                 console_lines: VecDeque::from([String::from("Repair centre ready.")]),
                 tally: std::collections::BTreeMap::new(),
                 started_at: None,
-                fix_started_at: None,
-                vss_started_at: None,
                 vss_seconds: None,
                 vss_failed: false,
                 remaining_on_cancel: 0,
@@ -580,6 +659,7 @@ impl App {
                 last_failed: None,
                 cancelled_fix: None,
                 event_rx: None,
+                outcome_rx: None,
             },
             safety: SafetyState {
                 audit_logger,
@@ -594,18 +674,14 @@ impl App {
             },
             update: UpdateState::default(),
             usage: UsageState {
-                question: false,
-                is_first_start: false,
-                updates_checked: true,
-                consent_checked: false,
                 receiver: crate::utils::usage_data::RECEIVER,
-                preview: None,
                 last_report: None,
                 session: crate::utils::usage_data::new_session(now),
                 session_since: now,
             },
             overlays: UiOverlays::default(),
-            system_actions,
+            modals: ModalStack::default(),
+            host,
             should_quit: false,
             quit_when_repairs_end: false,
             settings_changed_while_busy: false,
@@ -619,34 +695,19 @@ impl App {
         app
     }
 
-    /// Hand this app the real machine.
-    ///
-    /// [`App::new`] builds an app that cannot touch it: confirming a dialog
-    /// opens no browser and raises no UAC prompt, a repair run asks Windows
-    /// for no restore point, and nothing is written to the audit log. That
-    /// default is what keeps `cargo test` — which builds dozens of `App`s —
-    /// off the developer's own desktop. The desktop front end is the one
-    /// caller that wants the real thing, so it is the one caller that opts in.
-    ///
-    /// The engine is rebuilt because it reads
-    /// [`SystemActions::restore_point`] and the audit log at construction
-    /// time.
-    pub fn enable_real_system_actions(&mut self) {
-        self.system_actions = SystemActions::real();
-        self.scan.snapshot_store = ScanSnapshotStore::real();
-        self.safety.audit_logger = AuditLogger::real();
-        self.safety.backup_records = (self.system_actions.list_backups)();
-        self.clamp_backup_selection();
-        self.rebuild_engine();
+    /// Stop all disk persistence for the remainder of this session (config,
+    /// scan state, scan snapshots, and window geometry).
+    pub fn disable_persistence(&mut self) {
+        self.host.disable_persistence();
+        self.scan.snapshot_store = ScanSnapshotStore::inert();
     }
 
-    /// Rebuild the engine from the current config, system actions and audit
+    /// Rebuild the engine from the current config, desktop host, and audit
     /// log.
     pub(super) fn rebuild_engine(&mut self) {
         self.engine = Arc::new(
-            DiagnosticEngine::new(&self.config)
-                .with_restore_points(self.system_actions.restore_point)
-                .with_audit_log(self.safety.audit_logger.clone()),
+            self.host
+                .build_engine(&self.config, self.safety.audit_logger.clone()),
         );
     }
 
@@ -665,7 +726,7 @@ impl App {
     /// inside `#[tokio::test]` — never reaches out to api.github.com. The
     /// desktop front end calls this once, right after construction.
     pub fn start_update_check(&mut self) {
-        if self.usage.question && self.usage.is_first_start {
+        if self.is_first_start_modal_open() {
             // Defer the initial GitHub request until the user confirms the
             // first-start modal so no network traffic goes out before they can
             // opt out of update checks.
@@ -699,7 +760,7 @@ impl App {
         }
         let tx = self.bg_tx.clone();
         let include_prereleases = self.config.check_for_prereleases;
-        let check_fn = self.system_actions.check_for_update;
+        let host = Arc::clone(&self.host);
         handle.spawn(async move {
             let guard_tx = tx.clone();
             let guard = DropGuard::new(move || {
@@ -708,7 +769,7 @@ impl App {
                     outcome: UpdateCheckOutcome::Failed,
                 });
             });
-            let outcome = check_fn(include_prereleases).await;
+            let outcome = host.check_for_update(include_prereleases).await;
             let _ = tx.send(BackgroundEvent::UpdateChecked { manual, outcome });
             guard.disarm();
         });
@@ -718,16 +779,18 @@ impl App {
     /// scan task, and the Run entry of "Start with Windows".
     ///
     /// Like [`App::start_update_check`], not part of [`App::new`]: the desktop
-    /// front end calls it once, after handing the app the real machine. Off the
-    /// UI thread, because asking Task Scheduler starts a program.
+    /// front end calls it once after construction. Off the UI thread, because
+    /// asking Task Scheduler starts a program.
     pub fn clean_up_legacy_registrations(&mut self) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let clean_up = self.system_actions.clean_up_legacy_registrations;
+        let host = Arc::clone(&self.host);
         let tx = self.bg_tx.clone();
         handle.spawn_blocking(move || {
-            let _ = tx.send(BackgroundEvent::LegacyRegistrationsRemoved(clean_up()));
+            let _ = tx.send(BackgroundEvent::LegacyRegistrationsRemoved(
+                host.clean_up_legacy_registrations(),
+            ));
         });
     }
 
@@ -767,7 +830,7 @@ impl App {
 
     /// Open the restart confirmation dialog if there are issues pending a reboot.
     pub fn show_reboot_notice(&mut self) {
-        if self.pending_confirm.is_some() || self.is_busy() || self.is_updating {
+        if self.pending_confirm().is_some() || self.is_busy() || self.is_updating {
             return;
         }
         let reboot_issues: Vec<String> = self
@@ -777,7 +840,7 @@ impl App {
             .map(|i| i.title.clone())
             .collect();
         if !reboot_issues.is_empty() {
-            self.pending_confirm = Some(ConfirmRequest::RestartRequired {
+            self.open_confirm(ConfirmRequest::RestartRequired {
                 issues: reboot_issues,
             });
         }
@@ -825,6 +888,19 @@ impl App {
                 (id.clone(), name.clone(), icon.clone(), status.clone())
             })
             .collect()
+    }
+
+    /// Current health score (0-100), derived on demand from the visible findings.
+    pub fn health_score(&self) -> u8 {
+        DiagnosticEngine::calculate_health_score(&self.issues)
+    }
+
+    /// Whether at least one scan has produced results in this session or been
+    /// loaded from disk.
+    pub fn has_scanned(&self) -> bool {
+        self.scan.duration.is_some()
+            || self.scan.last_timestamp.is_some()
+            || !self.issues.is_empty()
     }
 
     /// How long the scan has been running, or how long the last one took.
@@ -886,15 +962,35 @@ impl App {
         }
     }
 
+    /// The single highest-precedence modal currently active on screen, if any.
+    pub fn active_modal(&self) -> Option<ActiveModal<'_>> {
+        self.modals.active()
+    }
+
+    /// Copy tag of the currently active modal, if any.
+    pub fn active_modal_kind(&self) -> Option<ActiveModalKind> {
+        self.modals.active_kind()
+    }
+
     /// Whether a dialog is on screen that takes the keyboard for itself:
     /// the ones `handle_key` answers before anything else.
     pub fn dialog_open(&self) -> bool {
-        self.pending_confirm.is_some()
-            || self.overlays.crash_report.is_some()
-            || self.overlays.setting_input.is_some()
-            || self.overlays.show_help
-            || self.usage.question
-            || self.usage.preview.is_some()
+        self.modals.is_open()
+    }
+
+    /// Open the keyboard shortcuts help overlay.
+    pub fn open_help(&mut self) {
+        self.modals.help = true;
+    }
+
+    /// Close the keyboard shortcuts help overlay.
+    pub fn close_help(&mut self) {
+        self.modals.help = false;
+    }
+
+    /// Whether the keyboard shortcuts help overlay slot is open.
+    pub fn is_help_open(&self) -> bool {
+        self.modals.help
     }
 
     /// Advance to the next tab in cyclic order (BIOS-style right navigation).
@@ -989,12 +1085,12 @@ impl App {
                 "Report export is not available while an operation is running.".to_string(),
             );
         }
-        let report_dir = (self.system_actions.reports_dir)();
+        let report_dir = self.host.reports_dir();
         let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
         let filename = format!("winmedic_report_{}.html", timestamp);
         let path = report_dir.join(filename);
 
-        let health = DiagnosticEngine::calculate_health_score(&self.issues);
+        let health = self.health_score();
         self.safety.audit_entries = self.safety.audit_logger.recent_history();
         let entries = match self.scan_started() {
             Some(since) => DiagnosticReporter::audit_since(
@@ -1036,7 +1132,7 @@ impl App {
     }
 
     /// Copy a privacy-redacted, AI-ready diagnostic summary of the current
-    /// scan to the clipboard via [`SystemActions::copy_to_clipboard`].
+    /// scan to the clipboard via [`DesktopHost::copy_to_clipboard`].
     pub fn copy_for_ai(&mut self) -> Result<(), String> {
         let ctx = AiPromptContext::for_this_pc();
         self.copy_for_ai_with(&ctx).map(|_| ())
@@ -1051,16 +1147,13 @@ impl App {
             self.status_message = Some(msg.clone());
             return Err(msg);
         }
-        let has_scanned = self.scan.duration.is_some()
-            || self.scan.last_timestamp.is_some()
-            || !self.issues.is_empty();
-        if !has_scanned {
+        if !self.has_scanned() {
             let msg = "Run a scan first before copying a summary for AI.".to_string();
             self.status_message = Some(msg.clone());
             return Err(msg);
         }
 
-        let health = DiagnosticEngine::calculate_health_score(&self.issues);
+        let health = self.health_score();
         let notes: Vec<String> = self
             .scan
             .not_checked
@@ -1078,7 +1171,7 @@ impl App {
             ctx,
         );
 
-        match self.system_actions.copy_to_clipboard(&prompt) {
+        match self.host.copy_to_clipboard(&prompt) {
             Ok(()) => {
                 self.overlays.ai_copied_at = Some(Instant::now());
                 self.status_message =
@@ -1096,14 +1189,14 @@ impl App {
 
     /// Persist the latest scan results, health score, and module statuses to disk.
     pub fn save_scan_state(&self) {
-        // Guarded by the same seam as the browser and the UAC prompt: an `App`
-        // that was never handed the real machine does not write to it, and an
-        // in-progress scan must never overwrite the last completed scan on disk.
-        if !self.system_actions.persist_scan_state || self.scan.is_scanning {
+        // Guarded by the desktop host port: an inert `App` never writes to
+        // disk, and an in-progress scan must never overwrite the last
+        // completed scan on disk.
+        if !self.host.persistence_enabled() || self.scan.is_scanning {
             return;
         }
         if let Some(state) = self.scan_to_save() {
-            let _ = state.save();
+            let _ = self.host.save_scan_state(&state);
         }
     }
 
@@ -1114,7 +1207,7 @@ impl App {
         // a new scan. Nothing scanned, nothing to save.
         let timestamp = self.scan.last_timestamp.clone()?;
         let mut state = ScanState::new(
-            self.scan.health_score,
+            self.health_score(),
             self.issues.clone(),
             self.module_statuses.clone(),
             self.scan.duration.map(|d| d.as_secs()),

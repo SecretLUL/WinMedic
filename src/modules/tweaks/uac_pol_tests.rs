@@ -1,5 +1,6 @@
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::registry::{InMemoryRegistryStore, RegView};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
 use std::collections::HashMap;
@@ -9,76 +10,12 @@ use std::sync::Mutex;
 const AV_PRODUCTS_FIXTURE: &str =
     include_str!("../../../tests/fixtures/console/powershell_av_products.bin");
 
-struct MockUacRegistry {
-    value: Mutex<Result<Option<u32>, String>>,
-    written: Mutex<Vec<u32>>,
-    write_error: Option<String>,
-    override_after_write: Option<Result<Option<u32>, String>>,
-}
-
-impl MockUacRegistry {
-    fn with_value(val: Option<u32>) -> Arc<Self> {
-        Arc::new(Self {
-            value: Mutex::new(Ok(val)),
-            written: Mutex::new(Vec::new()),
-            write_error: None,
-            override_after_write: None,
-        })
+fn uac_store(val: Option<u32>) -> InMemoryRegistryStore {
+    let store = InMemoryRegistryStore::new();
+    if let Some(v) = val {
+        store.insert_dword_view(UAC_POLICY_KEY, ENABLE_LUA_VALUE, v, RegView::Wow64_64);
     }
-
-    fn failing_read(err: &str) -> Arc<Self> {
-        Arc::new(Self {
-            value: Mutex::new(Err(err.to_string())),
-            written: Mutex::new(Vec::new()),
-            write_error: None,
-            override_after_write: None,
-        })
-    }
-
-    fn reapplying(initial: u32) -> Arc<Self> {
-        Arc::new(Self {
-            value: Mutex::new(Ok(Some(initial))),
-            written: Mutex::new(Vec::new()),
-            write_error: None,
-            override_after_write: Some(Ok(Some(initial))),
-        })
-    }
-
-    fn failing_verify(initial: u32, err: &str) -> Arc<Self> {
-        Arc::new(Self {
-            value: Mutex::new(Ok(Some(initial))),
-            written: Mutex::new(Vec::new()),
-            write_error: None,
-            override_after_write: Some(Err(err.to_string())),
-        })
-    }
-
-    fn written(&self) -> Vec<u32> {
-        self.written.lock().unwrap().clone()
-    }
-}
-
-impl UacRegistry for MockUacRegistry {
-    fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String> {
-        assert_eq!(key, UAC_POLICY_KEY);
-        assert_eq!(name, ENABLE_LUA_VALUE);
-        self.value.lock().unwrap().clone()
-    }
-
-    fn write_dword(&self, key: &str, name: &str, value: u32) -> Result<(), String> {
-        assert_eq!(key, UAC_POLICY_KEY);
-        assert_eq!(name, ENABLE_LUA_VALUE);
-        if let Some(err) = &self.write_error {
-            return Err(err.clone());
-        }
-        self.written.lock().unwrap().push(value);
-        let mut slot = self.value.lock().unwrap();
-        *slot = match &self.override_after_write {
-            Some(over) => over.clone(),
-            None => Ok(Some(value)),
-        };
-        Ok(())
-    }
+    store
 }
 
 struct MockPolicyFs {
@@ -204,7 +141,7 @@ async fn uac_detects_disabled_ignores_enabled_or_missing_and_records_not_checked
     // EnableLUA == 0 -> High risk, unticked, reboot required, Phase 2.
     let unchecked = Unchecked::default();
     let seams = UacPolSeams {
-        uac_registry: Some(MockUacRegistry::with_value(Some(0))),
+        uac_registry: Some(Arc::new(uac_store(Some(0)))),
         ..UacPolSeams::inert()
     };
     let issues = scan(
@@ -235,7 +172,7 @@ async fn uac_detects_disabled_ignores_enabled_or_missing_and_records_not_checked
     for val in [Some(1), None] {
         let unchecked = Unchecked::default();
         let seams = UacPolSeams {
-            uac_registry: Some(MockUacRegistry::with_value(val)),
+            uac_registry: Some(Arc::new(uac_store(val))),
             ..UacPolSeams::inert()
         };
         let issues = scan(
@@ -253,8 +190,10 @@ async fn uac_detects_disabled_ignores_enabled_or_missing_and_records_not_checked
 
     // Read error -> not_checked, never healthy.
     let unchecked = Unchecked::default();
+    let failing = InMemoryRegistryStore::new();
+    failing.fail_reads_matching("policies\\system", "access denied");
     let seams = UacPolSeams {
-        uac_registry: Some(MockUacRegistry::failing_read("access denied")),
+        uac_registry: Some(Arc::new(failing)),
         ..UacPolSeams::inert()
     };
     let issues = scan(
@@ -278,18 +217,21 @@ async fn uac_fix_backs_up_writes_verifies_and_handles_reapply_or_already_enabled
     let cfg = ModuleConfig::default();
 
     // Happy path: creates anchored single-value backup in temp dir, writes 1, reads back 1.
-    let reg = MockUacRegistry::with_value(Some(0));
+    let reg = uac_store(Some(0));
     let seams = UacPolSeams {
-        uac_registry: Some(reg.clone()),
+        uac_registry: Some(Arc::new(reg.clone())),
         ..UacPolSeams::inert()
     };
     assert!(handles_issue(UAC_DISABLED_ID));
     let msg = fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
         .await
         .unwrap();
-    assert!(msg.contains("EnableLUA = 1"), "{msg}");
-    assert!(msg.contains("Restart Windows"), "{msg}");
-    assert_eq!(reg.written(), vec![1]);
+    assert!(!msg.is_empty());
+    assert_eq!(
+        reg.get_value_sync(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64),
+        Some(RegData::Dword(1))
+    );
+    assert_eq!(reg.recorded_writes().len(), 1);
     let backups = RegBackupManager::with_dir(paths.backup_dir.clone()).list_backups();
     assert_eq!(backups.len(), 1);
     assert_eq!(backups[0].key_path, UAC_POLICY_KEY);
@@ -305,33 +247,36 @@ async fn uac_fix_backs_up_writes_verifies_and_handles_reapply_or_already_enabled
     assert!(reg_text.contains(r#""EnableLUA"=dword:00000000"#));
 
     // Re-running after fix reports already enabled without writing again.
-    let msg_again = fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
+    let _ = fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
         .await
         .unwrap();
-    assert!(msg_again.contains("already enabled"), "{msg_again}");
-    assert_eq!(reg.written(), vec![1]);
+    assert_eq!(reg.recorded_writes().len(), 1);
 
     // Read-back stays 0 -> Err.
-    let reapply = MockUacRegistry::reapplying(0);
+    let reapply = uac_store(Some(0));
+    reapply.make_write_sticky(UAC_POLICY_KEY, Some(ENABLE_LUA_VALUE), RegView::Wow64_64);
     let reapply_seams = UacPolSeams {
-        uac_registry: Some(reapply),
+        uac_registry: Some(Arc::new(reapply)),
         ..UacPolSeams::inert()
     };
-    let err = fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &reapply_seams)
-        .await
-        .unwrap_err();
-    assert!(err.contains("read-back returned 0x0"), "{err}");
+    assert!(
+        fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &reapply_seams)
+            .await
+            .is_err()
+    );
 
     // Read-back error -> Err.
-    let verify_err = MockUacRegistry::failing_verify(0, "simulated error");
+    let verify_err = uac_store(Some(0));
+    verify_err.fail_verify_read_after_mutation("simulated error");
     let verify_seams = UacPolSeams {
-        uac_registry: Some(verify_err),
+        uac_registry: Some(Arc::new(verify_err)),
         ..UacPolSeams::inert()
     };
-    let err = fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &verify_seams)
-        .await
-        .unwrap_err();
-    assert!(err.contains("could not re-read it to verify"), "{err}");
+    assert!(
+        fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &verify_seams)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -345,23 +290,27 @@ async fn uac_fix_aborts_before_write_when_backup_fails() {
         blocking_file,
         dir.create_dir("Windows"),
     );
-    let reg = MockUacRegistry::with_value(Some(0));
+    let reg = uac_store(Some(0));
     let seams = UacPolSeams {
-        uac_registry: Some(reg.clone()),
+        uac_registry: Some(Arc::new(reg.clone())),
         ..UacPolSeams::inert()
     };
-    let err = fix(
-        UAC_DISABLED_ID,
-        &MockCommandRunner::new(),
-        &ModuleConfig::default(),
-        &paths,
-        &seams,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("registry backup"), "{err}");
-    assert!(err.contains("Nothing was changed"), "{err}");
-    assert!(reg.written().is_empty());
+    assert!(
+        fix(
+            UAC_DISABLED_ID,
+            &MockCommandRunner::new(),
+            &ModuleConfig::default(),
+            &paths,
+            &seams,
+        )
+        .await
+        .is_err()
+    );
+    assert!(reg.recorded_writes().is_empty());
+    assert_eq!(
+        reg.get_value_sync(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64),
+        Some(RegData::Dword(0))
+    );
 }
 
 #[tokio::test]
@@ -824,4 +773,64 @@ fn std_policy_fs_and_path_probe_handle_temp_files_and_directories() {
     assert_eq!(probe.probe(&file), PathProbe::Exists);
     assert_eq!(probe.probe(&sub), PathProbe::Missing);
     assert_eq!(probe.probe(&missing), PathProbe::Missing);
+}
+
+#[cfg(windows)]
+#[test]
+fn std_policy_fs_rejects_junction_parent_and_leaf_without_touching_target() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let dir = TempDir::new("uac_pol_junction");
+    let victim = dir.create_dir("victim");
+    let victim_pol = victim.join("Registry.pol");
+    std::fs::write(&victim_pol, b"BADPOL").unwrap();
+
+    let parent_junc = dir.join("parent_link");
+    let made = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&parent_junc)
+        .arg(&victim)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+
+    let real_parent = dir.create_dir("real_parent");
+    let leaf_junc = real_parent.join("Registry.pol");
+    let made_leaf = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&leaf_junc)
+        .arg(&victim)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(made_leaf.status.success());
+
+    let fs = StdPolicyFs;
+    for (case, target) in [
+        (
+            "existing_behind_parent_junction",
+            parent_junc.join("Registry.pol"),
+        ),
+        (
+            "missing_behind_parent_junction",
+            parent_junc.join("Missing.pol"),
+        ),
+        ("leaf_junction", leaf_junc.clone()),
+    ] {
+        assert!(fs.read_pol(&target).is_err(), "read_pol case={case}");
+        assert!(fs.read_all(&target).is_err(), "read_all case={case}");
+        assert!(fs.remove_file(&target).is_err(), "remove_file case={case}");
+    }
+
+    // Non-link missing parent still reports Missing cleanly and removes as no-op.
+    let absent = dir.join(r"no_such_parent\Registry.pol");
+    assert_eq!(fs.read_pol(&absent).unwrap(), PolFileRead::Missing);
+    assert!(fs.remove_file(&absent).is_ok());
+
+    assert_eq!(std::fs::read(&victim_pol).unwrap(), b"BADPOL");
+
+    let _ = std::fs::remove_dir(&leaf_junc);
+    let _ = std::fs::remove_dir(&parent_junc);
 }

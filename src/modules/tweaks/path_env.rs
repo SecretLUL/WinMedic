@@ -15,11 +15,8 @@
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
-use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::CommandRunner;
-use crate::utils::registry::{self, RegValue};
+use crate::utils::registry::{BackupSpec, RegData, RegValue, RegView, SafeRegistry};
 use std::path::Path;
-use std::time::Duration;
 
 pub const ENV_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 pub const PATH_VALUE_NAME: &str = "Path";
@@ -165,20 +162,10 @@ pub fn build_repaired_path(existing: &str, missing_core: &[&str]) -> String {
     }
 }
 
-async fn read_path_value(runner: &dyn CommandRunner) -> Result<Option<RegValue>, String> {
-    if let Some(res) = runner.registry_string_values(ENV_KEY) {
-        let values = res?;
-        if let Some(found) = values
-            .into_iter()
-            .find(|v| v.name.eq_ignore_ascii_case(PATH_VALUE_NAME))
-        {
-            return Ok(Some(found));
-        }
-        // Double-check via `reg query` in case `Path` exists with a non-string
-        // registry type (skipped by `read_string_values`).
-        return registry::query_value(runner, ENV_KEY, PATH_VALUE_NAME).await;
-    }
-    registry::query_value(runner, ENV_KEY, PATH_VALUE_NAME).await
+async fn read_path_value(reg: &SafeRegistry) -> Result<Option<RegValue>, String> {
+    reg.read_value(ENV_KEY, PATH_VALUE_NAME, RegView::Default)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn build_issue(config: &ModuleConfig, finding: &PathEnvFinding, raw_path: Option<&str>) -> Issue {
@@ -270,12 +257,12 @@ pub(crate) fn handles_issue(issue_id: &str) -> bool {
 
 /// Scan machine `PATH` for `REG_SZ` corruption or missing core Windows entries.
 pub(crate) async fn scan(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
     windows_root: &Path,
     not_checked: &Unchecked,
 ) -> Vec<Issue> {
-    let value = match read_path_value(runner).await {
+    let value = match read_path_value(reg).await {
         Ok(val) => val,
         Err(_) => {
             not_checked.push(SYSTEM_PATH_NOT_CHECKED);
@@ -302,12 +289,11 @@ pub(crate) async fn scan(
 /// Back up system `PATH`, restore `REG_EXPAND_SZ`, append only missing core
 /// paths while preserving existing entries, and read back to verify.
 pub(crate) async fn fix(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
     windows_root: &Path,
 ) -> Result<String, String> {
-    let current = read_path_value(runner).await?;
+    let current = read_path_value(reg).await?;
     let finding = evaluate_path_value(current.as_ref(), windows_root)?;
     if !finding.has_issue() {
         return Ok(
@@ -316,78 +302,27 @@ pub(crate) async fn fix(
         );
     }
 
-    if config.auto_backup_registry {
-        let manager = RegBackupManager::with_dir(backup_dir.to_path_buf());
-        let backup_res = if current.is_some() {
-            manager
-                .export_value_with(
-                    runner,
-                    ENV_KEY,
-                    PATH_VALUE_NAME,
-                    "Before repairing System PATH environment variable",
-                )
-                .await
-        } else {
-            manager
-                .export_key_with(
-                    runner,
-                    ENV_KEY,
-                    "Before recreating missing System PATH environment variable",
-                )
-                .await
-        };
-        backup_res.map_err(|e| {
-            format!(
-                "Aborted: the registry backup of {ENV_KEY}\\{PATH_VALUE_NAME} failed ({e}). Nothing was changed."
-            )
-        })?;
-    }
-
     let existing_data = current.as_ref().map_or("", |v| v.data.as_str());
     let new_path = build_repaired_path(existing_data, &finding.missing_core);
 
-    let out = runner
-        .run(
-            "reg.exe",
-            &[
-                "add",
-                ENV_KEY,
-                "/v",
-                PATH_VALUE_NAME,
-                "/t",
-                "REG_EXPAND_SZ",
-                "/d",
-                &new_path,
-                "/f",
-            ],
-            Duration::from_secs(10),
-        )
-        .await?;
-    if !out.success {
-        return Err(format!(
-            "Could not update {ENV_KEY}\\{PATH_VALUE_NAME} (exit code {:?}): {}",
-            out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        ));
-    }
-
-    let after = read_path_value(runner).await?;
-    let after_finding = evaluate_path_value(after.as_ref(), windows_root)?;
-    if after_finding.has_issue() {
-        return Err(format!(
-            "{ENV_KEY}\\{PATH_VALUE_NAME} was updated but verification still reports a problem (type: '{}', missing: {}).",
-            if after_finding.value_missing {
-                "missing"
+    reg.set_value_verified(
+        ENV_KEY,
+        PATH_VALUE_NAME,
+        &RegData::ExpandSz(new_path),
+        RegView::Default,
+        Some(BackupSpec::value_or_key(
+            ENV_KEY,
+            PATH_VALUE_NAME,
+            RegView::Default,
+            if current.is_some() {
+                "Before repairing System PATH environment variable"
             } else {
-                &after_finding.observed_kind
+                "Before recreating missing System PATH environment variable"
             },
-            if after_finding.missing_core.is_empty() {
-                "none".to_string()
-            } else {
-                after_finding.missing_core.join(", ")
-            }
-        ));
-    }
+        )),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let mut summary = Vec::new();
     if finding.wrong_type || finding.value_missing {
@@ -410,11 +345,26 @@ pub(crate) async fn fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety::reg_backup::RegBackupManager;
     use crate::safety::reg_backup::test_support::utf16;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
     use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn reg_for(
+        mock: &MockCommandRunner,
+        cfg: &ModuleConfig,
+        backup_dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
+            .with_auto_backup(cfg.auto_backup_registry);
+        if let Some(dir) = backup_dir {
+            reg = reg.with_backup_dir(dir.to_path_buf());
+        }
+        reg
+    }
 
     /// Real Windows 11 Pro (German, CP850) `reg query "...\Environment" /v Path` raw pipe bytes.
     const REG_ENV_PATH_REAL: &[u8] =
@@ -526,8 +476,9 @@ mod tests {
             "/v Path",
             reg_path_output("REG_SZ", r"%SystemRoot%\system32;%SystemRoot%;C:\MyApp"),
         );
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &win, &unchecked).await;
+        let issues = scan(&reg_for(&mock, &cfg, None), &cfg, &win, &unchecked).await;
         assert!(unchecked.notes().is_empty());
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
@@ -552,7 +503,7 @@ mod tests {
         );
         let unchecked_ok = Unchecked::default();
         assert!(
-            scan(&mock_ok, &ModuleConfig::default(), &win, &unchecked_ok)
+            scan(&reg_for(&mock_ok, &cfg, None), &cfg, &win, &unchecked_ok)
                 .await
                 .is_empty()
         );
@@ -566,7 +517,7 @@ mod tests {
         );
         let unchecked_err = Unchecked::default();
         assert!(
-            scan(&mock_err, &ModuleConfig::default(), &win, &unchecked_err)
+            scan(&reg_for(&mock_err, &cfg, None), &cfg, &win, &unchecked_err)
                 .await
                 .is_empty()
         );
@@ -602,7 +553,9 @@ mod tests {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        let msg = fix(&mock, &cfg, &backup_dir, &win).await.unwrap();
+        let msg = fix(&reg_for(&mock, &cfg, Some(&backup_dir)), &cfg, &win)
+            .await
+            .unwrap();
         assert!(msg.contains("REG_EXPAND_SZ"), "{msg}");
         assert!(msg.contains("backup"), "{msg}");
 
@@ -632,8 +585,9 @@ mod tests {
             "/v Path",
             CmdOutput::ok(decode_output_in(REG_ENV_PATH_REAL, CodePage::of("reg.exe"))),
         );
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &win, &unchecked).await;
+        let issues = scan(&reg_for(&mock, &cfg, None), &cfg, &win, &unchecked).await;
         assert!(issues.is_empty(), "{issues:?}");
         assert!(unchecked.notes().is_empty());
     }
@@ -653,9 +607,11 @@ mod tests {
             auto_backup_registry: false,
             ..ModuleConfig::default()
         };
-        let err = fix(&mock, &cfg, dir.path(), &win).await.unwrap_err();
+        let err = fix(&reg_for(&mock, &cfg, Some(dir.path())), &cfg, &win)
+            .await
+            .unwrap_err();
         assert!(
-            err.contains("verification still reports a problem"),
+            err.contains("REG_EXPAND_SZ") && err.contains("REG_SZ"),
             "{err}"
         );
     }

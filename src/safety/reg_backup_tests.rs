@@ -1042,7 +1042,7 @@ fn winreg_reads_and_exports_non_oem_unicode_value_names_losslessly() {
     let unicode_name = "C:\\Users\\\u{0141}ukasz\\\u{041a}\u{0438}\u{0440}\u{0438}\u{043b}\u{043b}\u{0438}\u{0446}\u{0430}\\\u{65e5}\u{672c}\u{8a9e}\\icd.json";
     key.set_value(unicode_name, &0u32).unwrap();
 
-    let read = read_value_from_regkey(&key, unicode_name)
+    let read = registry::read_value_from_regkey(&key, unicode_name)
         .unwrap()
         .expect("Unicode value must be read losslessly");
     assert_eq!(read.name, unicode_name);
@@ -1064,7 +1064,10 @@ fn winreg_reads_and_exports_non_oem_unicode_value_names_losslessly() {
     assert_eq!(reg_export_text(&cut).unwrap(), exported);
 
     // Missing value returns Ok(None).
-    assert_eq!(read_value_from_regkey(&key, "NoSuchValue").unwrap(), None);
+    assert_eq!(
+        registry::read_value_from_regkey(&key, "NoSuchValue").unwrap(),
+        None
+    );
 
     // Unicode case-folding that changes UTF-8 byte length (`İ` -> `i\u{307}`).
     let turkish_export = reg_export_bytes(
@@ -1151,12 +1154,12 @@ async fn undoing_a_block_deletes_the_values_winmedic_added_since() {
     const HAD: &str = "{11111111-0000-0000-0000-000000000000}";
     const ADDED: &str = "{2222222A-0000-0000-0000-000000000000}";
     const FOREIGN: &str = "{33333333-0000-0000-0000-000000000000}";
-    let long_key = BLOCKED_KEY.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
+    let long_key = SHELL_EXTENSIONS_BLOCKED_KEY.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
     let export = reg_export_bytes(&format!(
-        "{REG_EXPORT_SIGNATURE}\r\n\r\n[{long_key}]\r\n\"{HAD}\"=\"{BLOCKED_BY_WINMEDIC}OLD.DLL\"\r\n\r\n"
+        "{REG_EXPORT_SIGNATURE}\r\n\r\n[{long_key}]\r\n\"{HAD}\"=\"{SHELL_EXTENSIONS_BLOCKED_PREFIX}OLD.DLL\"\r\n\r\n"
     ));
     let now = format!(
-        "\r\n{long_key}\r\n    {HAD}    REG_SZ    {BLOCKED_BY_WINMEDIC}OLD.DLL\r\n    {ADDED}    REG_SZ    {BLOCKED_BY_WINMEDIC}NEW.DLL\r\n    {FOREIGN}    REG_SZ    \r\n\r\n"
+        "\r\n{long_key}\r\n    {HAD}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}OLD.DLL\r\n    {ADDED}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}NEW.DLL\r\n    {FOREIGN}    REG_SZ    \r\n\r\n"
     );
 
     for (case, deleted) in [("deleted", true), ("access denied", false)] {
@@ -1173,7 +1176,11 @@ async fn undoing_a_block_deletes_the_values_winmedic_added_since() {
             },
         );
         let record = mgr
-            .export_key_with(&runner, BLOCKED_KEY, "Before blocking NEW.DLL")
+            .export_key_with(
+                &runner,
+                SHELL_EXTENSIONS_BLOCKED_KEY,
+                "Before blocking NEW.DLL",
+            )
             .await
             .unwrap();
 
@@ -1186,8 +1193,339 @@ async fn undoing_a_block_deletes_the_values_winmedic_added_since() {
             .collect();
         assert_eq!(
             deletes,
-            [format!("reg.exe delete {BLOCKED_KEY} /v {ADDED} /f")],
+            [format!(
+                "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {ADDED} /f"
+            )],
             "{case}"
         );
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn zone_a_file_acl_recheck_rejects_user_writable_backup_on_inspect_and_restore() {
+    let dir = TempDir::new("file_acl_recheck");
+    let runner = reg(POWER_EXPORT);
+    let writer = RegBackupManager::with_dir(dir.path.clone());
+    let record = writer
+        .export_key_with(&runner, POWER_KEY, "acl test")
+        .await
+        .unwrap();
+
+    // Temp files are owned by the current test account, so enforcing the real
+    // `Part::File` admin-only ACL check must fail closed on inspect, verify,
+    // restore_backup_with, and restore_key_with without invoking `reg import`.
+    let checked_file = RegBackupManager::checked_file_at(dir.path.clone());
+
+    let listed = checked_file.inspect_backups().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, record.id);
+    assert_eq!(
+        listed[0].integrity_status,
+        BackupIntegrityStatus::Unreadable
+    );
+    assert_eq!(listed[0].actual_sha256, None);
+
+    let verify_err = checked_file.verify_backup(&record.id).unwrap_err();
+    assert!(matches!(
+        verify_err,
+        RestoreError::Verification {
+            ref inspection,
+            failure: BackupVerificationFailure::UnsafeOrUnreadable,
+        } if inspection.integrity_status == BackupIntegrityStatus::Unreadable
+    ));
+
+    let restore_err = checked_file
+        .restore_backup_with(&runner, &record.id)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        restore_err,
+        RestoreError::Verification {
+            failure: BackupVerificationFailure::UnsafeOrUnreadable,
+            ..
+        }
+    ));
+    assert!(
+        checked_file
+            .restore_key_with(&runner, &record.file_path)
+            .await
+            .is_err()
+    );
+    assert!(!imported(&runner));
+}
+
+#[tokio::test]
+async fn zone_a_size_cap_enforced_across_export_inspect_and_restore() {
+    assert_eq!(MAX_REG_BACKUP_BYTES, 64 * 1024 * 1024);
+    assert_eq!(
+        RegBackupManager::new().max_backup_bytes,
+        MAX_REG_BACKUP_BYTES
+    );
+
+    let exact_len = POWER_EXPORT.len() as u64;
+
+    // 1. Export rejects a `.reg` payload exceeding the configured size cap.
+    let export_dir = TempDir::new("cap_export");
+    let small_cap =
+        RegBackupManager::with_dir(export_dir.path.clone()).with_max_bytes(exact_len - 1);
+    let runner = reg(POWER_EXPORT);
+    assert!(
+        small_cap
+            .export_key_with(&runner, POWER_KEY, "oversized export")
+            .await
+            .is_err()
+    );
+    assert!(small_cap.list_backups().is_empty());
+
+    // 2. Boundary check on inspect / verify / restore: exact == cap succeeds,
+    //    exact == cap + 1 fails closed with zero `reg import` calls.
+    let dir = TempDir::new("cap_read");
+    let writer = RegBackupManager::with_dir(dir.path.clone());
+    let record = writer
+        .export_key_with(&runner, POWER_KEY, "cap boundary")
+        .await
+        .unwrap();
+
+    for (case, cap, expect_verified) in [
+        ("exact_cap_ok", exact_len, true),
+        ("over_cap_rejected", exact_len - 1, false),
+    ] {
+        let mgr = RegBackupManager::with_dir(dir.path.clone()).with_max_bytes(cap);
+        let import_runner = reg(POWER_EXPORT);
+
+        let inspected = mgr.inspect_backups().unwrap();
+        assert_eq!(inspected.len(), 1, "{case}");
+        if expect_verified {
+            assert_eq!(
+                inspected[0].integrity_status,
+                BackupIntegrityStatus::Verified,
+                "{case}"
+            );
+            assert!(mgr.verify_backup(&record.id).is_ok(), "{case}");
+            let outcome = mgr
+                .restore_backup_with(&import_runner, &record.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome.inspection.integrity_status,
+                BackupIntegrityStatus::Verified,
+                "{case}"
+            );
+            assert!(imported(&import_runner), "{case}");
+        } else {
+            assert_eq!(
+                inspected[0].integrity_status,
+                BackupIntegrityStatus::Unreadable,
+                "{case}"
+            );
+            assert!(
+                matches!(
+                    mgr.verify_backup(&record.id),
+                    Err(RestoreError::Verification {
+                        failure: BackupVerificationFailure::UnsafeOrUnreadable,
+                        ..
+                    })
+                ),
+                "{case}"
+            );
+            assert!(
+                matches!(
+                    mgr.restore_backup_with(&import_runner, &record.id).await,
+                    Err(RestoreError::Verification {
+                        failure: BackupVerificationFailure::UnsafeOrUnreadable,
+                        ..
+                    })
+                ),
+                "{case}"
+            );
+            assert!(!imported(&import_runner), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn zone_a_verify_and_single_pass_restore_contracts() {
+    let dir = TempDir::new("zone_a_contracts");
+    let backup_dir = dir.path.join("backups");
+    let mgr = RegBackupManager::with_dir(backup_dir.clone());
+    let runner = reg(POWER_EXPORT);
+
+    let valid = mgr
+        .export_key_with(&runner, POWER_KEY, "valid")
+        .await
+        .unwrap();
+    let tampered = mgr
+        .export_key_with(&runner, POWER_KEY, "tampered")
+        .await
+        .unwrap();
+    let modified = utf16(&text_of(POWER_EXPORT).replace(
+        "\"HiberbootEnabled\"=dword:00000000",
+        "\"HiberbootEnabled\"=dword:00000001",
+    ));
+    std::fs::write(&tampered.file_path, modified).unwrap();
+
+    let wrong_scope = mgr
+        .export_key_with(
+            &runner,
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+            "wrong scope",
+        )
+        .await
+        .unwrap();
+    let missing_file = mgr
+        .export_key_with(&runner, POWER_KEY, "missing")
+        .await
+        .unwrap();
+    std::fs::remove_file(&missing_file.file_path).unwrap();
+
+    let stray_id = "reg_20261220_000000_stray.reg";
+    std::fs::write(backup_dir.join(stray_id), POWER_EXPORT).unwrap();
+
+    // 1. inspect_backups returns all anchored entries with structured statuses.
+    let inspected = mgr.inspect_backups().unwrap();
+    assert_eq!(inspected.len(), 4);
+    let status_of = |id: &str| {
+        inspected
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.integrity_status)
+    };
+    assert_eq!(status_of(&valid.id), Some(BackupIntegrityStatus::Verified));
+    assert_eq!(
+        status_of(&tampered.id),
+        Some(BackupIntegrityStatus::Sha256Mismatch)
+    );
+    assert_eq!(
+        status_of(&wrong_scope.id),
+        Some(BackupIntegrityStatus::ContentInvalid)
+    );
+    assert_eq!(
+        status_of(&missing_file.id),
+        Some(BackupIntegrityStatus::FileMissing)
+    );
+    assert_eq!(status_of(stray_id), None);
+
+    // 2. Table of verify_backup failure variants.
+    type RestoreErrCheck = fn(&RestoreError) -> bool;
+    let verify_cases: &[(&str, &str, RestoreErrCheck)] = &[
+        ("invalid_id", "../escape.reg", |e| {
+            matches!(e, RestoreError::Lookup(BackupLookupError::InvalidId(_)))
+        }),
+        ("not_found_no_stray", "reg_unknown.reg", |e| {
+            matches!(
+                e,
+                RestoreError::Lookup(BackupLookupError::NotFound {
+                    stray_file_present: false
+                })
+            )
+        }),
+        ("not_found_with_stray", stray_id, |e| {
+            matches!(
+                e,
+                RestoreError::Lookup(BackupLookupError::NotFound {
+                    stray_file_present: true
+                })
+            )
+        }),
+        ("sha256_mismatch", &tampered.id, |e| {
+            matches!(
+                e,
+                RestoreError::Verification {
+                    failure: BackupVerificationFailure::Sha256Mismatch,
+                    ..
+                }
+            )
+        }),
+        ("content_invalid", &wrong_scope.id, |e| {
+            matches!(
+                e,
+                RestoreError::Verification {
+                    failure: BackupVerificationFailure::ContentInvalid,
+                    ..
+                }
+            )
+        }),
+        ("file_missing", &missing_file.id, |e| {
+            matches!(
+                e,
+                RestoreError::Verification {
+                    failure: BackupVerificationFailure::FileMissing,
+                    ..
+                }
+            )
+        }),
+    ];
+    for (case, id, check) in verify_cases {
+        let err = mgr.verify_backup(id).unwrap_err();
+        assert!(check(&err), "case '{case}': unexpected {err:?}");
+    }
+
+    // 3. Checked anchor rejects untrusted test hive with UntrustedAnchor.
+    let checked = RegBackupManager::checked_at(backup_dir.clone());
+    assert!(matches!(
+        checked.verify_backup(&valid.id),
+        Err(RestoreError::Verification {
+            failure: BackupVerificationFailure::UntrustedAnchor,
+            ..
+        })
+    ));
+
+    // 4. Single-pass restore holds both folder and file locked across `reg import`.
+    let meddling = Meddling {
+        export: POWER_EXPORT.to_vec(),
+        worked: Mutex::new(Vec::new()),
+    };
+    let outcome = mgr.restore_backup_with(&meddling, &valid.id).await.unwrap();
+    assert_eq!(outcome.inspection.id, valid.id);
+    assert_eq!(
+        outcome.inspection.integrity_status,
+        BackupIntegrityStatus::Verified
+    );
+    assert_eq!(
+        outcome.inspection.actual_sha256.as_deref(),
+        Some(outcome.inspection.expected_sha256.as_str())
+    );
+    assert!(meddling.worked.lock().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn zone_a_inspect_and_verify_reject_junctioned_backup_dir_and_hive() {
+    let dir = TempDir::new("zone_a_junction_anchors");
+    let target = dir.path.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let runner = reg(POWER_EXPORT);
+    let record = RegBackupManager::with_dir(target.clone())
+        .export_key_with(&runner, POWER_KEY, "target")
+        .await
+        .unwrap();
+
+    // 1. Junctioned backup directory.
+    let link_dir = dir.path.join("link_backups");
+    create_junction(&link_dir, &target);
+    let link_mgr = RegBackupManager::with_dir(link_dir.clone());
+    assert!(link_mgr.inspect_backups().is_err());
+    assert!(matches!(
+        link_mgr.verify_backup(&record.id),
+        Err(RestoreError::Lookup(BackupLookupError::AnchorsUnreadable(
+            _
+        )))
+    ));
+    let _ = std::fs::remove_dir(&link_dir);
+
+    // 2. Regular backup directory with a junction planted at `anchors.dat`.
+    let planted_dir = dir.path.join("planted");
+    std::fs::create_dir(&planted_dir).unwrap();
+    let planted_hive = planted_dir.join(HIVE_FILE);
+    create_junction(&planted_hive, &target);
+    let planted_mgr = RegBackupManager::with_dir(planted_dir.clone());
+    assert!(planted_mgr.inspect_backups().is_err());
+    assert!(matches!(
+        planted_mgr.verify_backup(&record.id),
+        Err(RestoreError::Lookup(BackupLookupError::AnchorsUnreadable(
+            _
+        )))
+    ));
+    let _ = std::fs::remove_dir(&planted_hive);
 }

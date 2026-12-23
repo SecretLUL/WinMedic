@@ -2,10 +2,11 @@
 
 use super::TAB_HOME;
 use super::state::{App, BeforeScan, repair_waits_for_restart};
-use crate::engine::runner::{RepairEvent, RepairOptions, ScanEvent};
+use crate::engine::runner::{RepairEvent, RepairOptions, RepairRunOutcome, ScanEvent};
 use crate::modules::ModuleStatus;
 use std::time::Instant;
 use tokio::sync::mpsc::channel;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 impl App {
@@ -60,7 +61,6 @@ impl App {
             module_statuses: self.module_statuses.clone(),
             module_progress_list: self.scan.module_progress_list.clone(),
             not_checked: std::mem::take(&mut self.scan.not_checked),
-            health_score: self.scan.health_score,
             last_diff: self.scan.last_diff.clone(),
             last_repair: self.repair.last_repair.take(),
             last_simulation: self.repair.last_simulation.take(),
@@ -147,8 +147,6 @@ impl App {
         self.repair.failed_count = 0;
         self.repair.tally.clear();
         self.repair.started_at = Some(Instant::now());
-        self.repair.fix_started_at = None;
-        self.repair.vss_started_at = None;
         self.repair.vss_seconds = None;
         self.repair.vss_failed = false;
         self.repair.remaining_on_cancel = 0;
@@ -175,22 +173,30 @@ impl App {
         });
 
         let (tx, rx) = channel::<RepairEvent>(100);
+        let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
         self.repair.event_rx = Some(rx);
+        self.repair.outcome_rx = Some(outcome_rx);
 
         let cancel = CancellationToken::new();
         self.cancel_token = Some(cancel.clone());
 
-        let mut issues_clone = self.issues.clone();
+        let mut issues_for_run = self.issues.clone();
         let engine_clone = self.engine.clone();
         let options = RepairOptions {
             create_vss,
             ..RepairOptions::from_config(&self.config, self.dry_run)
         };
 
+        // Keep one progress sender alive until `outcome_tx` is fulfilled so
+        // `event_rx` cannot observe `Disconnected` before `outcome_rx` receives
+        // the authoritative `RepairRunOutcome`.
+        let keep_tx = tx.clone();
         handle.spawn(async move {
-            engine_clone
-                .run_repairs(&mut issues_clone, options, tx, cancel)
+            let outcome = engine_clone
+                .run_repairs(&mut issues_for_run, options, tx, cancel)
                 .await;
+            let _ = outcome_tx.send(outcome);
+            drop(keep_tx);
         });
 
         self.status_message = Some(if self.dry_run {

@@ -3,26 +3,13 @@
 //! Anything that touches the system without the user having just pressed the
 //! key for it goes through a [`ConfirmRequest`] first.
 
-use super::state::App;
+use super::state::{App, ConfirmModal};
 use super::{BackgroundEvent, DropGuard};
 use crate::config::AppConfig;
-use crate::safety::reg_backup::{BackupRecord, RegBackupManager};
-use crate::safety::restore_point::RestorePointService;
-use crate::utils::cmd::SystemCommandRunner;
 use crate::utils::self_remove;
-use crate::utils::self_update::{
-    self, InstallPlan, InstallProgress, SelfUpdateService, UpdateFailure,
-};
-use crate::utils::updater::{self, UpdateCheckOutcome, UpdateDownload};
-use std::future::Future;
-use std::pin::Pin;
-use std::time::Duration;
-
-/// Boxed future returned by [`SystemActions::list_restore_points`].
-pub type RestorePointsFuture = Pin<Box<dyn Future<Output = Vec<String>> + Send>>;
-
-/// Boxed future returned by [`SystemActions::check_for_update`].
-pub type UpdateCheckFuture = Pin<Box<dyn Future<Output = UpdateCheckOutcome> + Send>>;
+use crate::utils::self_update::{InstallPlan, InstallProgress, UpdateFailure};
+use crate::utils::updater::UpdateDownload;
+use std::sync::Arc;
 
 /// Budget for each transfer an in-place update makes.
 ///
@@ -30,271 +17,6 @@ pub type UpdateCheckFuture = Pin<Box<dyn Future<Output = UpdateCheckOutcome> + S
 /// several-megabyte binary over whatever connection the user has, and a timeout
 /// here throws the download away.
 const UPDATE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// Everything this app is allowed to do to the machine it is running on.
-///
-/// This is the app's OS seam, in the spirit of the `CommandRunner` and
-/// `CleanerPaths` seams the modules already use: it exists so that accepting a
-/// dialog or starting a repair run can be exercised without the machine running
-/// the code opening a browser window or collecting restore points.
-///
-/// [`Default`] is deliberately the *inert* set, so an [`App`] built anywhere —
-/// a test, a future tool, a benchmark — cannot reach the desktop by accident.
-/// The real actions are installed once, explicitly, by the desktop front end
-/// via [`App::enable_real_system_actions`].
-#[derive(Debug, Clone, Copy)]
-pub struct SystemActions {
-    /// Hand a release URL to the OS so it opens in the default browser.
-    pub open_release_page: fn(&str) -> Result<(), String>,
-    /// Open WinMedic's bug report form, filled in for a crash, in the default
-    /// browser.
-    pub open_issue_form: fn(&str) -> Result<(), String>,
-    /// Download a release, verify it and replace this executable with it.
-    /// Inert by default, for the same reason as the rest of this struct: a
-    /// test that accepts the update dialog must not start downloading
-    /// executables onto the machine running the suite.
-    pub self_update: SelfUpdateService,
-    /// Start the executable an update just installed, so the new version is
-    /// running without the user starting it again.
-    pub start_installed_update: fn(&std::path::Path) -> Result<(), String>,
-    /// Where a repair run's restore point comes from. Read when the engine is
-    /// built, so changing it means rebuilding the engine — which is why
-    /// [`App::enable_real_system_actions`] exists instead of a plain
-    /// assignment.
-    pub restore_point: RestorePointService,
-    /// List Windows System Restore points asynchronously (PowerShell
-    /// `Get-ComputerRestorePoint` in production; inert empty list in tests).
-    pub list_restore_points: fn() -> RestorePointsFuture,
-    /// List recorded registry backups from disk/registry (inert empty list in tests).
-    pub list_backups: fn() -> Vec<BackupRecord>,
-    /// Import a registry backup (`reg import`), from a blocking thread.
-    pub restore_registry: fn(&str) -> Result<String, String>,
-    /// Where the window's "Export report" writes. The inert one is the temp
-    /// folder, so a test that exports leaves the real reports folder alone.
-    pub reports_dir: fn() -> std::path::PathBuf,
-    /// Reboot the machine to finalize repairs that require a system restart.
-    pub restart_system: fn() -> Result<(), String>,
-    /// Whether the latest scan may be written back to `%ProgramData%\WinMedic`.
-    ///
-    /// Off by default for the same reason as everything above it: `cargo test`
-    /// builds dozens of `App`s and ticks their checkboxes, and none of that may
-    /// overwrite the scan the developer's own WinMedic left behind.
-    pub persist_scan_state: bool,
-    /// Whether settings may be written back to `%ProgramData%\WinMedic`.
-    ///
-    /// Off by default for the same reason: a test that changes a setting must
-    /// not rewrite the developer's own configuration.
-    pub persist_config: bool,
-    /// Remove the scheduled task and the Run entry earlier versions left in
-    /// Windows, and say whether there was a task
-    /// ([`crate::utils::legacy_registrations`]).
-    pub clean_up_legacy_registrations: fn() -> Result<bool, String>,
-    /// Note that WinMedic is to be removed from this PC. The window then
-    /// closes, and `main` does the removing once it has
-    /// ([`crate::utils::self_remove`]). Inert by default: a test that
-    /// confirms the dialog must not have the test run delete the settings,
-    /// logs and registry backups of the developer's own WinMedic.
-    pub request_removal: fn(),
-    /// Send a usage report the user agreed to, and write it into the log
-    /// folder ([`crate::utils::usage_data::send_in_background`]). Inert by
-    /// default: no test and no off-screen render sends anything anywhere.
-    pub send_usage_data: fn(crate::utils::usage_data::Receiver, String),
-    /// Write UTF-8 text to the OS clipboard. Inert by default so tests never
-    /// touch the maintainer's desktop clipboard; wired to Win32
-    /// `CF_UNICODETEXT` only in [`SystemActions::real`].
-    pub copy_to_clipboard_fn: fn(&str) -> Result<(), String>,
-    /// Query GitHub for a newer WinMedic release (`include_prereleases`).
-    /// Inert by default (returns [`UpdateCheckOutcome::UpToDate`]) so tests
-    /// never hit `api.github.com`.
-    pub check_for_update: fn(bool) -> UpdateCheckFuture,
-}
-
-fn real_check_for_update(include_prereleases: bool) -> UpdateCheckFuture {
-    Box::pin(async move {
-        let runner = SystemCommandRunner::new();
-        updater::check_for_update_outcome(
-            &runner,
-            env!("CARGO_PKG_VERSION"),
-            Duration::from_secs(5),
-            include_prereleases,
-        )
-        .await
-    })
-}
-
-fn inert_check_for_update(_include_prereleases: bool) -> UpdateCheckFuture {
-    Box::pin(async { UpdateCheckOutcome::UpToDate })
-}
-
-fn real_restore_registry(file_path: &str) -> Result<String, String> {
-    tokio::runtime::Handle::current().block_on(RegBackupManager::new().restore_key(file_path))
-}
-
-fn real_list_backups() -> Vec<BackupRecord> {
-    RegBackupManager::new().list_backups()
-}
-
-fn real_list_restore_points() -> RestorePointsFuture {
-    Box::pin(crate::safety::restore_point::list_restore_points())
-}
-
-fn inert_list_restore_points() -> RestorePointsFuture {
-    Box::pin(async { Vec::new() })
-}
-
-fn real_reports_dir() -> std::path::PathBuf {
-    crate::utils::known_folders::app_reports_dir()
-}
-
-/// shutdown.exe returns as soon as Windows has accepted the restart or refused
-/// it, so it is waited for: a refusal keeps the window open and says so.
-///
-/// Without a window, or it gets a console of its own that flashes up: this
-/// process gave its console back. Without stdio, because there is none to pass
-/// on.
-fn real_restart_system() -> Result<(), String> {
-    use std::process::Stdio;
-
-    let mut cmd = std::process::Command::new(crate::utils::cmd::system_program("shutdown.exe")?);
-    cmd.args([
-        "/r",
-        "/t",
-        "0",
-        "/c",
-        "WinMedic: Restarting to apply system repairs",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("Could not initiate restart: {}", e))?;
-    match status.code() {
-        Some(0) => Ok(()),
-        Some(code) => Err(format!("shutdown.exe exited with code {code}")),
-        None => Err("shutdown.exe ended without an exit code".to_string()),
-    }
-}
-
-/// Write UTF-8 text to the native Windows clipboard (`CF_UNICODETEXT`) using
-/// pure `windows-sys` bindings. Intended strictly for live desktop runs via
-/// [`SystemActions::real`] and `gui::modals::SystemClipboard`.
-pub(crate) fn write_win32_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::GlobalFree;
-        use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-        };
-        use windows_sys::Win32::System::Memory::{
-            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
-        };
-
-        // CF_UNICODETEXT = 13
-        const CF_UNICODETEXT: u32 = 13;
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = wide.len() * std::mem::size_of::<u16>();
-
-        unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err("Windows clipboard is currently busy.".to_string());
-            }
-            let _ = EmptyClipboard();
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if hmem.is_null() {
-                let _ = CloseClipboard();
-                return Err("Could not allocate clipboard memory.".to_string());
-            }
-            let dst = GlobalLock(hmem) as *mut u16;
-            if dst.is_null() {
-                let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
-                return Err("Could not lock clipboard memory.".to_string());
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hmem);
-            let placed = SetClipboardData(CF_UNICODETEXT, hmem);
-            if placed.is_null() {
-                let _ = GlobalFree(hmem);
-                let _ = CloseClipboard();
-                return Err("Could not place text on the clipboard.".to_string());
-            }
-            let _ = CloseClipboard();
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = text;
-        Err("Clipboard is only supported on Windows.".to_string())
-    }
-}
-
-impl SystemActions {
-    /// Copy UTF-8 text to the clipboard through this seam.
-    pub fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
-        (self.copy_to_clipboard_fn)(text)
-    }
-
-    /// The real thing: opens a browser window, runs `Checkpoint-Computer`,
-    /// reboots the system, writes to the OS clipboard.
-    pub fn real() -> Self {
-        Self {
-            open_release_page: updater::launch_browser,
-            open_issue_form: crate::utils::crash_report::launch_issue_form,
-            self_update: SelfUpdateService::real(),
-            start_installed_update: self_update::start_installed,
-            restore_point: RestorePointService::real(),
-            list_restore_points: real_list_restore_points,
-            list_backups: real_list_backups,
-            restore_registry: real_restore_registry,
-            reports_dir: real_reports_dir,
-            restart_system: real_restart_system,
-            persist_scan_state: true,
-            persist_config: true,
-            clean_up_legacy_registrations: crate::utils::legacy_registrations::clean_up,
-            request_removal: crate::utils::self_remove::request,
-            send_usage_data: crate::utils::usage_data::send_in_background,
-            copy_to_clipboard_fn: write_win32_clipboard,
-            check_for_update: real_check_for_update,
-        }
-    }
-
-    /// Accepts every request and does nothing. The default.
-    pub fn inert() -> Self {
-        Self {
-            open_release_page: |_| Ok(()),
-            open_issue_form: |_| Ok(()),
-            self_update: SelfUpdateService::inert(),
-            start_installed_update: |_| Ok(()),
-            restore_point: RestorePointService::inert(),
-            list_restore_points: inert_list_restore_points,
-            list_backups: Vec::new,
-            restore_registry: |_| Ok("Nothing was imported.".to_string()),
-            reports_dir: std::env::temp_dir,
-            restart_system: || Ok(()),
-            persist_scan_state: false,
-            persist_config: false,
-            clean_up_legacy_registrations: || Ok(false),
-            request_removal: || {},
-            send_usage_data: |_, _| {},
-            copy_to_clipboard_fn: |_| Ok(()),
-            check_for_update: inert_check_for_update,
-        }
-    }
-}
-
-impl Default for SystemActions {
-    fn default() -> Self {
-        Self::inert()
-    }
-}
 
 /// An action that needs an explicit yes before it touches the system.
 #[derive(Debug, Clone)]
@@ -512,36 +234,46 @@ impl ConfirmRequest {
 }
 
 impl App {
-    /// Dialog body for the currently open confirmation modal, reusing the
-    /// precomputed [`ConfirmRequest::Remove`] body so Win32/FS calls are not
-    /// repeated on every GUI frame.
-    pub fn confirm_body(&mut self) -> Option<Vec<String>> {
-        let request = self.pending_confirm.as_ref()?;
-        if matches!(request, ConfirmRequest::Remove) {
-            return Some(
-                self.overlays
-                    .cached_remove_body
-                    .get_or_insert_with(|| ConfirmRequest::Remove.body())
-                    .clone(),
-            );
+    /// Currently open confirmation request, if any.
+    pub fn pending_confirm(&self) -> Option<&ConfirmRequest> {
+        self.modals.confirm.as_ref().map(|m| &m.request)
+    }
+
+    /// Read-only precomputed dialog body for the currently open confirmation
+    /// modal. Built once when the confirmation modal opens so GUI projection
+    /// never mutates [`App`] or runs Win32/FS queries per frame.
+    pub fn confirm_body(&self) -> Option<&[String]> {
+        self.modals.confirm.as_ref().map(|m| m.body.as_slice())
+    }
+
+    /// Open a confirmation modal, precomputing its body once on open.
+    pub fn open_confirm(&mut self, request: ConfirmRequest) {
+        self.modals.confirm = Some(ConfirmModal::new(request));
+    }
+
+    /// Open `request` immediately if no confirmation modal is active, or queue
+    /// it as a deferred confirmation to promote once the active one closes.
+    pub(super) fn open_or_defer_confirm(&mut self, request: ConfirmRequest) {
+        if self.modals.confirm.is_none() {
+            self.open_confirm(request);
+        } else {
+            self.modals.deferred_confirm = Some(request);
         }
-        Some(request.body())
     }
 
     fn promote_deferred_confirm(&mut self) {
-        if self.pending_confirm.is_none()
+        if self.modals.confirm.is_none()
             && !self.should_quit
             && !self.is_busy()
-            && let Some(next) = self.overlays.deferred_confirm.take()
+            && let Some(next) = self.modals.deferred_confirm.take()
         {
-            self.pending_confirm = Some(next);
+            self.open_confirm(next);
         }
     }
 
     pub fn dismiss_confirm(&mut self) {
-        self.overlays.cached_remove_body = None;
-        if let Some(request) = self.pending_confirm.take() {
-            match request {
+        if let Some(modal) = self.modals.confirm.take() {
+            match modal.request {
                 ConfirmRequest::Rollback { .. } => {
                     self.status_message = Some("Cancelled - nothing was changed.".to_string());
                 }
@@ -578,8 +310,7 @@ impl App {
                 Some("WinMedic is still working. Remove it once that has finished.".to_string());
             return;
         }
-        self.overlays.cached_remove_body = Some(ConfirmRequest::Remove.body());
-        self.pending_confirm = Some(ConfirmRequest::Remove);
+        self.open_confirm(ConfirmRequest::Remove);
     }
 
     /// Close the window and have `main` remove WinMedic once it has closed
@@ -591,12 +322,10 @@ impl App {
     fn remove_from_this_pc(&mut self) {
         // Nothing of this window is written back into folders that are
         // about to be deleted, and no update is started on the way out.
-        self.system_actions.persist_config = false;
-        self.system_actions.persist_scan_state = false;
-        self.scan.snapshot_store = crate::engine::scan_diff::ScanSnapshotStore::inert();
+        self.disable_persistence();
         self.update.restart_into = None;
 
-        (self.system_actions.request_removal)();
+        self.host.request_removal();
         self.status_message = Some("Removing WinMedic from this PC...".to_string());
         self.should_quit = true;
     }
@@ -608,13 +337,13 @@ impl App {
     pub fn show_update_notice(&mut self) {
         // Reopening the dialog mid-install would offer to start a second
         // download onto the same staging file.
-        if self.pending_confirm.is_some() || self.is_updating {
+        if self.pending_confirm().is_some() || self.is_updating {
             return;
         }
         let Some(info) = self.available_update.clone() else {
             return;
         };
-        self.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
+        self.open_confirm(ConfirmRequest::UpdateAvailable {
             current_version: info.current_version,
             latest_version: info.latest_version,
             release_url: info.release_url,
@@ -630,7 +359,7 @@ impl App {
     /// with a working WinMedic and the manual route, plus the reason the
     /// automatic one was abandoned.
     pub(super) fn fall_back_to_browser(&mut self, release_url: &str, reason: &str) {
-        self.status_message = Some(match (self.system_actions.open_release_page)(release_url) {
+        self.status_message = Some(match self.host.open_release_page(release_url) {
             Ok(()) => format!(
                 "Update not installed ({}). The release page is open in your browser.",
                 reason
@@ -691,7 +420,7 @@ impl App {
             }
         });
 
-        let service = self.system_actions.self_update;
+        let service = self.host.self_update_service();
         let tx = self.bg_tx.clone();
         handle.spawn(async move {
             let guard_tx = tx.clone();
@@ -727,13 +456,13 @@ impl App {
             self.update.restart_into = None;
             return;
         }
-        if self.is_busy() || self.dialog_open() || self.overlays.deferred_confirm.is_some() {
+        if self.is_busy() || self.dialog_open() || self.modals.deferred_confirm.is_some() {
             return;
         }
         let Some(exe) = self.update.restart_into.take() else {
             return;
         };
-        match (self.system_actions.start_installed_update)(&exe) {
+        match self.host.start_installed_update(&exe) {
             Ok(()) => self.should_quit = true,
             Err(e) => {
                 self.status_message = Some(format!(
@@ -745,12 +474,11 @@ impl App {
 
     /// Execute whatever action the confirmation dialog was asking about.
     pub fn confirm_pending_action(&mut self) {
-        self.overlays.cached_remove_body = None;
-        let Some(request) = self.pending_confirm.take() else {
+        let Some(modal) = self.modals.confirm.take() else {
             return;
         };
 
-        match request {
+        match modal.request {
             ConfirmRequest::Rollback {
                 description,
                 file_path,
@@ -766,7 +494,7 @@ impl App {
                 self.status_message = Some(format!("Restoring '{}'...", description));
 
                 let tx = self.bg_tx.clone();
-                let restore = self.system_actions.restore_registry;
+                let host = Arc::clone(&self.host);
                 handle.spawn_blocking(move || {
                     let guard_tx = tx.clone();
                     let guard = DropGuard::new(move || {
@@ -775,7 +503,7 @@ impl App {
                             message: "Rollback failed unexpectedly.".to_string(),
                         });
                     });
-                    let (success, message) = match restore(&file_path) {
+                    let (success, message) = match host.restore_registry(&file_path) {
                         Ok(msg) => (true, msg),
                         Err(err) => (false, format!("Rollback failed: {}", err)),
                     };
@@ -796,7 +524,7 @@ impl App {
                     None => {
                         // Without a checksum the browser *is* what the button
                         // offered, so this is not a fallback from a failure.
-                        if let Err(e) = (self.system_actions.open_release_page)(&release_url) {
+                        if let Err(e) = self.host.open_release_page(&release_url) {
                             self.status_message =
                                 Some(format!("Could not launch a browser: {}", e));
                         } else {
@@ -810,15 +538,15 @@ impl App {
                 self.promote_deferred_confirm();
             }
             ConfirmRequest::RestartRequired { .. } => {
-                self.overlays.deferred_confirm = None;
-                if let Err(e) = (self.system_actions.restart_system)() {
+                self.modals.deferred_confirm = None;
+                if let Err(e) = self.host.restart_system() {
                     self.status_message = Some(format!("System restart failed: {}", e));
                 } else {
                     self.should_quit = true;
                 }
             }
             ConfirmRequest::Remove => {
-                self.overlays.deferred_confirm = None;
+                self.modals.deferred_confirm = None;
                 self.remove_from_this_pc();
             }
             ConfirmRequest::RepairWithoutRestorePoint { .. } => {

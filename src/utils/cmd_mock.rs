@@ -2,7 +2,6 @@
 
 use crate::utils::cmd::{CmdOutput, CommandRunner, timed_out};
 use crate::utils::pnp::PnpDevice;
-use crate::utils::registry::RegValue;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +18,6 @@ type CmdResult = Result<CmdOutput, String>;
 type ResponseEntries = Vec<(String, CmdResult)>;
 type ResponseAfterEntries = Vec<(String, String, CmdResult)>;
 type SequenceEntries = Vec<(String, VecDeque<CmdResult>)>;
-type RegistryValueEntries = Vec<(String, Result<Vec<RegValue>, String>)>;
 
 /// Custom callback hook matching `(program, args)` to an optional result.
 type CommandHook = Arc<dyn Fn(&str, &[&str]) -> Option<CmdResult> + Send + Sync + 'static>;
@@ -40,7 +38,6 @@ pub struct MockCommandRunner {
     devices: Arc<Mutex<Vec<PnpDevice>>>,
     devices_after: Arc<Mutex<Vec<DevicesAfter>>>,
     written_files: Arc<Mutex<Vec<WrittenFile>>>,
-    registry_values: Arc<Mutex<RegistryValueEntries>>,
 }
 
 impl MockCommandRunner {
@@ -142,18 +139,6 @@ impl MockCommandRunner {
             .lock()
             .unwrap()
             .push((trigger.into(), devices));
-    }
-
-    /// Configure an answer for [`CommandRunner::registry_string_values`].
-    pub fn set_registry_string_values(
-        &self,
-        key: impl Into<String>,
-        result: Result<Vec<RegValue>, String>,
-    ) {
-        self.registry_values
-            .lock()
-            .unwrap()
-            .push((key.into(), result));
     }
 
     /// For a command that writes a file, such as `reg export`: whenever a
@@ -284,15 +269,6 @@ impl CommandRunner for MockCommandRunner {
             .find(|(trigger, _)| executed.iter().any(|done| done.contains(trigger.as_str())))
             .map(|(_, devices)| devices.clone());
         Ok(after.unwrap_or_else(|| self.devices.lock().unwrap().clone()))
-    }
-
-    fn registry_string_values(&self, key: &str) -> Option<Result<Vec<RegValue>, String>> {
-        self.registry_values
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, res)| res.clone())
     }
 }
 

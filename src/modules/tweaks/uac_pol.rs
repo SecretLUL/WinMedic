@@ -4,10 +4,10 @@
 //! Covers three security-health checks:
 //! 1. **Disabled UAC (`tweak_uac_disabled`):** detects
 //!    `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\EnableLUA == 0`
-//!    via an injectable [`UacRegistry`] seam. Repair is opt-in
-//!    (`RiskScore::High`, unticked by default, reboot required), saves an
-//!    anchored single-value `.reg` backup via [`RegBackupManager::backup_dword_value`]
-//!    when `config.auto_backup_registry` is enabled, sets `EnableLUA = 1`, and
+//!    via the shared [`RegistryStore`] / [`SafeRegistry`] transactional module.
+//!    Repair is opt-in (`RiskScore::High`, unticked by default, reboot
+//!    required), saves an anchored single-value `.reg` backup when
+//!    `config.auto_backup_registry` is enabled, sets `EnableLUA = 1`, and
 //!    reads the value back to verify.
 //! 2. **Corrupt or 0-byte local Group Policy (`tweak_pol_machine_corrupt`,
 //!    `tweak_pol_user_corrupt`):** checks `Machine\Registry.pol` and
@@ -32,6 +32,7 @@ use crate::engine::issue::{BY_HAND, Issue, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted};
+use crate::utils::registry::{BackupSpec, RegData, RegView, RegistryStore, SafeRegistry};
 use crate::utils::system_info::on_fixed_drive;
 use serde::Deserialize;
 use std::io::Read;
@@ -111,77 +112,6 @@ impl UacPolPaths {
     }
 }
 
-/// Injectable registry seam for reading and restoring `EnableLUA` without
-/// touching the host registry in unit tests.
-pub trait UacRegistry: Send + Sync {
-    /// Read a `REG_DWORD` value at `key\name`, or `Ok(None)` when absent or not
-    /// stored as a 4-byte `REG_DWORD`.
-    fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String>;
-
-    /// Write a `REG_DWORD` value at `key\name`.
-    fn write_dword(&self, key: &str, name: &str, value: u32) -> Result<(), String>;
-}
-
-/// Production Win32 (`winreg`) implementation backed by the 64-bit HKLM view.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Win32UacRegistry;
-
-fn parse_hklm_subkey(key: &str) -> Result<&str, String> {
-    let trimmed = key.trim_end_matches('\\');
-    for prefix in [r"HKLM\", r"HKEY_LOCAL_MACHINE\"] {
-        if trimmed
-            .get(..prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-        {
-            return Ok(&trimmed[prefix.len()..]);
-        }
-    }
-    Err(format!("Unsupported HKLM registry key path: {key}"))
-}
-
-impl UacRegistry for Win32UacRegistry {
-    fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String> {
-        use winreg::RegKey;
-        use winreg::enums::RegType::REG_DWORD;
-        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
-
-        let subkey = parse_hklm_subkey(key)?;
-        let opened = match RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_64KEY)
-        {
-            Ok(k) => k,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{key} could not be read: {e}")),
-        };
-        match opened.get_raw_value(name) {
-            Ok(raw) => {
-                if raw.vtype == REG_DWORD
-                    && let Ok(bytes) = <[u8; 4]>::try_from(raw.bytes.as_ref())
-                {
-                    Ok(Some(u32::from_le_bytes(bytes)))
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{key}\\{name} could not be read: {e}")),
-        }
-    }
-
-    fn write_dword(&self, key: &str, name: &str, value: u32) -> Result<(), String> {
-        use winreg::RegKey;
-        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY};
-
-        let subkey = parse_hklm_subkey(key)?;
-        let opened = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(subkey, KEY_SET_VALUE | KEY_WOW64_64KEY)
-            .map_err(|e| format!("{key} could not be opened for writing: {e}"))?;
-        opened
-            .set_value(name, &value)
-            .map_err(|e| format!("{key}\\{name} could not be written: {e}"))
-    }
-}
-
 /// Outcome of reading a `Registry.pol` file header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolFileRead {
@@ -209,47 +139,30 @@ pub trait PolicyFs: Send + Sync {
 }
 
 /// Production filesystem implementation refusing symlinks, junctions, and
-/// non-regular files.
+/// non-regular files through the central [`crate::utils::acl`] gatekeeper
+/// (`FILE_FLAG_OPEN_REPARSE_POINT` + parent directory pin + `same_final_path`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdPolicyFs;
 
-fn ensure_regular_non_reparse_file(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} could not be inspected: {e}", path.display())),
-    };
-    #[cfg(windows)]
-    let is_reparse = {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    };
-    #[cfg(not(windows))]
-    let is_reparse = meta.file_type().is_symlink();
-    if is_reparse {
-        return Err(format!("{} is a symbolic link or junction", path.display()));
-    }
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    Ok(Some(meta))
-}
-
 impl PolicyFs for StdPolicyFs {
     fn read_pol(&self, path: &Path) -> Result<PolFileRead, String> {
-        let Some(meta) = ensure_regular_non_reparse_file(path)? else {
-            return Ok(PolFileRead::Missing);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let mut file = match crate::utils::acl::open_file_no_follow(path, &mut opts, false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PolFileRead::Missing),
+            Err(e) => return Err(format!("{} could not be opened: {e}", path.display())),
         };
-        let len = meta.len();
+        let len = file
+            .metadata()
+            .map_err(|e| format!("{} could not be inspected: {e}", path.display()))?
+            .len();
         if len == 0 {
             return Ok(PolFileRead::Present {
                 len: 0,
                 header: Vec::new(),
             });
         }
-        let mut file = std::fs::File::open(path)
-            .map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
         let mut buf = [0u8; 8];
         let mut filled = 0usize;
         while filled < buf.len() {
@@ -267,9 +180,13 @@ impl PolicyFs for StdPolicyFs {
     }
 
     fn read_all(&self, path: &Path) -> Result<Vec<u8>, String> {
-        let Some(meta) = ensure_regular_non_reparse_file(path)? else {
-            return Err(format!("{} does not exist", path.display()));
-        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let file = crate::utils::acl::open_file_no_follow(path, &mut opts, false)
+            .map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{} could not be inspected: {e}", path.display()))?;
         if meta.len() > MAX_POL_BACKUP_BYTES {
             return Err(format!(
                 "{} is {} bytes, exceeding the {} byte automatic backup limit",
@@ -278,8 +195,6 @@ impl PolicyFs for StdPolicyFs {
                 MAX_POL_BACKUP_BYTES
             ));
         }
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
         let mut bytes = Vec::new();
         file.take(MAX_POL_BACKUP_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -295,11 +210,11 @@ impl PolicyFs for StdPolicyFs {
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), String> {
-        if ensure_regular_non_reparse_file(path)?.is_none() {
-            return Ok(());
+        match crate::utils::acl::remove_file_no_follow(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{} could not be removed: {e}", path.display())),
         }
-        std::fs::remove_file(path)
-            .map_err(|e| format!("{} could not be removed: {e}", path.display()))
     }
 }
 
@@ -340,15 +255,15 @@ impl PathExistence for StdPathExistence {
 /// mock-runner unit tests that do not opt into these checks.
 #[derive(Clone, Default)]
 pub struct UacPolSeams {
-    pub uac_registry: Option<Arc<dyn UacRegistry>>,
+    pub uac_registry: Option<Arc<dyn RegistryStore>>,
     pub policy_fs: Option<Arc<dyn PolicyFs>>,
     pub path_probe: Option<Arc<dyn PathExistence>>,
 }
 
 impl UacPolSeams {
-    pub fn production() -> Self {
+    pub fn production(uac_registry: Arc<dyn RegistryStore>) -> Self {
         Self {
-            uac_registry: Some(Arc::new(Win32UacRegistry)),
+            uac_registry: Some(uac_registry),
             policy_fs: Some(Arc::new(StdPolicyFs)),
             path_probe: Some(Arc::new(StdPathExistence)),
         }
@@ -1008,18 +923,6 @@ pub(crate) fn handles_issue(issue_id: &str) -> bool {
     )
 }
 
-async fn read_uac_async(reg: Arc<dyn UacRegistry>) -> Result<Option<u32>, String> {
-    tokio::task::spawn_blocking(move || reg.read_dword(UAC_POLICY_KEY, ENABLE_LUA_VALUE))
-        .await
-        .map_err(|e| format!("UAC registry read task failed: {e}"))?
-}
-
-async fn write_uac_async(reg: Arc<dyn UacRegistry>, value: u32) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || reg.write_dword(UAC_POLICY_KEY, ENABLE_LUA_VALUE, value))
-        .await
-        .map_err(|e| format!("UAC registry write task failed: {e}"))?
-}
-
 async fn read_pol_async(fs: Arc<dyn PolicyFs>, path: PathBuf) -> Result<PolFileRead, String> {
     tokio::task::spawn_blocking(move || fs.read_pol(&path))
         .await
@@ -1043,7 +946,11 @@ pub(crate) async fn scan(
 
     // 1. Disabled UAC (EnableLUA == 0)
     if let Some(reg) = &seams.uac_registry {
-        match read_uac_async(Arc::clone(reg)).await {
+        let safe = SafeRegistry::new(Arc::clone(reg));
+        match safe
+            .read_dword(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64)
+            .await
+        {
             Ok(Some(0)) => issues.push(build_uac_issue(config, &paths.backup_dir)),
             Ok(_) => {}
             Err(_) => not_checked.push(UAC_NOT_CHECKED),
@@ -1124,9 +1031,18 @@ async fn fix_uac(
         return Err("UAC registry backend is not configured for this tweaks module.".to_string());
     };
 
-    let current = read_uac_async(Arc::clone(reg)).await.map_err(|e| {
-        format!("Could not read {UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} ({e}). Nothing was changed.")
-    })?;
+    let safe = SafeRegistry::new(Arc::clone(reg))
+        .with_backup_dir(backup_dir.to_path_buf())
+        .with_auto_backup(config.auto_backup_registry);
+
+    let current = safe
+        .read_dword(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64)
+        .await
+        .map_err(|e| {
+            format!(
+                "Could not read {UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} ({e}). Nothing was changed."
+            )
+        })?;
     match current {
         Some(0) => {}
         Some(_) | None => {
@@ -1137,48 +1053,26 @@ async fn fix_uac(
         }
     }
 
-    let backup_path = if config.auto_backup_registry {
-        let dir = backup_dir.to_path_buf();
-        let record = tokio::task::spawn_blocking(move || {
-            RegBackupManager::with_dir(dir).backup_dword_value(
+    let backup_record = safe
+        .set_value_verified(
+            UAC_POLICY_KEY,
+            ENABLE_LUA_VALUE,
+            &RegData::Dword(1),
+            RegView::Wow64_64,
+            Some(BackupSpec::value(
                 UAC_POLICY_KEY,
                 ENABLE_LUA_VALUE,
-                0,
+                RegView::Wow64_64,
                 "Before re-enabling User Account Control (EnableLUA = 1)",
-            )
-        })
-        .await
-        .map_err(|e| format!("Aborted: registry backup task failed ({e}). Nothing was changed."))?
-        .map_err(|e| {
-            format!(
-                "Aborted: the registry backup of '{UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE}' failed ({e}). Nothing was changed."
-            )
-        })?;
-        Some(record.file_path)
-    } else {
-        None
-    };
-
-    let backup_suffix = backup_path
-        .as_deref()
-        .map(|p| format!(" Backup saved at {p}."))
-        .unwrap_or_default();
-
-    write_uac_async(Arc::clone(reg), 1).await.map_err(|e| {
-        format!("Could not set {UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} to 1 ({e}).{backup_suffix}")
-    })?;
-
-    let after = read_uac_async(Arc::clone(reg)).await.map_err(|e| {
-        format!(
-            "Wrote {UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} = 1, but could not re-read it to verify ({e}).{backup_suffix}"
+            )),
         )
-    })?;
-    if after != Some(1) {
-        return Err(format!(
-            "Wrote {UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} = 1, but read-back returned {} instead of 1.{backup_suffix}",
-            after.map_or_else(|| "nothing".to_string(), |v| format!("0x{v:x}"))
-        ));
-    }
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let backup_suffix = backup_record
+        .as_ref()
+        .map(|rec| format!(" Backup saved at {}.", rec.file_path))
+        .unwrap_or_default();
 
     Ok(format!(
         "Re-enabled User Account Control ({UAC_POLICY_KEY}\\{ENABLE_LUA_VALUE} = 1).{backup_suffix} Restart Windows for the change to take effect."

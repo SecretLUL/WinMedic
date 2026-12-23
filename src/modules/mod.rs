@@ -25,8 +25,6 @@ pub mod audio_health;
 pub mod crash_timeline;
 /// Offline / WinRE diagnostic and repair module (`--offline <WindowsDir>`).
 pub mod offline;
-/// Offline WinRE boot-killer rescue checks and repairs, for [`offline`].
-pub mod offline_rescue;
 /// Low virtual memory (Resource-Exhaustion-Detector Event 2004) diagnostics, for [`crash_analysis`].
 pub(crate) mod oom_events;
 /// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
@@ -39,6 +37,9 @@ pub(crate) mod storage_reliability;
 pub mod storage_vss;
 /// Vulkan ICD driver manifest checks and orphan cleanup, for [`devices`].
 pub mod vulkan_driver;
+/// Target-agnostic Windows diagnostic rules (BCD, Winlogon, Profiles, Policies)
+/// shared by online [`tweaks`] and offline WinRE [`offline`] checks.
+pub mod windows_rules;
 pub use system_integrity::{feature_rollback, install_media};
 pub use tweaks::service_chain;
 
@@ -442,6 +443,7 @@ pub fn get_all_modules_with_runner_and_paths(
         runner,
         cleaner_paths,
         crate::safety::audit::AuditLogger::inert(),
+        false,
     )
 }
 
@@ -450,7 +452,25 @@ fn all_modules(
     runner: Arc<dyn crate::utils::cmd::CommandRunner>,
     cleaner_paths: system_cleaner::CleanerPaths,
     history: crate::safety::audit::AuditLogger,
+    live: bool,
 ) -> Vec<Arc<dyn DiagnosticModule>> {
+    let registry: Arc<dyn crate::utils::registry::RegistryStore> = if live {
+        Arc::new(crate::utils::registry::WindowsRegistryStore::live(
+            runner.clone(),
+        ))
+    } else {
+        Arc::new(crate::utils::registry::WindowsRegistryStore::via_runner(
+            runner.clone(),
+        ))
+    };
+    let tweaks_module = {
+        let m = tweaks::TweaksModule::with_runner(cfg.clone(), runner.clone());
+        if live {
+            m.with_live_os_seams(registry.clone())
+        } else {
+            m.with_registry(registry.clone())
+        }
+    };
     vec![
         Arc::new(
             system_integrity::SystemIntegrityModule::with_runner(runner.clone())
@@ -462,6 +482,7 @@ fn all_modules(
         )),
         Arc::new(
             network::NetworkModule::with_runner(runner.clone())
+                .with_registry(registry.clone())
                 .backing_up_registry(cfg.auto_backup_registry)
                 .restarting_services(cfg.auto_restart_services),
         ),
@@ -470,10 +491,10 @@ fn all_modules(
             cfg.clone(),
             runner.clone(),
         )),
-        Arc::new(registry_startup::RegistryStartupModule::with_runner(
-            cfg.clone(),
-            runner.clone(),
-        )),
+        Arc::new(
+            registry_startup::RegistryStartupModule::with_runner(cfg.clone(), runner.clone())
+                .with_registry(registry.clone()),
+        ),
         Arc::new(system_cleaner::SystemCleanerModule::with_runner_and_paths(
             cfg.clone(),
             runner.clone(),
@@ -483,36 +504,36 @@ fn all_modules(
             scheduled_tasks::ScheduledTasksModule::with_runner(runner.clone())
                 .reading_history(history),
         ),
-        Arc::new(page_file::PageFileModule::with_runner(runner.clone())),
+        Arc::new(
+            page_file::PageFileModule::with_runner(runner.clone()).with_registry(registry.clone()),
+        ),
         Arc::new(whea_logger::WheaLoggerModule::with_runner(
             cfg.clone(),
             runner.clone(),
         )),
-        Arc::new(crash_analysis::CrashAnalysisModule::with_runner(
-            cfg.clone(),
-            runner.clone(),
-        )),
-        Arc::new(tweaks::TweaksModule::with_runner(
-            cfg.clone(),
-            runner.clone(),
-        )),
-        Arc::new(clock_restart::ClockRestartModule::with_runner(
-            cfg.clone(),
-            runner.clone(),
-        )),
+        Arc::new(
+            crash_analysis::CrashAnalysisModule::with_runner(cfg.clone(), runner.clone())
+                .with_registry(registry.clone()),
+        ),
+        Arc::new(tweaks_module),
+        Arc::new(
+            clock_restart::ClockRestartModule::with_runner(cfg.clone(), runner.clone())
+                .with_registry(registry.clone()),
+        ),
         Arc::new(
             devices::DevicesModule::with_runner(runner.clone())
+                .with_registry(registry.clone())
                 .restarting_services(cfg.auto_restart_services)
                 .backing_up_registry(cfg.auto_backup_registry),
         ),
-        Arc::new(search_index::SearchIndexModule::with_runner(
-            cfg.clone(),
-            runner.clone(),
-        )),
-        Arc::new(shell_folders::ShellFoldersModule::with_runner(
-            cfg.clone(),
-            runner.clone(),
-        )),
+        Arc::new(
+            search_index::SearchIndexModule::with_runner(cfg.clone(), runner.clone())
+                .with_registry(registry.clone()),
+        ),
+        Arc::new(
+            shell_folders::ShellFoldersModule::with_runner(cfg.clone(), runner.clone())
+                .with_registry(registry),
+        ),
         Arc::new(power_battery::PowerBatteryModule::with_runner(
             cfg.clone(),
             runner,
@@ -533,6 +554,7 @@ pub fn get_all_modules(cfg: &ModuleConfig) -> Vec<Arc<dyn DiagnosticModule>> {
         Arc::new(crate::utils::cmd::SystemCommandRunner::new()),
         system_cleaner::CleanerPaths::from_env_remembering(),
         crate::safety::audit::AuditLogger::real(),
+        true,
     )
 }
 

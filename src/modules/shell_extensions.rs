@@ -10,10 +10,15 @@
 //! the CLSID keys an extension is registered under.
 
 use crate::engine::issue::{BY_HAND, Issue, RepairPace, RiskScore, Severity};
-use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted, windows_root};
 use crate::utils::event_xml::{EventRecord, event_query, read_events};
-use crate::utils::registry::{self, RegKeyValues};
+use crate::utils::registry::{
+    self, BackupSpec, RegData, RegKeyValues, RegView, SafeRegistry, SetValueOp,
+};
+pub use crate::utils::registry::{
+    SHELL_EXTENSIONS_BLOCKED_KEY as BLOCKED_KEY,
+    SHELL_EXTENSIONS_BLOCKED_PREFIX as BLOCKED_BY_WINMEDIC,
+};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
@@ -23,20 +28,6 @@ const APP_ERROR_PROVIDER: &str = "Application Error";
 const CRASH_DAYS: u64 = 30;
 /// One crash may be bad luck.
 const MIN_CRASHES: usize = 2;
-
-/// Where Explorer is told not to load an extension: a value named after its
-/// CLSID.
-pub const BLOCKED_KEY: &str =
-    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
-
-/// How the data of every value [`BLOCKED_KEY`] got from WinMedic starts. A
-/// rollback tells WinMedic's own blocks from other programs' by it.
-pub const BLOCKED_BY_WINMEDIC: &str = "Blocked by WinMedic: ";
-/// Where extensions are registered, for every user and for this one.
-const CLSID_KEYS: [&str; 2] = [
-    r"HKLM\SOFTWARE\Classes\CLSID",
-    r"HKCU\Software\Classes\CLSID",
-];
 
 /// The findings' id prefix; the DLL's file name follows.
 pub const ID_PREFIX: &str = "crash_shellext_";
@@ -255,6 +246,7 @@ async fn crashes(
 /// One finding per module outside Windows that Explorer keeps crashing in.
 pub async fn findings(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     module_id: &str,
     windows_dir: &str,
     backing_up: bool,
@@ -265,7 +257,7 @@ pub async fn findings(
         // blocked or its program uninstalled, while Explorer no longer loads
         // it and neither repair can do more. A registry that cannot be read
         // leaves the crashes standing; the repair reads it again.
-        if left_to_block(runner, &crash.module_path)
+        if left_to_block(reg, &crash.module_path)
             .await
             .is_ok_and(|left| left.is_empty())
         {
@@ -527,110 +519,23 @@ pub fn clsids_of(keys: &[RegKeyValues], module_path: &str) -> Vec<String> {
     clsids_from_pairs(&pairs, module_path)
 }
 
-/// Enumerate `(clsid, InprocServer32 default value)` directly from Windows
-/// registry hives with full UTF-16 Unicode fidelity (avoiding `reg.exe` OEM
-/// code-page mangling on non-ASCII paths).
-#[cfg(windows)]
-fn read_clsid_pairs_winreg() -> Result<Vec<(String, String)>, String> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
-
-    let mut pairs = Vec::new();
-    let roots = [
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\CLSID"),
-        (HKEY_CURRENT_USER, r"Software\Classes\CLSID"),
-    ];
-    for (hive, subkey) in roots {
-        let clsid_root = match RegKey::predef(hive).open_subkey_with_flags(subkey, KEY_READ) {
-            Ok(key) => key,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("Could not open {subkey}: {e}")),
-        };
-        for name in clsid_root.enum_keys().flatten() {
-            if !name.starts_with('{') {
-                continue;
-            }
-            let Ok(inproc) =
-                clsid_root.open_subkey_with_flags(format!(r"{name}\InprocServer32"), KEY_READ)
-            else {
-                continue;
-            };
-            if let Ok(default_val) = inproc.get_value::<String, _>("") {
-                pairs.push((name, default_val));
-            }
-        }
-    }
-    Ok(pairs)
-}
-
-fn is_reg_access_or_fatal_error(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    [
-        "access is denied",
-        "access denied",
-        "zugriff verweigert",
-        "zugriff wurde verweigert",
-        "accès refusé",
-        "acceso denegado",
-        "invalid syntax",
-        "invalid key name",
-        "corrupt",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-}
-
 /// The CLSIDs the DLL at `module_path` is registered under, for every user
-/// and for this one. On a live Windows runner reads directly via `winreg` for
-/// full Unicode fidelity; on a mock runner falls back to `reg.exe query`.
-async fn registered_clsids(
-    runner: &dyn CommandRunner,
-    module_path: &str,
-) -> Result<Vec<String>, String> {
-    #[cfg(windows)]
-    if runner.registry_string_values(BLOCKED_KEY).is_some() {
-        let target = module_path.to_string();
-        return tokio::task::spawn_blocking(move || {
-            let pairs = read_clsid_pairs_winreg()?;
-            Ok(clsids_from_pairs(&pairs, &target))
-        })
-        .await
-        .map_err(|e| format!("CLSID enumeration failed: {e}"))?;
-    }
-
+/// and for this one, read through [`SafeRegistry`].
+async fn registered_clsids(reg: &SafeRegistry, module_path: &str) -> Result<Vec<String>, String> {
     let dll = file_name(module_path);
-    let mut clsids = Vec::new();
-    for root in CLSID_KEYS {
-        let out = runner
-            .run(
-                "reg.exe",
-                &["query", root, "/s", "/d", "/f", dll],
-                Duration::from_secs(60),
-            )
-            .await?;
-        match out.exit_code {
-            Some(0) => clsids.extend(clsids_of(
-                &registry::parse_reg_query(&out.stdout),
-                module_path,
-            )),
-            Some(1) if !is_reg_access_or_fatal_error(&out.stderr) => {}
-            code => {
-                return Err(format!(
-                    "reg query {root} /f {dll} failed (exit code {code:?}): {}",
-                    out.stderr.trim()
-                ));
-            }
-        }
-    }
-    clsids.sort_unstable_by_key(|c| c.to_ascii_uppercase());
-    clsids.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    Ok(clsids)
+    let pairs = reg
+        .find_clsid_inproc_servers(dll)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(clsids_from_pairs(&pairs, module_path))
 }
 
 /// The CLSIDs among `clsids` the Blocked key does not hold.
-async fn not_blocked(runner: &dyn CommandRunner, clsids: &[String]) -> Result<Vec<String>, String> {
-    let blocked = registry::query(runner, BLOCKED_KEY, false)
-        .await?
+async fn not_blocked(reg: &SafeRegistry, clsids: &[String]) -> Result<Vec<String>, String> {
+    let blocked = reg
+        .query_key(BLOCKED_KEY, RegView::Default, false)
+        .await
+        .map_err(|e| e.to_string())?
         .unwrap_or_default();
     Ok(clsids
         .iter()
@@ -642,15 +547,12 @@ async fn not_blocked(runner: &dyn CommandRunner, clsids: &[String]) -> Result<Ve
 /// What blocking `dll` would still change: the CLSIDs it is registered
 /// under that the Blocked key does not hold. Empty when every one is
 /// blocked, and when the DLL is no longer registered.
-async fn left_to_block(
-    runner: &dyn CommandRunner,
-    module_path: &str,
-) -> Result<Vec<String>, String> {
-    let clsids = registered_clsids(runner, module_path).await?;
+async fn left_to_block(reg: &SafeRegistry, module_path: &str) -> Result<Vec<String>, String> {
+    let clsids = registered_clsids(reg, module_path).await?;
     if clsids.is_empty() {
         return Ok(clsids);
     }
-    not_blocked(runner, &clsids).await
+    not_blocked(reg, &clsids).await
 }
 
 /// Block every extension the crashing DLL is registered as: re-check its
@@ -658,6 +560,7 @@ async fn left_to_block(
 /// add a value per CLSID, and read the key back.
 pub async fn block(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     issue_id: &str,
     windows_dir: &str,
     backup_dir: Option<&Path>,
@@ -681,61 +584,47 @@ pub async fn block(
             "{dll} has been updated since those crashes (installed version {version}) - nothing was changed."
         ));
     }
-    let clsids = registered_clsids(runner, &crash.module_path).await?;
+    let clsids = registered_clsids(reg, &crash.module_path).await?;
     if clsids.is_empty() {
         return Err(format!(
             "{dll} is not registered as an Explorer add-on under any CLSID, so there is nothing to block. Update or uninstall the program it belongs to."
         ));
     }
-    let to_block = not_blocked(runner, &clsids).await?;
+    let to_block = not_blocked(reg, &clsids).await?;
     if to_block.is_empty() {
         return Err(format!(
             "{dll} is blocked already - nothing was changed. Sign out or restart for Explorer to leave it out."
         ));
     }
-    if let Some(backup_dir) = backup_dir
-        && registry::query(runner, BLOCKED_KEY, false).await?.is_some()
-    {
-        RegBackupManager::with_dir(backup_dir.to_path_buf())
-            .export_key_with(runner, BLOCKED_KEY, &format!("Before blocking {dll}"))
-            .await
-            .map_err(|e| {
-                format!("Aborted: the registry backup of the Blocked key failed ({e}). Nothing was changed.")
-            })?;
-    }
-    for clsid in &to_block {
-        let out = runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    BLOCKED_KEY,
-                    "/v",
-                    clsid,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &format!("{BLOCKED_BY_WINMEDIC}{dll}"),
-                    "/f",
-                ],
-                Duration::from_secs(10),
+
+    let safe = match backup_dir {
+        Some(dir) => reg
+            .clone()
+            .with_backup_dir(dir.to_path_buf())
+            .with_auto_backup(true),
+        None => reg.clone().with_auto_backup(false),
+    };
+    let backups = [BackupSpec::key_if_exists(
+        BLOCKED_KEY,
+        RegView::Default,
+        format!("Before blocking {dll}"),
+    )];
+    let ops: Vec<SetValueOp> = to_block
+        .iter()
+        .map(|clsid| {
+            SetValueOp::named(
+                BLOCKED_KEY,
+                clsid,
+                RegData::Sz(format!("{BLOCKED_BY_WINMEDIC}{dll}")),
+                RegView::Default,
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "{clsid} could not be blocked (reg add exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
-    }
-    let missing = not_blocked(runner, &to_block).await?;
-    if !missing.is_empty() {
-        return Err(format!(
-            "reg add ran, but the Blocked key does not hold {}.",
-            missing.join(", ")
-        ));
-    }
+        })
+        .collect();
+
+    safe.set_values_verified(&ops, &backups)
+        .await
+        .map_err(|e| e.to_string())?;
+
     Ok(format!(
         "Blocked {} Explorer add-on(s) of {dll}: {}. Sign out or restart for Explorer to leave it out. To undo, delete these values under {BLOCKED_KEY}.",
         to_block.len(),

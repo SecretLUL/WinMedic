@@ -31,7 +31,7 @@ fn still_open(saved: ScanState) -> Vec<String> {
         AppConfig::default(),
         ConfigStatus::Missing,
         Some(saved),
-        false,
+        Arc::new(InertDesktopHost),
     );
     assert!(app.scan.archived_issues.is_empty());
     app.issues
@@ -188,7 +188,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
     app.show_reboot_notice();
     assert!(!app.scan.is_scanning && !app.repair.is_fixing);
     assert_eq!(app.issues.len(), 2);
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     assert!(app.export_report().is_err());
     app.request_quit();
     assert!(!app.should_quit && app.quit_when_repairs_end);
@@ -201,7 +201,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
     app.is_updating = true;
     assert!(app.is_mutating());
     app.show_reboot_notice();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     app.request_quit();
     assert!(!app.should_quit && app.quit_when_repairs_end);
 
@@ -210,7 +210,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
     app.issues = vec![finding("dns")];
     app.start_scan();
     app.start_repairs();
-    app.pending_confirm = Some(ConfirmRequest::Rollback {
+    app.open_confirm(ConfirmRequest::Rollback {
         description: "b1".to_string(),
         key_path: r"HKCU\Test".to_string(),
         file_path: r"C:\b1.reg".to_string(),
@@ -239,16 +239,18 @@ async fn opening_settings_is_inert() {
 /// highest rights stays until the window takes it out.
 #[tokio::test]
 async fn opening_the_window_removes_what_an_earlier_version_registered() {
-    type CleanUp = fn() -> Result<bool, String>;
-    let outcomes: [(CleanUp, bool); 3] = [
-        (|| Ok(false), false),
-        (|| Ok(true), true),
-        (|| Err("access denied".to_string()), true),
+    use crate::app::host::RecordingHost;
+
+    let outcomes: [(Result<bool, String>, bool); 3] = [
+        (Ok(false), false),
+        (Ok(true), true),
+        (Err("access denied".to_string()), true),
     ];
-    for (clean_up, told) in outcomes {
-        let mut app = App::new();
+    for (outcome, told) in outcomes {
+        let host = RecordingHost::shared();
+        host.set_legacy_cleanup_result(outcome);
+        let mut app = App::with_host(host);
         app.status_message = None;
-        app.system_actions.clean_up_legacy_registrations = clean_up;
         app.clean_up_legacy_registrations();
         let event = tokio::time::timeout(Duration::from_secs(5), app.bg_rx.recv())
             .await
@@ -258,4 +260,78 @@ async fn opening_the_window_removes_what_an_earlier_version_registered() {
         app.process_background_events();
         assert_eq!(app.status_message.is_some(), told);
     }
+}
+
+#[test]
+fn health_score_is_derived_live_from_visible_findings() {
+    let mk = |id: &str, severity: Severity, is_fixed: bool| {
+        let mut issue = Issue::new(
+            id,
+            "network",
+            id,
+            "Network",
+            severity,
+            RiskScore::Low,
+            "",
+            "",
+            "",
+            vec![],
+        );
+        issue.is_fixed = is_fixed;
+        issue
+    };
+
+    let cases: &[(&str, Vec<Issue>, u8)] = &[
+        ("empty", vec![], 100),
+        (
+            "one_critical",
+            vec![mk("c1", Severity::Critical, false)],
+            75,
+        ),
+        (
+            "mixed_open",
+            vec![
+                mk("c1", Severity::Critical, false),
+                mk("w1", Severity::Warning, false),
+                mk("i1", Severity::Info, false),
+            ],
+            63,
+        ),
+        (
+            "fixed_issue_excluded",
+            vec![
+                mk("c1", Severity::Critical, true),
+                mk("w1", Severity::Warning, false),
+            ],
+            90,
+        ),
+        (
+            "clamped_at_zero",
+            vec![
+                mk("c1", Severity::Critical, false),
+                mk("c2", Severity::Critical, false),
+                mk("c3", Severity::Critical, false),
+                mk("c4", Severity::Critical, false),
+                mk("c5", Severity::Critical, false),
+            ],
+            0,
+        ),
+    ];
+
+    let mut app = App::new();
+    for (name, issues, expected) in cases {
+        app.issues = issues.clone();
+        assert_eq!(app.health_score(), *expected, "case {name}");
+    }
+
+    // Archiving removes the finding from `app.issues`, immediately updating derived score.
+    app.issues = vec![
+        mk("c1", Severity::Critical, false),
+        mk("w1", Severity::Warning, false),
+    ];
+    assert_eq!(app.health_score(), 65);
+    app.archive_issue(0);
+    assert_eq!(app.health_score(), 90);
+    app.show_archived_again("c1");
+    assert_eq!(app.health_score(), 65);
 }

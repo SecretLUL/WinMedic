@@ -19,12 +19,10 @@
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
-use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::CommandRunner;
-use crate::utils::registry::{self, RegKeyValues};
+use crate::utils::registry::{self, BackupSpec, RegKeyValues, RegView, SafeRegistry};
 use crate::utils::service::{self, SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_START_PENDING};
 use serde::Deserialize;
-use std::path::Path;
 use std::time::Duration;
 
 pub const FIREWALL_PROFILES_DISABLED_ID: &str = "tweak_firewall_profiles_disabled";
@@ -519,10 +517,11 @@ pub fn is_firewall_issue(issue_id: &str) -> bool {
 }
 
 /// Read the current Windows Defender Firewall and `SecurityCenter2` state via
-/// PowerShell, falling back to `reg query` on `FirewallPolicy` if
+/// PowerShell, falling back to `FirewallPolicy` in [`SafeRegistry`] if
 /// `Get-NetFirewallProfile` fails.
 pub async fn read_firewall_snapshot(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
 ) -> Result<FirewallSnapshot, String> {
     let mut parsed = match runner
         .query_powershell(FIREWALL_STATUS_SCRIPT, Duration::from_secs(20))
@@ -545,7 +544,10 @@ pub async fn read_firewall_snapshot(
     }
 
     // Fallback: read persistent profile keys directly from FirewallPolicy.
-    let reg_profiles = match registry::query(runner, FIREWALL_POLICY_KEY, true).await {
+    let reg_profiles = match reg
+        .query_key(FIREWALL_POLICY_KEY, RegView::Default, true)
+        .await
+    {
         Ok(Some(keys)) => parse_firewall_policy_registry(&keys),
         Ok(None) => Vec::new(),
         Err(e) => {
@@ -729,10 +731,11 @@ fn build_outbound_lockout_issue(
 /// Scan Windows Defender Firewall profiles and outbound lockout state.
 pub(crate) async fn scan(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
     not_checked: &Unchecked,
 ) -> Vec<Issue> {
-    let snapshot = match read_firewall_snapshot(runner).await {
+    let snapshot = match read_firewall_snapshot(runner, reg).await {
         Ok(s) => s,
         Err(_) => {
             not_checked.push(FIREWALL_NOT_CHECKED);
@@ -809,23 +812,23 @@ async fn ensure_mpssvc_ready(
 /// Apply a firewall repair with optional registry backup and mandatory read-back.
 pub(crate) async fn fix(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
     issue_id: &str,
 ) -> Result<String, String> {
     match issue_id {
-        FIREWALL_PROFILES_DISABLED_ID => fix_disabled_profiles(runner, config, backup_dir).await,
-        FIREWALL_BLOCK_OUTBOUND_ID => fix_outbound_lockout(runner, config, backup_dir).await,
+        FIREWALL_PROFILES_DISABLED_ID => fix_disabled_profiles(runner, reg, config).await,
+        FIREWALL_BLOCK_OUTBOUND_ID => fix_outbound_lockout(runner, reg, config).await,
         _ => Err(format!("Unknown firewall issue id: {issue_id}")),
     }
 }
 
 async fn fix_disabled_profiles(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
 ) -> Result<String, String> {
-    let before = read_firewall_snapshot(runner).await?;
+    let before = read_firewall_snapshot(runner, reg).await?;
     if !before.security_center_ok {
         return Err(
             "Aborted: Windows Security Center could not be queried to verify whether a third-party firewall is active. Nothing was changed."
@@ -850,27 +853,19 @@ async fn fix_disabled_profiles(
 
     ensure_mpssvc_ready(runner, config).await?;
 
-    if config.auto_backup_registry {
-        let backup = RegBackupManager::with_dir(backup_dir.to_path_buf());
-        for &profile in &target_profiles {
-            let key = profile.registry_key();
-            backup
-                .export_key_with(
-                    runner,
-                    key,
-                    &format!(
-                        "Before re-enabling Windows Defender Firewall ({} profile)",
-                        profile.as_str()
-                    ),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-    }
+    let backups: Vec<BackupSpec> = target_profiles
+        .iter()
+        .map(|&profile| {
+            BackupSpec::key(
+                profile.registry_key(),
+                RegView::Default,
+                format!(
+                    "Before re-enabling Windows Defender Firewall ({} profile)",
+                    profile.as_str()
+                ),
+            )
+        })
+        .collect();
 
     // Profile names come exclusively from the closed `FirewallProfileName` enum.
     let ps_names = target_profiles
@@ -880,9 +875,14 @@ async fn fix_disabled_profiles(
         .join(",");
     let script =
         format!("Set-NetFirewallProfile -Name @({ps_names}) -Enabled True -ErrorAction Stop");
-    let out = runner
-        .run_powershell(&script, Duration::from_secs(20))
-        .await?;
+    let (_, out) = reg
+        .run_with_backups(&backups, || async {
+            runner
+                .run_powershell(&script, Duration::from_secs(20))
+                .await
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     if !out.success {
         return Err(format!(
             "Set-NetFirewallProfile failed (exit code {:?}): {}",
@@ -891,7 +891,7 @@ async fn fix_disabled_profiles(
         ));
     }
 
-    let after = read_firewall_snapshot(runner).await?;
+    let after = read_firewall_snapshot(runner, reg).await?;
     let still_disabled: Vec<FirewallProfileName> = target_profiles
         .iter()
         .copied()
@@ -922,10 +922,10 @@ async fn fix_disabled_profiles(
 
 async fn fix_outbound_lockout(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
 ) -> Result<String, String> {
-    let before = read_firewall_snapshot(runner).await?;
+    let before = read_firewall_snapshot(runner, reg).await?;
     let target_profiles = outbound_locked_profiles(&before);
     if target_profiles.is_empty() {
         return Ok(
@@ -936,27 +936,19 @@ async fn fix_outbound_lockout(
 
     ensure_mpssvc_ready(runner, config).await?;
 
-    if config.auto_backup_registry {
-        let backup = RegBackupManager::with_dir(backup_dir.to_path_buf());
-        for &profile in &target_profiles {
-            let key = profile.registry_key();
-            backup
-                .export_key_with(
-                    runner,
-                    key,
-                    &format!(
-                        "Before restoring Windows Defender Firewall DefaultOutboundAction to Allow ({} profile)",
-                        profile.as_str()
-                    ),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-    }
+    let backups: Vec<BackupSpec> = target_profiles
+        .iter()
+        .map(|&profile| {
+            BackupSpec::key(
+                profile.registry_key(),
+                RegView::Default,
+                format!(
+                    "Before restoring Windows Defender Firewall DefaultOutboundAction to Allow ({} profile)",
+                    profile.as_str()
+                ),
+            )
+        })
+        .collect();
 
     let ps_names = target_profiles
         .iter()
@@ -966,9 +958,14 @@ async fn fix_outbound_lockout(
     let script = format!(
         "Set-NetFirewallProfile -Name @({ps_names}) -DefaultOutboundAction Allow -ErrorAction Stop"
     );
-    let out = runner
-        .run_powershell(&script, Duration::from_secs(20))
-        .await?;
+    let (_, out) = reg
+        .run_with_backups(&backups, || async {
+            runner
+                .run_powershell(&script, Duration::from_secs(20))
+                .await
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     if !out.success {
         return Err(format!(
             "Set-NetFirewallProfile failed (exit code {:?}): {}",
@@ -977,7 +974,7 @@ async fn fix_outbound_lockout(
         ));
     }
 
-    let after = read_firewall_snapshot(runner).await?;
+    let after = read_firewall_snapshot(runner, reg).await?;
     let still_blocked: Vec<FirewallProfileName> = target_profiles
         .iter()
         .copied()
@@ -1009,10 +1006,26 @@ async fn fix_outbound_lockout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety::reg_backup::RegBackupManager;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
     use crate::utils::test_tmp::TempDir;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn reg_for(
+        mock: &MockCommandRunner,
+        cfg: &ModuleConfig,
+        backup_dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
+            .with_auto_backup(cfg.auto_backup_registry);
+        if let Some(dir) = backup_dir {
+            reg = reg.with_backup_dir(dir.to_path_buf());
+        }
+        reg
+    }
 
     // Real Windows 11 capture of FIREWALL_STATUS_SCRIPT (all 3 profiles enabled,
     // default outbound NotConfigured, SecurityCenter2 FirewallProduct empty).
@@ -1051,8 +1064,9 @@ mod tests {
 
         let mock = MockCommandRunner::new();
         mock.add_response("Get-NetFirewallProfile", CmdOutput::ok(text));
+        let cfg = ModuleConfig::default();
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
         assert!(issues.is_empty(), "{issues:?}");
         assert!(not_checked.notes().is_empty(), "{:?}", not_checked.notes());
     }
@@ -1181,8 +1195,9 @@ mod tests {
             "Get-NetFirewallProfile",
             CmdOutput::ok(FW_ALL_DISABLED_CONSTRUCTED),
         );
+        let cfg = ModuleConfig::default();
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
         assert!(not_checked.notes().is_empty());
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
@@ -1204,7 +1219,13 @@ mod tests {
             CmdOutput::ok(FW_ALL_DISABLED_WITH_3P_CONSTRUCTED),
         );
         let not_checked_3p = Unchecked::default();
-        let issues_3p = scan(&mock_3p, &ModuleConfig::default(), &not_checked_3p).await;
+        let issues_3p = scan(
+            &mock_3p,
+            &reg_for(&mock_3p, &cfg, None),
+            &cfg,
+            &not_checked_3p,
+        )
+        .await;
         assert!(issues_3p.is_empty(), "{issues_3p:?}");
         assert!(not_checked_3p.notes().is_empty());
 
@@ -1217,7 +1238,13 @@ mod tests {
             ),
         );
         let not_checked_fail = Unchecked::default();
-        let issues_fail = scan(&mock_sc_fail, &ModuleConfig::default(), &not_checked_fail).await;
+        let issues_fail = scan(
+            &mock_sc_fail,
+            &reg_for(&mock_sc_fail, &cfg, None),
+            &cfg,
+            &not_checked_fail,
+        )
+        .await;
         assert!(issues_fail.is_empty());
         assert_eq!(
             not_checked_fail.notes(),
@@ -1232,8 +1259,9 @@ mod tests {
             "Get-NetFirewallProfile",
             CmdOutput::ok(FW_OUTBOUND_BLOCK_CONSTRUCTED),
         );
+        let cfg = ModuleConfig::default();
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
         assert!(not_checked.notes().is_empty());
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
@@ -1283,8 +1311,9 @@ mod tests {
                  \x20\x20\x20\x20DefaultOutboundAction    REG_DWORD    0x1\r\n",
             ),
         );
+        let cfg = ModuleConfig::default();
         let not_checked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), &not_checked).await;
+        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].id, FIREWALL_BLOCK_OUTBOUND_ID);
     }
@@ -1328,9 +1357,14 @@ mod tests {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        let msg = fix(&mock, &cfg, &backup_dir, FIREWALL_PROFILES_DISABLED_ID)
-            .await
-            .unwrap();
+        let msg = fix(
+            &mock,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
+            FIREWALL_PROFILES_DISABLED_ID,
+        )
+        .await
+        .unwrap();
         assert!(msg.contains("Public"), "{msg}");
         assert!(msg.contains("registry backup"), "{msg}");
         let backups = RegBackupManager::with_dir(backup_dir.clone()).list_backups();
@@ -1354,8 +1388,8 @@ mod tests {
         );
         let err = fix(
             &mock_abort,
+            &reg_for(&mock_abort, &cfg, Some(&backup_dir)),
             &cfg,
-            &backup_dir,
             FIREWALL_PROFILES_DISABLED_ID,
         )
         .await
@@ -1391,9 +1425,14 @@ mod tests {
             auto_backup_registry: false,
             ..ModuleConfig::default()
         };
-        let err = fix(&mock, &cfg, &backup_dir, FIREWALL_PROFILES_DISABLED_ID)
-            .await
-            .unwrap_err();
+        let err = fix(
+            &mock,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
+            FIREWALL_PROFILES_DISABLED_ID,
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("still disabled"), "{err}");
 
         // Third-party firewall appeared before repair -> aborts safely without mutating.
@@ -1404,9 +1443,14 @@ mod tests {
                 r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[{"state":266240,"guid":"{1234}","name":"Kaspersky Firewall"}]}"#,
             ),
         );
-        let err_3p = fix(&mock_3p, &cfg, &backup_dir, FIREWALL_PROFILES_DISABLED_ID)
-            .await
-            .unwrap_err();
+        let err_3p = fix(
+            &mock_3p,
+            &reg_for(&mock_3p, &cfg, Some(&backup_dir)),
+            &cfg,
+            FIREWALL_PROFILES_DISABLED_ID,
+        )
+        .await
+        .unwrap_err();
         assert!(err_3p.contains("Kaspersky Firewall"), "{err_3p}");
         assert!(
             !mock_3p
@@ -1462,9 +1506,14 @@ mod tests {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        let msg = fix(&mock, &cfg, &backup_dir, FIREWALL_BLOCK_OUTBOUND_ID)
-            .await
-            .unwrap();
+        let msg = fix(
+            &mock,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
+            FIREWALL_BLOCK_OUTBOUND_ID,
+        )
+        .await
+        .unwrap();
         assert!(msg.contains("DefaultOutboundAction to Allow"), "{msg}");
         assert!(
             mock.executed()
@@ -1498,9 +1547,14 @@ mod tests {
             auto_restart_services: false,
             ..ModuleConfig::default()
         };
-        let err = fix(&mock, &cfg, &backup_dir, FIREWALL_PROFILES_DISABLED_ID)
-            .await
-            .unwrap_err();
+        let err = fix(
+            &mock,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
+            FIREWALL_PROFILES_DISABLED_ID,
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("Restart services automatically"), "{err}");
         assert!(!mock.executed().iter().any(|c| c.contains("net.exe start")));
     }

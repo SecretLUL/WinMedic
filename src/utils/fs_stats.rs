@@ -12,7 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -106,24 +106,11 @@ pub fn reached_without_link(path: &Path) -> bool {
 }
 
 pub(crate) fn is_reparse_meta(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    crate::utils::acl::is_reparse_metadata(meta)
 }
 
 pub(crate) fn is_reparse_path(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|meta| is_reparse_meta(&meta))
+    crate::utils::acl::is_reparse_path(path)
 }
 
 pub(crate) fn is_plain_file(path: &Path) -> bool {
@@ -131,86 +118,12 @@ pub(crate) fn is_plain_file(path: &Path) -> bool {
         .is_ok_and(|meta| !is_reparse_meta(&meta) && meta.is_file())
 }
 
-fn is_single_normal_name(name: &OsStr) -> bool {
-    let mut components = Path::new(name).components();
-    matches!(
-        (components.next(), components.next()),
-        (Some(Component::Normal(_)), None)
-    )
-}
-
-/// Open an existing directory without following reparse points and without
-/// `FILE_SHARE_DELETE`, verifying it is a real directory whose canonical final
-/// path matches `dir` directly (with no reparse point on any ancestor).
-fn pin_existing_dir(dir: &Path) -> std::io::Result<(File, PathBuf)> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
-        };
-
-        let handle = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(dir)?;
-        let meta = handle.metadata()?;
-        if is_reparse_meta(&meta) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or junction", dir.display()),
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is not a directory", dir.display()),
-            ));
-        }
-        let canonical = crate::utils::acl::final_path_of_file(&handle)?;
-        if !crate::utils::acl::same_final_path(dir, &canonical) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} leads to {} through a link or junction",
-                    dir.display(),
-                    canonical.display()
-                ),
-            ));
-        }
-        Ok((handle, canonical))
-    }
-    #[cfg(not(windows))]
-    {
-        let meta = dir.symlink_metadata()?;
-        if is_reparse_meta(&meta) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or junction", dir.display()),
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is not a directory", dir.display()),
-            ));
-        }
-        let handle = File::open(dir)?;
-        Ok((handle, dir.to_path_buf()))
-    }
-}
-
 /// Keeps one or more verified directory handles open without
 /// `FILE_SHARE_DELETE` so neither the target directory nor its ancestors can
 /// be renamed or swapped for a junction while an operation is in flight.
 #[derive(Debug)]
 pub(crate) enum PinnedDir {
-    /// Handle kept alive for its RAII drop semantics (blocks concurrent renames).
-    #[allow(dead_code)]
-    Single(File),
-    /// Gatekeeper-pinned `%ProgramData%\WinMedic` handle(s).
+    /// Gatekeeper-pinned directory handle(s).
     #[allow(dead_code)]
     App(crate::utils::acl::PinnedAppDir),
 }
@@ -228,23 +141,16 @@ pub(crate) enum PinnedDir {
 /// component at a time while pinning each existing parent directory before
 /// creating its child.
 pub(crate) fn open_pinned_dir(dir: &Path, create: bool) -> std::io::Result<(PinnedDir, PathBuf)> {
-    match crate::utils::known_folders::classify_app_dir(dir) {
-        crate::utils::known_folders::AppDirMatch::Root(root) => {
-            let pinned = crate::utils::acl::open_app_dir_at(
-                &root,
-                None,
-                crate::utils::acl::DirAccess::AdminOnly,
-                create,
-                true,
-            )?;
-            let canonical = pinned.path().to_path_buf();
-            return Ok((PinnedDir::App(pinned), canonical));
-        }
+    let pinned = match crate::utils::known_folders::classify_app_dir(dir) {
+        crate::utils::known_folders::AppDirMatch::Root(root) => crate::utils::acl::open_app_dir_at(
+            &root,
+            None,
+            crate::utils::acl::DirAccess::AdminOnly,
+            create,
+            true,
+        )?,
         crate::utils::known_folders::AppDirMatch::Subdir { root, sub, access } => {
-            let pinned =
-                crate::utils::acl::open_app_dir_at(&root, Some(&sub), access, create, true)?;
-            let canonical = pinned.path().to_path_buf();
-            return Ok((PinnedDir::App(pinned), canonical));
+            crate::utils::acl::open_app_dir_at(&root, Some(&sub), access, create, true)?
         }
         crate::utils::known_folders::AppDirMatch::NestedDisallowed => {
             return Err(std::io::Error::new(
@@ -255,75 +161,12 @@ pub(crate) fn open_pinned_dir(dir: &Path, create: bool) -> std::io::Result<(Pinn
                 ),
             ));
         }
-        crate::utils::known_folders::AppDirMatch::Outside => {}
-    }
-
-    if !reached_without_link(dir) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("{} is or lies behind a link or junction", dir.display()),
-        ));
-    }
-    if !create {
-        let (handle, canonical) = pin_existing_dir(dir)?;
-        return Ok((PinnedDir::Single(handle), canonical));
-    }
-
-    let ancestors: Vec<&Path> = dir
-        .ancestors()
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
-    let mut pinned: Vec<File> = Vec::new();
-    let mut last_pinned: Option<PathBuf> = None;
-    let mut final_pinned: Option<(File, PathBuf)> = None;
-
-    for folder in ancestors.into_iter().rev() {
-        match folder.symlink_metadata() {
-            Ok(meta) => {
-                if is_reparse_meta(&meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("{} is a link or junction", folder.display()),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("{} is not a directory", folder.display()),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = folder
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty() && p.parent().is_some())
-                    && last_pinned.as_deref() != Some(parent)
-                {
-                    let (handle, _) = pin_existing_dir(parent)?;
-                    pinned.push(handle);
-                }
-                if let Err(err) = std::fs::create_dir(folder)
-                    && err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(err);
-                }
-                let (handle, canonical) = pin_existing_dir(folder)?;
-                if folder == dir {
-                    final_pinned = Some((handle, canonical));
-                } else {
-                    pinned.push(handle);
-                    last_pinned = Some(folder.to_path_buf());
-                }
-            }
-            Err(e) => return Err(e),
+        crate::utils::known_folders::AppDirMatch::Outside => {
+            crate::utils::acl::pin_dir(dir, create, crate::utils::acl::DirAccess::AdminOnly, false)?
         }
-    }
-
-    if let Some((handle, canonical)) = final_pinned {
-        return Ok((PinnedDir::Single(handle), canonical));
-    }
-    let (handle, canonical) = pin_existing_dir(dir)?;
-    Ok((PinnedDir::Single(handle), canonical))
+    };
+    let canonical = pinned.path().to_path_buf();
+    Ok((PinnedDir::App(pinned), canonical))
 }
 
 /// Open `canonical_dir.join(name)` without following reparse points and verify
@@ -338,83 +181,14 @@ pub(crate) fn open_verified_file(
     opts: &mut OpenOptions,
     extra_flags: u32,
 ) -> std::io::Result<File> {
-    if !is_single_normal_name(name) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} is not a single file name", Path::new(name).display()),
-        ));
-    }
-    let path = canonical_dir.join(name);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
-        let file = opts.open(&path)?;
-        let meta = file.metadata()?;
-        if is_reparse_meta(&meta) || meta.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or non-file", path.display()),
-            ));
-        }
-        let actual = crate::utils::acl::final_path_of_file(&file)?;
-        if !crate::utils::acl::same_final_path(&path, &actual) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} resolved outside pinned dir to {}",
-                    path.display(),
-                    actual.display()
-                ),
-            ));
-        }
-        Ok(file)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = extra_flags;
-        if is_reparse_path(&path) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or junction", path.display()),
-            ));
-        }
-        let file = opts.open(&path)?;
-        if file.metadata()?.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a directory", path.display()),
-            ));
-        }
-        Ok(file)
-    }
+    crate::utils::acl::open_verified_file_in_dir(canonical_dir, name, opts, extra_flags, false)
 }
 
 /// Mark an already-open verified file handle for deletion on close via
 /// `SetFileInformationByHandle(FileDispositionInfo)`.
 #[cfg(windows)]
 pub(crate) fn mark_handle_delete_on_close(file: &File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    crate::utils::acl::mark_handle_delete_on_close(file)
 }
 
 /// Delete a verified plain file inside a pinned directory by opening it without
@@ -422,34 +196,7 @@ pub(crate) fn mark_handle_delete_on_close(file: &File) -> std::io::Result<()> {
 /// close. Refuses to delete symlinks, junctions, directories, or files whose
 /// final path escapes `canonical_dir`.
 pub(crate) fn remove_verified_file(canonical_dir: &Path, name: &OsStr) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
-
-        let mut opts = OpenOptions::new();
-        opts.access_mode(DELETE | FILE_READ_ATTRIBUTES)
-            .share_mode(0);
-        let file = open_verified_file(canonical_dir, name, &mut opts, 0)?;
-        mark_handle_delete_on_close(&file)
-    }
-    #[cfg(not(windows))]
-    {
-        if !is_single_normal_name(name) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} is not a single file name", Path::new(name).display()),
-            ));
-        }
-        let path = canonical_dir.join(name);
-        if !is_plain_file(&path) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a link or non-file", path.display()),
-            ));
-        }
-        std::fs::remove_file(path)
-    }
+    crate::utils::acl::remove_verified_file_in_dir(canonical_dir, name)
 }
 
 /// Atomically rename an already-open file handle (opened with `DELETE` access)
