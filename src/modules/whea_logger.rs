@@ -237,403 +237,20 @@ impl DiagnosticModule for WheaLoggerModule {
             None
         };
 
-        // 1. CPU / Cache Hierarchy / MCA Errors (Events 18, 19 & 20)
-        let cpu_events: Vec<&WheaEventRecord> = parsed_events
-            .iter()
-            .filter(|e| matches!(e.event_id, 18..=20))
-            .collect();
-
-        if !cpu_events.is_empty() {
-            let has_fatal = cpu_events.iter().any(|e| matches!(e.event_id, 18 | 20));
-            let count = cpu_events.len();
-
-            let mut apic_ids = BTreeMap::new();
-            let mut mca_banks = BTreeSet::new();
-            let mut fault_addrs = BTreeSet::new();
-            let mut mci_stats = BTreeSet::new();
-
-            for e in &cpu_events {
-                if let Some(apic) = e.apic_id {
-                    *apic_ids.entry(apic).or_insert(0usize) += 1;
-                }
-                if let Some(bank) = e.mca_bank {
-                    mca_banks.insert(bank);
-                }
-                if let Some(ref addr) = e.mci_addr
-                    && addr != "0x0"
-                    && addr != "0"
-                {
-                    fault_addrs.insert(addr.clone());
-                }
-                if let Some(ref stat) = e.mci_stat {
-                    mci_stats.insert(stat.clone());
-                }
-            }
-
-            let apic_summary = if !apic_ids.is_empty() {
-                apic_ids
-                    .iter()
-                    .map(|(apic, cnt)| {
-                        let core_est = apic / 2;
-                        format!("APIC ID {} (Core ~#{}, {} events)", apic, core_est, cnt)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                "Unknown Core".to_string()
-            };
-
-            let banks_summary = if !mca_banks.is_empty() {
-                mca_banks
-                    .into_iter()
-                    .map(|b| format!("MCABank {}", b))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                "N/A".to_string()
-            };
-
-            let addrs_summary = if !fault_addrs.is_empty() {
-                format!(
-                    "Fault Addresses: {}",
-                    fault_addrs
-                        .into_iter()
-                        .take(4)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            } else {
-                String::new()
-            };
-
-            let severity = if has_fatal || count >= 10 {
-                Severity::Critical
-            } else {
-                Severity::Warning
-            };
-
-            let mut tech_lines = vec![
-                format!(
-                    "Detected {} WHEA CPU/Cache Hierarchy error events within {}h window.",
-                    count, window_hours
-                ),
-                format!("Affected Hardware: {}", apic_summary),
-                format!("MCA Banks: {}", banks_summary),
-            ];
-            if !addrs_summary.is_empty() {
-                tech_lines.push(addrs_summary);
-            }
-            if !mci_stats.is_empty() {
-                tech_lines.push(format!(
-                    "MciStat Signature(s): {}",
-                    mci_stats.into_iter().take(3).collect::<Vec<_>>().join(", ")
-                ));
-            }
-
-            let sample_snippet = cpu_events
-                .iter()
-                .take(2)
-                .map(|e| e.raw_snippet.as_str())
-                .collect::<Vec<_>>()
-                .join("\n---\n");
-
-            issues.push(memory_test_finding(Issue::new(
-                "whea_cpu_cache_error",
-                self.id(),
-                format!("WHEA CPU & Cache Hierarchy error(s) on {}", apic_summary),
-                "Hardware & Stability",
-                severity,
-                RiskScore::Medium,
-                format!(
-                    "Windows Hardware Error Architecture (WHEA) logged {} CPU machine check / cache hierarchy warning(s). Typical root causes include unstable CPU undervolt/overclock (Curve Optimizer), degraded CPU silicon, memory controller strain, or outdated motherboard BIOS.",
-                    count
-                ),
-                format!("{}\n\nEvent Log Excerpt:\n{}", tech_lines.join("\n"), sample_snippet),
-                "Schedule Windows Memory Diagnostic (mdsched.exe) and review BIOS voltage / XMP / Curve Optimizer settings",
-                vec![
-                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot".to_string(),
-                    "Update motherboard BIOS/UEFI to latest AGESA/Microcode firmware".to_string(),
-                    "Relax aggressive CPU undervolts (Curve Optimizer) or reset overclocking to defaults".to_string(),
-                ],
-            ), memory_test, cpu_events.iter().map(|e| e.logged)));
-        }
-
-        // 2. Corrected PCIe Root Port / Bus Errors (Event 17, or other
-        // non-fatal/corrected events with PCIe Bus:Device:Function such as
-        // Event 41). Fatal PCIe errors (Event 16, Event 40, or any Level 1/2
-        // Critical/Error event) must NEVER be downgraded into corrected PCIe
-        // warnings; they are handled in `fatal_events` below.
-        let pcie_events: Vec<&WheaEventRecord> = parsed_events
-            .iter()
-            .filter(|e| {
-                e.event_id == 17
-                    || (e.bus_dev_func.is_some()
-                        && !matches!(e.event_id, 1 | 16 | 18 | 19 | 20 | 40 | 46 | 47)
-                        && !matches!(e.level.as_deref(), Some("Critical" | "Error")))
-            })
-            .collect();
-
-        if !pcie_events.is_empty() {
-            let count = pcie_events.len();
-            // The query stops at its limit, so a full answer is a floor.
-            let counted = if capped {
-                format!("{count} or more")
-            } else {
-                count.to_string()
-            };
-            let mut devices = BTreeSet::new();
-            let mut bdfs = BTreeSet::new();
-
-            for e in &pcie_events {
-                if let Some(ref dev) = e.primary_device_name {
-                    devices.insert(dev.clone());
-                }
-                if let Some(ref bdf) = e.bus_dev_func {
-                    bdfs.insert(bdf.clone());
-                }
-            }
-
-            let bdf_str = if !bdfs.is_empty() {
-                bdfs.into_iter().collect::<Vec<_>>().join(", ")
-            } else {
-                "PCIe Root Port".to_string()
-            };
-
-            let dev_str = if !devices.is_empty() {
-                devices.into_iter().take(3).collect::<Vec<_>>().join("; ")
-            } else {
-                "Generic PCI Express Device".to_string()
-            };
-
-            let severity = if count >= 20 {
-                Severity::Critical
-            } else {
-                Severity::Warning
-            };
-
-            let sample_snippet = pcie_events
-                .iter()
-                .take(2)
-                .map(|e| e.raw_snippet.as_str())
-                .collect::<Vec<_>>()
-                .join("\n---\n");
-
-            let mut issue = Issue::new(
-                "whea_pcie_bus_error",
-                self.id(),
-                format!("WHEA PCI Express Root Port error(s) on {}", bdf_str),
-                "Hardware & Stability",
-                severity,
-                RiskScore::Medium,
-                format!(
-                    "{} corrected PCIe hardware error(s) logged by WHEA. This typically points to aggressive PCIe Active State Power Management (ASPM) link transitions, GPU/NVMe riser cable issues, or PCIe signal degradation.",
-                    counted
-                ),
-                format!(
-                    "Bus:Device:Function: {}\nDevice ID: {}\nTotal Occurrences: {}\n\nEvent Log Excerpt:\n{}",
-                    bdf_str, dev_str, counted, sample_snippet
-                ),
-                "Disable aggressive PCIe Link State Power Management (ASPM) via powercfg and check PCIe riser/seating",
-                vec![
-                    "Switch PCIe Link State Power Management (ASPM) off on mains and battery (powercfg /setacvalueindex and /setdcvalueindex ... ASPM 0)".to_string(),
-                    format!("{BY_HAND}Check GPU / NVMe physical seating and PCIe riser cable integrity"),
-                    format!("{BY_HAND}Update motherboard chipset and NVMe / GPU driver firmware"),
-                ],
-            )
-            .with_pace(RepairPace::Quick);
-            // Switching ASPM off on DC battery degrades laptop deep C-states /
-            // battery life, so the user opts in rather than auto-applying it.
-            issue.is_selected = false;
-
-            // The events stay in the window for a week after ASPM is off.
-            // With it off already (or unavailable via powercfg, e.g. Modern
-            // Standby laptops) the repair cannot or need not change it, so the
-            // finding is advice.
-            match self.aspm_indices().await {
-                Ok((0, 0)) => {
-                    issue.description = format!(
-                        "{counted} corrected PCIe hardware error(s) logged by WHEA. PCIe Link State Power Management (ASPM) is already off on mains and battery. If it was switched off after these errors, see whether new ones are logged; if they keep coming, the device, its slot or riser cable, or its firmware is the likelier cause."
-                    );
-                    issue.technical_details = format!(
-                        "ASPM: off on mains and battery\n{}",
-                        issue.technical_details
-                    );
-                    issue.recommended_fix =
-                        "Check the device's seating and riser cable, and update its firmware"
-                            .to_string();
-                    issue.fix_steps.remove(0);
-                    for step in &mut issue.fix_steps {
-                        if let Some(rest) = step.strip_prefix(BY_HAND) {
-                            *step = rest.to_string();
-                        }
-                    }
-                    issue.pace = None;
-                    issue = issue.with_advice_only();
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    dbg.warn(format!("PCIe ASPM not read: {err}")).await;
-                    issue.description = format!(
-                        "{counted} corrected PCIe hardware error(s) logged by WHEA. Windows powercfg does not expose PCIe Link State Power Management (ASPM) on this PC, so WinMedic cannot toggle it automatically."
-                    );
-                    issue.recommended_fix =
-                        "Check the device's seating and riser cable, and update its firmware"
-                            .to_string();
-                    issue.fix_steps.remove(0);
-                    for step in &mut issue.fix_steps {
-                        if let Some(rest) = step.strip_prefix(BY_HAND) {
-                            *step = rest.to_string();
-                        }
-                    }
-                    issue.pace = None;
-                    issue = issue.with_advice_only();
-                }
-            }
+        if let Some(issue) = self.build_cpu_cache_issue(&parsed_events, window_hours, memory_test) {
             issues.push(issue);
         }
-
-        // 3. Memory Integrity Errors (Event 46 fatal/uncorrectable, Event 47 corrected)
-        let mem_events: Vec<&WheaEventRecord> = parsed_events
-            .iter()
-            .filter(|e| matches!(e.event_id, 46 | 47))
-            .collect();
-
-        if !mem_events.is_empty() {
-            let count = mem_events.len();
-            let has_uncorrectable = mem_events.iter().any(|e| e.event_id == 46);
-            let mut addrs = BTreeSet::new();
-
-            for e in &mem_events {
-                if let Some(ref addr) = e.mci_addr {
-                    addrs.insert(addr.clone());
-                }
-            }
-
-            let sample_snippet = mem_events
-                .iter()
-                .take(2)
-                .map(|e| e.raw_snippet.as_str())
-                .collect::<Vec<_>>()
-                .join("\n---\n");
-
-            let description = if has_uncorrectable {
-                "Windows Hardware Error Architecture logged fatal uncorrectable physical memory errors (Event 46). This strongly indicates a failing DIMM module or unstable RAM timing/voltage (XMP/EXPO)."
-            } else {
-                "Windows Hardware Error Architecture logged physical memory parity or corrected ECC/RAM errors. This indicates RAM timing/voltage instability (XMP/EXPO) or a failing DIMM module."
-            };
-
-            issues.push(memory_test_finding(Issue::new(
-                "whea_memory_error",
-                self.id(),
-                format!("WHEA Memory parity & controller error(s) ({} events)", count),
-                "Hardware & Stability",
-                Severity::Critical,
-                RiskScore::Low,
-                description,
-                format!("Error count: {}\nAddresses: {}\n\n{}", count, addrs.into_iter().collect::<Vec<_>>().join(", "), sample_snippet),
-                "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
-                vec![
-                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot".to_string(),
-                    "Lower XMP/EXPO memory frequency by 200-400 MT/s in BIOS or increase DRAM/SOC voltage".to_string(),
-                ],
-            ), memory_test, mem_events.iter().map(|e| e.logged)));
+        if let Some(issue) = self
+            .build_pcie_bus_issue(&dbg, &parsed_events, capped)
+            .await
+        {
+            issues.push(issue);
         }
-
-        // 4. Fatal hardware errors (Event 1 generic fatal, Event 16 fatal PCIe
-        // Root Port error, Event 40 fatal PCI/PCIe device error, plus any other
-        // unclassified Level 1/2 WHEA event — even when `Bus`/`Device`/`Function`
-        // is populated). The specific non-fatal/CPU/memory events (17 for
-        // corrected PCIe, 18/19/20 for processor/MCA, 46/47 for memory) are
-        // classified in their dedicated buckets above.
-        // The id is older than this reading and kept, so earlier reports and
-        // the history still match.
-        let fatal_events: Vec<&WheaEventRecord> = parsed_events
-            .iter()
-            .filter(|e| {
-                matches!(e.event_id, 1 | 16 | 40)
-                    || (!matches!(e.event_id, 17 | 18 | 19 | 20 | 46 | 47)
-                        && matches!(e.level.as_deref(), Some("Critical" | "Error")))
-            })
-            .collect();
-
-        if !fatal_events.is_empty() {
-            let count = fatal_events.len();
-            let mut fatal_bdfs = BTreeSet::new();
-            let mut fatal_devices = BTreeSet::new();
-            for e in &fatal_events {
-                if let Some(ref bdf) = e.bus_dev_func {
-                    fatal_bdfs.insert(bdf.clone());
-                }
-                if let Some(ref dev) = e.primary_device_name {
-                    fatal_devices.insert(dev.clone());
-                }
-            }
-            let sample_snippet = fatal_events
-                .iter()
-                .take(2)
-                .map(|e| e.raw_snippet.as_str())
-                .collect::<Vec<_>>()
-                .join("\n---\n");
-
-            let (description, technical_details, steps) = if !fatal_bdfs.is_empty() {
-                let bdf_str = fatal_bdfs.into_iter().collect::<Vec<_>>().join(", ");
-                let mut detail_lines = vec![
-                    format!("Total Events: {count}"),
-                    format!("Bus:Device:Function: {bdf_str}"),
-                ];
-                if !fatal_devices.is_empty() {
-                    detail_lines.push(format!(
-                        "Device ID: {}",
-                        fatal_devices
-                            .into_iter()
-                            .take(3)
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ));
-                }
-                (
-                    format!(
-                        "Windows logged a fatal, uncorrectable PCIe hardware error (Bus:Device:Function {bdf_str}). Unlike corrected PCIe warnings (Event 17), this indicates a serious device, slot, riser cable, or platform stability fault and often accompanies a WHEA_UNCORRECTABLE_ERROR blue screen."
-                    ),
-                    format!(
-                        "{}\n\nEvent Log Excerpt:\n{}",
-                        detail_lines.join("\n"),
-                        sample_snippet
-                    ),
-                    vec![
-                        "Check physical seating and riser cable integrity for the affected PCIe device".to_string(),
-                        "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults".to_string(),
-                        "Update the motherboard BIOS/UEFI, chipset, and device drivers".to_string(),
-                        "Check system temperatures and power delivery under load".to_string(),
-                    ],
-                )
-            } else {
-                (
-                    "Windows logged a fatal hardware error. The event holds only the raw error record, so it does not say which component failed. It usually comes with a WHEA_UNCORRECTABLE_ERROR blue screen; unstable CPU or memory settings are a common cause, a failing component another.".to_string(),
-                    format!("Total Events: {count}\n\nEvent Log Excerpt:\n{sample_snippet}"),
-                    vec![
-                        "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults".to_string(),
-                        "Update the motherboard BIOS/UEFI".to_string(),
-                        "Check CPU temperatures and the power supply under load".to_string(),
-                    ],
-                )
-            };
-
-            issues.push(
-                Issue::new(
-                    "whea_storage_platform_error",
-                    self.id(),
-                    format!("WHEA fatal hardware error(s) ({} events)", count),
-                    "Hardware & Stability",
-                    Severity::Critical,
-                    RiskScore::Medium,
-                    description,
-                    technical_details,
-                    "Run the PC at BIOS defaults and see whether the error comes back",
-                    steps,
-                )
-                .with_advice_only(),
-            );
+        if let Some(issue) = self.build_memory_issue(&parsed_events, memory_test) {
+            issues.push(issue);
+        }
+        if let Some(issue) = self.build_fatal_hardware_issue(&parsed_events) {
+            issues.push(issue);
         }
 
         send_progress(
@@ -716,7 +333,446 @@ pub fn powercfg_indices(output: &str) -> Option<(u32, u32)> {
     }
 }
 
+fn sample_snippets(events: &[&WheaEventRecord]) -> String {
+    events
+        .iter()
+        .take(2)
+        .map(|e| e.raw_snippet.as_str())
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
+fn downgrade_pcie_issue_to_advice(
+    mut issue: Issue,
+    description: String,
+    details_prefix: Option<&str>,
+) -> Issue {
+    issue.description = description;
+    if let Some(prefix) = details_prefix {
+        issue.technical_details = format!("{prefix}\n{}", issue.technical_details);
+    }
+    issue.recommended_fix =
+        "Check the device's seating and riser cable, and update its firmware".to_string();
+    issue.fix_steps.remove(0);
+    for step in &mut issue.fix_steps {
+        if let Some(rest) = step.strip_prefix(BY_HAND) {
+            *step = rest.to_string();
+        }
+    }
+    issue.pace = None;
+    issue.with_advice_only()
+}
+
 impl WheaLoggerModule {
+    /// 1. CPU / Cache Hierarchy / MCA Errors (Events 18, 19 & 20).
+    fn build_cpu_cache_issue(
+        &self,
+        parsed_events: &[WheaEventRecord],
+        window_hours: u32,
+        memory_test: Option<DateTime<Utc>>,
+    ) -> Option<Issue> {
+        let cpu_events: Vec<&WheaEventRecord> = parsed_events
+            .iter()
+            .filter(|e| matches!(e.event_id, 18..=20))
+            .collect();
+        if cpu_events.is_empty() {
+            return None;
+        }
+
+        let has_fatal = cpu_events.iter().any(|e| matches!(e.event_id, 18 | 20));
+        let count = cpu_events.len();
+
+        let mut apic_ids = BTreeMap::new();
+        let mut mca_banks = BTreeSet::new();
+        let mut fault_addrs = BTreeSet::new();
+        let mut mci_stats = BTreeSet::new();
+
+        for e in &cpu_events {
+            if let Some(apic) = e.apic_id {
+                *apic_ids.entry(apic).or_insert(0usize) += 1;
+            }
+            if let Some(bank) = e.mca_bank {
+                mca_banks.insert(bank);
+            }
+            if let Some(ref addr) = e.mci_addr
+                && addr != "0x0"
+                && addr != "0"
+            {
+                fault_addrs.insert(addr.clone());
+            }
+            if let Some(ref stat) = e.mci_stat {
+                mci_stats.insert(stat.clone());
+            }
+        }
+
+        let apic_summary = if !apic_ids.is_empty() {
+            apic_ids
+                .iter()
+                .map(|(apic, cnt)| {
+                    let core_est = apic / 2;
+                    format!("APIC ID {} (Core ~#{}, {} events)", apic, core_est, cnt)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            "Unknown Core".to_string()
+        };
+
+        let banks_summary = if !mca_banks.is_empty() {
+            mca_banks
+                .into_iter()
+                .map(|b| format!("MCABank {}", b))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            "N/A".to_string()
+        };
+
+        let addrs_summary = if !fault_addrs.is_empty() {
+            format!(
+                "Fault Addresses: {}",
+                fault_addrs
+                    .into_iter()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
+
+        let severity = if has_fatal || count >= 10 {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        };
+
+        let mut tech_lines = vec![
+            format!(
+                "Detected {} WHEA CPU/Cache Hierarchy error events within {}h window.",
+                count, window_hours
+            ),
+            format!("Affected Hardware: {}", apic_summary),
+            format!("MCA Banks: {}", banks_summary),
+        ];
+        if !addrs_summary.is_empty() {
+            tech_lines.push(addrs_summary);
+        }
+        if !mci_stats.is_empty() {
+            tech_lines.push(format!(
+                "MciStat Signature(s): {}",
+                mci_stats.into_iter().take(3).collect::<Vec<_>>().join(", ")
+            ));
+        }
+
+        Some(memory_test_finding(
+            Issue::new(
+                "whea_cpu_cache_error",
+                self.id(),
+                format!("WHEA CPU & Cache Hierarchy error(s) on {}", apic_summary),
+                "Hardware & Stability",
+                severity,
+                RiskScore::Medium,
+                format!(
+                    "Windows Hardware Error Architecture (WHEA) logged {} CPU machine check / cache hierarchy warning(s). Typical root causes include unstable CPU undervolt/overclock (Curve Optimizer), degraded CPU silicon, memory controller strain, or outdated motherboard BIOS.",
+                    count
+                ),
+                format!(
+                    "{}\n\nEvent Log Excerpt:\n{}",
+                    tech_lines.join("\n"),
+                    sample_snippets(&cpu_events)
+                ),
+                "Schedule Windows Memory Diagnostic (mdsched.exe) and review BIOS voltage / XMP / Curve Optimizer settings",
+                vec![
+                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot"
+                        .to_string(),
+                    "Update motherboard BIOS/UEFI to latest AGESA/Microcode firmware".to_string(),
+                    "Relax aggressive CPU undervolts (Curve Optimizer) or reset overclocking to defaults"
+                        .to_string(),
+                ],
+            ),
+            memory_test,
+            cpu_events.iter().map(|e| e.logged),
+        ))
+    }
+
+    /// 2. Corrected PCIe Root Port / Bus Errors (Event 17, or other
+    /// non-fatal/corrected events with PCIe Bus:Device:Function such as
+    /// Event 41). Fatal PCIe errors (Event 16, Event 40, or any Level 1/2
+    /// Critical/Error event) must NEVER be downgraded into corrected PCIe
+    /// warnings; they are handled in [`Self::build_fatal_hardware_issue`].
+    async fn build_pcie_bus_issue(
+        &self,
+        dbg: &DebugTrace,
+        parsed_events: &[WheaEventRecord],
+        capped: bool,
+    ) -> Option<Issue> {
+        let pcie_events: Vec<&WheaEventRecord> = parsed_events
+            .iter()
+            .filter(|e| {
+                e.event_id == 17
+                    || (e.bus_dev_func.is_some()
+                        && !matches!(e.event_id, 1 | 16 | 18 | 19 | 20 | 40 | 46 | 47)
+                        && !matches!(e.level.as_deref(), Some("Critical" | "Error")))
+            })
+            .collect();
+        if pcie_events.is_empty() {
+            return None;
+        }
+
+        let count = pcie_events.len();
+        // The query stops at its limit, so a full answer is a floor.
+        let counted = if capped {
+            format!("{count} or more")
+        } else {
+            count.to_string()
+        };
+        let mut devices = BTreeSet::new();
+        let mut bdfs = BTreeSet::new();
+
+        for e in &pcie_events {
+            if let Some(ref dev) = e.primary_device_name {
+                devices.insert(dev.clone());
+            }
+            if let Some(ref bdf) = e.bus_dev_func {
+                bdfs.insert(bdf.clone());
+            }
+        }
+
+        let bdf_str = if !bdfs.is_empty() {
+            bdfs.into_iter().collect::<Vec<_>>().join(", ")
+        } else {
+            "PCIe Root Port".to_string()
+        };
+
+        let dev_str = if !devices.is_empty() {
+            devices.into_iter().take(3).collect::<Vec<_>>().join("; ")
+        } else {
+            "Generic PCI Express Device".to_string()
+        };
+
+        let severity = if count >= 20 {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        };
+
+        let mut issue = Issue::new(
+            "whea_pcie_bus_error",
+            self.id(),
+            format!("WHEA PCI Express Root Port error(s) on {}", bdf_str),
+            "Hardware & Stability",
+            severity,
+            RiskScore::Medium,
+            format!(
+                "{} corrected PCIe hardware error(s) logged by WHEA. This typically points to aggressive PCIe Active State Power Management (ASPM) link transitions, GPU/NVMe riser cable issues, or PCIe signal degradation.",
+                counted
+            ),
+            format!(
+                "Bus:Device:Function: {}\nDevice ID: {}\nTotal Occurrences: {}\n\nEvent Log Excerpt:\n{}",
+                bdf_str,
+                dev_str,
+                counted,
+                sample_snippets(&pcie_events)
+            ),
+            "Disable aggressive PCIe Link State Power Management (ASPM) via powercfg and check PCIe riser/seating",
+            vec![
+                "Switch PCIe Link State Power Management (ASPM) off on mains and battery (powercfg /setacvalueindex and /setdcvalueindex ... ASPM 0)".to_string(),
+                format!("{BY_HAND}Check GPU / NVMe physical seating and PCIe riser cable integrity"),
+                format!("{BY_HAND}Update motherboard chipset and NVMe / GPU driver firmware"),
+            ],
+        )
+        .with_pace(RepairPace::Quick);
+        // Switching ASPM off on DC battery degrades laptop deep C-states /
+        // battery life, so the user opts in rather than auto-applying it.
+        issue.is_selected = false;
+
+        // The events stay in the window for a week after ASPM is off.
+        // With it off already (or unavailable via powercfg, e.g. Modern
+        // Standby laptops) the repair cannot or need not change it, so the
+        // finding is advice.
+        match self.aspm_indices().await {
+            Ok((0, 0)) => {
+                issue = downgrade_pcie_issue_to_advice(
+                    issue,
+                    format!(
+                        "{counted} corrected PCIe hardware error(s) logged by WHEA. PCIe Link State Power Management (ASPM) is already off on mains and battery. If it was switched off after these errors, see whether new ones are logged; if they keep coming, the device, its slot or riser cable, or its firmware is the likelier cause."
+                    ),
+                    Some("ASPM: off on mains and battery"),
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                dbg.warn(format!("PCIe ASPM not read: {err}")).await;
+                issue = downgrade_pcie_issue_to_advice(
+                    issue,
+                    format!(
+                        "{counted} corrected PCIe hardware error(s) logged by WHEA. Windows powercfg does not expose PCIe Link State Power Management (ASPM) on this PC, so WinMedic cannot toggle it automatically."
+                    ),
+                    None,
+                );
+            }
+        }
+        Some(issue)
+    }
+
+    /// 3. Memory Integrity Errors (Event 46 fatal/uncorrectable, Event 47 corrected).
+    fn build_memory_issue(
+        &self,
+        parsed_events: &[WheaEventRecord],
+        memory_test: Option<DateTime<Utc>>,
+    ) -> Option<Issue> {
+        let mem_events: Vec<&WheaEventRecord> = parsed_events
+            .iter()
+            .filter(|e| matches!(e.event_id, 46 | 47))
+            .collect();
+        if mem_events.is_empty() {
+            return None;
+        }
+
+        let count = mem_events.len();
+        let has_uncorrectable = mem_events.iter().any(|e| e.event_id == 46);
+        let mut addrs = BTreeSet::new();
+
+        for e in &mem_events {
+            if let Some(ref addr) = e.mci_addr {
+                addrs.insert(addr.clone());
+            }
+        }
+
+        let description = if has_uncorrectable {
+            "Windows Hardware Error Architecture logged fatal uncorrectable physical memory errors (Event 46). This strongly indicates a failing DIMM module or unstable RAM timing/voltage (XMP/EXPO)."
+        } else {
+            "Windows Hardware Error Architecture logged physical memory parity or corrected ECC/RAM errors. This indicates RAM timing/voltage instability (XMP/EXPO) or a failing DIMM module."
+        };
+
+        Some(memory_test_finding(
+            Issue::new(
+                "whea_memory_error",
+                self.id(),
+                format!("WHEA Memory parity & controller error(s) ({} events)", count),
+                "Hardware & Stability",
+                Severity::Critical,
+                RiskScore::Low,
+                description,
+                format!(
+                    "Error count: {}\nAddresses: {}\n\n{}",
+                    count,
+                    addrs.into_iter().collect::<Vec<_>>().join(", "),
+                    sample_snippets(&mem_events)
+                ),
+                "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
+                vec![
+                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot"
+                        .to_string(),
+                    "Lower XMP/EXPO memory frequency by 200-400 MT/s in BIOS or increase DRAM/SOC voltage"
+                        .to_string(),
+                ],
+            ),
+            memory_test,
+            mem_events.iter().map(|e| e.logged),
+        ))
+    }
+
+    /// 4. Fatal hardware errors (Event 1 generic fatal, Event 16 fatal PCIe
+    /// Root Port error, Event 40 fatal PCI/PCIe device error, plus any other
+    /// unclassified Level 1/2 WHEA event — even when `Bus`/`Device`/`Function`
+    /// is populated). The specific non-fatal/CPU/memory events (17 for
+    /// corrected PCIe, 18/19/20 for processor/MCA, 46/47 for memory) are
+    /// classified in their dedicated buckets above.
+    ///
+    /// The id is older than this reading and kept, so earlier reports and the
+    /// history still match.
+    fn build_fatal_hardware_issue(&self, parsed_events: &[WheaEventRecord]) -> Option<Issue> {
+        let fatal_events: Vec<&WheaEventRecord> = parsed_events
+            .iter()
+            .filter(|e| {
+                matches!(e.event_id, 1 | 16 | 40)
+                    || (!matches!(e.event_id, 17 | 18 | 19 | 20 | 46 | 47)
+                        && matches!(e.level.as_deref(), Some("Critical" | "Error")))
+            })
+            .collect();
+        if fatal_events.is_empty() {
+            return None;
+        }
+
+        let count = fatal_events.len();
+        let mut fatal_bdfs = BTreeSet::new();
+        let mut fatal_devices = BTreeSet::new();
+        for e in &fatal_events {
+            if let Some(ref bdf) = e.bus_dev_func {
+                fatal_bdfs.insert(bdf.clone());
+            }
+            if let Some(ref dev) = e.primary_device_name {
+                fatal_devices.insert(dev.clone());
+            }
+        }
+        let sample_snippet = sample_snippets(&fatal_events);
+
+        let (description, technical_details, steps) = if !fatal_bdfs.is_empty() {
+            let bdf_str = fatal_bdfs.into_iter().collect::<Vec<_>>().join(", ");
+            let mut detail_lines = vec![
+                format!("Total Events: {count}"),
+                format!("Bus:Device:Function: {bdf_str}"),
+            ];
+            if !fatal_devices.is_empty() {
+                detail_lines.push(format!(
+                    "Device ID: {}",
+                    fatal_devices
+                        .into_iter()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
+            (
+                format!(
+                    "Windows logged a fatal, uncorrectable PCIe hardware error (Bus:Device:Function {bdf_str}). Unlike corrected PCIe warnings (Event 17), this indicates a serious device, slot, riser cable, or platform stability fault and often accompanies a WHEA_UNCORRECTABLE_ERROR blue screen."
+                ),
+                format!(
+                    "{}\n\nEvent Log Excerpt:\n{}",
+                    detail_lines.join("\n"),
+                    sample_snippet
+                ),
+                vec![
+                    "Check physical seating and riser cable integrity for the affected PCIe device"
+                        .to_string(),
+                    "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults"
+                        .to_string(),
+                    "Update the motherboard BIOS/UEFI, chipset, and device drivers".to_string(),
+                    "Check system temperatures and power delivery under load".to_string(),
+                ],
+            )
+        } else {
+            (
+                "Windows logged a fatal hardware error. The event holds only the raw error record, so it does not say which component failed. It usually comes with a WHEA_UNCORRECTABLE_ERROR blue screen; unstable CPU or memory settings are a common cause, a failing component another.".to_string(),
+                format!("Total Events: {count}\n\nEvent Log Excerpt:\n{sample_snippet}"),
+                vec![
+                    "Reset CPU and memory overclocking, undervolting and XMP/EXPO to the BIOS defaults"
+                        .to_string(),
+                    "Update the motherboard BIOS/UEFI".to_string(),
+                    "Check CPU temperatures and the power supply under load".to_string(),
+                ],
+            )
+        };
+
+        Some(
+            Issue::new(
+                "whea_storage_platform_error",
+                self.id(),
+                format!("WHEA fatal hardware error(s) ({} events)", count),
+                "Hardware & Stability",
+                Severity::Critical,
+                RiskScore::Medium,
+                description,
+                technical_details,
+                "Run the PC at BIOS defaults and see whether the error comes back",
+                steps,
+            )
+            .with_advice_only(),
+        )
+    }
+
     async fn aspm_indices(&self) -> Result<(u32, u32), String> {
         let out = self
             .runner

@@ -326,18 +326,23 @@ impl CrashAnalysisModule {
         .unwrap_or_default()
     }
 
+    /// Run `wevtutil.exe` and parse the resulting XML events.
+    async fn query_events(
+        &self,
+        dbg: &DebugTrace,
+        query: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<EventRecord>, String> {
+        let args: Vec<&str> = query.iter().map(String::as_str).collect();
+        read_events(dbg.run(&self.runner, "wevtutil.exe", &args, timeout).await)
+    }
+
     /// The events a `wevtutil` query returns, or `None` when it failed.
     async fn events(&self, dbg: &DebugTrace, query: Vec<String>) -> Option<Vec<EventRecord>> {
-        let query: Vec<&str> = query.iter().map(String::as_str).collect();
-        let out = dbg
-            .run(
-                &self.runner,
-                "wevtutil.exe",
-                &query,
-                Duration::from_secs(20),
-            )
-            .await;
-        match read_events(out) {
+        match self
+            .query_events(dbg, &query, Duration::from_secs(20))
+            .await
+        {
             Ok(events) => Some(events),
             Err(err) => {
                 dbg.warn(format!("What-changed query failed: {err}")).await;
@@ -488,6 +493,473 @@ impl CrashAnalysisModule {
             ps_single_quoted(&self.dump_dir.to_string_lossy())
         )
     }
+
+    /// Non-BSOD stability checks: these happen without a blue screen, so they
+    /// run before the early return for crash-free systems.
+    async fn scan_non_bsod_stability(&self, dbg: &DebugTrace, issues: &mut Vec<Issue>) {
+        // Explorer crashing in a program's add-on
+        let safe_reg = self.safe_registry();
+        match shell_extensions::findings(
+            &*self.runner,
+            &safe_reg,
+            self.id(),
+            &self.windows_dir,
+            self.config.auto_backup_registry,
+        )
+        .await
+        {
+            Ok(found) => issues.extend(found),
+            Err(err) => {
+                self.not_checked.push(EXPLORER_NOT_CHECKED);
+                dbg.warn(format!("Explorer's crashes were not checked: {err}"))
+                    .await
+            }
+        }
+
+        // Windows Audio Device Graph Isolation (audiodg.exe) crashing in a
+        // third-party Audio Processing Object (APO)
+        match crate::modules::audio_health::apo_findings(
+            &*self.runner,
+            self.id(),
+            &self.windows_dir,
+        )
+        .await
+        {
+            Ok(found) => issues.extend(found),
+            Err(err) => {
+                self.not_checked
+                    .push(crate::modules::audio_health::APO_NOT_CHECKED);
+                dbg.warn(format!("Audio APO crashes were not checked: {err}"))
+                    .await
+            }
+        }
+
+        // A. Recurring GPU TDR resets without BSOD (Display Event 4101)
+        if let Some(issue) = self.scan_gpu_tdr_resets(dbg).await {
+            issues.push(issue);
+        }
+
+        // B. Firmware / thermal CPU throttling (Kernel-Processor-Power Event 37)
+        if let Some(issue) = self.scan_cpu_firmware_throttling(dbg).await {
+            issues.push(issue);
+        }
+
+        // C. Active AC power plan PROCTHROTTLEMAX < 100%
+        if let Some(issue) = self.scan_cpu_ac_throttle_limit(dbg).await {
+            issues.push(issue);
+        }
+
+        // D. Low virtual memory / out-of-commit events (Resource-Exhaustion-Detector Event 2004)
+        match crate::modules::oom_events::oom_findings(&*self.runner, self.id()).await {
+            Ok(found) => issues.extend(found),
+            Err(err) => {
+                self.not_checked
+                    .push(crate::modules::oom_events::OOM_NOT_CHECKED);
+                dbg.warn(format!(
+                    "Low virtual memory events (Event 2004) could not be read: {err}"
+                ))
+                .await;
+            }
+        }
+    }
+
+    async fn scan_gpu_tdr_resets(&self, dbg: &DebugTrace) -> Option<Issue> {
+        let tdr_query = gpu_tdr_events_query();
+        match self
+            .query_events(dbg, &tdr_query, Duration::from_secs(15))
+            .await
+        {
+            Ok(events) => {
+                let tdr_events: Vec<EventRecord> = events
+                    .into_iter()
+                    .filter(|e| e.provider == GPU_TDR_PROVIDER && e.event_id == GPU_TDR_EVENT_ID)
+                    .collect();
+                dbg.kv("gpu_tdr_4101_events", tdr_events.len().to_string())
+                    .await;
+                if tdr_events.len() < GPU_TDR_MIN_EVENTS {
+                    return None;
+                }
+                let first_tdr = tdr_events.iter().filter_map(logged_at).min();
+                let (changes, point) = match first_tdr {
+                    Some(first) => self.changes_before(dbg, first).await,
+                    None => (Vec::new(), None),
+                };
+                gpu_tdr_resets_finding(self.id(), &tdr_events, first_tdr, &changes, point.as_ref())
+            }
+            Err(err) => {
+                self.not_checked.push(GPU_TDR_NOT_CHECKED);
+                dbg.warn(format!("GPU TDR events (4101) could not be read: {err}"))
+                    .await;
+                None
+            }
+        }
+    }
+
+    async fn scan_cpu_firmware_throttling(&self, dbg: &DebugTrace) -> Option<Issue> {
+        let throttle_query = cpu_throttle_events_query();
+        match self
+            .query_events(dbg, &throttle_query, Duration::from_secs(15))
+            .await
+        {
+            Ok(events) => {
+                let throttle_events: Vec<EventRecord> = events
+                    .into_iter()
+                    .filter(|e| {
+                        e.provider == CPU_THROTTLE_PROVIDER && e.event_id == CPU_THROTTLE_EVENT_ID
+                    })
+                    .collect();
+                dbg.kv(
+                    "cpu_firmware_throttle_events",
+                    throttle_events.len().to_string(),
+                )
+                .await;
+                cpu_firmware_throttling_finding(self.id(), &throttle_events)
+            }
+            Err(err) => {
+                self.not_checked.push(CPU_THROTTLE_NOT_CHECKED);
+                dbg.warn(format!(
+                    "CPU firmware throttling events (37) could not be read: {err}"
+                ))
+                .await;
+                None
+            }
+        }
+    }
+
+    async fn scan_cpu_ac_throttle_limit(&self, dbg: &DebugTrace) -> Option<Issue> {
+        match self.query_proc_throttle_max(dbg).await {
+            Ok(limit) => {
+                dbg.kv(
+                    "procthrottlemax",
+                    format!("AC={}%, DC={}%", limit.ac_percent, limit.dc_percent),
+                )
+                .await;
+                cpu_ac_throttle_limit_finding(self.id(), limit)
+            }
+            Err(err) => {
+                self.not_checked.push(CPU_POWER_LIMIT_NOT_CHECKED);
+                dbg.warn(format!("PROCTHROTTLEMAX could not be read: {err}"))
+                    .await;
+                None
+            }
+        }
+    }
+
+    /// Dumps nobody needs any more, whether or not anything crashed lately.
+    fn build_stale_dumps_issue(&self, stale: StaleDumps) -> Option<Issue> {
+        if stale.count <= STALE_DUMP_THRESHOLD {
+            return None;
+        }
+        Some(
+            Issue::new(
+                "crash_stale_dumps",
+                self.id(),
+                format!(
+                    "{} crash dump(s) older than {DUMP_EVIDENCE_DAYS} days",
+                    stale.count
+                ),
+                "System Cleanup",
+                Severity::Info,
+                RiskScore::Low,
+                format!("These crash dumps are older than {DUMP_EVIDENCE_DAYS} days and only take up space. Newer ones are kept: they are what the crash analysis reads."),
+                format!(
+                    "Older than {DUMP_EVIDENCE_DAYS} days in {}: {}",
+                    self.dump_dir.display(),
+                    stale.count
+                ),
+                format!("Delete crash dumps older than {DUMP_EVIDENCE_DAYS} days"),
+                vec![format!(
+                    "Delete the .dmp files older than {DUMP_EVIDENCE_DAYS} days in {}",
+                    self.dump_dir.display()
+                )],
+            )
+            .with_reclaimable_bytes(stale.bytes)
+            .with_pace(RepairPace::Quick)
+            .with_deletes_files(true),
+        )
+    }
+
+    /// 1. GPU / TDR crashes.
+    fn build_video_tdr_issue(&self, video_crashes: &[&CrashInstance]) -> Issue {
+        let count = video_crashes.len();
+        let stop_lines = format_stop_codes(video_crashes);
+        Issue::new(
+            "crash_video_tdr",
+            self.id(),
+            format!("GPU driver timeout / TDR crash(es) ({} events)", count),
+            "Hardware & Stability",
+            Severity::Critical,
+            RiskScore::Medium,
+            "Display driver / GPU stop codes indicate the graphics driver stopped responding or hit a power/thread fault. Typical causes are an unstable GPU driver, aggressive factory overclock, overheating or an undersized PSU under load spikes.",
+            format!(
+                "Stop code(s):\n{}\nCrashes: {}\nDump files: {}",
+                stop_lines,
+                count,
+                dump_files_summary(video_crashes),
+            ),
+            "Clean-reinstall the GPU driver and check GPU thermals",
+            vec![
+                "Clean-reinstall the GPU driver (DDU, then latest stable vendor package)"
+                    .to_string(),
+                "Check GPU temperatures under load and improve case airflow if needed".to_string(),
+                "If crashes persist, test with a known-stable driver branch or reduce core clock offsets"
+                    .to_string(),
+            ],
+        )
+        .with_advice_only()
+    }
+
+    /// 2. Memory-class stop codes.
+    async fn build_memory_bugcheck_issue(&self, memory_crashes: &[&CrashInstance]) -> Issue {
+        let count = memory_crashes.len();
+        let stop_lines = format_stop_codes(memory_crashes);
+        let memory_test = last_passed_memory_test(&*self.runner).await;
+        memory_test_finding(
+            Issue::new(
+                "crash_memory_bugcheck",
+                self.id(),
+                format!("Memory-related BSOD stop code(s) ({} crashes)", count),
+                "Hardware & Stability",
+                Severity::Critical,
+                RiskScore::Medium,
+                "MEMORY_MANAGEMENT / PAGE_FAULT_IN_NONPAGED_AREA class stop codes point to defective or unstable RAM (XMP/EXPO timing instability, failing DIMM) or corrupted page tables.",
+                format!(
+                    "Stop code(s):\n{}\nCrashes: {}\nDump files: {}",
+                    stop_lines,
+                    count,
+                    dump_files_summary(memory_crashes),
+                ),
+                "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
+                vec![
+                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot"
+                        .to_string(),
+                    "Lower XMP/EXPO memory frequency or increase DRAM voltage in BIOS".to_string(),
+                    "If errors persist, test DIMMs individually to isolate the failing module"
+                        .to_string(),
+                ],
+            ),
+            memory_test,
+            memory_crashes.iter().map(|c| c.logged),
+        )
+    }
+
+    /// 3. Every other stop code.
+    fn build_bugcheck_history_issue(&self, generic_crashes: &[&CrashInstance]) -> Issue {
+        let count = generic_crashes.len();
+        let severity = if count >= 3 {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        };
+        let mut code_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for crash in generic_crashes {
+            *code_counts.entry(crash.bugcheck_code).or_insert(0) += 1;
+        }
+        let details = code_counts
+            .iter()
+            .map(|(&code, cnt)| match bugcheck_info(code) {
+                Some(i) => format!("0x{code:08X} x{cnt} ({})\n  {}", i.name, i.summary),
+                None => format!("0x{code:08X} x{cnt}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // One crash is no history.
+        let title = match code_counts.keys().next() {
+            Some(&code) if count == 1 => {
+                format!("BSOD with stop code {}", stop_code_label(code))
+            }
+            _ => format!("Recurring BSOD history ({count} crashes)"),
+        };
+
+        Issue::new(
+            "crash_bugcheck_history",
+            self.id(),
+            title,
+            "Hardware & Stability",
+            severity,
+            RiskScore::Low,
+            "Windows stopped with a blue screen. A stop code says what kind of fault it was, not which driver caused it; a debugger can tell that from the dump.",
+            format!(
+                "Stop code distribution:\n{}\nMost recent: {}\nDump files: {}",
+                details,
+                generic_crashes
+                    .iter()
+                    .filter_map(|c| c.when.as_deref())
+                    .max()
+                    .unwrap_or("unknown"),
+                dump_files_summary(generic_crashes),
+            ),
+            "Find the module the crash happened in and review recent driver updates",
+            vec![
+                "Open the dump in WinDbg and run !analyze -v: it names the module the crash happened in"
+                    .to_string(),
+                "Review drivers updated shortly before the first crash and roll suspect updates back"
+                    .to_string(),
+                "Run 'sfc /scannow' and 'DISM /Online /Cleanup-Image /RestoreHealth'".to_string(),
+            ],
+        )
+        .with_advice_only()
+    }
+
+    /// 4. Kernel-Power 41 events that say there was no bugcheck. A bugcheck
+    /// puts its stop code into the event, 0 means none. Subtracting the dumps
+    /// instead let a blue screen days ago, outside the event window, "explain"
+    /// a power loss today.
+    fn build_unexpected_shutdown_issue(
+        &self,
+        unexpected_shutdowns: &[&CrashEventRecord],
+        window_hours: u32,
+    ) -> Issue {
+        let count = unexpected_shutdowns.len();
+        let times: Vec<&str> = unexpected_shutdowns
+            .iter()
+            .filter_map(|e| e.when.as_deref())
+            .collect();
+        Issue::new(
+            "crash_unexpected_shutdown",
+            self.id(),
+            format!("{count} unexpected shutdown(s) without a bugcheck"),
+            "Hardware & Stability",
+            Severity::Warning,
+            RiskScore::Low,
+            "Kernel-Power event 41 was logged with bugcheck code 0: Windows went down without a clean shutdown and without a blue screen. The PC lost power, froze hard or was switched off at the power button; this points to PSU instability or overheating.",
+            format!(
+                "Kernel-Power 41 with BugcheckCode 0 in the last {window_hours} h: {count}\nWhen: {}",
+                if times.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    times.join(", ")
+                }
+            ),
+            "Check PSU capacity/cabling, CPU & GPU thermals and Windows reliability history",
+            vec![
+                "Check CPU/GPU temperatures under load and clean dust from fans/radiators"
+                    .to_string(),
+                "Verify the PSU is sized for peak system load and cables are fully seated"
+                    .to_string(),
+                "Review Event Viewer reliability history around the shutdown timestamps".to_string(),
+            ],
+        )
+        .with_advice_only()
+    }
+
+    async fn fix_stale_dumps(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<String, String> {
+        if let Some(ref tx) = progress_tx {
+            let _ = tx
+                .send(FixProgress {
+                    issue_id: issue_id.to_string(),
+                    step_description: format!(
+                        "Deleting crash dumps older than {DUMP_EVIDENCE_DAYS} days..."
+                    ),
+                    is_success: true,
+                    error: None,
+                    console_line: None,
+                })
+                .await;
+        }
+        let out = self
+            .runner
+            .run_powershell(&self.delete_stale_dumps_script(), Duration::from_secs(60))
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "The crash dumps could not be deleted (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        match deleted_and_left(&out.stdout) {
+            Some((deleted, 0)) => Ok(format!(
+                "{deleted} crash dump(s) older than {DUMP_EVIDENCE_DAYS} days deleted. Newer ones are kept."
+            )),
+            Some((deleted, left)) => Err(format!(
+                "{deleted} old crash dump(s) deleted, {left} could not be deleted."
+            )),
+            None => Err(format!(
+                "The crash dumps could not be deleted (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            )),
+        }
+    }
+
+    async fn fix_cpu_ac_throttle_limit(
+        &self,
+        issue_id: &str,
+        progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<String, String> {
+        let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
+        dbg.section("raising active AC PROCTHROTTLEMAX to 100%")
+            .await;
+        let before = self.query_proc_throttle_max(&dbg).await.ok();
+        let set_out = dbg
+            .run(
+                &self.runner,
+                "powercfg.exe",
+                &[
+                    "/setacvalueindex",
+                    "SCHEME_CURRENT",
+                    "SUB_PROCESSOR",
+                    "PROCTHROTTLEMAX",
+                    "100",
+                ],
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|err| format!("powercfg could not be started: {err}"))?;
+        if !set_out.success {
+            let detail = if set_out.stderr.trim().is_empty() {
+                set_out.stdout.trim()
+            } else {
+                set_out.stderr.trim()
+            };
+            return Err(format!(
+                "powercfg /setacvalueindex failed (exit code {:?}): {}",
+                set_out.exit_code, detail
+            ));
+        }
+        let active_out = dbg
+            .run(
+                &self.runner,
+                "powercfg.exe",
+                &["/setactive", "SCHEME_CURRENT"],
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|err| format!("powercfg /setactive could not be started: {err}"))?;
+        if !active_out.success {
+            let detail = if active_out.stderr.trim().is_empty() {
+                active_out.stdout.trim()
+            } else {
+                active_out.stderr.trim()
+            };
+            return Err(format!(
+                "powercfg /setactive failed (exit code {:?}): {}",
+                active_out.exit_code, detail
+            ));
+        }
+        // Mandatory read-back verification: a repaired finding must stay repaired.
+        match self.query_proc_throttle_max(&dbg).await {
+            Ok(after) if after.ac_percent == 100 => match before {
+                Some(prev) if prev.ac_percent < 100 => Ok(format!(
+                    "Raised active AC maximum processor state from {}% to 100% (verified).",
+                    prev.ac_percent
+                )),
+                _ => Ok("Set active AC maximum processor state to 100% (verified).".to_string()),
+            },
+            Ok(after) => Err(format!(
+                "powercfg reported success, but active AC maximum processor state still reads back as {}% instead of 100%.",
+                after.ac_percent
+            )),
+            Err(err) => Err(format!(
+                "powercfg reported success, but the updated AC maximum processor state could not be verified: {err}"
+            )),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -521,158 +993,7 @@ impl DiagnosticModule for CrashAnalysisModule {
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
         let window_hours = self.config.max_event_log_hours.max(1);
 
-        // Explorer crashing in a program's add-on: no blue screen, so it
-        // comes before the steps that stop when there was none.
-        let safe_reg = self.safe_registry();
-        match shell_extensions::findings(
-            &*self.runner,
-            &safe_reg,
-            self.id(),
-            &self.windows_dir,
-            self.config.auto_backup_registry,
-        )
-        .await
-        {
-            Ok(found) => issues.extend(found),
-            Err(err) => {
-                self.not_checked.push(EXPLORER_NOT_CHECKED);
-                dbg.warn(format!("Explorer's crashes were not checked: {err}"))
-                    .await
-            }
-        }
-
-        // Windows Audio Device Graph Isolation (audiodg.exe) crashing in a
-        // third-party Audio Processing Object (APO): no blue screen either.
-        match crate::modules::audio_health::apo_findings(
-            &*self.runner,
-            self.id(),
-            &self.windows_dir,
-        )
-        .await
-        {
-            Ok(found) => issues.extend(found),
-            Err(err) => {
-                self.not_checked
-                    .push(crate::modules::audio_health::APO_NOT_CHECKED);
-                dbg.warn(format!("Audio APO crashes were not checked: {err}"))
-                    .await
-            }
-        }
-
-        // Non-BSOD stability checks: these happen without a blue screen, so
-        // they run before the early return for crash-free systems.
-        //
-        // A. Recurring GPU TDR resets without BSOD (Display Event 4101)
-        let tdr_query = gpu_tdr_events_query();
-        let tdr_args: Vec<&str> = tdr_query.iter().map(String::as_str).collect();
-        match read_events(
-            dbg.run(
-                &self.runner,
-                "wevtutil.exe",
-                &tdr_args,
-                Duration::from_secs(15),
-            )
-            .await,
-        ) {
-            Ok(events) => {
-                let tdr_events: Vec<EventRecord> = events
-                    .into_iter()
-                    .filter(|e| e.provider == GPU_TDR_PROVIDER && e.event_id == GPU_TDR_EVENT_ID)
-                    .collect();
-                dbg.kv("gpu_tdr_4101_events", tdr_events.len().to_string())
-                    .await;
-                if tdr_events.len() >= GPU_TDR_MIN_EVENTS {
-                    let first_tdr = tdr_events.iter().filter_map(logged_at).min();
-                    let (changes, point) = match first_tdr {
-                        Some(first) => self.changes_before(&dbg, first).await,
-                        None => (Vec::new(), None),
-                    };
-                    if let Some(issue) = gpu_tdr_resets_finding(
-                        self.id(),
-                        &tdr_events,
-                        first_tdr,
-                        &changes,
-                        point.as_ref(),
-                    ) {
-                        issues.push(issue);
-                    }
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(GPU_TDR_NOT_CHECKED);
-                dbg.warn(format!("GPU TDR events (4101) could not be read: {err}"))
-                    .await;
-            }
-        }
-
-        // B. Firmware / thermal CPU throttling (Kernel-Processor-Power Event 37)
-        let throttle_query = cpu_throttle_events_query();
-        let throttle_args: Vec<&str> = throttle_query.iter().map(String::as_str).collect();
-        match read_events(
-            dbg.run(
-                &self.runner,
-                "wevtutil.exe",
-                &throttle_args,
-                Duration::from_secs(15),
-            )
-            .await,
-        ) {
-            Ok(events) => {
-                let throttle_events: Vec<EventRecord> = events
-                    .into_iter()
-                    .filter(|e| {
-                        e.provider == CPU_THROTTLE_PROVIDER && e.event_id == CPU_THROTTLE_EVENT_ID
-                    })
-                    .collect();
-                dbg.kv(
-                    "cpu_firmware_throttle_events",
-                    throttle_events.len().to_string(),
-                )
-                .await;
-                if let Some(issue) = cpu_firmware_throttling_finding(self.id(), &throttle_events) {
-                    issues.push(issue);
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(CPU_THROTTLE_NOT_CHECKED);
-                dbg.warn(format!(
-                    "CPU firmware throttling events (37) could not be read: {err}"
-                ))
-                .await;
-            }
-        }
-
-        // C. Active AC power plan PROCTHROTTLEMAX < 100%
-        match self.query_proc_throttle_max(&dbg).await {
-            Ok(limit) => {
-                dbg.kv(
-                    "procthrottlemax",
-                    format!("AC={}%, DC={}%", limit.ac_percent, limit.dc_percent),
-                )
-                .await;
-                if let Some(issue) = cpu_ac_throttle_limit_finding(self.id(), limit) {
-                    issues.push(issue);
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(CPU_POWER_LIMIT_NOT_CHECKED);
-                dbg.warn(format!("PROCTHROTTLEMAX could not be read: {err}"))
-                    .await;
-            }
-        }
-
-        // D. Low virtual memory / out-of-commit events (Resource-Exhaustion-Detector Event 2004)
-        match crate::modules::oom_events::oom_findings(&*self.runner, self.id()).await {
-            Ok(found) => issues.extend(found),
-            Err(err) => {
-                self.not_checked
-                    .push(crate::modules::oom_events::OOM_NOT_CHECKED);
-                dbg.warn(format!(
-                    "Low virtual memory events (Event 2004) could not be read: {err}"
-                ))
-                .await;
-            }
-        }
+        self.scan_non_bsod_stability(&dbg, &mut issues).await;
 
         // Step 1: read minidump files
         send_progress(
@@ -697,35 +1018,8 @@ impl DiagnosticModule for CrashAnalysisModule {
             .await;
         dbg.kv("old_kernel_dumps", stale.count.to_string()).await;
 
-        // Dumps nobody needs any more, whether or not anything crashed lately.
-        if stale.count > STALE_DUMP_THRESHOLD {
-            issues.push(
-                Issue::new(
-                    "crash_stale_dumps",
-                    self.id(),
-                    format!(
-                        "{} crash dump(s) older than {DUMP_EVIDENCE_DAYS} days",
-                        stale.count
-                    ),
-                    "System Cleanup",
-                    Severity::Info,
-                    RiskScore::Low,
-                    format!("These crash dumps are older than {DUMP_EVIDENCE_DAYS} days and only take up space. Newer ones are kept: they are what the crash analysis reads."),
-                    format!(
-                        "Older than {DUMP_EVIDENCE_DAYS} days in {}: {}",
-                        self.dump_dir.display(),
-                        stale.count
-                    ),
-                    format!("Delete crash dumps older than {DUMP_EVIDENCE_DAYS} days"),
-                    vec![format!(
-                        "Delete the .dmp files older than {DUMP_EVIDENCE_DAYS} days in {}",
-                        self.dump_dir.display()
-                    )],
-                )
-                .with_reclaimable_bytes(stale.bytes)
-                .with_pace(RepairPace::Quick)
-                .with_deletes_files(true),
-            );
+        if let Some(issue) = self.build_stale_dumps_issue(stale) {
+            issues.push(issue);
         }
 
         // Step 2: correlate System event log (BugCheck 1001, Kernel-Power 41)
@@ -739,18 +1033,10 @@ impl DiagnosticModule for CrashAnalysisModule {
         .await;
 
         let query = system_log_query(&crash_filter(), self.lookback_ms(), 200);
-        let query: Vec<&str> = query.iter().map(String::as_str).collect();
-
-        let evt_out = dbg
-            .run(
-                &self.runner,
-                "wevtutil.exe",
-                &query,
-                Duration::from_secs(15),
-            )
-            .await;
-
-        let events = match read_events(evt_out) {
+        let events = match self
+            .query_events(&dbg, &query, Duration::from_secs(15))
+            .await
+        {
             Ok(events) => crash_events(events),
             Err(err) => {
                 dbg.warn(format!("Failed to query crash event logs: {}", err))
@@ -778,33 +1064,7 @@ impl DiagnosticModule for CrashAnalysisModule {
         )
         .await;
 
-        // Merge dump + Event 1001 + non-zero Kernel-Power 41 crash instances.
-        // A bugcheck usually leaves a dump, an Event 1001, and a KP 41; all
-        // three within SAME_CRASH_MINUTES with the same stop code are one crash.
-        let mut crashes: Vec<CrashInstance> = dump_crashes;
-        let dumps = crashes.len();
-        for e in &bugcheck_events {
-            if crashes[..dumps].iter().any(|dump| is_the_dump_of(dump, e)) {
-                continue;
-            }
-            crashes.push(CrashInstance {
-                bugcheck_code: e.bugcheck_code.unwrap_or(0),
-                when: e.when.clone(),
-                logged: e.logged,
-                source_file: "Event 1001".to_string(),
-            });
-        }
-        for e in &kp41_bugcheck_events {
-            if crashes.iter().any(|existing| is_the_dump_of(existing, e)) {
-                continue;
-            }
-            crashes.push(CrashInstance {
-                bugcheck_code: e.bugcheck_code.unwrap_or(0),
-                when: e.when.clone(),
-                logged: e.logged,
-                source_file: "Kernel-Power 41".to_string(),
-            });
-        }
+        let crashes = merge_crash_instances(dump_crashes, &bugcheck_events, &kp41_bugcheck_events);
 
         if crashes.is_empty() && kernel_power_41 == 0 {
             send_progress(
@@ -851,141 +1111,17 @@ impl DiagnosticModule for CrashAnalysisModule {
             }
         }
 
-        // 1. GPU / TDR crashes
         if !video_crashes.is_empty() {
-            let count = video_crashes.len();
-            let stop_lines = format_stop_codes(&video_crashes);
-            issues.push(Issue::new(
-                "crash_video_tdr",
-                self.id(),
-                format!("GPU driver timeout / TDR crash(es) ({} events)", count),
-                "Hardware & Stability",
-                Severity::Critical,
-                RiskScore::Medium,
-                "Display driver / GPU stop codes indicate the graphics driver stopped responding or hit a power/thread fault. Typical causes are an unstable GPU driver, aggressive factory overclock, overheating or an undersized PSU under load spikes.",
-                format!(
-                    "Stop code(s):\n{}\nCrashes: {}\nDump files: {}",
-                    stop_lines,
-                    count,
-                    video_crashes.iter().map(|c| c.source_file.as_str()).take(4).collect::<Vec<_>>().join(", "),
-                ),
-                "Clean-reinstall the GPU driver and check GPU thermals",
-                vec![
-                    "Clean-reinstall the GPU driver (DDU, then latest stable vendor package)".to_string(),
-                    "Check GPU temperatures under load and improve case airflow if needed".to_string(),
-                    "If crashes persist, test with a known-stable driver branch or reduce core clock offsets".to_string(),
-                ],
-            ).with_advice_only());
+            issues.push(self.build_video_tdr_issue(&video_crashes));
         }
-
-        // 2. Memory-class stop codes
         if !memory_crashes.is_empty() {
-            let count = memory_crashes.len();
-            let stop_lines = format_stop_codes(&memory_crashes);
-            let memory_test = last_passed_memory_test(&*self.runner).await;
-            issues.push(memory_test_finding(Issue::new(
-                "crash_memory_bugcheck",
-                self.id(),
-                format!("Memory-related BSOD stop code(s) ({} crashes)", count),
-                "Hardware & Stability",
-                Severity::Critical,
-                RiskScore::Medium,
-                "MEMORY_MANAGEMENT / PAGE_FAULT_IN_NONPAGED_AREA class stop codes point to defective or unstable RAM (XMP/EXPO timing instability, failing DIMM) or corrupted page tables.",
-                format!(
-                    "Stop code(s):\n{}\nCrashes: {}\nDump files: {}",
-                    stop_lines,
-                    count,
-                    memory_crashes.iter().map(|c| c.source_file.as_str()).take(4).collect::<Vec<_>>().join(", "),
-                ),
-                "Schedule Windows Memory Diagnostic (mdsched.exe) and relax XMP/EXPO memory timings",
-                vec![
-                    "Schedule Windows Memory Diagnostic (mdsched.exe) for the next reboot".to_string(),
-                    "Lower XMP/EXPO memory frequency or increase DRAM voltage in BIOS".to_string(),
-                    "If errors persist, test DIMMs individually to isolate the failing module".to_string(),
-                ],
-            ), memory_test, memory_crashes.iter().map(|c| c.logged)));
+            issues.push(self.build_memory_bugcheck_issue(&memory_crashes).await);
         }
-
-        // 3. Every other stop code
         if !generic_crashes.is_empty() {
-            let count = generic_crashes.len();
-            let severity = if count >= 3 {
-                Severity::Critical
-            } else {
-                Severity::Warning
-            };
-            let mut code_counts: BTreeMap<u32, usize> = BTreeMap::new();
-            for crash in &generic_crashes {
-                *code_counts.entry(crash.bugcheck_code).or_insert(0) += 1;
-            }
-            let details = code_counts
-                .iter()
-                .map(|(&code, cnt)| match bugcheck_info(code) {
-                    Some(i) => format!("0x{code:08X} x{cnt} ({})\n  {}", i.name, i.summary),
-                    None => format!("0x{code:08X} x{cnt}"),
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            // One crash is no history.
-            let title = match code_counts.keys().next() {
-                Some(&code) if count == 1 => {
-                    format!("BSOD with stop code {}", stop_code_label(code))
-                }
-                _ => format!("Recurring BSOD history ({count} crashes)"),
-            };
-
-            issues.push(Issue::new(
-                "crash_bugcheck_history",
-                self.id(),
-                title,
-                "Hardware & Stability",
-                severity,
-                RiskScore::Low,
-                "Windows stopped with a blue screen. A stop code says what kind of fault it was, not which driver caused it; a debugger can tell that from the dump.",
-                format!(
-                    "Stop code distribution:\n{}\nMost recent: {}\nDump files: {}",
-                    details,
-                    generic_crashes.iter().filter_map(|c| c.when.as_deref()).max().unwrap_or("unknown"),
-                    generic_crashes.iter().map(|c| c.source_file.as_str()).take(4).collect::<Vec<_>>().join(", "),
-                ),
-                "Find the module the crash happened in and review recent driver updates",
-                vec![
-                    "Open the dump in WinDbg and run !analyze -v: it names the module the crash happened in".to_string(),
-                    "Review drivers updated shortly before the first crash and roll suspect updates back".to_string(),
-                    "Run 'sfc /scannow' and 'DISM /Online /Cleanup-Image /RestoreHealth'".to_string(),
-                ],
-            ).with_advice_only());
+            issues.push(self.build_bugcheck_history_issue(&generic_crashes));
         }
-
-        // 4. Kernel-Power 41 events that say there was no bugcheck. A
-        // bugcheck puts its stop code into the event, 0 means none.
-        // Subtracting the dumps instead let a blue screen days ago, outside
-        // the event window, "explain" a power loss today.
         if !unexpected_shutdowns.is_empty() {
-            let count = unexpected_shutdowns.len();
-            let times: Vec<&str> = unexpected_shutdowns
-                .iter()
-                .filter_map(|e| e.when.as_deref())
-                .collect();
-            issues.push(Issue::new(
-                "crash_unexpected_shutdown",
-                self.id(),
-                format!("{count} unexpected shutdown(s) without a bugcheck"),
-                "Hardware & Stability",
-                Severity::Warning,
-                RiskScore::Low,
-                "Kernel-Power event 41 was logged with bugcheck code 0: Windows went down without a clean shutdown and without a blue screen. The PC lost power, froze hard or was switched off at the power button; this points to PSU instability or overheating.",
-                format!(
-                    "Kernel-Power 41 with BugcheckCode 0 in the last {window_hours} h: {count}\nWhen: {}",
-                    if times.is_empty() { "unknown".to_string() } else { times.join(", ") }
-                ),
-                "Check PSU capacity/cabling, CPU & GPU thermals and Windows reliability history",
-                vec![
-                    "Check CPU/GPU temperatures under load and clean dust from fans/radiators".to_string(),
-                    "Verify the PSU is sized for peak system load and cables are fully seated".to_string(),
-                    "Review Event Viewer reliability history around the shutdown timestamps".to_string(),
-                ],
-            ).with_advice_only());
+            issues.push(self.build_unexpected_shutdown_issue(&unexpected_shutdowns, window_hours));
         }
 
         // 5. What changed before the crashes began
@@ -1025,116 +1161,9 @@ impl DiagnosticModule for CrashAnalysisModule {
     ) -> Result<String, String> {
         match issue_id {
             "crash_memory_bugcheck" => schedule_memory_test(&*self.runner).await,
-            "crash_stale_dumps" => {
-                if let Some(ref tx) = progress_tx {
-                    let _ = tx
-                        .send(FixProgress {
-                            issue_id: issue_id.to_string(),
-                            step_description: format!(
-                                "Deleting crash dumps older than {DUMP_EVIDENCE_DAYS} days..."
-                            ),
-                            is_success: true,
-                            error: None,
-                            console_line: None,
-                        })
-                        .await;
-                }
-                let out = self
-                    .runner
-                    .run_powershell(&self.delete_stale_dumps_script(), Duration::from_secs(60))
-                    .await?;
-                if !out.success {
-                    return Err(format!(
-                        "The crash dumps could not be deleted (exit code {:?}): {}",
-                        out.exit_code,
-                        out.stderr.trim()
-                    ));
-                }
-                match deleted_and_left(&out.stdout) {
-                    Some((deleted, 0)) => Ok(format!(
-                        "{deleted} crash dump(s) older than {DUMP_EVIDENCE_DAYS} days deleted. Newer ones are kept."
-                    )),
-                    Some((deleted, left)) => Err(format!(
-                        "{deleted} old crash dump(s) deleted, {left} could not be deleted."
-                    )),
-                    None => Err(format!(
-                        "The crash dumps could not be deleted (exit code {:?}): {}",
-                        out.exit_code,
-                        out.stderr.trim()
-                    )),
-                }
-            }
+            "crash_stale_dumps" => self.fix_stale_dumps(issue_id, progress_tx).await,
             "crash_cpu_ac_throttle_limit" => {
-                let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
-                dbg.section("raising active AC PROCTHROTTLEMAX to 100%")
-                    .await;
-                let before = self.query_proc_throttle_max(&dbg).await.ok();
-                let set_out = dbg
-                    .run(
-                        &self.runner,
-                        "powercfg.exe",
-                        &[
-                            "/setacvalueindex",
-                            "SCHEME_CURRENT",
-                            "SUB_PROCESSOR",
-                            "PROCTHROTTLEMAX",
-                            "100",
-                        ],
-                        Duration::from_secs(10),
-                    )
-                    .await
-                    .map_err(|err| format!("powercfg could not be started: {err}"))?;
-                if !set_out.success {
-                    let detail = if set_out.stderr.trim().is_empty() {
-                        set_out.stdout.trim()
-                    } else {
-                        set_out.stderr.trim()
-                    };
-                    return Err(format!(
-                        "powercfg /setacvalueindex failed (exit code {:?}): {}",
-                        set_out.exit_code, detail
-                    ));
-                }
-                let active_out = dbg
-                    .run(
-                        &self.runner,
-                        "powercfg.exe",
-                        &["/setactive", "SCHEME_CURRENT"],
-                        Duration::from_secs(10),
-                    )
-                    .await
-                    .map_err(|err| format!("powercfg /setactive could not be started: {err}"))?;
-                if !active_out.success {
-                    let detail = if active_out.stderr.trim().is_empty() {
-                        active_out.stdout.trim()
-                    } else {
-                        active_out.stderr.trim()
-                    };
-                    return Err(format!(
-                        "powercfg /setactive failed (exit code {:?}): {}",
-                        active_out.exit_code, detail
-                    ));
-                }
-                // Mandatory read-back verification: a repaired finding must stay repaired.
-                match self.query_proc_throttle_max(&dbg).await {
-                    Ok(after) if after.ac_percent == 100 => {
-                        match before {
-                            Some(prev) if prev.ac_percent < 100 => Ok(format!(
-                                "Raised active AC maximum processor state from {}% to 100% (verified).",
-                                prev.ac_percent
-                            )),
-                            _ => Ok("Set active AC maximum processor state to 100% (verified)."
-                                .to_string()),
-                        }
-                    }
-                    Ok(after) => Err(format!(
-                        "powercfg reported success, but active AC maximum processor state still reads back as {}% instead of 100%.",
-                        after.ac_percent
-                    )),
-                    Err(err) => Err(format!(
-                        "powercfg reported success, but the updated AC maximum processor state could not be verified: {err}"
-                    )),
-                }
+                self.fix_cpu_ac_throttle_limit(issue_id, progress_tx).await
             }
             // The video, unexpected-shutdown and bugcheck-history findings
             // are advice: a repair run never asks. Opening Device Manager
@@ -1155,6 +1184,50 @@ impl DiagnosticModule for CrashAnalysisModule {
             _ => Err(format!("Unknown crash analysis issue id: {}", issue_id)),
         }
     }
+}
+
+/// Merge dump + Event 1001 + non-zero Kernel-Power 41 crash instances.
+///
+/// A bugcheck usually leaves a dump, an Event 1001, and a KP 41; all three
+/// within `SAME_CRASH_MINUTES` with the same stop code are one crash.
+fn merge_crash_instances(
+    mut crashes: Vec<CrashInstance>,
+    bugcheck_events: &[&CrashEventRecord],
+    kp41_bugcheck_events: &[&CrashEventRecord],
+) -> Vec<CrashInstance> {
+    let dumps = crashes.len();
+    for e in bugcheck_events {
+        if crashes[..dumps].iter().any(|dump| is_the_dump_of(dump, e)) {
+            continue;
+        }
+        crashes.push(CrashInstance {
+            bugcheck_code: e.bugcheck_code.unwrap_or(0),
+            when: e.when.clone(),
+            logged: e.logged,
+            source_file: "Event 1001".to_string(),
+        });
+    }
+    for e in kp41_bugcheck_events {
+        if crashes.iter().any(|existing| is_the_dump_of(existing, e)) {
+            continue;
+        }
+        crashes.push(CrashInstance {
+            bugcheck_code: e.bugcheck_code.unwrap_or(0),
+            when: e.when.clone(),
+            logged: e.logged,
+            source_file: "Kernel-Power 41".to_string(),
+        });
+    }
+    crashes
+}
+
+fn dump_files_summary(crashes: &[&CrashInstance]) -> String {
+    crashes
+        .iter()
+        .map(|c| c.source_file.as_str())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Format deduplicated stop codes with their [`BugcheckInfo`] name and summary.
