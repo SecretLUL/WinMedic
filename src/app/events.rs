@@ -15,6 +15,8 @@ use crate::engine::runner::{
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot};
 use crate::modules::ModuleStatus;
 use crate::utils::progress::percent;
+use crate::utils::self_update::{InstalledUpdate, UpdateFailure};
+use crate::utils::updater::UpdateCheckOutcome;
 use std::time::Instant;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::oneshot::error::TryRecvError as OneshotTryRecvError;
@@ -64,6 +66,36 @@ impl App {
             .map(|m| m.percent as usize * m.weight as usize)
             .sum();
         self.scan.overall_progress = (sum / total.max(1)) as u8;
+    }
+
+    /// Restore the pre-scan snapshot (or mark unfinished modules stopped) when
+    /// a scan is cancelled or its background channel disconnects.
+    fn restore_or_abort_scan(&mut self, unfinished_step: &str) {
+        self.scan.is_scanning = false;
+        if let Some(before) = self.scan.before_scan.take() {
+            self.issues = before.issues;
+            self.scan.archived_issues = before.archived_issues;
+            self.module_statuses = before.module_statuses;
+            self.scan.module_progress_list = before.module_progress_list;
+            self.scan.not_checked = before.not_checked;
+            self.scan.last_diff = before.last_diff;
+            self.repair.last_repair = before.last_repair;
+            self.repair.last_simulation = before.last_simulation;
+        } else {
+            // Nothing is running any more, so nothing should still
+            // be animating a step it will never complete.
+            for module in &mut self.scan.module_progress_list {
+                if !module.is_done {
+                    module.is_done = true;
+                    module.set_step(unfinished_step);
+                }
+            }
+        }
+        for item in &mut self.module_statuses {
+            if item.3 == ModuleStatus::Scanning {
+                item.3 = ModuleStatus::Idle;
+            }
+        }
     }
 
     fn process_scan_events(&mut self) {
@@ -192,34 +224,10 @@ impl App {
                     completed_modules,
                     total_modules,
                 } => {
-                    self.scan.is_scanning = false;
                     scan_ended = Some(ScanEnd::Cancelled);
                     // Some checks never ran, so what the others found is no
                     // result: the last complete scan comes back.
-                    if let Some(before) = self.scan.before_scan.take() {
-                        self.issues = before.issues;
-                        self.scan.archived_issues = before.archived_issues;
-                        self.module_statuses = before.module_statuses;
-                        self.scan.module_progress_list = before.module_progress_list;
-                        self.scan.not_checked = before.not_checked;
-                        self.scan.last_diff = before.last_diff;
-                        self.repair.last_repair = before.last_repair;
-                        self.repair.last_simulation = before.last_simulation;
-                    } else {
-                        // Nothing is running any more, so nothing should still
-                        // be animating a step it will never complete.
-                        for module in &mut self.scan.module_progress_list {
-                            if !module.is_done {
-                                module.is_done = true;
-                                module.set_step("Cancelled");
-                            }
-                        }
-                    }
-                    for item in &mut self.module_statuses {
-                        if item.3 == ModuleStatus::Scanning {
-                            item.3 = ModuleStatus::Idle;
-                        }
-                    }
+                    self.restore_or_abort_scan("Cancelled");
                     let msg = format!(
                         "Scan cancelled after {} of {} checks. {}",
                         completed_modules,
@@ -257,30 +265,8 @@ impl App {
             }
         }
         if scan_ended.is_none() && disconnected {
-            self.scan.is_scanning = false;
             scan_ended = Some(ScanEnd::Aborted);
-            if let Some(before) = self.scan.before_scan.take() {
-                self.issues = before.issues;
-                self.scan.archived_issues = before.archived_issues;
-                self.module_statuses = before.module_statuses;
-                self.scan.module_progress_list = before.module_progress_list;
-                self.scan.not_checked = before.not_checked;
-                self.scan.last_diff = before.last_diff;
-                self.repair.last_repair = before.last_repair;
-                self.repair.last_simulation = before.last_simulation;
-            } else {
-                for module in &mut self.scan.module_progress_list {
-                    if !module.is_done {
-                        module.is_done = true;
-                        module.set_step("Stopped unexpectedly");
-                    }
-                }
-            }
-            for item in &mut self.module_statuses {
-                if item.3 == ModuleStatus::Scanning {
-                    item.3 = ModuleStatus::Idle;
-                }
-            }
+            self.restore_or_abort_scan("Stopped unexpectedly");
             let msg = "Diagnostic scan stopped unexpectedly.".to_string();
             push_bounded_log(&mut self.scan.log_messages, format!("[X] {}", msg));
             self.status_message = Some(msg);
@@ -515,7 +501,12 @@ impl App {
     fn apply_repair_outcome(&mut self, outcome: RepairRunOutcome) {
         self.repair.is_fixing = false;
         outcome.apply_to_issues(&mut self.issues);
+        self.record_repair_telemetry(&outcome);
+        self.apply_repair_termination(&outcome);
+        self.finish_repair_session(!outcome.dry_run && self.repair.fixed_count > 0);
+    }
 
+    fn record_repair_telemetry(&mut self, outcome: &RepairRunOutcome) {
         self.repair.vss_seconds = outcome.vss.elapsed.map(|d| d.as_secs());
         self.repair.vss_failed = outcome.vss.missing_aborted;
         self.repair.tally.clear();
@@ -523,58 +514,61 @@ impl App {
         self.repair.last_failed = None;
         self.repair.cancelled_fix = None;
 
-        if !outcome.dry_run {
-            for item in &outcome.issues {
-                let fix = crate::utils::usage_data::fix_kind(&item.issue_id);
-                if let Some(elapsed) = item.elapsed {
-                    let secs = elapsed.as_secs();
-                    if self
-                        .repair
-                        .slowest
-                        .as_ref()
-                        .is_none_or(|(_, _, prev)| secs >= *prev)
-                    {
-                        self.repair.slowest = Some((item.module_id.clone(), fix, secs));
-                    }
-                }
-                match &item.disposition {
-                    IssueRepairDisposition::Fixed { .. }
-                    | IssueRepairDisposition::NothingToRemove { .. }
-                    | IssueRepairDisposition::RebootPending { .. } => {
-                        self.repair
-                            .tally
-                            .entry(item.module_id.clone())
-                            .or_default()
-                            .repaired += 1;
-                    }
-                    IssueRepairDisposition::Failed { error } => {
-                        self.repair
-                            .tally
-                            .entry(item.module_id.clone())
-                            .or_default()
-                            .failed += 1;
-                        self.repair.last_failed =
-                            Some((fix, crate::utils::usage_data::failure_reason_kind(error)));
-                    }
-                    IssueRepairDisposition::Cancelled {
-                        was_started: true, ..
-                    } => {
-                        self.repair
-                            .tally
-                            .entry(item.module_id.clone())
-                            .or_default()
-                            .cancelled += 1;
-                        self.repair.cancelled_fix = Some(fix);
-                    }
-                    IssueRepairDisposition::Cancelled {
-                        was_started: false, ..
-                    }
-                    | IssueRepairDisposition::SkippedVssMissing { .. }
-                    | IssueRepairDisposition::Simulated { .. } => {}
+        if outcome.dry_run {
+            return;
+        }
+        for item in &outcome.issues {
+            let fix = crate::utils::usage_data::fix_kind(&item.issue_id);
+            if let Some(elapsed) = item.elapsed {
+                let secs = elapsed.as_secs();
+                if self
+                    .repair
+                    .slowest
+                    .as_ref()
+                    .is_none_or(|(_, _, prev)| secs >= *prev)
+                {
+                    self.repair.slowest = Some((item.module_id.clone(), fix, secs));
                 }
             }
+            match &item.disposition {
+                IssueRepairDisposition::Fixed { .. }
+                | IssueRepairDisposition::NothingToRemove { .. }
+                | IssueRepairDisposition::RebootPending { .. } => {
+                    self.repair
+                        .tally
+                        .entry(item.module_id.clone())
+                        .or_default()
+                        .repaired += 1;
+                }
+                IssueRepairDisposition::Failed { error } => {
+                    self.repair
+                        .tally
+                        .entry(item.module_id.clone())
+                        .or_default()
+                        .failed += 1;
+                    self.repair.last_failed =
+                        Some((fix, crate::utils::usage_data::failure_reason_kind(error)));
+                }
+                IssueRepairDisposition::Cancelled {
+                    was_started: true, ..
+                } => {
+                    self.repair
+                        .tally
+                        .entry(item.module_id.clone())
+                        .or_default()
+                        .cancelled += 1;
+                    self.repair.cancelled_fix = Some(fix);
+                }
+                IssueRepairDisposition::Cancelled {
+                    was_started: false, ..
+                }
+                | IssueRepairDisposition::SkippedVssMissing { .. }
+                | IssueRepairDisposition::Simulated { .. } => {}
+            }
         }
+    }
 
+    fn apply_repair_termination(&mut self, outcome: &RepairRunOutcome) {
         match outcome.termination {
             RepairTermination::RestorePointMissing => {
                 let message = outcome.vss.message.clone().unwrap_or_default();
@@ -643,8 +637,12 @@ impl App {
                 // once, like the update notice below.
             }
         }
+    }
 
-        self.finish_repair_session(!outcome.dry_run && self.repair.fixed_count > 0);
+    fn maybe_quit_after_mutation(&mut self) {
+        if self.quit_when_repairs_end && !self.is_mutating() {
+            self.should_quit = true;
+        }
     }
 
     fn finish_repair_session(&mut self, clear_scan_diff: bool) {
@@ -665,9 +663,7 @@ impl App {
         }
         self.repair.started_at = None;
         self.catch_up_on_settings();
-        if self.quit_when_repairs_end && !self.is_mutating() {
-            self.should_quit = true;
-        }
+        self.maybe_quit_after_mutation();
     }
 
     /// Keep how the run that just ended went, for the header: a simulation
@@ -678,6 +674,110 @@ impl App {
         } else {
             self.repair.last_repair = Some((self.repair.fixed_count, self.repair.failed_count));
         }
+    }
+
+    fn handle_update_checked(&mut self, manual: bool, outcome: UpdateCheckOutcome) {
+        match outcome {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                // The check lands at an arbitrary point in the session, so it
+                // never raises the modal by itself. A confirmation dialog
+                // swallows every keystroke and maps `j`/Enter — this app's own
+                // list-navigation keys — onto "open a browser", which would
+                // fire whatever the user happened to press next. Park the
+                // notice and let them open it deliberately with [U].
+                self.status_message = Some(format!(
+                    "Update available: v{} (current: v{}) - [U] for details",
+                    info.latest_version.trim_start_matches(['v', 'V']),
+                    info.current_version.trim_start_matches(['v', 'V'])
+                ));
+                self.available_update = Some(info);
+                if manual {
+                    self.update.manual_status = super::ManualUpdateStatus::UpdateAvailable;
+                }
+            }
+            UpdateCheckOutcome::UpToDate => {
+                if manual {
+                    self.update.manual_status = super::ManualUpdateStatus::UpToDate;
+                    if !self.is_updating {
+                        self.available_update = None;
+                    }
+                    self.status_message = Some(format!(
+                        "WinMedic v{} is up to date.",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
+            }
+            UpdateCheckOutcome::Failed => {
+                if manual {
+                    self.update.manual_status = super::ManualUpdateStatus::Failed;
+                    self.status_message = Some("Could not check for updates.".to_string());
+                }
+            }
+        }
+    }
+
+    fn handle_update_install_finished(
+        &mut self,
+        version: String,
+        release_url: String,
+        result: Result<InstalledUpdate, UpdateFailure>,
+    ) {
+        self.is_updating = false;
+        self.update.step = None;
+        self.update.download = None;
+        let version = version.trim_start_matches(['v', 'V']).to_string();
+
+        match result {
+            Ok(installed) => {
+                self.safety.audit_logger.log(
+                    "UPDATE",
+                    "self_update",
+                    &format!("Installed WinMedic v{}", version),
+                    "SUCCESS",
+                    &format!(
+                        "sha256={} | {} | replaced binary parked at {}",
+                        installed.sha256,
+                        installed.signature.summary(),
+                        installed.retired.display()
+                    ),
+                );
+                self.available_update = None;
+                let installed_as = match installed.installed.file_name() {
+                    Some(name) if installed.installed != installed.replaced => {
+                        format!(" as {}", name.to_string_lossy())
+                    }
+                    _ => String::new(),
+                };
+                // A run in flight keeps the window open until it
+                // ends; see `restart_into_update_when_idle`.
+                let restart = if self.quit_when_repairs_end {
+                    "Closing WinMedic as requested."
+                } else if self.is_busy() {
+                    "WinMedic restarts when the current run is finished."
+                } else {
+                    "Restarting..."
+                };
+                let message = format!(
+                    "WinMedic v{version} installed and SHA256-verified{installed_as}. {restart}"
+                );
+                self.status_message = Some(message);
+                if !self.quit_when_repairs_end {
+                    self.update.restart_into = Some(installed.installed);
+                }
+            }
+            Err(err) => {
+                self.safety.audit_logger.log(
+                    "UPDATE",
+                    "self_update",
+                    &format!("Did not install WinMedic v{}", version),
+                    err.kind(),
+                    &err.reason(),
+                );
+                self.fall_back_to_browser(&release_url, &err.reason());
+            }
+        }
+        self.safety.audit_entries = self.safety.audit_logger.recent_history();
+        self.maybe_quit_after_mutation();
     }
 
     fn process_bg_events(&mut self) {
@@ -707,47 +807,11 @@ impl App {
                     );
                     self.safety.audit_entries = self.safety.audit_logger.recent_history();
                     self.catch_up_on_settings();
-                    if self.quit_when_repairs_end && !self.is_mutating() {
-                        self.should_quit = true;
-                    }
+                    self.maybe_quit_after_mutation();
                 }
-                BackgroundEvent::UpdateChecked { manual, outcome } => match outcome {
-                    crate::utils::updater::UpdateCheckOutcome::UpdateAvailable(info) => {
-                        // The check lands at an arbitrary point in the session, so it
-                        // never raises the modal by itself. A confirmation dialog
-                        // swallows every keystroke and maps `j`/Enter — this app's own
-                        // list-navigation keys — onto "open a browser", which would
-                        // fire whatever the user happened to press next. Park the
-                        // notice and let them open it deliberately with [U].
-                        self.status_message = Some(format!(
-                            "Update available: v{} (current: v{}) - [U] for details",
-                            info.latest_version.trim_start_matches(['v', 'V']),
-                            info.current_version.trim_start_matches(['v', 'V'])
-                        ));
-                        self.available_update = Some(info);
-                        if manual {
-                            self.update.manual_status = super::ManualUpdateStatus::UpdateAvailable;
-                        }
-                    }
-                    crate::utils::updater::UpdateCheckOutcome::UpToDate => {
-                        if manual {
-                            self.update.manual_status = super::ManualUpdateStatus::UpToDate;
-                            if !self.is_updating {
-                                self.available_update = None;
-                            }
-                            self.status_message = Some(format!(
-                                "WinMedic v{} is up to date.",
-                                env!("CARGO_PKG_VERSION")
-                            ));
-                        }
-                    }
-                    crate::utils::updater::UpdateCheckOutcome::Failed => {
-                        if manual {
-                            self.update.manual_status = super::ManualUpdateStatus::Failed;
-                            self.status_message = Some("Could not check for updates.".to_string());
-                        }
-                    }
-                },
+                BackgroundEvent::UpdateChecked { manual, outcome } => {
+                    self.handle_update_checked(manual, outcome);
+                }
                 BackgroundEvent::UpdateInstallStep(step) => {
                     // A step that arrives after the run finished would overwrite
                     // the outcome the user is reading.
@@ -768,64 +832,7 @@ impl App {
                     release_url,
                     result,
                 } => {
-                    self.is_updating = false;
-                    self.update.step = None;
-                    self.update.download = None;
-                    let version = version.trim_start_matches(['v', 'V']).to_string();
-
-                    match result {
-                        Ok(installed) => {
-                            self.safety.audit_logger.log(
-                                "UPDATE",
-                                "self_update",
-                                &format!("Installed WinMedic v{}", version),
-                                "SUCCESS",
-                                &format!(
-                                    "sha256={} | {} | replaced binary parked at {}",
-                                    installed.sha256,
-                                    installed.signature.summary(),
-                                    installed.retired.display()
-                                ),
-                            );
-                            self.available_update = None;
-                            let installed_as = match installed.installed.file_name() {
-                                Some(name) if installed.installed != installed.replaced => {
-                                    format!(" as {}", name.to_string_lossy())
-                                }
-                                _ => String::new(),
-                            };
-                            // A run in flight keeps the window open until it
-                            // ends; see `restart_into_update_when_idle`.
-                            let restart = if self.quit_when_repairs_end {
-                                "Closing WinMedic as requested."
-                            } else if self.is_busy() {
-                                "WinMedic restarts when the current run is finished."
-                            } else {
-                                "Restarting..."
-                            };
-                            let message = format!(
-                                "WinMedic v{version} installed and SHA256-verified{installed_as}. {restart}"
-                            );
-                            self.status_message = Some(message);
-                            if !self.quit_when_repairs_end {
-                                self.update.restart_into = Some(installed.installed);
-                            }
-                        }
-                        Err(err) => {
-                            self.safety.audit_logger.log(
-                                "UPDATE",
-                                "self_update",
-                                &format!("Did not install WinMedic v{}", version),
-                                err.kind(),
-                                &err.reason(),
-                            );
-                            self.fall_back_to_browser(&release_url, &err.reason());
-                        }
-                    }
-                    self.safety.audit_entries = self.safety.audit_logger.recent_history();
-                    if self.quit_when_repairs_end && !self.is_mutating() {
-                        self.should_quit = true;
-                    }
+                    self.handle_update_install_finished(version, release_url, result);
                 }
                 BackgroundEvent::LegacyRegistrationsRemoved(result) => {
                     self.finish_legacy_clean_up(result);

@@ -1,12 +1,293 @@
 //! Self-contained HTML diagnostic report renderer.
 
 use crate::engine::issue::{Issue, Severity};
-use crate::engine::reporter::{Status, archived_note, status_counts};
-use crate::engine::scan_diff::ScanDiff;
+use crate::engine::reporter::{Status, archived_note, report_hostname, status_counts};
+use crate::engine::scan_diff::{ScanDiff, SnapshotIssue};
 use crate::safety::audit::AuditEntry;
 
 /// The app icon's source, drawn in the HTML report's header.
 const LOGO_SVG: &str = include_str!("../../assets/logo.svg");
+
+const REPORT_CSS: &str = r#"
+    :root {
+        --bg-deep: #0f172a;
+        --bg-card: #1e293b;
+        --bg-card-hover: #24344d;
+        --border: #334155;
+        --text-main: #f8fafc;
+        --text-muted: #94a3b8;
+        --cyan: #00d2ff;
+        --emerald: #10b981;
+        --coral: #ef4444;
+        --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+        background-color: var(--bg-deep);
+        color: var(--text-main);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.6;
+        padding: 32px 16px;
+    }
+    .container {
+        max-width: 1100px;
+        margin: 0 auto;
+    }
+    header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 20px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 32px;
+    }
+    .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+    }
+    .logo-icon svg {
+        display: block;
+        width: 44px;
+        height: 44px;
+    }
+    h1 {
+        font-size: 26px;
+        font-weight: 700;
+        color: var(--text-main);
+        letter-spacing: -0.5px;
+    }
+    .meta-text {
+        color: var(--text-muted);
+        font-size: 14px;
+    }
+    .health-badge-container {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        background: var(--bg-card);
+        padding: 12px 24px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+    }
+    .health-score {
+        font-size: 36px;
+        font-weight: 800;
+        color: var(--health-color);
+    }
+    .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 16px;
+        margin-bottom: 32px;
+    }
+    .stat-card {
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 20px;
+        text-align: center;
+    }
+    .stat-val {
+        font-size: 28px;
+        font-weight: 700;
+        margin-top: 4px;
+    }
+    .stat-label {
+        color: var(--text-muted);
+        font-size: 13px;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+    }
+    .val-crit { color: var(--coral); }
+    .val-warn { color: var(--amber); }
+    .val-fixed { color: var(--emerald); }
+    .val-cyan { color: var(--cyan); }
+    .section {
+        margin-bottom: 40px;
+    }
+    .section-heading {
+        font-size: 20px;
+        font-weight: 700;
+        margin-bottom: 16px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+    .card {
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 24px;
+        margin-bottom: 16px;
+    }
+    .issue-card {
+        border-left: 4px solid var(--border);
+        transition: background-color 0.15s ease;
+    }
+    .issue-card:hover {
+        background-color: var(--bg-card-hover);
+    }
+    .issue-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-bottom: 14px;
+    }
+    .issue-title-group {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+    }
+    .issue-number {
+        font-weight: 700;
+        color: var(--text-muted);
+        font-size: 14px;
+    }
+    .issue-title {
+        font-size: 17px;
+        font-weight: 600;
+        color: var(--text-main);
+    }
+    .badge {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.3px;
+    }
+    .badge-crit { background: rgba(239, 68, 68, 0.2); color: var(--coral); border: 1px solid var(--coral); }
+    .badge-warn { background: rgba(245, 158, 11, 0.2); color: var(--amber); border: 1px solid var(--amber); }
+    .badge-info { background: rgba(0, 210, 255, 0.2); color: var(--cyan); border: 1px solid var(--cyan); }
+    .badge-cat { background: rgba(148, 163, 184, 0.15); color: var(--text-muted); }
+    .badge-success { background: rgba(16, 185, 129, 0.2); color: var(--emerald); border: 1px solid var(--emerald); }
+    .status-pill {
+        padding: 4px 12px;
+        border-radius: 20px;
+        font-size: 13px;
+        font-weight: 700;
+    }
+    .status-fixed { background: rgba(16, 185, 129, 0.2); color: var(--emerald); }
+    .status-failed { background: rgba(239, 68, 68, 0.2); color: var(--coral); }
+    .status-restart { background: rgba(245, 158, 11, 0.2); color: var(--amber); }
+    .status-open { background: rgba(148, 163, 184, 0.2); color: var(--text-muted); }
+    .issue-desc {
+        font-size: 15px;
+        color: #cbd5e1;
+        margin-bottom: 14px;
+    }
+    .error-banner {
+        background: rgba(239, 68, 68, 0.15);
+        border-left: 3px solid var(--coral);
+        padding: 10px 14px;
+        border-radius: 6px;
+        color: var(--coral);
+        font-size: 14px;
+        margin-bottom: 14px;
+    }
+    .section-label {
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        color: var(--text-muted);
+        font-weight: 600;
+        margin-bottom: 6px;
+    }
+    .tech-details {
+        background: #090d16;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px;
+        font-family: Consolas, Monaco, "Courier New", monospace;
+        font-size: 13px;
+        color: #38bdf8;
+        overflow-x: auto;
+        margin-bottom: 14px;
+        white-space: pre-wrap;
+        word-break: break-all;
+    }
+    .fix-box {
+        background: rgba(0, 210, 255, 0.05);
+        border: 1px solid rgba(0, 210, 255, 0.2);
+        border-radius: 8px;
+        padding: 14px;
+    }
+    .fix-title {
+        font-weight: 700;
+        color: var(--cyan);
+        font-size: 14px;
+        margin-bottom: 4px;
+    }
+    .fix-text {
+        color: var(--text-main);
+        font-size: 14px;
+        margin-bottom: 8px;
+    }
+    .steps-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-muted);
+        margin-top: 8px;
+        margin-bottom: 4px;
+    }
+    .steps-list {
+        padding-left: 20px;
+        font-size: 13px;
+        color: #cbd5e1;
+    }
+    .steps-list li {
+        margin-bottom: 2px;
+    }
+    .empty-state {
+        text-align: center;
+        padding: 48px 24px;
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+    }
+    .empty-icon {
+        font-size: 48px;
+        color: var(--emerald);
+        margin-bottom: 12px;
+    }
+    .table-card {
+        padding: 0;
+        overflow-x: auto;
+    }
+    .audit-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+        text-align: left;
+    }
+    .audit-table th, .audit-table td {
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--border);
+    }
+    .audit-table th {
+        background: #141f33;
+        color: var(--text-muted);
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+    }
+    .audit-table tr:hover td {
+        background: var(--bg-card-hover);
+    }
+    footer {
+        text-align: center;
+        padding-top: 32px;
+        border-top: 1px solid var(--border);
+        color: var(--text-muted);
+        font-size: 13px;
+    }
+"#;
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -16,99 +297,76 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-pub(super) fn render(
-    issues: &[Issue],
-    health_score: u8,
-    audit_entries: &[AuditEntry],
-    archived: usize,
-    not_checked: &[String],
-    scan_diff: Option<&ScanDiff>,
-) -> String {
-    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let hostname = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Windows PC".to_string());
+fn append_html_diff_list(out: &mut String, heading: &str, items: &[SnapshotIssue]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "<div class=\"steps-title\">{heading}:</div><ul class=\"steps-list\">"
+    ));
+    for item in items {
+        out.push_str(&format!(
+            "<li>{} <code>{}</code></li>",
+            escape_html(&item.title),
+            escape_html(&item.id)
+        ));
+    }
+    out.push_str("</ul>");
+}
 
-    let crit_count = issues
-        .iter()
-        .filter(|i| i.severity == Severity::Critical)
-        .count();
-    let warn_count = issues
-        .iter()
-        .filter(|i| i.severity == Severity::Warning)
-        .count();
-    let (fixed_count, restart_count, open_count) = status_counts(issues);
-    // A third number only when a repair waits for the restart, so a
-    // report of a scan reads as it always did.
-    let (counts_label, waiting) = if restart_count > 0 {
-        (
-            "Fixed / restart / open",
-            format!("<span class=\"val-warn\">{restart_count}</span> / "),
-        )
-    } else {
-        ("Fixed / open", String::new())
-    };
-
-    let health_color = if health_score >= 80 {
-        "#10b981" // Emerald
-    } else if health_score >= 50 {
-        "#f59e0b" // Amber
-    } else {
-        "#ef4444" // Coral Red
-    };
-
-    let mut issues_html = String::new();
+fn render_issues_section(issues: &[Issue]) -> String {
     if issues.is_empty() {
-        issues_html.push_str(
-            r#"
+        return r#"
         <div class="empty-state">
             <div class="empty-icon">[OK]</div>
             <h3>No issues found</h3>
             <p>Your Windows system is in excellent, clean shape.</p>
         </div>
-        "#,
-        );
-    } else {
-        for (idx, issue) in issues.iter().enumerate() {
-            let (sev_class, sev_label) = match issue.severity {
-                Severity::Critical => ("badge-crit", "CRITICAL"),
-                Severity::Warning => ("badge-warn", "WARNING"),
-                Severity::Info => ("badge-info", "INFO"),
-            };
+        "#
+        .to_string();
+    }
 
-            let status = Status::of(issue);
-            let status_class = match status {
-                Status::Fixed => "status-fixed",
-                Status::Restart => "status-restart",
-                Status::Failed => "status-failed",
-                Status::NothingToRemove | Status::Advice | Status::Open => "status-open",
-            };
-            let status_label = status.label();
+    let mut issues_html = String::new();
+    for (idx, issue) in issues.iter().enumerate() {
+        let sev_class = match issue.severity {
+            Severity::Critical => "badge-crit",
+            Severity::Warning => "badge-warn",
+            Severity::Info => "badge-info",
+        };
+        let sev_label = issue.severity.name();
 
-            let mut steps_html = String::new();
-            if !issue.fix_steps.is_empty() {
-                steps_html.push_str(if issue.advice_only {
-                    "<div class=\"steps-title\">What to do:</div><ol class=\"steps-list\">"
-                } else {
-                    "<div class=\"steps-title\">Planned steps:</div><ol class=\"steps-list\">"
-                });
-                for step in &issue.fix_steps {
-                    steps_html.push_str(&format!("<li>{}</li>", escape_html(step)));
-                }
-                steps_html.push_str("</ol>");
-            }
+        let status = Status::of(issue);
+        let status_class = match status {
+            Status::Fixed => "status-fixed",
+            Status::Restart => "status-restart",
+            Status::Failed => "status-failed",
+            Status::NothingToRemove | Status::Advice | Status::Open => "status-open",
+        };
+        let status_label = status.label();
 
-            let fix_error_html = if let Some(ref err) = issue.fix_error {
-                format!(
-                    "<div class=\"error-banner\"><strong>Repair error:</strong> {}</div>",
-                    escape_html(err)
-                )
+        let mut steps_html = String::new();
+        if !issue.fix_steps.is_empty() {
+            steps_html.push_str(if issue.advice_only {
+                "<div class=\"steps-title\">What to do:</div><ol class=\"steps-list\">"
             } else {
-                String::new()
-            };
+                "<div class=\"steps-title\">Planned steps:</div><ol class=\"steps-list\">"
+            });
+            for step in &issue.fix_steps {
+                steps_html.push_str(&format!("<li>{}</li>", escape_html(step)));
+            }
+            steps_html.push_str("</ol>");
+        }
 
-            issues_html.push_str(&format!(
-                r#"
+        let fix_error_html = match issue.fix_error {
+            Some(ref err) => format!(
+                "<div class=\"error-banner\"><strong>Repair error:</strong> {}</div>",
+                escape_html(err)
+            ),
+            None => String::new(),
+        };
+
+        issues_html.push_str(&format!(
+            r#"
                 <div class="card issue-card">
                     <div class="issue-header">
                         <div class="issue-title-group">
@@ -132,58 +390,40 @@ pub(super) fn render(
                     </div>
                 </div>
                 "#,
-                idx = idx + 1,
-                sev_class = sev_class,
-                sev_label = sev_label,
-                cat = escape_html(&issue.category),
-                title = escape_html(&issue.title),
-                status_class = status_class,
-                status_label = status_label,
-                desc = escape_html(&issue.description),
-                fix_err = fix_error_html,
-                tech = escape_html(&issue.technical_details),
-                fix = escape_html(&issue.recommended_fix),
-                steps = steps_html,
-            ));
-        }
+            idx = idx + 1,
+            sev_class = sev_class,
+            sev_label = sev_label,
+            cat = escape_html(&issue.category),
+            title = escape_html(&issue.title),
+            status_class = status_class,
+            status_label = status_label,
+            desc = escape_html(&issue.description),
+            fix_err = fix_error_html,
+            tech = escape_html(&issue.technical_details),
+            fix = escape_html(&issue.recommended_fix),
+            steps = steps_html,
+        ));
     }
+    issues_html
+}
 
-    let diff_html = if let Some(diff) = scan_diff {
-        let delta = diff.health_score_delta();
-        let (delta_class, delta_text) = if delta > 0 {
-            ("badge-success", format!("+{delta} health"))
-        } else if delta < 0 {
-            ("badge-crit", format!("{delta} health"))
-        } else {
-            ("badge-cat", "No score change".to_string())
-        };
-        let mut lists = String::new();
-        if !diff.resolved.is_empty() {
-            lists.push_str("<div class=\"steps-title\">Resolved since last scan:</div><ul class=\"steps-list\">");
-            for item in &diff.resolved {
-                lists.push_str(&format!(
-                    "<li>{} <code>{}</code></li>",
-                    escape_html(&item.title),
-                    escape_html(&item.id)
-                ));
-            }
-            lists.push_str("</ul>");
-        }
-        if !diff.new.is_empty() {
-            lists.push_str(
-                "<div class=\"steps-title\">New since last scan:</div><ul class=\"steps-list\">",
-            );
-            for item in &diff.new {
-                lists.push_str(&format!(
-                    "<li>{} <code>{}</code></li>",
-                    escape_html(&item.title),
-                    escape_html(&item.id)
-                ));
-            }
-            lists.push_str("</ul>");
-        }
-        format!(
-            r#"
+fn render_diff_section(scan_diff: Option<&ScanDiff>) -> String {
+    let Some(diff) = scan_diff else {
+        return String::new();
+    };
+    let delta = diff.health_score_delta();
+    let (delta_class, delta_text) = if delta > 0 {
+        ("badge-success", format!("+{delta} health"))
+    } else if delta < 0 {
+        ("badge-crit", format!("{delta} health"))
+    } else {
+        ("badge-cat", "No score change".to_string())
+    };
+    let mut lists = String::new();
+    append_html_diff_list(&mut lists, "Resolved since last scan", &diff.resolved);
+    append_html_diff_list(&mut lists, "New since last scan", &diff.new);
+    format!(
+        r#"
     <section class="section">
         <div class="card">
             <div class="issue-header" style="margin-bottom: 8px;">
@@ -195,41 +435,36 @@ pub(super) fn render(
         </div>
     </section>
             "#,
-            delta_class = delta_class,
-            delta_text = escape_html(&delta_text),
-            summary = escape_html(&diff.summary_line()),
-            lists = lists,
-        )
-    } else {
-        String::new()
-    };
+        delta_class = delta_class,
+        delta_text = escape_html(&delta_text),
+        summary = escape_html(&diff.summary_line()),
+        lists = lists,
+    )
+}
 
-    let mut audit_html = String::new();
-    if !audit_entries.is_empty() {
-        let mut rows = String::new();
-        for entry in audit_entries {
-            let status_badge = match entry.status.as_str() {
-                "SUCCESS" => "<span class=\"badge badge-success\">SUCCESS</span>",
-                "FAILED" => "<span class=\"badge badge-crit\">FAILED</span>",
-                "WARNING" => "<span class=\"badge badge-warn\">WARNING</span>",
-                "DRYRUN" => "<span class=\"badge badge-warn\">DRYRUN</span>",
-                "CANCELLED" => "<span class=\"badge badge-warn\">CANCELLED</span>",
-                "PARTIAL" => "<span class=\"badge badge-warn\">PARTIAL</span>",
-                "STARTED" => "<span class=\"badge badge-warn\">STARTED</span>",
-                _ => "<span class=\"badge badge-info\">INFO</span>",
-            };
-            rows.push_str(&format!(
-                "<tr><td><code>{}</code></td><td><span class=\"badge badge-cat\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td class=\"text-muted\">{}</td></tr>",
-                escape_html(&entry.timestamp),
-                escape_html(&entry.action_type),
-                escape_html(&entry.module_id),
-                escape_html(&entry.title),
-                status_badge,
-                escape_html(&entry.details)
-            ));
-        }
-        audit_html = format!(
-            r#"
+fn render_audit_section(audit_entries: &[AuditEntry]) -> String {
+    if audit_entries.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for entry in audit_entries {
+        let (badge_class, badge_label) = match entry.status.as_str() {
+            "SUCCESS" => ("badge-success", "SUCCESS"),
+            "FAILED" => ("badge-crit", "FAILED"),
+            s @ ("WARNING" | "DRYRUN" | "CANCELLED" | "PARTIAL" | "STARTED") => ("badge-warn", s),
+            _ => ("badge-info", "INFO"),
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td><span class=\"badge badge-cat\">{}</span></td><td>{}</td><td>{}</td><td><span class=\"badge {badge_class}\">{badge_label}</span></td><td class=\"text-muted\">{}</td></tr>",
+            escape_html(&entry.timestamp),
+            escape_html(&entry.action_type),
+            escape_html(&entry.module_id),
+            escape_html(&entry.title),
+            escape_html(&entry.details),
+        ));
+    }
+    format!(
+        r#"
             <section class="section">
                 <h2 class="section-heading">Audit &amp; Repair Log</h2>
                 <div class="card table-card">
@@ -245,15 +480,50 @@ pub(super) fn render(
                             </tr>
                         </thead>
                         <tbody>
-                            {}
+                            {rows}
                         </tbody>
                     </table>
                 </div>
             </section>
             "#,
-            rows
-        );
-    }
+    )
+}
+
+pub(super) fn render(
+    issues: &[Issue],
+    health_score: u8,
+    audit_entries: &[AuditEntry],
+    archived: usize,
+    not_checked: &[String],
+    scan_diff: Option<&ScanDiff>,
+) -> String {
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let hostname = report_hostname();
+
+    let (crit_count, warn_count, _) = Severity::counts(issues);
+    let (fixed_count, restart_count, open_count) = status_counts(issues);
+    // A third number only when a repair waits for the restart, so a
+    // report of a scan reads as it always did.
+    let (counts_label, waiting) = if restart_count > 0 {
+        (
+            "Fixed / restart / open",
+            format!("<span class=\"val-warn\">{restart_count}</span> / "),
+        )
+    } else {
+        ("Fixed / open", String::new())
+    };
+
+    let health_color = if health_score >= 80 {
+        "#10b981" // Emerald
+    } else if health_score >= 50 {
+        "#f59e0b" // Amber
+    } else {
+        "#ef4444" // Coral Red
+    };
+
+    let issues_html = render_issues_section(issues);
+    let diff_html = render_diff_section(scan_diff);
+    let audit_html = render_audit_section(audit_entries);
 
     format!(
         r#"<!DOCTYPE html>
@@ -263,285 +533,8 @@ pub(super) fn render(
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>WinMedic Diagnostic Report – {hostname}</title>
 <style>
-    :root {{
-        --bg-deep: #0f172a;
-        --bg-card: #1e293b;
-        --bg-card-hover: #24344d;
-        --border: #334155;
-        --text-main: #f8fafc;
-        --text-muted: #94a3b8;
-        --cyan: #00d2ff;
-        --emerald: #10b981;
-        --coral: #ef4444;
-        --amber: #f59e0b;
-    }}
-    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-    body {{
-        background-color: var(--bg-deep);
-        color: var(--text-main);
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-        line-height: 1.6;
-        padding: 32px 16px;
-    }}
-    .container {{
-        max-width: 1100px;
-        margin: 0 auto;
-    }}
-    header {{
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 20px;
-        padding-bottom: 24px;
-        border-bottom: 1px solid var(--border);
-        margin-bottom: 32px;
-    }}
-    .brand {{
-        display: flex;
-        align-items: center;
-        gap: 12px;
-    }}
-    .logo-icon svg {{
-        display: block;
-        width: 44px;
-        height: 44px;
-    }}
-    h1 {{
-        font-size: 26px;
-        font-weight: 700;
-        color: var(--text-main);
-        letter-spacing: -0.5px;
-    }}
-    .meta-text {{
-        color: var(--text-muted);
-        font-size: 14px;
-    }}
-    .health-badge-container {{
-        display: flex;
-        align-items: center;
-        gap: 16px;
-        background: var(--bg-card);
-        padding: 12px 24px;
-        border-radius: 12px;
-        border: 1px solid var(--border);
-    }}
-    .health-score {{
-        font-size: 36px;
-        font-weight: 800;
-        color: {health_color};
-    }}
-    .stats-grid {{
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-        gap: 16px;
-        margin-bottom: 32px;
-    }}
-    .stat-card {{
-        background: var(--bg-card);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 20px;
-        text-align: center;
-    }}
-    .stat-val {{
-        font-size: 28px;
-        font-weight: 700;
-        margin-top: 4px;
-    }}
-    .stat-label {{
-        color: var(--text-muted);
-        font-size: 13px;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }}
-    .val-crit {{ color: var(--coral); }}
-    .val-warn {{ color: var(--amber); }}
-    .val-fixed {{ color: var(--emerald); }}
-    .val-cyan {{ color: var(--cyan); }}
-    .section {{
-        margin-bottom: 40px;
-    }}
-    .section-heading {{
-        font-size: 20px;
-        font-weight: 700;
-        margin-bottom: 16px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }}
-    .card {{
-        background: var(--bg-card);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-        padding: 24px;
-        margin-bottom: 16px;
-    }}
-    .issue-card {{
-        border-left: 4px solid var(--border);
-        transition: background-color 0.15s ease;
-    }}
-    .issue-card:hover {{
-        background-color: var(--bg-card-hover);
-    }}
-    .issue-header {{
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 12px;
-        margin-bottom: 14px;
-    }}
-    .issue-title-group {{
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 10px;
-    }}
-    .issue-number {{
-        font-weight: 700;
-        color: var(--text-muted);
-        font-size: 14px;
-    }}
-    .issue-title {{
-        font-size: 17px;
-        font-weight: 600;
-        color: var(--text-main);
-    }}
-    .badge {{
-        display: inline-block;
-        padding: 3px 10px;
-        border-radius: 6px;
-        font-size: 12px;
-        font-weight: 700;
-        letter-spacing: 0.3px;
-    }}
-    .badge-crit {{ background: rgba(239, 68, 68, 0.2); color: var(--coral); border: 1px solid var(--coral); }}
-    .badge-warn {{ background: rgba(245, 158, 11, 0.2); color: var(--amber); border: 1px solid var(--amber); }}
-    .badge-info {{ background: rgba(0, 210, 255, 0.2); color: var(--cyan); border: 1px solid var(--cyan); }}
-    .badge-cat {{ background: rgba(148, 163, 184, 0.15); color: var(--text-muted); }}
-    .badge-success {{ background: rgba(16, 185, 129, 0.2); color: var(--emerald); border: 1px solid var(--emerald); }}
-    .status-pill {{
-        padding: 4px 12px;
-        border-radius: 20px;
-        font-size: 13px;
-        font-weight: 700;
-    }}
-    .status-fixed {{ background: rgba(16, 185, 129, 0.2); color: var(--emerald); }}
-    .status-failed {{ background: rgba(239, 68, 68, 0.2); color: var(--coral); }}
-    .status-restart {{ background: rgba(245, 158, 11, 0.2); color: var(--amber); }}
-    .status-open {{ background: rgba(148, 163, 184, 0.2); color: var(--text-muted); }}
-    .issue-desc {{
-        font-size: 15px;
-        color: #cbd5e1;
-        margin-bottom: 14px;
-    }}
-    .error-banner {{
-        background: rgba(239, 68, 68, 0.15);
-        border-left: 3px solid var(--coral);
-        padding: 10px 14px;
-        border-radius: 6px;
-        color: var(--coral);
-        font-size: 14px;
-        margin-bottom: 14px;
-    }}
-    .section-label {{
-        font-size: 12px;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-        color: var(--text-muted);
-        font-weight: 600;
-        margin-bottom: 6px;
-    }}
-    .tech-details {{
-        background: #090d16;
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 12px;
-        font-family: Consolas, Monaco, "Courier New", monospace;
-        font-size: 13px;
-        color: #38bdf8;
-        overflow-x: auto;
-        margin-bottom: 14px;
-        white-space: pre-wrap;
-        word-break: break-all;
-    }}
-    .fix-box {{
-        background: rgba(0, 210, 255, 0.05);
-        border: 1px solid rgba(0, 210, 255, 0.2);
-        border-radius: 8px;
-        padding: 14px;
-    }}
-    .fix-title {{
-        font-weight: 700;
-        color: var(--cyan);
-        font-size: 14px;
-        margin-bottom: 4px;
-    }}
-    .fix-text {{
-        color: var(--text-main);
-        font-size: 14px;
-        margin-bottom: 8px;
-    }}
-    .steps-title {{
-        font-size: 13px;
-        font-weight: 600;
-        color: var(--text-muted);
-        margin-top: 8px;
-        margin-bottom: 4px;
-    }}
-    .steps-list {{
-        padding-left: 20px;
-        font-size: 13px;
-        color: #cbd5e1;
-    }}
-    .steps-list li {{
-        margin-bottom: 2px;
-    }}
-    .empty-state {{
-        text-align: center;
-        padding: 48px 24px;
-        background: var(--bg-card);
-        border: 1px solid var(--border);
-        border-radius: 12px;
-    }}
-    .empty-icon {{
-        font-size: 48px;
-        color: var(--emerald);
-        margin-bottom: 12px;
-    }}
-    .table-card {{
-        padding: 0;
-        overflow-x: auto;
-    }}
-    .audit-table {{
-        width: 100%;
-        border-collapse: collapse;
-        font-size: 14px;
-        text-align: left;
-    }}
-    .audit-table th, .audit-table td {{
-        padding: 12px 16px;
-        border-bottom: 1px solid var(--border);
-    }}
-    .audit-table th {{
-        background: #141f33;
-        color: var(--text-muted);
-        font-size: 12px;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }}
-    .audit-table tr:hover td {{
-        background: var(--bg-card-hover);
-    }}
-    footer {{
-        text-align: center;
-        padding-top: 32px;
-        border-top: 1px solid var(--border);
-        color: var(--text-muted);
-        font-size: 13px;
-    }}
-</style>
+    :root {{ --health-color: {health_color}; }}
+{css}</style>
 </head>
 <body>
 <div class="container">
@@ -599,6 +592,7 @@ pub(super) fn render(
 </body>
 </html>
 "#,
+        css = REPORT_CSS,
         logo = LOGO_SVG,
         hostname = escape_html(&hostname),
         timestamp = timestamp,

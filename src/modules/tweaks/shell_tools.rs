@@ -5,6 +5,10 @@
 //! [`crate::modules::windows_rules`]. This module retains online IFEO
 //! `Debugger` target probing and re-exports the shared rules for `tweaks`.
 
+use crate::modules::registry_startup::{
+    CandidateParseConfig, IMPLICIT_EXECUTABLE_EXTENSIONS, PROGRAM_EXTENSIONS,
+    all_candidates_missing, is_executable_gone, parse_command_candidates,
+};
 use crate::modules::windows_rules::expand_system_root;
 pub(super) use crate::modules::windows_rules::policies::{
     APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
@@ -54,111 +58,6 @@ pub fn ifeo_tool_for_issue(issue_id: &str) -> Option<&'static str> {
         .find(|tool| ifeo_issue_id(tool) == issue_id)
 }
 
-/// Extensions Windows tries when an executable path omits its extension.
-const IMPLICIT_EXTENSIONS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
-
-/// Extensions used to recognize the executable prefix in an unquoted command.
-const PROGRAM_EXTENSIONS: [&str; 5] = [".exe", ".com", ".bat", ".cmd", ".vbs"];
-
-/// Whether Windows says no runnable file exists at `path`.
-///
-/// Confirmed missing paths (`ErrorKind::NotFound`) and confirmed directories
-/// (`meta.is_dir()`) count as absent because Windows `CreateProcessW` skips
-/// directories when probing unquoted space-delimited prefixes (for example
-/// `C:\Program Files` while resolving `C:\Program Files (x86)\OldApp\old.exe`).
-/// Any other metadata error (permission denied, locked BitLocker volume,
-/// damaged file system, invalid path syntax, or an App Execution Alias
-/// reparse point) fails closed (`false`) so working entries are never falsely
-/// flagged.
-fn is_executable_gone(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(meta) => meta.is_dir(),
-        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
-    }
-}
-
-fn has_illegal_path_char(token: &str) -> bool {
-    token
-        .chars()
-        .any(|c| matches!(c, ':' | '?' | '*' | '<' | '>' | '"' | '|'))
-}
-
-fn word_ends(command: &str) -> impl Iterator<Item = usize> + '_ {
-    command
-        .char_indices()
-        .filter(|&(at, c)| {
-            c.is_whitespace() && !command[..at].ends_with(char::is_whitespace) && at > 0
-        })
-        .map(|(at, _)| at)
-        .chain(std::iter::once(command.len()))
-}
-
-/// Primary target path and every candidate executable path Windows could invoke
-/// for a command line.
-fn debugger_candidates(command: &str, windows_root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
-    let trimmed = command.trim();
-    let (primary, named): (String, Vec<String>) = match trimmed
-        .strip_prefix('"')
-        .and_then(|rest| rest.split_once('"'))
-    {
-        Some((quoted, _)) => {
-            let expanded = expand_system_root(quoted, windows_root);
-            if expanded.is_empty() {
-                return None;
-            }
-            (expanded.clone(), vec![expanded])
-        }
-        None => {
-            let expanded = expand_system_root(trimmed, windows_root);
-            let mut prefixes = Vec::new();
-            let mut prev_end = 0;
-            for (idx, end) in word_ends(&expanded).enumerate() {
-                if idx > 0 && has_illegal_path_char(&expanded[prev_end..end]) {
-                    break;
-                }
-                let prefix = expanded[..end].to_string();
-                if !prefix.is_empty() {
-                    prefixes.push(prefix);
-                }
-                prev_end = end;
-            }
-            if prefixes.is_empty() {
-                return None;
-            }
-            // Prefer the first word-delimited prefix ending in a program
-            // extension so unquoted paths with spaces and arguments report the
-            // actual missing binary (e.g. `C:\Program Files (x86)\Old\app.exe`)
-            // rather than the first whitespace-split token (`C:\Program`).
-            let primary = prefixes
-                .iter()
-                .find(|p| {
-                    let lower = p.to_ascii_lowercase();
-                    PROGRAM_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
-                })
-                .or_else(|| prefixes.last())
-                .cloned()?;
-            (primary, prefixes)
-        }
-    };
-
-    let candidates: Vec<PathBuf> = named
-        .into_iter()
-        .filter(|name| !name.is_empty())
-        .flat_map(|name| {
-            let path = PathBuf::from(&name);
-            let mut out = vec![path.clone()];
-            if path.extension().is_none() {
-                for ext in IMPLICIT_EXTENSIONS {
-                    out.push(PathBuf::from(format!("{name}{ext}")));
-                }
-            }
-            out
-        })
-        .collect();
-
-    (!candidates.is_empty()).then(|| (PathBuf::from(primary), candidates))
-}
-
 /// Return the missing target path if `debugger_value` is an orphaned IFEO
 /// `Debugger` pointing to an absolute path on a fixed drive that no longer
 /// exists. Returns `None` if the target exists, is empty, uses unknown
@@ -169,28 +68,29 @@ pub fn orphaned_debugger_target(
     windows_root: &Path,
     drive_type: &dyn Fn(char) -> u32,
 ) -> Option<PathBuf> {
-    let trimmed = debugger_value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (primary, candidates) = debugger_candidates(trimmed, windows_root)?;
+    let parsed = parse_command_candidates(
+        debugger_value,
+        &CandidateParseConfig {
+            primary_extensions: &PROGRAM_EXTENSIONS,
+            implicit_extensions: &IMPLICIT_EXECUTABLE_EXTENSIONS,
+        },
+        |s| expand_system_root(s, windows_root),
+    )?;
     // Unknown environment variables anywhere in the candidate path(s) cannot be
     // resolved reliably from an elevated session; fail safe rather than
     // producing a false positive (checking all candidates catches `%VAR%` after
     // spaces in unquoted paths such as `C:\Program Files\%MYAPP%\tool.exe`).
-    if candidates
+    if parsed
+        .candidates
         .iter()
         .any(|candidate| candidate.to_string_lossy().contains('%'))
     {
         return None;
     }
-    if !primary.is_absolute() || !on_fixed_drive(&primary, drive_type) {
+    if !parsed.primary.is_absolute() || !on_fixed_drive(&parsed.primary, drive_type) {
         return None;
     }
-    let all_gone = candidates
-        .iter()
-        .all(|candidate| is_executable_gone(candidate));
-    all_gone.then_some(primary)
+    all_candidates_missing(&parsed.candidates, is_executable_gone).then_some(parsed.primary)
 }
 
 /// Whether `shell_value` is Windows' standard `explorer.exe` desktop shell.

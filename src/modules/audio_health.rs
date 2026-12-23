@@ -26,8 +26,9 @@ use crate::engine::issue::{
     BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity,
 };
 use crate::modules::Repaired;
+use crate::modules::shell_extensions;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted};
-use crate::utils::event_xml::{EventRecord, event_query, read_events};
+use crate::utils::event_xml::EventRecord;
 pub use crate::utils::service::SERVICE_DEMAND_START;
 use crate::utils::service::{
     self, ERROR_SERVICE_NEVER_STARTED, EnsureRunningError, EnsureRunningOptions,
@@ -38,7 +39,6 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
-const APP_ERROR_PROVIDER: &str = "Application Error";
 const AUDIODG_EXE: &str = "audiodg.exe";
 /// How far back `audiodg.exe` crashes are looked for.
 pub const CRASH_DAYS: u64 = 30;
@@ -144,14 +144,7 @@ const WINDOWS_INBOX_AUDIO_BINARIES: &[&str] = &[
 /// `wevtutil` arguments for the newest Application Error 1000 events of the
 /// last [`CRASH_DAYS`] days.
 pub fn app_crashes_query() -> Vec<String> {
-    event_query(
-        "Application",
-        &format!(
-            "Provider[@Name='{APP_ERROR_PROVIDER}'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {}]",
-            CRASH_DAYS * 86_400_000
-        ),
-        300,
-    )
+    shell_extensions::app_crashes_query_for_days(CRASH_DAYS)
 }
 
 /// Metadata about a crashing APO DLL currently on disk.
@@ -175,23 +168,10 @@ impl BinaryInfo {
     /// Human-readable vendor / product label derived from version resource
     /// fields, or `None` when neither is populated.
     pub fn vendor_label(&self) -> Option<String> {
-        let company = self
-            .company_name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or_default();
-        let product = self
-            .product_name
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or_default();
-        if product.is_empty() {
-            return (!company.is_empty()).then(|| company.to_string());
-        }
-        if company.is_empty() || product.contains(company) {
-            return Some(product.to_string());
-        }
-        Some(format!("{product} ({company})"))
+        shell_extensions::format_vendor_label(
+            self.company_name.as_deref().unwrap_or_default(),
+            self.product_name.as_deref().unwrap_or_default(),
+        )
     }
 }
 
@@ -343,15 +323,12 @@ pub struct AudioApoCrash {
 impl AudioApoCrash {
     /// File name of the crashing module, e.g. `RtkAPO64.dll`.
     pub fn file_name(&self) -> &str {
-        file_name(&self.module_path)
+        shell_extensions::file_name(&self.module_path)
     }
 
     /// How many logged crashes occurred in `version` of the module.
     pub fn crashes_of(&self, version: &str) -> usize {
-        self.versions
-            .iter()
-            .filter(|v| v.trim() == version.trim())
-            .count()
+        shell_extensions::crashes_of_version(&self.versions, version)
     }
 
     /// Most recently logged non-empty `ModuleVersion`, if any.
@@ -383,18 +360,6 @@ impl AudioApoCrash {
     }
 }
 
-fn file_name(path: &str) -> &str {
-    path.trim_matches('"')
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(path)
-}
-
-fn is_rooted_drive_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\"
-}
-
 /// Whether `path` resides under `<windows_dir>\System32\` or
 /// `<windows_dir>\SysWOW64\` (including subfolders such as `DriverStore`).
 pub fn is_under_windows_system_dir(path: &str, windows_dir: &str) -> bool {
@@ -424,7 +389,7 @@ pub fn is_windows_inbox_binary(module_path: &str, windows_dir: &str) -> bool {
     if !lower.starts_with(&root) || is_in_driver_store(module_path, windows_dir) {
         return false;
     }
-    let name = file_name(module_path).to_ascii_lowercase();
+    let name = shell_extensions::file_name(module_path).to_ascii_lowercase();
     WINDOWS_INBOX_AUDIO_BINARIES.contains(&name.as_str())
 }
 
@@ -439,14 +404,16 @@ pub fn audio_apo_crashes(events: &[EventRecord], windows_dir: &str) -> Vec<Audio
     let mut found: Vec<AudioApoCrash> = Vec::new();
     for crash in events
         .iter()
-        .filter(|e| e.provider == APP_ERROR_PROVIDER && e.event_id == 1000)
+        .filter(|e| e.provider == shell_extensions::APP_ERROR_PROVIDER && e.event_id == 1000)
         .filter_map(EventRecord::app_crash)
         .filter(|crash| crash.app.eq_ignore_ascii_case(AUDIODG_EXE))
     {
         let Some(path) = crash.module_path.map(str::trim) else {
             continue;
         };
-        if !is_rooted_drive_path(path) || is_windows_inbox_binary(path, windows_dir) {
+        if !shell_extensions::is_rooted_drive_path(path)
+            || is_windows_inbox_binary(path, windows_dir)
+        {
             continue;
         }
         let exception = crash.exception.trim();
@@ -619,13 +586,7 @@ pub async fn apo_findings_with_inspector(
     module_id: &str,
     windows_dir: &str,
 ) -> Result<Vec<Issue>, String> {
-    let query = app_crashes_query();
-    let args: Vec<&str> = query.iter().map(String::as_str).collect();
-    let events = read_events(
-        runner
-            .run("wevtutil.exe", &args, Duration::from_secs(20))
-            .await,
-    )?;
+    let events = shell_extensions::query_app_crash_events(runner, CRASH_DAYS).await?;
     Ok(apo_findings_from_events(&events, inspector, module_id, windows_dir).await)
 }
 
@@ -664,6 +625,14 @@ pub struct ServiceScanResult {
     /// Language-neutral unchecked notes whenever `sc qc` / `sc query` failed
     /// or was refused (never silently treated as healthy).
     pub unchecked: Vec<String>,
+}
+
+impl ServiceScanResult {
+    fn record_unchecked(&mut self, note: &str) {
+        if !self.unchecked.iter().any(|n| n == note) {
+            self.unchecked.push(note.to_string());
+        }
+    }
 }
 
 /// Whether a non-disabled audio service is unexpectedly stopped or failed.
@@ -739,15 +708,7 @@ pub async fn service_findings(runner: &dyn CommandRunner, module_id: &str) -> Se
             Ok(Some(st)) => st,
             Ok(None) => continue,
             Err(_) => {
-                if !result
-                    .unchecked
-                    .iter()
-                    .any(|n| n == AUDIO_SERVICES_NOT_CHECKED)
-                {
-                    result
-                        .unchecked
-                        .push(AUDIO_SERVICES_NOT_CHECKED.to_string());
-                }
+                result.record_unchecked(AUDIO_SERVICES_NOT_CHECKED);
                 continue;
             }
         };
@@ -758,15 +719,7 @@ pub async fn service_findings(runner: &dyn CommandRunner, module_id: &str) -> Se
             Ok(Some(st)) => st,
             Ok(None) => continue,
             Err(_) => {
-                if !result
-                    .unchecked
-                    .iter()
-                    .any(|n| n == AUDIO_SERVICES_NOT_CHECKED)
-                {
-                    result
-                        .unchecked
-                        .push(AUDIO_SERVICES_NOT_CHECKED.to_string());
-                }
+                result.record_unchecked(AUDIO_SERVICES_NOT_CHECKED);
                 continue;
             }
         };

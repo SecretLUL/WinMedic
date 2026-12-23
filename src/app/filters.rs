@@ -101,11 +101,34 @@ impl App {
             .count()
     }
 
+    fn search_query_lower(&self) -> Option<String> {
+        (!self.search_query.is_empty()).then(|| self.search_query.to_lowercase())
+    }
+
+    fn matches_active_filters(&self, issue: &Issue, query_lower: Option<&str>) -> bool {
+        if let Some(sev) = self.severity_filter
+            && issue.severity != sev
+        {
+            return false;
+        }
+        matches_non_severity_filters(issue, self.module_filter.as_deref(), query_lower)
+    }
+
+    /// Number of findings surviving the active filters and search without
+    /// allocating or sorting an index list.
+    fn filtered_issue_count(&self) -> usize {
+        let query_lower = self.search_query_lower();
+        self.issues
+            .iter()
+            .filter(|issue| self.matches_active_filters(issue, query_lower.as_deref()))
+            .count()
+    }
+
     /// Count `(critical, warning, info)` findings under the current search and
     /// module filters (excluding the active severity filter so pill counters
     /// stay informative while toggling severities).
     pub fn filtered_severity_counts(&self) -> (usize, usize, usize) {
-        let query_lower = (!self.search_query.is_empty()).then(|| self.search_query.to_lowercase());
+        let query_lower = self.search_query_lower();
         let (mut crit, mut warn, mut info) = (0usize, 0usize, 0usize);
         for issue in &self.issues {
             if !matches_non_severity_filters(
@@ -127,23 +150,12 @@ impl App {
     /// Indices into `self.issues` that survive the active filters and search,
     /// the most severe first and otherwise in the order of the scan.
     pub fn filtered_issue_indices(&self) -> Vec<usize> {
-        let query_lower = (!self.search_query.is_empty()).then(|| self.search_query.to_lowercase());
+        let query_lower = self.search_query_lower();
         let mut indices: Vec<usize> = self
             .issues
             .iter()
             .enumerate()
-            .filter(|(_idx, issue)| {
-                if let Some(sev) = self.severity_filter
-                    && issue.severity != sev
-                {
-                    return false;
-                }
-                matches_non_severity_filters(
-                    issue,
-                    self.module_filter.as_deref(),
-                    query_lower.as_deref(),
-                )
-            })
+            .filter(|(_idx, issue)| self.matches_active_filters(issue, query_lower.as_deref()))
             .map(|(idx, _)| idx)
             .collect();
         indices.sort_by_key(|&idx| match self.issues[idx].severity {
@@ -157,16 +169,17 @@ impl App {
     /// How many findings the next repair works on although the active filters
     /// hide them from the list.
     pub fn selected_but_hidden(&self) -> usize {
-        let shown = self.filtered_issue_indices();
+        let query_lower = self.search_query_lower();
         self.issues
             .iter()
-            .enumerate()
-            .filter(|(idx, issue)| issue.will_repair() && !shown.contains(idx))
+            .filter(|issue| {
+                issue.will_repair() && !self.matches_active_filters(issue, query_lower.as_deref())
+            })
             .count()
     }
 
     pub fn clamp_filtered_selection(&mut self) {
-        let count = self.filtered_issue_indices().len();
+        let count = self.filtered_issue_count();
         if count == 0 {
             self.selected_filtered_index = 0;
         } else if self.selected_filtered_index >= count {
@@ -215,118 +228,60 @@ impl App {
         }
     }
 
-    pub fn toggle_select_all_issues(&mut self) {
+    fn set_filtered_selection(&mut self, selected: bool) {
         if self.selection_locked() {
             return;
         }
-        let indices = self.filtered_issue_indices();
-        let any_unselected = indices.iter().any(|&idx| {
-            self.issues
-                .get(idx)
-                .is_some_and(|issue| is_triage_repairable(issue) && !issue.is_selected)
-        });
-
-        for &orig_idx in &indices {
+        for orig_idx in self.filtered_issue_indices() {
             if let Some(issue) = self.issues.get_mut(orig_idx)
-                && is_triage_repairable(issue)
+                && (!selected || is_triage_repairable(issue))
             {
-                issue.is_selected = any_unselected;
+                issue.is_selected = selected;
             }
         }
         self.save_scan_state();
     }
 
     pub fn select_all_issues(&mut self) {
-        if self.selection_locked() {
-            return;
-        }
-        let indices = self.filtered_issue_indices();
-        for &orig_idx in &indices {
-            if let Some(issue) = self.issues.get_mut(orig_idx)
-                && is_triage_repairable(issue)
-            {
-                issue.is_selected = true;
-            }
-        }
-        self.save_scan_state();
+        self.set_filtered_selection(true);
     }
 
     pub fn deselect_all_issues(&mut self) {
-        if self.selection_locked() {
+        self.set_filtered_selection(false);
+    }
+
+    fn move_filtered_cursor(&mut self, next_index: impl FnOnce(usize, usize) -> usize) {
+        if self.scan.is_scanning {
             return;
         }
-        let indices = self.filtered_issue_indices();
-        for &orig_idx in &indices {
-            if let Some(issue) = self.issues.get_mut(orig_idx) {
-                issue.is_selected = false;
-            }
+        let count = self.filtered_issue_count();
+        if count > 0 {
+            self.selected_filtered_index = next_index(self.selected_filtered_index, count);
         }
-        self.save_scan_state();
     }
 
     pub fn next_issue(&mut self) {
-        if self.scan.is_scanning {
-            return;
-        }
-        let indices = self.filtered_issue_indices();
-        if !indices.is_empty() {
-            self.selected_filtered_index = (self.selected_filtered_index + 1) % indices.len();
-        }
+        self.move_filtered_cursor(|cur, count| (cur + 1) % count);
     }
 
     pub fn prev_issue(&mut self) {
-        if self.scan.is_scanning {
-            return;
-        }
-        let indices = self.filtered_issue_indices();
-        if !indices.is_empty() {
-            if self.selected_filtered_index == 0 {
-                self.selected_filtered_index = indices.len() - 1;
-            } else {
-                self.selected_filtered_index -= 1;
-            }
-        }
+        self.move_filtered_cursor(|cur, count| if cur == 0 { count - 1 } else { cur - 1 });
     }
 
     pub fn first_issue(&mut self) {
-        if self.scan.is_scanning {
-            return;
-        }
-        let indices = self.filtered_issue_indices();
-        if !indices.is_empty() {
-            self.selected_filtered_index = 0;
-        }
+        self.move_filtered_cursor(|_, _| 0);
     }
 
     pub fn last_issue(&mut self) {
-        if self.scan.is_scanning {
-            return;
-        }
-        let indices = self.filtered_issue_indices();
-        if !indices.is_empty() {
-            self.selected_filtered_index = indices.len() - 1;
-        }
+        self.move_filtered_cursor(|_, count| count - 1);
     }
 
     pub fn page_up_issue(&mut self, step: usize) {
-        if self.scan.is_scanning {
-            return;
-        }
-        let indices = self.filtered_issue_indices();
-        if !indices.is_empty() {
-            self.selected_filtered_index = self.selected_filtered_index.saturating_sub(step);
-        }
+        self.move_filtered_cursor(|cur, _| cur.saturating_sub(step));
     }
 
     pub fn page_down_issue(&mut self, step: usize) {
-        if self.scan.is_scanning {
-            return;
-        }
-        let indices = self.filtered_issue_indices();
-        if !indices.is_empty() {
-            self.selected_filtered_index =
-                (self.selected_filtered_index + step).min(indices.len() - 1);
-        }
+        self.move_filtered_cursor(|cur, count| cur.saturating_add(step).min(count - 1));
     }
 
     pub fn toggle_severity_filter(&mut self, sev: Severity) {
@@ -561,7 +516,6 @@ mod tests {
             lock(&mut app, true);
             assert!(app.selection_locked());
             app.select_all_issues();
-            app.toggle_select_all_issues();
             app.selected_filtered_index = 0;
             app.toggle_selected_issue();
             app.deselect_all_issues();
