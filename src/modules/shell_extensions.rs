@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
-const APP_ERROR_PROVIDER: &str = "Application Error";
+pub(crate) const APP_ERROR_PROVIDER: &str = "Application Error";
 /// How far back Explorer's crashes are looked for.
 const CRASH_DAYS: u64 = 30;
 /// One crash may be bad luck.
@@ -32,16 +32,37 @@ const MIN_CRASHES: usize = 2;
 /// The findings' id prefix; the DLL's file name follows.
 pub const ID_PREFIX: &str = "crash_shellext_";
 
-/// The newest program crashes of the last [`CRASH_DAYS`], from the
-/// Application log.
-pub fn app_crashes_query() -> Vec<String> {
+/// `wevtutil` arguments for the newest Application Error 1000 events of the
+/// last `days` days.
+pub(crate) fn app_crashes_query_for_days(days: u64) -> Vec<String> {
     event_query(
         "Application",
         &format!(
             "Provider[@Name='{APP_ERROR_PROVIDER}'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {}]",
-            CRASH_DAYS * 86_400_000
+            days * 86_400_000
         ),
         300,
+    )
+}
+
+/// The newest program crashes of the last [`CRASH_DAYS`], from the
+/// Application log.
+pub fn app_crashes_query() -> Vec<String> {
+    app_crashes_query_for_days(CRASH_DAYS)
+}
+
+/// Query the Application event log for the newest Application Error 1000
+/// events of the last `days` days.
+pub(crate) async fn query_app_crash_events(
+    runner: &dyn CommandRunner,
+    days: u64,
+) -> Result<Vec<EventRecord>, String> {
+    let query = app_crashes_query_for_days(days);
+    let args: Vec<&str> = query.iter().map(String::as_str).collect();
+    read_events(
+        runner
+            .run("wevtutil.exe", &args, Duration::from_secs(20))
+            .await,
     )
 }
 
@@ -62,7 +83,7 @@ impl ShellExtCrash {
 
     /// How many of the crashes happened in `version` of the module.
     pub fn crashes_of(&self, version: &str) -> usize {
-        self.versions.iter().filter(|v| v.trim() == version).count()
+        crashes_of_version(&self.versions, version)
     }
 
     pub fn issue_id(&self) -> String {
@@ -83,11 +104,37 @@ impl ShellExtCrash {
     }
 }
 
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.trim_matches('"')
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(path)
+}
+
+pub(crate) fn is_rooted_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\"
+}
+
+/// Count how many logged `ModuleVersion` entries match `version` (ignoring
+/// surrounding whitespace).
+pub(crate) fn crashes_of_version(versions: &[String], version: &str) -> usize {
+    let expected = version.trim();
+    versions.iter().filter(|v| v.trim() == expected).count()
+}
+
+/// Format a human-readable vendor / product label from `VersionInfo` fields;
+/// `None` when neither is populated.
+pub(crate) fn format_vendor_label(company: &str, product: &str) -> Option<String> {
+    let company = company.trim();
+    let product = product.trim();
+    if product.is_empty() {
+        return (!company.is_empty()).then(|| company.to_string());
+    }
+    if company.is_empty() || product.contains(company) {
+        return Some(product.to_string());
+    }
+    Some(format!("{product} ({company})"))
 }
 
 /// The modules outside `windows_dir` that Explorer crashed in at least
@@ -111,10 +158,7 @@ pub fn shell_extension_crashes(events: &[EventRecord], windows_dir: &str) -> Vec
         // Require a rooted absolute drive path (`X:\...`) so bare DLL names
         // (e.g. `shell32.dll`, `combase.dll`, `unknown`) logged by WER cannot
         // bypass the `C:\Windows\` filter and match Windows COM CLSIDs.
-        let bytes = path.as_bytes();
-        let is_rooted_drive =
-            bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
-        if !is_rooted_drive || path.to_ascii_lowercase().starts_with(&windows) {
+        if !is_rooted_drive_path(path) || path.to_ascii_lowercase().starts_with(&windows) {
             continue;
         }
         match found
@@ -161,14 +205,7 @@ pub fn file_version(version_info: &str) -> Option<String> {
 pub fn program_name(version_info: &str) -> Option<String> {
     let line = version_info.lines().find(|l| l.contains('|'))?;
     let mut fields = line.splitn(3, '|');
-    let (company, product) = (fields.next()?.trim(), fields.next()?.trim());
-    if product.is_empty() {
-        return (!company.is_empty()).then(|| company.to_string());
-    }
-    if company.is_empty() || product.contains(company) {
-        return Some(product.to_string());
-    }
-    Some(format!("{product} ({company})"))
+    format_vendor_label(fields.next()?, fields.next()?)
 }
 
 /// Who made the module, its version resource or else the folder it is in,
@@ -233,13 +270,7 @@ async fn crashes(
     runner: &dyn CommandRunner,
     windows_dir: &str,
 ) -> Result<Vec<ShellExtCrash>, String> {
-    let query = app_crashes_query();
-    let query: Vec<&str> = query.iter().map(String::as_str).collect();
-    let events = read_events(
-        runner
-            .run("wevtutil.exe", &query, Duration::from_secs(20))
-            .await,
-    )?;
+    let events = query_app_crash_events(runner, CRASH_DAYS).await?;
     Ok(shell_extension_crashes(&events, windows_dir))
 }
 
@@ -397,11 +428,10 @@ fn matches_mangled_path(a: &str, b: &str) -> bool {
     {
         return false;
     }
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let rooted =
-        |bytes: &[u8]| bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\";
-    if !rooted(ab) || !rooted(bb) || !ab[0].eq_ignore_ascii_case(&bb[0]) {
+    if !is_rooted_drive_path(a)
+        || !is_rooted_drive_path(b)
+        || !a.as_bytes()[0].eq_ignore_ascii_case(&b.as_bytes()[0])
+    {
         return false;
     }
     let segs_a: Vec<&str> = a.split('\\').collect();

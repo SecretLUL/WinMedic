@@ -505,6 +505,455 @@ impl SystemIntegrityModule {
         let bytes = std::fs::read(&self.reagent_xml).ok()?;
         winre_enabled(&String::from_utf8_lossy(&bytes))
     }
+
+    async fn read_cbs_tail(&self) -> Result<String, String> {
+        let cbs_path = self.cbs_log.clone();
+        tokio::task::spawn_blocking(move || {
+            read_tail(&cbs_path, STORE_REPORT_TAIL_BYTES).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|res| res)
+    }
+
+    async fn run_dism_check_health(
+        &self,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Result<CmdOutput, String> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            15,
+            "Checking the component store (DISM CheckHealth, ~45s)...",
+            Some("Running DISM /Online /Cleanup-Image /CheckHealth..."),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        self.runner
+            .run("dism.exe", DISM_CHECK_HEALTH_ARGS, Duration::from_secs(45))
+            .await
+    }
+
+    /// Evaluate DISM CheckHealth against the already-read 8 MB CBS.log tail,
+    /// returning any DISM finding and the count of missing-only backups (so
+    /// [`Self::scan_cbs_logs`] skips redundant DISM summary evidence).
+    async fn evaluate_dism_health(
+        &self,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+        dism_check: Result<CmdOutput, String>,
+        cbs_end: Option<&str>,
+    ) -> (Option<Issue>, Option<u32>) {
+        let repairable = dism_check.as_ref().is_ok_and(|output| {
+            ComponentStoreHealth::from_dism(output) == ComponentStoreHealth::Repairable
+        });
+        let report = match cbs_end.filter(|end| holds_store_report(end)) {
+            Some(end) => last_store_report(end),
+            None if repairable => self.archived_store_report().await,
+            None => None,
+        };
+        let missing_backups = report
+            .filter(StoreReport::only_backups_left)
+            .map(|report| report.missing_backups);
+
+        let issue = match dism_check {
+            Ok(output) => match ComponentStoreHealth::from_dism(&output) {
+                ComponentStoreHealth::Repairable if missing_backups.is_some() => {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        35,
+                        "DISM component store is intact",
+                        Some(&format!(
+                            "DISM CheckHealth: repairable, but its last report lists only missing backup copies. {}",
+                            only_backups_missing(missing_backups.unwrap_or_default())
+                        )),
+                    )
+                    .await;
+                    None
+                }
+                ComponentStoreHealth::Repairable => Some(
+                    Issue::new(
+                        "sys_dism_corrupt",
+                        self.id(),
+                        "Windows component store is corrupted",
+                        "System Integrity",
+                        Severity::Critical,
+                        RiskScore::Low,
+                        "The Windows component store (WinSxS) holds corrupted or inconsistent packages. This causes update and system failures.",
+                        output.stdout.clone(),
+                        "Repair automatically via DISM /Online /Cleanup-Image /RestoreHealth",
+                        vec![
+                            "Run DISM RestoreHealth with Windows Update as the repair source"
+                                .to_string(),
+                            "If Windows Update cannot deliver the files: repair from a Windows ISO in Downloads, or from an inserted installation USB stick or DVD"
+                                .to_string(),
+                        ],
+                    )
+                    .with_benefit(RepairBenefit::SystemFiles)
+                    .with_pace(RepairPace::Long),
+                ),
+                ComponentStoreHealth::NotRepairable => Some(
+                    Issue::new(
+                        "sys_dism_unrepairable",
+                        self.id(),
+                        "Windows component store cannot be repaired",
+                        "System Integrity",
+                        Severity::Critical,
+                        RiskScore::High,
+                        "DISM reports that the component store is damaged beyond what it can repair. Updates and feature changes will keep failing. A repair install of Windows replaces the system files while keeping installed apps and personal files.",
+                        output.stdout.clone(),
+                        "Run a Windows repair install that keeps apps and files",
+                        vec![
+                            "Windows 11: Settings > System > Recovery > 'Fix problems using Windows Update'"
+                                .to_string(),
+                            "Otherwise: mount a Windows ISO of the same edition and run setup.exe, choosing 'Keep personal files and apps'"
+                                .to_string(),
+                        ],
+                    )
+                    .with_advice_only(),
+                ),
+                ComponentStoreHealth::Healthy => {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        35,
+                        "DISM component store is intact",
+                        Some("DISM CheckHealth: no corruption found in the component store."),
+                    )
+                    .await;
+                    None
+                }
+                ComponentStoreHealth::Unknown(reason) => {
+                    self.not_checked.push(STORE_HEALTH_NOT_CHECKED);
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        35,
+                        "DISM check skipped",
+                        Some(&format!("DISM CheckHealth gave no verdict: {reason}")),
+                    )
+                    .await;
+                    None
+                }
+            },
+            Err(e) => {
+                self.not_checked.push(STORE_HEALTH_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    35,
+                    "DISM check skipped (insufficient privileges)",
+                    Some(&e),
+                )
+                .await;
+                None
+            }
+        };
+
+        (issue, missing_backups)
+    }
+
+    async fn scan_vss_service(
+        &self,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Option<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            55,
+            "Checking Volume Shadow Copy & VSS services...",
+            Some("Querying the VSS and swprv service status..."),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        match service::start_type(&*self.runner, "vss").await {
+            Ok(Some(SERVICE_DISABLED)) => {
+                let mut steps = vec!["sc config vss start= demand".to_string()];
+                if self.restart_services {
+                    steps.push("net start vss".to_string());
+                }
+                Some(
+                    Issue::new(
+                        "sys_vss_disabled",
+                        self.id(),
+                        "Volume Shadow Copy service (VSS) is disabled",
+                        "System Integrity",
+                        Severity::Warning,
+                        RiskScore::Low,
+                        "The VSS service is disabled, so Windows can create neither system restore points nor consistent backups.",
+                        "sc qc vss: START_TYPE 4 (DISABLED)",
+                        "Reset the VSS service start type to 'Manual/Demand' and enable the service",
+                        steps,
+                    )
+                    .with_benefit(RepairBenefit::Recovery),
+                )
+            }
+            Ok(Some(_)) => {
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    70,
+                    "VSS service ready",
+                    Some("VSS service status: ready for restore points."),
+                )
+                .await;
+                None
+            }
+            Ok(None) | Err(_) => {
+                self.not_checked.push(VSS_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    70,
+                    "VSS service state unknown",
+                    Some("sc qc vss reported no start type; the VSS check was skipped."),
+                )
+                .await;
+                None
+            }
+        }
+    }
+
+    async fn scan_cbs_logs(
+        &self,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+        cbs_read: &Result<String, String>,
+        missing_backups: Option<u32>,
+    ) -> Option<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            85,
+            "Checking the CBS system logs for integrity errors...",
+            Some("Inspecting CBS.log..."),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        match cbs_read {
+            Ok(end) => {
+                let tail = tail_slice(end, CBS_TAIL_BYTES as usize);
+                let sfc_run = last_sfc_run(end).unwrap_or(tail);
+                let mut evidence = sfc_evidence(sfc_run);
+                if missing_backups.is_none() {
+                    evidence.extend(dism_summary_evidence(tail));
+                }
+                if !evidence.is_empty() {
+                    let evidence = evidence.join("\n");
+                    Some(
+                        Issue::new(
+                            "sys_sfc_corrupt",
+                            self.id(),
+                            "System files show integrity violations (CBS)",
+                            "System Integrity",
+                            Severity::Warning,
+                            RiskScore::Low,
+                            "The Windows CBS logs report integrity errors on protected system files.",
+                            format!("Found in CBS.log:\n{evidence}"),
+                            "Run SFC /scannow to restore system files from the local component store",
+                            vec![
+                                "Run sfc /scannow in the background and repair damaged system files"
+                                    .to_string(),
+                            ],
+                        )
+                        .with_benefit(RepairBenefit::SystemFiles)
+                        .with_pace(RepairPace::Long),
+                    )
+                } else {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        95,
+                        "CBS logs unremarkable",
+                        Some("No critical CBS integrity violations reported."),
+                    )
+                    .await;
+                    None
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(CBS_LOG_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    95,
+                    "CBS logs not checked",
+                    Some(&format!("CBS.log could not be read: {err}")),
+                )
+                .await;
+                None
+            }
+        }
+    }
+
+    async fn scan_feature_rollbacks(
+        &self,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            96,
+            "Checking for feature installations Windows rolled back...",
+            Some("CBS.log and CbsPersist logs: failed advanced installers"),
+        )
+        .await;
+        let mut issues = Vec::new();
+        for rollback in self.feature_rollbacks().await {
+            issues.push(self.rollback_issue(&rollback).await);
+        }
+        issues
+    }
+
+    async fn scan_winre(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Option<Issue> {
+        match self.winre_state() {
+            Some(false) => Some(
+                Issue::new(
+                    "sys_winre_disabled",
+                    self.id(),
+                    "The Windows Recovery Environment is switched off",
+                    "System Integrity",
+                    Severity::Warning,
+                    RiskScore::Medium,
+                    "When Windows no longer starts, the recovery environment is what offers Startup Repair, Safe Mode, System Restore and resetting the PC. With it switched off, a PC that fails to boot leaves only a reinstall from a USB stick.",
+                    format!("{}: InstallState 0", self.reagent_xml.display()),
+                    "Switch the recovery environment back on (reagentc /enable)",
+                    vec!["reagentc /enable".to_string()],
+                )
+                .with_benefit(RepairBenefit::Recovery),
+            ),
+            Some(true) => {
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    92,
+                    "Recovery environment enabled",
+                    Some("The Windows Recovery Environment is enabled."),
+                )
+                .await;
+                None
+            }
+            None => {
+                self.not_checked.push(RECOVERY_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    92,
+                    "Recovery environment not checked",
+                    Some("ReAgent.xml could not be read; the recovery environment was not checked."),
+                )
+                .await;
+                None
+            }
+        }
+    }
+
+    async fn scan_wmi(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Option<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            95,
+            "Checking that WMI answers...",
+            Some("Querying the WMI classes WinMedic itself relies on..."),
+        )
+        .await;
+        match self
+            .runner
+            .query_powershell(WMI_PROBE_SCRIPT, Duration::from_secs(30))
+            .await
+        {
+            Ok(out) => match wmi_failures(&out.stdout) {
+                Some(failures) if !failures.is_empty() => Some(
+                    Issue::new(
+                        "sys_wmi_broken",
+                        self.id(),
+                        "WMI does not answer",
+                        "System Integrity",
+                        Severity::Critical,
+                        RiskScore::Medium,
+                        "Windows Management Instrumentation fails basic queries. System information, device and driver tools, many installers and several of WinMedic's own checks depend on it. If the Tweaks & Policies check reports the WMI service disabled, repair that first.",
+                        failures.join("\n"),
+                        "Salvage the WMI repository (winmgmt /salvagerepository)",
+                        vec!["winmgmt /salvagerepository".to_string()],
+                    )
+                    .with_benefit(RepairBenefit::WindowsParts),
+                ),
+                Some(_) => {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        98,
+                        "WMI answers",
+                        Some("Every probed WMI class answered."),
+                    )
+                    .await;
+                    None
+                }
+                None => {
+                    self.not_checked.push(WMI_NOT_CHECKED);
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        98,
+                        "WMI not checked",
+                        Some("The WMI probe returned no class verdict."),
+                    )
+                    .await;
+                    None
+                }
+            },
+            Err(err) => {
+                self.not_checked.push(WMI_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    98,
+                    "WMI not checked",
+                    Some(&format!("The WMI probe failed: {err}")),
+                )
+                .await;
+                None
+            }
+        }
+    }
+
+    async fn scan_app_packages(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            99,
+            "Checking the app packages...",
+            Some("Get-AppxPackage: Start, Settings, the Store and every other app"),
+        )
+        .await;
+        let mut issues = Vec::new();
+        match self.app_packages().await {
+            Ok(packages) => {
+                let offline = offline_packages(&packages);
+                if !offline.is_empty() {
+                    issues.push(self.offline_packages_issue(&offline));
+                }
+                let broken = broken_packages(packages);
+                if !broken.is_empty() {
+                    issues.push(self.broken_packages_issue(&broken));
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(APP_PACKAGES_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    99,
+                    "App packages not checked",
+                    Some(&err),
+                )
+                .await;
+            }
+        }
+        issues
+    }
 }
 
 #[async_trait::async_trait]
@@ -537,404 +986,47 @@ impl DiagnosticModule for SystemIntegrityModule {
         self.not_checked.clear();
 
         // 1. DISM CheckHealth
-        send_progress(
-            &progress_tx,
-            self.id(),
-            15,
-            "Checking the component store (DISM CheckHealth, ~45s)...",
-            Some("Running DISM /Online /Cleanup-Image /CheckHealth..."),
-        )
-        .await;
-        sleep(Duration::from_millis(150)).await;
-
-        let dism_check = self
-            .runner
-            .run("dism.exe", DISM_CHECK_HEALTH_ARGS, Duration::from_secs(45))
-            .await;
+        let dism_check = self.run_dism_check_health(&progress_tx).await;
 
         // Read the 8 MB CBS.log tail once on a blocking thread and reuse it for
         // both DISM's report and SFC's last run.
-        let cbs_path = self.cbs_log.clone();
-        let cbs_read: Result<String, String> = tokio::task::spawn_blocking(move || {
-            read_tail(&cbs_path, STORE_REPORT_TAIL_BYTES).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|res| res);
-        let cbs_end = cbs_read.as_ref().ok().map(String::as_str);
+        let cbs_read = self.read_cbs_tail().await;
 
-        let repairable = dism_check.as_ref().is_ok_and(|output| {
-            ComponentStoreHealth::from_dism(output) == ComponentStoreHealth::Repairable
-        });
-        let report = match cbs_end.filter(|end| holds_store_report(end)) {
-            Some(end) => last_store_report(end),
-            None if repairable => self.archived_store_report().await,
-            None => None,
-        };
-        let missing_backups = report
-            .filter(StoreReport::only_backups_left)
-            .map(|report| report.missing_backups);
-
-        match dism_check {
-            Ok(output) => match ComponentStoreHealth::from_dism(&output) {
-                ComponentStoreHealth::Repairable if missing_backups.is_some() => {
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        35,
-                        "DISM component store is intact",
-                        Some(&format!(
-                            "DISM CheckHealth: repairable, but its last report lists only missing backup copies. {}",
-                            only_backups_missing(missing_backups.unwrap_or_default())
-                        )),
-                    )
-                    .await;
-                }
-                ComponentStoreHealth::Repairable => {
-                    issues.push(
-                        Issue::new(
-                            "sys_dism_corrupt",
-                            self.id(),
-                            "Windows component store is corrupted",
-                            "System Integrity",
-                            Severity::Critical,
-                            RiskScore::Low,
-                            "The Windows component store (WinSxS) holds corrupted or inconsistent packages. This causes update and system failures.",
-                            output.stdout.clone(),
-                            "Repair automatically via DISM /Online /Cleanup-Image /RestoreHealth",
-                            vec![
-                                "Run DISM RestoreHealth with Windows Update as the repair source".to_string(),
-                                "If Windows Update cannot deliver the files: repair from a Windows ISO in Downloads, or from an inserted installation USB stick or DVD".to_string(),
-                            ],
-                        )
-                        .with_benefit(RepairBenefit::SystemFiles)
-                        .with_pace(RepairPace::Long),
-                    );
-                }
-                ComponentStoreHealth::NotRepairable => {
-                    issues.push(
-                        Issue::new(
-                            "sys_dism_unrepairable",
-                            self.id(),
-                            "Windows component store cannot be repaired",
-                            "System Integrity",
-                            Severity::Critical,
-                            RiskScore::High,
-                            "DISM reports that the component store is damaged beyond what it can repair. Updates and feature changes will keep failing. A repair install of Windows replaces the system files while keeping installed apps and personal files.",
-                            output.stdout.clone(),
-                            "Run a Windows repair install that keeps apps and files",
-                            vec![
-                                "Windows 11: Settings > System > Recovery > 'Fix problems using Windows Update'".to_string(),
-                                "Otherwise: mount a Windows ISO of the same edition and run setup.exe, choosing 'Keep personal files and apps'".to_string(),
-                            ],
-                        )
-                        .with_advice_only(),
-                    );
-                }
-                ComponentStoreHealth::Healthy => {
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        35,
-                        "DISM component store is intact",
-                        Some("DISM CheckHealth: no corruption found in the component store."),
-                    )
-                    .await;
-                }
-                ComponentStoreHealth::Unknown(reason) => {
-                    self.not_checked.push(STORE_HEALTH_NOT_CHECKED);
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        35,
-                        "DISM check skipped",
-                        Some(&format!("DISM CheckHealth gave no verdict: {reason}")),
-                    )
-                    .await;
-                }
-            },
-            Err(e) => {
-                self.not_checked.push(STORE_HEALTH_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    35,
-                    "DISM check skipped (insufficient privileges)",
-                    Some(&e),
-                )
-                .await;
-            }
+        let (dism_issue, missing_backups) = self
+            .evaluate_dism_health(&progress_tx, dism_check, cbs_read.as_deref().ok())
+            .await;
+        if let Some(issue) = dism_issue {
+            issues.push(issue);
         }
 
         // 2. VSS Service Status
-        send_progress(
-            &progress_tx,
-            self.id(),
-            55,
-            "Checking Volume Shadow Copy & VSS services...",
-            Some("Querying the VSS and swprv service status..."),
-        )
-        .await;
-        sleep(Duration::from_millis(150)).await;
-
-        match service::start_type(&*self.runner, "vss").await {
-            Ok(Some(SERVICE_DISABLED)) => {
-                let mut steps = vec!["sc config vss start= demand".to_string()];
-                if self.restart_services {
-                    steps.push("net start vss".to_string());
-                }
-                issues.push(
-                    Issue::new(
-                        "sys_vss_disabled",
-                        self.id(),
-                        "Volume Shadow Copy service (VSS) is disabled",
-                        "System Integrity",
-                        Severity::Warning,
-                        RiskScore::Low,
-                        "The VSS service is disabled, so Windows can create neither system restore points nor consistent backups.",
-                        "sc qc vss: START_TYPE 4 (DISABLED)",
-                        "Reset the VSS service start type to 'Manual/Demand' and enable the service",
-                        steps,
-                    )
-                    .with_benefit(RepairBenefit::Recovery),
-                );
-            }
-            Ok(Some(_)) => {
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    70,
-                    "VSS service ready",
-                    Some("VSS service status: ready for restore points."),
-                )
-                .await;
-            }
-            Ok(None) | Err(_) => {
-                self.not_checked.push(VSS_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    70,
-                    "VSS service state unknown",
-                    Some("sc qc vss reported no start type; the VSS check was skipped."),
-                )
-                .await;
-            }
+        if let Some(issue) = self.scan_vss_service(&progress_tx).await {
+            issues.push(issue);
         }
 
         // 3. CBS Logs Inspection (reusing the already-read 8 MB tail)
-        send_progress(
-            &progress_tx,
-            self.id(),
-            85,
-            "Checking the CBS system logs for integrity errors...",
-            Some("Inspecting CBS.log..."),
-        )
-        .await;
-        sleep(Duration::from_millis(150)).await;
-
-        match &cbs_read {
-            Ok(end) => {
-                let tail = tail_slice(end, CBS_TAIL_BYTES as usize);
-                let sfc_run = last_sfc_run(end).unwrap_or(tail);
-                let mut evidence = sfc_evidence(sfc_run);
-                if missing_backups.is_none() {
-                    evidence.extend(dism_summary_evidence(tail));
-                }
-                if !evidence.is_empty() {
-                    let evidence = evidence.join("\n");
-                    issues.push(
-                        Issue::new(
-                            "sys_sfc_corrupt",
-                            self.id(),
-                            "System files show integrity violations (CBS)",
-                            "System Integrity",
-                            Severity::Warning,
-                            RiskScore::Low,
-                            "The Windows CBS logs report integrity errors on protected system files.",
-                            format!("Found in CBS.log:\n{evidence}"),
-                            "Run SFC /scannow to restore system files from the local component store",
-                            vec![
-                                "Run sfc /scannow in the background and repair damaged system files"
-                                    .to_string(),
-                            ],
-                        )
-                        .with_benefit(RepairBenefit::SystemFiles)
-                        .with_pace(RepairPace::Long),
-                    );
-                } else {
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        95,
-                        "CBS logs unremarkable",
-                        Some("No critical CBS integrity violations reported."),
-                    )
-                    .await;
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(CBS_LOG_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    95,
-                    "CBS logs not checked",
-                    Some(&format!("CBS.log could not be read: {err}")),
-                )
-                .await;
-            }
+        if let Some(issue) = self
+            .scan_cbs_logs(&progress_tx, &cbs_read, missing_backups)
+            .await
+        {
+            issues.push(issue);
         }
 
         // 4. Feature installations Windows rolled back
-        send_progress(
-            &progress_tx,
-            self.id(),
-            96,
-            "Checking for feature installations Windows rolled back...",
-            Some("CBS.log and CbsPersist logs: failed advanced installers"),
-        )
-        .await;
-        for rollback in self.feature_rollbacks().await {
-            issues.push(self.rollback_issue(&rollback).await);
-        }
+        issues.extend(self.scan_feature_rollbacks(&progress_tx).await);
 
         // 5. Windows Recovery Environment
-        match self.winre_state() {
-            Some(false) => issues.push(
-                Issue::new(
-                    "sys_winre_disabled",
-                    self.id(),
-                    "The Windows Recovery Environment is switched off",
-                    "System Integrity",
-                    Severity::Warning,
-                    RiskScore::Medium,
-                    "When Windows no longer starts, the recovery environment is what offers Startup Repair, Safe Mode, System Restore and resetting the PC. With it switched off, a PC that fails to boot leaves only a reinstall from a USB stick.",
-                    format!("{}: InstallState 0", self.reagent_xml.display()),
-                    "Switch the recovery environment back on (reagentc /enable)",
-                    vec!["reagentc /enable".to_string()],
-                )
-                .with_benefit(RepairBenefit::Recovery),
-            ),
-            Some(true) => {
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    92,
-                    "Recovery environment enabled",
-                    Some("The Windows Recovery Environment is enabled."),
-                )
-                .await;
-            }
-            None => {
-                self.not_checked.push(RECOVERY_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    92,
-                    "Recovery environment not checked",
-                    Some("ReAgent.xml could not be read; the recovery environment was not checked."),
-                )
-                .await;
-            }
+        if let Some(issue) = self.scan_winre(&progress_tx).await {
+            issues.push(issue);
         }
 
         // 6. WMI
-        send_progress(
-            &progress_tx,
-            self.id(),
-            95,
-            "Checking that WMI answers...",
-            Some("Querying the WMI classes WinMedic itself relies on..."),
-        )
-        .await;
-        match self
-            .runner
-            .query_powershell(WMI_PROBE_SCRIPT, Duration::from_secs(30))
-            .await
-        {
-            Ok(out) => match wmi_failures(&out.stdout) {
-                Some(failures) if !failures.is_empty() => issues.push(
-                    Issue::new(
-                        "sys_wmi_broken",
-                        self.id(),
-                        "WMI does not answer",
-                        "System Integrity",
-                        Severity::Critical,
-                        RiskScore::Medium,
-                        "Windows Management Instrumentation fails basic queries. System information, device and driver tools, many installers and several of WinMedic's own checks depend on it. If the Tweaks & Policies check reports the WMI service disabled, repair that first.",
-                        failures.join("\n"),
-                        "Salvage the WMI repository (winmgmt /salvagerepository)",
-                        vec!["winmgmt /salvagerepository".to_string()],
-                    )
-                    .with_benefit(RepairBenefit::WindowsParts),
-                ),
-                Some(_) => {
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        98,
-                        "WMI answers",
-                        Some("Every probed WMI class answered."),
-                    )
-                    .await;
-                }
-                None => {
-                    self.not_checked.push(WMI_NOT_CHECKED);
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        98,
-                        "WMI not checked",
-                        Some("The WMI probe returned no class verdict."),
-                    )
-                    .await;
-                }
-            },
-            Err(err) => {
-                self.not_checked.push(WMI_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    98,
-                    "WMI not checked",
-                    Some(&format!("The WMI probe failed: {err}")),
-                )
-                .await;
-            }
+        if let Some(issue) = self.scan_wmi(&progress_tx).await {
+            issues.push(issue);
         }
 
-        send_progress(
-            &progress_tx,
-            self.id(),
-            99,
-            "Checking the app packages...",
-            Some("Get-AppxPackage: Start, Settings, the Store and every other app"),
-        )
-        .await;
-        match self.app_packages().await {
-            Ok(packages) => {
-                let offline = offline_packages(&packages);
-                if !offline.is_empty() {
-                    issues.push(self.offline_packages_issue(&offline));
-                }
-                let broken = broken_packages(packages);
-                if !broken.is_empty() {
-                    issues.push(self.broken_packages_issue(&broken));
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(APP_PACKAGES_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    99,
-                    "App packages not checked",
-                    Some(&err),
-                )
-                .await;
-            }
-        }
+        // 7. App packages
+        issues.extend(self.scan_app_packages(&progress_tx).await);
 
         send_progress(
             &progress_tx,
@@ -1059,7 +1151,7 @@ impl DiagnosticModule for SystemIntegrityModule {
                 }
             }
             "sys_sfc_corrupt" => {
-                let before = std::fs::metadata(&self.cbs_log).map_or(0, |m| m.len());
+                let before = self.cbs_log_len();
                 let out = self
                     .runner
                     .run_streaming("sfc.exe", &["/scannow"], log_tx, SERVICING_TIMEOUT)

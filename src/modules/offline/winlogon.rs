@@ -38,9 +38,32 @@ pub fn is_valid_winlogon_userinit(userinit_value: &str) -> bool {
     shared_is_valid_winlogon_userinit(userinit_value, WinlogonTarget::Offline)
 }
 
-/// Build the repairable `offline_winlogon_shell` finding (`RiskScore::High`,
-/// unticked, [`RepairPhase::PoliciesAndServices`]).
-pub fn offline_winlogon_shell_issue(
+struct WinlogonIssueSpec {
+    id: &'static str,
+    value_name: &'static str,
+    default_value: &'static str,
+    title: &'static str,
+    description: &'static str,
+}
+
+const SHELL_ISSUE_SPEC: WinlogonIssueSpec = WinlogonIssueSpec {
+    id: OFFLINE_WINLOGON_SHELL_ID,
+    value_name: "Shell",
+    default_value: DEFAULT_WINLOGON_SHELL,
+    title: "Offline Winlogon Shell is corrupted or modified (desktop may not load)",
+    description: "Winlogon\\Shell in the offline SOFTWARE hive is empty or does not point to explorer.exe. Windows may boot to a black screen or launch an unintended executable instead of the desktop.",
+};
+
+const USERINIT_ISSUE_SPEC: WinlogonIssueSpec = WinlogonIssueSpec {
+    id: OFFLINE_WINLOGON_USERINIT_ID,
+    value_name: "Userinit",
+    default_value: DEFAULT_WINLOGON_USERINIT,
+    title: "Offline Winlogon Userinit is missing userinit.exe (sign-in loop risk)",
+    description: "Winlogon\\Userinit in the offline SOFTWARE hive is empty or does not include userinit.exe. Without userinit.exe, Windows immediately signs the user back out right after entering the password.",
+};
+
+fn build_offline_winlogon_issue(
+    spec: &WinlogonIssueSpec,
     module_id: &str,
     target: &OfflineTarget,
     raw_value: &str,
@@ -57,23 +80,29 @@ pub fn offline_winlogon_shell_issue(
         );
     }
     steps.push(format!(
-        r"Set {WINLOGON_SUBKEY}\Shell (REG_SZ) to '{DEFAULT_WINLOGON_SHELL}'"
+        r"Set {WINLOGON_SUBKEY}\{} (REG_SZ) to '{}'",
+        spec.value_name, spec.default_value
     ));
-    steps.push(
-        "Read Winlogon\\Shell back to verify, then unload the offline SOFTWARE hive".to_string(),
-    );
+    steps.push(format!(
+        "Read Winlogon\\{} back to verify, then unload the offline SOFTWARE hive",
+        spec.value_name
+    ));
 
     let mut issue = Issue::new(
-        OFFLINE_WINLOGON_SHELL_ID,
+        spec.id,
         module_id,
-        "Offline Winlogon Shell is corrupted or modified (desktop may not load)",
+        spec.title,
         "Offline Shell",
         Severity::Critical,
         RiskScore::High,
-        "Winlogon\\Shell in the offline SOFTWARE hive is empty or does not point to explorer.exe. Windows may boot to a black screen or launch an unintended executable instead of the desktop.",
-        format!(r"HKLM\SOFTWARE\{WINLOGON_SUBKEY}\Shell = '{raw_value}'"),
+        spec.description,
         format!(
-            "Back up and restore Winlogon\\Shell to '{DEFAULT_WINLOGON_SHELL}' in the offline SOFTWARE hive"
+            r"HKLM\SOFTWARE\{WINLOGON_SUBKEY}\{} = '{raw_value}'",
+            spec.value_name
+        ),
+        format!(
+            "Back up and restore Winlogon\\{} to '{}' in the offline SOFTWARE hive",
+            spec.value_name, spec.default_value
         ),
         steps,
     )
@@ -81,6 +110,23 @@ pub fn offline_winlogon_shell_issue(
     .with_repair_phase(RepairPhase::PoliciesAndServices);
     issue.is_selected = false;
     issue
+}
+
+/// Build the repairable `offline_winlogon_shell` finding (`RiskScore::High`,
+/// unticked, [`RepairPhase::PoliciesAndServices`]).
+pub fn offline_winlogon_shell_issue(
+    module_id: &str,
+    target: &OfflineTarget,
+    raw_value: &str,
+    auto_backup_registry: bool,
+) -> Issue {
+    build_offline_winlogon_issue(
+        &SHELL_ISSUE_SPEC,
+        module_id,
+        target,
+        raw_value,
+        auto_backup_registry,
+    )
 }
 
 /// Build the repairable `offline_winlogon_userinit` finding (`RiskScore::High`,
@@ -91,44 +137,20 @@ pub fn offline_winlogon_userinit_issue(
     raw_value: &str,
     auto_backup_registry: bool,
 ) -> Issue {
-    let mut steps = vec![format!(
-        "Mount offline SOFTWARE hive ({}) under a temporary HKLM key",
-        target.software_hive().display()
-    )];
-    if auto_backup_registry {
-        steps.push(
-            "Export the existing offline Winlogon key to a manual-restore .reg backup file in WinMedic backups"
-                .to_string(),
-        );
-    }
-    steps.push(format!(
-        r"Set {WINLOGON_SUBKEY}\Userinit (REG_SZ) to '{DEFAULT_WINLOGON_USERINIT}'"
-    ));
-    steps.push(
-        "Read Winlogon\\Userinit back to verify, then unload the offline SOFTWARE hive".to_string(),
-    );
-
-    let mut issue = Issue::new(
-        OFFLINE_WINLOGON_USERINIT_ID,
+    build_offline_winlogon_issue(
+        &USERINIT_ISSUE_SPEC,
         module_id,
-        "Offline Winlogon Userinit is missing userinit.exe (sign-in loop risk)",
-        "Offline Shell",
-        Severity::Critical,
-        RiskScore::High,
-        "Winlogon\\Userinit in the offline SOFTWARE hive is empty or does not include userinit.exe. Without userinit.exe, Windows immediately signs the user back out right after entering the password.",
-        format!(r"HKLM\SOFTWARE\{WINLOGON_SUBKEY}\Userinit = '{raw_value}'"),
-        format!(
-            "Back up and restore Winlogon\\Userinit to '{DEFAULT_WINLOGON_USERINIT}' in the offline SOFTWARE hive"
-        ),
-        steps,
+        target,
+        raw_value,
+        auto_backup_registry,
     )
-    .with_benefit(RepairBenefit::WindowsParts)
-    .with_repair_phase(RepairPhase::PoliciesAndServices);
-    issue.is_selected = false;
-    issue
 }
 
 impl OfflineModule {
+    fn is_cancelled(&self, cancel: &CancellationToken) -> bool {
+        cancel.is_cancelled() || self.cancel.is_cancelled()
+    }
+
     pub(super) async fn fix_offline_winlogon(
         &self,
         value_name: &str,
@@ -159,7 +181,7 @@ impl OfflineModule {
         is_valid: fn(&str) -> bool,
         cancel: &CancellationToken,
     ) -> Option<Result<String, String>> {
-        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+        if self.is_cancelled(cancel) {
             return None;
         }
 
@@ -219,6 +241,80 @@ impl OfflineModule {
         }
     }
 
+    /// Export the mounted offline Winlogon key to a standalone `.reg` file in
+    /// WinMedic's admin-only backup directory WITHOUT registering an HKLM
+    /// one-click rollback anchor: `mount_key` (`HKLM\WinMedicOffline_*`) is
+    /// ephemeral and cannot be imported via Settings -> Undo changes once the
+    /// hive is unloaded.
+    async fn export_winlogon_backup(
+        &self,
+        winlogon_key: &str,
+        mount_key: &str,
+        value_name: &str,
+    ) -> Result<String, String> {
+        let stem = format!(
+            "offline_winlogon_{}_{}",
+            Local::now().format("%Y%m%d_%H%M%S"),
+            value_name.to_ascii_lowercase()
+        );
+        let (_folder, backup_path) = RegBackupManager::with_dir(self.backup_dir.clone())
+            .reserve_file_path(&stem, "reg")
+            .map_err(|e| {
+                format!(
+                    "Aborted: the registry backup folder for offline Winlogon\\{value_name} could not be prepared ({e}). Nothing was changed."
+                )
+            })?;
+        let backup_arg = strip_verbatim_prefix(&backup_path.to_string_lossy());
+        let export_out = match self
+            .runner
+            .run(
+                "reg.exe",
+                &["export", winlogon_key, &backup_arg, "/y"],
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(format!(
+                    "Aborted: the registry backup of offline Winlogon\\{value_name} failed ({e}). Nothing was changed."
+                ));
+            }
+        };
+        if !export_out.success {
+            let _ = std::fs::remove_file(&backup_path);
+            let detail = [export_out.stderr.trim(), export_out.stdout.trim()].join(" ");
+            return Err(format!(
+                "Aborted: the registry backup of offline Winlogon\\{value_name} failed (exit code {:?}): {}. Nothing was changed.",
+                export_out.exit_code,
+                detail.trim()
+            ));
+        }
+        let written_len = std::fs::metadata(&backup_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if written_len == 0 {
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(format!(
+                "Aborted: reg export of offline Winlogon\\{value_name} produced no backup file at {}. Nothing was changed.",
+                backup_path.display()
+            ));
+        }
+        let hive_display = self.target.software_hive().display().to_string();
+        let ramdisk_note = if is_winre_ramdisk_path(&backup_path) {
+            " Note: X:\\ is WinRE's volatile RAM disk — copy this backup to a persistent drive before rebooting."
+        } else {
+            ""
+        };
+        Ok(format!(
+            " A manual-restore backup was saved to {} (exported while '{}' was mounted at '{}'; cannot be one-click rolled back on the host — by hand: run `reg load \"{mount_key}\" \"{hive_display}\"`, `reg import \"{backup_arg}\"`, then `reg unload \"{mount_key}\"`).{ramdisk_note}",
+            backup_path.display(),
+            hive_display,
+            mount_key,
+        ))
+    }
+
     async fn repair_mounted_winlogon_value(
         &self,
         mount_key: &str,
@@ -232,7 +328,7 @@ impl OfflineModule {
             Ok(val) => val,
             Err(err) => return Some(Err(err)),
         };
-        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+        if self.is_cancelled(cancel) {
             return None;
         }
         if let Some(ref val) = current
@@ -244,81 +340,19 @@ impl OfflineModule {
             )));
         }
 
-        // Export the mounted offline Winlogon key to a standalone `.reg` file in
-        // WinMedic's admin-only backup directory WITHOUT registering an HKLM
-        // one-click rollback anchor: `mount_key` (`HKLM\WinMedicOffline_*`) is
-        // ephemeral and cannot be imported via Settings -> Undo changes once the
-        // hive is unloaded.
         let backup_note = if current.is_some() && self.auto_backup_registry {
-            let stem = format!(
-                "offline_winlogon_{}_{}",
-                Local::now().format("%Y%m%d_%H%M%S"),
-                value_name.to_ascii_lowercase()
-            );
-            let (_folder, backup_path) = match RegBackupManager::with_dir(self.backup_dir.clone())
-                .reserve_file_path(&stem, "reg")
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    return Some(Err(format!(
-                        "Aborted: the registry backup folder for offline Winlogon\\{value_name} could not be prepared ({e}). Nothing was changed."
-                    )));
-                }
-            };
-            let backup_arg = strip_verbatim_prefix(&backup_path.to_string_lossy());
-            let export_out = match self
-                .runner
-                .run(
-                    "reg.exe",
-                    &["export", &winlogon_key, &backup_arg, "/y"],
-                    Duration::from_secs(15),
-                )
+            match self
+                .export_winlogon_backup(&winlogon_key, mount_key, value_name)
                 .await
             {
-                Ok(out) => out,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&backup_path);
-                    return Some(Err(format!(
-                        "Aborted: the registry backup of offline Winlogon\\{value_name} failed ({e}). Nothing was changed."
-                    )));
-                }
-            };
-            if !export_out.success {
-                let _ = std::fs::remove_file(&backup_path);
-                let detail = [export_out.stderr.trim(), export_out.stdout.trim()].join(" ");
-                return Some(Err(format!(
-                    "Aborted: the registry backup of offline Winlogon\\{value_name} failed (exit code {:?}): {}. Nothing was changed.",
-                    export_out.exit_code,
-                    detail.trim()
-                )));
+                Ok(note) => note,
+                Err(err) => return Some(Err(err)),
             }
-            let written_len = std::fs::metadata(&backup_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if written_len == 0 {
-                let _ = std::fs::remove_file(&backup_path);
-                return Some(Err(format!(
-                    "Aborted: reg export of offline Winlogon\\{value_name} produced no backup file at {}. Nothing was changed.",
-                    backup_path.display()
-                )));
-            }
-            let hive_display = self.target.software_hive().display().to_string();
-            let ramdisk_note = if is_winre_ramdisk_path(&backup_path) {
-                " Note: X:\\ is WinRE's volatile RAM disk — copy this backup to a persistent drive before rebooting."
-            } else {
-                ""
-            };
-            format!(
-                " A manual-restore backup was saved to {} (exported while '{}' was mounted at '{}'; cannot be one-click rolled back on the host — by hand: run `reg load \"{mount_key}\" \"{hive_display}\"`, `reg import \"{backup_arg}\"`, then `reg unload \"{mount_key}\"`).{ramdisk_note}",
-                backup_path.display(),
-                hive_display,
-                mount_key,
-            )
         } else {
             String::new()
         };
 
-        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+        if self.is_cancelled(cancel) {
             return None;
         }
 
@@ -353,7 +387,7 @@ impl OfflineModule {
             )));
         }
 
-        if cancel.is_cancelled() || self.cancel.is_cancelled() {
+        if self.is_cancelled(cancel) {
             return None;
         }
 
