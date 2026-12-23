@@ -7,7 +7,7 @@
 
 use crate::app::scan_state::ScanState;
 pub use crate::cli::output::{CliOutcome, OutputOptions as SafetyOutputOptions};
-use crate::cli::output::{redact_str, redact_via_json, render_json};
+use crate::cli::output::{redact_via_json, render_json, render_report_outcome};
 pub use crate::cli::{MAX_ISSUE_ID_LEN, validate_issue_id};
 use crate::config::{AppConfig, ArchivedFinding};
 use crate::engine::exit_code;
@@ -173,28 +173,19 @@ pub async fn run_backups_with(opts: SafetyOutputOptions, env: &SafetyCliEnv) -> 
         Err(err) => (Vec::new(), Some(err), exit_code::INTERNAL_ERROR),
     };
 
-    let (restore_points_queried, restore_points, restore_points_error) =
+    let (restore_points_queried, restore_points_result) =
         if let Some(ref query_fn) = env.list_restore_points {
-            match query_fn().await {
-                Ok(points) => (
-                    true,
-                    points.iter().map(RestorePointEntry::from).collect(),
-                    None,
-                ),
-                Err(err) => (true, Vec::new(), Some(err)),
-            }
+            (true, Some(query_fn().await))
         } else if env.restore_points.is_live() {
-            match query_restore_points_with(&*env.runner).await {
-                Ok(points) => (
-                    true,
-                    points.iter().map(RestorePointEntry::from).collect(),
-                    None,
-                ),
-                Err(err) => (true, Vec::new(), Some(err)),
-            }
+            (true, Some(query_restore_points_with(&*env.runner).await))
         } else {
-            (false, Vec::new(), None)
+            (false, None)
         };
+    let (restore_points, restore_points_error) = match restore_points_result {
+        Some(Ok(points)) => (points.iter().map(RestorePointEntry::from).collect(), None),
+        Some(Err(err)) => (Vec::new(), Some(err)),
+        None => (Vec::new(), None),
+    };
 
     let report = BackupListReport {
         status: if code == exit_code::OK {
@@ -232,6 +223,87 @@ pub async fn run_backups_with(opts: SafetyOutputOptions, env: &SafetyCliEnv) -> 
     }
 }
 
+impl RollbackReport {
+    fn empty(
+        status: &str,
+        exit_code: u8,
+        dry_run: bool,
+        backup_id: String,
+        message: String,
+    ) -> Self {
+        Self {
+            status: status.to_string(),
+            exit_code,
+            dry_run,
+            backup_id,
+            would_import: false,
+            imported: false,
+            timestamp: None,
+            description: None,
+            key_path: None,
+            file_path: None,
+            expected_sha256: None,
+            actual_sha256: None,
+            integrity_status: None,
+            error_code: None,
+            message: Some(message),
+        }
+    }
+
+    fn with_inspection(mut self, inspection: BackupInspection) -> Self {
+        self.backup_id = inspection.id;
+        self.timestamp = Some(inspection.timestamp);
+        self.description = Some(inspection.description);
+        self.key_path = Some(inspection.key_path);
+        self.file_path = Some(inspection.file_path);
+        self.expected_sha256 = Some(inspection.expected_sha256);
+        self.actual_sha256 = inspection.actual_sha256;
+        self.integrity_status = Some(inspection.integrity_status);
+        self
+    }
+
+    fn verified(inspection: BackupInspection, dry_run: bool, message: String) -> Self {
+        let mut report = Self::empty("ok", exit_code::OK, dry_run, String::new(), message)
+            .with_inspection(inspection);
+        report.would_import = true;
+        report.imported = !dry_run;
+        report.integrity_status = Some(BackupIntegrityStatus::Verified);
+        report
+    }
+
+    fn lookup_error(
+        backup_id: &str,
+        dry_run: bool,
+        exit_code: u8,
+        integrity_status: Option<BackupIntegrityStatus>,
+        error_code: &str,
+        message: String,
+    ) -> Self {
+        let mut report = Self::empty("error", exit_code, dry_run, backup_id.to_string(), message);
+        report.integrity_status = integrity_status;
+        report.error_code = Some(error_code.to_string());
+        report
+    }
+
+    fn inspection_error(
+        inspection: BackupInspection,
+        dry_run: bool,
+        error_code: &str,
+        message: String,
+    ) -> Self {
+        let mut report = Self::empty(
+            "error",
+            exit_code::FIX_FAILED,
+            dry_run,
+            String::new(),
+            message,
+        )
+        .with_inspection(inspection);
+        report.error_code = Some(error_code.to_string());
+        report
+    }
+}
+
 /// Preview (`dry_run = true`) or execute a verified HKLM-anchored `.reg`
 /// rollback using the real machine environment.
 pub async fn run_rollback(backup_id: &str, dry_run: bool, opts: SafetyOutputOptions) -> CliOutcome {
@@ -253,26 +325,13 @@ pub async fn run_rollback_with(
 ) -> CliOutcome {
     if dry_run {
         let report = match env.backup_manager.verify_backup(backup_id) {
-            Ok(inspection) => RollbackReport {
-                status: "ok".to_string(),
-                exit_code: exit_code::OK,
-                dry_run: true,
-                backup_id: inspection.id,
-                would_import: true,
-                imported: false,
-                timestamp: Some(inspection.timestamp),
-                description: Some(inspection.description),
-                key_path: Some(inspection.key_path.clone()),
-                file_path: Some(inspection.file_path),
-                expected_sha256: Some(inspection.expected_sha256),
-                actual_sha256: inspection.actual_sha256,
-                integrity_status: Some(BackupIntegrityStatus::Verified),
-                error_code: None,
-                message: Some(format!(
+            Ok(inspection) => {
+                let msg = format!(
                     "Dry run: backup verified and ready to import for {}.",
                     inspection.key_path
-                )),
-            },
+                );
+                RollbackReport::verified(inspection, true, msg)
+            }
             Err(err) => rollback_error_report(backup_id, true, err).0,
         };
         return finish_rollback(report, opts, &env.identity);
@@ -291,23 +350,7 @@ pub async fn run_rollback_with(
                 "SUCCESS",
                 &outcome.message,
             );
-            RollbackReport {
-                status: "ok".to_string(),
-                exit_code: exit_code::OK,
-                dry_run: false,
-                backup_id: outcome.inspection.id,
-                would_import: true,
-                imported: true,
-                timestamp: Some(outcome.inspection.timestamp),
-                description: Some(outcome.inspection.description),
-                key_path: Some(outcome.inspection.key_path),
-                file_path: Some(outcome.inspection.file_path),
-                expected_sha256: Some(outcome.inspection.expected_sha256),
-                actual_sha256: outcome.inspection.actual_sha256,
-                integrity_status: Some(BackupIntegrityStatus::Verified),
-                error_code: None,
-                message: Some(outcome.message),
-            }
+            RollbackReport::verified(outcome.inspection, false, outcome.message)
         }
         Err(err) => {
             let (report, should_log) = rollback_error_report(backup_id, false, err);
@@ -337,23 +380,14 @@ fn rollback_error_report(
 ) -> (RollbackReport, bool) {
     match err {
         RestoreError::Lookup(BackupLookupError::InvalidId(reason)) => (
-            RollbackReport {
-                status: "error".to_string(),
-                exit_code: exit_code::USAGE,
+            RollbackReport::lookup_error(
+                backup_id,
                 dry_run,
-                backup_id: backup_id.to_string(),
-                would_import: false,
-                imported: false,
-                timestamp: None,
-                description: None,
-                key_path: None,
-                file_path: None,
-                expected_sha256: None,
-                actual_sha256: None,
-                integrity_status: None,
-                error_code: Some("invalid_backup_id".to_string()),
-                message: Some(reason),
-            },
+                exit_code::USAGE,
+                None,
+                "invalid_backup_id",
+                reason,
+            ),
             false,
         ),
         RestoreError::Lookup(BackupLookupError::NotFound { stray_file_present }) => {
@@ -371,51 +405,26 @@ fn rollback_error_report(
                 )
             };
             (
-                RollbackReport {
-                    status: "error".to_string(),
-                    exit_code: code,
-                    dry_run,
-                    backup_id: backup_id.to_string(),
-                    would_import: false,
-                    imported: false,
-                    timestamp: None,
-                    description: None,
-                    key_path: None,
-                    file_path: None,
-                    expected_sha256: None,
-                    actual_sha256: None,
-                    integrity_status: None,
-                    error_code: Some(error_code.to_string()),
-                    message: Some(msg),
-                },
+                RollbackReport::lookup_error(backup_id, dry_run, code, None, error_code, msg),
                 true,
             )
         }
         RestoreError::Lookup(BackupLookupError::AnchorsUnreadable(detail)) => (
-            RollbackReport {
-                status: "error".to_string(),
-                exit_code: exit_code::INTERNAL_ERROR,
+            RollbackReport::lookup_error(
+                backup_id,
                 dry_run,
-                backup_id: backup_id.to_string(),
-                would_import: false,
-                imported: false,
-                timestamp: None,
-                description: None,
-                key_path: None,
-                file_path: None,
-                expected_sha256: None,
-                actual_sha256: None,
-                integrity_status: Some(BackupIntegrityStatus::Unreadable),
-                error_code: Some("anchors_unreadable".to_string()),
-                message: Some(detail),
-            },
+                exit_code::INTERNAL_ERROR,
+                Some(BackupIntegrityStatus::Unreadable),
+                "anchors_unreadable",
+                detail,
+            ),
             true,
         ),
         RestoreError::Verification {
             inspection,
             failure,
         } => {
-            let inspection = *inspection;
+            let mut inspection = *inspection;
             let error_code = match failure {
                 BackupVerificationFailure::UntrustedAnchor => "untrusted_anchor",
                 BackupVerificationFailure::Sha256Mismatch => "integrity_mismatch",
@@ -425,53 +434,63 @@ fn rollback_error_report(
             };
             let msg = inspection
                 .error
+                .take()
                 .unwrap_or_else(|| format!("Backup '{backup_id}' failed verification."));
             (
-                RollbackReport {
-                    status: "error".to_string(),
-                    exit_code: exit_code::FIX_FAILED,
-                    dry_run,
-                    backup_id: inspection.id,
-                    would_import: false,
-                    imported: false,
-                    timestamp: Some(inspection.timestamp),
-                    description: Some(inspection.description),
-                    key_path: Some(inspection.key_path),
-                    file_path: Some(inspection.file_path),
-                    expected_sha256: Some(inspection.expected_sha256),
-                    actual_sha256: inspection.actual_sha256,
-                    integrity_status: Some(inspection.integrity_status),
-                    error_code: Some(error_code.to_string()),
-                    message: Some(msg),
-                },
+                RollbackReport::inspection_error(inspection, dry_run, error_code, msg),
                 true,
             )
         }
         RestoreError::ImportFailed {
             inspection,
             message,
-        } => {
-            let inspection = *inspection;
-            (
-                RollbackReport {
-                    status: "error".to_string(),
-                    exit_code: exit_code::FIX_FAILED,
-                    dry_run,
-                    backup_id: inspection.id,
-                    would_import: false,
-                    imported: false,
-                    timestamp: Some(inspection.timestamp),
-                    description: Some(inspection.description),
-                    key_path: Some(inspection.key_path),
-                    file_path: Some(inspection.file_path),
-                    expected_sha256: Some(inspection.expected_sha256),
-                    actual_sha256: inspection.actual_sha256,
-                    integrity_status: Some(inspection.integrity_status),
-                    error_code: Some("import_failed".to_string()),
-                    message: Some(message),
-                },
-                true,
-            )
+        } => (
+            RollbackReport::inspection_error(*inspection, dry_run, "import_failed", message),
+            true,
+        ),
+    }
+}
+
+impl ArchiveReport {
+    fn ok(
+        action: ArchiveAction,
+        issue_id: &str,
+        changed: bool,
+        archived_count: usize,
+        entry: Option<ArchivedFinding>,
+        message: String,
+    ) -> Self {
+        Self {
+            status: "ok".to_string(),
+            exit_code: exit_code::OK,
+            action,
+            issue_id: issue_id.to_string(),
+            changed,
+            archived_count,
+            entry,
+            error_code: None,
+            message: Some(message),
+        }
+    }
+
+    fn err(
+        action: ArchiveAction,
+        issue_id: &str,
+        exit_code: u8,
+        archived_count: usize,
+        error_code: &str,
+        message: String,
+    ) -> Self {
+        Self {
+            status: "error".to_string(),
+            exit_code,
+            action,
+            issue_id: issue_id.to_string(),
+            changed: false,
+            archived_count,
+            entry: None,
+            error_code: Some(error_code.to_string()),
+            message: Some(message),
         }
     }
 }
@@ -488,96 +507,7 @@ pub fn run_archive_with(
     opts: SafetyOutputOptions,
     env: &SafetyCliEnv,
 ) -> CliOutcome {
-    if let Err(err) = validate_issue_id(issue_id) {
-        let report = ArchiveReport {
-            status: "error".to_string(),
-            exit_code: exit_code::USAGE,
-            action: ArchiveAction::Archive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: 0,
-            entry: None,
-            error_code: Some("invalid_issue_id".to_string()),
-            message: Some(err.to_string()),
-        };
-        return finish_archive(report, opts, &env.identity);
-    }
-
-    let (mut config, status) = AppConfig::read_from(&env.config_path);
-    if status.is_corrupt() {
-        let msg = status
-            .warning()
-            .unwrap_or_else(|| "Configuration file could not be read.".to_string());
-        let report = ArchiveReport {
-            status: "error".to_string(),
-            exit_code: exit_code::INTERNAL_ERROR,
-            action: ArchiveAction::Archive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: 0,
-            entry: None,
-            error_code: Some("config_corrupt".to_string()),
-            message: Some(msg),
-        };
-        return finish_archive(report, opts, &env.identity);
-    }
-
-    if let Some(existing) = config
-        .archived_findings
-        .iter()
-        .find(|entry| entry.id == issue_id)
-        .cloned()
-    {
-        let report = ArchiveReport {
-            status: "ok".to_string(),
-            exit_code: exit_code::OK,
-            action: ArchiveAction::Archive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: config.archived_findings.len(),
-            entry: Some(existing),
-            error_code: None,
-            message: Some(format!("Finding '{issue_id}' is already archived.")),
-        };
-        return finish_archive(report, opts, &env.identity);
-    }
-
-    let title = lookup_issue_title(env.scan_state_path.as_deref(), issue_id)
-        .unwrap_or_else(|| issue_id.to_string());
-    let entry = ArchivedFinding {
-        id: issue_id.to_string(),
-        title,
-        archived_at: Local::now().format("%Y-%m-%d").to_string(),
-    };
-    config.archived_findings.push(entry.clone());
-
-    if let Err(err) = config.save_to(&env.config_path) {
-        let report = ArchiveReport {
-            status: "error".to_string(),
-            exit_code: exit_code::INTERNAL_ERROR,
-            action: ArchiveAction::Archive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: config.archived_findings.len().saturating_sub(1),
-            entry: None,
-            error_code: Some("config_save_failed".to_string()),
-            message: Some(format!("Could not save config.json: {err}")),
-        };
-        return finish_archive(report, opts, &env.identity);
-    }
-
-    let report = ArchiveReport {
-        status: "ok".to_string(),
-        exit_code: exit_code::OK,
-        action: ArchiveAction::Archive,
-        issue_id: issue_id.to_string(),
-        changed: true,
-        archived_count: config.archived_findings.len(),
-        entry: Some(entry),
-        error_code: None,
-        message: Some(format!("Archived finding '{issue_id}'.")),
-    };
-    finish_archive(report, opts, &env.identity)
+    run_archive_action_with(ArchiveAction::Archive, issue_id, opts, env)
 }
 
 /// Remove `issue_id` from `archived_findings` inside the real `config.json`.
@@ -592,18 +522,24 @@ pub fn run_unarchive_with(
     opts: SafetyOutputOptions,
     env: &SafetyCliEnv,
 ) -> CliOutcome {
+    run_archive_action_with(ArchiveAction::Unarchive, issue_id, opts, env)
+}
+
+fn run_archive_action_with(
+    action: ArchiveAction,
+    issue_id: &str,
+    opts: SafetyOutputOptions,
+    env: &SafetyCliEnv,
+) -> CliOutcome {
     if let Err(err) = validate_issue_id(issue_id) {
-        let report = ArchiveReport {
-            status: "error".to_string(),
-            exit_code: exit_code::USAGE,
-            action: ArchiveAction::Unarchive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: 0,
-            entry: None,
-            error_code: Some("invalid_issue_id".to_string()),
-            message: Some(err.to_string()),
-        };
+        let report = ArchiveReport::err(
+            action,
+            issue_id,
+            exit_code::USAGE,
+            0,
+            "invalid_issue_id",
+            err.to_string(),
+        );
         return finish_archive(report, opts, &env.identity);
     }
 
@@ -612,68 +548,84 @@ pub fn run_unarchive_with(
         let msg = status
             .warning()
             .unwrap_or_else(|| "Configuration file could not be read.".to_string());
-        let report = ArchiveReport {
-            status: "error".to_string(),
-            exit_code: exit_code::INTERNAL_ERROR,
-            action: ArchiveAction::Unarchive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: 0,
-            entry: None,
-            error_code: Some("config_corrupt".to_string()),
-            message: Some(msg),
-        };
+        let report = ArchiveReport::err(
+            action,
+            issue_id,
+            exit_code::INTERNAL_ERROR,
+            0,
+            "config_corrupt",
+            msg,
+        );
         return finish_archive(report, opts, &env.identity);
     }
 
-    let removed = config
+    let before_count = config.archived_findings.len();
+    let existing = config
         .archived_findings
         .iter()
         .find(|entry| entry.id == issue_id)
         .cloned();
-    let Some(removed_entry) = removed else {
-        let report = ArchiveReport {
-            status: "ok".to_string(),
-            exit_code: exit_code::OK,
-            action: ArchiveAction::Unarchive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: config.archived_findings.len(),
-            entry: None,
-            error_code: None,
-            message: Some(format!("Finding '{issue_id}' is not archived.")),
-        };
-        return finish_archive(report, opts, &env.identity);
+
+    let (entry, success_msg) = match (action, existing) {
+        (ArchiveAction::Archive, Some(existing)) => {
+            let report = ArchiveReport::ok(
+                action,
+                issue_id,
+                false,
+                before_count,
+                Some(existing),
+                format!("Finding '{issue_id}' is already archived."),
+            );
+            return finish_archive(report, opts, &env.identity);
+        }
+        (ArchiveAction::Unarchive, None) => {
+            let report = ArchiveReport::ok(
+                action,
+                issue_id,
+                false,
+                before_count,
+                None,
+                format!("Finding '{issue_id}' is not archived."),
+            );
+            return finish_archive(report, opts, &env.identity);
+        }
+        (ArchiveAction::Archive, None) => {
+            let title = lookup_issue_title(env.scan_state_path.as_deref(), issue_id)
+                .unwrap_or_else(|| issue_id.to_string());
+            let entry = ArchivedFinding {
+                id: issue_id.to_string(),
+                title,
+                archived_at: Local::now().format("%Y-%m-%d").to_string(),
+            };
+            config.archived_findings.push(entry.clone());
+            (entry, format!("Archived finding '{issue_id}'."))
+        }
+        (ArchiveAction::Unarchive, Some(removed_entry)) => {
+            config
+                .archived_findings
+                .retain(|entry| entry.id != issue_id);
+            (removed_entry, format!("Unarchived finding '{issue_id}'."))
+        }
     };
 
-    config
-        .archived_findings
-        .retain(|entry| entry.id != issue_id);
-    if let Err(err) = config.save_to(&env.config_path) {
-        let report = ArchiveReport {
-            status: "error".to_string(),
-            exit_code: exit_code::INTERNAL_ERROR,
-            action: ArchiveAction::Unarchive,
-            issue_id: issue_id.to_string(),
-            changed: false,
-            archived_count: config.archived_findings.len() + 1,
-            entry: None,
-            error_code: Some("config_save_failed".to_string()),
-            message: Some(format!("Could not save config.json: {err}")),
-        };
-        return finish_archive(report, opts, &env.identity);
-    }
-
-    let report = ArchiveReport {
-        status: "ok".to_string(),
-        exit_code: exit_code::OK,
-        action: ArchiveAction::Unarchive,
-        issue_id: issue_id.to_string(),
-        changed: true,
-        archived_count: config.archived_findings.len(),
-        entry: Some(removed_entry),
-        error_code: None,
-        message: Some(format!("Unarchived finding '{issue_id}'.")),
+    let report = if let Err(err) = config.save_to(&env.config_path) {
+        ArchiveReport::err(
+            action,
+            issue_id,
+            exit_code::INTERNAL_ERROR,
+            before_count,
+            "config_save_failed",
+            format!("Could not save config.json: {err}"),
+        )
+    } else {
+        ArchiveReport::ok(
+            action,
+            issue_id,
+            true,
+            config.archived_findings.len(),
+            Some(entry),
+            success_msg,
+        )
     };
     finish_archive(report, opts, &env.identity)
 }
@@ -746,17 +698,15 @@ fn finish_archive(
     opts: SafetyOutputOptions,
     identity: &Identity,
 ) -> CliOutcome {
-    if opts.json {
-        let json = render_json(&report, opts.redact, identity).unwrap_or_else(|_| "{}".to_string());
-        return CliOutcome::stdout(report.exit_code, json);
-    }
-    let msg = report.message.as_deref().unwrap_or_default();
-    let text = redact_str(msg, opts.redact, identity).into_owned();
-    if report.exit_code == exit_code::OK {
-        CliOutcome::stdout(report.exit_code, text)
-    } else {
-        CliOutcome::stderr(report.exit_code, text)
-    }
+    render_report_outcome(
+        report.exit_code,
+        &report,
+        opts,
+        identity,
+        report.exit_code != exit_code::OK,
+        |r| r.message.clone().unwrap_or_default(),
+    )
+    .unwrap_or_else(|_| CliOutcome::stdout(report.exit_code, "{}"))
 }
 
 fn format_backup_list_text(report: &BackupListReport) -> String {

@@ -52,38 +52,35 @@ impl std::error::Error for IssueIdError {}
 /// [`MAX_ISSUE_ID_LEN`], leading `-`, leading/trailing `.` or `..`,
 /// and any byte outside ASCII alphanumerics, `_`, `-`, and `.`.
 pub fn validate_issue_id(id: &str) -> Result<&str, IssueIdError> {
+    let invalid = |reason: String| IssueIdError::Invalid {
+        id: id.to_string(),
+        reason,
+    };
     if id.is_empty() || id.trim() != id {
-        return Err(IssueIdError::Invalid {
-            id: id.to_string(),
-            reason: "must not be empty or have leading/trailing whitespace".to_string(),
-        });
+        return Err(invalid(
+            "must not be empty or have leading/trailing whitespace".to_string(),
+        ));
     }
     if id.len() > MAX_ISSUE_ID_LEN {
-        return Err(IssueIdError::Invalid {
-            id: id.to_string(),
-            reason: format!("exceeds maximum length of {MAX_ISSUE_ID_LEN} characters"),
-        });
+        return Err(invalid(format!(
+            "exceeds maximum length of {MAX_ISSUE_ID_LEN} characters"
+        )));
     }
     if id.starts_with('-') {
-        return Err(IssueIdError::Invalid {
-            id: id.to_string(),
-            reason: "must not start with '-'".to_string(),
-        });
+        return Err(invalid("must not start with '-'".to_string()));
     }
     if id.starts_with('.') || id.ends_with('.') || id.contains("..") {
-        return Err(IssueIdError::Invalid {
-            id: id.to_string(),
-            reason: "must not contain leading/trailing dots or '..'".to_string(),
-        });
+        return Err(invalid(
+            "must not contain leading/trailing dots or '..'".to_string(),
+        ));
     }
     if !id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        return Err(IssueIdError::Invalid {
-            id: id.to_string(),
-            reason: "only ASCII letters, digits, '_', '-', and '.' are allowed".to_string(),
-        });
+        return Err(invalid(
+            "only ASCII letters, digits, '_', '-', and '.' are allowed".to_string(),
+        ));
     }
     Ok(id)
 }
@@ -666,29 +663,6 @@ impl CliCommand {
             || args.output.is_some()
             || args.output_ai.is_some();
 
-        let has_any_non_helper = agent_count > 0
-            || has_scan_flow
-            || args.uninstall
-            || args.purge
-            || args.dry_run
-            || args.json
-            || args.redact
-            || args.no_vss
-            || args.allow_high_risk
-            || args.verify
-            || args.last.is_some();
-
-        if args.helper {
-            if has_any_non_helper {
-                return Err("--helper cannot be combined with any other flags.".to_string());
-            }
-            return Ok(Self::Helper);
-        }
-
-        if args.purge && !args.uninstall {
-            return Err("--purge requires --uninstall.".to_string());
-        }
-
         let has_any_non_uninstall = agent_count > 0
             || has_scan_flow
             || args.dry_run
@@ -698,6 +672,17 @@ impl CliCommand {
             || args.allow_high_risk
             || args.verify
             || args.last.is_some();
+
+        if args.helper {
+            if has_any_non_uninstall || args.uninstall || args.purge {
+                return Err("--helper cannot be combined with any other flags.".to_string());
+            }
+            return Ok(Self::Helper);
+        }
+
+        if args.purge && !args.uninstall {
+            return Err("--purge requires --uninstall.".to_string());
+        }
 
         if args.uninstall {
             if has_any_non_uninstall {
@@ -736,43 +721,27 @@ impl CliCommand {
                     .to_string(),
             );
         }
+        if args.dry_run && agent_count > 0 && args.fix.is_empty() && args.rollback.is_none() {
+            return Err(
+                "--dry-run can only be used with scan/auto-fix/offline previews, --fix, or --rollback."
+                    .to_string(),
+            );
+        }
 
-        if args.status {
-            if args.dry_run {
-                return Err(dry_run_conflict_err());
-            }
-            return Ok(Self::Inspect {
-                command: InspectCommand::Status,
-                output,
-            });
+        if let Some(command) = if args.status {
+            Some(InspectCommand::Status)
+        } else if let Some(issue_id) = args.show {
+            Some(InspectCommand::Show { issue_id })
+        } else if args.list_modules {
+            Some(InspectCommand::ListModules)
+        } else if args.history {
+            Some(InspectCommand::History { last: args.last })
+        } else {
+            None
+        } {
+            return Ok(Self::Inspect { command, output });
         }
-        if let Some(issue_id) = args.show {
-            if args.dry_run {
-                return Err(dry_run_conflict_err());
-            }
-            return Ok(Self::Inspect {
-                command: InspectCommand::Show { issue_id },
-                output,
-            });
-        }
-        if args.list_modules {
-            if args.dry_run {
-                return Err(dry_run_conflict_err());
-            }
-            return Ok(Self::Inspect {
-                command: InspectCommand::ListModules,
-                output,
-            });
-        }
-        if args.history {
-            if args.dry_run {
-                return Err(dry_run_conflict_err());
-            }
-            return Ok(Self::Inspect {
-                command: InspectCommand::History { last: args.last },
-                output,
-            });
-        }
+
         if !args.fix.is_empty() {
             let mode = if args.dry_run {
                 TargetedFixMode::DryRun
@@ -789,41 +758,22 @@ impl CliCommand {
                 output,
             }));
         }
-        if args.backups {
-            if args.dry_run {
-                return Err(dry_run_conflict_err());
-            }
-            return Ok(Self::Safety {
-                command: SafetyCommand::Backups,
-                output,
-            });
-        }
-        if let Some(backup_id) = args.rollback {
-            return Ok(Self::Safety {
-                command: SafetyCommand::Rollback {
-                    backup_id,
-                    dry_run: args.dry_run,
-                },
-                output,
-            });
-        }
-        if let Some(issue_id) = args.archive {
-            if args.dry_run {
-                return Err(dry_run_conflict_err());
-            }
-            return Ok(Self::Safety {
-                command: SafetyCommand::Archive { issue_id },
-                output,
-            });
-        }
-        if let Some(issue_id) = args.unarchive {
-            if args.dry_run {
-                return Err(dry_run_conflict_err());
-            }
-            return Ok(Self::Safety {
-                command: SafetyCommand::Unarchive { issue_id },
-                output,
-            });
+
+        if let Some(command) = if args.backups {
+            Some(SafetyCommand::Backups)
+        } else if let Some(backup_id) = args.rollback {
+            Some(SafetyCommand::Rollback {
+                backup_id,
+                dry_run: args.dry_run,
+            })
+        } else if let Some(issue_id) = args.archive {
+            Some(SafetyCommand::Archive { issue_id })
+        } else if let Some(issue_id) = args.unarchive {
+            Some(SafetyCommand::Unarchive { issue_id })
+        } else {
+            None
+        } {
+            return Ok(Self::Safety { command, output });
         }
 
         // Neither helper, uninstall, nor an agent command was requested.
@@ -933,44 +883,6 @@ impl CliCommand {
             },
         }
     }
-}
-
-fn dry_run_conflict_err() -> String {
-    "--dry-run can only be used with scan/auto-fix/offline previews, --fix, or --rollback."
-        .to_string()
-}
-
-impl CliArgs {
-    /// Resolve these raw flags once into a typed [`CliCommand`].
-    pub fn resolve(self) -> Result<CliCommand, String> {
-        CliCommand::resolve(self)
-    }
-
-    /// Read-only inspection commands that do not mutate Windows or require elevation.
-    pub fn is_read_only_inspection(&self) -> bool {
-        CliCommand::resolve(self.clone()).is_ok_and(|cmd| cmd.is_read_only_inspection())
-    }
-
-    /// Anything that runs headless without opening the GUI window (excluding
-    /// `--uninstall`, which prints to console on its own path).
-    pub fn is_headless(&self) -> bool {
-        match CliCommand::resolve(self.clone()) {
-            Ok(cmd) => cmd.is_headless(),
-            // Defensive: invalid non-uninstall hand-built combinations still
-            // stay off the GUI path so they fail closed on the CLI path.
-            Err(_) => !self.uninstall && !self.purge,
-        }
-    }
-
-    /// Whether a repair pass (real or simulated) should run.
-    pub fn runs_repairs(&self) -> bool {
-        CliCommand::resolve(self.clone()).is_ok_and(|cmd| cmd.runs_repairs())
-    }
-}
-
-/// How this run was started, as a crash log says it.
-pub fn crash_mode(args: &CliArgs) -> &'static str {
-    CliCommand::resolve(args.clone()).map_or("--scan", |cmd| cmd.crash_mode())
 }
 
 #[cfg(test)]
