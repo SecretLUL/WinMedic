@@ -40,10 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
-/// Finding ID for Windows Search Index corruption / recurring indexing failures.
 pub const SEARCH_INDEX_CORRUPT_ID: &str = "search_index_corrupt";
-
-/// Service name for Windows Search.
 pub const WSEARCH_SERVICE: &str = "WSearch";
 
 /// Registry key storing the Windows Search setup/index completion flag.
@@ -71,10 +68,7 @@ pub const WSEARCH_EVENT_PROVIDER: &str = "Microsoft-Windows-Search";
 /// - `490`: Attempt to open database file failed
 pub const ESENT_CORRUPTION_EVENT_IDS: [u32; 4] = [454, 467, 474, 490];
 
-/// How far back Application log events are queried (14 days).
 pub const SEARCH_LOOKBACK_DAYS: u64 = 14;
-
-/// Maximum events read per Application log query.
 const SEARCH_EVENT_LIMIT: usize = 50;
 
 /// Minimum recurring `Windows Search Service` Level 1/2 errors within the
@@ -242,8 +236,6 @@ pub fn is_wsearch_service_error(event: &EventRecord) -> bool {
         && matches!(event.level, Some(1 | 2))
 }
 
-/// Filter `events` down to `ESENT` corruption events belonging to Windows
-/// Search (`Windows.edb` / `SearchIndexer`).
 pub fn filter_search_esent_events(events: &[EventRecord]) -> Vec<EventRecord> {
     events
         .iter()
@@ -252,7 +244,6 @@ pub fn filter_search_esent_events(events: &[EventRecord]) -> Vec<EventRecord> {
         .collect()
 }
 
-/// Filter `events` down to `Windows Search Service` Level 1/2 error events.
 pub fn filter_wsearch_error_events(events: &[EventRecord]) -> Vec<EventRecord> {
     events
         .iter()
@@ -363,8 +354,6 @@ pub fn search_index_finding(
     Some(issue)
 }
 
-/// Diagnostic module checking Windows Search Index (`Windows.edb`) health and
-/// offering an opt-in index rebuild.
 pub struct SearchIndexModule {
     config: ModuleConfig,
     runner: Arc<dyn CommandRunner>,
@@ -400,7 +389,6 @@ impl SearchIndexModule {
         }
     }
 
-    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = registry;
         self

@@ -114,11 +114,13 @@ pub fn parse_smbios_type4_threads(raw: &[u8]) -> Option<u64> {
 fn smbios_hardware_threads() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    // SAFETY: Passing a null buffer with size 0 queries the required byte length per Win32 docs.
     let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
     if needed < 8 {
         return None;
     }
     let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` is allocated with `needed` bytes and its length matches the size passed.
     let written =
         unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if written < 8 || written as usize > buf.len() {

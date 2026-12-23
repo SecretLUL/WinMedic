@@ -42,8 +42,8 @@ const ALL_RESTRICTED_APP_PACKAGES_SID: &str = "S-1-15-2-2";
 const CAPABILITY_SID_PREFIX: &str = "S-1-15-3-";
 
 /// Access bits checked to confirm `SYSTEM` / `Administrators` still retain
-/// effective modify/full permissions on a directory (`FILE_WRITE_DATA`,
-/// `FILE_APPEND_DATA`, `DELETE`, `GENERIC_ALL`, `GENERIC_WRITE`).
+/// effective modify/full permissions on a directory (`GENERIC_ALL`,
+/// `GENERIC_WRITE`, `DELETE`, `FILE_WRITE_DATA`).
 const ADMIN_ACCESS_CHECK_BITS: u32 = 0x1000_0000 | 0x4000_0000 | 0x0001_0000 | 0x0002;
 
 /// How long one `icacls.exe` call may take. Windows passes an inheritable
@@ -674,7 +674,6 @@ fn build_issue(target: &SystemDirTarget, finding: &SystemAclFinding) -> Issue {
     issue
 }
 
-/// Whether `issue_id` belongs to this submodule.
 pub(crate) fn handles_issue(issue_id: &str) -> bool {
     issue_id.starts_with(SYSTEM_ACL_ID_PREFIX)
 }
@@ -1320,7 +1319,6 @@ mod tests {
         assert!(msg.contains(r"C:\"), "{msg}");
         assert!(msg.contains("backup:"), "{msg}");
 
-        // Verify a backup SDDL file was written into backup_dir.
         let backups: Vec<_> = std::fs::read_dir(&backup_dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1330,7 +1328,6 @@ mod tests {
         let content = std::fs::read_to_string(backups[0].path()).unwrap();
         assert!(content.contains("SDDL=O:S-1-5-21-USER"));
 
-        // Verify every command ran icacls.exe without /T.
         let calls = runner.executed();
         assert!(!calls.is_empty());
         for call in &calls {

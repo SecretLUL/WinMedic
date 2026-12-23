@@ -75,7 +75,7 @@ pub fn parse_entra_joined(dsregcmd_status: &str) -> Option<bool> {
 /// Microsoft Defender's `instanceGuid` in Windows Security.
 const DEFENDER_GUID: &str = "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}";
 
-/// What [`DEFENDER_STATUS_SCRIPT`] printed.
+/// What `DEFENDER_STATUS_SCRIPT` printed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefenderStatus {
     /// Real-time protection on; `false` also when Defender does not answer.
@@ -189,7 +189,7 @@ fn looks_like_unprivileged_placeholder(item: &str) -> bool {
         && trimmed.to_ascii_lowercase().contains("administrator")
 }
 
-/// Parse the JSON emitted by [`DEFENDER_EXCLUSIONS_SCRIPT`].
+/// Parse the JSON emitted by `DEFENDER_EXCLUSIONS_SCRIPT`.
 pub fn parse_defender_exclusions_json(stdout: &str) -> Result<DefenderExclusions, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -264,25 +264,21 @@ pub fn is_broad_exclusion_path(raw: &str) -> bool {
         return false;
     }
 
-    // Strip a single trailing `\*` or trailing backslashes for root comparison.
     let without_wildcard = cleaned
         .strip_suffix(r"\*")
         .unwrap_or(&cleaned)
         .trim_end_matches('\\');
 
-    // Global wildcard exclusions (`*`, `*.*`, `*\`, `\*`, `?:`, `?:\`, `?:\*`).
     if matches!(without_wildcard, "" | "*" | "*.*" | "?" | "?:") {
         return true;
     }
 
     let bytes = without_wildcard.as_bytes();
-    // Whole drive root: `C:`, `D:`, etc. (originally `C:`, `C:\`, `C:\*`).
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return true;
     }
 
     let lower = without_wildcard.to_ascii_lowercase();
-    // Direct environment-variable roots.
     if matches!(
         lower.as_str(),
         "%systemdrive%" | "%systemroot%" | "%windir%" | "%programdata%" | "%allusersprofile%"
@@ -290,7 +286,6 @@ pub fn is_broad_exclusion_path(raw: &str) -> bool {
         return true;
     }
 
-    // `<Drive>:\Windows|Users|ProgramData` or `%SystemDrive%\Windows|Users|ProgramData`.
     let rest = if bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'

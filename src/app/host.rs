@@ -9,7 +9,7 @@
 //!   tests, and off-screen renders: zero OS side effects, zero subprocesses,
 //!   zero disk writes, zero network calls.
 //! - [`RealDesktopHost`] is constructed **only** by [`crate::gui::run_native`].
-//! - [`RecordingHost`] (under `#[cfg(test)]`) records calls in-process with
+//! - `RecordingHost` (under `#[cfg(test)]`) records calls in-process with
 //!   interior mutability and zero thread-local spies.
 
 use crate::app::ScanState;
@@ -555,11 +555,15 @@ fn write_win32_clipboard(text: &str) -> Result<(), String> {
             GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
         };
 
-        // CF_UNICODETEXT = 13
         const CF_UNICODETEXT: u32 = 13;
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = wide.len() * std::mem::size_of::<u16>();
 
+        // SAFETY: `hmem` is allocated with `GMEM_MOVEABLE` for `bytes`
+        // (`wide.len()` `u16`s including the NUL terminator), locked before
+        // `copy_nonoverlapping`, and unlocked before `SetClipboardData`. On
+        // `SetClipboardData` success Windows owns `hmem` (must not call
+        // `GlobalFree`); on failure we free `hmem` and close the clipboard.
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
                 return Err("Windows clipboard is currently busy.".to_string());

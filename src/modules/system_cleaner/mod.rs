@@ -980,7 +980,6 @@ impl DiagnosticModule for SystemCleanerModule {
 
         let threshold_bytes = self.cleanup_threshold_bytes();
 
-        // 1-7. File-system cache, log, dump, Recycle Bin, and extended temp targets
         for spec in CACHE_SCAN_TARGETS {
             if let Some(issue) = self
                 .scan_cache_target(spec, threshold_bytes, &progress_tx)
@@ -990,7 +989,6 @@ impl DiagnosticModule for SystemCleanerModule {
             }
         }
 
-        // 8. Superseded OEM Driver Store packages & expired Windows.old
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
         send_progress(
             &progress_tx,
@@ -1018,7 +1016,6 @@ impl DiagnosticModule for SystemCleanerModule {
             self.not_checked.push(note);
         }
 
-        // 9. WinSxS Component Store Deep Clean
         self.scan_winsxs_store(&mut issues, &progress_tx).await;
 
         send_progress(

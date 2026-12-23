@@ -38,7 +38,7 @@ fn is_apipa(address: &str) -> bool {
     address.starts_with("169.254.")
 }
 
-/// The IPv4 setup of the adapters [`ADAPTERS_SCRIPT`] printed that are up.
+/// The IPv4 setup of the adapters `ADAPTERS_SCRIPT` printed that are up.
 pub fn parse_adapters(output: &str) -> Vec<AdapterIpv4> {
     connected_ipv4(&parse_physical_adapters(output))
 }
@@ -113,7 +113,7 @@ where
     adapters.into_iter().find(|a| slug(&a.name) == token)
 }
 
-/// One line of [`ADAPTERS_SCRIPT`]'s output.
+/// One line of `ADAPTERS_SCRIPT`'s output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalAdapter {
     pub guid: String,
@@ -151,7 +151,7 @@ impl PhysicalAdapter {
     }
 }
 
-/// The adapters [`ADAPTERS_SCRIPT`] printed. The name comes last, so one
+/// The adapters `ADAPTERS_SCRIPT` printed. The name comes last, so one
 /// with a `|` in it still parses.
 pub fn parse_physical_adapters(output: &str) -> Vec<PhysicalAdapter> {
     output

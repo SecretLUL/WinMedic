@@ -126,15 +126,11 @@ pub struct PageFileModule {
     runner: Arc<dyn CommandRunner>,
     registry: Arc<dyn RegistryStore>,
     ram: RamSource,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
-// What the window says after a scan that could not tell whether this PC
-// has a page file (#338). Until then it was a line of the scan log only.
 const PAGE_FILE_NOT_CHECKED: &str =
     "Whether this PC has a page file was not checked: Windows holds no setting for it.";
-// These three left no step at all: the probe's answer was taken as empty.
 const USAGE_NOT_CHECKED: &str =
     "The page files in use were not checked: Windows did not report them.";
 const LIMITS_NOT_CHECKED: &str =
@@ -166,7 +162,6 @@ impl PageFileModule {
         }
     }
 
-    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = registry;
         self
@@ -286,13 +281,6 @@ impl PageFileModule {
         (ram_mb / 8).max(MIN_RECOMMENDED_PAGE_FILE_MB)
     }
 
-    /// Run one probe and return its stdout.
-    ///
-    /// A query that *ran* and matched no instances is not an error — that is
-    /// exactly how "this machine has no manually sized page file" looks. Only a
-    /// query that failed (`!out.success`) or could not be executed at all is
-    /// reported as an error, so the caller can tell the two apart instead of
-    /// reading partial/failed output as "nothing found".
     /// [`Self::probe`], or nothing and `note` for the window when it failed.
     async fn probe_or_note(&self, script: &str, note: &str) -> String {
         match self.probe(script).await {
@@ -304,6 +292,13 @@ impl PageFileModule {
         }
     }
 
+    /// Run one probe and return its stdout.
+    ///
+    /// A query that *ran* and matched no instances is not an error — that is
+    /// exactly how "this machine has no manually sized page file" looks. Only a
+    /// query that failed (`!out.success`) or could not be executed at all is
+    /// reported as an error, so the caller can tell the two apart instead of
+    /// reading partial/failed output as "nothing found".
     async fn probe(&self, script: &str) -> Result<String, String> {
         let out = self
             .runner
@@ -324,15 +319,10 @@ impl PageFileModule {
     /// "system managed". The drive letter is validated by the caller and still
     /// goes through [`ps_single_quoted`], because this runs elevated.
     async fn set_system_managed(&self, drive: char) -> Result<String, String> {
-        // Prints `WAS|name|initial|maximum` for each setting before it is
-        // changed and `NOW|...` for each one read again afterwards.
-        //
-        // The script printed nothing and success was the exit code alone.
-        // With no setting on that drive (the finding may come from a saved
-        // scan; under automatic management the class has no instance at all)
-        // the pipeline is empty and ends with 0: "handed back to Windows",
-        // with nothing changed. The message named neither the old sizes nor
-        // a way back, which the docs say it does.
+        // Emit `WAS|name|initial|maximum` before and `NOW|...` after: an empty
+        // CIM pipeline (e.g. already system-managed, which has no
+        // Win32_PageFileSetting instance) still exits 0, so stdout markers are
+        // required to verify the change and report the old sizes for rollback.
         let script = format!(
             "$drive = {}; $which = {{ $_.Name -like $drive }}; Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction Stop | Where-Object $which | ForEach-Object {{ 'WAS|{{0}}|{{1}}|{{2}}' -f $_.Name, $_.InitialSize, $_.MaximumSize; Set-CimInstance -InputObject $_ -Property @{{InitialSize=0; MaximumSize=0}} -ErrorAction Stop }}; Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction Stop | Where-Object $which | ForEach-Object {{ 'NOW|{{0}}|{{1}}|{{2}}' -f $_.Name, $_.InitialSize, $_.MaximumSize }}",
             ps_single_quoted(&format!("{}:*", drive.to_ascii_uppercase()))
@@ -651,12 +641,10 @@ impl DiagnosticModule for PageFileModule {
             ).with_advice_only());
         }
 
-        // 3. Manually sized page files whose maximum is too small to be
-        // useful. What counts is what all of them hold together, which is
-        // what Windows can commit: a small fixed file on one drive for crash
-        // dumps next to a large one on another is a layout somebody chose,
-        // and each file was judged on its own (#275). With a system-managed
-        // file among them Windows grows that one as it needs.
+        // 3. Manually sized page files whose combined maximum is too small.
+        // Windows commits across all page files together, so a small fixed file
+        // on one drive (e.g. for crash dumps) alongside a large or system-managed
+        // file on another is intentional and must not be flagged individually.
         let recommended_min = Self::recommended_min_page_file_mb(ram_mb);
         let system_managed = |s: &PageFileSetting| s.maximum_mb == 0 && s.initial_mb == 0;
         let together_mb: u64 = settings.iter().map(|s| s.maximum_mb).sum();

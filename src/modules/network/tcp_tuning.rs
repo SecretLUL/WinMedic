@@ -108,7 +108,7 @@ impl TcpQuerySource {
 }
 
 /// Parse the `<int>|<EnumName>` (or plain integer / enum name) printed by
-/// [`PS_QUERY_SCRIPT`]. Returns `None` on empty or unrecognized output so the
+/// `PS_QUERY_SCRIPT`. Returns `None` on empty or unrecognized output so the
 /// caller never assumes healthy on garbage output.
 pub fn parse_ps_tcp_setting(stdout: &str) -> Option<TcpAutoTuningLevel> {
     for raw_line in stdout.lines() {
@@ -215,7 +215,7 @@ pub async fn query_tcp_autotuning(
     Err(format!("{ps_err}; fallback failed: {netsh_err}"))
 }
 
-/// Scan entry point for `@integrator` inside `NetworkModule::scan`.
+/// Scan entry point called by `NetworkModule::scan`.
 ///
 /// Only `TcpAutoTuningLevel::Disabled` raises a finding; `Normal`,
 /// `Restricted`, `HighlyRestricted`, and `Experimental` are left untouched.
@@ -255,8 +255,7 @@ pub(crate) async fn scan_tcp_tuning(
     }
 }
 
-/// Repair entry point for `@integrator` inside `NetworkModule::fix` for
-/// [`ISSUE_ID`].
+/// Repair entry point called by `NetworkModule::fix` for [`ISSUE_ID`].
 ///
 /// Re-checks the live state first, applies
 /// `netsh interface tcp set global autotuninglevel=normal`, and verifies via

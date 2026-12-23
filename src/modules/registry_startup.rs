@@ -270,7 +270,6 @@ impl RegistryStartupModule {
         }
     }
 
-    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = registry;
         self

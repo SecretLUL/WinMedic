@@ -61,7 +61,6 @@ pub(crate) const TEMP_WARNING_MARGIN_C: u8 = 5;
 const TEMP_MIN_SANE_MAX_C: u8 = 35;
 const TEMP_MAX_SANE_C: u8 = 150;
 
-/// Timeout for CIM reliability and BitLocker PowerShell queries.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// `MSFT_PhysicalDisk.MediaType` numeric code for HDD (excluded from SSD wear checks).
@@ -355,7 +354,6 @@ pub(crate) struct BitLockerVolume {
     pub(crate) protector_types: Vec<u32>,
 }
 
-/// Parse JSON output from [`STORAGE_RELIABILITY_SCRIPT`].
 pub(crate) fn parse_storage_reliability_json(stdout: &str) -> Result<ReliabilitySnapshot, String> {
     let trimmed = stdout.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -365,7 +363,6 @@ pub(crate) fn parse_storage_reliability_json(stdout: &str) -> Result<Reliability
         .map_err(|err| format!("Storage reliability JSON could not be parsed: {err}"))
 }
 
-/// Parse JSON output from [`BITLOCKER_STATUS_SCRIPT`].
 pub(crate) fn parse_bitlocker_status_json(stdout: &str) -> Result<BitLockerSnapshot, String> {
     let trimmed = stdout.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -622,8 +619,6 @@ pub(crate) async fn scan_bitlocker_status(
     result
 }
 
-/// Convenience entrypoint running both [`scan_storage_reliability`] and
-/// [`scan_bitlocker_status`] and merging their findings and `not_checked` notes.
 pub(crate) async fn scan_storage_reliability_and_bitlocker(
     runner: &Arc<dyn CommandRunner>,
     module_id: &str,

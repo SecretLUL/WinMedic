@@ -276,7 +276,6 @@ impl DiagnosticModule for OfflineModule {
             return Ok(issues);
         }
 
-        // 2. Offline DISM CheckHealth
         let dism_issue = self.check_dism(&progress_tx).await;
         let dism_repairable = dism_issue
             .as_ref()
@@ -289,7 +288,6 @@ impl DiagnosticModule for OfflineModule {
             return Ok(issues);
         }
 
-        // 3. Offline CBS.log / SFC status
         send_progress(
             &progress_tx,
             self.id(),
@@ -309,21 +307,18 @@ impl DiagnosticModule for OfflineModule {
             return Ok(issues);
         }
 
-        // 4. Offline BCD boot traps (safeboot, numproc, truncatememory, removememory)
         issues.extend(self.check_offline_bcd(&progress_tx).await);
 
         if self.cancel.is_cancelled() {
             return Ok(issues);
         }
 
-        // 5. Offline SYSTEM hive (critical disabled services + recent Start=0 boot drivers)
         issues.extend(self.check_system_hive(&progress_tx).await);
 
         if self.cancel.is_cancelled() {
             return Ok(issues);
         }
 
-        // 6. Offline SOFTWARE hive (policies, ProfileList .bak, Winlogon\Shell & Userinit)
         issues.extend(self.check_software_hive(&progress_tx).await);
 
         send_progress(

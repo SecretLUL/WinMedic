@@ -19,29 +19,16 @@ pub mod windows_updates;
 
 // Helper submodules owned by specific diagnostic modules (kept publicly
 // reachable at `crate::modules::<name>` for callers and tests).
-/// Core Windows audio service and third-party APO crash checks, for [`devices`] and [`crash_analysis`].
 pub mod audio_health;
-/// What changed before the crashes began, for [`crash_analysis`].
 pub mod crash_timeline;
-/// Offline / WinRE diagnostic and repair module (`--offline <WindowsDir>`).
 pub mod offline;
-/// Low virtual memory (Resource-Exhaustion-Detector Event 2004) diagnostics, for [`crash_analysis`].
 pub(crate) mod oom_events;
-/// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
 pub mod opengl_driver;
-/// Leaves the per-user parts out when WinMedic runs as another account than
-/// the one signed in.
 mod other_account;
-/// Explorer crashing in a program's add-on, for [`crash_analysis`].
 pub mod shell_extensions;
-/// NVMe/SSD reliability counter and BitLocker / Device Encryption checks, for [`storage`].
 pub(crate) mod storage_reliability;
-/// VSS shadow storage diagnostics and opt-in resize repair, for [`storage`].
 pub mod storage_vss;
-/// Vulkan ICD driver manifest checks and orphan cleanup, for [`devices`].
 pub mod vulkan_driver;
-/// Target-agnostic Windows diagnostic rules (BCD, Winlogon, Profiles, Policies)
-/// shared by online [`tweaks`] and offline WinRE [`offline`] checks.
 pub mod windows_rules;
 pub use system_integrity::{feature_rollback, install_media};
 pub use tweaks::service_chain;
@@ -246,7 +233,6 @@ impl ModuleProgress {
     }
 }
 
-/// Emit a progress update for `module_id` on `progress_tx`, if a channel was provided.
 pub async fn send_progress(
     progress_tx: &Option<Sender<ModuleProgress>>,
     module_id: &str,
@@ -364,7 +350,6 @@ pub trait DiagnosticModule: Send + Sync {
         1
     }
 
-    /// Run diagnostic checks and return any detected issues
     async fn scan(&self, progress_tx: Option<Sender<ModuleProgress>>)
     -> Result<Vec<Issue>, String>;
 
@@ -379,7 +364,6 @@ pub trait DiagnosticModule: Send + Sync {
         Vec::new()
     }
 
-    /// Apply fix for a specific issue id
     async fn fix(
         &self,
         issue_id: &str,
@@ -434,8 +418,6 @@ pub fn get_all_modules_with_runner(
     get_all_modules_with_runner_and_paths(cfg, runner, system_cleaner::CleanerPaths::inert())
 }
 
-/// Create every diagnostic module with an explicit [`crate::utils::cmd::CommandRunner`]
-/// and [`system_cleaner::CleanerPaths`].
 pub fn get_all_modules_with_runner_and_paths(
     cfg: &ModuleConfig,
     runner: Arc<dyn crate::utils::cmd::CommandRunner>,
@@ -645,8 +627,6 @@ mod tests {
         );
     }
 
-    /// Running as another account, the checks are built without the account's
-    /// registry, and each one with a per-user part says so.
     #[tokio::test]
     async fn as_another_account_no_check_asks_for_hkcu() {
         let build = |other_account: bool| {

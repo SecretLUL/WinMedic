@@ -31,7 +31,7 @@ pub fn auth_root_policy_hit(auth_root: &[RegKeyValues]) -> Option<PolicyHit> {
     })
 }
 
-/// Which SCHANNEL values under [`TLS12_CLIENT_KEY`] currently disable TLS 1.2.
+/// Which SCHANNEL values under `TLS12_CLIENT_KEY` currently disable TLS 1.2.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tls12DisabledState {
     pub enabled_zero: bool,
@@ -55,7 +55,7 @@ impl Tls12DisabledState {
     }
 }
 
-/// Inspect `reg query` results for [`TLS12_CLIENT_KEY`].
+/// Inspect `reg query` results for `TLS12_CLIENT_KEY`.
 ///
 /// TLS 1.2 Client is enabled by default on Windows 10/11 when the key or its
 /// values are absent. It is disabled only when `Enabled == 0` or

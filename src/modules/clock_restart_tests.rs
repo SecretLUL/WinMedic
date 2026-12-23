@@ -186,12 +186,9 @@ async fn an_unreachable_time_server_is_not_a_finding() {
     let module = module(&mock, 0);
     let issues = module.scan(None).await.unwrap();
     assert!(issues.is_empty(), "{issues:?}");
-    // #338: the window is told, the step text is gone with the scan.
     assert_eq!(module.not_checked(), [CLOCK_NOT_CHECKED]);
 }
 
-/// A check that got through everything leaves no note, and takes the
-/// last scan's back.
 #[tokio::test]
 async fn a_check_that_got_through_everything_leaves_no_note() {
     let module = module(&machine(true), 0);
@@ -242,8 +239,6 @@ async fn weeks_without_a_restart_through_fast_startup_are_a_warning() {
     );
 }
 
-/// When a group policy forces Fast Startup on, the scan emits advice-only
-/// instead of offering a repair that would always refuse to run.
 #[tokio::test]
 async fn policy_forced_fast_startup_is_advice_only_in_scan() {
     let mock = machine_with(
@@ -407,8 +402,6 @@ async fn a_policy_that_forces_fast_startup_is_not_fought() {
     assert!(!mock.executed().iter().any(|c| c.contains("reg.exe add")));
 }
 
-/// Fast Startup turned off between the scan and the repair: nothing to
-/// turn off, the restart is what is left.
 #[tokio::test]
 async fn fast_startup_turned_off_since_the_scan_is_left_as_it_is() {
     let mock = machine(false);
@@ -421,7 +414,6 @@ fn clock_mock(time_service: u32, after_resync: &str) -> MockCommandRunner {
     clock_mock_with(time_service, CmdOutput::ok(""), after_resync)
 }
 
-/// As [`clock_mock`], with what `w32tm /resync` answers.
 fn clock_mock_with(time_service: u32, resync: CmdOutput, after_resync: &str) -> MockCommandRunner {
     let mock = MockCommandRunner::new();
     mock.add_response(
@@ -464,8 +456,6 @@ async fn a_synchronised_clock_is_measured_again() {
 const RESYNC_DENIED: &[u8] =
     include_bytes!("../../tests/fixtures/console/w32tm_resync_denied_de.bin");
 
-/// The repair threw away what the resync said, and explained a clock
-/// that stayed off with a guess about how far Windows moves a clock.
 #[tokio::test]
 async fn a_resync_that_failed_is_reported_with_its_own_reason() {
     let denied = CmdOutput::with_output(5, decode_output(RESYNC_DENIED), "");

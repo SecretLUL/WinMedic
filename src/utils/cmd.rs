@@ -459,7 +459,7 @@ const PIPE_DRAIN_LIMIT: Duration = Duration::from_secs(10);
 /// Headless invocations (`--scan`, `--auto-fix`, `--offline`) can
 /// leave `spawn_blocking` threads running past exit — for example a cancelled
 /// directory walk after `Ctrl+C` or a pipe-reader thread left behind after
-/// [`PIPE_DRAIN_LIMIT`]. Shutting down with a short grace period mirrors
+/// `PIPE_DRAIN_LIMIT`. Shutting down with a short grace period mirrors
 /// `run_gui`'s non-blocking shutdown so the CLI never hangs on exit.
 pub fn block_on_bounded_shutdown<F, T>(
     fut: F,
@@ -883,14 +883,14 @@ fn send_shared(slot: &Mutex<Option<Sender<String>>>, line: String) {
     }
 }
 
-/// Add a finished line to the command's output.
 fn keep(lines: &Mutex<Vec<String>>, line: String) {
     if let Ok(mut lines) = lines.lock() {
         lines.push(line);
     }
 }
 
-/// Run a PowerShell command safely and return output.
+/// Run `command_str` via `powershell.exe -NoProfile -NonInteractive` with UTF-8
+/// output encoding. Callers must quote untrusted values with [`ps_single_quoted`].
 pub async fn run_powershell(command_str: &str, timeout_dur: Duration) -> Result<CmdOutput, String> {
     let script = powershell_script(command_str);
     run_cmd(
@@ -1987,9 +1987,7 @@ mod tests {
         // the one character that could end the literal early.
         let quoted = ps_single_quoted("$(Invoke-Expression 'calc')");
         assert_eq!(quoted, "'$(Invoke-Expression ''calc'')'");
-        // The subexpression is preserved as text...
         assert!(quoted.contains("$(Invoke-Expression"));
-        // ...and no lone quote survives to terminate the literal.
         assert_eq!(quoted.matches('\'').count() % 2, 0);
     }
 

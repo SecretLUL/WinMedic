@@ -31,14 +31,10 @@ use super::host::{DesktopHost, InertDesktopHost};
 /// One module's dashboard row: id, name, icon and status.
 type ModuleStatusRow = (String, String, String, ModuleStatus);
 
-/// One diagnostic module's live state during a scan.
+/// Live progress of a single diagnostic module during a parallel scan.
 ///
-/// The engine runs every module in parallel, so "what is happening right now"
-/// is a question with seven simultaneous answers. The scanner used to keep one
-/// shared step line for all of them, which meant it showed whichever module
-/// reported last — and a module sitting on a slow DISM call reported nothing at
-/// all, so it silently lost the line to its faster neighbours and looked wedged
-/// at 10%. Every module now carries its own answer.
+/// Every module tracks its own step and elapsed clock independently so a slow
+/// external command (e.g. DISM) does not lose its status line to faster peers.
 #[derive(Debug, Clone)]
 pub struct ModuleScanProgress {
     pub id: String,
@@ -131,19 +127,15 @@ pub struct SettingInput {
     pub error_msg: Option<String>,
 }
 
-/// The result of the last complete scan as it stood when a new scan
-/// started: the findings shown and archived, each check's badge and the
-/// score.
-///
-/// A scan clears them to fill them again. One that is cancelled has run
-/// only some of the checks, and what it gathered is no result: shown, it
-/// read "Your PC is in good shape" over the checks that never ran, and
-/// saved, it replaced the last complete scan. A cancelled scan puts this
-/// back instead.
 /// How long the calm "Copied for AI" feedback state stays visible before
 /// returning to "Copy for AI".
 pub const AI_COPIED_FEEDBACK_DURATION: Duration = Duration::from_secs(4);
 
+/// Snapshot of the last complete scan taken when a new scan starts.
+///
+/// A cancelled scan has run only a subset of checks and must not replace or
+/// masquerade as a complete scan; this snapshot restores the previous findings,
+/// badges, and metadata instead.
 pub(super) struct BeforeScan {
     pub issues: Vec<Issue>,
     pub archived_issues: Vec<Issue>,
@@ -159,8 +151,8 @@ pub(super) struct BeforeScan {
 pub struct ScanSession {
     pub is_scanning: bool,
     pub overall_progress: u8,
-    /// When the running scan started. Cleared once it ends, so the readout
-    /// stops rather than counting up forever under "DIAGNOSTICS COMPLETE".
+    /// When the running scan started. Cleared once it ends so the elapsed
+    /// readout stops counting.
     pub started_at: Option<Instant>,
     /// How long the last completed scan took.
     pub duration: Option<Duration>,
@@ -308,7 +300,7 @@ pub struct UsageConsentState {
 
 /// The single highest-precedence modal currently active on screen.
 ///
-/// Precedence is owned exclusively by [`ModalStack::active`]:
+/// Precedence is owned exclusively by `ModalStack::active`:
 /// `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`.
 #[derive(Debug)]
 pub enum ActiveModal<'a> {
@@ -453,7 +445,6 @@ pub struct App {
     /// either been installed or given up on.
     pub is_updating: bool,
 
-    // Cohesive domain sub-states
     pub scan: ScanSession,
     pub repair: RepairSession,
     pub safety: SafetyState,
@@ -510,8 +501,8 @@ impl App {
 
     /// The app the window runs: the user's settings, their last scan and
     /// their registry backups, wired once to `host`. A first start opens
-    /// directly in Easy mode with the compact usage-consent modal when a
-    /// receiver is configured.
+    /// directly in Easy mode with the first-start setup modal (automatic update
+    /// checks, plus anonymous usage data when a receiver is configured).
     pub fn from_disk(host: Arc<dyn DesktopHost>) -> Self {
         let (config, config_status) = AppConfig::load_reporting();
         Self::opening(config, config_status, ScanState::load(), host)
@@ -978,28 +969,25 @@ impl App {
         self.modals.is_open()
     }
 
-    /// Open the keyboard shortcuts help overlay.
     pub fn open_help(&mut self) {
         self.modals.help = true;
     }
 
-    /// Close the keyboard shortcuts help overlay.
     pub fn close_help(&mut self) {
         self.modals.help = false;
     }
 
-    /// Whether the keyboard shortcuts help overlay slot is open.
     pub fn is_help_open(&self) -> bool {
         self.modals.help
     }
 
-    /// Advance to the next tab in cyclic order (BIOS-style right navigation).
+    /// Advance to the next tab, wrapping around.
     pub fn next_tab(&mut self) {
         self.active_tab = (self.active_tab + 1) % TAB_COUNT;
         self.on_tab_entered();
     }
 
-    /// Go back to the previous tab in cyclic order (BIOS-style left navigation).
+    /// Move to the previous tab, wrapping around.
     pub fn prev_tab(&mut self) {
         self.active_tab = if self.active_tab == 0 {
             TAB_COUNT - 1
@@ -1025,15 +1013,13 @@ impl App {
     ///
     /// Only the Settings tab needs it: its audit log and backup list
     /// are read off disk, and both go stale the moment a repair run writes to
-    /// them. Routing every entry point through here is what stops `[Tab]` and
-    /// `→` from showing a different list than `[5]` does.
+    /// them. Routing every entry point through here keeps `[Tab]`, `[2]`, and
+    /// clicking the tab consistent.
     fn on_tab_entered(&mut self) {
         if self.active_tab == TAB_SETTINGS {
             self.load_safety_data();
         }
     }
-
-    // ------------------------------------------------------------ log buffers
 
     pub fn push_scan_log(&mut self, msg: impl Into<String>) {
         push_bounded_log(&mut self.scan.log_messages, msg);

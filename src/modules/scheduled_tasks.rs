@@ -324,7 +324,6 @@ pub struct ScheduledTasksModule {
     /// Inert unless [`Self::reading_history`] names one, so a module built
     /// in a test never reads the log of the PC it runs on.
     history: AuditLogger,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
@@ -553,7 +552,6 @@ impl ScheduledTasksModule {
                 if trimmed.is_empty() {
                     continue;
                 }
-                // The inventory line starts with the path and the name.
                 let mut fields = trimmed.split('|');
                 if let (Some(path), Some(name)) = (fields.next(), fields.next()) {
                     let path = path.trim();
@@ -662,13 +660,10 @@ impl ScheduledTasksModule {
         })
     }
 
-    /// What an orphaned task's program looks like now, read again from Task
-    /// Scheduler: `Ok(None)` while the task still points at a missing file,
-    /// and otherwise why there is nothing to switch off any more.
-    ///
-    /// The repair acted on the scan's verdict. The window offers the last
-    /// scan from disk, hours or days old: a program reinstalled since still had its task switched off. The Run-key repair
-    /// and the tweaks look again; this one now does too.
+    /// Re-check an orphaned task against Task Scheduler before disabling it:
+    /// returns `Ok(None)` while the target is still missing, or `Ok(Some(msg))`
+    /// if the program was reinstalled or the task was already disabled/removed
+    /// since the (potentially cached) scan.
     async fn settled_since_the_scan(&self, task: &TaskRef) -> Result<Option<String>, String> {
         self.check_settled_since_scan(task, |now| {
             Self::missing_target(&now.execute, &*self.drive_type)
@@ -747,11 +742,10 @@ impl ScheduledTasksModule {
     /// [`ps_single_quoted`] — a task can be named by anyone who can create one,
     /// and this command frequently runs elevated.
     ///
-    /// A task Windows protects (`UpdateOrchestrator\USO_UxBroker`, say)
-    /// refuses with "access denied", and that is where it stops. Taking over
-    /// its file in `System32\Tasks` with `takeown` and `icacls`, as this used
-    /// to, changed the owner of a system file for good, without a word and
-    /// without a way back.
+    /// A task Windows protects (e.g. `UpdateOrchestrator\USO_UxBroker`)
+    /// refuses with "access denied", and repair must stop there — never use
+    /// `takeown`/`icacls` on `System32\Tasks` files, which permanently alters
+    /// system file ownership without a rollback path.
     async fn disable_task(&self, task: &TaskRef) -> Result<String, String> {
         let script = Self::disable_script(task);
 
@@ -813,8 +807,6 @@ impl ScheduledTasksModule {
         self.enable_task(task).await
     }
 
-    /// Literal COM enable script for `task`, then its state for WinMedic to
-    /// read. Folder and name are quoted as in [`Self::disable_task`].
     fn enable_script(task: &TaskRef) -> String {
         Self::toggle_script(task, true)
     }

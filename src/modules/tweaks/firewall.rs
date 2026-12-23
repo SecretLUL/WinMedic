@@ -496,12 +496,10 @@ pub fn outbound_locked_profiles(snapshot: &FirewallSnapshot) -> Vec<FirewallProf
         return all_enabled_blocking;
     }
 
-    // If every reported profile is blocking outbound, report all of them.
     if !snapshot.profiles.is_empty() && all_enabled_blocking.len() == snapshot.profiles.len() {
         return all_enabled_blocking;
     }
 
-    // Otherwise flag enabled profiles that match an active network connection.
     all_enabled_blocking
         .into_iter()
         .filter(|p| snapshot.active_profiles.contains(p))
@@ -543,7 +541,6 @@ pub async fn read_firewall_snapshot(
         });
     }
 
-    // Fallback: read persistent profile keys directly from FirewallPolicy.
     let reg_profiles = match reg
         .query_key(FIREWALL_POLICY_KEY, RegView::Default, true)
         .await

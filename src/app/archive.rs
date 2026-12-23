@@ -1,7 +1,7 @@
 //! Archived findings: the ones the user chose to stop seeing.
 //!
 //! They are sorted out as findings come in (a scan, the last scan on disk)
-//! into [`App::archived_issues`], so nothing
+//! into [`crate::app::ScanSession::archived_issues`], so nothing
 //! that reads [`App::issues`] has to know about them: the list and its counts,
 //! Easy mode, the restart banner, a repair run and the health score leave them
 //! out by themselves. Settings lists them and brings them back.

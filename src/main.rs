@@ -183,8 +183,6 @@ fn run(command: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
 /// when headless CLI execution exits.
 const HEADLESS_RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
-// --------------------------------------------------------------------- GUI
-
 fn run_gui() -> Result<u8, Box<dyn std::error::Error>> {
     // WinMedic links into the console subsystem so that its headless mode keeps
     // its exit codes and its pipes; see `utils::console` for the whole argument.

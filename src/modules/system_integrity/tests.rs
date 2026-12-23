@@ -335,10 +335,6 @@ async fn rollback_findings(folder: &CbsFolder, mock: MockCommandRunner) -> Vec<I
         .collect()
 }
 
-// ============================================================================
-// DISM Verdict & Failure Parsing
-// ============================================================================
-
 #[test]
 fn dism_health_verdicts_and_failure_messages_parse_fixtures() {
     let pending = |verdict| CmdOutput::with_output(3010, dism_says(verdict).stdout, "");
@@ -418,10 +414,6 @@ fn dism_health_verdicts_and_failure_messages_parse_fixtures() {
         "error 11: An attempt was made to load a program with an incorrect format."
     );
 }
-
-// ============================================================================
-// DISM Scan & Repair (Windows Update + ISO Fallback + Safety)
-// ============================================================================
 
 #[tokio::test]
 async fn dism_scan_reports_store_health_flags_and_unchecked_probes() {
@@ -757,10 +749,6 @@ fn install_media_attached_parser_reads_attached_lines() {
     );
 }
 
-// ============================================================================
-// CBS Store Reports & Missing Backups
-// ============================================================================
-
 #[test]
 fn store_report_parser_distinguishes_missing_backups_from_damage() {
     for raw in [CBS_SCAN_BACKUPS_MISSING, CBS_REPAIR_BACKUPS_MISSING] {
@@ -927,10 +915,6 @@ async fn dism_repair_leaving_only_missing_backups_succeeds() {
     }
 }
 
-// ============================================================================
-// WinRE, WMI, and VSS
-// ============================================================================
-
 #[tokio::test]
 async fn winre_xml_parser_scan_and_readback_fix() {
     let disabled_xml =
@@ -1094,10 +1078,6 @@ async fn vss_scan_and_fix_respect_auto_restart_and_readback() {
         assert_eq!(mock.executed(), expected_cmds, "{label}");
     }
 }
-
-// ============================================================================
-// CBS / SFC Parsing, Scan & Repair
-// ============================================================================
 
 #[test]
 fn cbs_unrepaired_corruption_and_sfc_parsers() {
@@ -1313,10 +1293,6 @@ async fn sfc_fix_outcomes_follow_cbs_run_log() {
     }
 }
 
-// ============================================================================
-// AppX Packages & PowerShell Script Syntax
-// ============================================================================
-
 #[test]
 fn appx_package_fixture_and_status_classification() {
     let captured = parse_appx_packages(&real_packages());
@@ -1455,10 +1431,6 @@ async fn powershell_scripts_parse_cleanly() {
     }
 }
 
-// ============================================================================
-// Feature Rollbacks
-// ============================================================================
-
 #[tokio::test]
 async fn feature_rollbacks_report_cause_recovery_and_unknown_installers() {
     // 1. Rolled back with broken dependent service chain.
@@ -1546,10 +1518,6 @@ async fn feature_rollbacks_report_cause_recovery_and_unknown_installers() {
             .any(|l| l.starts_with("Waits for:"))
     );
 }
-
-// ============================================================================
-// Zone A Safety: Dismount Cancellation, UNC Isolation, TOCTOU Pinning (#375)
-// ============================================================================
 
 /// Serialize tests that interact with the process-wide `PENDING_DISMOUNTS`
 /// registry so parallel test tasks do not steal each other's handles.

@@ -179,7 +179,9 @@ const CRITICAL_OFFLINE_SERVICES: &[CriticalOfflineService] = &[
 ];
 
 /// A boot-start (`Start = 0`) kernel driver whose `.sys` image under
-/// `<WindowsDir>\System32\drivers\` was modified within the last 7 days.
+/// `<WindowsDir>\System32\drivers\` or
+/// `<WindowsDir>\System32\DriverStore\FileRepository\` was modified within
+/// [`BOOT_DRIVER_RECENT_WINDOW`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentBootDriver {
     pub service_name: String,
@@ -349,7 +351,8 @@ fn expand_hklm(key: &str) -> String {
 
 /// Inspect parsed `<mount_key>\<ControlSet>\Services` keys for boot-start
 /// (`Start = 0`) kernel/file-system drivers whose `.sys` file under
-/// `<windows_dir>\System32\drivers\` was modified within
+/// `<windows_dir>\System32\drivers\` or
+/// `<windows_dir>\System32\DriverStore\FileRepository\` was modified within
 /// [`BOOT_DRIVER_RECENT_WINDOW`] (7 days) of `now`.
 pub fn find_recent_boot_drivers(
     keys: &[RegKeyValues],

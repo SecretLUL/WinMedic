@@ -1,32 +1,18 @@
-//! Key dispatch.
-//!
-//! This lived in `main.rs` before, which put the single largest piece of
-//! interaction logic in the binary target — where no integration test can reach
-//! it, because the test suite links against the library. It is the same code,
-//! moved somewhere it can be exercised.
+//! Toolkit-neutral key dispatch.
 //!
 //! Dispatch is layered, and the order matters: a pending confirmation swallows
 //! everything, then the crash report, usage preview/consent, numeric setting
 //! input, help overlay, and only then the normal bindings.
 //!
-//! Text entry is deliberately absent from that list. It used to be a layer of
-//! its own, because a terminal has no text fields and the search box and the
-//! numeric setting editor had to be assembled a keystroke at a time. The window
-//! has real fields bound to the same state, and while one of them holds focus
-//! the front end sends nothing here at all.
+//! Text entry is deliberately absent from this layer: Slint text fields hold
+//! focus directly and the GUI bridge withholds shortcuts while one is focused.
 
 use super::state::{ActiveModalKind, App};
 use super::{TAB_HOME, TAB_SETTINGS};
 use crate::engine::issue::Severity;
 
-/// A keystroke, expressed independently of any UI toolkit.
-///
-/// Dispatch used to take `crossterm::event::KeyCode` directly, which made this
-/// module — the single largest piece of interaction logic in the crate — a
-/// dependent of whichever library happened to be drawing the screen. It is the
-/// only thing in `app` that ever was. Naming the keys ourselves keeps the
-/// dispatch table and its tests intact across a change of front end; the front
-/// end's job is to translate its own key events into these.
+/// Toolkit-neutral keystroke enum keeping dispatch and tests free of Slint
+/// types; `gui::keys` translates native key events into these variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -55,12 +41,7 @@ pub enum Key {
     Unbound,
 }
 
-/// How far Page Up and Page Down move the triage selection.
-///
-/// The terminal build derived this from the height of the visible list. A
-/// window resizes freely, so a fixed step is both simpler and steadier: the
-/// same keypress moves the same distance whatever the user has done to the
-/// window.
+/// Fixed cursor step for Page Up and Page Down in the triage list.
 const PAGE_STEP: usize = 10;
 
 /// Whether `code` drives a control that only Advanced mode draws: the ticks,
@@ -121,8 +102,9 @@ fn handle_modal_key(app: &mut App, modal: ActiveModalKind, code: Key) {
                 app.answer_usage_question(false);
             }
         }
-        // A pending setting numeric input modal owns its own TextEdit in the GUI;
-        // swallow shortcuts so keys cannot leak behind it, and let Esc cancel.
+        // A pending setting numeric input modal owns its own `FluentTextInput`
+        // in the GUI; swallow shortcuts so keys cannot leak behind it, and let
+        // Esc cancel.
         ActiveModalKind::SettingInput => {
             if code == Key::Esc {
                 app.cancel_setting_input();
@@ -195,7 +177,6 @@ pub fn handle_key(app: &mut App, code: Key) {
             if app.active_tab == TAB_SETTINGS {
                 app.request_rollback();
             } else {
-                // Opens the parked "update available" notice, if there is one.
                 app.show_update_notice();
             }
         }
@@ -222,9 +203,6 @@ pub fn handle_key(app: &mut App, code: Key) {
             _ => {}
         },
 
-        // The scan and repair logs used to be scrolled from here. They are
-        // scroll areas now, which the mouse wheel and their own scrollbars
-        // drive, so there is nothing left for these keys to move.
         Key::Up | Key::Char('k') => match app.active_tab {
             TAB_HOME => app.prev_issue(),
             TAB_SETTINGS if app.backups_focused() => app.prev_backup(),
