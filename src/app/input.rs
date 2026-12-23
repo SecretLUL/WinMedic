@@ -15,7 +15,7 @@
 //! has real fields bound to the same state, and while one of them holds focus
 //! the front end sends nothing here at all.
 
-use super::state::App;
+use super::state::{ActiveModalKind, App};
 use super::{TAB_HOME, TAB_SETTINGS};
 use crate::engine::issue::Severity;
 
@@ -90,61 +90,56 @@ fn needs_advanced_mode(app: &App, code: Key) -> bool {
     }
 }
 
-pub fn handle_key(app: &mut App, code: Key) {
-    // A pending confirmation swallows every other key. Only `y` answers yes:
-    // Enter and `j` also move through the list, and the restart dialog runs
-    // `shutdown /r /t 0` the moment it is confirmed.
-    if app.pending_confirm.is_some() {
-        match code {
+/// Route a keystroke to whichever modal currently owns precedence in [`App`].
+fn handle_modal_key(app: &mut App, modal: ActiveModalKind, code: Key) {
+    match modal {
+        // A pending confirmation swallows every other key. Only `y` answers yes:
+        // Enter and `j` also move through the list, and the restart dialog runs
+        // `shutdown /r /t 0` the moment it is confirmed.
+        ActiveModalKind::Confirm => match code {
             Key::Char('y') | Key::Char('Y') => app.confirm_pending_action(),
             Key::Char('n') | Key::Char('N') | Key::Esc => app.dismiss_confirm(),
             _ => {}
+        },
+        // The crash report on screen swallows keys too: sending takes a click.
+        ActiveModalKind::CrashReport => {
+            if code == Key::Esc {
+                app.close_crash_report();
+            }
         }
-        return;
-    }
-
-    // The crash report on screen swallows keys too: sending takes a click.
-    if app.overlays.crash_report.is_some() {
-        if code == Key::Esc {
-            app.close_crash_report();
+        // "Show what is sent" lies over the question and over Settings.
+        ActiveModalKind::UsagePreview => {
+            if code == Key::Esc {
+                app.close_usage_preview();
+            }
         }
-        return;
-    }
-
-    // "Show what is sent" lies over the question and over Settings.
-    if app.usage.preview.is_some() {
-        if code == Key::Esc {
-            app.close_usage_preview();
+        // The compact usage-consent modal swallows keys: Esc closes with false
+        // (leaving `share_usage_data = false`), and only clicking `Continue`
+        // persists the checkbox state.
+        ActiveModalKind::UsageConsent => {
+            if code == Key::Esc {
+                app.answer_usage_question(false);
+            }
         }
-        return;
-    }
-
-    // The compact usage-consent modal swallows keys: Esc closes with false
-    // (leaving `share_usage_data = false`), and only clicking `Continue`
-    // persists the checkbox state.
-    if app.usage.question {
-        if code == Key::Esc {
-            app.answer_usage_question(false);
+        // A pending setting numeric input modal owns its own TextEdit in the GUI;
+        // swallow shortcuts so keys cannot leak behind it, and let Esc cancel.
+        ActiveModalKind::SettingInput => {
+            if code == Key::Esc {
+                app.cancel_setting_input();
+            }
         }
-        return;
-    }
-
-    // A pending setting numeric input modal owns its own TextEdit in the GUI;
-    // swallow shortcuts so keys cannot leak behind it, and let Esc cancel.
-    if app.overlays.setting_input.is_some() {
-        if code == Key::Esc {
-            app.cancel_setting_input();
-        }
-        return;
-    }
-
-    if app.overlays.show_help {
-        match code {
+        ActiveModalKind::Help => match code {
             Key::Char('?') | Key::Esc | Key::Char('q') | Key::Char('Q') => {
-                app.overlays.show_help = false;
+                app.close_help();
             }
             _ => {}
-        }
+        },
+    }
+}
+
+pub fn handle_key(app: &mut App, code: Key) {
+    if let Some(modal) = app.active_modal_kind() {
+        handle_modal_key(app, modal, code);
         return;
     }
 
@@ -154,7 +149,7 @@ pub fn handle_key(app: &mut App, code: Key) {
 
     match code {
         Key::Char('q') | Key::Char('Q') => app.request_quit(),
-        Key::Char('?') => app.overlays.show_help = true,
+        Key::Char('?') => app.open_help(),
         Key::F7 => app.toggle_advanced_mode(),
 
         Key::Char('1') => app.goto_tab(TAB_HOME),
@@ -255,7 +250,7 @@ pub fn handle_key(app: &mut App, code: Key) {
         Key::Home if app.active_tab == TAB_HOME => app.first_issue(),
         Key::End if app.active_tab == TAB_HOME => app.last_issue(),
 
-        Key::Char('/') if app.active_tab == TAB_HOME => app.overlays.focus_search = true,
+        Key::Char('/') if app.active_tab == TAB_HOME => app.request_search_focus(),
         Key::Char('c') | Key::Char('C') if app.active_tab == TAB_HOME => {
             app.toggle_severity_filter(Severity::Critical);
         }

@@ -55,7 +55,7 @@ impl Progress {
     pub fn of(app: &App) -> Self {
         if app.scan.is_scanning {
             let percent = Self::fraction_to_percent(f32::from(app.scan.overall_progress) / 100.0);
-            if app.pending_confirm.is_some() {
+            if app.pending_confirm().is_some() {
                 return Self::Paused(percent.max(1));
             }
             return if percent == 0 {
@@ -67,7 +67,7 @@ impl Progress {
 
         if app.repair.is_fixing {
             let percent = Self::fraction_to_percent(app.repair_fraction());
-            if app.pending_confirm.is_some() {
+            if app.pending_confirm().is_some() {
                 return Self::Paused(percent.max(1));
             }
             if app.repair.failed_count > 0 {
@@ -351,11 +351,11 @@ mod tests {
         assert_eq!(Progress::of(&app), Progress::Normal(25));
         app.repair.failed_count = 1;
         assert_eq!(Progress::of(&app), Progress::Error(50));
-        app.pending_confirm = Some(ConfirmRequest::RepairWithoutRestorePoint {
+        app.open_confirm(ConfirmRequest::RepairWithoutRestorePoint {
             reason: "VSS unavailable".into(),
         });
         assert_eq!(Progress::of(&app), Progress::Paused(50));
-        app.pending_confirm = None;
+        app.dismiss_confirm();
         app.repair.is_fixing = false;
 
         app.safety.is_restoring = true;

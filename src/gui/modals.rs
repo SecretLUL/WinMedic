@@ -1,10 +1,9 @@
-//! Modal view-model projection in strict precedence order:
-//! `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`.
+//! Read-only modal view-model projection driven strictly by [`App::active_modal`].
 
-use crate::app::{App, ConfirmRequest, TAB_SETTINGS};
+use crate::app::{ActiveModal, App, ConfirmRequest, TAB_SETTINGS};
+use crate::gui::bridge::{UiModels, sync_vec_model};
 use crate::gui::{ModalState, ShortcutRow};
-use slint::{ModelRc, SharedString, VecModel};
-use std::rc::Rc;
+use slint::{ModelRc, SharedString};
 
 /// Active modal identifiers mirrored in `ui/modals.slint`.
 pub const MODAL_NONE: i32 = 0;
@@ -79,26 +78,12 @@ fn make_paths_breakable(text: &str) -> String {
     out
 }
 
-/// Project the active modal (if any) from [`App`] into Slint's [`ModalState`].
-pub fn build_state(app: &mut App) -> ModalState {
-    let active_modal = if app.pending_confirm.is_some() {
-        MODAL_CONFIRM
-    } else if app.overlays.crash_report.is_some() {
-        MODAL_CRASH_REPORT
-    } else if app.usage.preview.is_some() {
-        MODAL_USAGE_PREVIEW
-    } else if app.usage.question {
-        MODAL_USAGE_CONSENT
-    } else if app.overlays.setting_input.is_some() {
-        MODAL_SETTING_INPUT
-    } else if app.overlays.show_help {
-        MODAL_HELP
-    } else {
-        MODAL_NONE
-    };
-
+/// Project the active modal (if any) from read-only [`App`] into Slint's
+/// [`ModalState`], updating `models.help_shortcuts` in place.
+pub fn build_state(app: &App, models: &UiModels) -> ModalState {
+    let consent = app.usage_consent();
     let mut state = ModalState {
-        active_modal,
+        active_modal: MODAL_NONE,
         confirm_title: SharedString::new(),
         confirm_body: SharedString::new(),
         confirm_label: SharedString::new(),
@@ -107,11 +92,11 @@ pub fn build_state(app: &mut App) -> ModalState {
         crash_earlier_note: SharedString::new(),
         crash_preview: SharedString::new(),
         usage_preview_text: SharedString::new(),
-        first_start: app.usage.is_first_start,
-        first_start_updates_checked: app.usage.updates_checked,
+        first_start: consent.is_some_and(|c| c.is_first_start),
+        first_start_updates_checked: consent.is_none_or(|c| c.updates_checked),
         first_start_show_usage: app.offers_usage_data(),
         usage_where_it_goes: SharedString::new(),
-        usage_consent_checked: app.usage.consent_checked,
+        usage_consent_checked: consent.is_some_and(|c| c.consent_checked),
         usage_from_settings: app.active_tab == TAB_SETTINGS,
         input_title: SharedString::new(),
         input_range_hint: SharedString::new(),
@@ -120,23 +105,21 @@ pub fn build_state(app: &mut App) -> ModalState {
         help_advanced: app.config.advanced_mode,
         help_shortcuts: ModelRc::default(),
     };
+    let mut help_rows: Vec<ShortcutRow> = Vec::new();
 
-    match active_modal {
-        MODAL_CONFIRM => {
-            if let Some(req) = app.pending_confirm.as_ref() {
-                state.confirm_title = req.title().into();
-                state.confirm_label = req.confirm_label().into();
-                state.dismiss_label = req.dismiss_label().into();
-                state.confirm_is_danger = matches!(req, ConfirmRequest::Remove);
-            }
-            if let Some(body) = app.confirm_body() {
-                state.confirm_body = make_paths_breakable(&body.join("\n")).into();
-            }
+    match app.active_modal() {
+        None => {}
+        Some(ActiveModal::Confirm(confirm)) => {
+            state.active_modal = MODAL_CONFIRM;
+            state.confirm_title = confirm.request.title().into();
+            state.confirm_label = confirm.request.confirm_label().into();
+            state.dismiss_label = confirm.request.dismiss_label().into();
+            state.confirm_is_danger = matches!(confirm.request, ConfirmRequest::Remove);
+            state.confirm_body = make_paths_breakable(&confirm.body.join("\n")).into();
         }
-        MODAL_CRASH_REPORT => {
-            if let Some(report) = app.overlays.crash_report.as_ref() {
-                state.crash_preview = report.preview().into();
-            }
+        Some(ActiveModal::CrashReport(report)) => {
+            state.active_modal = MODAL_CRASH_REPORT;
+            state.crash_preview = report.preview().into();
             let earlier = app
                 .overlays
                 .crash_offer
@@ -150,37 +133,37 @@ pub fn build_state(app: &mut App) -> ModalState {
                 .into();
             }
         }
-        MODAL_USAGE_PREVIEW => {
-            if let Some(text) = app.usage.preview.as_deref() {
-                state.usage_preview_text = text.into();
-            }
+        Some(ActiveModal::UsagePreview(text)) => {
+            state.active_modal = MODAL_USAGE_PREVIEW;
+            state.usage_preview_text = text.into();
         }
-        MODAL_USAGE_CONSENT => {
+        Some(ActiveModal::UsageConsent(consent)) => {
+            state.active_modal = MODAL_USAGE_CONSENT;
             if let Some(receiver) = app.usage.receiver {
                 state.usage_where_it_goes = receiver.where_it_goes.into();
             }
-            state.first_start = app.usage.is_first_start;
-            state.first_start_updates_checked = app.usage.updates_checked;
+            state.first_start = consent.is_first_start;
+            state.first_start_updates_checked = consent.updates_checked;
             state.first_start_show_usage = app.offers_usage_data();
-            state.usage_consent_checked = app.usage.consent_checked;
+            state.usage_consent_checked = consent.consent_checked;
         }
-        MODAL_SETTING_INPUT => {
-            if let Some(input) = app.overlays.setting_input.as_ref() {
-                state.input_title = input.setting_name.clone().into();
-                state.input_range_hint = format!(
-                    "Allowed: {}–{} {}",
-                    input.min_value, input.max_value, input.unit
-                )
-                .into();
-                state.input_buffer = input.buffer.clone().into();
-                if let Some(err) = input.error_msg.as_deref() {
-                    state.input_error = err.into();
-                }
+        Some(ActiveModal::SettingInput(input)) => {
+            state.active_modal = MODAL_SETTING_INPUT;
+            state.input_title = input.setting_name.clone().into();
+            state.input_range_hint = format!(
+                "Allowed: {}–{} {}",
+                input.min_value, input.max_value, input.unit
+            )
+            .into();
+            state.input_buffer = input.buffer.clone().into();
+            if let Some(err) = input.error_msg.as_deref() {
+                state.input_error = err.into();
             }
         }
-        MODAL_HELP => {
+        Some(ActiveModal::Help) => {
+            state.active_modal = MODAL_HELP;
             let advanced = app.config.advanced_mode;
-            let rows: Vec<ShortcutRow> = SHORTCUTS
+            help_rows = SHORTCUTS
                 .iter()
                 .filter(|(_, _, mode)| mode.is_none_or(|mode| mode == advanced))
                 .map(|(keys, desc, _)| ShortcutRow {
@@ -188,11 +171,10 @@ pub fn build_state(app: &mut App) -> ModalState {
                     description: (*desc).into(),
                 })
                 .collect();
-            state.help_shortcuts = ModelRc::from(Rc::new(VecModel::from(rows)));
         }
-        _ => {}
     }
 
+    state.help_shortcuts = sync_vec_model(&models.help_shortcuts, &help_rows);
     state
 }
 
@@ -208,81 +190,87 @@ pub fn copy_to_clipboard_for_app(app: &mut App, text: &str, success_message: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::ActiveModalKind;
+    use crate::app::crash_offer::CrashOffer;
     use crate::app::host::RecordingHost;
-    use crate::app::state::SettingInput;
     use crate::config::SettingId;
-    use crate::utils::crash_report::{Crash, Identity, Report};
+    use crate::utils::crash_report::Crash;
     use slint::Model;
 
-    fn dummy_crash_report() -> Report {
-        let crash = Crash {
-            when: chrono::Utc::now(),
-            summary: "panic in test".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            windows: Some("Windows 11".into()),
-            mode: Some("gui".into()),
-            log: "stack trace".into(),
-        };
-        Report::of(&crash, &Identity::of_this_pc(), "Windows 11")
+    fn dummy_crash_offer() -> CrashOffer {
+        CrashOffer {
+            crash: Crash {
+                when: chrono::Utc::now(),
+                summary: "panic in test".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                windows: Some("Windows 11".into()),
+                mode: Some("gui".into()),
+                log: "stack trace".into(),
+            },
+            earlier: 0,
+        }
     }
 
     #[test]
     fn modal_precedence_stack_is_strictly_ordered() {
+        let models = UiModels::default();
         let mut app = App::new();
         app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
-        app.overlays.show_help = true;
-        app.overlays.setting_input = Some(SettingInput {
-            setting_id: SettingId::TempCleanThresholdMb,
-            setting_name: "Cleanup threshold".into(),
-            unit: "MB".into(),
-            min_value: 0,
-            max_value: 1000,
-            buffer: "500".into(),
-            error_msg: None,
-        });
+        app.open_help();
+        app.select_setting(SettingId::TempCleanThresholdMb);
+        app.open_setting_input();
         app.open_usage_question();
         app.open_usage_preview();
-        app.overlays.crash_report = Some(dummy_crash_report());
-        app.pending_confirm = Some(ConfirmRequest::Remove);
+        app.overlays.crash_offer = Some(dummy_crash_offer());
+        app.open_crash_report();
+        app.open_confirm(ConfirmRequest::Remove);
 
-        let s1 = build_state(&mut app);
+        assert_eq!(app.active_modal_kind(), Some(ActiveModalKind::Confirm));
+        let s1 = build_state(&app, &models);
         assert_eq!(s1.active_modal, MODAL_CONFIRM);
-        assert!(s1.confirm_is_danger);
+        assert!(s1.confirm_is_danger && !s1.confirm_body.is_empty());
 
-        app.pending_confirm = None;
-        assert_eq!(build_state(&mut app).active_modal, MODAL_CRASH_REPORT);
+        app.dismiss_confirm();
+        assert_eq!(app.active_modal_kind(), Some(ActiveModalKind::CrashReport));
+        assert_eq!(build_state(&app, &models).active_modal, MODAL_CRASH_REPORT);
 
-        app.overlays.crash_report = None;
-        let s3 = build_state(&mut app);
+        app.close_crash_report();
+        assert_eq!(app.active_modal_kind(), Some(ActiveModalKind::UsagePreview));
+        let s3 = build_state(&app, &models);
         assert_eq!(s3.active_modal, MODAL_USAGE_PREVIEW);
         assert!(!s3.usage_preview_text.is_empty());
 
-        app.usage.preview = None;
-        let s4 = build_state(&mut app);
+        app.close_usage_preview();
+        assert_eq!(app.active_modal_kind(), Some(ActiveModalKind::UsageConsent));
+        let s4 = build_state(&app, &models);
         assert_eq!(s4.active_modal, MODAL_USAGE_CONSENT);
         assert!(s4.usage_consent_checked && !app.config.share_usage_data);
 
-        app.usage.question = false;
-        let s5 = build_state(&mut app);
+        app.answer_usage_question(false);
+        assert_eq!(app.active_modal_kind(), Some(ActiveModalKind::SettingInput));
+        let s5 = build_state(&app, &models);
         assert_eq!(s5.active_modal, MODAL_SETTING_INPUT);
         assert_eq!(s5.input_buffer.as_str(), "500");
 
-        app.overlays.setting_input = None;
-        assert_eq!(build_state(&mut app).active_modal, MODAL_HELP);
+        app.cancel_setting_input();
+        assert_eq!(app.active_modal_kind(), Some(ActiveModalKind::Help));
+        assert_eq!(build_state(&app, &models).active_modal, MODAL_HELP);
 
-        app.overlays.show_help = false;
-        assert_eq!(build_state(&mut app).active_modal, MODAL_NONE);
+        app.close_help();
+        assert_eq!(app.active_modal_kind(), None);
+        assert_eq!(build_state(&app, &models).active_modal, MODAL_NONE);
     }
 
     #[test]
     fn help_shortcuts_clipboard_seam_and_path_wrapping_invariants() {
+        let models = UiModels::default();
         let host = RecordingHost::shared();
         let mut app = App::with_host(host.clone());
-        app.overlays.show_help = true;
+        app.open_help();
         app.config.advanced_mode = false;
-        let easy_count = build_state(&mut app).help_shortcuts.row_count();
+        let easy_count = build_state(&app, &models).help_shortcuts.row_count();
         app.config.advanced_mode = true;
-        assert!(build_state(&mut app).help_shortcuts.row_count() > easy_count);
+        assert!(build_state(&app, &models).help_shortcuts.row_count() > easy_count);
 
         copy_to_clipboard_for_app(&mut app, r#"{"event":"scan"}"#, "Copied JSON.");
         assert_eq!(host.copied_texts(), vec![r#"{"event":"scan"}"#.to_string()]);

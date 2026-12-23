@@ -3,10 +3,10 @@
 use crate::app::App;
 use crate::app::state::waits_for_restart;
 use crate::engine::issue::{BY_HAND, Issue, RiskScore, Severity};
+use crate::gui::bridge::{UiModels, sync_vec_model};
 use crate::gui::{FindingDetail, FindingItem, FindingsState};
 use crate::utils::fs_stats::format_bytes;
-use slint::{ModelRc, SharedString, VecModel};
-use std::rc::Rc;
+use slint::SharedString;
 
 fn severity_int(severity: Severity) -> i32 {
     match severity {
@@ -81,41 +81,6 @@ fn row_tag(issue: &Issue) -> (&'static str, i32) {
     }
 }
 
-fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    haystack.to_lowercase().contains(needle_lower)
-}
-
-/// Count `(critical, warning, info)` findings under the current search and
-/// module filters (excluding the active severity filter so pill counters remain
-/// informative when toggling severities).
-pub(crate) fn severity_counts(app: &App) -> (usize, usize, usize) {
-    let query_lower = (!app.search_query.is_empty()).then(|| app.search_query.to_lowercase());
-    let (mut crit, mut warn, mut info) = (0usize, 0usize, 0usize);
-    for issue in &app.issues {
-        if let Some(ref mod_id) = app.module_filter
-            && &issue.module_id != mod_id
-        {
-            continue;
-        }
-        if let Some(ref q) = query_lower {
-            let matched = contains_ci(&issue.title, q)
-                || contains_ci(&issue.description, q)
-                || contains_ci(&issue.category, q)
-                || contains_ci(&issue.module_id, q)
-                || contains_ci(&issue.technical_details, q);
-            if !matched {
-                continue;
-            }
-        }
-        match issue.severity {
-            Severity::Critical => crit += 1,
-            Severity::Warning => warn += 1,
-            Severity::Info => info += 1,
-        }
-    }
-    (crit, warn, info)
-}
-
 /// What a repair does, step by step, apart from what it costs or cannot undo
 /// and from what is merely good to know.
 struct FixText {
@@ -168,17 +133,14 @@ fn build_fix_text(app: &App, issue: &Issue) -> FixText {
     }
 }
 
-pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
+pub fn build_state(app: &App, models: &UiModels) -> FindingsState {
     let indices = app.filtered_issue_indices();
     let shown = indices.len();
     let total = app.issues.len();
-    let fixable = app
-        .issues
-        .iter()
-        .filter(|i| !i.is_fixed && !i.advice_only && !waits_for_restart(i))
-        .count();
-    let selected_count = app.issues.iter().filter(|i| i.will_repair()).count();
-    let (crit_count, warn_count, info_count) = severity_counts(app);
+    let fixable = app.repairable_issue_count();
+    let selected_count = app.selected_for_repair_count();
+    let (crit_count, warn_count, info_count) = app.filtered_severity_counts();
+    let selected_filtered_index = app.selected_filtered_index();
     let archived = match app.scan.archived_issues.len() {
         0 => String::new(),
         n => format!(" · {n} archived"),
@@ -206,7 +168,7 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
     for (idx, (id, name, ..)) in app.module_statuses.iter().enumerate() {
         let count = app.issues.iter().filter(|i| &i.module_id == id).count();
         module_labels.push(format!("{name} ({count})").into());
-        if app.module_filter.as_deref() == Some(id.as_str()) {
+        if app.module_filter() == Some(id.as_str()) {
             module_filter_index = (idx + 1) as i32;
         }
     }
@@ -240,12 +202,12 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
                 row_mode,
                 status_badge: status_badge.into(),
                 status_badge_tone,
-                highlighted: pos == app.selected_filtered_index,
+                highlighted: pos == selected_filtered_index,
             }
         })
         .collect();
 
-    let detail = if let Some(&issue_index) = indices.get(app.selected_filtered_index) {
+    let detail = if let Some(&issue_index) = indices.get(selected_filtered_index) {
         let issue = &app.issues[issue_index];
         let module_name = module_display_name(app, &issue.module_id);
         let fix = build_fix_text(app, issue);
@@ -270,9 +232,9 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
                 "What Repair does".into()
             },
             recommended_fix: issue.recommended_fix.clone().into(),
-            fix_steps: ModelRc::from(Rc::new(VecModel::from(fix.steps))),
-            fix_warnings: ModelRc::from(Rc::new(VecModel::from(fix.warnings))),
-            fix_notes: ModelRc::from(Rc::new(VecModel::from(fix.notes))),
+            fix_steps: sync_vec_model(&models.fix_steps, &fix.steps),
+            fix_warnings: sync_vec_model(&models.fix_warnings, &fix.warnings),
+            fix_notes: sync_vec_model(&models.fix_notes, &fix.notes),
         }
     } else {
         FindingDetail {
@@ -291,25 +253,25 @@ pub fn build_state(app: &App, focus_search_tick: i32) -> FindingsState {
             technical_details: SharedString::new(),
             fix_heading: SharedString::new(),
             recommended_fix: SharedString::new(),
-            fix_steps: ModelRc::default(),
-            fix_warnings: ModelRc::default(),
-            fix_notes: ModelRc::default(),
+            fix_steps: sync_vec_model(&models.fix_steps, &[]),
+            fix_warnings: sync_vec_model(&models.fix_warnings, &[]),
+            fix_notes: sync_vec_model(&models.fix_notes, &[]),
         }
     };
 
     FindingsState {
-        search_query: app.search_query.clone().into(),
-        focus_search_tick,
-        severity_filter: app.severity_filter.map(severity_int).unwrap_or(-1),
+        search_query: app.search_query().into(),
+        focus_search_tick: app.search_focus_tick(),
+        severity_filter: app.severity_filter().map(severity_int).unwrap_or(-1),
         critical_count: crit_count as i32,
         warning_count: warn_count as i32,
         info_count: info_count as i32,
         module_filter_index,
-        module_filter_labels: ModelRc::from(Rc::new(VecModel::from(module_labels))),
+        module_filter_labels: sync_vec_model(&models.module_filter_labels, &module_labels),
         has_active_filters: app.has_active_filters(),
         summary_text: summary_text.into(),
         selection_locked: app.selection_locked(),
-        items: ModelRc::from(Rc::new(VecModel::from(items))),
+        items: sync_vec_model(&models.findings_items, &items),
         detail,
     }
 }
@@ -343,9 +305,13 @@ mod tests {
         issue
     }
 
+    fn build(app: &App) -> FindingsState {
+        build_state(app, &UiModels::default())
+    }
+
     #[test]
     fn empty_and_populated_rows_project_tones_modes_and_severity_counts() {
-        let empty = build_state(&App::new(), 0);
+        let empty = build(&App::new());
         assert_eq!(empty.items.row_count(), 0);
         assert!(!empty.detail.has_selection && empty.severity_filter == -1);
 
@@ -380,8 +346,11 @@ mod tests {
             fixed,
             failed,
         ];
+        for _ in 0..3 {
+            app.request_search_focus();
+        }
 
-        let state = build_state(&app, 3);
+        let state = build(&app);
         assert_eq!(state.focus_search_tick, 3);
         let projected: Vec<(i32, i32)> = (0..state.items.row_count())
             .map(|i| {
@@ -396,10 +365,10 @@ mod tests {
         );
 
         // Severity counts respect module filter but ignore active severity filter.
-        app.severity_filter = Some(Severity::Critical);
-        assert_eq!(severity_counts(&app), (1, 2, 3));
-        app.module_filter = Some("network".into());
-        assert_eq!(severity_counts(&app), (0, 1, 2));
+        app.toggle_severity_filter(Severity::Critical);
+        assert_eq!(app.filtered_severity_counts(), (1, 2, 3));
+        app.set_module_filter(Some("network".into()));
+        assert_eq!(app.filtered_severity_counts(), (0, 1, 2));
     }
 
     #[test]
@@ -425,15 +394,15 @@ mod tests {
         .with_selected(false);
         app.issues = vec![winsxs, recycle];
 
-        let state0 = build_state(&app, 0);
+        let state0 = build(&app);
         assert!(state0.detail.has_selection);
         // The step stays a step; reboot and file deletion warn, the space is a note.
         assert_eq!(state0.detail.fix_steps.row_count(), 1);
         assert_eq!(state0.detail.fix_warnings.row_count(), 2);
         assert!(state0.detail.fix_notes.row_count() >= 1);
 
-        app.selected_filtered_index = 1;
-        let state1 = build_state(&app, 0);
+        app.select_filtered_row(1);
+        let state1 = build(&app);
         let row = state1.items.row_data(1).unwrap();
         assert_eq!(row.status_badge_tone, 3);
         assert!(!row.is_selected && state1.detail.risk_tone == 2);

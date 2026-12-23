@@ -114,12 +114,9 @@ fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
 
     let mut app = App::new();
     app.request_remove();
-    let cached = app
-        .overlays
-        .cached_remove_body
-        .clone()
-        .expect("cached body");
-    assert_eq!(app.confirm_body().as_deref(), Some(cached.as_slice()));
+    let cached = app.confirm_body().expect("precomputed body").to_vec();
+    // Repeated read-only reads return the exact body built on open.
+    assert_eq!(app.confirm_body(), Some(cached.as_slice()));
     let joined = cached.join("\n");
     let config_dir = AppConfig::config_path()
         .parent()
@@ -133,7 +130,7 @@ fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
         .to_string();
     assert!(joined.contains(&config_dir) && joined.contains(&backup_parent));
     app.dismiss_confirm();
-    assert!(app.overlays.cached_remove_body.is_none());
+    assert!(app.confirm_body().is_none());
 }
 
 #[tokio::test]
@@ -142,25 +139,25 @@ async fn update_notice_and_install_dialog_state_transitions() {
     app.available_update = Some(update_info(Some(sample_download())));
     app.show_update_notice();
     assert!(matches!(
-        app.pending_confirm,
-        Some(ConfirmRequest::UpdateAvailable { download: Some(ref d), .. })
+        app.pending_confirm(),
+        Some(ConfirmRequest::UpdateAvailable { download: Some(d), .. })
             if d.binary_name == "winmedic-v0.2.0.exe"
     ));
 
-    app.pending_confirm = None;
+    app.dismiss_confirm();
     app.is_updating = true;
     app.show_update_notice();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
 
     let mut app = App::new();
-    app.pending_confirm = Some(update_request(None));
+    app.open_confirm(update_request(None));
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && !app.is_updating && app.status_message.is_some());
+    assert!(app.pending_confirm().is_none() && !app.is_updating && app.status_message.is_some());
 
     let mut app = App::new();
-    app.pending_confirm = Some(update_request(Some(sample_download())));
+    app.open_confirm(update_request(Some(sample_download())));
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && app.is_updating && app.status_message.is_some());
+    assert!(app.pending_confirm().is_none() && app.is_updating && app.status_message.is_some());
 
     let mut app = App::new();
     app.available_update = Some(update_info(Some(sample_download())));
@@ -181,15 +178,15 @@ fn restart_confirm_handles_success_refusal_and_dismiss() {
 
     // Inert confirm sets should_quit.
     let mut app = App::new();
-    app.pending_confirm = Some(req());
+    app.open_confirm(req());
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && app.should_quit);
+    assert!(app.pending_confirm().is_none() && app.should_quit);
 
     // Refused OS restart leaves window open and records failure reason.
     let host = RecordingHost::shared();
     host.set_restart_result(Err("shutdown.exe exited with code 1190".to_string()));
     let mut app = App::with_host(host.clone());
-    app.pending_confirm = Some(req());
+    app.open_confirm(req());
     app.confirm_pending_action();
     assert_eq!(host.restart_calls(), 1);
     assert!(!app.should_quit);
@@ -201,9 +198,9 @@ fn restart_confirm_handles_success_refusal_and_dismiss() {
 
     // Dismissing postpones without quitting.
     let mut app = App::new();
-    app.pending_confirm = Some(req());
+    app.open_confirm(req());
     app.dismiss_confirm();
-    assert!(app.pending_confirm.is_none() && !app.should_quit && app.status_message.is_some());
+    assert!(app.pending_confirm().is_none() && !app.should_quit && app.status_message.is_some());
 }
 
 #[test]
@@ -219,16 +216,19 @@ fn remove_flow_guards_busy_states_dismiss_and_disables_persistence() {
         let mut app = App::new();
         make_busy(&mut app);
         app.request_remove();
-        assert!(app.pending_confirm.is_none() && app.status_message.is_some());
+        assert!(app.pending_confirm().is_none() && app.status_message.is_some());
     }
 
     // Dismissing removal changes nothing.
     let mut app = App::new();
     app.config.verbose_logging = true;
     app.request_remove();
-    assert!(matches!(app.pending_confirm, Some(ConfirmRequest::Remove)));
+    assert!(matches!(
+        app.pending_confirm(),
+        Some(ConfirmRequest::Remove)
+    ));
     app.dismiss_confirm();
-    assert!(app.config.verbose_logging && app.pending_confirm.is_none() && !app.should_quit);
+    assert!(app.config.verbose_logging && app.pending_confirm().is_none() && !app.should_quit);
 
     // Confirming removal invokes host once, disables all persistence, clears parked update, and quits.
     let dir = TempDir::new("remove_disables_persistence");

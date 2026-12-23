@@ -3,7 +3,7 @@
 //! Anything that touches the system without the user having just pressed the
 //! key for it goes through a [`ConfirmRequest`] first.
 
-use super::state::App;
+use super::state::{App, ConfirmModal};
 use super::{BackgroundEvent, DropGuard};
 use crate::config::AppConfig;
 use crate::utils::self_remove;
@@ -234,36 +234,46 @@ impl ConfirmRequest {
 }
 
 impl App {
-    /// Dialog body for the currently open confirmation modal, reusing the
-    /// precomputed [`ConfirmRequest::Remove`] body so Win32/FS calls are not
-    /// repeated on every GUI frame.
-    pub fn confirm_body(&mut self) -> Option<Vec<String>> {
-        let request = self.pending_confirm.as_ref()?;
-        if matches!(request, ConfirmRequest::Remove) {
-            return Some(
-                self.overlays
-                    .cached_remove_body
-                    .get_or_insert_with(|| ConfirmRequest::Remove.body())
-                    .clone(),
-            );
+    /// Currently open confirmation request, if any.
+    pub fn pending_confirm(&self) -> Option<&ConfirmRequest> {
+        self.modals.confirm.as_ref().map(|m| &m.request)
+    }
+
+    /// Read-only precomputed dialog body for the currently open confirmation
+    /// modal. Built once when the confirmation modal opens so GUI projection
+    /// never mutates [`App`] or runs Win32/FS queries per frame.
+    pub fn confirm_body(&self) -> Option<&[String]> {
+        self.modals.confirm.as_ref().map(|m| m.body.as_slice())
+    }
+
+    /// Open a confirmation modal, precomputing its body once on open.
+    pub fn open_confirm(&mut self, request: ConfirmRequest) {
+        self.modals.confirm = Some(ConfirmModal::new(request));
+    }
+
+    /// Open `request` immediately if no confirmation modal is active, or queue
+    /// it as a deferred confirmation to promote once the active one closes.
+    pub(super) fn open_or_defer_confirm(&mut self, request: ConfirmRequest) {
+        if self.modals.confirm.is_none() {
+            self.open_confirm(request);
+        } else {
+            self.modals.deferred_confirm = Some(request);
         }
-        Some(request.body())
     }
 
     fn promote_deferred_confirm(&mut self) {
-        if self.pending_confirm.is_none()
+        if self.modals.confirm.is_none()
             && !self.should_quit
             && !self.is_busy()
-            && let Some(next) = self.overlays.deferred_confirm.take()
+            && let Some(next) = self.modals.deferred_confirm.take()
         {
-            self.pending_confirm = Some(next);
+            self.open_confirm(next);
         }
     }
 
     pub fn dismiss_confirm(&mut self) {
-        self.overlays.cached_remove_body = None;
-        if let Some(request) = self.pending_confirm.take() {
-            match request {
+        if let Some(modal) = self.modals.confirm.take() {
+            match modal.request {
                 ConfirmRequest::Rollback { .. } => {
                     self.status_message = Some("Cancelled - nothing was changed.".to_string());
                 }
@@ -300,8 +310,7 @@ impl App {
                 Some("WinMedic is still working. Remove it once that has finished.".to_string());
             return;
         }
-        self.overlays.cached_remove_body = Some(ConfirmRequest::Remove.body());
-        self.pending_confirm = Some(ConfirmRequest::Remove);
+        self.open_confirm(ConfirmRequest::Remove);
     }
 
     /// Close the window and have `main` remove WinMedic once it has closed
@@ -328,13 +337,13 @@ impl App {
     pub fn show_update_notice(&mut self) {
         // Reopening the dialog mid-install would offer to start a second
         // download onto the same staging file.
-        if self.pending_confirm.is_some() || self.is_updating {
+        if self.pending_confirm().is_some() || self.is_updating {
             return;
         }
         let Some(info) = self.available_update.clone() else {
             return;
         };
-        self.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
+        self.open_confirm(ConfirmRequest::UpdateAvailable {
             current_version: info.current_version,
             latest_version: info.latest_version,
             release_url: info.release_url,
@@ -447,7 +456,7 @@ impl App {
             self.update.restart_into = None;
             return;
         }
-        if self.is_busy() || self.dialog_open() || self.overlays.deferred_confirm.is_some() {
+        if self.is_busy() || self.dialog_open() || self.modals.deferred_confirm.is_some() {
             return;
         }
         let Some(exe) = self.update.restart_into.take() else {
@@ -465,12 +474,11 @@ impl App {
 
     /// Execute whatever action the confirmation dialog was asking about.
     pub fn confirm_pending_action(&mut self) {
-        self.overlays.cached_remove_body = None;
-        let Some(request) = self.pending_confirm.take() else {
+        let Some(modal) = self.modals.confirm.take() else {
             return;
         };
 
-        match request {
+        match modal.request {
             ConfirmRequest::Rollback {
                 description,
                 file_path,
@@ -530,7 +538,7 @@ impl App {
                 self.promote_deferred_confirm();
             }
             ConfirmRequest::RestartRequired { .. } => {
-                self.overlays.deferred_confirm = None;
+                self.modals.deferred_confirm = None;
                 if let Err(e) = self.host.restart_system() {
                     self.status_message = Some(format!("System restart failed: {}", e));
                 } else {
@@ -538,7 +546,7 @@ impl App {
                 }
             }
             ConfirmRequest::Remove => {
-                self.overlays.deferred_confirm = None;
+                self.modals.deferred_confirm = None;
                 self.remove_from_this_pc();
             }
             ConfirmRequest::RepairWithoutRestorePoint { .. } => {

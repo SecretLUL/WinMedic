@@ -47,8 +47,9 @@ pub use input::{Key, handle_key};
 pub use scan_state::ScanState;
 pub use settings::SettingsPage;
 pub use state::{
-    App, ManualUpdateStatus, RepairSession, SafetyFocus, SafetyState, ScanSession, SettingInput,
-    UiOverlays, UpdateState, UsageState,
+    ActiveModal, ActiveModalKind, App, ConfirmModal, ManualUpdateStatus, RepairSession,
+    SafetyFocus, SafetyState, ScanSession, SettingInput, UiOverlays, UpdateState,
+    UsageConsentState, UsageState,
 };
 
 /// Maximum number of log lines kept in memory for scan and repair terminal buffers.

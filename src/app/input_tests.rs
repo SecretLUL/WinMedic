@@ -49,7 +49,7 @@ fn app_with_issues() -> App {
 fn modals_and_overlays_absorb_shortcuts_and_only_accept_own_keys() {
     // 1. Pending confirmation absorbs arbitrary keys, dismisses on Esc/n/N, confirms on y.
     let mut a = app();
-    a.pending_confirm = Some(ConfirmRequest::Remove);
+    a.open_confirm(ConfirmRequest::Remove);
     for key in [
         Key::Char('q'),
         Key::Char(' '),
@@ -58,34 +58,37 @@ fn modals_and_overlays_absorb_shortcuts_and_only_accept_own_keys() {
         Key::F7,
     ] {
         handle_key(&mut a, key);
-        assert!(a.pending_confirm.is_some(), "{key:?} must not close modal");
+        assert!(
+            a.pending_confirm().is_some(),
+            "{key:?} must not close modal"
+        );
     }
     assert!(!a.should_quit && a.config.advanced_mode);
 
     for dismiss in [Key::Esc, Key::Char('n'), Key::Char('N')] {
-        a.pending_confirm = Some(ConfirmRequest::Remove);
+        a.open_confirm(ConfirmRequest::Remove);
         handle_key(&mut a, dismiss);
-        assert!(a.pending_confirm.is_none(), "{dismiss:?} must dismiss");
+        assert!(a.pending_confirm().is_none(), "{dismiss:?} must dismiss");
     }
 
-    a.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
+    a.open_confirm(ConfirmRequest::UpdateAvailable {
         current_version: "0.1.0".into(),
         latest_version: "0.2.0".into(),
         release_url: "https://example.com".into(),
         download: None,
     });
     handle_key(&mut a, Key::Char('y'));
-    assert!(a.pending_confirm.is_none());
+    assert!(a.pending_confirm().is_none());
 
     // 2. Help overlay absorbs navigation/mode keys and closes on Esc.
     let mut a = app();
-    a.overlays.show_help = true;
+    a.open_help();
     a.active_tab = TAB_HOME;
     handle_key(&mut a, Key::Char('2'));
     handle_key(&mut a, Key::F7);
-    assert!(a.overlays.show_help && a.active_tab == TAB_HOME && a.config.advanced_mode);
+    assert!(a.is_help_open() && a.active_tab == TAB_HOME && a.config.advanced_mode);
     handle_key(&mut a, Key::Esc);
-    assert!(!a.overlays.show_help);
+    assert!(!a.is_help_open());
 
     // 3. SettingInput modal absorbs global shortcuts and cancels without saving on Esc.
     let mut a = app();
@@ -93,12 +96,57 @@ fn modals_and_overlays_absorb_shortcuts_and_only_accept_own_keys() {
     a.active_tab = TAB_SETTINGS;
     a.select_setting(SettingId::TempCleanThresholdMb);
     handle_key(&mut a, Key::Enter);
-    assert!(a.overlays.setting_input.is_some());
+    assert!(a.setting_input().is_some());
     handle_key(&mut a, Key::Char('q'));
     handle_key(&mut a, Key::Char('s'));
     assert!(!a.should_quit && !a.scan.is_scanning);
     handle_key(&mut a, Key::Esc);
-    assert!(a.overlays.setting_input.is_none() && a.config.temp_clean_threshold_mb == 500);
+    assert!(a.setting_input().is_none() && a.config.temp_clean_threshold_mb == 500);
+}
+
+#[test]
+fn active_modal_precedence_routes_esc_one_layer_at_a_time() {
+    use crate::app::crash_offer::CrashOffer;
+    use crate::utils::crash_report::Crash;
+
+    let mut a = app();
+    a.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    a.open_help();
+    a.select_setting(SettingId::TempCleanThresholdMb);
+    a.open_setting_input();
+    a.open_usage_question();
+    a.open_usage_preview();
+    a.overlays.crash_offer = Some(CrashOffer {
+        crash: Crash {
+            when: chrono::Utc::now(),
+            summary: "panic in test".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            windows: Some("Windows 11".into()),
+            mode: Some("gui".into()),
+            log: "trace".into(),
+        },
+        earlier: 0,
+    });
+    a.open_crash_report();
+    a.open_confirm(ConfirmRequest::Remove);
+
+    let expected_order = [
+        ActiveModalKind::Confirm,
+        ActiveModalKind::CrashReport,
+        ActiveModalKind::UsagePreview,
+        ActiveModalKind::UsageConsent,
+        ActiveModalKind::SettingInput,
+        ActiveModalKind::Help,
+    ];
+    for expected in expected_order {
+        assert_eq!(a.active_modal_kind(), Some(expected));
+        // Unrelated shortcuts never leak to lower layers or main shell.
+        handle_key(&mut a, Key::Char('s'));
+        assert!(!a.scan.is_scanning);
+        handle_key(&mut a, Key::Esc);
+    }
+    assert_eq!(a.active_modal_kind(), None);
+    assert!(!a.dialog_open());
 }
 
 #[test]
@@ -114,20 +162,22 @@ fn usage_consent_modal_blocks_all_shortcuts_and_esc_declines() {
         Key::F7,
     ] {
         let mut a = app();
-        a.usage.question = true;
+        a.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+        a.open_usage_question();
         let mode = a.config.advanced_mode;
         handle_key(&mut a, key);
-        assert!(a.usage.question && !a.config.share_usage_data);
+        assert!(a.usage_consent().is_some() && !a.config.share_usage_data);
         assert!(!a.scan.is_scanning && a.config.advanced_mode == mode);
     }
 
     let mut a = app();
-    a.usage.question = true;
-    a.usage.preview = Some("[]".to_string());
+    a.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
+    a.open_usage_question();
+    a.open_usage_preview();
     handle_key(&mut a, Key::Esc);
-    assert!(a.usage.preview.is_none() && a.usage.question);
+    assert!(a.usage_preview().is_none() && a.usage_consent().is_some());
     handle_key(&mut a, Key::Esc);
-    assert!(!a.usage.question && !a.config.share_usage_data);
+    assert!(a.usage_consent().is_none() && !a.config.share_usage_data);
 }
 
 #[test]
@@ -166,7 +216,7 @@ fn global_navigation_mode_toggle_quit_and_unbound_keys() {
     for key in [Key::Unbound, Key::Char('§')] {
         handle_key(&mut a, key);
     }
-    assert!(!a.should_quit && !a.overlays.show_help);
+    assert!(!a.should_quit && !a.is_help_open());
 
     // Both 'q' and 'Q' quit.
     for c in ['q', 'Q'] {
@@ -192,7 +242,7 @@ fn findings_view_selection_filters_dry_run_and_cursor_keys() {
         handle_key(&mut a, key);
     }
     assert!(!a.issues[0].is_selected && a.issues[1].is_selected);
-    assert!(!a.overlays.focus_search && a.severity_filter.is_none());
+    assert!(a.search_focus_tick() == 0 && a.severity_filter().is_none());
 
     // On Home tab: a/n/Space toggle selection, / focuses search, c toggles filter, d/D toggle dry_run.
     a.active_tab = TAB_HOME;
@@ -206,7 +256,7 @@ fn findings_view_selection_filters_dry_run_and_cursor_keys() {
     assert!(a.issues.iter().all(|i| !i.is_selected));
 
     handle_key(&mut a, Key::Char('/'));
-    assert!(a.overlays.focus_search && a.search_query.is_empty());
+    assert!(a.search_focus_tick() > 0 && a.search_query().is_empty());
 
     handle_key(&mut a, Key::Char('c'));
     assert_eq!(a.severity_filter, Some(Severity::Critical));
@@ -275,7 +325,7 @@ fn settings_tab_adjustments_backup_focus_and_u_key() {
     handle_key(&mut a, Key::Char('b'));
     assert!(!a.backups_focused());
     handle_key(&mut a, Key::Char('u'));
-    assert!(a.pending_confirm.is_none());
+    assert!(a.pending_confirm().is_none());
 
     a.active_tab = TAB_SETTINGS;
     a.safety.backup_records = vec![backup("a"), backup("b"), backup("c")];
@@ -306,7 +356,7 @@ fn settings_tab_adjustments_backup_focus_and_u_key() {
     handle_key(&mut a, Key::Char('+'));
     handle_key(&mut a, Key::Enter);
     assert_eq!(a.config.temp_clean_threshold_mb, initial);
-    assert!(a.overlays.setting_input.is_none());
+    assert!(a.setting_input().is_none());
 
     handle_key(&mut a, Key::Esc);
     assert!(!a.backups_focused() && a.active_tab == TAB_SETTINGS);
@@ -318,7 +368,7 @@ fn settings_tab_adjustments_backup_focus_and_u_key() {
     a.safety.backup_records.clear();
     a.status_message = None;
     handle_key(&mut a, Key::Char('u'));
-    assert!(a.pending_confirm.is_none() && a.status_message.is_some());
+    assert!(a.pending_confirm().is_none() && a.status_message.is_some());
 }
 
 #[test]
@@ -344,11 +394,11 @@ fn easy_mode_disables_hidden_home_controls_but_keeps_settings_and_help() {
         handle_key(&mut a, key);
     }
     assert!(a.issues.iter().all(|i| i.is_selected));
-    assert!(!a.has_active_filters() && !a.overlays.focus_search && !a.dry_run);
-    assert_eq!(a.selected_filtered_index, 0);
+    assert!(!a.has_active_filters() && a.search_focus_tick() == 0 && !a.dry_run);
+    assert_eq!(a.selected_filtered_index(), 0);
 
     handle_key(&mut a, Key::Char('?'));
-    assert!(a.overlays.show_help);
+    assert!(a.is_help_open());
     handle_key(&mut a, Key::Esc);
 
     handle_key(&mut a, Key::Char('2'));

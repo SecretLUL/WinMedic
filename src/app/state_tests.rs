@@ -188,7 +188,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
     app.show_reboot_notice();
     assert!(!app.scan.is_scanning && !app.repair.is_fixing);
     assert_eq!(app.issues.len(), 2);
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     assert!(app.export_report().is_err());
     app.request_quit();
     assert!(!app.should_quit && app.quit_when_repairs_end);
@@ -201,7 +201,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
     app.is_updating = true;
     assert!(app.is_mutating());
     app.show_reboot_notice();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     app.request_quit();
     assert!(!app.should_quit && app.quit_when_repairs_end);
 
@@ -210,7 +210,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
     app.issues = vec![finding("dns")];
     app.start_scan();
     app.start_repairs();
-    app.pending_confirm = Some(ConfirmRequest::Rollback {
+    app.open_confirm(ConfirmRequest::Rollback {
         description: "b1".to_string(),
         key_path: r"HKCU\Test".to_string(),
         file_path: r"C:\b1.reg".to_string(),
