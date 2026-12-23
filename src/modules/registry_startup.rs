@@ -2,10 +2,11 @@ use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::registry::{self, RegValue};
+use crate::utils::registry::{
+    BackupSpec, DeleteValueOp, RegValue, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
 /// The two Run keys, each with the prefix of its findings' ids.
@@ -176,7 +177,7 @@ fn program_candidates(command: &str) -> Vec<PathBuf> {
 
 pub struct RegistryStartupModule {
     config: ModuleConfig,
-    runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     drive_type: DriveTypeSource,
     backup_dir: PathBuf,
     not_checked: crate::modules::Unchecked,
@@ -184,17 +185,31 @@ pub struct RegistryStartupModule {
 
 impl RegistryStartupModule {
     pub fn new(config: ModuleConfig) -> Self {
-        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_registry(registry)
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             config,
-            runner,
+            registry: Arc::new(WindowsRegistryStore::via_runner(runner)),
             drive_type: real_drive_type(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             not_checked: Default::default(),
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.config.auto_backup_registry)
     }
 
     /// For tests: drives other than the machine's own.
@@ -209,42 +224,12 @@ impl RegistryStartupModule {
         self
     }
 
-    /// Export `key_path` before it is modified.
-    ///
-    /// Fails closed: if backups are enabled but the export does not succeed, the
-    /// caller must abort rather than delete a value it cannot restore.
-    async fn backup_before_change(&self, key_path: &str, description: &str) -> Result<(), String> {
-        if !self.config.auto_backup_registry {
-            return Ok(());
-        }
-
-        RegBackupManager::with_dir(self.backup_dir.clone())
-            .export_key_with(&*self.runner, key_path, description)
-            .await
-            .map(|_| ())
-            .map_err(|e| {
-                format!(
-                    "Aborted: the registry backup of '{}' failed ({}). Nothing was changed.",
-                    key_path, e
-                )
-            })
-    }
-
-    /// The values of the Run key `key`; none when it does not exist.
-    ///
-    /// Read from the registry itself. Through `reg query` a path with a
-    /// character the console code page lacks arrived changed, the file it
-    /// then named did not exist, and a working entry was reported as
-    /// orphaned and deleted. Only a runner without the registry, a test's,
-    /// is asked for `reg query`.
+    /// The string values of the Run key `key`; empty when it does not exist.
     async fn run_values(&self, key: &str) -> Result<Vec<RegValue>, String> {
-        if let Some(values) = self.runner.registry_string_values(key) {
-            return values;
-        }
-        let keys = registry::query(&*self.runner, key, false)
-            .await?
-            .unwrap_or_default();
-        Ok(keys.into_iter().flat_map(|k| k.values).collect())
+        self.safe_registry()
+            .read_string_values(key, RegView::Default)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn extract_exe_path(raw_cmd: &str) -> Option<PathBuf> {
@@ -289,7 +274,7 @@ impl RegistryStartupModule {
     }
 
     /// Delete every Run value under `key` whose finding is `issue_id` and
-    /// whose file is still missing, then read the key back.
+    /// whose file is still missing, then read the key back via [`SafeRegistry`].
     async fn remove_orphans(
         &self,
         key: &str,
@@ -310,44 +295,25 @@ impl RegistryStartupModule {
             return Ok("The autostart entry is already gone.".to_string());
         }
 
-        self.backup_before_change(key, "Before deleting an orphaned Run value")
-            .await?;
-        for name in &names {
-            let out = self
-                .runner
-                .run(
-                    "reg.exe",
-                    &["delete", key, "/v", name, "/f"],
-                    Duration::from_secs(10),
-                )
-                .await?;
-            if !out.success {
-                return Err(format!(
-                    "The autostart entry '{name}' could not be deleted (reg delete exit code {:?}): {}",
-                    out.exit_code,
-                    out.stderr.trim()
-                ));
-            }
-        }
-
-        let left: Vec<String> = self
-            .run_values(key)
-            .await?
-            .into_iter()
-            .map(|v| v.name)
-            .filter(|n| names.contains(n))
+        let ops: Vec<DeleteValueOp> = names
+            .iter()
+            .map(|name| DeleteValueOp::new(key, name, RegView::Default))
             .collect();
-        if left.is_empty() {
-            Ok(format!(
-                "Removed the autostart entry '{}' from {key}.",
-                names.join("', '")
-            ))
-        } else {
-            Err(format!(
-                "The autostart entry '{}' is still in {key} after deleting it.",
-                left.join("', '")
-            ))
-        }
+        let backups = [BackupSpec::key(
+            key,
+            RegView::Default,
+            "Before deleting an orphaned Run value",
+        )];
+
+        self.safe_registry()
+            .delete_values_verified(&ops, &backups)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(format!(
+            "Removed the autostart entry '{}' from {key}.",
+            names.join("', '")
+        ))
     }
 }
 

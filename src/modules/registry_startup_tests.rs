@@ -320,7 +320,10 @@ async fn a_value_that_stays_is_a_failure() {
         .fix(&issue_id(RUN_KEYS[1].1, "Tool"), None)
         .await
         .unwrap_err();
-    assert!(err.contains("still in"), "{err}");
+    assert!(
+        err.contains("Tool") && err.contains("still present"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -411,45 +414,6 @@ fn unquoted_args_with_illegal_path_chars_do_not_hide_missing_program() {
     }
 }
 
-/// A runner that has the registry, as the real one does: the Run key
-/// under HKLM holds `values`, the one under HKCU nothing.
-struct WithRegistry {
-    commands: MockCommandRunner,
-    values: Vec<RegValue>,
-}
-
-#[async_trait::async_trait]
-impl CommandRunner for WithRegistry {
-    async fn run(
-        &self,
-        program: &str,
-        args: &[&str],
-        timeout: Duration,
-    ) -> Result<CmdOutput, String> {
-        self.commands.run(program, args, timeout).await
-    }
-
-    async fn run_streaming(
-        &self,
-        program: &str,
-        args: &[&str],
-        log_tx: Option<Sender<String>>,
-        timeout: Duration,
-    ) -> Result<CmdOutput, String> {
-        self.commands
-            .run_streaming(program, args, log_tx, timeout)
-            .await
-    }
-
-    fn registry_string_values(&self, key: &str) -> Option<Result<Vec<RegValue>, String>> {
-        Some(Ok(if key.starts_with("HKLM") {
-            self.values.clone()
-        } else {
-            Vec::new()
-        }))
-    }
-}
-
 /// A program under a folder whose name the console code page lacks is
 /// there, and its entry stays. `reg query` printed the path as
 /// `...Lukasz_?...` on a PC with code page 850: a file that does not
@@ -463,19 +427,18 @@ async fn an_entry_under_a_folder_the_code_page_lacks_is_not_orphaned() {
     let on_c = program.to_string_lossy().starts_with(['C', 'c']);
 
     let commands = MockCommandRunner::new();
-    let runner = WithRegistry {
-        commands: commands.clone(),
-        values: vec![RegValue {
-            name: "Tool".to_string(),
-            kind: "REG_SZ".to_string(),
-            data: format!("\"{}\" --tray", program.display()),
-        }],
-    };
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    store.insert_sz(
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+        "Tool",
+        format!("\"{}\" --tray", program.display()),
+    );
     let config = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
-    let module = RegistryStartupModule::with_runner(config, Arc::new(runner))
+    let module = RegistryStartupModule::with_runner(config, Arc::new(commands.clone()))
+        .with_registry(Arc::new(store))
         .with_drive_type(Arc::new(drives));
     let issues = module.scan(None).await.unwrap();
     assert!(issues.is_empty(), "{:?}", issues[0].title);

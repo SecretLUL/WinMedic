@@ -27,7 +27,9 @@ use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
-use crate::utils::registry;
+use crate::utils::registry::{
+    BackupSpec, RegData, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+};
 use crate::utils::service::{
     self, RestartOutcome, SERVICE_DISABLED, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
 };
@@ -366,6 +368,7 @@ pub fn search_index_finding(
 pub struct SearchIndexModule {
     config: ModuleConfig,
     runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     backup_dir: PathBuf,
     not_checked: crate::modules::Unchecked,
     edb_created: Option<EdbCreatedProbe>,
@@ -376,13 +379,18 @@ pub struct SearchIndexModule {
 
 impl SearchIndexModule {
     pub fn new(config: ModuleConfig) -> Self {
-        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_registry(registry)
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             config,
             runner,
+            registry,
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             not_checked: Default::default(),
             edb_created: None,
@@ -390,6 +398,18 @@ impl SearchIndexModule {
             last_rebuilt_at: Arc::new(Mutex::new(None)),
             rebuild_marker_path: None,
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.config.auto_backup_registry)
     }
 
     /// For tests: redirect registry backups and anchors to a temporary folder.
@@ -431,10 +451,7 @@ impl SearchIndexModule {
         }
         #[cfg(windows)]
         if !cfg!(test)
-            && self
-                .runner
-                .registry_string_values(WINDOWS_SEARCH_KEY)
-                .is_some()
+            && self.registry.is_live_host()
             && let Ok(key) =
                 crate::utils::acl::create_admin_only_key(crate::safety::reg_backup::MACHINE_KEY)
         {
@@ -442,7 +459,7 @@ impl SearchIndexModule {
         }
     }
 
-    fn read_persisted_rebuild_timestamp(&self) -> Option<DateTime<Utc>> {
+    async fn read_persisted_rebuild_timestamp(&self) -> Option<DateTime<Utc>> {
         if let Some(path) = &self.rebuild_marker_path {
             let text = std::fs::read_to_string(path).ok()?;
             return DateTime::parse_from_rfc3339(text.trim())
@@ -450,47 +467,41 @@ impl SearchIndexModule {
                 .map(|dt| dt.with_timezone(&Utc));
         }
         #[cfg(windows)]
-        if !cfg!(test)
-            && self
-                .runner
-                .registry_string_values(WINDOWS_SEARCH_KEY)
-                .is_some()
-        {
-            use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
-            let key = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-                .open_subkey_with_flags(
-                    crate::safety::reg_backup::MACHINE_KEY,
-                    KEY_READ | KEY_WOW64_64KEY,
-                )
-                .ok()?;
-            let text: String = key.get_value(REBUILD_TIMESTAMP_VALUE).ok()?;
-            return DateTime::parse_from_rfc3339(text.trim())
+        if !cfg!(test) && self.registry.is_live_host() {
+            let key_path = format!(r"HKLM\{}", crate::safety::reg_backup::MACHINE_KEY);
+            let val = self
+                .safe_registry()
+                .read_value(&key_path, REBUILD_TIMESTAMP_VALUE, RegView::Wow64_64)
+                .await
+                .ok()??;
+            return DateTime::parse_from_rfc3339(val.data.trim())
                 .ok()
                 .map(|dt| dt.with_timezone(&Utc));
         }
         None
     }
 
-    fn probe_edb_created(&self) -> Option<DateTime<Utc>> {
+    async fn probe_edb_created(&self) -> Option<DateTime<Utc>> {
         if let Some(probe) = &self.edb_created {
             return (probe)();
         }
-        if cfg!(test) {
+        if cfg!(test) || !self.registry.is_live_host() {
             return None;
         }
-        let reg_values = self.runner.registry_string_values(WINDOWS_SEARCH_KEY)?;
-        let data_dir = reg_values.ok().and_then(|vals| {
-            vals.into_iter()
-                .find(|v| v.name.eq_ignore_ascii_case("DataDirectory"))
-                .map(|v| v.data)
-        });
+        let data_dir = self
+            .safe_registry()
+            .read_value(WINDOWS_SEARCH_KEY, "DataDirectory", RegView::Default)
+            .await
+            .ok()
+            .flatten()
+            .map(|v| v.data);
         windows_edb_created_at(&default_windows_search_app_dir(data_dir.as_deref()))
     }
 
     async fn resolve_post_rebuild_cutoff(&self, dbg: &DebugTrace) -> Option<DateTime<Utc>> {
         let in_memory = self.last_rebuilt_at.lock().ok().and_then(|g| *g);
-        let persisted = self.read_persisted_rebuild_timestamp();
-        let edb_created = self.probe_edb_created();
+        let persisted = self.read_persisted_rebuild_timestamp().await;
+        let edb_created = self.probe_edb_created().await;
 
         let rebuild_query = wsearch_rebuild_query();
         let rebuild_args: Vec<&str> = rebuild_query.iter().map(String::as_str).collect();
@@ -521,40 +532,6 @@ impl SearchIndexModule {
         )
     }
 
-    /// Back up `SetupCompletedSuccessfully` (or the `Windows Search` key if
-    /// that value does not exist yet) into an HKLM-anchored `.reg` backup.
-    async fn backup_search_setup_flag(&self) -> Result<(), String> {
-        if !self.config.auto_backup_registry {
-            return Ok(());
-        }
-        let manager = RegBackupManager::with_dir(self.backup_dir.clone());
-        let existing =
-            registry::query_value(&*self.runner, WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE).await?;
-        let res = if existing.is_some() {
-            manager
-                .export_value_with(
-                    &*self.runner,
-                    WINDOWS_SEARCH_KEY,
-                    SETUP_COMPLETED_VALUE,
-                    "Before triggering Windows Search index rebuild",
-                )
-                .await
-        } else {
-            manager
-                .export_key_with(
-                    &*self.runner,
-                    WINDOWS_SEARCH_KEY,
-                    "Before triggering Windows Search index rebuild",
-                )
-                .await
-        };
-        res.map(|_| ()).map_err(|e| {
-            format!(
-                "the registry backup of '{WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE}' failed ({e})"
-            )
-        })
-    }
-
     /// Trigger a clean Windows Search index rebuild:
     /// 1. Guard on `auto_restart_services` and verify `WSearch` is not disabled.
     /// 2. Stop `WSearch` (and running dependents) and verify stopped via `sc query`.
@@ -575,6 +552,7 @@ impl SearchIndexModule {
             .await;
         }
 
+        let safe_reg = self.safe_registry();
         let outcome = service::with_stopped_services(
             self.runner.clone(),
             &[WSEARCH_SERVICE],
@@ -590,9 +568,6 @@ impl SearchIndexModule {
                         "Backing up Windows Search SetupCompletedSuccessfully registry value...",
                     )
                     .await;
-                    self.backup_search_setup_flag()
-                        .await
-                        .map_err(|e| format!("Aborted: {e}. Nothing was changed."))?;
                 }
 
                 send_fix_step(
@@ -601,64 +576,22 @@ impl SearchIndexModule {
                     "Setting SetupCompletedSuccessfully = 0 (REG_DWORD)...",
                 )
                 .await;
-                let write_res = self
-                    .runner
-                    .run(
-                        "reg.exe",
-                        &[
-                            "add",
-                            WINDOWS_SEARCH_KEY,
-                            "/v",
-                            SETUP_COMPLETED_VALUE,
-                            "/t",
-                            "REG_DWORD",
-                            "/d",
-                            "0",
-                            "/f",
-                        ],
-                        Duration::from_secs(10),
-                    )
-                    .await;
-                match write_res {
-                    Ok(out) if out.success => {}
-                    Ok(out) => {
-                        return Err(format!(
-                            "Could not write {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} (exit code {:?}): {}.",
-                            out.exit_code,
-                            out.stderr.trim()
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "Could not write {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} ({e})."
-                        ));
-                    }
-                }
 
-                // Read-back verification before starting WSearch again.
-                match registry::query_value(
-                    &*self.runner,
-                    WINDOWS_SEARCH_KEY,
-                    SETUP_COMPLETED_VALUE,
-                )
-                .await
-                {
-                    Ok(Some(val)) if val.number() == Some(0) => {}
-                    Ok(other) => {
-                        return Err(format!(
-                            "Verification failed: {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} reads back as {} instead of 0.",
-                            other.map_or_else(
-                                || "missing".to_string(),
-                                |v| format!("{} ({})", v.data, v.kind)
-                            )
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "Verification failed: could not read back {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} ({e})."
-                        ));
-                    }
-                }
+                safe_reg
+                    .set_value_verified(
+                        WINDOWS_SEARCH_KEY,
+                        SETUP_COMPLETED_VALUE,
+                        &RegData::Dword(0),
+                        RegView::Default,
+                        Some(BackupSpec::value_or_key(
+                            WINDOWS_SEARCH_KEY,
+                            SETUP_COMPLETED_VALUE,
+                            RegView::Default,
+                            "Before triggering Windows Search index rebuild",
+                        )),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
 
                 send_fix_step(
                     &tx_opt,
@@ -666,7 +599,7 @@ impl SearchIndexModule {
                     "Starting WSearch and verifying running state...",
                 )
                 .await;
-                Ok(())
+                Ok::<(), String>(())
             },
         )
         .await;
@@ -813,8 +746,10 @@ impl DiagnosticModule for SearchIndexModule {
         // If SetupCompletedSuccessfully == 0, Windows Search is actively
         // rebuilding Windows.edb right now. Do not re-flag pre-rebuild errors
         // or interrupt the rebuild in progress.
-        if let Ok(Some(val)) =
-            registry::query_value(&*self.runner, WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE).await
+        if let Ok(Some(val)) = self
+            .safe_registry()
+            .read_value(WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE, RegView::Default)
+            .await
         {
             if val.number() == Some(0) {
                 dbg.kv(

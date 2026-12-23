@@ -27,16 +27,16 @@ use crate::engine::issue::{
     BY_HAND, Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity,
 };
 use crate::modules::Repaired;
-use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, windows_root};
 use crate::utils::pnp::{PnpDevice, slug};
-use crate::utils::registry::{self, RegKeyValues, RegValue};
+use crate::utils::registry::{
+    self, BackupSpec, RegKeyValues, RegValue, RegView, RegistryStore, SafeRegistry,
+};
 use crate::utils::system_info::{DriveTypeSource, on_fixed_drive, real_drive_type};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// 64-bit Khronos Vulkan ICD registry key.
 pub const VULKAN_DRIVERS_KEY_X64: &str = r"HKLM\SOFTWARE\Khronos\Vulkan\Drivers";
@@ -143,23 +143,13 @@ impl VulkanFs for RealVulkanFs {
     }
 }
 
-/// Injectable UTF-16 registry seam for reading Khronos Vulkan ICD keys and
-/// verifying value existence without `reg.exe` console OEM codepage mangling.
-pub trait VulkanRegistry: Send + Sync {
-    /// Read all `REG_DWORD` values under `key_path` with full UTF-16 fidelity.
-    fn read_dword_values(&self, key_path: &str) -> Result<Vec<RegValue>, String>;
-    /// Check whether a value named `value_name` exists under `key_path` using
-    /// exact UTF-16 lookup.
-    fn value_exists(&self, key_path: &str, value_name: &str) -> Result<bool, String>;
-}
-
 /// Host environment dependencies injected into Vulkan ICD scanning and repair.
 #[derive(Clone)]
 pub struct VulkanEnv {
     pub drive_type: DriveTypeSource,
     pub windows_root: PathBuf,
     pub fs: Arc<dyn VulkanFs>,
-    registry: Option<Arc<dyn VulkanRegistry>>,
+    registry: Option<Arc<dyn RegistryStore>>,
 }
 
 impl VulkanEnv {
@@ -188,12 +178,23 @@ impl VulkanEnv {
         }
     }
 
-    /// Inject a custom UTF-16 [`VulkanRegistry`] seam (for tests exercising
-    /// native Unicode registry reads and read-back verification without
+    /// Inject a custom [`RegistryStore`] (for tests exercising native UTF-16
+    /// registry reads, WOW64 views, and read-back verification without
     /// touching host HKLM).
-    pub fn with_registry(mut self, registry: Arc<dyn VulkanRegistry>) -> Self {
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = Some(registry);
         self
+    }
+
+    /// Resolve the [`SafeRegistry`] to use for Vulkan operations: prefers an
+    /// explicit override attached to [`VulkanEnv`], otherwise uses `fallback`.
+    fn safe_registry(&self, fallback: &SafeRegistry) -> SafeRegistry {
+        match &self.registry {
+            Some(store) => SafeRegistry::new(Arc::clone(store))
+                .with_backup_dir(fallback.backup_dir().to_path_buf())
+                .with_auto_backup(fallback.auto_backup()),
+            None => fallback.clone(),
+        }
     }
 }
 
@@ -516,108 +517,21 @@ pub fn active_icd_paths(values: &[RegValue]) -> Vec<String> {
         .collect()
 }
 
-/// Enumerate `REG_DWORD` values from an open [`winreg::RegKey`] with full
-/// UTF-16 Unicode fidelity.
-#[cfg(windows)]
-fn read_dword_values_in_key(key: &winreg::RegKey) -> Vec<RegValue> {
-    use winreg::enums::RegType::REG_DWORD;
-    use winreg::types::FromRegValue;
-
-    let mut out = Vec::new();
-    for (name, val) in key.enum_values().flatten() {
-        if val.vtype != REG_DWORD || name.is_empty() {
-            continue;
-        }
-        if let Ok(num) = u32::from_reg_value(&val) {
-            out.push(RegValue {
-                name,
-                kind: "REG_DWORD".to_string(),
-                data: format!("0x{num:x}"),
-            });
-        }
-    }
-    out
-}
-
-/// Check whether `value_name` exists in an open [`winreg::RegKey`] using exact
-/// UTF-16 lookup (`RegQueryValueExW`), avoiding console OEM codepage mangling.
-#[cfg(windows)]
-fn value_exists_in_key(
-    key: &winreg::RegKey,
-    key_path: &str,
-    value_name: &str,
-) -> Result<bool, String> {
-    match key.get_raw_value(value_name) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("{key_path}\\{value_name} could not be read: {e}")),
-    }
-}
-
-/// Open an HKLM Vulkan registry key in the 64-bit view (`KEY_WOW64_64KEY`),
-/// returning `Ok(None)` when the key does not exist.
-#[cfg(windows)]
-fn open_hklm_key_winreg(key_path: &str) -> Result<Option<winreg::RegKey>, String> {
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
-
-    let subkey = key_path
-        .strip_prefix(r"HKLM\")
-        .or_else(|| key_path.strip_prefix(r"HKEY_LOCAL_MACHINE\"))
-        .ok_or_else(|| format!("Unsupported registry hive for Vulkan key: {key_path}"))?;
-
-    match winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_64KEY)
-    {
-        Ok(k) => Ok(Some(k)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{key_path} could not be read: {e}")),
-    }
-}
-
-/// Enumerate `REG_DWORD` values directly via `winreg` with full UTF-16 Unicode
-/// fidelity on live Windows.
-#[cfg(windows)]
-fn read_dword_values_winreg(key_path: &str) -> Result<Vec<RegValue>, String> {
-    Ok(open_hklm_key_winreg(key_path)?
-        .map(|key| read_dword_values_in_key(&key))
-        .unwrap_or_default())
-}
-
-/// Check whether `value_name` exists directly via `winreg` (`RegQueryValueExW`)
-/// with full UTF-16 Unicode fidelity on live Windows.
-#[cfg(windows)]
-fn value_exists_winreg(key_path: &str, value_name: &str) -> Result<bool, String> {
-    let Some(key) = open_hklm_key_winreg(key_path)? else {
-        return Ok(false);
-    };
-    value_exists_in_key(&key, key_path, value_name)
-}
-
-/// Read all values under one Khronos Vulkan `Drivers` key. Prefers an injected
-/// [`VulkanRegistry`], uses `winreg` on a live runner for full UTF-16 fidelity,
-/// and falls back to `reg.exe query` on mock runners.
+/// Read all values under one Khronos Vulkan `Drivers` key through
+/// [`SafeRegistry`] in the 64-bit view (`KEY_WOW64_64KEY` on live Win32, with
+/// `WOW6432Node` addressed explicitly for 32-bit ICDs).
 async fn read_vulkan_key_values(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     env: &VulkanEnv,
     arch: VulkanArch,
 ) -> Result<Vec<RegValue>, String> {
     let key = arch.key();
-    if let Some(reg) = env.registry.clone() {
-        let owned_key = key.to_string();
-        return tokio::task::spawn_blocking(move || reg.read_dword_values(&owned_key))
-            .await
-            .map_err(|e| format!("Vulkan registry read failed: {e}"))?;
-    }
-
-    #[cfg(windows)]
-    if runner.registry_string_values(key).is_some() {
-        let owned_key = key.to_string();
-        return tokio::task::spawn_blocking(move || read_dword_values_winreg(&owned_key))
-            .await
-            .map_err(|e| format!("Vulkan registry read failed: {e}"))?;
-    }
-
-    let Some(keys) = registry::query(runner, key, false).await? else {
+    let effective = env.safe_registry(reg);
+    let Some(keys) = effective
+        .query_key(key, RegView::Wow64_64, false)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(Vec::new());
     };
     let wanted = registry::expand_hive(key);
@@ -626,38 +540,6 @@ async fn read_vulkan_key_values(
         .find(|k| registry::expand_hive(&k.key).eq_ignore_ascii_case(&wanted))
         .map(|k| k.values)
         .unwrap_or_default())
-}
-
-/// Check whether `value_name` still exists under `key`. Prefers an injected
-/// [`VulkanRegistry`], uses `winreg` (UTF-16) on a live runner so non-OEM
-/// Unicode paths are never mangled by `reg.exe query`, and falls back to
-/// `registry::query_value` on mock runners.
-async fn vulkan_value_exists(
-    runner: &dyn CommandRunner,
-    env: &VulkanEnv,
-    key: &str,
-    value_name: &str,
-) -> Result<bool, String> {
-    if let Some(reg) = env.registry.clone() {
-        let owned_key = key.to_string();
-        let owned_value = value_name.to_string();
-        return tokio::task::spawn_blocking(move || reg.value_exists(&owned_key, &owned_value))
-            .await
-            .map_err(|e| format!("Vulkan registry read-back failed: {e}"))?;
-    }
-
-    #[cfg(windows)]
-    if runner.registry_string_values(key).is_some() {
-        let owned_key = key.to_string();
-        let owned_value = value_name.to_string();
-        return tokio::task::spawn_blocking(move || value_exists_winreg(&owned_key, &owned_value))
-            .await
-            .map_err(|e| format!("Vulkan registry read-back failed: {e}"))?;
-    }
-
-    Ok(registry::query_value(runner, key, value_name)
-        .await?
-        .is_some())
 }
 
 /// Whether `device` is a connected display adapter (graphics card), regardless
@@ -795,7 +677,7 @@ impl ActiveGpuContext {
 }
 
 async fn load_active_gpus(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     devices: &[PnpDevice],
 ) -> Result<Vec<ActiveGpuContext>, String> {
     let mut gpus = Vec::new();
@@ -805,7 +687,11 @@ async fn load_active_gpus(
         }
         let key = format!(r"{CLASS_KEY}\{}", card.driver);
         let wanted = registry::expand_hive(&key);
-        let Some(keys) = registry::query(runner, &key, false).await? else {
+        let Some(keys) = reg
+            .query_key(&key, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
             continue;
         };
         if let Some(values) = keys
@@ -960,12 +846,12 @@ fn orphan_icd_finding(module_id: &str, broken: &BrokenVulkanIcd, backing_up: boo
 }
 
 async fn collect_broken_icds(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     env: &VulkanEnv,
 ) -> Result<Vec<BrokenVulkanIcd>, String> {
     let mut broken = Vec::new();
     for arch in [VulkanArch::X64, VulkanArch::X86] {
-        let values = read_vulkan_key_values(runner, env, arch).await?;
+        let values = read_vulkan_key_values(reg, env, arch).await?;
         for manifest_path in active_icd_paths(&values) {
             if let Some(reason) = check_icd_entry(env, arch, &manifest_path) {
                 broken.push(BrokenVulkanIcd {
@@ -983,18 +869,18 @@ async fn collect_broken_icds(
 /// findings for broken entries (advice-only for active GPUs, repairable high-risk
 /// unticked findings for stale/orphaned leftovers).
 pub async fn findings(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     env: &VulkanEnv,
     devices: &[PnpDevice],
     module_id: &str,
     backing_up: bool,
 ) -> Result<Vec<Issue>, String> {
-    let broken = collect_broken_icds(runner, env).await?;
+    let broken = collect_broken_icds(reg, env).await?;
     if broken.is_empty() {
         return Ok(Vec::new());
     }
 
-    let active_gpus = load_active_gpus(runner, devices).await?;
+    let active_gpus = load_active_gpus(reg, devices).await?;
     let mut issues = Vec::new();
     let mut by_gpu: BTreeMap<usize, Vec<&BrokenVulkanIcd>> = BTreeMap::new();
     let mut orphans: Vec<&BrokenVulkanIcd> = Vec::new();
@@ -1026,10 +912,11 @@ pub async fn findings(
 
 /// Remove a dead/orphaned Khronos Vulkan ICD registry value after re-verifying
 /// it is still active (`DWORD 0`), broken on a fixed drive, and not owned by an
-/// active GPU; backs up via [`RegBackupManager`] when `backups` is `Some` and
+/// active GPU; backs up via [`SafeRegistry`] when `backups` is `Some` and
 /// verifies deletion via read-back.
 pub async fn repair_status(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     env: &VulkanEnv,
     issue_id: &str,
     backups: Option<&Path>,
@@ -1043,7 +930,7 @@ pub async fn repair_status(
     };
 
     let key = arch.key();
-    let values = read_vulkan_key_values(runner, env, arch).await?;
+    let values = read_vulkan_key_values(reg, env, arch).await?;
     let Some(manifest_path) = active_icd_paths(&values)
         .into_iter()
         .find(|path| orphan_issue_id(arch, path) == issue_id)
@@ -1066,7 +953,7 @@ pub async fn repair_status(
     };
 
     let devices = runner.connected_devices().await?;
-    let active_gpus = load_active_gpus(runner, &devices).await?;
+    let active_gpus = load_active_gpus(reg, &devices).await?;
     if let Some(gpu) = active_gpus
         .iter()
         .find(|gpu| gpu.owns_broken_icd(&broken, &env.windows_root))
@@ -1078,53 +965,33 @@ pub async fn repair_status(
         ));
     }
 
-    if let Some(dir) = backups {
-        RegBackupManager::with_dir(dir.to_path_buf())
-            .export_value_with(
-                runner,
+    let mut effective = env.safe_registry(reg);
+    let backup_spec = match backups {
+        Some(dir) => {
+            effective = effective
+                .with_backup_dir(dir.to_path_buf())
+                .with_auto_backup(true);
+            Some(BackupSpec::value(
                 key,
                 &manifest_path,
-                &format!(
+                RegView::Wow64_64,
+                format!(
                     "Before removing dead {} Vulkan ICD entry {}",
                     arch.label(),
                     broken.manifest_file_name()
                 ),
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Aborted: the registry backup of {key}\\{manifest_path} failed ({e}). Nothing was changed."
-                )
-            })?;
-    }
+            ))
+        }
+        None => {
+            effective = effective.with_auto_backup(false);
+            None
+        }
+    };
 
-    let del_out = runner
-        .run(
-            "reg.exe",
-            &["delete", key, "/v", &manifest_path, "/f"],
-            Duration::from_secs(10),
-        )
-        .await?;
-    if !del_out.success {
-        return Err(format!(
-            "Could not delete '{manifest_path}' from {key} (reg delete exit code {:?}): {}",
-            del_out.exit_code,
-            del_out.stderr.trim()
-        ));
-    }
-
-    let still_present = vulkan_value_exists(runner, env, key, &manifest_path)
+    effective
+        .delete_value_verified(key, &manifest_path, RegView::Wow64_64, backup_spec)
         .await
-        .map_err(|e| {
-            format!(
-                "Deleted '{manifest_path}' from {key}, but the entry could not be read back: {e}"
-            )
-        })?;
-    if still_present {
-        return Err(format!(
-            "reg delete ran, but '{manifest_path}' is still present under {key}."
-        ));
-    }
+        .map_err(|e| e.to_string())?;
 
     Ok(Repaired::Changed(format!(
         "Removed dead {} Vulkan ICD entry '{}' from {key}.{}",
@@ -1141,11 +1008,12 @@ pub async fn repair_status(
 /// Convenience wrapper around [`repair_status`] returning `Result<String, String>`.
 pub async fn repair(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     env: &VulkanEnv,
     issue_id: &str,
     backups: Option<&Path>,
 ) -> Result<String, String> {
-    repair_status(runner, env, issue_id, backups)
+    repair_status(runner, reg, env, issue_id, backups)
         .await
         .map(|repaired| match repaired {
             Repaired::Changed(msg) | Repaired::NothingToRemove(msg) => msg,

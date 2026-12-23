@@ -13,6 +13,7 @@ use crate::utils::event_xml::{
     EventRecord, MSI_PROVIDER, SCM_PROVIDER, WU_PROVIDER, event_query, logged_at, parse_events,
     read_events, system_log_query, xpath_time,
 };
+use crate::utils::registry::{RegistryStore, SafeRegistry, WindowsRegistryStore};
 use chrono::{DateTime, Local, Utc};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -123,6 +124,7 @@ pub struct BugcheckInfo {
 pub struct CrashAnalysisModule {
     config: ModuleConfig,
     runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     dump_dir: PathBuf,
     /// `%SystemRoot%`: a module Explorer crashed in inside it is Windows' own.
     windows_dir: String,
@@ -209,18 +211,35 @@ fn is_stale(modified: std::time::SystemTime) -> bool {
 
 impl CrashAnalysisModule {
     pub fn new(config: ModuleConfig) -> Self {
-        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_registry(registry)
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             config,
             runner,
+            registry,
             dump_dir: minidump_dir(),
             windows_dir: windows_dir(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             not_checked: Default::default(),
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.config.auto_backup_registry)
     }
 
     /// For tests: keep registry backups here.
@@ -236,9 +255,12 @@ impl CrashAnalysisModule {
         runner: Arc<dyn CommandRunner>,
         dump_dir: impl Into<PathBuf>,
     ) -> Self {
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             config,
             runner,
+            registry,
             dump_dir: dump_dir.into(),
             windows_dir: windows_dir(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
@@ -501,8 +523,10 @@ impl DiagnosticModule for CrashAnalysisModule {
 
         // Explorer crashing in a program's add-on: no blue screen, so it
         // comes before the steps that stop when there was none.
+        let safe_reg = self.safe_registry();
         match shell_extensions::findings(
             &*self.runner,
+            &safe_reg,
             self.id(),
             &self.windows_dir,
             self.config.auto_backup_registry,
@@ -1116,8 +1140,10 @@ impl DiagnosticModule for CrashAnalysisModule {
             // are advice: a repair run never asks. Opening Device Manager
             // and calling that a repair counted them as fixed.
             id if id.starts_with(shell_extensions::ID_PREFIX) => {
+                let safe_reg = self.safe_registry();
                 shell_extensions::block(
                     &*self.runner,
+                    &safe_reg,
                     id,
                     &self.windows_dir,
                     self.config

@@ -11,7 +11,10 @@ use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
-use crate::utils::registry::{self, RegKeyValues};
+use crate::utils::registry::{
+    self, BackupSpec, RegData, RegKeyValues, RegView, RegistryStore, SafeRegistry,
+    WindowsRegistryStore,
+};
 use crate::utils::service::{
     self, EnsureRunningError, EnsureRunningOptions, RestartPolicy, StartPoll,
 };
@@ -176,6 +179,7 @@ const RESTART_NOT_CHECKED: &str =
 pub struct ClockRestartModule {
     config: ModuleConfig,
     runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     uptime: UptimeSource,
     backup_dir: PathBuf,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
@@ -184,17 +188,34 @@ pub struct ClockRestartModule {
 
 impl ClockRestartModule {
     pub fn new(config: ModuleConfig) -> Self {
-        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_registry(registry)
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             config,
             runner,
+            registry,
             uptime: real_uptime(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             not_checked: Default::default(),
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.config.auto_backup_registry)
     }
 
     /// For tests: an uptime other than the machine's own.
@@ -226,10 +247,15 @@ impl ClockRestartModule {
     }
 
     async fn fast_startup(&self) -> Result<FastStartup, String> {
-        let read = |key: &'static str| async move {
-            registry::query(&*self.runner, key, false)
-                .await
-                .map(Option::unwrap_or_default)
+        let safe = self.safe_registry();
+        let read = |key: &'static str| {
+            let safe = safe.clone();
+            async move {
+                safe.query_key(key, RegView::Default, false)
+                    .await
+                    .map(Option::unwrap_or_default)
+                    .map_err(|e| e.to_string())
+            }
         };
         Ok(FastStartup::from_registry(
             &read(SESSION_POWER_KEY).await?,
@@ -328,43 +354,20 @@ impl ClockRestartModule {
             return Err("A group policy (\"Require use of fast startup\") keeps Fast Startup on. Nothing was changed; restart Windows with Start -> Power -> Restart instead.".to_string());
         }
 
-        if self.config.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_key_with(
-                    &*self.runner,
+        self.safe_registry()
+            .set_value_verified(
+                SESSION_POWER_KEY,
+                "HiberbootEnabled",
+                &RegData::Dword(0),
+                RegView::Default,
+                Some(BackupSpec::key(
                     SESSION_POWER_KEY,
+                    RegView::Default,
                     "Before turning Fast Startup off",
-                )
-                .await
-                .map_err(|e| {
-                    format!("Aborted: the registry backup failed ({e}). Nothing was changed.")
-                })?;
-        }
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    SESSION_POWER_KEY,
-                    "/v",
-                    "HiberbootEnabled",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "0",
-                    "/f",
-                ],
-                Duration::from_secs(10),
+                )),
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not turn Fast Startup off (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
+            .await
+            .map_err(|e| e.to_string())?;
         if self.fast_startup().await?.active() {
             return Err(
                 "HiberbootEnabled was set to 0 but Fast Startup still reads as on.".to_string(),
