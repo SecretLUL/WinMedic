@@ -707,6 +707,44 @@ fn dry_run_preserves_real_repair_counts_and_scan_diff_rules() {
 }
 
 #[tokio::test]
+async fn finished_repair_is_recorded_and_saved_before_the_run_ends() {
+    for (dry_run, recorded) in [(false, true), (true, false)] {
+        let host = RecordingHost::shared();
+        host.set_persistence(true);
+        let mut app = App::with_host(host.clone());
+        let (tx, rx) = channel::<RepairEvent>(64);
+        let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
+        app.repair.event_rx = Some(rx);
+        app.repair.outcome_rx = Some(outcome_rx);
+        app.repair.is_fixing = true;
+        app.dry_run = dry_run;
+        app.scan.last_timestamp = Some("2026-01-01 12:00:00".into());
+        app.issues = vec![
+            sample_issue("net_dns_failure", "network", Severity::Critical),
+            sample_issue("sys_dism_corrupt", "system_integrity", Severity::Critical),
+        ];
+        drain(
+            &mut app,
+            &tx,
+            [RepairEvent::FixFinished {
+                issue_id: "net_dns_failure".into(),
+                result: Ok(Repaired::Changed("done".into())),
+            }],
+        );
+        assert!(app.repair.is_fixing);
+        assert_eq!(app.issues[0].is_fixed, recorded, "dry_run: {dry_run}");
+        assert_eq!(host.saved_scan_states(), usize::from(recorded));
+
+        // The run dies without an outcome: what it finished stays recorded.
+        drop(outcome_tx);
+        app.process_background_events();
+        assert!(!app.repair.is_fixing);
+        assert_eq!(app.issues[0].is_fixed, recorded, "dry_run: {dry_run}");
+        assert!(!app.issues[1].is_fixed);
+    }
+}
+
+#[tokio::test]
 async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
     // 1. Missing restore point halts repair (0-fixed leaves last_repair None), never marks
     //    unstarted issues as failed, opens confirm gate, and confirming starts repair.

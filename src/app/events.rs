@@ -361,8 +361,10 @@ impl App {
         push_bounded_log(&mut self.repair.console_lines, line);
     }
 
-    /// Drain live repair progress events (`RepairEvent`) strictly for UI
-    /// progress display and console output — never mutating issue state.
+    /// Drain live repair progress events (`RepairEvent`) for UI progress
+    /// display and console output. The one event that changes findings is
+    /// `FixFinished`, which records and saves its repair right away;
+    /// [`RepairRunOutcome`] settles everything else when the run ends.
     ///
     /// Returns `true` when the progress channel has disconnected.
     fn drain_repair_progress_events(&mut self) -> bool {
@@ -419,8 +421,17 @@ impl App {
                     RepairEvent::FixOutput { line, .. } => {
                         self.push_fix_output(line);
                     }
-                    RepairEvent::FixFinished { result, .. } => {
+                    RepairEvent::FixFinished { issue_id, result } => {
                         self.end_repair_step();
+                        // Now, not when the run ends: what this repair did
+                        // stays on record whatever ends WinMedic before the
+                        // last one is through. A simulation changes nothing.
+                        if !self.dry_run
+                            && let Some(issue) = self.issues.iter_mut().find(|i| i.id == issue_id)
+                        {
+                            issue.record_repair(&result);
+                            self.save_scan_state();
+                        }
                         match result {
                             Ok(repaired) => {
                                 self.repair.fixed_count += 1;
@@ -494,7 +505,7 @@ impl App {
                 let msg = "Repairs stopped unexpectedly.".to_string();
                 push_bounded_log(&mut self.repair.console_lines, format!("[X] {}", msg));
                 self.status_message = Some(msg);
-                self.finish_repair_session(false);
+                self.finish_repair_session(!self.dry_run && self.repair.fixed_count > 0);
             }
         }
     }

@@ -753,6 +753,10 @@ pub(crate) mod test_support {
             self.state.lock().unwrap().list_backups_calls
         }
 
+        pub fn saved_scan_states(&self) -> usize {
+            self.state.lock().unwrap().saved_scan_states
+        }
+
         pub fn started_updates(&self) -> Vec<PathBuf> {
             self.state.lock().unwrap().started_updates.clone()
         }
