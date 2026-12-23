@@ -22,6 +22,56 @@ pub const MAX_SCAN_STATE_BYTES: u64 = 16 * 1024 * 1024;
 /// and a repair run failed on it.
 const FORMAT: u32 = 1;
 
+/// Structured failure returned by [`ScanState::load_checked`] and
+/// [`ScanState::load_from_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStateLoadError {
+    /// No saved scan state exists at `path`.
+    Missing { path: PathBuf },
+    /// `path` is or lies behind a symlink/junction, or access was denied.
+    UnsafeOrDenied { path: PathBuf, detail: String },
+    /// The file exceeded [`MAX_SCAN_STATE_BYTES`], was not valid UTF-8, or
+    /// failed JSON deserialization.
+    Corrupt { path: PathBuf, detail: String },
+    /// The file parsed as a `ScanState`, but its `format` field does not match
+    /// the current schema version.
+    IncompatibleFormat { path: PathBuf, found: u32 },
+    /// Any other filesystem or I/O error.
+    Io { path: PathBuf, detail: String },
+}
+
+impl std::fmt::Display for ScanStateLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing { path } => write!(f, "scan state not found at '{}'", path.display()),
+            Self::UnsafeOrDenied { path, detail } => {
+                write!(
+                    f,
+                    "refusing to read scan state at '{}': {detail}",
+                    path.display()
+                )
+            }
+            Self::Corrupt { path, detail } => {
+                write!(f, "scan state at '{}' is invalid: {detail}", path.display())
+            }
+            Self::IncompatibleFormat { path, found } => write!(
+                f,
+                "scan state at '{}' uses incompatible format version {found}",
+                path.display()
+            ),
+            Self::Io { path, detail } => {
+                write!(
+                    f,
+                    "failed to read scan state at '{}': {detail}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ScanStateLoadError {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanState {
     /// A file from before [`FORMAT`] reads as 0 and is not loaded: the next
@@ -135,17 +185,55 @@ impl ScanState {
     }
 
     pub fn load_from(path: &Path) -> Option<Self> {
+        Self::load_from_checked(path).ok()
+    }
+
+    /// Load the default `last_scan.json` in a single bounded, no-follow read
+    /// with typed error reporting.
+    pub fn load_checked() -> Result<Self, ScanStateLoadError> {
+        Self::load_from_checked(&Self::file_path())
+    }
+
+    /// Load a saved scan state from `path` in a single bounded, no-follow read
+    /// (never following symlinks or NTFS junctions), enforcing
+    /// [`MAX_SCAN_STATE_BYTES`], validating the schema format, and applying
+    /// legacy finding migrations.
+    pub fn load_from_checked(path: &Path) -> Result<Self, ScanStateLoadError> {
         let data =
             crate::utils::fs_stats::read_to_string_bounded_no_follow(path, MAX_SCAN_STATE_BYTES)
-                .ok()?;
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::NotFound => ScanStateLoadError::Missing {
+                        path: path.to_path_buf(),
+                    },
+                    std::io::ErrorKind::PermissionDenied => ScanStateLoadError::UnsafeOrDenied {
+                        path: path.to_path_buf(),
+                        detail: err.to_string(),
+                    },
+                    std::io::ErrorKind::InvalidData => ScanStateLoadError::Corrupt {
+                        path: path.to_path_buf(),
+                        detail: err.to_string(),
+                    },
+                    _ => ScanStateLoadError::Io {
+                        path: path.to_path_buf(),
+                        detail: err.to_string(),
+                    },
+                })?;
         let clean = data.strip_prefix('\u{feff}').unwrap_or(&data);
-        let mut state: Self = serde_json::from_str(clean)
-            .ok()
-            .filter(|state: &Self| state.format == FORMAT)?;
+        let mut state: Self =
+            serde_json::from_str(clean).map_err(|err| ScanStateLoadError::Corrupt {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            })?;
+        if state.format != FORMAT {
+            return Err(ScanStateLoadError::IncompatibleFormat {
+                path: path.to_path_buf(),
+                found: state.format,
+            });
+        }
         for issue in state.issues.iter_mut().chain(&mut state.archived_issues) {
             upgrade(issue);
         }
-        Some(state)
+        Ok(state)
     }
 
     pub fn save(&self) -> Result<(), std::io::Error> {
@@ -389,7 +477,71 @@ mod tests {
             .save_to(&good)
             .unwrap();
         assert!(ScanState::load_from(&link.join(SCAN_STATE_FILE_NAME)).is_none());
+        assert!(matches!(
+            ScanState::load_from_checked(&link.join(SCAN_STATE_FILE_NAME)),
+            Err(ScanStateLoadError::UnsafeOrDenied { .. })
+        ));
 
         std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn zone_a_load_from_checked_returns_typed_errors_and_upgrades_on_single_read() {
+        let dir = TempDir::new("scan_state_checked");
+        let path = dir.join(SCAN_STATE_FILE_NAME);
+
+        // 1. Missing file.
+        assert!(matches!(
+            ScanState::load_from_checked(&path),
+            Err(ScanStateLoadError::Missing { .. })
+        ));
+
+        // 2. Valid UTF-8 BOM-prefixed file loads and upgrades legacy REBOOT_PENDING.
+        let mut legacy = crate::modules::windows_updates::reboot_pending_finding("w", "e");
+        legacy.advice_only = false;
+        legacy.is_selected = true;
+        let state = ScanState::new(82, vec![legacy], Vec::new(), Some(3));
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend(serde_json::to_vec(&state).unwrap());
+        std::fs::write(&path, bom_bytes).unwrap();
+        let loaded = ScanState::load_from_checked(&path).unwrap();
+        assert_eq!(loaded.health_score, 82);
+        assert!(loaded.issues[0].advice_only);
+        assert!(!loaded.issues[0].is_selected);
+
+        // 3. Table of typed corrupt and incompatible format failures.
+        type LoadErrCheck = fn(&ScanStateLoadError) -> bool;
+        let cases: &[(&str, Vec<u8>, LoadErrCheck)] = &[
+            ("corrupt_json", b"{not-json".to_vec(), |e| {
+                matches!(e, ScanStateLoadError::Corrupt { .. })
+            }),
+            ("invalid_utf8", vec![0xFF, 0xFE, 0x00], |e| {
+                matches!(e, ScanStateLoadError::Corrupt { .. })
+            }),
+            (
+                "oversized",
+                vec![b' '; (MAX_SCAN_STATE_BYTES as usize) + 16],
+                |e| matches!(e, ScanStateLoadError::Corrupt { .. }),
+            ),
+            (
+                "future_format",
+                br#"{"format":99,"timestamp":"2026-12-20 10:00:00","health_score":100,"issues":[],"module_statuses":[]}"#
+                    .to_vec(),
+                |e| matches!(e, ScanStateLoadError::IncompatibleFormat { found: 99, .. }),
+            ),
+            (
+                "missing_format_defaults_zero",
+                br#"{"timestamp":"2026-12-20 10:00:00","health_score":100,"issues":[],"module_statuses":[]}"#
+                    .to_vec(),
+                |e| matches!(e, ScanStateLoadError::IncompatibleFormat { found: 0, .. }),
+            ),
+        ];
+
+        for (case, payload, check) in cases {
+            std::fs::write(&path, payload).unwrap();
+            let err = ScanState::load_from_checked(&path).unwrap_err();
+            assert!(check(&err), "case '{case}': unexpected {err:?}");
+            assert!(ScanState::load_from(&path).is_none(), "case '{case}'");
+        }
     }
 }
