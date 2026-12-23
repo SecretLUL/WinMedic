@@ -10,13 +10,6 @@
 use crate::config::ThemePreference;
 use std::time::{Duration, Instant};
 
-/// What follows the pointer: hover tint.
-pub const FAST: f32 = 0.083;
-/// A control changing state, and a dialog opening.
-pub const NORMAL: f32 = 0.167;
-/// A page coming in, and navigation indicators gliding.
-pub const SLOW: f32 = 0.25;
-
 /// Minimum interval between read-only registry / SPI polls for live system
 /// theme and reduced-motion changes.
 const SYSTEM_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -52,11 +45,6 @@ impl MotionPreference {
     }
 }
 
-/// Fast at the start, slow into the end: how Windows 11 brings things in.
-pub fn decelerate(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
-}
-
 /// Whether Windows shows animations ("Animation effects" in Settings). A
 /// remote desktop session has them off as well.
 pub fn windows_animates() -> bool {
@@ -75,11 +63,6 @@ pub fn windows_animates() -> bool {
     {
         true
     }
-}
-
-/// True when WinMedic should suppress motion and animations.
-pub fn reduced_motion() -> bool {
-    MotionPreference::detect().is_reduced()
 }
 
 /// Read Windows' current `AppsUseLightTheme` registry value (read-only).
@@ -275,12 +258,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decelerate_motion_theme_and_font_helpers() {
-        assert_eq!((decelerate(0.0), decelerate(1.0)), (0.0, 1.0));
-        assert!(decelerate(0.25) > 0.6);
-        let steps: Vec<f32> = (0..=20).map(|i| decelerate(i as f32 / 20.0)).collect();
-        assert!(steps.windows(2).all(|p| p[0] < p[1]));
-
+    fn motion_theme_and_font_helpers() {
         assert!(MotionPreference::from_windows_animates(false).is_reduced());
         assert!(!MotionPreference::from_windows_animates(true).is_reduced());
 

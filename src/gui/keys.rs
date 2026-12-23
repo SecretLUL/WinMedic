@@ -5,34 +5,13 @@
 use crate::app::Key;
 use slint::platform::Key as SlintKey;
 
-/// Translate a Slint key event into a WinMedic [`Key`].
+/// Translate a Slint key event into a WinMedic [`Key`], ignoring `Alt` and
+/// `Meta` (Windows-key) system chords such as `Alt+F4` or `Win+S`.
 ///
 /// While `text_input_focused` is true, only `F7` (and `Esc` when a modal owns
 /// it) is forwarded so typing into the findings search box or setting numeric
 /// input never triggers single-letter shortcuts like `s`, `e`, `f`, `l`, `/`,
 /// `?`, or `q`.
-pub fn translate(
-    text: &str,
-    ctrl: bool,
-    shift: bool,
-    repeat: bool,
-    text_input_focused: bool,
-    dialog_open: bool,
-) -> Option<Key> {
-    translate_with_modifiers(
-        text,
-        ctrl,
-        false,
-        false,
-        shift,
-        repeat,
-        text_input_focused,
-        dialog_open,
-    )
-}
-
-/// Full modifier-aware variant of [`translate`] that also ignores `Alt` and
-/// `Meta` (Windows-key) system chords such as `Alt+F4` or `Win+S`.
 #[allow(clippy::too_many_arguments)]
 pub fn translate_with_modifiers(
     text: &str,
@@ -78,6 +57,23 @@ fn is_slint_private_use(ch: char) -> bool {
     ('\u{e000}'..='\u{f8ff}').contains(&ch)
 }
 
+/// Slint special keys accepted without `Ctrl` or `Alt` modifiers.
+const SPECIAL_KEYS: &[(SlintKey, Key)] = &[
+    (SlintKey::Return, Key::Enter),
+    (SlintKey::Escape, Key::Esc),
+    (SlintKey::Backspace, Key::Backspace),
+    (SlintKey::UpArrow, Key::Up),
+    (SlintKey::DownArrow, Key::Down),
+    (SlintKey::LeftArrow, Key::Left),
+    (SlintKey::RightArrow, Key::Right),
+    (SlintKey::PageUp, Key::PageUp),
+    (SlintKey::PageDown, Key::PageDown),
+    (SlintKey::Home, Key::Home),
+    (SlintKey::End, Key::End),
+    (SlintKey::F7, Key::F7),
+    (SlintKey::Space, Key::Char(' ')),
+];
+
 fn parse_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Key> {
     let mut chars = text.chars();
     let ch = chars.next()?;
@@ -86,41 +82,11 @@ fn parse_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Key> {
     }
 
     // Check Slint special keys encoded as Unicode Private Use / control chars.
-    if ch == char::from(SlintKey::Return) || ch == '\r' {
+    if ch == '\r' {
         return (!ctrl && !alt).then_some(Key::Enter);
     }
-    if ch == char::from(SlintKey::Escape) {
-        return (!ctrl && !alt).then_some(Key::Esc);
-    }
-    if ch == char::from(SlintKey::Backspace) {
-        return (!ctrl && !alt).then_some(Key::Backspace);
-    }
-    if ch == char::from(SlintKey::UpArrow) {
-        return (!ctrl && !alt).then_some(Key::Up);
-    }
-    if ch == char::from(SlintKey::DownArrow) {
-        return (!ctrl && !alt).then_some(Key::Down);
-    }
-    if ch == char::from(SlintKey::LeftArrow) {
-        return (!ctrl && !alt).then_some(Key::Left);
-    }
-    if ch == char::from(SlintKey::RightArrow) {
-        return (!ctrl && !alt).then_some(Key::Right);
-    }
-    if ch == char::from(SlintKey::PageUp) {
-        return (!ctrl && !alt).then_some(Key::PageUp);
-    }
-    if ch == char::from(SlintKey::PageDown) {
-        return (!ctrl && !alt).then_some(Key::PageDown);
-    }
-    if ch == char::from(SlintKey::Home) {
-        return (!ctrl && !alt).then_some(Key::Home);
-    }
-    if ch == char::from(SlintKey::End) {
-        return (!ctrl && !alt).then_some(Key::End);
-    }
-    if ch == char::from(SlintKey::F7) {
-        return (!ctrl && !alt).then_some(Key::F7);
+    if let Some(&(_, key)) = SPECIAL_KEYS.iter().find(|&&(sk, _)| ch == char::from(sk)) {
+        return (!ctrl && !alt).then_some(key);
     }
     if ch == char::from(SlintKey::Tab) || ch == char::from(SlintKey::Backtab) {
         // Bare Tab / Shift+Tab stays with Slint for focus traversal; Ctrl+Tab
@@ -135,11 +101,6 @@ fn parse_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Key> {
         return None;
     }
 
-    // Space (encoded as ' ' by SlintKey::Space).
-    if ch == char::from(SlintKey::Space) {
-        return (!ctrl && !alt).then_some(Key::Char(' '));
-    }
-
     // Never turn unbound Slint PUA special/modifier keys (F1-F6, F8-F12,
     // Delete, Shift, Control, Alt, Meta) into printable characters.
     if ch.is_control() || is_slint_private_use(ch) {
@@ -149,11 +110,7 @@ fn parse_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Key> {
     // Printable character shortcuts. Allow AltGr (reported as ctrl && alt on
     // Windows for symbols like `[` / `]` on European layouts), while rejecting
     // plain Ctrl+letter chords (Ctrl+C, Ctrl+V, Ctrl+A).
-    if !ctrl || alt {
-        return Some(Key::Char(ch));
-    }
-
-    None
+    (!ctrl || alt).then_some(Key::Char(ch))
 }
 
 #[cfg(test)]
@@ -162,6 +119,26 @@ mod tests {
 
     fn key_text(k: SlintKey) -> String {
         char::from(k).to_string()
+    }
+
+    fn translate(
+        text: &str,
+        ctrl: bool,
+        shift: bool,
+        repeat: bool,
+        text_input_focused: bool,
+        dialog_open: bool,
+    ) -> Option<Key> {
+        translate_with_modifiers(
+            text,
+            ctrl,
+            false,
+            false,
+            shift,
+            repeat,
+            text_input_focused,
+            dialog_open,
+        )
     }
 
     #[test]

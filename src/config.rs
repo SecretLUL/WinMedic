@@ -180,6 +180,7 @@ pub struct ArchivedFinding {
 /// Replaces raw positional `usize` indices with compiler-checked
 /// exhaustiveness across config descriptions, toggles, numeric adjustments,
 /// and Settings page layouts.
+#[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingId {
     /// 0: Create a VSS system restore point before repairs.
@@ -218,33 +219,16 @@ impl SettingId {
 
     /// Resolve a positional setting index (`0..9`) to its [`SettingId`].
     pub const fn from_index(index: usize) -> Option<Self> {
-        match index {
-            0 => Some(Self::CreateVssBeforeRepair),
-            1 => Some(Self::AutoBackupRegistry),
-            2 => Some(Self::AutoRestartServices),
-            3 => Some(Self::CheckForUpdates),
-            4 => Some(Self::TempCleanThresholdMb),
-            5 => Some(Self::MaxEventLogHours),
-            6 => Some(Self::VerboseLogging),
-            7 => Some(Self::ShareUsageData),
-            8 => Some(Self::CheckForPrereleases),
-            _ => None,
+        if index < Self::ALL.len() {
+            Some(Self::ALL[index])
+        } else {
+            None
         }
     }
 
     /// The canonical positional index (`0..9`) for this setting.
     pub const fn index(self) -> usize {
-        match self {
-            Self::CreateVssBeforeRepair => 0,
-            Self::AutoBackupRegistry => 1,
-            Self::AutoRestartServices => 2,
-            Self::CheckForUpdates => 3,
-            Self::TempCleanThresholdMb => 4,
-            Self::MaxEventLogHours => 5,
-            Self::VerboseLogging => 6,
-            Self::ShareUsageData => 7,
-            Self::CheckForPrereleases => 8,
-        }
+        self as usize
     }
 
     /// Whether this setting holds a numeric threshold/interval rather than a boolean toggle.
@@ -257,6 +241,7 @@ impl SettingId {
 ///
 /// `System` follows Windows' light/dark app theme; `Light` and `Dark` force
 /// the corresponding Fluent Petrol/Teal palette.
+#[repr(usize)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
@@ -281,29 +266,15 @@ impl ThemePreference {
 
     /// Zero-based index matching [`Self::ALL`].
     pub const fn index(self) -> usize {
-        match self {
-            Self::System => 0,
-            Self::Light => 1,
-            Self::Dark => 2,
-        }
+        self as usize
     }
 
     /// Resolve a zero-based index back to a [`ThemePreference`].
     pub const fn from_index(index: usize) -> Option<Self> {
-        match index {
-            0 => Some(Self::System),
-            1 => Some(Self::Light),
-            2 => Some(Self::Dark),
-            _ => None,
-        }
-    }
-
-    /// Next preference in display order, wrapping around.
-    pub const fn next(self) -> Self {
-        match self {
-            Self::System => Self::Light,
-            Self::Light => Self::Dark,
-            Self::Dark => Self::System,
+        if index < Self::ALL.len() {
+            Some(Self::ALL[index])
+        } else {
+            None
         }
     }
 }
@@ -378,14 +349,6 @@ impl AppConfig {
     /// Standard path for `config.json`: `%ProgramData%\WinMedic\config.json`.
     pub fn config_path() -> PathBuf {
         crate::utils::known_folders::app_data_dir().join(CONFIG_FILE_NAME)
-    }
-
-    /// Load the config, discarding any information about how it went.
-    ///
-    /// Prefer [`Self::load_reporting`] anywhere the result can be shown to the
-    /// user — this variant cannot tell a first run apart from a corrupt file.
-    pub fn load() -> Self {
-        Self::load_reporting().0
     }
 
     /// Load the config from the standard location, reporting what happened.
@@ -521,10 +484,6 @@ impl AppConfig {
     /// Number of editable settings exposed in the settings tab.
     pub const SETTING_COUNT: usize = SettingId::ALL.len();
 
-    /// The index of "Share anonymous usage data", which Settings shows only
-    /// in a build that has somewhere to send it.
-    pub const USAGE_DATA_SETTING: usize = SettingId::ShareUsageData.index();
-
     /// Human readable label, current value and explanation for setting `id`.
     pub fn describe_id(&self, id: SettingId) -> (&'static str, String, &'static str) {
         let on_off = |b: bool| {
@@ -583,19 +542,8 @@ impl AppConfig {
         }
     }
 
-    /// Whether setting `id` is currently interactive.
-    ///
-    /// Every setting is independently interactive; `CheckForPrereleases`
-    /// applies to both automatic startup checks and manual update checks.
-    pub fn is_setting_enabled(&self, _id: SettingId) -> bool {
-        true
-    }
-
-    /// Toggle the boolean setting `id`. Returns `false` for numeric or disabled settings.
+    /// Toggle the boolean setting `id`. Returns `false` for numeric settings.
     pub fn toggle_id(&mut self, id: SettingId) -> bool {
-        if !self.is_setting_enabled(id) {
-            return false;
-        }
         match id {
             SettingId::CreateVssBeforeRepair => {
                 self.create_vss_before_repair = !self.create_vss_before_repair
@@ -649,22 +597,6 @@ impl AppConfig {
             }
             other => self.toggle_id(other),
         }
-    }
-
-    /// Human readable label, current value and explanation for setting `index`.
-    pub fn setting_row(&self, index: usize) -> Option<(&'static str, String, &'static str)> {
-        SettingId::from_index(index).map(|id| self.describe_id(id))
-    }
-
-    /// Toggle the boolean setting at `index`. Returns true if anything changed.
-    pub fn toggle_setting(&mut self, index: usize) -> bool {
-        SettingId::from_index(index).is_some_and(|id| self.toggle_id(id))
-    }
-
-    /// Increase (`increase == true`) or decrease the numeric setting at `index`.
-    /// Returns true if anything changed.
-    pub fn adjust_setting(&mut self, index: usize, increase: bool) -> bool {
-        SettingId::from_index(index).is_some_and(|id| self.adjust_id(id, increase))
     }
 }
 
@@ -737,8 +669,8 @@ mod tests {
     fn saved_config_round_trips_through_disk() {
         let dir = TempDir::new("roundtrip");
         let mut cfg = AppConfig::default();
-        cfg.toggle_setting(0); // create_vss_before_repair -> false
-        cfg.adjust_setting(4, true); // threshold -> 600
+        cfg.toggle_id(SettingId::CreateVssBeforeRepair);
+        cfg.adjust_id(SettingId::TempCleanThresholdMb, true); // threshold -> 600
 
         cfg.save_to(&dir.config()).unwrap();
         let (loaded, status) = AppConfig::load_from(&dir.config());
@@ -984,9 +916,6 @@ mod tests {
             assert_eq!(loaded.theme, pref);
         }
         assert_eq!(ThemePreference::from_index(3), None);
-        assert_eq!(ThemePreference::System.next(), ThemePreference::Light);
-        assert_eq!(ThemePreference::Light.next(), ThemePreference::Dark);
-        assert_eq!(ThemePreference::Dark.next(), ThemePreference::System);
     }
 
     #[test]
@@ -1010,10 +939,10 @@ mod tests {
     #[test]
     fn test_config_roundtrip() {
         let mut cfg = AppConfig::default();
-        cfg.toggle_setting(0);
-        cfg.toggle_setting(3);
-        cfg.toggle_setting(6);
-        cfg.adjust_setting(4, true);
+        cfg.toggle_id(SettingId::CreateVssBeforeRepair);
+        cfg.toggle_id(SettingId::CheckForUpdates);
+        cfg.toggle_id(SettingId::VerboseLogging);
+        cfg.adjust_id(SettingId::TempCleanThresholdMb, true);
         let json = serde_json::to_string(&cfg).unwrap();
         let restored: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(cfg, restored);
@@ -1032,12 +961,9 @@ mod tests {
         assert!(!older.share_usage_data);
 
         let mut cfg = AppConfig::default();
-        assert!(cfg.toggle_setting(AppConfig::USAGE_DATA_SETTING));
+        assert!(cfg.toggle_id(SettingId::ShareUsageData));
         assert!(cfg.share_usage_data);
-        assert_eq!(
-            cfg.setting_row(AppConfig::USAGE_DATA_SETTING).unwrap().1,
-            "ON"
-        );
+        assert_eq!(cfg.describe_id(SettingId::ShareUsageData).1, "ON");
         let json = serde_json::to_string(&cfg).unwrap();
         let restored: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(
@@ -1061,17 +987,18 @@ mod tests {
     fn test_every_setting_index_is_described() {
         let cfg = AppConfig::default();
         for i in 0..AppConfig::SETTING_COUNT {
-            assert!(cfg.setting_row(i).is_some(), "setting {} has no label", i);
+            let id = SettingId::from_index(i).unwrap_or_else(|| panic!("missing setting {i}"));
+            assert!(!cfg.describe_id(id).0.is_empty());
         }
-        assert!(cfg.setting_row(AppConfig::SETTING_COUNT).is_none());
+        assert!(SettingId::from_index(AppConfig::SETTING_COUNT).is_none());
     }
 
     #[test]
     fn test_numeric_settings_have_floors() {
         let mut cfg = AppConfig::default();
         for _ in 0..50 {
-            cfg.adjust_setting(4, false);
-            cfg.adjust_setting(5, false);
+            cfg.adjust_id(SettingId::TempCleanThresholdMb, false);
+            cfg.adjust_id(SettingId::MaxEventLogHours, false);
         }
         assert_eq!(cfg.temp_clean_threshold_mb, 100);
         assert_eq!(cfg.max_event_log_hours, 1);
@@ -1081,32 +1008,31 @@ mod tests {
     fn test_toggle_update_setting() {
         let mut cfg = AppConfig::default();
         assert!(cfg.check_for_updates);
-        assert!(cfg.toggle_setting(3));
+        assert!(cfg.toggle_id(SettingId::CheckForUpdates));
         assert!(!cfg.check_for_updates);
-        assert!(cfg.toggle_setting(3));
+        assert!(cfg.toggle_id(SettingId::CheckForUpdates));
         assert!(cfg.check_for_updates);
 
-        // Adjusting a boolean setting delegates to toggle, and out-of-bounds indices return false.
-        assert!(cfg.adjust_setting(3, false));
+        // Adjusting a boolean setting delegates to toggle, and out-of-bounds indices return None.
+        assert!(cfg.adjust_id(SettingId::CheckForUpdates, false));
         assert!(!cfg.check_for_updates);
-        assert!(cfg.adjust_setting(3, true));
+        assert!(cfg.adjust_id(SettingId::CheckForUpdates, true));
         assert!(cfg.check_for_updates);
-        assert!(!cfg.toggle_setting(AppConfig::SETTING_COUNT));
-        assert!(!cfg.toggle_setting(99));
-        assert!(!cfg.adjust_setting(AppConfig::SETTING_COUNT, true));
-        assert!(!cfg.adjust_setting(usize::MAX, false));
+        assert!(SettingId::from_index(AppConfig::SETTING_COUNT).is_none());
+        assert!(SettingId::from_index(99).is_none());
+        assert!(SettingId::from_index(usize::MAX).is_none());
     }
 
     #[test]
     fn test_toggle_verbose_logging_setting() {
         let mut cfg = AppConfig::default();
         assert!(!cfg.verbose_logging);
-        assert!(cfg.toggle_setting(6));
+        assert!(cfg.toggle_id(SettingId::VerboseLogging));
         assert!(cfg.verbose_logging);
-        assert_eq!(cfg.setting_row(6).unwrap().1, "ON");
-        assert!(cfg.toggle_setting(6));
+        assert_eq!(cfg.describe_id(SettingId::VerboseLogging).1, "ON");
+        assert!(cfg.toggle_id(SettingId::VerboseLogging));
         assert!(!cfg.verbose_logging);
-        assert_eq!(cfg.setting_row(6).unwrap().1, "OFF");
+        assert_eq!(cfg.describe_id(SettingId::VerboseLogging).1, "OFF");
     }
 
     #[test]
@@ -1116,9 +1042,9 @@ mod tests {
             max_event_log_hours: u32::MAX,
             ..Default::default()
         };
-        assert!(cfg.adjust_setting(4, true));
+        assert!(cfg.adjust_id(SettingId::TempCleanThresholdMb, true));
         assert_eq!(cfg.temp_clean_threshold_mb, 100_000);
-        assert!(cfg.adjust_setting(5, true));
+        assert!(cfg.adjust_id(SettingId::MaxEventLogHours, true));
         assert_eq!(cfg.max_event_log_hours, 720);
 
         let dir = TempDir::new("clamp_load");
@@ -1145,14 +1071,10 @@ mod tests {
             assert_eq!(SettingId::from_index(expected_idx), Some(id));
         }
         assert_eq!(SettingId::from_index(SettingId::ALL.len()), None);
-        assert_eq!(
-            SettingId::ShareUsageData.index(),
-            AppConfig::USAGE_DATA_SETTING
-        );
 
         let mut cfg = AppConfig::default();
         for id in SettingId::ALL {
-            assert_eq!(cfg.setting_row(id.index()), Some(cfg.describe_id(id)));
+            assert!(!cfg.describe_id(id).0.is_empty());
             if id.is_numeric() {
                 assert!(!cfg.toggle_id(id));
                 assert!(cfg.adjust_id(id, true));
@@ -1172,12 +1094,10 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.check_for_prereleases, is_prerelease_build());
-        assert!(cfg.is_setting_enabled(SettingId::CheckForPrereleases));
 
-        // Turning off automatic update checks keeps pre-releases enabled and
-        // toggleable for manual update checks.
+        // Turning off automatic update checks keeps pre-releases toggleable
+        // for manual update checks.
         cfg.check_for_updates = false;
-        assert!(cfg.is_setting_enabled(SettingId::CheckForPrereleases));
         let before = cfg.check_for_prereleases;
         assert!(cfg.toggle_id(SettingId::CheckForPrereleases));
         assert_eq!(cfg.check_for_prereleases, !before);

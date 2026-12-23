@@ -62,7 +62,7 @@ pub fn build_state(app: &App, models: &UiModels) -> SettingsState {
                 description: description.into(),
                 value_text: value.clone().into(),
                 checked: value == "ON",
-                enabled: app.config.is_setting_enabled(id),
+                enabled: true,
                 is_numeric: id.is_numeric(),
                 is_update_setting: id == SettingId::CheckForUpdates,
                 is_usage_setting: id == SettingId::ShareUsageData,
