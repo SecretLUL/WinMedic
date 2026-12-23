@@ -11,36 +11,22 @@
 //! `%ProgramData%` paths and Windows registry checks; unit tests construct
 //! [`InspectEnv`] directly against temporary directories.
 
-use crate::app::scan_state::{MAX_SCAN_STATE_BYTES, ScanState};
+use crate::app::scan_state::{ScanState, ScanStateLoadError};
 use crate::engine::exit_code;
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot, ScanSnapshotStore};
 use crate::modules::{self, ModuleConfig, ModuleStatus, NotChecked};
-use crate::safety::audit::AuditEntry;
+use crate::safety::audit::{AuditEntry, AuditLogger, HISTORY_FILE_NAME, HistoryReadError};
 use crate::utils::cmd::MockCommandRunner;
 use crate::utils::crash_report::Identity;
-use crate::utils::fs_stats;
 
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Default number of entries returned by `--history` when `--last` is omitted.
 pub const DEFAULT_HISTORY_LIMIT: usize = 20;
-
-/// Initial tail-read window when scanning `history.jsonl` from the end.
-const FIRST_HISTORY_WINDOW_BYTES: u64 = 64 * 1024;
-
-/// Upper bound on bytes scanned from the tail of `history.jsonl` so a corrupt
-/// multi-gigabyte file can never exhaust memory.
-const MAX_HISTORY_SCAN_BYTES: u64 = 64 * 1024 * 1024;
-
-/// History file name under `%ProgramData%\WinMedic\logs`.
-const HISTORY_FILE_NAME: &str = "history.jsonl";
 
 /// Formatting options shared by every inspection command.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -282,7 +268,7 @@ pub fn run_status(options: InspectOptions) -> InspectOutcome {
 
 /// Testable implementation of `--status` using an injected [`InspectEnv`].
 pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> InspectOutcome {
-    let state = match load_scan_state_checked(&env.scan_state_path) {
+    let state = match ScanState::load_from_checked(&env.scan_state_path) {
         Ok(state) => state,
         Err(err) => return scan_state_error_outcome(err, options, &env.identity),
     };
@@ -346,7 +332,7 @@ pub fn run_show_with(issue_id: &str, options: InspectOptions, env: &InspectEnv) 
         );
     }
 
-    let state = match load_scan_state_checked(&env.scan_state_path) {
+    let state = match ScanState::load_from_checked(&env.scan_state_path) {
         Ok(state) => state,
         Err(err) => return scan_state_error_outcome(err, options, &env.identity),
     };
@@ -461,14 +447,14 @@ pub fn run_history_with(
     env: &InspectEnv,
 ) -> InspectOutcome {
     let limit = last.unwrap_or(DEFAULT_HISTORY_LIMIT);
-    let read = match read_history_tail(&env.history_path, limit) {
+    let read = match AuditLogger::read_tail_from(&env.history_path, limit) {
         Ok(read) => read,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(HistoryReadError::UnsafeOrDenied(detail)) => {
             return error_outcome(
                 exit_code::INTERNAL_ERROR,
                 "history_unsafe_or_denied",
                 format!(
-                    "Refusing to read history at '{}': {err}",
+                    "Refusing to read history at '{}': {detail}",
                     env.history_path.display()
                 ),
                 None,
@@ -476,12 +462,12 @@ pub fn run_history_with(
                 &env.identity,
             );
         }
-        Err(err) => {
+        Err(HistoryReadError::Io(detail)) => {
             return error_outcome(
                 exit_code::INTERNAL_ERROR,
                 "history_io_error",
                 format!(
-                    "Failed to read history at '{}': {err}",
+                    "Failed to read history at '{}': {detail}",
                     env.history_path.display()
                 ),
                 None,
@@ -527,62 +513,6 @@ pub fn run_history_with(
 }
 
 // --------------------------------------------------------- internal helpers
-
-enum ScanStateLoadError {
-    Missing { path: PathBuf },
-    UnsafeOrDenied { path: PathBuf, detail: String },
-    Corrupt { path: PathBuf, detail: String },
-    IncompatibleFormat { path: PathBuf, found: u32 },
-    Io { path: PathBuf, detail: String },
-}
-
-/// Read `last_scan.json` safely without following symlinks or junctions, then
-/// delegate successful loads to [`ScanState::load_from`] so legacy finding
-/// migrations and format checks stay in one place.
-fn load_scan_state_checked(path: &Path) -> Result<ScanState, ScanStateLoadError> {
-    let raw = match fs_stats::read_to_string_bounded_no_follow(path, MAX_SCAN_STATE_BYTES) {
-        Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ScanStateLoadError::Missing {
-                path: path.to_path_buf(),
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(ScanStateLoadError::UnsafeOrDenied {
-                path: path.to_path_buf(),
-                detail: err.to_string(),
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-            return Err(ScanStateLoadError::Corrupt {
-                path: path.to_path_buf(),
-                detail: err.to_string(),
-            });
-        }
-        Err(err) => {
-            return Err(ScanStateLoadError::Io {
-                path: path.to_path_buf(),
-                detail: err.to_string(),
-            });
-        }
-    };
-
-    if let Some(loaded) = ScanState::load_from(path) {
-        return Ok(loaded);
-    }
-
-    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    match serde_json::from_str::<ScanState>(clean) {
-        Ok(parsed) => Err(ScanStateLoadError::IncompatibleFormat {
-            path: path.to_path_buf(),
-            found: parsed.format,
-        }),
-        Err(err) => Err(ScanStateLoadError::Corrupt {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        }),
-    }
-}
 
 fn scan_state_error_outcome(
     err: ScanStateLoadError,
@@ -806,113 +736,6 @@ fn module_status_label(status: &ModuleStatus) -> String {
         ModuleStatus::Warning(n) => format!("WARNING ({n})"),
         ModuleStatus::Critical(n) => format!("CRITICAL ({n})"),
         ModuleStatus::Failed(err) => format!("FAILED: {err}"),
-    }
-}
-
-struct HistoryRead {
-    entries: Vec<AuditEntry>,
-    truncated: bool,
-    file_present: bool,
-}
-
-/// Read up to the last `limit` structured entries from `path` without following
-/// directory junctions or file symlinks, tolerating torn UTF-8 lines and
-/// multiple glued JSON entries per line just like [`crate::safety::audit`].
-fn read_history_tail(path: &Path, limit: usize) -> std::io::Result<HistoryRead> {
-    let dir = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let name: &OsStr = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "history path has no file name",
-        )
-    })?;
-
-    let (_pinned, canonical_dir) = match fs_stats::open_pinned_dir(dir, false) {
-        Ok(pair) => pair,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HistoryRead {
-                entries: Vec::new(),
-                truncated: false,
-                file_present: false,
-            });
-        }
-        Err(err) => return Err(err),
-    };
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let mut file = match fs_stats::open_verified_file(&canonical_dir, name, &mut opts, 0) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HistoryRead {
-                entries: Vec::new(),
-                truncated: false,
-                file_present: false,
-            });
-        }
-        Err(err) => return Err(err),
-    };
-
-    let len = file.metadata()?.len();
-    if limit == 0 {
-        return Ok(HistoryRead {
-            entries: Vec::new(),
-            truncated: len > 0,
-            file_present: true,
-        });
-    }
-
-    let mut window = FIRST_HISTORY_WINDOW_BYTES;
-    loop {
-        let capped = window >= MAX_HISTORY_SCAN_BYTES;
-        let effective_window = window.min(MAX_HISTORY_SCAN_BYTES);
-        let start = len.saturating_sub(effective_window);
-        let whole_file = start == 0;
-
-        file.seek(SeekFrom::Start(start))?;
-        let mut reader = BufReader::new(&file);
-        if start > 0 {
-            let mut discard = Vec::new();
-            reader.read_until(b'\n', &mut discard)?;
-        }
-
-        let mut entries = Vec::new();
-        parse_history_entries(reader, &mut entries);
-        let mut entries = crate::safety::audit::without_finished_starts(entries);
-
-        if whole_file || entries.len() >= limit || capped {
-            let dropped = entries.len() > limit;
-            if dropped {
-                entries.drain(0..entries.len() - limit);
-            }
-            return Ok(HistoryRead {
-                entries,
-                truncated: !whole_file || dropped,
-                file_present: true,
-            });
-        }
-
-        window = window.saturating_mul(4);
-    }
-}
-
-fn parse_history_entries(mut reader: impl BufRead, entries: &mut Vec<AuditEntry>) {
-    let mut line = Vec::new();
-    while reader
-        .read_until(b'\n', &mut line)
-        .is_ok_and(|read| read > 0)
-    {
-        let text = String::from_utf8_lossy(&line);
-        entries.extend(
-            serde_json::Deserializer::from_str(&text)
-                .into_iter::<AuditEntry>()
-                .map_while(Result::ok),
-        );
-        drop(text);
-        line.clear();
     }
 }
 
@@ -1204,6 +1027,7 @@ fn render_history_text(report: &HistoryReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::scan_state::MAX_SCAN_STATE_BYTES;
     use crate::utils::test_tmp::TempDir;
     use std::collections::HashSet;
 

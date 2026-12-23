@@ -9,40 +9,21 @@ use crate::app::scan_state::ScanState;
 use crate::config::{AppConfig, ArchivedFinding};
 use crate::engine::exit_code;
 use crate::safety::audit::AuditLogger;
-use crate::safety::reg_backup::{self, MACHINE_KEY, RegBackupManager};
+pub use crate::safety::reg_backup::{BackupInspection, BackupIntegrityStatus, validate_backup_id};
+use crate::safety::reg_backup::{
+    BackupLookupError, BackupVerificationFailure, RegBackupManager, RestoreError,
+};
 use crate::safety::restore_point::{self, RestorePoint, RestorePointService};
-use crate::utils::acl::{self, Part};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::crash_report::Identity;
-use crate::utils::fs_stats;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use winreg::RegKey;
-use winreg::enums::HKEY_LOCAL_MACHINE;
-
-/// First line of every `.reg` file written by `reg export`.
-const REG_EXPORT_SIGNATURE: &str = "Windows Registry Editor Version 5.00";
-
-/// Anchor subkey beneath `HKLM\SOFTWARE\WinMedic` or a test hive root.
-const ANCHORS_SUBKEY: &str = "Backups";
-
-/// Hive file name used by [`RegBackupManager::with_dir`] for sandboxed folders.
-const SANDBOX_HIVE_FILE: &str = "anchors.dat";
-
-/// Maximum `.reg` backup size read into memory during integrity verification (64 MiB).
-const MAX_REG_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Maximum accepted length for a CLI backup ID (NTFS filename limit).
-const MAX_BACKUP_ID_LEN: usize = 255;
 
 /// Maximum accepted length for a CLI issue ID.
 const MAX_ISSUE_ID_LEN: usize = 256;
@@ -103,52 +84,6 @@ impl SafetyCliEnv {
             identity: Identity::of_this_pc(),
         }
     }
-}
-
-/// Integrity verification result for an anchored `.reg` backup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupIntegrityStatus {
-    /// Handle-pinned read succeeded, SHA-256 matched the anchor, and `.reg`
-    /// contents are strictly scoped to the anchored key.
-    Verified,
-    /// File bytes do not match the SHA-256 digest stored in the anchor.
-    Sha256Mismatch,
-    /// Anchor exists, but the `.reg` file is missing from the backup folder.
-    FileMissing,
-    /// Anchor exists and the file hash matched, but the `.reg` payload failed
-    /// structural or anchored-key validation.
-    ContentInvalid,
-    /// Folder, file, or anchor failed reparse-point, ACL, size, or I/O checks.
-    Unreadable,
-}
-
-impl BackupIntegrityStatus {
-    fn as_label(self) -> &'static str {
-        match self {
-            Self::Verified => "verified",
-            Self::Sha256Mismatch => "sha256_mismatch",
-            Self::FileMissing => "file_missing",
-            Self::ContentInvalid => "content_invalid",
-            Self::Unreadable => "unreadable",
-        }
-    }
-}
-
-/// One anchored `.reg` backup enriched with SHA-256 and payload verification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackupInspection {
-    pub id: String,
-    pub timestamp: String,
-    pub description: String,
-    pub key_path: String,
-    pub file_path: String,
-    pub expected_sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub actual_sha256: Option<String>,
-    pub integrity_status: BackupIntegrityStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
 }
 
 /// Serializable representation of a Windows VSS restore point.
@@ -238,63 +173,6 @@ pub struct ArchiveReport {
     pub message: Option<String>,
 }
 
-/// Internal representation of an anchor read from HKLM or a sandbox hive.
-struct AnchorData {
-    id: String,
-    timestamp: String,
-    description: String,
-    key_path: String,
-    file_path: String,
-    sha256: String,
-    untrusted_reason: Option<String>,
-}
-
-enum AnchorLookupError {
-    NotFound,
-    Unreadable(String),
-}
-
-enum AnchorReadFailure {
-    Unreadable(String),
-}
-
-/// Validate a CLI backup ID as a single safe `.reg` filename without path
-/// traversal, drive prefixes, separators, ADS colons, or control characters.
-pub fn validate_backup_id(id: &str) -> Result<&str, String> {
-    if id.is_empty() || id.trim() != id {
-        return Err("Backup ID must not be empty or have leading/trailing whitespace.".to_string());
-    }
-    if id.len() > MAX_BACKUP_ID_LEN {
-        return Err(format!(
-            "Backup ID exceeds maximum length of {MAX_BACKUP_ID_LEN} characters."
-        ));
-    }
-    if id.ends_with('.') || id.ends_with(' ') {
-        return Err("Backup ID must not end with a dot or space.".to_string());
-    }
-    if id.chars().any(|c| {
-        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-    }) {
-        return Err("Backup ID contains invalid path or filename characters.".to_string());
-    }
-    let mut components = Path::new(id).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(name)), None) if name == OsStr::new(id) => {}
-        _ => {
-            return Err(
-                "Backup ID must be a single filename without directory traversal.".to_string(),
-            );
-        }
-    }
-    if !Path::new(id)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("reg"))
-    {
-        return Err("Backup ID must refer to a .reg backup file.".to_string());
-    }
-    Ok(id)
-}
-
 /// Validate a CLI finding/issue ID for `--archive` and `--unarchive`.
 pub fn validate_issue_id(id: &str) -> Result<&str, String> {
     if id.is_empty() || id.trim() != id {
@@ -329,18 +207,9 @@ pub async fn run_backups(opts: SafetyOutputOptions) -> SafetyCliOutcome {
 /// Testable implementation of `--backups`.
 pub async fn run_backups_with(opts: SafetyOutputOptions, env: &SafetyCliEnv) -> SafetyCliOutcome {
     let backup_dir = env.backup_manager.backup_dir();
-    let (backups, backups_error, code) = match read_all_anchors(backup_dir) {
-        Ok(mut anchors) => {
-            anchors.sort_by(|a, b| (&a.timestamp, &a.id).cmp(&(&b.timestamp, &b.id)));
-            let items = anchors
-                .into_iter()
-                .map(|anchor| inspect_anchor(backup_dir, anchor))
-                .collect();
-            (items, None, exit_code::OK)
-        }
-        Err(AnchorReadFailure::Unreadable(err)) => {
-            (Vec::new(), Some(err), exit_code::INTERNAL_ERROR)
-        }
+    let (backups, backups_error, code) = match env.backup_manager.inspect_backups() {
+        Ok(items) => (items, None, exit_code::OK),
+        Err(err) => (Vec::new(), Some(err), exit_code::INTERNAL_ERROR),
     };
 
     let (restore_points_queried, restore_points, restore_points_error) =
@@ -420,43 +289,122 @@ pub async fn run_rollback(
 /// Testable implementation of `--rollback <backup_id>` and
 /// `--dry-run --rollback <backup_id>`.
 ///
-/// Actual imports always delegate to [`RegBackupManager::restore_key_with`] so
-/// WinMedic's strict anchor lookup, ACL verification, handle pinning, SHA-256
-/// digest check, and registry-key scoping are never bypassed or weakened.
+/// Delegates verification and import directly to [`RegBackupManager`] so
+/// WinMedic's strict anchor lookup, ACL verification, handle pinning, 64 MiB
+/// cap, SHA-256 digest check, and registry-key scoping run in a single pass.
 pub async fn run_rollback_with(
     backup_id: &str,
     dry_run: bool,
     opts: SafetyOutputOptions,
     env: &SafetyCliEnv,
 ) -> SafetyCliOutcome {
-    if let Err(reason) = validate_backup_id(backup_id) {
-        let report = RollbackReport {
-            status: "error".to_string(),
-            exit_code: exit_code::USAGE,
-            dry_run,
-            backup_id: backup_id.to_string(),
-            would_import: false,
-            imported: false,
-            timestamp: None,
-            description: None,
-            key_path: None,
-            file_path: None,
-            expected_sha256: None,
-            actual_sha256: None,
-            integrity_status: None,
-            error_code: Some("invalid_backup_id".to_string()),
-            message: Some(reason),
+    if dry_run {
+        let report = match env.backup_manager.verify_backup(backup_id) {
+            Ok(inspection) => RollbackReport {
+                status: "ok".to_string(),
+                exit_code: exit_code::OK,
+                dry_run: true,
+                backup_id: inspection.id,
+                would_import: true,
+                imported: false,
+                timestamp: Some(inspection.timestamp),
+                description: Some(inspection.description),
+                key_path: Some(inspection.key_path.clone()),
+                file_path: Some(inspection.file_path),
+                expected_sha256: Some(inspection.expected_sha256),
+                actual_sha256: inspection.actual_sha256,
+                integrity_status: Some(BackupIntegrityStatus::Verified),
+                error_code: None,
+                message: Some(format!(
+                    "Dry run: backup verified and ready to import for {}.",
+                    inspection.key_path
+                )),
+            },
+            Err(err) => rollback_error_report(backup_id, true, err).0,
         };
         return finish_rollback(report, opts, &env.identity);
     }
 
-    let backup_dir = env.backup_manager.backup_dir();
-    let anchor = match read_single_anchor(backup_dir, backup_id) {
-        Ok(anchor) => anchor,
-        Err(AnchorLookupError::NotFound) => {
-            let candidate = backup_dir.join(backup_id);
-            let stray_exists = candidate.symlink_metadata().is_ok();
-            let (code, error_code, msg) = if stray_exists {
+    let report = match env
+        .backup_manager
+        .restore_backup_with(&*env.runner, backup_id)
+        .await
+    {
+        Ok(outcome) => {
+            env.audit_logger.log(
+                "RESTORE",
+                "reg_backup",
+                "Registry rollback",
+                "SUCCESS",
+                &outcome.message,
+            );
+            RollbackReport {
+                status: "ok".to_string(),
+                exit_code: exit_code::OK,
+                dry_run: false,
+                backup_id: outcome.inspection.id,
+                would_import: true,
+                imported: true,
+                timestamp: Some(outcome.inspection.timestamp),
+                description: Some(outcome.inspection.description),
+                key_path: Some(outcome.inspection.key_path),
+                file_path: Some(outcome.inspection.file_path),
+                expected_sha256: Some(outcome.inspection.expected_sha256),
+                actual_sha256: outcome.inspection.actual_sha256,
+                integrity_status: Some(BackupIntegrityStatus::Verified),
+                error_code: None,
+                message: Some(outcome.message),
+            }
+        }
+        Err(err) => {
+            let (report, should_log) = rollback_error_report(backup_id, false, err);
+            if should_log {
+                let detail = report
+                    .message
+                    .as_deref()
+                    .unwrap_or("Registry rollback failed.");
+                env.audit_logger.log(
+                    "RESTORE",
+                    "reg_backup",
+                    "Registry rollback",
+                    "FAILED",
+                    detail,
+                );
+            }
+            report
+        }
+    };
+    finish_rollback(report, opts, &env.identity)
+}
+
+fn rollback_error_report(
+    backup_id: &str,
+    dry_run: bool,
+    err: RestoreError,
+) -> (RollbackReport, bool) {
+    match err {
+        RestoreError::Lookup(BackupLookupError::InvalidId(reason)) => (
+            RollbackReport {
+                status: "error".to_string(),
+                exit_code: exit_code::USAGE,
+                dry_run,
+                backup_id: backup_id.to_string(),
+                would_import: false,
+                imported: false,
+                timestamp: None,
+                description: None,
+                key_path: None,
+                file_path: None,
+                expected_sha256: None,
+                actual_sha256: None,
+                integrity_status: None,
+                error_code: Some("invalid_backup_id".to_string()),
+                message: Some(reason),
+            },
+            false,
+        ),
+        RestoreError::Lookup(BackupLookupError::NotFound { stray_file_present }) => {
+            let (code, error_code, msg) = if stray_file_present {
                 (
                     exit_code::FIX_FAILED,
                     "missing_anchor",
@@ -469,35 +417,29 @@ pub async fn run_rollback_with(
                     format!("No anchored registry backup found with ID '{backup_id}'."),
                 )
             };
-            if !dry_run {
-                env.audit_logger
-                    .log("RESTORE", "reg_backup", "Registry rollback", "FAILED", &msg);
-            }
-            let report = RollbackReport {
-                status: "error".to_string(),
-                exit_code: code,
-                dry_run,
-                backup_id: backup_id.to_string(),
-                would_import: false,
-                imported: false,
-                timestamp: None,
-                description: None,
-                key_path: None,
-                file_path: None,
-                expected_sha256: None,
-                actual_sha256: None,
-                integrity_status: None,
-                error_code: Some(error_code.to_string()),
-                message: Some(msg),
-            };
-            return finish_rollback(report, opts, &env.identity);
+            (
+                RollbackReport {
+                    status: "error".to_string(),
+                    exit_code: code,
+                    dry_run,
+                    backup_id: backup_id.to_string(),
+                    would_import: false,
+                    imported: false,
+                    timestamp: None,
+                    description: None,
+                    key_path: None,
+                    file_path: None,
+                    expected_sha256: None,
+                    actual_sha256: None,
+                    integrity_status: None,
+                    error_code: Some(error_code.to_string()),
+                    message: Some(msg),
+                },
+                true,
+            )
         }
-        Err(AnchorLookupError::Unreadable(err)) => {
-            if !dry_run {
-                env.audit_logger
-                    .log("RESTORE", "reg_backup", "Registry rollback", "FAILED", &err);
-            }
-            let report = RollbackReport {
+        RestoreError::Lookup(BackupLookupError::AnchorsUnreadable(detail)) => (
+            RollbackReport {
                 status: "error".to_string(),
                 exit_code: exit_code::INTERNAL_ERROR,
                 dry_run,
@@ -512,139 +454,71 @@ pub async fn run_rollback_with(
                 actual_sha256: None,
                 integrity_status: Some(BackupIntegrityStatus::Unreadable),
                 error_code: Some("anchors_unreadable".to_string()),
-                message: Some(err),
+                message: Some(detail),
+            },
+            true,
+        ),
+        RestoreError::Verification {
+            inspection,
+            failure,
+        } => {
+            let inspection = *inspection;
+            let error_code = match failure {
+                BackupVerificationFailure::UntrustedAnchor => "untrusted_anchor",
+                BackupVerificationFailure::Sha256Mismatch => "integrity_mismatch",
+                BackupVerificationFailure::FileMissing => "backup_file_missing",
+                BackupVerificationFailure::ContentInvalid => "content_check_failed",
+                BackupVerificationFailure::UnsafeOrUnreadable => "unsafe_path",
             };
-            return finish_rollback(report, opts, &env.identity);
+            let msg = inspection
+                .error
+                .unwrap_or_else(|| format!("Backup '{backup_id}' failed verification."));
+            (
+                RollbackReport {
+                    status: "error".to_string(),
+                    exit_code: exit_code::FIX_FAILED,
+                    dry_run,
+                    backup_id: inspection.id,
+                    would_import: false,
+                    imported: false,
+                    timestamp: Some(inspection.timestamp),
+                    description: Some(inspection.description),
+                    key_path: Some(inspection.key_path),
+                    file_path: Some(inspection.file_path),
+                    expected_sha256: Some(inspection.expected_sha256),
+                    actual_sha256: inspection.actual_sha256,
+                    integrity_status: Some(inspection.integrity_status),
+                    error_code: Some(error_code.to_string()),
+                    message: Some(msg),
+                },
+                true,
+            )
         }
-    };
-
-    let untrusted = anchor.untrusted_reason.is_some();
-    let inspection = inspect_anchor(backup_dir, anchor);
-
-    if inspection.integrity_status != BackupIntegrityStatus::Verified {
-        let error_code = if untrusted {
-            "untrusted_anchor"
-        } else {
-            match inspection.integrity_status {
-                BackupIntegrityStatus::Sha256Mismatch => "integrity_mismatch",
-                BackupIntegrityStatus::FileMissing => "backup_file_missing",
-                BackupIntegrityStatus::ContentInvalid => "content_check_failed",
-                BackupIntegrityStatus::Unreadable => "unsafe_path",
-                BackupIntegrityStatus::Verified => unreachable!(),
-            }
-        };
-        let msg = inspection
-            .error
-            .clone()
-            .unwrap_or_else(|| format!("Backup '{backup_id}' failed verification."));
-        if !dry_run {
-            env.audit_logger
-                .log("RESTORE", "reg_backup", "Registry rollback", "FAILED", &msg);
-        }
-        let report = RollbackReport {
-            status: "error".to_string(),
-            exit_code: exit_code::FIX_FAILED,
-            dry_run,
-            backup_id: inspection.id,
-            would_import: false,
-            imported: false,
-            timestamp: Some(inspection.timestamp),
-            description: Some(inspection.description),
-            key_path: Some(inspection.key_path),
-            file_path: Some(inspection.file_path),
-            expected_sha256: Some(inspection.expected_sha256),
-            actual_sha256: inspection.actual_sha256,
-            integrity_status: Some(inspection.integrity_status),
-            error_code: Some(error_code.to_string()),
-            message: Some(msg),
-        };
-        return finish_rollback(report, opts, &env.identity);
-    }
-
-    if dry_run {
-        let report = RollbackReport {
-            status: "ok".to_string(),
-            exit_code: exit_code::OK,
-            dry_run: true,
-            backup_id: inspection.id,
-            would_import: true,
-            imported: false,
-            timestamp: Some(inspection.timestamp),
-            description: Some(inspection.description),
-            key_path: Some(inspection.key_path.clone()),
-            file_path: Some(inspection.file_path),
-            expected_sha256: Some(inspection.expected_sha256),
-            actual_sha256: inspection.actual_sha256,
-            integrity_status: Some(BackupIntegrityStatus::Verified),
-            error_code: None,
-            message: Some(format!(
-                "Dry run: backup verified and ready to import for {}.",
-                inspection.key_path
-            )),
-        };
-        return finish_rollback(report, opts, &env.identity);
-    }
-
-    // Re-enter `RegBackupManager::restore_key_with` so the actual `reg import`
-    // performs its own TOCTOU-free handle-pinned verification from scratch.
-    let target_path = backup_dir
-        .join(&inspection.id)
-        .to_string_lossy()
-        .into_owned();
-    let restore_result = env
-        .backup_manager
-        .restore_key_with(&*env.runner, &target_path)
-        .await;
-
-    match restore_result {
-        Ok(msg) => {
-            env.audit_logger.log(
-                "RESTORE",
-                "reg_backup",
-                "Registry rollback",
-                "SUCCESS",
-                &msg,
-            );
-            let report = RollbackReport {
-                status: "ok".to_string(),
-                exit_code: exit_code::OK,
-                dry_run: false,
-                backup_id: inspection.id,
-                would_import: true,
-                imported: true,
-                timestamp: Some(inspection.timestamp),
-                description: Some(inspection.description),
-                key_path: Some(inspection.key_path),
-                file_path: Some(inspection.file_path),
-                expected_sha256: Some(inspection.expected_sha256),
-                actual_sha256: inspection.actual_sha256,
-                integrity_status: Some(BackupIntegrityStatus::Verified),
-                error_code: None,
-                message: Some(msg),
-            };
-            finish_rollback(report, opts, &env.identity)
-        }
-        Err(err) => {
-            env.audit_logger
-                .log("RESTORE", "reg_backup", "Registry rollback", "FAILED", &err);
-            let report = RollbackReport {
-                status: "error".to_string(),
-                exit_code: exit_code::FIX_FAILED,
-                dry_run: false,
-                backup_id: inspection.id,
-                would_import: false,
-                imported: false,
-                timestamp: Some(inspection.timestamp),
-                description: Some(inspection.description),
-                key_path: Some(inspection.key_path),
-                file_path: Some(inspection.file_path),
-                expected_sha256: Some(inspection.expected_sha256),
-                actual_sha256: inspection.actual_sha256,
-                integrity_status: Some(BackupIntegrityStatus::Unreadable),
-                error_code: Some("import_failed".to_string()),
-                message: Some(err),
-            };
-            finish_rollback(report, opts, &env.identity)
+        RestoreError::ImportFailed {
+            inspection,
+            message,
+        } => {
+            let inspection = *inspection;
+            (
+                RollbackReport {
+                    status: "error".to_string(),
+                    exit_code: exit_code::FIX_FAILED,
+                    dry_run,
+                    backup_id: inspection.id,
+                    would_import: false,
+                    imported: false,
+                    timestamp: Some(inspection.timestamp),
+                    description: Some(inspection.description),
+                    key_path: Some(inspection.key_path),
+                    file_path: Some(inspection.file_path),
+                    expected_sha256: Some(inspection.expected_sha256),
+                    actual_sha256: inspection.actual_sha256,
+                    integrity_status: Some(inspection.integrity_status),
+                    error_code: Some("import_failed".to_string()),
+                    message: Some(message),
+                },
+                true,
+            )
         }
     }
 }
@@ -851,418 +725,7 @@ pub fn run_unarchive_with(
     finish_archive(report, opts, &env.identity)
 }
 
-// ------------------------------------------------------- anchor & integrity
-
-fn is_real_backup_dir(backup_dir: &Path) -> bool {
-    backup_dir == reg_backup::default_backup_dir()
-}
-
-fn open_anchors_key(backup_dir: &Path) -> Result<Option<(RegKey, bool)>, String> {
-    let is_real = is_real_backup_dir(backup_dir);
-    if is_real {
-        // Match `RegBackupManager::open_anchors`: tests never touch real HKLM.
-        if cfg!(test) {
-            return Ok(None);
-        }
-        let root = match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(MACHINE_KEY) {
-            Ok(key) => key,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!(r"HKLM\{MACHINE_KEY} could not be read ({e})")),
-        };
-        return match root.open_subkey(ANCHORS_SUBKEY) {
-            Ok(key) => Ok(Some((key, true))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!(
-                r"HKLM\{MACHINE_KEY}\{ANCHORS_SUBKEY} could not be read ({e})"
-            )),
-        };
-    }
-
-    // Never follow links/junctions when locating a sandbox hive.
-    match backup_dir.symlink_metadata() {
-        Ok(meta) => {
-            if fs_stats::is_reparse_meta(&meta) {
-                return Err(format!(
-                    "Backup folder {} is a link or junction.",
-                    backup_dir.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!(
-                    "Backup folder {} is not a directory.",
-                    backup_dir.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "Backup folder {} could not be inspected ({e}).",
-                backup_dir.display()
-            ));
-        }
-    }
-
-    let (_pinned_dir, canonical_dir) =
-        fs_stats::open_pinned_dir(backup_dir, false).map_err(|e| {
-            format!(
-                "Backup folder {} cannot be opened ({e}).",
-                backup_dir.display()
-            )
-        })?;
-    let hive = canonical_dir.join(SANDBOX_HIVE_FILE);
-    match hive.symlink_metadata() {
-        Ok(meta) => {
-            if fs_stats::is_reparse_meta(&meta) {
-                return Err(format!(
-                    "Backup anchor hive {} is a link or junction.",
-                    hive.display()
-                ));
-            }
-            if !meta.is_file() {
-                return Err(format!(
-                    "Backup anchor hive {} is not a regular file.",
-                    hive.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "Backup anchor hive {} could not be inspected ({e}).",
-                hive.display()
-            ));
-        }
-    }
-
-    let root = RegKey::load_app_key(&hive, false).map_err(|e| {
-        format!(
-            "Backup anchor hive {} could not be loaded ({e}).",
-            hive.display()
-        )
-    })?;
-    match root.open_subkey(ANCHORS_SUBKEY) {
-        Ok(key) => Ok(Some((key, false))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!(
-            r"{}\{ANCHORS_SUBKEY} could not be read ({e}).",
-            hive.display()
-        )),
-    }
-}
-
-fn check_anchor_acl(key: &RegKey, check_acl: bool) -> Option<String> {
-    if !check_acl {
-        return None;
-    }
-    match acl::who_else_can_change_key(key) {
-        Ok(None) => None,
-        Ok(Some(who)) => Some(format!(
-            r"{who} can change its anchor in HKLM\{MACHINE_KEY}\{ANCHORS_SUBKEY}"
-        )),
-        Err(e) => Some(format!(
-            r"The permissions of its anchor in HKLM\{MACHINE_KEY}\{ANCHORS_SUBKEY} could not be read ({e})"
-        )),
-    }
-}
-
-fn read_anchor_data(
-    key: &RegKey,
-    id: &str,
-    backup_dir: &Path,
-    check_acl: bool,
-) -> Result<AnchorData, String> {
-    let untrusted_reason = check_anchor_acl(key, check_acl);
-    Ok(AnchorData {
-        id: id.to_string(),
-        sha256: key
-            .get_value("Sha256")
-            .map_err(|e| format!("Anchor '{id}' is missing Sha256 ({e})."))?,
-        timestamp: key
-            .get_value("Time")
-            .map_err(|e| format!("Anchor '{id}' is missing Time ({e})."))?,
-        description: key
-            .get_value("Description")
-            .map_err(|e| format!("Anchor '{id}' is missing Description ({e})."))?,
-        key_path: key
-            .get_value("Key")
-            .map_err(|e| format!("Anchor '{id}' is missing Key ({e})."))?,
-        file_path: backup_dir.join(id).to_string_lossy().into_owned(),
-        untrusted_reason,
-    })
-}
-
-fn read_all_anchors(backup_dir: &Path) -> Result<Vec<AnchorData>, AnchorReadFailure> {
-    let Some((anchors, check_acl)) =
-        open_anchors_key(backup_dir).map_err(AnchorReadFailure::Unreadable)?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut records = Vec::new();
-    for id in anchors.enum_keys().flatten() {
-        let Ok(key) = anchors.open_subkey(&id) else {
-            continue;
-        };
-        if let Ok(record) = read_anchor_data(&key, &id, backup_dir, check_acl) {
-            records.push(record);
-        }
-    }
-    Ok(records)
-}
-
-fn read_single_anchor(backup_dir: &Path, id: &str) -> Result<AnchorData, AnchorLookupError> {
-    let Some((anchors, check_acl)) =
-        open_anchors_key(backup_dir).map_err(AnchorLookupError::Unreadable)?
-    else {
-        return Err(AnchorLookupError::NotFound);
-    };
-    let key = anchors.open_subkey(id).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => AnchorLookupError::NotFound,
-        _ => AnchorLookupError::Unreadable(format!("Anchor '{id}' could not be read ({e}).")),
-    })?;
-    read_anchor_data(&key, id, backup_dir, check_acl).map_err(AnchorLookupError::Unreadable)
-}
-
-fn inspect_anchor(backup_dir: &Path, anchor: AnchorData) -> BackupInspection {
-    if let Some(reason) = anchor.untrusted_reason {
-        return BackupInspection {
-            id: anchor.id,
-            timestamp: anchor.timestamp,
-            description: anchor.description,
-            key_path: anchor.key_path,
-            file_path: anchor.file_path,
-            expected_sha256: anchor.sha256,
-            actual_sha256: None,
-            integrity_status: BackupIntegrityStatus::Unreadable,
-            error: Some(reason),
-        };
-    }
-
-    let check_file_acl = is_real_backup_dir(backup_dir) && !cfg!(test);
-    let read_res = read_backup_bytes_pinned(backup_dir, &anchor.id, check_file_acl);
-    match read_res {
-        Ok(bytes) => {
-            let actual = sha256_hex(&bytes);
-            if actual != anchor.sha256 {
-                BackupInspection {
-                    id: anchor.id,
-                    timestamp: anchor.timestamp,
-                    description: anchor.description,
-                    key_path: anchor.key_path,
-                    file_path: anchor.file_path,
-                    expected_sha256: anchor.sha256,
-                    actual_sha256: Some(actual),
-                    integrity_status: BackupIntegrityStatus::Sha256Mismatch,
-                    error: Some(
-                        "Backup file content does not match the anchored SHA-256 digest."
-                            .to_string(),
-                    ),
-                }
-            } else if let Err(why) = check_reg_contents(&bytes, &anchor.key_path) {
-                BackupInspection {
-                    id: anchor.id,
-                    timestamp: anchor.timestamp,
-                    description: anchor.description,
-                    key_path: anchor.key_path,
-                    file_path: anchor.file_path,
-                    expected_sha256: anchor.sha256,
-                    actual_sha256: Some(actual),
-                    integrity_status: BackupIntegrityStatus::ContentInvalid,
-                    error: Some(format!("Backup content validation failed: {why}.")),
-                }
-            } else {
-                BackupInspection {
-                    id: anchor.id,
-                    timestamp: anchor.timestamp,
-                    description: anchor.description,
-                    key_path: anchor.key_path,
-                    file_path: anchor.file_path,
-                    expected_sha256: anchor.sha256,
-                    actual_sha256: Some(actual),
-                    integrity_status: BackupIntegrityStatus::Verified,
-                    error: None,
-                }
-            }
-        }
-        Err((status, reason)) => BackupInspection {
-            id: anchor.id,
-            timestamp: anchor.timestamp,
-            description: anchor.description,
-            key_path: anchor.key_path,
-            file_path: anchor.file_path,
-            expected_sha256: anchor.sha256,
-            actual_sha256: None,
-            integrity_status: status,
-            error: Some(reason),
-        },
-    }
-}
-
-fn read_backup_bytes_pinned(
-    backup_dir: &Path,
-    id: &str,
-    check_file_acl: bool,
-) -> Result<Vec<u8>, (BackupIntegrityStatus, String)> {
-    if let Err(why) = validate_backup_id(id) {
-        return Err((BackupIntegrityStatus::Unreadable, why));
-    }
-
-    let (_pinned_dir, canonical_dir) =
-        fs_stats::open_pinned_dir(backup_dir, false).map_err(|e| {
-            let status = if e.kind() == std::io::ErrorKind::NotFound {
-                BackupIntegrityStatus::FileMissing
-            } else {
-                BackupIntegrityStatus::Unreadable
-            };
-            (
-                status,
-                format!(
-                    "Backup folder {} could not be opened ({e}).",
-                    backup_dir.display()
-                ),
-            )
-        })?;
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-        opts.share_mode(FILE_SHARE_READ);
-    }
-
-    let file = fs_stats::open_verified_file(&canonical_dir, OsStr::new(id), &mut opts, 0).map_err(
-        |e| {
-            let status = if e.kind() == std::io::ErrorKind::NotFound {
-                BackupIntegrityStatus::FileMissing
-            } else {
-                BackupIntegrityStatus::Unreadable
-            };
-            (
-                status,
-                format!("Backup file '{id}' could not be opened ({e})."),
-            )
-        },
-    )?;
-
-    if check_file_acl
-        && let Some(who) = acl::who_else_can_change_file(&file, Part::File).map_err(|e| {
-            (
-                BackupIntegrityStatus::Unreadable,
-                format!("The permissions of backup file '{id}' could not be read ({e})."),
-            )
-        })?
-    {
-        return Err((
-            BackupIntegrityStatus::Unreadable,
-            format!("{who} can change backup file '{id}'."),
-        ));
-    }
-
-    let mut bytes = Vec::new();
-    file.take(MAX_REG_BACKUP_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            (
-                BackupIntegrityStatus::Unreadable,
-                format!("Backup file '{id}' could not be read ({e})."),
-            )
-        })?;
-    if bytes.len() as u64 > MAX_REG_BACKUP_BYTES {
-        return Err((
-            BackupIntegrityStatus::Unreadable,
-            format!("Backup file '{id}' exceeds {MAX_REG_BACKUP_BYTES} bytes."),
-        ));
-    }
-    Ok(bytes)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Mirror `safety::reg_backup::check_contents` so `--backups` and
-/// `--dry-run --rollback` match what `restore_key_with` will accept.
-fn check_reg_contents(bytes: &[u8], key_path: &str) -> Result<(), String> {
-    let text = reg_export_text(bytes).ok_or("it is not the UTF-16 text `reg export` writes")?;
-    if text.contains('\0') {
-        return Err("it contains a NUL character".to_string());
-    }
-    let key = normalize_key_name(key_path);
-    if !key.contains('\\') {
-        return Err(format!("its record names a whole root key, {key_path}"));
-    }
-    let below = format!("{key}\\");
-
-    let mut lines = text
-        .split(['\r', '\n'])
-        .filter(|line| !line.trim().is_empty());
-    if lines.next() != Some(REG_EXPORT_SIGNATURE) {
-        return Err(format!("it does not start with \"{REG_EXPORT_SIGNATURE}\""));
-    }
-    let mut in_key = false;
-    for line in lines {
-        let Some(header) = line.trim_start().strip_prefix('[') else {
-            if !in_key {
-                return Err(format!("\"{line}\" comes before the first key"));
-            }
-            continue;
-        };
-        let name = header
-            .trim_end()
-            .strip_suffix(']')
-            .ok_or_else(|| format!("\"{line}\" is not a key"))?;
-        if let Some(deleted) = name.strip_prefix('-') {
-            return Err(format!("it deletes the key {deleted}"));
-        }
-        let named = normalize_key_name(name);
-        if named != key && !named.starts_with(&below) {
-            return Err(format!(
-                "it writes to {name}, which is neither {key_path} nor a key below it"
-            ));
-        }
-        in_key = true;
-    }
-    Ok(())
-}
-
-fn reg_export_text(bytes: &[u8]) -> Option<String> {
-    let body = bytes
-        .strip_prefix(b"\xFF\xFE")
-        .filter(|body| body.len() % 2 == 0)?;
-    let units: Vec<u16> = body
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
-        .collect();
-    String::from_utf16(&units).ok()
-}
-
-fn normalize_key_name(path: &str) -> String {
-    let path = path.trim_end_matches('\\');
-    let (root, rest) = match path.split_once('\\') {
-        Some((root, rest)) => (root, Some(rest)),
-        None => (path, None),
-    };
-    let root = match root.to_ascii_uppercase().as_str() {
-        "HKLM" => "HKEY_LOCAL_MACHINE",
-        "HKCU" => "HKEY_CURRENT_USER",
-        "HKCR" => "HKEY_CLASSES_ROOT",
-        "HKU" => "HKEY_USERS",
-        "HKCC" => "HKEY_CURRENT_CONFIG",
-        _ => root,
-    };
-    match rest {
-        Some(rest) => format!("{root}\\{rest}"),
-        None => root.to_string(),
-    }
-    .to_lowercase()
-}
+// -------------------------------------------------- restore points & lookup
 
 async fn query_restore_points_with(
     runner: &dyn CommandRunner,
@@ -1484,6 +947,8 @@ fn format_rollback_text(report: &RollbackReport) -> String {
 mod tests {
     use super::*;
     use crate::engine::issue::{Issue, RiskScore, Severity};
+    use crate::safety::reg_backup::MAX_BACKUP_ID_LEN;
+    use crate::safety::reg_backup::test_support::{text_of, utf16};
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::test_tmp::TempDir;
 
@@ -1538,10 +1003,7 @@ mod tests {
     }
 
     fn utf16_export_replace(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
-        let text = reg_export_text(bytes).unwrap().replace(from, to);
-        let mut out = vec![0xFF, 0xFE];
-        out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        out
+        utf16(&text_of(bytes).replace(from, to))
     }
 
     fn create_issue(id: &str, title: &str) -> Issue {
