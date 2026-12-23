@@ -496,18 +496,21 @@ impl StartAgain {
     }
 
     /// Synchronously `net start` every stopped service in reverse stop order
-    /// (last stopped first) and verify each state via `sc query`. Pops each
-    /// service as it is handled so a mid-restart cancellation only retries
-    /// remaining services, and disarms `Drop` unconditionally on completion.
+    /// (last stopped first) and verify each state via `sc query`. A service
+    /// leaves the list only once both are through, so that a cancellation in
+    /// the middle of its `net start` still has `Drop` start it again. Disarms
+    /// `Drop` unconditionally on completion.
     async fn restart_sync(mut self) -> RestartOutcome {
         let mut not_running = Vec::new();
         let mut verify_error: Option<String> = None;
-        while let Some(service) = self.stopped.pop() {
+        while let Some(service) = self.stopped.last().cloned() {
             let _ = self
                 .runner
                 .run("net.exe", &["start", &service], NET_SERVICE_TIMEOUT)
                 .await;
-            match state(&*self.runner, &service).await {
+            let read_back = state(&*self.runner, &service).await;
+            self.stopped.pop();
+            match read_back {
                 Ok(st) => {
                     if !st.is_some_and(is_running_state) {
                         not_running.push((service, st));
@@ -1558,6 +1561,73 @@ mod tests {
             manager.net_commands(),
             ["net.exe stop spooler", "net.exe start spooler"]
         );
+    }
+
+    /// A repair cancelled in the middle of `net start` ends that `net.exe`
+    /// with it; the service must still be started again.
+    #[tokio::test]
+    async fn a_restart_cancelled_during_net_start_is_tried_again() {
+        use crate::utils::cmd::CmdOutput;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Hangs in the first `net start`, as a slow service does.
+        struct FirstStartHangs {
+            manager: test_support::ServiceManager,
+            hung: AtomicBool,
+            hanging: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl CommandRunner for FirstStartHangs {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                timeout: Duration,
+            ) -> Result<CmdOutput, String> {
+                if args.first() == Some(&"start") && !self.hung.swap(true, Ordering::SeqCst) {
+                    self.hanging.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                self.manager.run(program, args, timeout).await
+            }
+
+            async fn run_streaming(
+                &self,
+                program: &str,
+                args: &[&str],
+                _log_tx: Option<tokio::sync::mpsc::Sender<String>>,
+                timeout: Duration,
+            ) -> Result<CmdOutput, String> {
+                self.run(program, args, timeout).await
+            }
+        }
+
+        let runner = Arc::new(FirstStartHangs {
+            manager: test_support::ServiceManager::running(&["spooler"])
+                .enumdepend("spooler", test_support::enumdepend_none()),
+            hung: AtomicBool::new(false),
+            hanging: tokio::sync::Notify::new(),
+        });
+        let mut services = StartAgain::new(runner.clone());
+        services.stop("spooler").await.unwrap();
+
+        tokio::select! {
+            _ = services.restart_sync() => panic!("the first start hangs"),
+            () = runner.hanging.notified() => {}
+        }
+        assert!(!runner.manager.runs("spooler"));
+
+        // Another test may have taken the task to wait for it, so its effect
+        // is what counts.
+        started_again(Duration::from_secs(30)).await;
+        for _ in 0..500 {
+            if runner.manager.runs("spooler") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the spooler was left stopped");
     }
 
     /// `sc enumdepend cryptsvc` in Windows Sandbox, the three services that
