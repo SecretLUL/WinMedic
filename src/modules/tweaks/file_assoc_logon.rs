@@ -18,6 +18,12 @@
 //! require a restart (`requires_reboot = true`).
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::modules::windows_rules::expand_system_root;
+pub use crate::modules::windows_rules::winlogon::WINLOGON_KEY;
+use crate::modules::windows_rules::winlogon::{
+    WinlogonTarget, default_winlogon_userinit as shared_default_winlogon_userinit,
+    is_valid_winlogon_userinit as shared_is_valid_winlogon_userinit,
+};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::CommandRunner;
@@ -30,7 +36,6 @@ pub const LNK_USERCHOICE_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.lnk\UserChoice";
 pub const HKLM_EXEFILE_OPEN_KEY: &str = r"HKLM\SOFTWARE\Classes\exefile\shell\open\command";
 pub const HKCU_EXEFILE_OPEN_KEY: &str = r"HKCU\SOFTWARE\Classes\exefile\shell\open\command";
-pub const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 pub const APPINIT_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
 pub const APPINIT_WOW64_KEY: &str =
     r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows";
@@ -109,27 +114,6 @@ async fn query_default_value(
             [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
         )),
     }
-}
-
-fn expand_system_root(raw: &str, windows_root: &Path) -> String {
-    let trimmed = raw.trim();
-    let root = windows_root
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    for var in ["%SystemRoot%", "%windir%"] {
-        if trimmed
-            .get(..var.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(var))
-        {
-            let rest = &trimmed[var.len()..];
-            if rest.is_empty() || rest.starts_with(['\\', '/']) {
-                return format!("{root}{}", rest.replace('/', "\\"));
-            }
-        }
-    }
-    trimmed.to_string()
 }
 
 // =============================================================================
@@ -484,35 +468,12 @@ async fn fix_exefile_open(
 /// Default `Winlogon\Userinit` value for `windows_root`, e.g.
 /// `C:\Windows\system32\userinit.exe,`.
 pub fn default_winlogon_userinit(windows_root: &Path) -> String {
-    let root = windows_root
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    format!(r"{root}\system32\userinit.exe,")
+    shared_default_winlogon_userinit(WinlogonTarget::Online { windows_root })
 }
 
 /// Whether `raw` contains Windows' `userinit.exe` entry so sign-in succeeds.
 pub fn is_valid_winlogon_userinit(raw: &str, windows_root: &Path) -> bool {
-    let expected_full = format!(
-        r"{}\system32\userinit.exe",
-        windows_root
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-    );
-
-    raw.split(',').any(|segment| {
-        let trimmed = segment.trim().trim_matches('"').trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let expanded = expand_system_root(trimmed, windows_root).replace('/', "\\");
-        expanded.eq_ignore_ascii_case("userinit.exe")
-            || expanded.eq_ignore_ascii_case("userinit")
-            || expanded.eq_ignore_ascii_case(r"system32\userinit.exe")
-            || expanded.eq_ignore_ascii_case(&expected_full)
-    })
+    shared_is_valid_winlogon_userinit(raw, WinlogonTarget::Online { windows_root })
 }
 
 fn winlogon_userinit_issue(

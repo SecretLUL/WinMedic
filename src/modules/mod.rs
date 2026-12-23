@@ -25,8 +25,6 @@ pub mod audio_health;
 pub mod crash_timeline;
 /// Offline / WinRE diagnostic and repair module (`--offline <WindowsDir>`).
 pub mod offline;
-/// Offline WinRE boot-killer rescue checks and repairs, for [`offline`].
-pub mod offline_rescue;
 /// Low virtual memory (Resource-Exhaustion-Detector Event 2004) diagnostics, for [`crash_analysis`].
 pub(crate) mod oom_events;
 /// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
@@ -39,6 +37,9 @@ pub(crate) mod storage_reliability;
 pub mod storage_vss;
 /// Vulkan ICD driver manifest checks and orphan cleanup, for [`devices`].
 pub mod vulkan_driver;
+/// Target-agnostic Windows diagnostic rules (BCD, Winlogon, Profiles, Policies)
+/// shared by online [`tweaks`] and offline WinRE [`offline`] checks.
+pub mod windows_rules;
 pub use system_integrity::{feature_rollback, install_media};
 pub use tweaks::service_chain;
 

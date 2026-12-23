@@ -1,57 +1,26 @@
+//! Online Windows Update, Store, and local Group Policy (`Registry.pol`) checks.
+//!
+//! Pure policy trigger rules and WU/Store evaluation live in
+//! [`crate::modules::windows_rules::policies`] so online and offline checks
+//! share one rule set. This module adds online benefit mapping and the
+//! `[MS-GPREG]` `Registry.pol` binary parser.
+
 use super::defender::DEFENDER_OFF;
 use super::shell_tools::{
     POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
     POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID,
 };
 use super::tls::POLICY_DISABLE_ROOT_AUTO_UPDATE_ID;
-use crate::engine::issue::{RepairBenefit, Severity};
-use crate::utils::registry::{self, RegKeyValues, WU_POLICY_KEY};
+use crate::engine::issue::RepairBenefit;
+#[cfg(test)]
+pub(super) use crate::modules::windows_rules::policies::{DO_NOT_CONNECT, WU_AU_POLICY_KEY};
+pub use crate::modules::windows_rules::policies::{
+    PolicyHit, WU_CHECK_HIDDEN, store_policies_apply, wu_and_store_policy_hits as policy_hits,
+};
+pub(super) use crate::modules::windows_rules::policies::{STORE_POLICY_KEY, is_on};
 
-pub(super) const WU_AU_POLICY_KEY: &str =
-    r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
-pub(super) const STORE_POLICY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\WindowsStore";
-pub(super) const DO_NOT_CONNECT: &str = "DoNotConnectToWindowsUpdateInternetLocations";
-pub const WU_CHECK_HIDDEN: &str = "tweak_policy_wu_check_hidden";
 /// Holds `EditionID`: `Professional`, `Enterprise`, `Education`, ...
 pub(super) const CURRENT_VERSION_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-
-/// Whether Windows of the edition `edition_id` (`EditionID`) reads the Store
-/// policies `RemoveWindowsStore` and `DisableStoreApps`. Microsoft documents
-/// both for Enterprise and Education only, IoT Enterprise among the
-/// Enterprise editions, and calls their lack of effect on Pro by design
-/// (Policy CSP ADMX_WindowsStore and ApplicationManagement, "Can't disable
-/// Microsoft Store in Windows Pro"). Pro Education (`ProfessionalEducation`)
-/// is not named there, so it is left out.
-pub fn store_policies_apply(edition_id: &str) -> bool {
-    let edition_id = edition_id.trim();
-    ["Enterprise", "Education", "IoTEnterprise"]
-        .iter()
-        .any(|prefix| {
-            edition_id
-                .get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        })
-}
-
-/// A policy setting that stops part of Windows from working.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PolicyHit {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub severity: Severity,
-    pub description: &'static str,
-    /// `(key, value name)` of every value this finding is about; the repair
-    /// deletes exactly these.
-    pub values: Vec<(&'static str, &'static str)>,
-}
-
-pub(super) fn is_on(keys: &[RegKeyValues], key: &str, name: &str) -> bool {
-    registry::find(keys, key, name).and_then(|v| v.number()) == Some(1)
-}
-
-fn has_text(keys: &[RegKeyValues], key: &str, name: &str) -> bool {
-    registry::find(keys, key, name).is_some_and(|v| !v.data.trim().is_empty())
-}
 
 /// Repair benefit for a policy finding. `WU_CHECK_HIDDEN` stops no background
 /// updates, so it deliberately carries no benefit.
@@ -70,119 +39,6 @@ pub(super) fn policy_benefit(issue_id: &str) -> Option<RepairBenefit> {
         | POLICY_APP_PRIVACY_CAMERA_ID => Some(RepairBenefit::WindowsParts),
         _ => None,
     }
-}
-
-/// The harmful policies among `wu` (the WindowsUpdate key, read with `/s`)
-/// and `store`, on Windows of the edition `edition` (`EditionID`, `None` when
-/// it was not read).
-pub fn policy_hits(
-    wu: &[RegKeyValues],
-    store: &[RegKeyValues],
-    edition: Option<&str>,
-) -> Vec<PolicyHit> {
-    let mut hits = Vec::new();
-
-    if is_on(wu, WU_AU_POLICY_KEY, "UseWUServer") && has_text(wu, WU_POLICY_KEY, "WUServer") {
-        let mut values = vec![
-            (WU_POLICY_KEY, "WUServer"),
-            (WU_AU_POLICY_KEY, "UseWUServer"),
-        ];
-        if registry::find(wu, WU_POLICY_KEY, "WUStatusServer").is_some() {
-            values.push((WU_POLICY_KEY, "WUStatusServer"));
-        }
-        // Keeps Windows from Microsoft's update servers, but only while it is
-        // pointed at an intranet one: "This policy applies only when the
-        // device is configured to connect to an intranet update service"
-        // (Microsoft Learn, "Manage additional Windows Update settings").
-        // Alone it does nothing, so it is no finding of its own.
-        if is_on(wu, WU_POLICY_KEY, DO_NOT_CONNECT) {
-            values.push((WU_POLICY_KEY, DO_NOT_CONNECT));
-        }
-        hits.push(PolicyHit {
-            id: "tweak_policy_wsus",
-            title: "Windows Update is pointed at a WSUS server",
-            severity: Severity::Critical,
-            description: "A policy sends Windows Update to a company update server (WSUS) instead of Microsoft. On a PC outside that company, updates, optional features and .NET installs fail because nobody answers.",
-            values,
-        });
-    }
-
-    // "Turn off access to all Windows Update features": no updates at all.
-    if is_on(wu, WU_POLICY_KEY, "DisableWindowsUpdateAccess") {
-        hits.push(PolicyHit {
-            id: "tweak_policy_wu_blocked",
-            title: "Windows Update is blocked by policy",
-            severity: Severity::Critical,
-            description: "A policy turns off access to all Windows Update features. Security updates stop, and so do the repairs DISM downloads from Windows Update.",
-            values: vec![(WU_POLICY_KEY, "DisableWindowsUpdateAccess")],
-        });
-    }
-
-    // "Remove access to use all Windows Update features" only switches the
-    // button off: "Any background update scans, downloads, and
-    // installations will continue to work as configured" (Microsoft Learn,
-    // "Manage additional Windows Update settings"). A hint, whose repair
-    // gives the button back.
-    if is_on(wu, WU_POLICY_KEY, "SetDisableUXWUAccess") {
-        hits.push(PolicyHit {
-            id: WU_CHECK_HIDDEN,
-            title: "'Check for updates' is switched off by policy",
-            severity: Severity::Info,
-            description: "A policy switches off 'Check for updates' in Settings, so updates cannot be looked for by hand. Windows still scans for, downloads and installs updates in the background.",
-            values: vec![(WU_POLICY_KEY, "SetDisableUXWUAccess")],
-        });
-    }
-
-    if is_on(wu, WU_AU_POLICY_KEY, "NoAutoUpdate") {
-        hits.push(PolicyHit {
-            id: "tweak_policy_no_auto_update",
-            title: "Automatic updates are switched off by policy",
-            severity: Severity::Warning,
-            description: "A policy stops Windows from installing updates on its own. Security fixes arrive only when someone remembers to install them by hand.",
-            values: vec![(WU_AU_POLICY_KEY, "NoAutoUpdate")],
-        });
-    }
-
-    // Home and Pro, where debloat tools set these, do not read them, and an
-    // edition that was not read raises nothing.
-    if edition.is_some_and(store_policies_apply) {
-        let remove = is_on(store, STORE_POLICY_KEY, "RemoveWindowsStore");
-        let apps = is_on(store, STORE_POLICY_KEY, "DisableStoreApps");
-        // Whether Store apps still update with the Store app turned off is
-        // contested between Microsoft's own pages, so nothing is said of it.
-        let found = match (remove, apps) {
-            (false, false) => None,
-            (true, false) => Some((
-                "The Microsoft Store is switched off by policy",
-                "A policy turns the Microsoft Store app off, so apps cannot be installed from it.",
-            )),
-            (false, true) => Some((
-                "Microsoft Store apps are switched off by policy",
-                "A policy keeps every app from the Microsoft Store from starting, the ones Windows came with included.",
-            )),
-            (true, true) => Some((
-                "The Microsoft Store is switched off by policy",
-                "A policy turns the Microsoft Store app off, so apps cannot be installed from it, and another keeps every app from the Store from starting, the ones Windows came with included.",
-            )),
-        };
-        if let Some((title, description)) = found {
-            hits.push(PolicyHit {
-                id: "tweak_policy_store_off",
-                title,
-                severity: Severity::Warning,
-                description,
-                values: [
-                    (remove, (STORE_POLICY_KEY, "RemoveWindowsStore")),
-                    (apps, (STORE_POLICY_KEY, "DisableStoreApps")),
-                ]
-                .into_iter()
-                .filter_map(|(on, value)| on.then_some(value))
-                .collect(),
-            });
-        }
-    }
-
-    hits
 }
 
 /// `[MS-GPREG]` `Registry.pol` header: signature `PReg` + version `1` LE.
