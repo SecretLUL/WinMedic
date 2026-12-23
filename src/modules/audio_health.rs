@@ -379,7 +379,7 @@ impl AudioApoCrash {
             .collect();
         let digest = Sha256::digest(self.module_path.to_lowercase().as_bytes());
         let short_hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-        format!("{APO_ID_PREFIX}{slug}_{short_hash}")
+        crate::engine::issue::hashed_issue_id(APO_ID_PREFIX, &slug, &short_hash)
     }
 }
 
