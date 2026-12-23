@@ -5,7 +5,7 @@
 //! off until the user explicitly confirms `Continue` with the checkbox ticked.
 //! Only the window reports: `--scan` and `--auto-fix` never do.
 
-use super::state::App;
+use super::state::{App, UsageConsentState};
 use crate::config::AppConfig;
 use crate::engine::runner::DiagnosticEngine;
 use crate::modules::ModuleStatus;
@@ -44,6 +44,24 @@ impl App {
         self.usage.receiver.is_some()
     }
 
+    /// State of the first-start / usage-consent modal if currently open.
+    pub fn usage_consent(&self) -> Option<&UsageConsentState> {
+        self.modals.usage_consent.as_ref()
+    }
+
+    /// True while the first-start setup modal is open.
+    pub fn is_first_start_modal_open(&self) -> bool {
+        self.modals
+            .usage_consent
+            .as_ref()
+            .is_some_and(|consent| consent.is_first_start)
+    }
+
+    /// Text of the "Show what is sent" usage preview modal if currently open.
+    pub fn usage_preview(&self) -> Option<&str> {
+        self.modals.usage_preview.as_deref()
+    }
+
     /// Open the combined first-start setup modal (automatic update checks +
     /// anonymous usage data when a receiver is configured).
     ///
@@ -52,10 +70,11 @@ impl App {
     /// remain `false` and the deferred startup update check MUST wait until
     /// the user explicitly confirms `Continue`.
     pub fn open_first_start_modal(&mut self) {
-        self.usage.question = true;
-        self.usage.is_first_start = true;
-        self.usage.updates_checked = true;
-        self.usage.consent_checked = false;
+        self.modals.usage_consent = Some(UsageConsentState {
+            is_first_start: true,
+            updates_checked: true,
+            consent_checked: false,
+        });
     }
 
     /// Open the compact `UsageConsent` modal (usage data only, e.g. from
@@ -66,25 +85,29 @@ impl App {
     /// confirm `Continue`.
     pub fn open_usage_question(&mut self) {
         if self.offers_usage_data() {
-            self.usage.question = true;
-            self.usage.is_first_start = false;
-            self.usage.consent_checked = true;
+            self.modals.usage_consent = Some(UsageConsentState {
+                is_first_start: false,
+                updates_checked: true,
+                consent_checked: true,
+            });
         }
     }
 
     /// Update the "Automatically check for updates" checkbox inside the open
     /// first-start modal without persisting or triggering a check yet.
     pub fn set_first_start_updates_checked(&mut self, checked: bool) {
-        if self.usage.question && self.usage.is_first_start {
-            self.usage.updates_checked = checked;
+        if let Some(consent) = self.modals.usage_consent.as_mut()
+            && consent.is_first_start
+        {
+            consent.updates_checked = checked;
         }
     }
 
     /// Update the usage-data checkbox inside the open `UsageConsent` modal
     /// without changing `config.share_usage_data` yet.
     pub fn set_usage_consent_checked(&mut self, checked: bool) {
-        if self.usage.question {
-            self.usage.consent_checked = checked;
+        if let Some(consent) = self.modals.usage_consent.as_mut() {
+            consent.consent_checked = checked;
         }
     }
 
@@ -92,9 +115,10 @@ impl App {
     /// the current checkbox state(s) and running any deferred startup update
     /// check if update checks were kept enabled.
     pub fn confirm_usage_question(&mut self) {
-        let share = self.usage.consent_checked;
-        let check_updates = self.usage.updates_checked;
-        self.finish_usage_modal(share, check_updates);
+        let Some(consent) = self.modals.usage_consent else {
+            return;
+        };
+        self.finish_usage_modal(consent.consent_checked, consent.updates_checked);
     }
 
     /// Answer the usage-consent modal. Only an explicit confirmation with
@@ -107,11 +131,11 @@ impl App {
     }
 
     fn finish_usage_modal(&mut self, share: bool, check_updates: bool) {
-        if !std::mem::take(&mut self.usage.question) {
+        let Some(consent) = self.modals.usage_consent.take() else {
             return;
-        }
-        let was_first_start = std::mem::take(&mut self.usage.is_first_start);
-        self.usage.preview = None;
+        };
+        let was_first_start = consent.is_first_start;
+        self.modals.usage_preview = None;
         self.config.share_usage_data = share && self.offers_usage_data();
         if was_first_start {
             self.config.check_for_updates = check_updates;
@@ -163,11 +187,11 @@ impl App {
             Utc::now(),
             &crash_log::windows_build(),
         );
-        self.usage.preview = Some(shown);
+        self.modals.usage_preview = Some(shown);
     }
 
     pub fn close_usage_preview(&mut self) {
-        self.usage.preview = None;
+        self.modals.usage_preview = None;
     }
 
     /// The report of the scan on screen: the check of every finding, the
@@ -314,8 +338,8 @@ pub(crate) mod tests {
             std::sync::Arc::new(crate::app::InertDesktopHost),
         );
         assert!(!app.config.advanced_mode && !app.config.share_usage_data);
-        assert!(app.usage.question && app.usage.is_first_start && app.usage.updates_checked);
-        assert!(!app.usage.consent_checked);
+        let consent = app.usage_consent().expect("first-start modal open");
+        assert!(consent.is_first_start && consent.updates_checked && !consent.consent_checked);
         app.start_update_check();
         app.start_crash_check();
         assert!(app.update.deferred_startup_check && app.overlays.deferred_crash_check);
@@ -323,7 +347,7 @@ pub(crate) mod tests {
         app.set_first_start_updates_checked(false);
         app.set_usage_consent_checked(true);
         app.confirm_usage_question();
-        assert!(!app.usage.question && !app.usage.is_first_start);
+        assert!(app.usage_consent().is_none() && !app.is_first_start_modal_open());
         assert!(!app.config.check_for_updates && !app.update.deferred_startup_check);
         assert!(!app.overlays.deferred_crash_check);
         assert_eq!(app.config.share_usage_data, app.offers_usage_data());
@@ -348,7 +372,7 @@ pub(crate) mod tests {
         );
         esc_first.start_update_check();
         crate::app::handle_key(&mut esc_first, crate::app::Key::Esc);
-        assert!(!esc_first.usage.question && !esc_first.usage.is_first_start);
+        assert!(esc_first.usage_consent().is_none() && !esc_first.is_first_start_modal_open());
         assert!(!esc_first.config.check_for_updates && !esc_first.config.share_usage_data);
         assert!(!esc_first.update.deferred_startup_check);
 
@@ -378,33 +402,40 @@ pub(crate) mod tests {
                 saved,
                 std::sync::Arc::new(crate::app::InertDesktopHost),
             );
-            assert!(!a.usage.question && !a.config.share_usage_data);
+            assert!(a.usage_consent().is_none() && !a.config.share_usage_data);
         }
 
         // 4. Settings usage modal: checkbox persists on Continue; Esc declines without touching updates.
         let mut uncheck = asked();
-        assert!(uncheck.usage.consent_checked && !uncheck.config.share_usage_data);
+        assert!(
+            uncheck.usage_consent().is_some_and(|c| c.consent_checked)
+                && !uncheck.config.share_usage_data
+        );
         uncheck.set_usage_consent_checked(false);
         uncheck.confirm_usage_question();
-        assert!(!uncheck.usage.question && !uncheck.config.share_usage_data);
+        assert!(uncheck.usage_consent().is_none() && !uncheck.config.share_usage_data);
 
         let mut accept = asked();
         accept.confirm_usage_question();
-        assert!(!accept.usage.question && accept.config.share_usage_data);
+        assert!(accept.usage_consent().is_none() && accept.config.share_usage_data);
 
         let mut esc_settings = asked();
         esc_settings.config.check_for_updates = true;
         crate::app::handle_key(&mut esc_settings, crate::app::Key::Esc);
-        assert!(!esc_settings.usage.question && !esc_settings.config.share_usage_data);
+        assert!(esc_settings.usage_consent().is_none() && !esc_settings.config.share_usage_data);
         assert!(esc_settings.config.check_for_updates);
 
         // 5. answer_usage_question requires an active question and only `true` enables sharing.
         let mut no = asked();
         no.answer_usage_question(false);
-        assert!(!no.usage.question && !no.config.share_usage_data);
+        assert!(no.usage_consent().is_none() && !no.config.share_usage_data);
         let mut yes = asked();
         yes.answer_usage_question(true);
-        assert!(!yes.usage.question && yes.config.share_usage_data && yes.status_message.is_some());
+        assert!(
+            yes.usage_consent().is_none()
+                && yes.config.share_usage_data
+                && yes.status_message.is_some()
+        );
         let mut idle = App::new();
         idle.usage.receiver = Some(RECEIVER);
         idle.answer_usage_question(true);
@@ -425,7 +456,7 @@ pub(crate) mod tests {
         let mut no_recv = App::new();
         no_recv.usage.receiver = None;
         assert!(!no_recv.offers_usage_data());
-        no_recv.usage.question = true;
+        no_recv.open_first_start_modal();
         no_recv.answer_usage_question(true);
         assert!(!no_recv.config.share_usage_data);
         no_recv.config.share_usage_data = true;
@@ -471,13 +502,13 @@ pub(crate) mod tests {
 
         // Preview matches the exact report structure and closes cleanly.
         app.open_usage_preview();
-        let preview = app.usage.preview.clone().expect("preview open");
+        let preview = app.usage_preview().expect("preview open").to_string();
         let pjson: serde_json::Value = serde_json::from_str(&preview).unwrap();
         assert_eq!(pjson[0]["eventName"], "scan");
         assert_eq!(pjson[0]["props"]["found_network"], 1);
         assert_eq!(pjson[0]["sessionId"], app.usage.session.as_str());
         app.close_usage_preview();
-        assert_eq!(app.usage.preview, None);
+        assert_eq!(app.usage_preview(), None);
 
         let report = app.scan_usage_report();
         app.report_usage(report);

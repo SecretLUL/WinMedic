@@ -122,23 +122,23 @@ fn enabling_usage_data_in_settings_always_opens_consent_modal() {
     app.select_setting(SettingId::ShareUsageData);
 
     app.toggle_current_setting();
-    assert!(app.usage.question && !app.config.share_usage_data);
+    assert!(app.usage_consent().is_some() && !app.config.share_usage_data);
     app.answer_usage_question(false);
 
     for increase in [true, false] {
         app.adjust_current_setting(increase);
-        assert!(app.usage.question && !app.config.share_usage_data);
+        assert!(app.usage_consent().is_some() && !app.config.share_usage_data);
         app.answer_usage_question(false);
     }
 
     app.open_setting_input();
-    assert!(app.usage.question);
+    assert!(app.usage_consent().is_some());
     app.answer_usage_question(true);
     assert!(app.config.share_usage_data);
 
     // Switching off needs no confirmation modal.
     app.toggle_current_setting();
-    assert!(!app.config.share_usage_data && !app.usage.question);
+    assert!(!app.config.share_usage_data && app.usage_consent().is_none());
 }
 
 #[test]
@@ -186,31 +186,24 @@ fn numeric_setting_input_bounds_and_validation() {
         } = case;
         app.select_setting(id);
         app.open_setting_input();
-        let input = app.overlays.setting_input.as_ref().expect("input modal");
+        let input = app.setting_input().expect("input modal");
         assert_eq!(input.setting_id, id);
         assert_eq!(input.buffer, initial_buf);
         assert_eq!((input.min_value, input.max_value), (min_val, max_val));
 
         for bad in invalid {
-            app.overlays.setting_input.as_mut().unwrap().buffer = (*bad).to_string();
+            app.set_setting_input_buffer(*bad);
             assert!(!app.submit_setting_input(), "{id:?} must reject {bad:?}");
-            assert!(
-                app.overlays
-                    .setting_input
-                    .as_ref()
-                    .unwrap()
-                    .error_msg
-                    .is_some()
-            );
+            assert!(app.setting_input().unwrap().error_msg.is_some());
         }
         app.cancel_setting_input();
-        assert!(app.overlays.setting_input.is_none());
+        assert!(app.setting_input().is_none());
 
         for good in valid {
             app.open_setting_input();
-            app.overlays.setting_input.as_mut().unwrap().buffer = (*good).to_string();
+            app.set_setting_input_buffer(*good);
             assert!(app.submit_setting_input(), "{id:?} must accept {good:?}");
-            assert!(app.overlays.setting_input.is_none());
+            assert!(app.setting_input().is_none());
         }
     }
 

@@ -227,39 +227,42 @@ async fn test_scenario_3_startup_update_modal_and_confirm() {
     //    dismissing and accepting unrelated dialogs.
     let mut app = App::new();
     app.config.check_for_updates = true;
-    app.pending_confirm = Some(ConfirmRequest::Remove);
+    app.open_confirm(ConfirmRequest::Remove);
     app.available_update = Some(info.clone());
     app.process_background_events();
-    assert!(matches!(app.pending_confirm, Some(ConfirmRequest::Remove)));
+    assert!(matches!(
+        app.pending_confirm(),
+        Some(ConfirmRequest::Remove)
+    ));
 
     app.dismiss_confirm();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     assert!(app.available_update.is_some());
 
-    app.pending_confirm = Some(ConfirmRequest::Remove);
+    app.open_confirm(ConfirmRequest::Remove);
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     assert!(app.available_update.is_some());
 
     // 3. The user opens the update dialog deliberately; "Remind me later" keeps
     //    it parked, while confirming retires the notice without OS side effects.
     app.show_update_notice();
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::UpdateAvailable {
-            ref current_version,
-            ref latest_version,
+            current_version,
+            latest_version,
             ..
         }) if current_version == "0.1.0" && latest_version == "v0.2.0"
     ));
 
     app.dismiss_confirm();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     assert!(app.available_update.is_some());
 
     app.show_update_notice();
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
     assert!(app.available_update.is_none());
 }
 
@@ -276,7 +279,7 @@ async fn test_scenario_4_disabled_update_check_workflow() {
     app.start_update_check();
     app.process_background_events();
     assert!(app.available_update.is_none());
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
 
     // User navigates to Settings tab and toggles automatic update checks ON.
     app.active_tab = TAB_SETTINGS;

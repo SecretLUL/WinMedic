@@ -112,11 +112,12 @@ impl App {
             return;
         };
 
-        self.pending_confirm = Some(ConfirmRequest::Rollback {
+        let request = ConfirmRequest::Rollback {
             description: record.description.clone(),
             key_path: record.key_path.clone(),
             file_path: record.file_path.clone(),
-        });
+        };
+        self.open_confirm(request);
     }
 }
 
@@ -169,21 +170,21 @@ mod tests {
         let mut app = App::new();
         app.safety.backup_records.clear();
         app.request_rollback();
-        assert!(app.pending_confirm.is_none() && app.status_message.is_some());
+        assert!(app.pending_confirm().is_none() && app.status_message.is_some());
 
         // Active scan blocks rollback.
         app.safety.backup_records = vec![record("a"), record("b"), record("c")];
         app.scan.is_scanning = true;
         app.request_rollback();
-        assert!(app.pending_confirm.is_none());
+        assert!(app.pending_confirm().is_none());
 
         // Idle rollback targets index 0 of newest-first display ("c").
         app.scan.is_scanning = false;
         app.safety.selected_backup_index = 0;
         app.request_rollback();
         assert!(matches!(
-            app.pending_confirm,
-            Some(ConfirmRequest::Rollback { ref key_path, .. }) if key_path.ends_with('c')
+            app.pending_confirm(),
+            Some(ConfirmRequest::Rollback { key_path, .. }) if key_path.ends_with('c')
         ));
     }
 }

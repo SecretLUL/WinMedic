@@ -2,10 +2,10 @@
 
 use crate::app::{App, ManualUpdateStatus, SettingsPage};
 use crate::config::SettingId;
+use crate::gui::bridge::{UiModels, sync_vec_model};
 use crate::gui::{ArchivedRow, AuditRow, BackupRow, SettingRow, SettingsState};
-use slint::{ModelRc, SharedString, VecModel};
+use slint::SharedString;
 use std::path::Path;
-use std::rc::Rc;
 
 /// Open WinMedic's log folder through `app.host` and record the result in
 /// `app.status_message`.
@@ -47,7 +47,7 @@ pub fn page_from_index(index: i32) -> Option<SettingsPage> {
         .and_then(|i| SettingsPage::ALL.get(i).copied())
 }
 
-pub fn build_state(app: &App) -> SettingsState {
+pub fn build_state(app: &App, models: &UiModels) -> SettingsState {
     let page = app.settings_page();
     let settings: Vec<SettingRow> = app
         .settings_on(page)
@@ -155,14 +155,14 @@ pub fn build_state(app: &App) -> SettingsState {
         page_title: page.title().into(),
         page_summary: app.settings_summary(page).into(),
         theme_index: app.config.theme.index() as i32,
-        settings: ModelRc::from(Rc::new(VecModel::from(settings))),
-        backups: ModelRc::from(Rc::new(VecModel::from(backups))),
+        settings: sync_vec_model(&models.settings, &settings),
+        backups: sync_vec_model(&models.backups, &backups),
         selected_backup: app.safety.selected_backup_index as i32,
         backups_focused: app.backups_focused(),
         restore_points_loading: app.safety.restore_points_loading,
-        restore_points: ModelRc::from(Rc::new(VecModel::from(restore_points))),
-        archived: ModelRc::from(Rc::new(VecModel::from(archived))),
-        audit_entries: ModelRc::from(Rc::new(VecModel::from(audit_entries))),
+        restore_points: sync_vec_model(&models.restore_points, &restore_points),
+        archived: sync_vec_model(&models.archived, &archived),
+        audit_entries: sync_vec_model(&models.audit_entries, &audit_entries),
         log_folder: log_folder.into(),
         update_check_in_progress,
         update_check_note: update_check_note.into(),
@@ -194,7 +194,7 @@ mod tests {
         app.config.theme = ThemePreference::Light;
         app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
         app.open_settings_page(SettingsPage::General);
-        let general = build_state(&app);
+        let general = build_state(&app, &UiModels::default());
         assert_eq!(general.active_page, 4);
         assert_eq!(general.theme_index, ThemePreference::Light.index() as i32);
         assert_eq!(general.settings.row_count(), 3);
@@ -245,7 +245,7 @@ mod tests {
             },
         ];
         app.open_settings_page(SettingsPage::Undo);
-        let undo = build_state(&app);
+        let undo = build_state(&app, &UiModels::default());
         assert_eq!(undo.active_page, 1);
         assert_eq!(
             undo.backups.row_data(0).unwrap().description.as_str(),

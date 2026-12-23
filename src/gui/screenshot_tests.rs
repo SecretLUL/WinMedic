@@ -258,7 +258,7 @@ fn rich_unicode_cjk_app(theme: ThemePreference) -> App {
     let mut app = fresh_app();
     app.config.theme = theme;
     app.scan.duration = Some(Duration::from_secs(21));
-    app.search_query = "ÄÖÜ".into();
+    app.set_search_query("ÄÖÜ");
     app.status_message = Some("Prüfung abgeschlossen · 日本語テスト / 中文测试 / 한국어".into());
     app.issues = vec![
         Issue::new(
@@ -408,7 +408,7 @@ fn capture_all_visual_screenshots() {
         confirm.config.theme = theme;
         confirm.active_tab = TAB_SETTINGS;
         confirm.open_settings_page(SettingsPage::General);
-        confirm.pending_confirm = Some(ConfirmRequest::Remove);
+        confirm.open_confirm(ConfirmRequest::Remove);
         capture(
             &format!("modal_confirm_{tag}_960x640"),
             confirm,
@@ -419,7 +419,7 @@ fn capture_all_visual_screenshots() {
 
         // 8. modal_help_{dark,light}_960x640.png
         let mut help = rich_advanced_findings_app(theme);
-        help.overlays.show_help = true;
+        help.open_help();
         capture(&format!("modal_help_{tag}_960x640"), help, 960, 640, noop);
 
         // 9. advanced_findings_{dark,light}_{960x640,1280x820}.png

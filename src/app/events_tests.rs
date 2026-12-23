@@ -1,6 +1,5 @@
 use super::*;
 use crate::app::host::RecordingHost;
-use crate::app::state::SettingInput;
 use crate::config::SettingId;
 use crate::engine::issue::{RiskScore, Severity};
 use crate::engine::runner::{
@@ -621,27 +620,20 @@ fn deferred_self_update_waits_for_open_non_confirm_modals() {
         chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 10, 13, 22, 0, 0).unwrap();
     app.offer_crashes(&[], &crash_events, offer_time);
     app.open_crash_report();
-    assert!(app.overlays.crash_report.is_some());
+    assert!(app.crash_report().is_some());
 
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.should_quit && app.update.restart_into.is_some());
     assert_eq!(host.started_updates().len(), 0);
 
-    app.overlays.crash_report = None;
-    app.overlays.setting_input = Some(SettingInput {
-        setting_id: SettingId::TempCleanThresholdMb,
-        setting_name: "Cleanup threshold".into(),
-        unit: "MB".into(),
-        min_value: 100,
-        max_value: 100_000,
-        buffer: "500".into(),
-        error_msg: None,
-    });
+    app.close_crash_report();
+    app.select_setting(SettingId::TempCleanThresholdMb);
+    app.open_setting_input();
     app.process_background_events();
     assert!(!app.should_quit && app.update.restart_into.is_some());
     assert_eq!(host.started_updates().len(), 0);
 
-    app.overlays.setting_input = None;
+    app.cancel_setting_input();
     app.process_background_events();
     assert!(app.should_quit && app.update.restart_into.is_none());
     assert_eq!(host.started_updates().len(), 1);
@@ -746,12 +738,12 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
     assert_eq!(app.issues[0].fix_error.as_deref(), Some(blocked_note));
     assert_eq!(app.repair.last_repair, None);
     assert!(matches!(
-        &app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::RepairWithoutRestorePoint { reason })
             if reason == "System Protection is off"
     ));
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && app.repair.is_fixing);
+    assert!(app.pending_confirm().is_none() && app.repair.is_fixing);
 
     // 2. Partial VSS prerequisite repair before RestorePointMissing updates derived health,
     //    `last_repair`, and unstarted `fix_error` (Bug #36).
@@ -798,7 +790,7 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
     // 3. Open confirm modal is not overwritten; deferred RestorePointMissing promotes on dismiss
     //    and holds pending restart_into until all modals close.
     let (mut app, _tx, outcome_tx) = repairing_app(1);
-    app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
+    app.open_confirm(ConfirmRequest::UpdateAvailable {
         current_version: "0.1.0".into(),
         latest_version: "0.2.0".into(),
         release_url: RELEASE_URL.into(),
@@ -811,14 +803,14 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
         vss_missing_outcome("System Protection is off", 0, 1, vec![]),
     );
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::UpdateAvailable { .. })
     ));
     assert!(!app.should_quit && app.update.restart_into.is_some());
 
     app.dismiss_confirm();
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::RepairWithoutRestorePoint { .. })
     ));
     app.process_background_events();
@@ -953,7 +945,7 @@ fn repair_outcomes_reboot_pending_and_nothing_to_remove() {
     assert!(!app.repair.is_fixing && app.issues[0].is_reboot_pending && !app.issues[0].is_fixed);
     assert_eq!(app.repairs_waiting_for_restart(), 1);
     assert!(!matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::RestartRequired { .. })
     ));
 
@@ -1025,7 +1017,7 @@ async fn quit_lifecycle_idle_scanning_repair_cancel_disconnect_and_rollback_pani
     let host = RecordingHost::shared();
     host.set_restore_registry_handler(|_| panic!("simulated reg import crash"));
     let mut app = App::with_host(host);
-    app.pending_confirm = Some(ConfirmRequest::Rollback {
+    app.open_confirm(ConfirmRequest::Rollback {
         description: "Test backup".into(),
         key_path: r"HKCU\Test".into(),
         file_path: r"C:\nonexistent.reg".into(),
@@ -1529,7 +1521,7 @@ async fn gui_start_repairs_preserves_vss_fix_error_and_runs_cleanup_on_finish_an
 
     // 2. Normal completion updates App.issues, updates derived health_score, and runs cleanup.
     app.config.create_vss_before_repair = false;
-    app.pending_confirm = None;
+    app.dismiss_confirm();
     app.issues[0].fix_error = None;
     assert_eq!(app.health_score(), 90);
     app.start_repairs();

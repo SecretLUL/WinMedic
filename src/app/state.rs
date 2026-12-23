@@ -275,10 +275,24 @@ pub struct UpdateState {
     pub manual_status: ManualUpdateStatus,
 }
 
-/// Anonymous usage reporting opt-in, first-start modal state, preview, and session identifier.
-pub struct UsageState {
-    /// The compact first-start / usage-consent modal on screen ([`super::usage`]).
-    pub question: bool,
+/// A confirmation dialog paired with its body lines precomputed on open so
+/// read-only GUI projection never runs Win32/FS queries or rebuilds text per frame.
+#[derive(Debug, Clone)]
+pub struct ConfirmModal {
+    pub request: ConfirmRequest,
+    pub body: Vec<String>,
+}
+
+impl ConfirmModal {
+    pub fn new(request: ConfirmRequest) -> Self {
+        let body = request.body();
+        Self { request, body }
+    }
+}
+
+/// State of the first-start / usage-consent modal while open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageConsentState {
     /// `true` when opened on a first start (shows both automatic update checks
     /// and usage data); `false` when opened later from Settings > General
     /// (shows usage data only).
@@ -290,11 +304,98 @@ pub struct UsageState {
     /// first start and `true` when the user switched the setting on;
     /// `config.share_usage_data` changes only once they click `Continue`.
     pub consent_checked: bool,
+}
+
+/// The single highest-precedence modal currently active on screen.
+///
+/// Precedence is owned exclusively by [`ModalStack::active`]:
+/// `Confirm` > `CrashReport` > `UsagePreview` > `UsageConsent` > `SettingInput` > `Help`.
+#[derive(Debug)]
+pub enum ActiveModal<'a> {
+    Confirm(&'a ConfirmModal),
+    CrashReport(&'a crate::utils::crash_report::Report),
+    UsagePreview(&'a str),
+    UsageConsent(&'a UsageConsentState),
+    SettingInput(&'a SettingInput),
+    Help,
+}
+
+impl ActiveModal<'_> {
+    pub const fn kind(&self) -> ActiveModalKind {
+        match self {
+            Self::Confirm(_) => ActiveModalKind::Confirm,
+            Self::CrashReport(_) => ActiveModalKind::CrashReport,
+            Self::UsagePreview(_) => ActiveModalKind::UsagePreview,
+            Self::UsageConsent(_) => ActiveModalKind::UsageConsent,
+            Self::SettingInput(_) => ActiveModalKind::SettingInput,
+            Self::Help => ActiveModalKind::Help,
+        }
+    }
+}
+
+/// Copy tag identifying the active modal kind for input dispatch and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModalKind {
+    Confirm,
+    CrashReport,
+    UsagePreview,
+    UsageConsent,
+    SettingInput,
+    Help,
+}
+
+/// Single owner of all modal slots and precedence inside [`App`].
+///
+/// Underlying modals (such as `UsageConsent` beneath `UsagePreview`, or `Help`
+/// beneath `Confirm`) remain preserved until dismissed, while [`Self::active`]
+/// resolves the single highest-precedence modal on screen.
+#[derive(Default)]
+pub(super) struct ModalStack {
+    pub(super) confirm: Option<ConfirmModal>,
+    /// Confirmation request that arrived while another confirmation modal was
+    /// already open (e.g. `RestorePointMissing` arriving during
+    /// `UpdateAvailable`); promoted once the active confirmation closes.
+    pub(super) deferred_confirm: Option<ConfirmRequest>,
+    pub(super) crash_report: Option<crate::utils::crash_report::Report>,
+    pub(super) usage_preview: Option<String>,
+    pub(super) usage_consent: Option<UsageConsentState>,
+    pub(super) setting_input: Option<SettingInput>,
+    pub(super) help: bool,
+}
+
+impl ModalStack {
+    pub(super) fn active(&self) -> Option<ActiveModal<'_>> {
+        if let Some(confirm) = self.confirm.as_ref() {
+            Some(ActiveModal::Confirm(confirm))
+        } else if let Some(report) = self.crash_report.as_ref() {
+            Some(ActiveModal::CrashReport(report))
+        } else if let Some(preview) = self.usage_preview.as_deref() {
+            Some(ActiveModal::UsagePreview(preview))
+        } else if let Some(consent) = self.usage_consent.as_ref() {
+            Some(ActiveModal::UsageConsent(consent))
+        } else if let Some(input) = self.setting_input.as_ref() {
+            Some(ActiveModal::SettingInput(input))
+        } else if self.help {
+            Some(ActiveModal::Help)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn active_kind(&self) -> Option<ActiveModalKind> {
+        self.active().map(|modal| modal.kind())
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.active().is_some()
+    }
+}
+
+/// Anonymous usage reporting receiver, last sent payload, and session identifier.
+pub struct UsageState {
     /// Where usage reports go. `None` in a build without a receiver, which
     /// neither asks nor offers the setting nor sends.
     pub receiver: Option<crate::utils::usage_data::Receiver>,
-    /// "Show what is sent", on screen: the report as text.
-    pub preview: Option<String>,
     /// The last report handed to the sender, as it went out.
     pub last_report: Option<String>,
     /// The number this start's reports carry
@@ -306,26 +407,16 @@ pub struct UsageState {
     pub(super) session_since: chrono::DateTime<chrono::Utc>,
 }
 
-/// Ephemeral UI overlays, modal state, and one-shot focus requests.
+/// Ephemeral non-modal UI overlays, banners, and one-shot focus counters.
 #[derive(Default)]
 pub struct UiOverlays {
-    /// A one-shot request from the `/` binding: put the caret in the triage
-    /// search box.
-    pub focus_search: bool,
-    pub setting_input: Option<SettingInput>,
-    pub show_help: bool,
+    /// Monotonic counter incremented by the `/` binding (`request_search_focus`)
+    /// and reset by `clear_filters`; read-only projected into Slint so bridge
+    /// sync never mutates [`App`].
+    pub(super) focus_search_tick: i32,
     /// WinMedic's newest crash since the last start, in a banner until the
     /// user sends or dismisses it.
     pub crash_offer: Option<super::crash_offer::CrashOffer>,
-    /// The report on screen before it is sent.
-    pub crash_report: Option<crate::utils::crash_report::Report>,
-    /// Confirmation request that arrived while another confirmation modal was
-    /// already open (e.g. `RestorePointMissing` arriving during
-    /// `UpdateAvailable`); promoted once the active modal closes.
-    pub(super) deferred_confirm: Option<ConfirmRequest>,
-    /// Precomputed body lines for [`ConfirmRequest::Remove`] so the modal does
-    /// not run Win32/FS calls on every GUI frame.
-    pub(super) cached_remove_body: Option<Vec<String>>,
     /// Timestamp when "Copy for AI" last succeeded, used for calm temporary
     /// "Copied for AI" UI feedback.
     pub ai_copied_at: Option<Instant>,
@@ -345,11 +436,11 @@ pub struct App {
     pub issues: Vec<Issue>,
     pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
 
-    // Issue Filtering & Search
-    pub severity_filter: Option<Severity>,
-    pub module_filter: Option<String>,
-    pub search_query: String,
-    pub selected_filtered_index: usize,
+    // Issue Filtering & Search (read/mutated via `App` triage methods)
+    pub(super) severity_filter: Option<Severity>,
+    pub(super) module_filter: Option<String>,
+    pub(super) search_query: String,
+    pub(super) selected_filtered_index: usize,
 
     /// Simulate repairs instead of executing them.
     pub dry_run: bool,
@@ -357,7 +448,6 @@ pub struct App {
     pub status_message: Option<String>,
     /// Where the last report of this session was saved.
     pub exported_report: Option<std::path::PathBuf>,
-    pub pending_confirm: Option<ConfirmRequest>,
     pub available_update: Option<UpdateInfo>,
     /// True from the moment the user accepts an update until the download has
     /// either been installed or given up on.
@@ -370,6 +460,7 @@ pub struct App {
     pub update: UpdateState,
     pub usage: UsageState,
     pub overlays: UiOverlays,
+    pub(super) modals: ModalStack,
 
     /// Stateful, inert-by-default OS port for all desktop side effects
     /// (clipboard, Explorer folders, persistence, crash probe, updates,
@@ -530,7 +621,6 @@ impl App {
                     .warning()
                     .unwrap_or_else(|| "Ready".to_string()),
             ),
-            pending_confirm: None,
             available_update: None,
             is_updating: false,
             scan: ScanSession {
@@ -584,17 +674,13 @@ impl App {
             },
             update: UpdateState::default(),
             usage: UsageState {
-                question: false,
-                is_first_start: false,
-                updates_checked: true,
-                consent_checked: false,
                 receiver: crate::utils::usage_data::RECEIVER,
-                preview: None,
                 last_report: None,
                 session: crate::utils::usage_data::new_session(now),
                 session_since: now,
             },
             overlays: UiOverlays::default(),
+            modals: ModalStack::default(),
             host,
             should_quit: false,
             quit_when_repairs_end: false,
@@ -640,7 +726,7 @@ impl App {
     /// inside `#[tokio::test]` — never reaches out to api.github.com. The
     /// desktop front end calls this once, right after construction.
     pub fn start_update_check(&mut self) {
-        if self.usage.question && self.usage.is_first_start {
+        if self.is_first_start_modal_open() {
             // Defer the initial GitHub request until the user confirms the
             // first-start modal so no network traffic goes out before they can
             // opt out of update checks.
@@ -744,7 +830,7 @@ impl App {
 
     /// Open the restart confirmation dialog if there are issues pending a reboot.
     pub fn show_reboot_notice(&mut self) {
-        if self.pending_confirm.is_some() || self.is_busy() || self.is_updating {
+        if self.pending_confirm().is_some() || self.is_busy() || self.is_updating {
             return;
         }
         let reboot_issues: Vec<String> = self
@@ -754,7 +840,7 @@ impl App {
             .map(|i| i.title.clone())
             .collect();
         if !reboot_issues.is_empty() {
-            self.pending_confirm = Some(ConfirmRequest::RestartRequired {
+            self.open_confirm(ConfirmRequest::RestartRequired {
                 issues: reboot_issues,
             });
         }
@@ -807,6 +893,14 @@ impl App {
     /// Current health score (0-100), derived on demand from the visible findings.
     pub fn health_score(&self) -> u8 {
         DiagnosticEngine::calculate_health_score(&self.issues)
+    }
+
+    /// Whether at least one scan has produced results in this session or been
+    /// loaded from disk.
+    pub fn has_scanned(&self) -> bool {
+        self.scan.duration.is_some()
+            || self.scan.last_timestamp.is_some()
+            || !self.issues.is_empty()
     }
 
     /// How long the scan has been running, or how long the last one took.
@@ -868,15 +962,35 @@ impl App {
         }
     }
 
+    /// The single highest-precedence modal currently active on screen, if any.
+    pub fn active_modal(&self) -> Option<ActiveModal<'_>> {
+        self.modals.active()
+    }
+
+    /// Copy tag of the currently active modal, if any.
+    pub fn active_modal_kind(&self) -> Option<ActiveModalKind> {
+        self.modals.active_kind()
+    }
+
     /// Whether a dialog is on screen that takes the keyboard for itself:
     /// the ones `handle_key` answers before anything else.
     pub fn dialog_open(&self) -> bool {
-        self.pending_confirm.is_some()
-            || self.overlays.crash_report.is_some()
-            || self.overlays.setting_input.is_some()
-            || self.overlays.show_help
-            || self.usage.question
-            || self.usage.preview.is_some()
+        self.modals.is_open()
+    }
+
+    /// Open the keyboard shortcuts help overlay.
+    pub fn open_help(&mut self) {
+        self.modals.help = true;
+    }
+
+    /// Close the keyboard shortcuts help overlay.
+    pub fn close_help(&mut self) {
+        self.modals.help = false;
+    }
+
+    /// Whether the keyboard shortcuts help overlay slot is open.
+    pub fn is_help_open(&self) -> bool {
+        self.modals.help
     }
 
     /// Advance to the next tab in cyclic order (BIOS-style right navigation).
@@ -1033,10 +1147,7 @@ impl App {
             self.status_message = Some(msg.clone());
             return Err(msg);
         }
-        let has_scanned = self.scan.duration.is_some()
-            || self.scan.last_timestamp.is_some()
-            || !self.issues.is_empty();
-        if !has_scanned {
+        if !self.has_scanned() {
             let msg = "Run a scan first before copying a summary for AI.".to_string();
             self.status_message = Some(msg.clone());
             return Err(msg);

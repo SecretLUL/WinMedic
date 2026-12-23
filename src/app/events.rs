@@ -593,12 +593,9 @@ impl App {
                         Some("Nothing was repaired: Windows created no restore point.".to_string());
                 }
                 if !self.quit_when_repairs_end {
-                    let req = ConfirmRequest::RepairWithoutRestorePoint { reason: message };
-                    if self.pending_confirm.is_none() {
-                        self.pending_confirm = Some(req);
-                    } else {
-                        self.overlays.deferred_confirm = Some(req);
-                    }
+                    self.open_or_defer_confirm(ConfirmRequest::RepairWithoutRestorePoint {
+                        reason: message,
+                    });
                 }
             }
             RepairTermination::Cancelled { remaining } => {

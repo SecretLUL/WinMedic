@@ -43,7 +43,7 @@ impl App {
     /// [`App::offer_crashes`]. The desktop front end calls it once, as it
     /// calls the update check.
     pub fn start_crash_check(&mut self) {
-        if self.usage.question && self.usage.is_first_start {
+        if self.is_first_start_modal_open() {
             self.overlays.deferred_crash_check = true;
             return;
         }
@@ -67,7 +67,7 @@ impl App {
             .unwrap_or(now - chrono::Duration::days(FIRST_LOOK_BACK_DAYS));
         let crashes = crash_report::crashes_since(logs, events, seen_until);
         self.config.crashes_offered_until = Some(now);
-        if self.host.persistence_enabled() && !(self.usage.question && self.usage.is_first_start) {
+        if self.host.persistence_enabled() && !self.is_first_start_modal_open() {
             // A failed save offers the same crash again at the next start,
             // which is better than not at all.
             let _ = self.host.save_config(&self.config);
@@ -82,10 +82,15 @@ impl App {
         self.overlays.crash_offer = None;
     }
 
+    /// The crash report modal currently on screen, if any.
+    pub fn crash_report(&self) -> Option<&Report> {
+        self.modals.crash_report.as_ref()
+    }
+
     /// Show what the report will say, before anything is sent.
     pub fn open_crash_report(&mut self) {
         if let Some(offer) = &self.overlays.crash_offer {
-            self.overlays.crash_report = Some(Report::of(
+            self.modals.crash_report = Some(Report::of(
                 &offer.crash,
                 &Identity::of_this_pc(),
                 &crash_log::windows_build(),
@@ -94,13 +99,13 @@ impl App {
     }
 
     pub fn close_crash_report(&mut self) {
-        self.overlays.crash_report = None;
+        self.modals.crash_report = None;
     }
 
     /// Open the filled-in form in the browser. Returns what has to go on the
     /// clipboard, because the URL could not carry it.
     pub fn send_crash_report(&mut self) -> Option<String> {
-        let draft = self.overlays.crash_report.as_ref()?.draft();
+        let draft = self.modals.crash_report.as_ref()?.draft();
         match self.host.open_issue_form(&draft.url) {
             Ok(()) => {
                 self.status_message = Some(if draft.to_paste.is_some() {
@@ -108,7 +113,7 @@ impl App {
                 } else {
                     "The bug report form is open in your browser.".to_string()
                 });
-                self.overlays.crash_report = None;
+                self.modals.crash_report = None;
                 self.overlays.crash_offer = None;
                 draft.to_paste
             }
@@ -121,7 +126,7 @@ impl App {
 
     /// Save the report into the reports folder, for sending some other way.
     pub fn save_crash_report(&mut self) {
-        let Some(report) = &self.overlays.crash_report else {
+        let Some(report) = &self.modals.crash_report else {
             return;
         };
         let dir = self.host.reports_dir();
@@ -196,17 +201,13 @@ mod tests {
         send_app.open_crash_report();
         assert!(
             send_app
-                .overlays
-                .crash_report
-                .as_ref()
+                .crash_report()
                 .unwrap()
                 .preview()
                 .contains("winmedic.exe+0x1035")
         );
         assert_eq!(send_app.send_crash_report(), None);
-        assert!(
-            send_app.overlays.crash_report.is_none() && send_app.overlays.crash_offer.is_none()
-        );
+        assert!(send_app.crash_report().is_none() && send_app.overlays.crash_offer.is_none());
         assert!(send_app.status_message.is_some());
 
         // Refused issue URL leaves report open with the rejection reason.
@@ -216,7 +217,7 @@ mod tests {
         refused.offer_crashes(&[], &own_crash(), a_day_after_it());
         refused.open_crash_report();
         assert_eq!(refused.send_crash_report(), None);
-        assert!(refused.overlays.crash_report.is_some());
+        assert!(refused.crash_report().is_some());
         assert_eq!(refused.status_message.as_deref(), Some("URL rejected"));
     }
 
@@ -235,7 +236,7 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(
             std::fs::read_to_string(saved[0].path()).unwrap(),
-            app.overlays.crash_report.as_ref().unwrap().preview()
+            app.crash_report().unwrap().preview()
         );
 
         let log_path = dir.write_file(
