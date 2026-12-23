@@ -501,439 +501,28 @@ impl DiagnosticModule for StorageModule {
     ) -> Result<Vec<Issue>, String> {
         let mut issues = Vec::new();
         self.not_checked.clear();
-
-        // 1. Filesystem Dirty Bit
-        send_progress(
-            &progress_tx,
-            self.id(),
-            15,
-            &format!(
-                "Checking file system integrity (dirty bit on drive {})...",
-                self.system_drive
-            ),
-            Some(&format!(
-                "Reading the dirty bit of {} (WMI, then fsutil)...",
-                self.system_drive
-            )),
-        )
-        .await;
-        sleep(Duration::from_millis(150)).await;
-
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
 
-        if let Some((verdict, evidence)) = self.dirty_bit(&dbg).await {
-            dbg.kv("dirty bit", if verdict { "set" } else { "clear" })
-                .await;
-            if verdict {
-                // chkdsk /scan checks and fixes what it can while Windows
-                // runs; the flag itself is cleared by the check Windows makes
-                // before it starts, which the flag schedules.
-                issues.push(
-                    Issue::new(
-                        "storage_dirty_bit",
-                        self.id(),
-                        format!(
-                            "File system inconsistency on system drive {} (dirty bit set)",
-                            self.system_drive
-                        ),
-                        "Storage & File System",
-                        Severity::Critical,
-                        RiskScore::High,
-                        format!(
-                            "Drive {} has the file system integrity flag ('dirty bit') set. That points to incompletely written sectors or abrupt shutdowns.",
-                            self.system_drive
-                        ),
-                        evidence,
-                        format!(
-                            "Check the drive with 'chkdsk {} /scan', then restart so Windows checks it before it starts",
-                            self.system_drive
-                        ),
-                        vec![
-                            format!("Run chkdsk {} /scan online", self.system_drive),
-                            "Restart Windows".to_string(),
-                        ],
-                    )
-                    .with_requires_reboot(true)
-                    .with_benefit(RepairBenefit::Disk)
-                    .with_pace(RepairPace::Long),
-                );
-            } else {
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    35,
-                    &format!("File system {} is clean", self.system_drive),
-                    Some(&format!(
-                        "File system {}: no dirty-bit inconsistencies.",
-                        self.system_drive
-                    )),
-                )
-                .await;
-            }
-        } else {
-            // Both need elevation to read the dirty bit. A refused query says
-            // nothing about the volume, and treating its error text as a verdict
-            // is how a healthy disk ends up scheduled for chkdsk.
-            self.not_checked.push(DIRTY_BIT_NOT_CHECKED);
-            dbg.warn(
-                "neither WMI nor fsutil could read the dirty bit - the volume state is unknown, not bad",
-            )
+        // 1. Filesystem dirty bit, system drive space, VSS, and special partitions
+        self.scan_dirty_bit(&dbg, &mut issues, &progress_tx).await;
+        let volume_total_bytes = self
+            .scan_system_drive_space(&dbg, &mut issues, &progress_tx)
             .await;
-            send_progress(
-                &progress_tx,
-                self.id(),
-                35,
-                "Dirty bit not checked",
-                Some(DIRTY_BIT_NOT_CHECKED),
-            )
+        self.scan_vss_storage(volume_total_bytes, &dbg, &mut issues, &progress_tx)
             .await;
-        }
-
-        // 1b. System Drive Free Space (independent of pagefile drive)
-        send_progress(
-            &progress_tx,
-            self.id(),
-            28,
-            &format!(
-                "Checking free space on system drive {}...",
-                self.system_drive
-            ),
-            Some(&format!(
-                "Reading free space on {} via Win32_LogicalDisk...",
-                self.system_drive
-            )),
-        )
-        .await;
-
-        let mut volume_total_bytes: Option<u64> = None;
-        match self.system_drive_space(&dbg).await {
-            Ok(space) => {
-                volume_total_bytes = Some(space.total_bytes);
-                dbg.kv("system_drive_free", format_bytes(space.free_bytes))
-                    .await;
-                if let Some(issue) = system_drive_space_finding(self.id(), &space) {
-                    issues.push(issue);
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(SYSTEM_DRIVE_SPACE_NOT_CHECKED);
-                dbg.warn(format!("System drive free space could not be read: {err}"))
-                    .await;
-            }
-        }
-
-        // 1b2. VSS Shadow Storage allocation & volsnap Event 36 exhaustion
-        send_progress(
-            &progress_tx,
-            self.id(),
-            32,
-            &format!("Checking VSS shadow storage on {}...", self.system_drive),
-            Some("vssadmin list shadowstorage and System log volsnap Event 36..."),
-        )
-        .await;
-        let vss_scan = crate::modules::storage_vss::scan_vss_shadow_storage(
-            &self.runner,
-            self.id(),
-            &self.system_drive,
-            volume_total_bytes,
-            &dbg,
-        )
-        .await;
-        if let Some(issue) = vss_scan.issue {
-            issues.push(issue);
-        }
-        for note in vss_scan.not_checked {
-            self.not_checked.push(note);
-        }
-
-        // 1c. EFI System Partition (ESP) & WinRE Recovery Partition Free Space
-        send_progress(
-            &progress_tx,
-            self.id(),
-            36,
-            "Checking EFI and WinRE recovery partitions...",
-            Some("Querying GPT ESP and WinRE partitions via CIM..."),
-        )
-        .await;
-
-        match self.partition_layout(&dbg).await {
-            Ok(layout) => {
-                dbg.kv("special_partitions", layout.special.len().to_string())
-                    .await;
-                issues.extend(special_partition_findings_with_layout(
-                    self.id(),
-                    &layout,
-                    &self.system_drive,
-                ));
-            }
-            Err(err) => {
-                self.not_checked.push(SPECIAL_PARTITIONS_NOT_CHECKED);
-                dbg.warn(format!("Special partitions could not be read: {err}"))
-                    .await;
-            }
-        }
-
-        // 2. Physical Disk SMART Health
-        send_progress(
-            &progress_tx,
-            self.id(),
-            45,
-            "Checking physical drives & SMART status...",
-            Some("PowerShell Get-PhysicalDisk..."),
-        )
-        .await;
-        sleep(Duration::from_millis(150)).await;
-
-        // A query that did not answer is "not checked", and says so: at scan
-        // start every module asks PowerShell something, and a dying disk is
-        // the likeliest to answer late. It used to leave no trace (#266).
-        let disks = match self
-            .runner
-            .query_powershell(PHYSICAL_DISKS_SCRIPT, Duration::from_secs(20))
-            .await
-        {
-            Ok(out) if out.success => Ok(parse_physical_disks(&out.stdout)),
-            Ok(out) => Err(format!(
-                "Get-PhysicalDisk failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.lines().next().unwrap_or("").trim()
-            )),
-            Err(err) => Err(err),
-        };
-        match disks {
-            Ok(disks) => {
-                for disk in &disks {
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        60,
-                        "SMART status checked",
-                        Some(&format!("Drive: {}", disk.summary())),
-                    )
-                    .await;
-                    if disk.degraded() {
-                        issues.push(disk.finding(self.id()));
-                    }
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(SMART_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    60,
-                    "SMART status not checked",
-                    Some(&format!("The drives' health could not be read: {err}")),
-                )
-                .await;
-            }
-        }
-
-        // 2b. SSD TRIM Status (checked only when at least one SSD/NVMe is present)
-        send_progress(
-            &progress_tx,
-            self.id(),
-            64,
-            "Checking SSD TRIM status...",
-            Some("Checking disk media types and NTFS DisableDeleteNotify..."),
-        )
-        .await;
-
-        match self.disk_media(&dbg).await {
-            Ok(media) => {
-                let ssds: Vec<&DiskMedia> = media.iter().filter(|d| d.is_ssd()).collect();
-                dbg.kv("ssds_detected", ssds.len().to_string()).await;
-                if !ssds.is_empty() {
-                    match self.ntfs_trim_disabled(&dbg).await {
-                        Some((true, evidence)) => {
-                            issues.push(ssd_trim_disabled_finding(self.id(), &ssds, &evidence));
-                        }
-                        Some((false, _)) => {
-                            dbg.kv("ntfs_trim", "enabled").await;
-                        }
-                        None => {
-                            self.not_checked.push(SSD_TRIM_NOT_CHECKED);
-                            dbg.warn("NTFS DisableDeleteNotify could not be read via fsutil or the registry")
-                                .await;
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                self.not_checked.push(SSD_TRIM_NOT_CHECKED);
-                dbg.warn(format!(
-                    "Physical disk media types could not be read: {err}"
-                ))
-                .await;
-            }
-        }
-
-        // 2c. NVMe/SSD reliability counters & BitLocker / Device Encryption status (advice-only)
-        send_progress(
-            &progress_tx,
-            self.id(),
-            67,
-            "Checking NVMe/SSD reliability counters and BitLocker status...",
-            Some("Querying MSFT_StorageReliabilityCounter and Win32_EncryptableVolume..."),
-        )
-        .await;
-        let reliability_scan =
-            crate::modules::storage_reliability::scan_storage_reliability_and_bitlocker(
-                &self.runner,
-                self.id(),
-                &dbg,
-            )
+        self.scan_special_partitions(&dbg, &mut issues, &progress_tx)
             .await;
-        issues.extend(reliability_scan.issues);
-        for note in reliability_scan.not_checked {
-            self.not_checked.push(note);
-        }
 
-        // Storage errors Windows logged
-        let query = storage_errors_query();
-        let query: Vec<&str> = query.iter().map(String::as_str).collect();
-        match read_events(
-            self.runner
-                .run("wevtutil.exe", &query, Duration::from_secs(15))
-                .await,
-        ) {
-            Ok(events) => match storage_errors_finding(
-                self.id(),
-                &events,
-                &self.older_data_loss_errors(&events).await,
-            ) {
-                Some(issue) => issues.push(issue),
-                None => {
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        70,
-                        "No storage errors logged",
-                        Some(&format!(
-                            "No disk, NTFS or controller error in the last {STORAGE_ERROR_DAYS} days."
-                        )),
-                    )
-                    .await;
-                }
-            },
-            Err(err) => {
-                self.not_checked.push(STORAGE_ERRORS_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    70,
-                    "Storage errors not checked",
-                    Some(&err),
-                )
-                .await;
-            }
-        }
-
-        // 3. Junk & Temp Files Size
-        send_progress(
-            &progress_tx,
-            self.id(),
-            75,
-            "Measuring junk & temp file size...",
-            Some("Scanning %TEMP% and Windows\\Temp..."),
-        )
-        .await;
-        sleep(Duration::from_millis(150)).await;
-
-        // Walked on a blocking thread, so that cancelling the scan does not wait
-        // for the walk to finish.
-        let min_age = self.temp_min_age;
-        let temp = measure_dirs(self.temp_dirs.clone(), move |dir| {
-            scan_temp_dir(dir, min_age)
-        })
-        .await;
-        let (temp_bytes, temp_files) = (temp.bytes, temp.files);
-        let temp_size = format_bytes(temp_bytes);
-
-        if temp_bytes > self.config.temp_clean_threshold_mb * 1024 * 1024 {
-            issues.push(
-                Issue::new(
-                    "storage_temp_bloat",
-                    self.id(),
-                    format!("Found {temp_size} of temporary files ({temp_files} files)"),
-                    "Storage & File System",
-                    Severity::Warning,
-                    RiskScore::Low,
-                    format!(
-                        "The temp folders hold {temp_size} of temporary files older than a day, taking up disk space."
-                    ),
-                    format!(
-                        "Temp size: {temp_size} across {temp_files} files\n{}",
-                        self.temp_dirs
-                            .iter()
-                            .map(|d| d.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    ),
-                    "Clean the temporary files (files in use and files written in the last day are skipped)",
-                    self.temp_dirs
-                        .iter()
-                        .map(|d| format!("Clean {}", d.display()))
-                        .collect(),
-                )
-                .with_reclaimable_bytes(temp_bytes)
-                .with_deletes_files(true),
-            );
-        } else {
-            send_progress(
-                &progress_tx,
-                self.id(),
-                88,
-                "Temporary files within the normal range",
-                Some(&format!(
-                    "Temp files: {temp_size} ({temp_files} files), threshold is {} MB.",
-                    self.config.temp_clean_threshold_mb
-                )),
-            )
+        // 2. Physical disk health, SSD TRIM, reliability/BitLocker, and event log errors
+        self.scan_smart_health(&mut issues, &progress_tx).await;
+        self.scan_ssd_trim(&dbg, &mut issues, &progress_tx).await;
+        self.scan_reliability_and_bitlocker(&dbg, &mut issues, &progress_tx)
             .await;
-        }
+        self.scan_storage_errors(&mut issues, &progress_tx).await;
 
-        // 4. Explorer Icon & Thumbnail Cache
-        send_progress(
-            &progress_tx,
-            self.id(),
-            92,
-            "Checking the Explorer icon & thumbnail cache...",
-            Some("IconCache.db integrity..."),
-        )
-        .await;
-        sleep(Duration::from_millis(150)).await;
-
-        // `%LOCALAPPDATA%\IconCache.db`, which this used to measure, is the
-        // cache of Windows 7; since Windows 8 it stays a few KB.
-        let (icon_files, icon_bytes) = self.icon_cache();
-        if icon_bytes > ICON_CACHE_LIMIT_BYTES {
-            let mut issue = Issue::new(
-                "storage_icon_cache_bloated",
-                self.id(),
-                format!("The icon cache has grown to {}", format_bytes(icon_bytes)),
-                "Storage & File System",
-                Severity::Info,
-                RiskScore::Low,
-                "A few dozen MB is normal for the icon cache; this much usually means it is damaged, which shows as blank or wrong icons. Rebuilding it restarts Explorer: the taskbar disappears for a few seconds.",
-                format!(
-                    "{} in {} {ICON_CACHE_PATTERN} files",
-                    format_bytes(icon_bytes),
-                    icon_files
-                ),
-                "Rebuild the icon cache (restarts Explorer)",
-                vec![
-                    "Stop Explorer".to_string(),
-                    format!("Delete {ICON_CACHE_PATTERN}"),
-                    "Start Explorer again".to_string(),
-                ],
-            )
-            .with_benefit(RepairBenefit::WindowsParts)
-            .with_frees_unmeasured(true)
-            .with_deletes_files(true);
-            issue.is_selected = false;
-            issues.push(issue);
-        }
+        // 3-4. Junk/temp files and Explorer icon cache
+        self.scan_temp_files(&mut issues, &progress_tx).await;
+        self.scan_icon_cache(&mut issues, &progress_tx).await;
 
         send_progress(
             &progress_tx,
@@ -1199,6 +788,508 @@ impl DiagnosticModule for StorageModule {
 }
 
 impl StorageModule {
+    async fn scan_dirty_bit(
+        &self,
+        dbg: &DebugTrace,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            15,
+            &format!(
+                "Checking file system integrity (dirty bit on drive {})...",
+                self.system_drive
+            ),
+            Some(&format!(
+                "Reading the dirty bit of {} (WMI, then fsutil)...",
+                self.system_drive
+            )),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        if let Some((verdict, evidence)) = self.dirty_bit(dbg).await {
+            dbg.kv("dirty bit", if verdict { "set" } else { "clear" })
+                .await;
+            if verdict {
+                // chkdsk /scan checks and fixes what it can while Windows
+                // runs; the flag itself is cleared by the check Windows makes
+                // before it starts, which the flag schedules.
+                issues.push(
+                    Issue::new(
+                        "storage_dirty_bit",
+                        self.id(),
+                        format!(
+                            "File system inconsistency on system drive {} (dirty bit set)",
+                            self.system_drive
+                        ),
+                        "Storage & File System",
+                        Severity::Critical,
+                        RiskScore::High,
+                        format!(
+                            "Drive {} has the file system integrity flag ('dirty bit') set. That points to incompletely written sectors or abrupt shutdowns.",
+                            self.system_drive
+                        ),
+                        evidence,
+                        format!(
+                            "Check the drive with 'chkdsk {} /scan', then restart so Windows checks it before it starts",
+                            self.system_drive
+                        ),
+                        vec![
+                            format!("Run chkdsk {} /scan online", self.system_drive),
+                            "Restart Windows".to_string(),
+                        ],
+                    )
+                    .with_requires_reboot(true)
+                    .with_benefit(RepairBenefit::Disk)
+                    .with_pace(RepairPace::Long),
+                );
+            } else {
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    35,
+                    &format!("File system {} is clean", self.system_drive),
+                    Some(&format!(
+                        "File system {}: no dirty-bit inconsistencies.",
+                        self.system_drive
+                    )),
+                )
+                .await;
+            }
+        } else {
+            // Both need elevation to read the dirty bit. A refused query says
+            // nothing about the volume, and treating its error text as a verdict
+            // is how a healthy disk ends up scheduled for chkdsk.
+            self.not_checked.push(DIRTY_BIT_NOT_CHECKED);
+            dbg.warn(
+                "neither WMI nor fsutil could read the dirty bit - the volume state is unknown, not bad",
+            )
+            .await;
+            send_progress(
+                progress_tx,
+                self.id(),
+                35,
+                "Dirty bit not checked",
+                Some(DIRTY_BIT_NOT_CHECKED),
+            )
+            .await;
+        }
+    }
+
+    async fn scan_system_drive_space(
+        &self,
+        dbg: &DebugTrace,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Option<u64> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            28,
+            &format!(
+                "Checking free space on system drive {}...",
+                self.system_drive
+            ),
+            Some(&format!(
+                "Reading free space on {} via Win32_LogicalDisk...",
+                self.system_drive
+            )),
+        )
+        .await;
+
+        match self.system_drive_space(dbg).await {
+            Ok(space) => {
+                dbg.kv("system_drive_free", format_bytes(space.free_bytes))
+                    .await;
+                if let Some(issue) = system_drive_space_finding(self.id(), &space) {
+                    issues.push(issue);
+                }
+                Some(space.total_bytes)
+            }
+            Err(err) => {
+                self.not_checked.push(SYSTEM_DRIVE_SPACE_NOT_CHECKED);
+                dbg.warn(format!("System drive free space could not be read: {err}"))
+                    .await;
+                None
+            }
+        }
+    }
+
+    async fn scan_vss_storage(
+        &self,
+        volume_total_bytes: Option<u64>,
+        dbg: &DebugTrace,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            32,
+            &format!("Checking VSS shadow storage on {}...", self.system_drive),
+            Some("vssadmin list shadowstorage and System log volsnap Event 36..."),
+        )
+        .await;
+        let vss_scan = crate::modules::storage_vss::scan_vss_shadow_storage(
+            &self.runner,
+            self.id(),
+            &self.system_drive,
+            volume_total_bytes,
+            dbg,
+        )
+        .await;
+        if let Some(issue) = vss_scan.issue {
+            issues.push(issue);
+        }
+        for note in vss_scan.not_checked {
+            self.not_checked.push(note);
+        }
+    }
+
+    async fn scan_special_partitions(
+        &self,
+        dbg: &DebugTrace,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            36,
+            "Checking EFI and WinRE recovery partitions...",
+            Some("Querying GPT ESP and WinRE partitions via CIM..."),
+        )
+        .await;
+
+        match self.partition_layout(dbg).await {
+            Ok(layout) => {
+                dbg.kv("special_partitions", layout.special.len().to_string())
+                    .await;
+                issues.extend(special_partition_findings_with_layout(
+                    self.id(),
+                    &layout,
+                    &self.system_drive,
+                ));
+            }
+            Err(err) => {
+                self.not_checked.push(SPECIAL_PARTITIONS_NOT_CHECKED);
+                dbg.warn(format!("Special partitions could not be read: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn scan_smart_health(
+        &self,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            45,
+            "Checking physical drives & SMART status...",
+            Some("PowerShell Get-PhysicalDisk..."),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        // A query that did not answer is "not checked", and says so: at scan
+        // start every module asks PowerShell something, and a dying disk is
+        // the likeliest to answer late. It used to leave no trace (#266).
+        let disks = self
+            .run_cim_query(
+                PHYSICAL_DISKS_SCRIPT,
+                Duration::from_secs(20),
+                "Get-PhysicalDisk",
+            )
+            .await
+            .map(|stdout| parse_physical_disks(&stdout));
+        match disks {
+            Ok(disks) => {
+                for disk in &disks {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        60,
+                        "SMART status checked",
+                        Some(&format!("Drive: {}", disk.summary())),
+                    )
+                    .await;
+                    if disk.degraded() {
+                        issues.push(disk.finding(self.id()));
+                    }
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(SMART_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    60,
+                    "SMART status not checked",
+                    Some(&format!("The drives' health could not be read: {err}")),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn scan_ssd_trim(
+        &self,
+        dbg: &DebugTrace,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            64,
+            "Checking SSD TRIM status...",
+            Some("Checking disk media types and NTFS DisableDeleteNotify..."),
+        )
+        .await;
+
+        match self.disk_media(dbg).await {
+            Ok(media) => {
+                let ssds: Vec<&DiskMedia> = media.iter().filter(|d| d.is_ssd()).collect();
+                dbg.kv("ssds_detected", ssds.len().to_string()).await;
+                if !ssds.is_empty() {
+                    match self.ntfs_trim_disabled(dbg).await {
+                        Some((true, evidence)) => {
+                            issues.push(ssd_trim_disabled_finding(self.id(), &ssds, &evidence));
+                        }
+                        Some((false, _)) => {
+                            dbg.kv("ntfs_trim", "enabled").await;
+                        }
+                        None => {
+                            self.not_checked.push(SSD_TRIM_NOT_CHECKED);
+                            dbg.warn(
+                                "NTFS DisableDeleteNotify could not be read via fsutil or the registry",
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.not_checked.push(SSD_TRIM_NOT_CHECKED);
+                dbg.warn(format!(
+                    "Physical disk media types could not be read: {err}"
+                ))
+                .await;
+            }
+        }
+    }
+
+    async fn scan_reliability_and_bitlocker(
+        &self,
+        dbg: &DebugTrace,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            67,
+            "Checking NVMe/SSD reliability counters and BitLocker status...",
+            Some("Querying MSFT_StorageReliabilityCounter and Win32_EncryptableVolume..."),
+        )
+        .await;
+        let reliability_scan =
+            crate::modules::storage_reliability::scan_storage_reliability_and_bitlocker(
+                &self.runner,
+                self.id(),
+                dbg,
+            )
+            .await;
+        issues.extend(reliability_scan.issues);
+        for note in reliability_scan.not_checked {
+            self.not_checked.push(note);
+        }
+    }
+
+    async fn scan_storage_errors(
+        &self,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        let query = storage_errors_query();
+        let query: Vec<&str> = query.iter().map(String::as_str).collect();
+        match read_events(
+            self.runner
+                .run("wevtutil.exe", &query, Duration::from_secs(15))
+                .await,
+        ) {
+            Ok(events) => match storage_errors_finding(
+                self.id(),
+                &events,
+                &self.older_data_loss_errors(&events).await,
+            ) {
+                Some(issue) => issues.push(issue),
+                None => {
+                    send_progress(
+                        progress_tx,
+                        self.id(),
+                        70,
+                        "No storage errors logged",
+                        Some(&format!(
+                            "No disk, NTFS or controller error in the last {STORAGE_ERROR_DAYS} days."
+                        )),
+                    )
+                    .await;
+                }
+            },
+            Err(err) => {
+                self.not_checked.push(STORAGE_ERRORS_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    70,
+                    "Storage errors not checked",
+                    Some(&err),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn scan_temp_files(
+        &self,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            75,
+            "Measuring junk & temp file size...",
+            Some("Scanning %TEMP% and Windows\\Temp..."),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        // Walked on a blocking thread, so that cancelling the scan does not wait
+        // for the walk to finish.
+        let min_age = self.temp_min_age;
+        let temp = measure_dirs(self.temp_dirs.clone(), move |dir| {
+            scan_temp_dir(dir, min_age)
+        })
+        .await;
+        let (temp_bytes, temp_files) = (temp.bytes, temp.files);
+        let temp_size = format_bytes(temp_bytes);
+
+        if temp_bytes > self.config.temp_clean_threshold_mb * 1024 * 1024 {
+            issues.push(
+                Issue::new(
+                    "storage_temp_bloat",
+                    self.id(),
+                    format!("Found {temp_size} of temporary files ({temp_files} files)"),
+                    "Storage & File System",
+                    Severity::Warning,
+                    RiskScore::Low,
+                    format!(
+                        "The temp folders hold {temp_size} of temporary files older than a day, taking up disk space."
+                    ),
+                    format!(
+                        "Temp size: {temp_size} across {temp_files} files\n{}",
+                        self.temp_dirs
+                            .iter()
+                            .map(|d| d.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
+                    "Clean the temporary files (files in use and files written in the last day are skipped)",
+                    self.temp_dirs
+                        .iter()
+                        .map(|d| format!("Clean {}", d.display()))
+                        .collect(),
+                )
+                .with_reclaimable_bytes(temp_bytes)
+                .with_deletes_files(true),
+            );
+        } else {
+            send_progress(
+                progress_tx,
+                self.id(),
+                88,
+                "Temporary files within the normal range",
+                Some(&format!(
+                    "Temp files: {temp_size} ({temp_files} files), threshold is {} MB.",
+                    self.config.temp_clean_threshold_mb
+                )),
+            )
+            .await;
+        }
+    }
+
+    async fn scan_icon_cache(
+        &self,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        send_progress(
+            progress_tx,
+            self.id(),
+            92,
+            "Checking the Explorer icon & thumbnail cache...",
+            Some("IconCache.db integrity..."),
+        )
+        .await;
+        sleep(Duration::from_millis(150)).await;
+
+        // `%LOCALAPPDATA%\IconCache.db`, which this used to measure, is the
+        // cache of Windows 7; since Windows 8 it stays a few KB.
+        let (icon_files, icon_bytes) = self.icon_cache();
+        if icon_bytes > ICON_CACHE_LIMIT_BYTES {
+            let mut issue = Issue::new(
+                "storage_icon_cache_bloated",
+                self.id(),
+                format!("The icon cache has grown to {}", format_bytes(icon_bytes)),
+                "Storage & File System",
+                Severity::Info,
+                RiskScore::Low,
+                "A few dozen MB is normal for the icon cache; this much usually means it is damaged, which shows as blank or wrong icons. Rebuilding it restarts Explorer: the taskbar disappears for a few seconds.",
+                format!(
+                    "{} in {} {ICON_CACHE_PATTERN} files",
+                    format_bytes(icon_bytes),
+                    icon_files
+                ),
+                "Rebuild the icon cache (restarts Explorer)",
+                vec![
+                    "Stop Explorer".to_string(),
+                    format!("Delete {ICON_CACHE_PATTERN}"),
+                    "Start Explorer again".to_string(),
+                ],
+            )
+            .with_benefit(RepairBenefit::WindowsParts)
+            .with_frees_unmeasured(true)
+            .with_deletes_files(true);
+            issue.is_selected = false;
+            issues.push(issue);
+        }
+    }
+
+    async fn run_cim_query(
+        &self,
+        script: &str,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<String, String> {
+        let out = self.runner.query_powershell(script, timeout).await?;
+        if !out.success {
+            return Err(format!(
+                "{label} failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.lines().next().unwrap_or("").trim()
+            ));
+        }
+        Ok(out.stdout)
+    }
+
     /// Query the real system-drive size (matching `scan()`) and delegate to
     /// [`crate::modules::storage_vss::fix_vss_shadow_storage`].
     async fn fix_vss_shadow_storage(
@@ -1283,52 +1374,37 @@ impl StorageModule {
     }
 
     async fn system_drive_space(&self, _dbg: &DebugTrace) -> Result<SystemDriveSpace, String> {
-        let out = self
-            .runner
-            .query_powershell(
+        let stdout = self
+            .run_cim_query(
                 &system_drive_space_script(&self.system_drive),
                 Duration::from_secs(15),
+                "Win32_LogicalDisk",
             )
             .await?;
-        if !out.success {
-            return Err(format!(
-                "Win32_LogicalDisk failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.lines().next().unwrap_or("").trim()
-            ));
-        }
-        parse_system_drive_space(&out.stdout)
+        parse_system_drive_space(&stdout)
             .ok_or_else(|| "Win32_LogicalDisk returned no drive space data".to_string())
     }
 
     async fn partition_layout(&self, _dbg: &DebugTrace) -> Result<PartitionLayout, String> {
-        let out = self
-            .runner
-            .query_powershell(SPECIAL_PARTITIONS_SCRIPT, Duration::from_secs(20))
+        let stdout = self
+            .run_cim_query(
+                SPECIAL_PARTITIONS_SCRIPT,
+                Duration::from_secs(20),
+                "MSFT_Partition / Win32_Volume query",
+            )
             .await?;
-        if !out.success {
-            return Err(format!(
-                "MSFT_Partition / Win32_Volume query failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.lines().next().unwrap_or("").trim()
-            ));
-        }
-        Ok(parse_partition_layout(&out.stdout))
+        Ok(parse_partition_layout(&stdout))
     }
 
     async fn disk_media(&self, _dbg: &DebugTrace) -> Result<Vec<DiskMedia>, String> {
-        let out = self
-            .runner
-            .query_powershell(DISK_MEDIA_SCRIPT, Duration::from_secs(20))
+        let stdout = self
+            .run_cim_query(
+                DISK_MEDIA_SCRIPT,
+                Duration::from_secs(20),
+                "MSFT_PhysicalDisk",
+            )
             .await?;
-        if !out.success {
-            return Err(format!(
-                "MSFT_PhysicalDisk failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.lines().next().unwrap_or("").trim()
-            ));
-        }
-        Ok(parse_disk_media(&out.stdout))
+        Ok(parse_disk_media(&stdout))
     }
 
     /// Whether NTFS TRIM (`DisableDeleteNotify`) is disabled (`1`) or enabled
@@ -1654,12 +1730,13 @@ pub fn parse_special_partitions(output: &str) -> Vec<SpecialPartition> {
     parse_partition_layout(output).special
 }
 
+const MIB: u64 = 1024 * 1024;
+
 /// Recommended target size in MiB for a resized WinRE partition: current used
 /// size (or current partition size when free space is unknown) plus 512 MiB of
 /// headroom, rounded up to a 512 MiB multiple (minimum 1024 MiB) and always at
 /// least 256 MiB larger than the existing partition.
 fn recommended_winre_target_mb(winre: &SpecialPartition) -> u64 {
-    const MIB: u64 = 1024 * 1024;
     let current_mb = winre.partition_bytes / MIB;
     let total_bytes = winre.volume_bytes.unwrap_or(winre.partition_bytes);
     let desired_bytes = match winre.free_bytes {
@@ -1679,6 +1756,145 @@ struct WinReTailoredGuidance {
     layout_details: String,
     recommended_fix: String,
     fix_steps: Vec<String>,
+}
+
+/// Extracted GPT geometry around a single low-space WinRE partition.
+struct WinReGeometry<'a> {
+    disk_number: u32,
+    partition_number: u32,
+    target_mb: u64,
+    extra_needed_mb: u64,
+    is_last_partition: bool,
+    unalloc_after_bytes: u64,
+    unalloc_after_mb: u64,
+    prev: Option<&'a DiskPartitionEntry>,
+    gap_before_bytes: u64,
+    contiguous_prev_shrinkable: Option<&'a DiskPartitionEntry>,
+    os_after: Option<&'a DiskPartitionEntry>,
+}
+
+impl<'a> WinReGeometry<'a> {
+    fn analyze(
+        winre: &SpecialPartition,
+        layout: &'a PartitionLayout,
+        system_drive: &str,
+    ) -> Option<Self> {
+        let disk = layout
+            .disks
+            .iter()
+            .find(|d| d.disk_number == winre.disk_number);
+        if let Some(d) = disk
+            && d.partition_style != DiskPartitionStyle::Gpt
+        {
+            return None;
+        }
+
+        let mut disk_parts: Vec<&DiskPartitionEntry> = layout
+            .partitions
+            .iter()
+            .filter(|p| p.disk_number == winre.disk_number)
+            .collect();
+        if disk_parts.is_empty() {
+            return None;
+        }
+        disk_parts.sort_by_key(|p| p.offset_bytes);
+
+        let winre_idx = disk_parts
+            .iter()
+            .position(|p| p.partition_number == winre.partition_number)?;
+        let winre_entry = disk_parts[winre_idx];
+
+        let target_mb = recommended_winre_target_mb(winre);
+        let current_mb = winre.partition_bytes / MIB;
+        let extra_needed_mb = target_mb.saturating_sub(current_mb).max(250);
+
+        let winre_end = winre_entry
+            .offset_bytes
+            .saturating_add(winre_entry.size_bytes);
+        let is_last_partition = winre_idx + 1 == disk_parts.len();
+        let unalloc_after_bytes = if let Some(next_part) = disk_parts.get(winre_idx + 1) {
+            next_part.offset_bytes.saturating_sub(winre_end)
+        } else if let Some(disk_info) = disk {
+            disk_info
+                .size_bytes
+                .saturating_sub(winre_end)
+                .saturating_sub(GPT_TRAILING_OVERHEAD_BYTES)
+        } else {
+            0
+        };
+
+        let prev = winre_idx
+            .checked_sub(1)
+            .and_then(|i| disk_parts.get(i))
+            .copied();
+        let gap_before_bytes = prev
+            .map(|pr| {
+                let prev_end = pr.offset_bytes.saturating_add(pr.size_bytes);
+                winre_entry.offset_bytes.saturating_sub(prev_end)
+            })
+            .unwrap_or(0);
+        let contiguous_prev_shrinkable = prev
+            .filter(|pr| gap_before_bytes <= CONTIGUOUS_GAP_MAX_BYTES && is_mounted_shrinkable(pr));
+
+        let os_after = system_drive_letter(system_drive).and_then(|letter| {
+            disk_parts[winre_idx + 1..]
+                .iter()
+                .find(|part| part.drive_letter == Some(letter))
+                .copied()
+        });
+
+        Some(Self {
+            disk_number: winre.disk_number,
+            partition_number: winre.partition_number,
+            target_mb,
+            extra_needed_mb,
+            is_last_partition,
+            unalloc_after_bytes,
+            unalloc_after_mb: unalloc_after_bytes / MIB,
+            prev,
+            gap_before_bytes,
+            contiguous_prev_shrinkable,
+            os_after,
+        })
+    }
+}
+
+struct WinReCommonSteps {
+    backup: String,
+    disable: String,
+    enable: String,
+}
+
+impl WinReCommonSteps {
+    fn new(disk: u32, partition: u32) -> Self {
+        Self {
+            backup: "Back up important data (and save your BitLocker recovery key if enabled) before modifying disk partitions"
+                .to_string(),
+            disable: format!(
+                "Open an elevated Command Prompt, run 'reagentc /info' to confirm WinRE points to harddisk{disk}\\partition{partition}, then run 'reagentc /disable' and verify C:\\Windows\\System32\\Recovery\\winre.wim exists before deleting the partition"
+            ),
+            enable: format!(
+                "Run 'reagentc /enable' and 'reagentc /info' to verify WinRE is enabled on harddisk{disk}\\partition{partition}, then retry Windows Update"
+            ),
+        }
+    }
+}
+
+fn diskpart_recreate_winre_step(
+    disk: u32,
+    winre_part: u32,
+    target_mb: u64,
+    shrink_prev: Option<(u32, u64)>,
+) -> String {
+    let shrink_clause = match shrink_prev {
+        Some((prev_part, shrink_mb)) => format!(
+            "select partition {prev_part} -> shrink desired={shrink_mb} minimum={shrink_mb} -> "
+        ),
+        None => String::new(),
+    };
+    format!(
+        "Run 'diskpart', then: select disk {disk} -> {shrink_clause}select partition {winre_part} -> delete partition override -> create partition primary size={target_mb} id={WINRE_GPT_TYPE_DISKPART} -> gpt attributes=0x8000000000000001 -> format quick fs=ntfs label=\"Windows RE tools\" -> exit"
+    )
 }
 
 fn system_drive_letter(system_drive: &str) -> Option<char> {
@@ -1706,204 +1922,135 @@ fn format_partition_label(part: &DiskPartitionEntry) -> String {
     }
 }
 
-/// Builds layout-specific, copy-ready WinRE resize guidance when full disk and
-/// partition topology is available for a single low-space GPT WinRE partition.
-fn tailored_winre_guidance(
-    winre: &SpecialPartition,
-    layout: &PartitionLayout,
-    system_drive: &str,
-) -> Option<WinReTailoredGuidance> {
-    const MIB: u64 = 1024 * 1024;
-
-    let disk = layout
-        .disks
-        .iter()
-        .find(|d| d.disk_number == winre.disk_number);
-    if let Some(d) = disk
-        && d.partition_style != DiskPartitionStyle::Gpt
-    {
-        return None;
-    }
-
-    let mut disk_parts: Vec<&DiskPartitionEntry> = layout
-        .partitions
-        .iter()
-        .filter(|p| p.disk_number == winre.disk_number)
-        .collect();
-    if disk_parts.is_empty() {
-        return None;
-    }
-    disk_parts.sort_by_key(|p| p.offset_bytes);
-
-    let winre_idx = disk_parts
-        .iter()
-        .position(|p| p.partition_number == winre.partition_number)?;
-    let winre_entry = disk_parts[winre_idx];
-    let d = winre.disk_number;
-    let p = winre.partition_number;
-
-    let target_mb = recommended_winre_target_mb(winre);
-    let current_mb = winre.partition_bytes / MIB;
-    let extra_needed_mb = target_mb.saturating_sub(current_mb).max(250);
-
-    let winre_end = winre_entry
-        .offset_bytes
-        .saturating_add(winre_entry.size_bytes);
-    let is_last_partition = winre_idx + 1 == disk_parts.len();
-    let unalloc_after_bytes = if let Some(next_part) = disk_parts.get(winre_idx + 1) {
-        next_part.offset_bytes.saturating_sub(winre_end)
-    } else if let Some(disk_info) = disk {
-        disk_info
-            .size_bytes
-            .saturating_sub(winre_end)
-            .saturating_sub(GPT_TRAILING_OVERHEAD_BYTES)
-    } else {
-        0
-    };
-    let unalloc_after_mb = unalloc_after_bytes / MIB;
-
-    let prev = winre_idx
-        .checked_sub(1)
-        .and_then(|i| disk_parts.get(i))
-        .copied();
-    let gap_before_bytes = prev
-        .map(|pr| {
-            let prev_end = pr.offset_bytes.saturating_add(pr.size_bytes);
-            winre_entry.offset_bytes.saturating_sub(prev_end)
-        })
-        .unwrap_or(0);
-    let contiguous_prev_shrinkable =
-        prev.filter(|pr| gap_before_bytes <= CONTIGUOUS_GAP_MAX_BYTES && is_mounted_shrinkable(pr));
-
-    let os_letter = system_drive_letter(system_drive);
-    let backup_step =
-        "Back up important data (and save your BitLocker recovery key if enabled) before modifying disk partitions"
-            .to_string();
-    let disable_step = format!(
-        "Open an elevated Command Prompt, run 'reagentc /info' to confirm WinRE points to harddisk{d}\\partition{p}, then run 'reagentc /disable' and verify C:\\Windows\\System32\\Recovery\\winre.wim exists before deleting the partition"
+/// Case 1: Enough unallocated space already sits immediately after WinRE.
+fn winre_guidance_using_trailing_unallocated(
+    geo: &WinReGeometry<'_>,
+    common: WinReCommonSteps,
+) -> WinReTailoredGuidance {
+    let (d, p, target_mb, extra_needed_mb) = (
+        geo.disk_number,
+        geo.partition_number,
+        geo.target_mb,
+        geo.extra_needed_mb,
     );
-    let enable_step = format!(
-        "Run 'reagentc /enable' and 'reagentc /info' to verify WinRE is enabled on harddisk{d}\\partition{p}, then retry Windows Update"
+    let unalloc_str = format_bytes(geo.unalloc_after_bytes);
+    let mut layout_details = format!(
+        "Layout: Disk {d} (GPT) already has {unalloc_str} of unallocated space directly after Partition {p} — enough to recreate Partition {p} at {target_mb} MB without shrinking the OS partition."
     );
-
-    // Case 1: Enough unallocated space already sits immediately after WinRE.
-    if unalloc_after_mb >= extra_needed_mb {
-        let unalloc_str = format_bytes(unalloc_after_bytes);
-        let mut layout_details = format!(
-            "Layout: Disk {d} (GPT) already has {unalloc_str} of unallocated space directly after Partition {p} — enough to recreate Partition {p} at {target_mb} MB without shrinking the OS partition."
+    if geo.is_last_partition && geo.unalloc_after_bytes >= OVER_PROVISIONING_HINT_BYTES {
+        layout_details.push_str(
+            "\nNote: Large unallocated space at the end of an SSD is often intentional over-provisioning (for example Samsung Magician).",
         );
-        if is_last_partition && unalloc_after_bytes >= OVER_PROVISIONING_HINT_BYTES {
-            layout_details.push_str(
-                "\nNote: Large unallocated space at the end of an SSD is often intentional over-provisioning (for example Samsung Magician).",
-            );
-        }
+    }
 
-        let mut fix_steps = vec![backup_step, disable_step];
-        if unalloc_after_mb > extra_needed_mb.saturating_add(256) {
-            let keep_unalloc_hint = match contiguous_prev_shrinkable {
-                Some(pr) => format!(
-                    " To leave that unallocated space untouched, shrink {} by {extra_needed_mb} MB before deleting Partition {p}.",
-                    format_partition_label(pr)
-                ),
-                None => String::new(),
-            };
-            fix_steps.push(format!(
-                "Important: keep 'size={target_mb}' in diskpart — omitting 'size=' would consume all {unalloc_str} of unallocated space after Partition {p}.{keep_unalloc_hint}"
-            ));
-        }
-        fix_steps.push(format!(
-            "Run 'diskpart', then: select disk {d} -> select partition {p} -> delete partition override -> create partition primary size={target_mb} id={WINRE_GPT_TYPE_DISKPART} -> gpt attributes=0x8000000000000001 -> format quick fs=ntfs label=\"Windows RE tools\" -> exit"
-        ));
-        fix_steps.push(enable_step);
-
-        return Some(WinReTailoredGuidance {
-            layout_details,
-            recommended_fix: format!(
-                "Recreate Disk {d} Partition {p} at {target_mb} MB using existing unallocated space after it (with explicit size={target_mb}), then retry Windows Update"
+    let mut fix_steps = vec![common.backup, common.disable];
+    if geo.unalloc_after_mb > extra_needed_mb.saturating_add(256) {
+        let keep_unalloc_hint = match geo.contiguous_prev_shrinkable {
+            Some(pr) => format!(
+                " To leave that unallocated space untouched, shrink {} by {extra_needed_mb} MB before deleting Partition {p}.",
+                format_partition_label(pr)
             ),
-            fix_steps,
-        });
+            None => String::new(),
+        };
+        fix_steps.push(format!(
+            "Important: keep 'size={target_mb}' in diskpart — omitting 'size=' would consume all {unalloc_str} of unallocated space after Partition {p}.{keep_unalloc_hint}"
+        ));
     }
+    fix_steps.push(diskpart_recreate_winre_step(d, p, target_mb, None));
+    fix_steps.push(common.enable);
 
-    // Case 2: Standard GPT layout — mounted Windows partition sits directly
-    // before WinRE.
-    if let Some(pr) = contiguous_prev_shrinkable {
-        let prev_label = format_partition_label(pr);
-        let shrink_mb = extra_needed_mb;
+    WinReTailoredGuidance {
+        layout_details,
+        recommended_fix: format!(
+            "Recreate Disk {d} Partition {p} at {target_mb} MB using existing unallocated space after it (with explicit size={target_mb}), then retry Windows Update"
+        ),
+        fix_steps,
+    }
+}
 
-        if let Some(max_shrink) = pr.max_shrink_bytes
-            && max_shrink < shrink_mb.saturating_mul(MIB)
-        {
-            let max_shrink_str = format_bytes(max_shrink);
-            let layout_details = format!(
-                "Layout: Disk {d} (GPT), Partition {p} immediately follows {prev_label} (recommended target WinRE size: {target_mb} MB, shrink needed: {shrink_mb} MB).\nShrink check: {prev_label} currently allows shrinking by only {max_shrink_str} — usually because unmovable files (pagefile.sys, hiberfil.sys, or System Restore shadow copies) sit near the end of the volume or free space is low."
-            );
-            return Some(WinReTailoredGuidance {
-                layout_details,
-                recommended_fix: format!(
-                    "Free shrinkable space at the end of Disk {d} {prev_label}, then resize WinRE Partition {p} to {target_mb} MB"
-                ),
-                fix_steps: vec![
-                    backup_step,
-                    format!(
-                        "{prev_label} currently reports only {max_shrink_str} shrinkable ({shrink_mb} MB needed): free disk space and, if needed, temporarily disable hibernation ('powercfg /h off') or clear old shadow copies so Windows can shrink {prev_label}"
-                    ),
-                    format!(
-                        "Once {prev_label} can shrink by at least {shrink_mb} MB, run Microsoft's WinRE resize steps (reagentc /disable, verify C:\\Windows\\System32\\Recovery\\winre.wim, shrink Partition {} by {shrink_mb} MB, recreate Partition {p} with size={target_mb}, then reagentc /enable)",
-                        pr.partition_number
-                    ),
-                    "If Windows still cannot shrink the partition online, resize the partitions with a trusted offline partition tool after a full backup".to_string(),
-                ],
-            });
-        }
+/// Case 2: Standard GPT layout — mounted Windows partition sits directly before WinRE.
+fn winre_guidance_shrinking_prev(
+    geo: &WinReGeometry<'_>,
+    pr: &DiskPartitionEntry,
+    common: WinReCommonSteps,
+) -> WinReTailoredGuidance {
+    let (d, p, target_mb, shrink_mb) = (
+        geo.disk_number,
+        geo.partition_number,
+        geo.target_mb,
+        geo.extra_needed_mb,
+    );
+    let prev_label = format_partition_label(pr);
 
-        let mut layout_details = format!(
-            "Layout: Disk {d} (GPT), Partition {p} immediately follows {prev_label}. Recommended target WinRE size: {target_mb} MB (shrink Partition {} by {shrink_mb} MB).",
-            pr.partition_number
+    if let Some(max_shrink) = pr.max_shrink_bytes
+        && max_shrink < shrink_mb.saturating_mul(MIB)
+    {
+        let max_shrink_str = format_bytes(max_shrink);
+        let layout_details = format!(
+            "Layout: Disk {d} (GPT), Partition {p} immediately follows {prev_label} (recommended target WinRE size: {target_mb} MB, shrink needed: {shrink_mb} MB).\nShrink check: {prev_label} currently allows shrinking by only {max_shrink_str} — usually because unmovable files (pagefile.sys, hiberfil.sys, or System Restore shadow copies) sit near the end of the volume or free space is low."
         );
-        if let Some(max_shrink) = pr.max_shrink_bytes {
-            layout_details.push_str(&format!(
-                "\nShrink check: {prev_label} can currently be shrunk by up to {}.",
-                format_bytes(max_shrink)
-            ));
-        }
-
-        return Some(WinReTailoredGuidance {
+        return WinReTailoredGuidance {
             layout_details,
             recommended_fix: format!(
-                "Shrink Disk {d} {prev_label} by {shrink_mb} MB and recreate WinRE Partition {p} at {target_mb} MB, then retry Windows Update"
+                "Free shrinkable space at the end of Disk {d} {prev_label}, then resize WinRE Partition {p} to {target_mb} MB"
             ),
             fix_steps: vec![
-                backup_step,
-                disable_step,
+                common.backup,
                 format!(
-                    "Run 'diskpart', then: select disk {d} -> select partition {} -> shrink desired={shrink_mb} minimum={shrink_mb} -> select partition {p} -> delete partition override -> create partition primary size={target_mb} id={WINRE_GPT_TYPE_DISKPART} -> gpt attributes=0x8000000000000001 -> format quick fs=ntfs label=\"Windows RE tools\" -> exit",
+                    "{prev_label} currently reports only {max_shrink_str} shrinkable ({shrink_mb} MB needed): free disk space and, if needed, temporarily disable hibernation ('powercfg /h off') or clear old shadow copies so Windows can shrink {prev_label}"
+                ),
+                format!(
+                    "Once {prev_label} can shrink by at least {shrink_mb} MB, run Microsoft's WinRE resize steps (reagentc /disable, verify C:\\Windows\\System32\\Recovery\\winre.wim, shrink Partition {} by {shrink_mb} MB, recreate Partition {p} with size={target_mb}, then reagentc /enable)",
                     pr.partition_number
                 ),
-                enable_step,
+                "If Windows still cannot shrink the partition online, resize the partitions with a trusted offline partition tool after a full backup".to_string(),
             ],
-        });
+        };
     }
 
-    // Case 3: Non-standard layout — WinRE is not immediately after a shrinkable
-    // Windows partition (for example, it sits before C:, after MSR/ESP, after a
-    // non-Windows partition, or behind a large gap).
-    let os_after = os_letter.and_then(|letter| {
-        disk_parts[winre_idx + 1..]
-            .iter()
-            .find(|part| part.drive_letter == Some(letter))
-            .copied()
-    });
-    let reason = if let Some(os_part) = os_after {
+    let mut layout_details = format!(
+        "Layout: Disk {d} (GPT), Partition {p} immediately follows {prev_label}. Recommended target WinRE size: {target_mb} MB (shrink Partition {} by {shrink_mb} MB).",
+        pr.partition_number
+    );
+    if let Some(max_shrink) = pr.max_shrink_bytes {
+        layout_details.push_str(&format!(
+            "\nShrink check: {prev_label} can currently be shrunk by up to {}.",
+            format_bytes(max_shrink)
+        ));
+    }
+
+    WinReTailoredGuidance {
+        layout_details,
+        recommended_fix: format!(
+            "Shrink Disk {d} {prev_label} by {shrink_mb} MB and recreate WinRE Partition {p} at {target_mb} MB, then retry Windows Update"
+        ),
+        fix_steps: vec![
+            common.backup,
+            common.disable,
+            diskpart_recreate_winre_step(d, p, target_mb, Some((pr.partition_number, shrink_mb))),
+            common.enable,
+        ],
+    }
+}
+
+/// Case 3: Non-standard layout — WinRE is not immediately after a shrinkable
+/// Windows partition (for example, it sits before C:, after MSR/ESP, after a
+/// non-Windows partition, or behind a large gap).
+fn winre_guidance_non_standard(
+    geo: &WinReGeometry<'_>,
+    common: WinReCommonSteps,
+) -> WinReTailoredGuidance {
+    let (d, p, target_mb) = (geo.disk_number, geo.partition_number, geo.target_mb);
+    let reason = if let Some(os_part) = geo.os_after {
         format!(
             "WinRE Partition {p} sits before OS {} on Disk {d}, not after it",
             format_partition_label(os_part)
         )
-    } else if let Some(pr) = prev {
-        if gap_before_bytes > CONTIGUOUS_GAP_MAX_BYTES {
+    } else if let Some(pr) = geo.prev {
+        if geo.gap_before_bytes > CONTIGUOUS_GAP_MAX_BYTES {
             format!(
                 "{} of unallocated space sits between {} and WinRE Partition {p} on Disk {d}",
-                format_bytes(gap_before_bytes),
+                format_bytes(geo.gap_before_bytes),
                 format_partition_label(pr)
             )
         } else {
@@ -1918,7 +2065,7 @@ fn tailored_winre_guidance(
         )
     };
 
-    Some(WinReTailoredGuidance {
+    WinReTailoredGuidance {
         layout_details: format!(
             "Layout: {reason}. Microsoft's standard diskpart shrink-and-recreate procedure (KB5028997) does not apply directly here. Recommended target WinRE size: {target_mb} MB."
         ),
@@ -1926,7 +2073,7 @@ fn tailored_winre_guidance(
             "Back up data and expand or relocate Disk {d} WinRE Partition {p} to at least {target_mb} MB with a partition tool"
         ),
         fix_steps: vec![
-            backup_step,
+            common.backup,
             format!("Do not run Microsoft's standard KB5028997 shrink steps blindly: {reason}"),
             format!(
                 "After a full backup, use a trusted partition tool to expand Partition {p} to at least {target_mb} MB, or create a new {target_mb} MB GPT recovery partition at the end of Disk {d} and re-register WinRE with 'reagentc /disable' and 'reagentc /enable'"
@@ -1934,7 +2081,194 @@ fn tailored_winre_guidance(
             "Retry Windows Update after confirming at least 250 MB free on the recovery partition"
                 .to_string(),
         ],
-    })
+    }
+}
+
+/// Builds layout-specific, copy-ready WinRE resize guidance when full disk and
+/// partition topology is available for a single low-space GPT WinRE partition.
+fn tailored_winre_guidance(
+    winre: &SpecialPartition,
+    layout: &PartitionLayout,
+    system_drive: &str,
+) -> Option<WinReTailoredGuidance> {
+    let geo = WinReGeometry::analyze(winre, layout, system_drive)?;
+    let common = WinReCommonSteps::new(geo.disk_number, geo.partition_number);
+
+    if geo.unalloc_after_mb >= geo.extra_needed_mb {
+        Some(winre_guidance_using_trailing_unallocated(&geo, common))
+    } else if let Some(pr) = geo.contiguous_prev_shrinkable {
+        Some(winre_guidance_shrinking_prev(&geo, pr, common))
+    } else {
+        Some(winre_guidance_non_standard(&geo, common))
+    }
+}
+
+fn esp_low_space_finding(module_id: &str, partitions: &[SpecialPartition]) -> Option<Issue> {
+    let low_esp: Vec<(&SpecialPartition, u64)> = partitions
+        .iter()
+        .filter(|p| p.kind == SpecialPartitionKind::Esp)
+        .filter_map(|p| {
+            p.free_bytes
+                .filter(|&f| f < ESP_WARNING_FREE_BYTES)
+                .map(|f| (p, f))
+        })
+        .collect();
+    let min_free = low_esp.iter().map(|(_, f)| *f).min()?;
+    let severity = if min_free < ESP_CRITICAL_FREE_BYTES {
+        Severity::Critical
+    } else {
+        Severity::Warning
+    };
+    let details = low_esp
+        .iter()
+        .map(|(p, free)| {
+            let total = p.volume_bytes.unwrap_or(p.partition_bytes);
+            format!(
+                "Disk {} Partition {} (ESP {}): {} free of {}",
+                p.disk_number,
+                p.partition_number,
+                ESP_GPT_TYPE,
+                format_bytes(*free),
+                format_bytes(total),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(
+        Issue::new(
+            "storage_esp_low_space",
+            module_id,
+            format!(
+                "EFI System Partition is low on free space ({} free)",
+                format_bytes(min_free)
+            ),
+            "Storage & File System",
+            severity,
+            RiskScore::Low,
+            "The UEFI EFI System Partition (ESP) stores Windows boot files and firmware updates. When less than 15 MB remains free, Windows boot updates, Secure Boot updates, and feature upgrades can fail (for example with error 0xc1900104 or \"We couldn't update the system reserved partition\").",
+            format!(
+                "{details}\nThreshold: warning < {}, critical < {}",
+                format_bytes(ESP_WARNING_FREE_BYTES),
+                format_bytes(ESP_CRITICAL_FREE_BYTES),
+            ),
+            "Free unused firmware or third-party boot files from the EFI System Partition, or back up and resize it",
+            vec![
+                "Back up important data before making any changes to boot partitions".to_string(),
+                "Inspect the EFI System Partition (mountvol S: /S) for leftover OEM BIOS capsules or unused OS bootloaders; do not delete \\EFI\\Microsoft\\Boot".to_string(),
+                "If the partition is genuinely too small, resize it with a trusted partition tool after a full backup".to_string(),
+            ],
+        )
+        .with_advice_only(),
+    )
+}
+
+fn winre_low_space_finding(
+    module_id: &str,
+    layout: &PartitionLayout,
+    system_drive: &str,
+) -> Option<Issue> {
+    let low_winre: Vec<&SpecialPartition> = layout
+        .special
+        .iter()
+        .filter(|p| p.kind == SpecialPartitionKind::WinRe)
+        .filter(|p| match p.free_bytes {
+            Some(free) => free < WINRE_MIN_FREE_BYTES,
+            None => p.partition_bytes > 0 && p.partition_bytes < WINRE_MIN_FREE_BYTES,
+        })
+        .collect();
+    if low_winre.is_empty() {
+        return None;
+    }
+
+    let min_free = low_winre.iter().filter_map(|p| p.free_bytes).min();
+    let title = match min_free {
+        Some(free) => format!(
+            "WinRE recovery partition has less than 250 MB free ({} free)",
+            format_bytes(free)
+        ),
+        None => {
+            let min_size = low_winre
+                .iter()
+                .map(|p| p.partition_bytes)
+                .min()
+                .unwrap_or(0);
+            format!(
+                "WinRE recovery partition is smaller than 250 MB ({})",
+                format_bytes(min_size)
+            )
+        }
+    };
+    let details = low_winre
+        .iter()
+        .map(|p| {
+            let total = p.volume_bytes.unwrap_or(p.partition_bytes);
+            match p.free_bytes {
+                Some(free) => format!(
+                    "Disk {} Partition {} (WinRE {}): {} free of {}",
+                    p.disk_number,
+                    p.partition_number,
+                    WINRE_GPT_TYPE,
+                    format_bytes(free),
+                    format_bytes(total),
+                ),
+                None => format!(
+                    "Disk {} Partition {} (WinRE {}): partition size {} (volume free space unavailable)",
+                    p.disk_number,
+                    p.partition_number,
+                    WINRE_GPT_TYPE,
+                    format_bytes(total),
+                ),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let tailored = if low_winre.len() == 1 {
+        tailored_winre_guidance(low_winre[0], layout, system_drive)
+    } else {
+        None
+    };
+
+    let (technical_details, recommended_fix, fix_steps) = match tailored {
+        Some(g) => (
+            format!(
+                "{details}\nMinimum required free space: {}\n{}",
+                format_bytes(WINRE_MIN_FREE_BYTES),
+                g.layout_details,
+            ),
+            g.recommended_fix,
+            g.fix_steps,
+        ),
+        None => (
+            format!(
+                "{details}\nMinimum required free space: {}",
+                format_bytes(WINRE_MIN_FREE_BYTES),
+            ),
+            "Expand the WinRE recovery partition so at least 250 MB is free, then retry Windows Update"
+                .to_string(),
+            vec![
+                "Back up important data before modifying disk partitions".to_string(),
+                "Follow Microsoft's WinRE resize procedure (reagentc /disable, shrink the OS partition by at least 250 MB, recreate the recovery partition, then reagentc /enable)".to_string(),
+                "Retry Windows Update after confirming at least 250 MB free on the recovery partition".to_string(),
+            ],
+        ),
+    };
+
+    Some(
+        Issue::new(
+            "storage_winre_low_space",
+            module_id,
+            title,
+            "Storage & File System",
+            Severity::Warning,
+            RiskScore::Low,
+            "Microsoft requires at least 250 MB of free space in the Windows Recovery Environment (WinRE) partition to install WinRE security updates and Windows upgrades. An undersized or full recovery partition is a classic cause of Windows Update errors 0x80070643, 0xc1900104, and 0x800f0922.",
+            technical_details,
+            recommended_fix,
+            fix_steps,
+        )
+        .with_advice_only(),
+    )
 }
 
 /// Advice-only findings for full EFI System Partitions (< 15 MB free) and
@@ -1955,167 +2289,13 @@ pub fn special_partition_findings_with_layout(
     layout: &PartitionLayout,
     system_drive: &str,
 ) -> Vec<Issue> {
-    let partitions = &layout.special;
     let mut issues = Vec::new();
-
-    let low_esp: Vec<(&SpecialPartition, u64)> = partitions
-        .iter()
-        .filter(|p| p.kind == SpecialPartitionKind::Esp)
-        .filter_map(|p| {
-            p.free_bytes
-                .filter(|&f| f < ESP_WARNING_FREE_BYTES)
-                .map(|f| (p, f))
-        })
-        .collect();
-    if let Some(min_free) = low_esp.iter().map(|(_, f)| *f).min() {
-        let severity = if min_free < ESP_CRITICAL_FREE_BYTES {
-            Severity::Critical
-        } else {
-            Severity::Warning
-        };
-        let details = low_esp
-            .iter()
-            .map(|(p, free)| {
-                let total = p.volume_bytes.unwrap_or(p.partition_bytes);
-                format!(
-                    "Disk {} Partition {} (ESP {}): {} free of {}",
-                    p.disk_number,
-                    p.partition_number,
-                    ESP_GPT_TYPE,
-                    format_bytes(*free),
-                    format_bytes(total),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        issues.push(
-            Issue::new(
-                "storage_esp_low_space",
-                module_id,
-                format!(
-                    "EFI System Partition is low on free space ({} free)",
-                    format_bytes(min_free)
-                ),
-                "Storage & File System",
-                severity,
-                RiskScore::Low,
-                "The UEFI EFI System Partition (ESP) stores Windows boot files and firmware updates. When less than 15 MB remains free, Windows boot updates, Secure Boot updates, and feature upgrades can fail (for example with error 0xc1900104 or \"We couldn't update the system reserved partition\").",
-                format!(
-                    "{details}\nThreshold: warning < {}, critical < {}",
-                    format_bytes(ESP_WARNING_FREE_BYTES),
-                    format_bytes(ESP_CRITICAL_FREE_BYTES),
-                ),
-                "Free unused firmware or third-party boot files from the EFI System Partition, or back up and resize it",
-                vec![
-                    "Back up important data before making any changes to boot partitions".to_string(),
-                    "Inspect the EFI System Partition (mountvol S: /S) for leftover OEM BIOS capsules or unused OS bootloaders; do not delete \\EFI\\Microsoft\\Boot".to_string(),
-                    "If the partition is genuinely too small, resize it with a trusted partition tool after a full backup".to_string(),
-                ],
-            )
-            .with_advice_only(),
-        );
+    if let Some(issue) = esp_low_space_finding(module_id, &layout.special) {
+        issues.push(issue);
     }
-
-    let low_winre: Vec<&SpecialPartition> = partitions
-        .iter()
-        .filter(|p| p.kind == SpecialPartitionKind::WinRe)
-        .filter(|p| match p.free_bytes {
-            Some(free) => free < WINRE_MIN_FREE_BYTES,
-            None => p.partition_bytes > 0 && p.partition_bytes < WINRE_MIN_FREE_BYTES,
-        })
-        .collect();
-    if !low_winre.is_empty() {
-        let min_free = low_winre.iter().filter_map(|p| p.free_bytes).min();
-        let title = match min_free {
-            Some(free) => format!(
-                "WinRE recovery partition has less than 250 MB free ({} free)",
-                format_bytes(free)
-            ),
-            None => {
-                let min_size = low_winre
-                    .iter()
-                    .map(|p| p.partition_bytes)
-                    .min()
-                    .unwrap_or(0);
-                format!(
-                    "WinRE recovery partition is smaller than 250 MB ({})",
-                    format_bytes(min_size)
-                )
-            }
-        };
-        let details = low_winre
-            .iter()
-            .map(|p| {
-                let total = p.volume_bytes.unwrap_or(p.partition_bytes);
-                match p.free_bytes {
-                    Some(free) => format!(
-                        "Disk {} Partition {} (WinRE {}): {} free of {}",
-                        p.disk_number,
-                        p.partition_number,
-                        WINRE_GPT_TYPE,
-                        format_bytes(free),
-                        format_bytes(total),
-                    ),
-                    None => format!(
-                        "Disk {} Partition {} (WinRE {}): partition size {} (volume free space unavailable)",
-                        p.disk_number,
-                        p.partition_number,
-                        WINRE_GPT_TYPE,
-                        format_bytes(total),
-                    ),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let tailored = if low_winre.len() == 1 {
-            tailored_winre_guidance(low_winre[0], layout, system_drive)
-        } else {
-            None
-        };
-
-        let (technical_details, recommended_fix, fix_steps) = match tailored {
-            Some(g) => (
-                format!(
-                    "{details}\nMinimum required free space: {}\n{}",
-                    format_bytes(WINRE_MIN_FREE_BYTES),
-                    g.layout_details,
-                ),
-                g.recommended_fix,
-                g.fix_steps,
-            ),
-            None => (
-                format!(
-                    "{details}\nMinimum required free space: {}",
-                    format_bytes(WINRE_MIN_FREE_BYTES),
-                ),
-                "Expand the WinRE recovery partition so at least 250 MB is free, then retry Windows Update"
-                    .to_string(),
-                vec![
-                    "Back up important data before modifying disk partitions".to_string(),
-                    "Follow Microsoft's WinRE resize procedure (reagentc /disable, shrink the OS partition by at least 250 MB, recreate the recovery partition, then reagentc /enable)".to_string(),
-                    "Retry Windows Update after confirming at least 250 MB free on the recovery partition".to_string(),
-                ],
-            ),
-        };
-
-        issues.push(
-            Issue::new(
-                "storage_winre_low_space",
-                module_id,
-                title,
-                "Storage & File System",
-                Severity::Warning,
-                RiskScore::Low,
-                "Microsoft requires at least 250 MB of free space in the Windows Recovery Environment (WinRE) partition to install WinRE security updates and Windows upgrades. An undersized or full recovery partition is a classic cause of Windows Update errors 0x80070643, 0xc1900104, and 0x800f0922.",
-                technical_details,
-                recommended_fix,
-                fix_steps,
-            )
-            .with_advice_only(),
-        );
+    if let Some(issue) = winre_low_space_finding(module_id, layout, system_drive) {
+        issues.push(issue);
     }
-
     issues
 }
 

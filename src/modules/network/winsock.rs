@@ -1,3 +1,4 @@
+use crate::modules::shell_folders::expand_percent_vars;
 use crate::utils::decode::{CodePage, decode_output_in};
 use crate::utils::registry::{self, RegKeyValues};
 
@@ -103,7 +104,7 @@ pub(super) fn provider_is_missing_where(
     provider: &WinsockProvider,
     exists: &dyn Fn(&std::path::Path) -> bool,
 ) -> bool {
-    match expand_env_vars(&provider.path) {
+    match expand_percent_vars(&provider.path, false, |name| std::env::var(name).ok()) {
         Some(expanded) => {
             let expanded = if provider.for_32_bit {
                 as_32_bit_programs_see(&expanded)
@@ -115,19 +116,4 @@ pub(super) fn provider_is_missing_where(
         }
         None => false,
     }
-}
-
-/// `%SystemRoot%\x` → `C:\WINDOWS\x`; `None` when a variable is not set.
-fn expand_env_vars(path: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut rest = path;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        let end = after.find('%')?;
-        out.push_str(&std::env::var(&after[..end]).ok()?);
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    Some(out)
 }

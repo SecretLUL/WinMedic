@@ -74,6 +74,169 @@ pub struct SystemCleanerModule {
     not_checked: crate::modules::Unchecked,
 }
 
+/// How a [`CacheScanSpec`] measures its discovered directories.
+#[derive(Clone, Copy)]
+enum CacheScanKind {
+    Recursive,
+    LogFiles,
+    RecycleBin,
+    TempMinAge,
+}
+
+/// Declarative specification of one file-cache scan target in
+/// [`SystemCleanerModule::scan`].
+struct CacheScanSpec {
+    progress_pct: u8,
+    step_label: &'static str,
+    step_detail: &'static str,
+    issue_id: &'static str,
+    title_prefix: &'static str,
+    count_unit: &'static str,
+    risk: RiskScore,
+    default_selected: bool,
+    description: &'static str,
+    details_prefix: &'static str,
+    details_suffix: &'static str,
+    recommended_fix: &'static str,
+    steps: &'static [&'static str],
+    discover: fn(&CleanerPaths) -> Vec<PathBuf>,
+    scan_kind: CacheScanKind,
+}
+
+const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
+    CacheScanSpec {
+        progress_pct: 2,
+        step_label: "Checking the Delivery Optimization (WUDO) cache...",
+        step_detail: "Scanning the WUDO cache directories...",
+        issue_id: "sys_clean_delivery_optimization",
+        title_prefix: "Delivery Optimization (WUDO) cache",
+        count_unit: "files",
+        risk: RiskScore::Low,
+        default_selected: true,
+        description: "Windows Update Delivery Optimization (WUDO) stores downloaded update fragments for peer-to-peer distribution on the local network.",
+        details_prefix: "WUDO cache size",
+        details_suffix: "files",
+        recommended_fix: "Run the Delivery Optimization cleanup cmdlet and sweep any remaining cache files",
+        steps: &[
+            "Run PowerShell Delete-DeliveryOptimizationCache -Force",
+            "Empty the Delivery Optimization cache directories",
+        ],
+        discover: |paths| discover_delivery_optimization_dirs(&paths.sys_root),
+        scan_kind: CacheScanKind::Recursive,
+    },
+    CacheScanSpec {
+        progress_pct: 3,
+        step_label: "Checking browser caches (Chrome, Edge, Brave, Opera, Firefox)...",
+        step_detail: "Scanning the installed Chromium and Firefox profiles...",
+        issue_id: "sys_clean_browser_cache",
+        title_prefix: "Browser caches (Chrome, Edge, Brave, Opera, Firefox)",
+        count_unit: "files",
+        risk: RiskScore::Low,
+        default_selected: true,
+        description: "Browsers keep HTTP and script caches for faster load times. These caches can grow to several gigabytes. Chrome, Edge, Brave, every installed Opera flavour and Firefox are covered, across all of their profiles.",
+        details_prefix: "Total browser cache size",
+        details_suffix: "files in the detected profiles",
+        recommended_fix: "Clean browser caches (files held by active browser sessions are safely skipped)",
+        steps: &["Empty the Chrome / Edge / Brave / Opera / Firefox cache directories"],
+        discover: |paths| discover_browser_cache_dirs(&paths.local_app_data, &paths.app_data),
+        scan_kind: CacheScanKind::Recursive,
+    },
+    CacheScanSpec {
+        progress_pct: 4,
+        step_label: "Checking Windows setup & system logs...",
+        step_detail: "Scanning the Panther, CBS, DISM and MoSetup logs...",
+        issue_id: "sys_clean_setup_logs",
+        title_prefix: "Windows setup & system logs",
+        count_unit: "files",
+        risk: RiskScore::Low,
+        default_selected: true,
+        description: "Windows setup (Panther/MoSetup), CBS and DISM servicing logs accumulate historical diagnostic reports.",
+        details_prefix: "Setup and system logs",
+        details_suffix: "files",
+        recommended_fix: "Remove old setup, CBS and DISM logs (CBS.log and the CbsPersist logs, which System Integrity reads, are kept)",
+        steps: &[
+            "Clean the Panther, CBS, DISM and MoSetup log directories, keeping CBS.log and CbsPersist_*.log",
+        ],
+        discover: |paths| discover_setup_log_dirs(&paths.sys_root),
+        scan_kind: CacheScanKind::LogFiles,
+    },
+    CacheScanSpec {
+        progress_pct: 5,
+        step_label: "Checking Windows error reports & crash dumps...",
+        step_detail: "Scanning the WER archives and CrashDumps...",
+        issue_id: "sys_clean_error_reporting",
+        title_prefix: "Windows error reports & crash dumps",
+        count_unit: "files",
+        risk: RiskScore::Low,
+        default_selected: true,
+        description: "Windows Error Reporting (WER) and minidumps/CrashDumps store crash reports and memory images.",
+        details_prefix: "Error reports & crash dumps",
+        details_suffix: "files",
+        recommended_fix: "Delete stored crash dumps and WER report archives",
+        steps: &["Empty WER ReportArchive, ReportQueue and %LOCALAPPDATA%\\CrashDumps"],
+        discover: |paths| discover_wer_and_dump_dirs(&paths.local_app_data, &paths.prog_data),
+        scan_kind: CacheScanKind::Recursive,
+    },
+    CacheScanSpec {
+        progress_pct: 6,
+        step_label: "Checking DirectX shader & certificate caches...",
+        step_detail: "Scanning D3DSCache, DirectX ShaderCache and CryptnetUrlCache...",
+        issue_id: "sys_clean_shader_certs",
+        title_prefix: "DirectX shader & certificate caches",
+        count_unit: "files",
+        risk: RiskScore::Low,
+        default_selected: true,
+        description: "DirectX shader caches and CryptnetUrlCache (CRL/OCSP certificate validation) store compiled shader bytecode and certificate metadata.",
+        details_prefix: "Shader & certificate caches",
+        details_suffix: "files",
+        recommended_fix: "Empty stale shader builds and the CRL cache",
+        steps: &["Empty D3DSCache, DirectX ShaderCache and CryptnetUrlCache"],
+        discover: |paths| discover_shader_and_cert_dirs(&paths.local_app_data, &paths.user_profile),
+        scan_kind: CacheScanKind::Recursive,
+    },
+    CacheScanSpec {
+        progress_pct: 7,
+        step_label: "Checking the Windows Recycle Bin...",
+        step_detail: "Scanning $Recycle.Bin on the system drives...",
+        issue_id: "sys_clean_recycle_bin",
+        title_prefix: "Windows Recycle Bin",
+        count_unit: "items",
+        // Emptying the bin permanently deletes user files (no restore point
+        // recovers them), so it starts unselected as an opt-in cleanup without
+        // being labeled red High risk (no reboot or system change is involved,
+        // #396).
+        risk: RiskScore::Medium,
+        default_selected: false,
+        description: "Your Recycle Bin holds deleted files on the local drives. Other accounts' Recycle Bins are left alone. WARNING: emptying it is permanent — not even the system restore point brings these files back.",
+        details_prefix: "Recycle Bin contents",
+        details_suffix: "deleted items on the local drives",
+        recommended_fix: "Permanently empty your Recycle Bin on the local drives (irreversible)",
+        steps: &[
+            "Run PowerShell Clear-RecycleBin -Force for each local drive",
+            r"Delete what the shell leaves behind in your folder of $Recycle.Bin on those drives",
+        ],
+        discover: |paths| paths.recycle_bins.clone(),
+        scan_kind: CacheScanKind::RecycleBin,
+    },
+    CacheScanSpec {
+        progress_pct: 8,
+        step_label: "Checking the extended system temp directories...",
+        step_detail: "Scanning systemprofile Temp and SystemTemp...",
+        issue_id: "sys_clean_system_temp",
+        title_prefix: "Extended system temp directories",
+        count_unit: "files",
+        risk: RiskScore::Low,
+        default_selected: true,
+        description: "System services (systemprofile) and the Windows SystemTemp directory accumulate temporary data from background services.",
+        details_prefix: "Extended system temp directories",
+        details_suffix: "files",
+        recommended_fix: "Clean the extended system temp directories (files in use and files written in the last day are skipped)",
+        steps: &["Clean systemprofile\\AppData\\Local\\Temp and SystemTemp"],
+        discover: |paths| discover_system_temp_dirs(&paths.sys_root),
+        scan_kind: CacheScanKind::TempMinAge,
+    },
+];
+
 /// How long the WinSxS repair takes the scan's count of reclaimable packages
 /// for its own "before".
 const SCAN_COUNT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
@@ -198,14 +361,205 @@ impl SystemCleanerModule {
             .saturating_mul(1024 * 1024)
     }
 
-    /// Measure `dirs` on a blocking thread and return the combined totals.
-    async fn scan_dirs(dirs: Vec<PathBuf>) -> DirStats {
-        measure_dirs(dirs, scan_path_recursive).await
+    /// Measure one [`CacheScanSpec`] target through [`Self::paths`] and build
+    /// its finding when the reclaimable size meets `threshold_bytes`.
+    async fn scan_cache_target(
+        &self,
+        spec: &CacheScanSpec,
+        threshold_bytes: u64,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Option<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            spec.progress_pct,
+            spec.step_label,
+            Some(spec.step_detail),
+        )
+        .await;
+
+        let dirs = (spec.discover)(&self.paths);
+        let stats = match spec.scan_kind {
+            CacheScanKind::Recursive => measure_dirs(dirs, scan_path_recursive).await,
+            CacheScanKind::LogFiles => measure_dirs(dirs, scan_log_dir_files).await,
+            CacheScanKind::RecycleBin => measure_dirs(dirs, scan_recycle_bin_contents).await,
+            CacheScanKind::TempMinAge => {
+                let min_age = self.paths.temp_min_age;
+                measure_dirs(dirs, move |dir| scan_temp_dir(dir, min_age)).await
+            }
+        };
+
+        if !worth_reporting(stats, threshold_bytes) {
+            return None;
+        }
+
+        let issue = Issue::new(
+            spec.issue_id,
+            self.id(),
+            format!(
+                "{} ({}, {} {})",
+                spec.title_prefix,
+                format_bytes(stats.bytes),
+                stats.files,
+                spec.count_unit
+            ),
+            "System & Cache Cleaner",
+            Severity::Info,
+            spec.risk,
+            spec.description,
+            format!(
+                "{}: {} across {} {}",
+                spec.details_prefix,
+                format_bytes(stats.bytes),
+                stats.files,
+                spec.details_suffix
+            ),
+            spec.recommended_fix,
+            spec.steps.iter().map(|s| (*s).to_string()).collect(),
+        )
+        .with_reclaimable_bytes(stats.bytes)
+        .with_deletes_files(true);
+
+        Some(if spec.default_selected {
+            issue
+        } else {
+            issue.with_selected(false)
+        })
     }
 
-    /// Like [`Self::scan_dirs`], but counting only log/diagnostic archive files.
-    async fn scan_log_dirs(dirs: Vec<PathBuf>) -> DirStats {
-        measure_dirs(dirs, scan_log_dir_files).await
+    /// Analyse the WinSxS component store (reusing a valid short-term cache
+    /// when CBS markers are unchanged, otherwise running DISM).
+    async fn scan_winsxs_store(
+        &self,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        let store_before = self.probe_component_store();
+        let cached_analysis = store_before.as_ref().and_then(|state| {
+            let cached = self.paths.load_winsxs_analysis_cache()?;
+            cached
+                .reusable_for(state, self.now_unix(), self.cache_max_age)
+                .cloned()
+        });
+
+        if let Some(analysis) = cached_analysis {
+            let count = analysis.reclaimable_packages;
+            let modified = store_before
+                .as_ref()
+                .map(|s| s.last_modified_utc.as_str())
+                .unwrap_or("unknown");
+            send_progress(
+                progress_tx,
+                self.id(),
+                95,
+                "Component store unchanged since the last check (cached)",
+                Some(&format!(
+                    "Skipped DISM /AnalyzeComponentStore: CBS markers unchanged (LastModified_UTC {modified}), no restart pending, and last analysis is less than {} hours old. Reusing {count} reclaimable package(s).",
+                    self.cache_max_age.as_secs() / 3600
+                )),
+            )
+            .await;
+            self.apply_winsxs_analysis(&analysis, issues, progress_tx)
+                .await;
+            return;
+        }
+
+        self.runner.after_pending_powershell().await;
+        let last_time = self.paths.last_analysis_duration();
+        let expected = last_time.unwrap_or(ANALYSIS_EXPECTED_DEFAULT);
+        let step = match last_time {
+            Some(took) => format!(
+                "Analysing the WinSxS component store (DISM, took {} last time)...",
+                minutes_and_seconds(took)
+            ),
+            None => "Analysing the WinSxS component store (DISM, can take several minutes)..."
+                .to_string(),
+        };
+        send_progress(
+            progress_tx,
+            self.id(),
+            ANALYSIS_STARTS_AT,
+            &step,
+            Some(&format!("dism.exe {}", DISM_ANALYZE_ARGS.join(" "))),
+        )
+        .await;
+
+        let started = Instant::now();
+        let dism_check = {
+            let analysis = self
+                .runner
+                .run("dism.exe", DISM_ANALYZE_ARGS, self.analysis_timeout);
+            tokio::pin!(analysis);
+            let mut tick = tokio::time::interval(self.analysis_tick);
+            loop {
+                tokio::select! {
+                    biased;
+                    out = &mut analysis => break out,
+                    _ = tick.tick() => {
+                        send_progress(
+                            progress_tx,
+                            self.id(),
+                            analysis_percent(started.elapsed(), expected),
+                            &step,
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            }
+        };
+        if dism_check.as_ref().is_ok_and(dism_finished) {
+            self.paths.remember_analysis_duration(started.elapsed());
+        }
+
+        let unfinished = match &dism_check {
+            Ok(out) if dism_finished(out) => None,
+            Ok(out) => Some(match out.exit_code {
+                Some(code) => format!("DISM ended with exit code {code}"),
+                None => "DISM ended without an exit code".to_string(),
+            }),
+            Err(err) => Some(err.clone()),
+        };
+        if let Some(reason) = unfinished {
+            self.not_checked
+                .push(store_not_checked(&reason, self.analysis_timeout));
+            send_progress(
+                progress_tx,
+                self.id(),
+                99,
+                "Component store not checked",
+                Some(&format!(
+                    "The component store analysis did not finish, so this scan cannot say whether it holds packages to reclaim: {reason}"
+                )),
+            )
+            .await;
+        }
+
+        if let Some(out) = dism_check.ok().filter(dism_finished) {
+            let analysis = parse_winsxs_analysis(&out.stdout);
+            if analysis.parsed_reclaimable_packages.is_some() {
+                if out.exit_code != Some(DISM_DONE_RESTART_PENDING) {
+                    let store_after = self.probe_component_store();
+                    if let Some(state) = store_after
+                        && store_before.as_ref() == Some(&state)
+                        && state.is_cacheable()
+                    {
+                        self.paths
+                            .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
+                                self.now_unix(),
+                                state,
+                                analysis.clone(),
+                            ));
+                    } else if store_before.is_some() {
+                        self.paths.clear_winsxs_analysis_cache();
+                    }
+                } else {
+                    self.paths.clear_winsxs_analysis_cache();
+                }
+            }
+            self.apply_winsxs_analysis(&analysis, issues, progress_tx)
+                .await;
+        }
     }
 
     /// Delete the contents of `dirs` on a blocking thread, reporting each one.
@@ -626,307 +980,14 @@ impl DiagnosticModule for SystemCleanerModule {
 
         let threshold_bytes = self.cleanup_threshold_bytes();
 
-        // 1. Delivery Optimization (WUDO) Cache
-        send_progress(
-            &progress_tx,
-            self.id(),
-            2,
-            "Checking the Delivery Optimization (WUDO) cache...",
-            Some("Scanning the WUDO cache directories..."),
-        )
-        .await;
-
-        let sys_root = self.paths.sys_root.clone();
-        let wudo_dirs = discover_delivery_optimization_dirs(&sys_root);
-        let wudo_stats = Self::scan_dirs(wudo_dirs).await;
-
-        if worth_reporting(wudo_stats, threshold_bytes) {
-            issues.push(
-                Issue::new(
-                    "sys_clean_delivery_optimization",
-                    self.id(),
-                    format!(
-                        "Delivery Optimization (WUDO) cache ({}, {} files)",
-                        format_bytes(wudo_stats.bytes),
-                        wudo_stats.files
-                    ),
-                    "System & Cache Cleaner",
-                    Severity::Info,
-                    RiskScore::Low,
-                    "Windows Update Delivery Optimization (WUDO) stores downloaded update fragments for peer-to-peer distribution on the local network.",
-                    format!(
-                        "WUDO cache size: {} across {} files",
-                        format_bytes(wudo_stats.bytes),
-                        wudo_stats.files
-                    ),
-                    "Run the Delivery Optimization cleanup cmdlet and sweep any remaining cache files",
-                    vec![
-                        "Run PowerShell Delete-DeliveryOptimizationCache -Force".to_string(),
-                        "Empty the Delivery Optimization cache directories".to_string(),
-                    ],
-                )
-                .with_reclaimable_bytes(wudo_stats.bytes)
-                .with_deletes_files(true),
-            );
-        }
-
-        // 2. Browser Caches
-        send_progress(
-            &progress_tx,
-            self.id(),
-            3,
-            "Checking browser caches (Chrome, Edge, Brave, Opera, Firefox)...",
-            Some("Scanning the installed Chromium and Firefox profiles..."),
-        )
-        .await;
-
-        let local_app_data = self.paths.local_app_data.clone();
-        let app_data = self.paths.app_data.clone();
-        let browser_dirs = discover_browser_cache_dirs(&local_app_data, &app_data);
-        let browser_stats = Self::scan_dirs(browser_dirs).await;
-
-        if worth_reporting(browser_stats, threshold_bytes) {
-            issues.push(
-                Issue::new(
-                    "sys_clean_browser_cache",
-                    self.id(),
-                    format!(
-                        "Browser caches (Chrome, Edge, Brave, Opera, Firefox) ({}, {} files)",
-                        format_bytes(browser_stats.bytes),
-                        browser_stats.files
-                    ),
-                    "System & Cache Cleaner",
-                    Severity::Info,
-                    RiskScore::Low,
-                    "Browsers keep HTTP and script caches for faster load times. These caches can grow to several gigabytes. Chrome, Edge, Brave, every installed Opera flavour and Firefox are covered, across all of their profiles.",
-                    format!(
-                        "Total browser cache size: {} across {} files in the detected profiles",
-                        format_bytes(browser_stats.bytes),
-                        browser_stats.files
-                    ),
-                    "Clean browser caches (files held by active browser sessions are safely skipped)",
-                    vec![
-                        "Empty the Chrome / Edge / Brave / Opera / Firefox cache directories"
-                            .to_string(),
-                    ],
-                )
-                .with_reclaimable_bytes(browser_stats.bytes)
-                .with_deletes_files(true),
-            );
-        }
-
-        // 3. Windows Setup & System Logs
-        send_progress(
-            &progress_tx,
-            self.id(),
-            4,
-            "Checking Windows setup & system logs...",
-            Some("Scanning the Panther, CBS, DISM and MoSetup logs..."),
-        )
-        .await;
-
-        let setup_log_dirs = discover_setup_log_dirs(&sys_root);
-        let setup_log_stats = Self::scan_log_dirs(setup_log_dirs).await;
-
-        if worth_reporting(setup_log_stats, threshold_bytes) {
-            issues.push(
-                Issue::new(
-                    "sys_clean_setup_logs",
-                    self.id(),
-                    format!(
-                        "Windows setup & system logs ({}, {} files)",
-                        format_bytes(setup_log_stats.bytes),
-                        setup_log_stats.files
-                    ),
-                    "System & Cache Cleaner",
-                    Severity::Info,
-                    RiskScore::Low,
-                    "Windows setup (Panther/MoSetup), CBS and DISM servicing logs accumulate historical diagnostic reports.",
-                    format!(
-                        "Setup and system logs: {} across {} files",
-                        format_bytes(setup_log_stats.bytes),
-                        setup_log_stats.files
-                    ),
-                    "Remove old setup, CBS and DISM logs (CBS.log and the CbsPersist logs, which System Integrity reads, are kept)",
-                    vec!["Clean the Panther, CBS, DISM and MoSetup log directories, keeping CBS.log and CbsPersist_*.log".to_string()],
-                )
-                .with_reclaimable_bytes(setup_log_stats.bytes)
-                .with_deletes_files(true),
-            );
-        }
-
-        // 4. Error Reporting & Crash Dumps
-        send_progress(
-            &progress_tx,
-            self.id(),
-            5,
-            "Checking Windows error reports & crash dumps...",
-            Some("Scanning the WER archives and CrashDumps..."),
-        )
-        .await;
-
-        let prog_data = self.paths.prog_data.clone();
-        let wer_dirs = discover_wer_and_dump_dirs(&local_app_data, &prog_data);
-        let wer_stats = Self::scan_dirs(wer_dirs).await;
-
-        if worth_reporting(wer_stats, threshold_bytes) {
-            issues.push(
-                Issue::new(
-                    "sys_clean_error_reporting",
-                    self.id(),
-                    format!(
-                        "Windows error reports & crash dumps ({}, {} files)",
-                        format_bytes(wer_stats.bytes),
-                        wer_stats.files
-                    ),
-                    "System & Cache Cleaner",
-                    Severity::Info,
-                    RiskScore::Low,
-                    "Windows Error Reporting (WER) and minidumps/CrashDumps store crash reports and memory images.",
-                    format!(
-                        "Error reports & crash dumps: {} across {} files",
-                        format_bytes(wer_stats.bytes),
-                        wer_stats.files
-                    ),
-                    "Delete stored crash dumps and WER report archives",
-                    vec![
-                        "Empty WER ReportArchive, ReportQueue and %LOCALAPPDATA%\\CrashDumps"
-                            .to_string(),
-                    ],
-                )
-                .with_reclaimable_bytes(wer_stats.bytes)
-                .with_deletes_files(true),
-            );
-        }
-
-        // 5. DirectX Shader & Certificate Caches
-        send_progress(
-            &progress_tx,
-            self.id(),
-            6,
-            "Checking DirectX shader & certificate caches...",
-            Some("Scanning D3DSCache, DirectX ShaderCache and CryptnetUrlCache..."),
-        )
-        .await;
-
-        let user_profile = self.paths.user_profile.clone();
-        let shader_dirs = discover_shader_and_cert_dirs(&local_app_data, &user_profile);
-        let shader_stats = Self::scan_dirs(shader_dirs).await;
-
-        if worth_reporting(shader_stats, threshold_bytes) {
-            issues.push(
-                Issue::new(
-                    "sys_clean_shader_certs",
-                    self.id(),
-                    format!(
-                        "DirectX shader & certificate caches ({}, {} files)",
-                        format_bytes(shader_stats.bytes),
-                        shader_stats.files
-                    ),
-                    "System & Cache Cleaner",
-                    Severity::Info,
-                    RiskScore::Low,
-                    "DirectX shader caches and CryptnetUrlCache (CRL/OCSP certificate validation) store compiled shader bytecode and certificate metadata.",
-                    format!(
-                        "Shader & certificate caches: {} across {} files",
-                        format_bytes(shader_stats.bytes),
-                        shader_stats.files
-                    ),
-                    "Empty stale shader builds and the CRL cache",
-                    vec!["Empty D3DSCache, DirectX ShaderCache and CryptnetUrlCache".to_string()],
-                )
-                .with_reclaimable_bytes(shader_stats.bytes)
-                .with_deletes_files(true),
-            );
-        }
-
-        // 6. Windows Recycle Bin
-        send_progress(
-            &progress_tx,
-            self.id(),
-            7,
-            "Checking the Windows Recycle Bin...",
-            Some("Scanning $Recycle.Bin on the system drives..."),
-        )
-        .await;
-
-        let recycle_dirs = self.paths.recycle_bins.clone();
-        let recycle_stats = measure_dirs(recycle_dirs, scan_recycle_bin_contents).await;
-
-        if worth_reporting(recycle_stats, threshold_bytes) {
-            let recycle_issue = Issue::new(
-                "sys_clean_recycle_bin",
-                self.id(),
-                format!(
-                    "Windows Recycle Bin ({}, {} items)",
-                    format_bytes(recycle_stats.bytes),
-                    recycle_stats.files
-                ),
-                "System & Cache Cleaner",
-                Severity::Info,
-                // Emptying the bin permanently deletes user files (no restore
-                // point recovers them), so it starts unselected as an opt-in
-                // cleanup without being labeled red High risk (no reboot or
-                // system change is involved, #396).
-                RiskScore::Medium,
-                "Your Recycle Bin holds deleted files on the local drives. Other accounts' Recycle Bins are left alone. WARNING: emptying it is permanent — not even the system restore point brings these files back.",
-                format!(
-                    "Recycle Bin contents: {} across {} deleted items on the local drives",
-                    format_bytes(recycle_stats.bytes),
-                    recycle_stats.files
-                ),
-                "Permanently empty your Recycle Bin on the local drives (irreversible)",
-                vec![
-                    "Run PowerShell Clear-RecycleBin -Force for each local drive".to_string(),
-                    r"Delete what the shell leaves behind in your folder of $Recycle.Bin on those drives".to_string(),
-                ],
-            )
-            .with_reclaimable_bytes(recycle_stats.bytes)
-            .with_deletes_files(true)
-            .with_selected(false);
-            issues.push(recycle_issue);
-        }
-
-        // 7. Extended System Temp Directories
-        send_progress(
-            &progress_tx,
-            self.id(),
-            8,
-            "Checking the extended system temp directories...",
-            Some("Scanning systemprofile Temp and SystemTemp..."),
-        )
-        .await;
-
-        let system_temp_dirs = discover_system_temp_dirs(&sys_root);
-        let min_age = self.paths.temp_min_age;
-        let system_temp_stats =
-            measure_dirs(system_temp_dirs, move |dir| scan_temp_dir(dir, min_age)).await;
-
-        if worth_reporting(system_temp_stats, threshold_bytes) {
-            issues.push(
-                Issue::new(
-                    "sys_clean_system_temp",
-                    self.id(),
-                    format!(
-                        "Extended system temp directories ({}, {} files)",
-                        format_bytes(system_temp_stats.bytes),
-                        system_temp_stats.files
-                    ),
-                    "System & Cache Cleaner",
-                    Severity::Info,
-                    RiskScore::Low,
-                    "System services (systemprofile) and the Windows SystemTemp directory accumulate temporary data from background services.",
-                    format!(
-                        "Extended system temp directories: {} across {} files",
-                        format_bytes(system_temp_stats.bytes),
-                        system_temp_stats.files
-                    ),
-                    "Clean the extended system temp directories (files in use and files written in the last day are skipped)",
-                    vec!["Clean systemprofile\\AppData\\Local\\Temp and SystemTemp".to_string()],
-                )
-                .with_reclaimable_bytes(system_temp_stats.bytes)
-                .with_deletes_files(true),
-            );
+        // 1-7. File-system cache, log, dump, Recycle Bin, and extended temp targets
+        for spec in CACHE_SCAN_TARGETS {
+            if let Some(issue) = self
+                .scan_cache_target(spec, threshold_bytes, &progress_tx)
+                .await
+            {
+                issues.push(issue);
+            }
         }
 
         // 8. Superseded OEM Driver Store packages & expired Windows.old
@@ -958,131 +1019,7 @@ impl DiagnosticModule for SystemCleanerModule {
         }
 
         // 9. WinSxS Component Store Deep Clean
-        let store_before = self.probe_component_store();
-        let cached_analysis = store_before.as_ref().and_then(|state| {
-            let cached = self.paths.load_winsxs_analysis_cache()?;
-            cached
-                .reusable_for(state, self.now_unix(), self.cache_max_age)
-                .cloned()
-        });
-
-        if let Some(analysis) = cached_analysis {
-            let count = analysis.reclaimable_packages;
-            let modified = store_before
-                .as_ref()
-                .map(|s| s.last_modified_utc.as_str())
-                .unwrap_or("unknown");
-            send_progress(
-                &progress_tx,
-                self.id(),
-                95,
-                "Component store unchanged since the last check (cached)",
-                Some(&format!(
-                    "Skipped DISM /AnalyzeComponentStore: CBS markers unchanged (LastModified_UTC {modified}), no restart pending, and last analysis is less than {} hours old. Reusing {count} reclaimable package(s).",
-                    self.cache_max_age.as_secs() / 3600
-                )),
-            )
-            .await;
-            self.apply_winsxs_analysis(&analysis, &mut issues, &progress_tx)
-                .await;
-        } else {
-            self.runner.after_pending_powershell().await;
-            let last_time = self.paths.last_analysis_duration();
-            let expected = last_time.unwrap_or(ANALYSIS_EXPECTED_DEFAULT);
-            let step = match last_time {
-                Some(took) => format!(
-                    "Analysing the WinSxS component store (DISM, took {} last time)...",
-                    minutes_and_seconds(took)
-                ),
-                None => "Analysing the WinSxS component store (DISM, can take several minutes)..."
-                    .to_string(),
-            };
-            send_progress(
-                &progress_tx,
-                self.id(),
-                ANALYSIS_STARTS_AT,
-                &step,
-                Some(&format!("dism.exe {}", DISM_ANALYZE_ARGS.join(" "))),
-            )
-            .await;
-
-            let started = Instant::now();
-            let dism_check = {
-                let analysis =
-                    self.runner
-                        .run("dism.exe", DISM_ANALYZE_ARGS, self.analysis_timeout);
-                tokio::pin!(analysis);
-                let mut tick = tokio::time::interval(self.analysis_tick);
-                loop {
-                    tokio::select! {
-                        biased;
-                        out = &mut analysis => break out,
-                        _ = tick.tick() => {
-                            send_progress(
-                                &progress_tx,
-                                self.id(),
-                                analysis_percent(started.elapsed(), expected),
-                                &step,
-                                None,
-                            )
-                            .await;
-                        }
-                    }
-                }
-            };
-            if dism_check.as_ref().is_ok_and(dism_finished) {
-                self.paths.remember_analysis_duration(started.elapsed());
-            }
-
-            let unfinished = match &dism_check {
-                Ok(out) if dism_finished(out) => None,
-                Ok(out) => Some(match out.exit_code {
-                    Some(code) => format!("DISM ended with exit code {code}"),
-                    None => "DISM ended without an exit code".to_string(),
-                }),
-                Err(err) => Some(err.clone()),
-            };
-            if let Some(reason) = unfinished {
-                self.not_checked
-                    .push(store_not_checked(&reason, self.analysis_timeout));
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    99,
-                    "Component store not checked",
-                    Some(&format!(
-                        "The component store analysis did not finish, so this scan cannot say whether it holds packages to reclaim: {reason}"
-                    )),
-                )
-                .await;
-            }
-
-            if let Some(out) = dism_check.ok().filter(dism_finished) {
-                let analysis = parse_winsxs_analysis(&out.stdout);
-                if analysis.parsed_reclaimable_packages.is_some() {
-                    if out.exit_code != Some(DISM_DONE_RESTART_PENDING) {
-                        let store_after = self.probe_component_store();
-                        if let Some(state) = store_after
-                            && store_before.as_ref() == Some(&state)
-                            && state.is_cacheable()
-                        {
-                            self.paths
-                                .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
-                                    self.now_unix(),
-                                    state,
-                                    analysis.clone(),
-                                ));
-                        } else if store_before.is_some() {
-                            self.paths.clear_winsxs_analysis_cache();
-                        }
-                    } else {
-                        self.paths.clear_winsxs_analysis_cache();
-                    }
-                }
-                self.apply_winsxs_analysis(&analysis, &mut issues, &progress_tx)
-                    .await;
-            }
-        }
+        self.scan_winsxs_store(&mut issues, &progress_tx).await;
 
         send_progress(
             &progress_tx,
