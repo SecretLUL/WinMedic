@@ -340,101 +340,86 @@ fn push_dacl_arg(args: &mut Vec<String>, flag: &str, value: impl Into<String>) {
     args.push(value.into());
 }
 
+/// Standard NTFS permission suffixes granted to well-known SIDs for each
+/// [`SystemDirKind`].
+///
+/// Returns an empty slice when `sid` does not receive a default ACE on `kind`
+/// (for example `Authenticated Users` on `ProgramData`/`ProtectedSystemDir`,
+/// or `ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES` on
+/// `Root`/`ProgramData`).
+fn standard_grants_for_sid(kind: SystemDirKind, sid: &str) -> &'static [&'static str] {
+    match (kind, sid) {
+        (SystemDirKind::ProtectedSystemDir, TRUSTED_INSTALLER_SID) => &["(F)", "(CI)(IO)(F)"],
+        (SystemDirKind::Root | SystemDirKind::ProgramData, SYSTEM_SID | ADMINISTRATORS_SID) => {
+            &["(OI)(CI)(F)"]
+        }
+        (SystemDirKind::ProtectedSystemDir, SYSTEM_SID | ADMINISTRATORS_SID) => {
+            &["(M)", "(OI)(CI)(IO)(F)"]
+        }
+        (SystemDirKind::ProgramData | SystemDirKind::ProtectedSystemDir, CREATOR_OWNER_SID) => {
+            &["(OI)(CI)(IO)(F)"]
+        }
+        (SystemDirKind::Root, USERS_SID) => &["(OI)(CI)(RX)", "(CI)(AD)"],
+        (SystemDirKind::ProgramData, USERS_SID) => &["(OI)(CI)(RX)", "(CI)(WD,AD,WEA,WA)"],
+        (SystemDirKind::ProtectedSystemDir, USERS_SID) => &["(RX)", "(OI)(CI)(IO)(GR,GE)"],
+        (SystemDirKind::Root, AUTHENTICATED_USERS_SID) => &["(OI)(CI)(IO)(M)", "(AD)"],
+        (
+            SystemDirKind::ProtectedSystemDir,
+            ALL_APP_PACKAGES_SID | ALL_RESTRICTED_APP_PACKAGES_SID,
+        ) => &["(RX)", "(OI)(CI)(IO)(GR,GE)"],
+        _ => &[],
+    }
+}
+
+fn push_grants(dacl_args: &mut Vec<String>, sid: &str, perms: &[&str]) {
+    for perm in perms {
+        push_dacl_arg(dacl_args, "/grant", format!("*{sid}:{perm}"));
+    }
+}
+
 fn push_default_grants_for_null_dacl(
     dacl_args: &mut Vec<String>,
     steps: &mut Vec<String>,
     path: &str,
     kind: SystemDirKind,
 ) {
-    match kind {
-        SystemDirKind::Root => {
-            push_dacl_arg(dacl_args, "/grant", format!("*{SYSTEM_SID}:(OI)(CI)(F)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)"),
-            );
-            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(OI)(CI)(RX)"));
-            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(CI)(AD)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
-            );
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{AUTHENTICATED_USERS_SID}:(AD)"),
-            );
-            steps.push(format!(
+    // AppPackage SIDs are intentionally omitted on Root and ProgramData when
+    // rebuilding a NULL DACL (only ProtectedSystemDir grants them by default).
+    let (sids, step): (&[&str], String) = match kind {
+        SystemDirKind::Root => (
+            &[
+                SYSTEM_SID,
+                ADMINISTRATORS_SID,
+                USERS_SID,
+                AUTHENTICATED_USERS_SID,
+            ],
+            format!(
                 "Restore standard Windows root DACL on {path} (SYSTEM, Administrators, Users, Authenticated Users)"
-            ));
-        }
-        SystemDirKind::ProgramData => {
-            push_dacl_arg(dacl_args, "/grant", format!("*{SYSTEM_SID}:(OI)(CI)(F)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)"),
-            );
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{CREATOR_OWNER_SID}:(OI)(CI)(IO)(F)"),
-            );
-            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(OI)(CI)(RX)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)"),
-            );
-            steps.push(format!(
+            ),
+        ),
+        SystemDirKind::ProgramData => (
+            &[SYSTEM_SID, ADMINISTRATORS_SID, CREATOR_OWNER_SID, USERS_SID],
+            format!(
                 "Restore standard ProgramData DACL on {path} (SYSTEM, Administrators, CREATOR OWNER, Users)"
-            ));
-        }
-        SystemDirKind::ProtectedSystemDir => {
-            push_dacl_arg(dacl_args, "/grant", format!("*{TRUSTED_INSTALLER_SID}:(F)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{TRUSTED_INSTALLER_SID}:(CI)(IO)(F)"),
-            );
-            push_dacl_arg(dacl_args, "/grant", format!("*{SYSTEM_SID}:(M)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{SYSTEM_SID}:(OI)(CI)(IO)(F)"),
-            );
-            push_dacl_arg(dacl_args, "/grant", format!("*{ADMINISTRATORS_SID}:(M)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{ADMINISTRATORS_SID}:(OI)(CI)(IO)(F)"),
-            );
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{CREATOR_OWNER_SID}:(OI)(CI)(IO)(F)"),
-            );
-            push_dacl_arg(dacl_args, "/grant", format!("*{USERS_SID}:(RX)"));
-            push_dacl_arg(
-                dacl_args,
-                "/grant",
-                format!("*{USERS_SID}:(OI)(CI)(IO)(GR,GE)"),
-            );
-            for app_sid in [ALL_APP_PACKAGES_SID, ALL_RESTRICTED_APP_PACKAGES_SID] {
-                push_dacl_arg(dacl_args, "/grant", format!("*{app_sid}:(RX)"));
-                push_dacl_arg(
-                    dacl_args,
-                    "/grant",
-                    format!("*{app_sid}:(OI)(CI)(IO)(GR,GE)"),
-                );
-            }
-            steps.push(format!(
-                "Restore standard protected system folder DACL on {path}"
-            ));
-        }
+            ),
+        ),
+        SystemDirKind::ProtectedSystemDir => (
+            &[
+                TRUSTED_INSTALLER_SID,
+                SYSTEM_SID,
+                ADMINISTRATORS_SID,
+                CREATOR_OWNER_SID,
+                USERS_SID,
+                ALL_APP_PACKAGES_SID,
+                ALL_RESTRICTED_APP_PACKAGES_SID,
+            ],
+            format!("Restore standard protected system folder DACL on {path}"),
+        ),
+    };
+    for &sid in sids {
+        push_grants(dacl_args, sid, standard_grants_for_sid(kind, sid));
     }
+    steps.push(step);
 }
 
 /// Build the ordered, strictly non-recursive `icacls.exe` repair plan for
@@ -475,47 +460,19 @@ pub fn build_repair_commands(
         push_default_grants_for_null_dacl(&mut dacl_args, &mut dacl_steps, &path, target.kind);
     } else {
         if finding.missing_system {
-            match target.kind {
-                SystemDirKind::Root | SystemDirKind::ProgramData => {
-                    push_dacl_arg(
-                        &mut dacl_args,
-                        "/grant",
-                        format!("*{SYSTEM_SID}:(OI)(CI)(F)"),
-                    );
-                }
-                SystemDirKind::ProtectedSystemDir => {
-                    push_dacl_arg(&mut dacl_args, "/grant", format!("*{SYSTEM_SID}:(M)"));
-                    push_dacl_arg(
-                        &mut dacl_args,
-                        "/grant",
-                        format!("*{SYSTEM_SID}:(OI)(CI)(IO)(F)"),
-                    );
-                }
-            }
+            push_grants(
+                &mut dacl_args,
+                SYSTEM_SID,
+                standard_grants_for_sid(target.kind, SYSTEM_SID),
+            );
             dacl_steps.push(format!("ensure SYSTEM access on {path}"));
         }
         if finding.missing_admins {
-            match target.kind {
-                SystemDirKind::Root | SystemDirKind::ProgramData => {
-                    push_dacl_arg(
-                        &mut dacl_args,
-                        "/grant",
-                        format!("*{ADMINISTRATORS_SID}:(OI)(CI)(F)"),
-                    );
-                }
-                SystemDirKind::ProtectedSystemDir => {
-                    push_dacl_arg(
-                        &mut dacl_args,
-                        "/grant",
-                        format!("*{ADMINISTRATORS_SID}:(M)"),
-                    );
-                    push_dacl_arg(
-                        &mut dacl_args,
-                        "/grant",
-                        format!("*{ADMINISTRATORS_SID}:(OI)(CI)(IO)(F)"),
-                    );
-                }
-            }
+            push_grants(
+                &mut dacl_args,
+                ADMINISTRATORS_SID,
+                standard_grants_for_sid(target.kind, ADMINISTRATORS_SID),
+            );
             dacl_steps.push(format!("ensure Administrators access on {path}"));
         }
 
@@ -532,88 +489,52 @@ pub fn build_repair_commands(
             // Always strip every existing explicit allow ACE for this SID first
             // regardless of inheritance flags before adding standard grants.
             push_dacl_arg(&mut dacl_args, "/remove:g", sid_arg(sid));
-            match sid {
-                USERS_SID => match target.kind {
-                    SystemDirKind::Root => {
-                        push_dacl_arg(
-                            &mut dacl_args,
-                            "/grant",
-                            format!("*{USERS_SID}:(OI)(CI)(RX)"),
-                        );
-                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{USERS_SID}:(CI)(AD)"));
-                        dacl_steps
-                            .push(format!("reset {display} to Read & Execute + create-folder"));
-                    }
-                    SystemDirKind::ProgramData => {
-                        push_dacl_arg(
-                            &mut dacl_args,
-                            "/grant",
-                            format!("*{USERS_SID}:(OI)(CI)(RX)"),
-                        );
-                        push_dacl_arg(
-                            &mut dacl_args,
-                            "/grant",
-                            format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)"),
-                        );
-                        dacl_steps.push(format!(
-                            "reset {display} to standard ProgramData append access"
-                        ));
-                    }
-                    SystemDirKind::ProtectedSystemDir => {
-                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{USERS_SID}:(RX)"));
-                        push_dacl_arg(
-                            &mut dacl_args,
-                            "/grant",
-                            format!("*{USERS_SID}:(OI)(CI)(IO)(GR,GE)"),
-                        );
-                        dacl_steps.push(format!("reset {display} to Read & Execute"));
-                    }
-                },
-                AUTHENTICATED_USERS_SID => match target.kind {
-                    SystemDirKind::Root => {
-                        push_dacl_arg(
-                            &mut dacl_args,
-                            "/grant",
-                            format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
-                        );
-                        push_dacl_arg(
-                            &mut dacl_args,
-                            "/grant",
-                            format!("*{AUTHENTICATED_USERS_SID}:(AD)"),
-                        );
-                        dacl_steps.push(format!(
-                            "reset {display} to inherit-only Modify + create-folder"
-                        ));
-                    }
-                    SystemDirKind::ProgramData | SystemDirKind::ProtectedSystemDir => {
-                        dacl_steps.push(format!("remove explicit grant for {display}"));
-                    }
-                },
+
+            let standard = standard_grants_for_sid(target.kind, sid);
+            let (grants, step): (&[&str], String) = match sid {
+                USERS_SID => (
+                    standard,
+                    match target.kind {
+                        SystemDirKind::Root => {
+                            format!("reset {display} to Read & Execute + create-folder")
+                        }
+                        SystemDirKind::ProgramData => {
+                            format!("reset {display} to standard ProgramData append access")
+                        }
+                        SystemDirKind::ProtectedSystemDir => {
+                            format!("reset {display} to Read & Execute")
+                        }
+                    },
+                ),
+                AUTHENTICATED_USERS_SID => (
+                    standard,
+                    match target.kind {
+                        SystemDirKind::Root => {
+                            format!("reset {display} to inherit-only Modify + create-folder")
+                        }
+                        SystemDirKind::ProgramData | SystemDirKind::ProtectedSystemDir => {
+                            format!("remove explicit grant for {display}")
+                        }
+                    },
+                ),
                 ALL_APP_PACKAGES_SID | ALL_RESTRICTED_APP_PACKAGES_SID => match target.kind {
                     SystemDirKind::ProtectedSystemDir => {
-                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{sid}:(RX)"));
-                        push_dacl_arg(
-                            &mut dacl_args,
-                            "/grant",
-                            format!("*{sid}:(OI)(CI)(IO)(GR,GE)"),
-                        );
-                        dacl_steps.push(format!("reset {display} to Read & Execute"));
+                        (standard, format!("reset {display} to Read & Execute"))
                     }
+                    // On Root/ProgramData, AppPackage SIDs are not added on a NULL
+                    // DACL rebuild, but an offending ACE is downgraded to *(RX).
                     SystemDirKind::Root | SystemDirKind::ProgramData => {
-                        push_dacl_arg(&mut dacl_args, "/grant", format!("*{sid}:(RX)"));
-                        dacl_steps.push(format!("downgrade {display} to Read & Execute"));
+                        (&["(RX)"], format!("downgrade {display} to Read & Execute"))
                     }
                 },
-                _ if sid.starts_with(CAPABILITY_SID_PREFIX) => {
-                    push_dacl_arg(&mut dacl_args, "/grant", format!("*{sid}:(RX)"));
-                    dacl_steps.push(format!(
-                        "downgrade capability SID {display} to Read & Execute"
-                    ));
-                }
-                _ => {
-                    dacl_steps.push(format!("remove non-admin allow ACE for {display}"));
-                }
-            }
+                _ if sid.starts_with(CAPABILITY_SID_PREFIX) => (
+                    &["(RX)"],
+                    format!("downgrade capability SID {display} to Read & Execute"),
+                ),
+                _ => (&[], format!("remove non-admin allow ACE for {display}")),
+            };
+            push_grants(&mut dacl_args, sid, grants);
+            dacl_steps.push(step);
         }
     }
 

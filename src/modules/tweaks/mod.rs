@@ -98,8 +98,8 @@ use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::pnp::{PnpDevice, Remedy, meaning, remedy};
 use crate::utils::registry::{
-    BackupSpec, DeleteValueOp, RegData, RegValue, RegView, RegistryError, RegistryStore,
-    SafeRegistry, SetValueOp, WindowsRegistryStore,
+    BackupSpec, DeleteValueOp, RegData, RegKeyValues, RegValue, RegView, RegistryError,
+    RegistryStore, SafeRegistry, SetValueOp, WindowsRegistryStore,
 };
 use crate::utils::service::{
     self, EnableError, EnableStartOutcome, SERVICE_DISABLED, StartAfterEnable,
@@ -404,51 +404,15 @@ impl TweaksModule {
 
     async fn query_reg_policy_hits(&self) -> Result<Vec<PolicyHit>, String> {
         let safe = self.safe_registry();
-        let wu = safe
-            .query_key(WU_POLICY_KEY, RegView::Default, true)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let store = safe
-            .query_key(STORE_POLICY_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let defender = safe
-            .query_key(DEFENDER_POLICY_KEY, RegView::Default, true)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let hkcu_sys = safe
-            .query_key(HKCU_SYSTEM_POLICY_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let hklm_sys = safe
-            .query_key(HKLM_SYSTEM_POLICY_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let hkcu_win_sys = safe
-            .query_key(HKCU_WINDOWS_SYSTEM_POLICY_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let hklm_win_sys = safe
-            .query_key(HKLM_WINDOWS_SYSTEM_POLICY_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let app_privacy = safe
-            .query_key(APP_PRIVACY_POLICY_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let auth_root = safe
-            .query_key(AUTH_ROOT_POLICY_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
+        let wu = query_key_or_empty(&safe, WU_POLICY_KEY, true).await?;
+        let store = query_key_or_empty(&safe, STORE_POLICY_KEY, false).await?;
+        let defender = query_key_or_empty(&safe, DEFENDER_POLICY_KEY, true).await?;
+        let hkcu_sys = query_key_or_empty(&safe, HKCU_SYSTEM_POLICY_KEY, false).await?;
+        let hklm_sys = query_key_or_empty(&safe, HKLM_SYSTEM_POLICY_KEY, false).await?;
+        let hkcu_win_sys = query_key_or_empty(&safe, HKCU_WINDOWS_SYSTEM_POLICY_KEY, false).await?;
+        let hklm_win_sys = query_key_or_empty(&safe, HKLM_WINDOWS_SYSTEM_POLICY_KEY, false).await?;
+        let app_privacy = query_key_or_empty(&safe, APP_PRIVACY_POLICY_KEY, false).await?;
+        let auth_root = query_key_or_empty(&safe, AUTH_ROOT_POLICY_KEY, false).await?;
         // Only asked when there is a Store policy to judge. Not read, it is
         // `None`, which judges none.
         let edition = if store.is_empty() {
@@ -1423,86 +1387,32 @@ impl TweaksModule {
             ));
         }
 
-        // Export the current BCD store before mutating `{current}`: UEFI BCD
-        // lives on the EFI System Partition and is not covered by VSS.
-        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let (_folder, backup_path) = RegBackupManager::with_dir(self.backup_dir.clone())
-            .reserve_file_path(&format!("bcd_{stamp}_{element}"), "bak")
-            .map_err(|e| {
-                format!(
-                    "Aborted: BCD backup folder could not be prepared ({e}). Nothing was changed."
-                )
-            })?;
-        let backup_arg = backup_path.to_string_lossy().into_owned();
-        let export_out = self
-            .runner
-            .run(
-                "bcdedit.exe",
-                &["/export", &backup_arg],
-                Duration::from_secs(15),
-            )
-            .await?;
-        if !export_out.success {
-            return Err(format!(
-                "Aborted: bcdedit /export failed (exit code {:?}): {}. Nothing was changed.",
-                export_out.exit_code,
-                [export_out.stderr.trim(), export_out.stdout.trim()]
-                    .join(" ")
-                    .trim()
-            ));
-        }
+        // Export the current BCD store unconditionally before mutating
+        // `{current}`: UEFI BCD lives on the EFI System Partition and is not
+        // covered by VSS.
+        let backup_path = export_bcd_backup(&*self.runner, &self.backup_dir, element).await?;
 
         // `testsigning` and `nointegritychecks` are part of the default
         // BitLocker BCD validation profile (PCR 11). Suspend BitLocker for one
         // reboot if active so the user is not locked into BitLocker Recovery.
-        let bitlocker = if matches!(issue_id, BCD_TEST_SIGNING_ID | BCD_NO_INTEGRITY_CHECKS_ID) {
-            suspend_bitlocker_for_bcd_change(
-                &*self.runner,
-                &self.windows_root,
-                &format!("removing '{element}'"),
-            )
-            .await?
-        } else {
-            BitLockerSuspension::none()
-        };
-
-        let bcd_result: Result<(), String> = async {
-            let out = self
-                .runner
-                .run(
-                    "bcdedit.exe",
-                    &["/deletevalue", "{current}", element],
-                    Duration::from_secs(15),
-                )
-                .await?;
-            if !out.success {
-                return Err(format!(
-                    "bcdedit /deletevalue {{current}} {element} failed (exit code {:?}): {}",
-                    out.exit_code,
-                    [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-                ));
-            }
-            Ok(())
-        }
-        .await;
-
-        if let Err(err) = bcd_result {
-            return Err(bitlocker.rollback_on_error(&*self.runner, err).await);
-        }
-
-        // `bcdedit` already succeeded, so the BCD store may have been modified.
-        // Never re-enable BitLocker protectors on verification read-back errors
-        // or mismatches: re-arming PCR 11 after a BCD change risks triggering
-        // the 48-digit BitLocker recovery screen on the next reboot.
-        let after = match self.read_bcd_state().await {
-            Ok(state) => state,
-            Err(err) => return Err(bitlocker.keep_suspended_on_verify_error(err)),
-        };
-        if bcd_element_still_active(&after, issue_id) {
-            return Err(bitlocker.keep_suspended_on_verify_error(format!(
-                "bcdedit accepted the delete, but '{element}' is still active in {{current}}."
-            )));
-        }
+        let bitlocker_action = matches!(issue_id, BCD_TEST_SIGNING_ID | BCD_NO_INTEGRITY_CHECKS_ID)
+            .then(|| format!("removing '{element}'"));
+        let bitlocker = run_bitlocker_guarded_bcd_mutation(
+            &*self.runner,
+            &self.windows_root,
+            bitlocker_action.as_deref(),
+            &["/deletevalue", "{current}", element],
+            || async {
+                let after = self.read_bcd_state().await?;
+                if bcd_element_still_active(&after, issue_id) {
+                    return Err(format!(
+                        "bcdedit accepted the delete, but '{element}' is still active in {{current}}."
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await?;
 
         Ok(format!(
             "Removed '{element}' from the current boot entry ({{current}}). A BCD backup was saved to {}.{} Restart Windows for the change to take effect.",
@@ -1872,6 +1782,639 @@ impl TweaksModule {
             .await
             .map_err(|e| format!("Hosts repair task failed: {e}"))?
     }
+
+    async fn scan_services(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            10,
+            "Checking core Windows services...",
+            Some("Reading the start type of every service Windows depends on (sc qc)..."),
+        )
+        .await;
+        let mut issues = Vec::new();
+        let mut disabled = 0usize;
+        let mut total_services = CORE_SERVICES.len();
+        let mut unreadable_services = 0usize;
+        for svc in CORE_SERVICES {
+            match service::start_type(&*self.runner, svc.name).await {
+                Ok(Some(SERVICE_DISABLED)) => {
+                    disabled += 1;
+                    issues.push(self.service_issue(svc));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    unreadable_services += 1;
+                }
+            }
+        }
+        let mut disabled_conditional = Vec::new();
+        for cond in CONDITIONAL_SERVICES {
+            match service::start_type(&*self.runner, cond.service.name).await {
+                Ok(Some(SERVICE_DISABLED)) => disabled_conditional.push(cond),
+                Ok(_) => {}
+                Err(_) => {
+                    unreadable_services += 1;
+                }
+            }
+        }
+        if !disabled_conditional.is_empty() {
+            match self.query_wireless_hardware().await {
+                Ok(hw) => {
+                    let mut hw_gap = false;
+                    for cond in disabled_conditional {
+                        match cond.hardware {
+                            HardwareRequirement::PhysicalWlan => {
+                                if !hw.wlan_ok {
+                                    hw_gap = true;
+                                } else if hw.has_wlan {
+                                    total_services += 1;
+                                    disabled += 1;
+                                    issues.push(self.service_issue(&cond.service));
+                                }
+                            }
+                            HardwareRequirement::PhysicalBluetooth => {
+                                if !hw.bt_ok {
+                                    hw_gap = true;
+                                } else if hw.has_bluetooth {
+                                    total_services += 1;
+                                    disabled += 1;
+                                    issues.push(self.service_issue(&cond.service));
+                                }
+                            }
+                        }
+                    }
+                    if hw_gap {
+                        self.not_checked.push(CONDITIONAL_SERVICES_NOT_CHECKED);
+                    }
+                }
+                Err(_) => {
+                    self.not_checked.push(CONDITIONAL_SERVICES_NOT_CHECKED);
+                }
+            }
+        }
+        if unreadable_services > 0 {
+            self.not_checked.push(CORE_SERVICES_NOT_CHECKED);
+        }
+        let services_summary = if unreadable_services > 0 {
+            format!(
+                "{} of {} core services disabled ({} could not be checked).",
+                disabled, total_services, unreadable_services
+            )
+        } else {
+            format!("{} of {} core services disabled.", disabled, total_services)
+        };
+        send_progress(
+            progress_tx,
+            self.id(),
+            35,
+            "Core services checked",
+            Some(&services_summary),
+        )
+        .await;
+        issues
+    }
+
+    async fn scan_devices_and_grouping(
+        &self,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            40,
+            "Checking Windows system devices...",
+            Some("Device Manager's problem codes (SetupAPI, CfgMgr32)"),
+        )
+        .await;
+        let mut issues = Vec::new();
+        match self.runner.connected_devices().await {
+            Ok(devices) => {
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    43,
+                    "Following stopped services to their devices and drivers...",
+                    Some("sc query, sc qc: services that stopped with an error and what they depend on"),
+                )
+                .await;
+                let failing = match service_chain::failing(&*self.runner, &devices).await {
+                    Ok(failing) => failing,
+                    Err(e) => {
+                        self.not_checked.push(SERVICE_CHAINS_NOT_CHECKED);
+                        send_progress(
+                            progress_tx,
+                            self.id(),
+                            44,
+                            "Service chains not checked",
+                            Some(&e),
+                        )
+                        .await;
+                        service_chain::Failing::default()
+                    }
+                };
+                let found = self.device_findings(&devices, &failing.chains);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    45,
+                    "Windows system devices checked",
+                    Some(&format!(
+                        "{} finding(s) about devices, {} service chain(s) to a device with a problem, {} to a driver that is switched off.",
+                        found.len(),
+                        failing.chains.len(),
+                        failing.drivers_off.len()
+                    )),
+                )
+                .await;
+                issues.extend(found);
+                issues.extend(self.driver_off_findings(&failing.drivers_off));
+            }
+            Err(e) => {
+                self.not_checked.push(SYSTEM_DEVICES_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    45,
+                    "System devices not checked",
+                    Some(&e),
+                )
+                .await;
+            }
+        }
+        match self.split_threshold().await {
+            Ok(Some(kb)) => {
+                let ram = (self.ram)();
+                if keeps_services_grouped(kb, ram) {
+                    issues.push(self.split_threshold_issue(kb, ram));
+                }
+            }
+            // Not set: Windows uses its own.
+            Ok(None) => {}
+            Err(e) => {
+                self.not_checked.push(SERVICE_GROUPING_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    47,
+                    "Service grouping not checked",
+                    Some(&e),
+                )
+                .await;
+            }
+        }
+        issues
+    }
+
+    fn policy_issue(&self, hit: PolicyHit, antivirus_unknown: bool) -> Issue {
+        let evidence = hit
+            .values
+            .iter()
+            .map(|(key, name)| format!("{key}\\{name}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (severity, description) = if antivirus_unknown {
+            (
+                Severity::Warning,
+                "A policy switches Microsoft Defender's protection off. Windows Security did not answer, so whether another antivirus protects this PC is not known. Debloat tools set this policy.",
+            )
+        } else {
+            (hit.severity, hit.description)
+        };
+        let mut steps = Vec::new();
+        if self.config.auto_backup_registry {
+            let mut keys: Vec<&str> = hit.values.iter().map(|(key, _)| *key).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                steps.push(format!("Back up {key} to the registry backups"));
+            }
+        }
+        if hit.id == POLICY_DISABLE_REGEDIT_ID {
+            steps.extend(hit.values.iter().map(|(key, name)| {
+                format!("Delete {key}\\{name} via the Windows Registry API (bypasses reg.exe lock)")
+            }));
+        } else {
+            steps.extend(
+                hit.values
+                    .iter()
+                    .map(|(key, name)| format!("reg delete \"{key}\" /v {name} /f")),
+            );
+        }
+        if hit.id == DEFENDER_OFF {
+            steps.push(format!("gpupdate {}", POLICY_REFRESH_ARGS.join(" ")));
+            steps.push("Check that Defender's real-time protection is on".to_string());
+        }
+        let recommended_fix = if self.config.auto_backup_registry {
+            "Remove the policy values after a registry backup"
+        } else {
+            "Remove the policy values"
+        };
+        let mut issue = Issue::new(
+            hit.id,
+            self.id(),
+            hit.title,
+            "Tweaks & Policies",
+            severity,
+            RiskScore::Medium,
+            format!(
+                "{description} If this PC belongs to an organisation, ask its IT before changing it."
+            ),
+            evidence,
+            recommended_fix,
+            steps,
+        );
+        if let Some(benefit) = policy_benefit(hit.id) {
+            issue = issue.with_benefit(benefit);
+        }
+        issue.is_selected = false;
+        issue
+    }
+
+    async fn scan_policies(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            50,
+            "Checking Windows Update and Store policies...",
+            Some("reg query HKLM\\SOFTWARE\\Policies\\Microsoft\\..."),
+        )
+        .await;
+        // Only a PC both WMI and dsregcmd call standalone is judged: on a domain
+        // or Entra ID member these policies are its administrators' to set, and
+        // a PC whose membership could not be read may be one.
+        let membership = self.part_of_domain().await;
+        let entra = if membership == Some(false) {
+            self.entra_joined().await
+        } else {
+            None
+        };
+        if membership != Some(false) || entra != Some(false) {
+            let why = if membership == Some(true) {
+                "This PC is joined to a domain, whose administrators set these policies on purpose."
+            } else if entra == Some(true) {
+                "This PC is joined to Entra ID, whose administrators set these policies on purpose."
+            } else if membership.is_none() {
+                self.not_checked.push(MEMBERSHIP_NOT_KNOWN);
+                "WMI did not say whether this PC is joined to a domain, so its policies were not judged."
+            } else {
+                self.not_checked.push(MEMBERSHIP_NOT_KNOWN);
+                "dsregcmd did not say whether this PC is joined to Entra ID, so its policies were not judged."
+            };
+            send_progress(progress_tx, self.id(), 70, "Policies left alone", Some(why)).await;
+            return Vec::new();
+        }
+
+        let mut issues = Vec::new();
+        let outcome = self.scan_policy_hits().await;
+        for hit in outcome.hits {
+            // Defender switched off by policy is only a fault while nothing
+            // else protects the PC. Set when Windows Security did not list the
+            // antivirus products: Defender is off, and whether anything else
+            // protects the PC is not known.
+            let mut antivirus_unknown = false;
+            if hit.id == DEFENDER_OFF {
+                match self.defender_status().await {
+                    // Neither query answered (WMI or the Security Center
+                    // service is down). That read as "protection off, no other
+                    // antivirus" and raised "this PC is unprotected" with
+                    // Defender or another product running.
+                    Some(status) if status.realtime_failed && status.antivirus_failed => {
+                        self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
+                        send_progress(
+                            progress_tx,
+                            self.id(),
+                            70,
+                            "Defender policy not judged",
+                            Some("A policy switches Defender off, but neither Defender nor Windows Security answered, so whether this PC is protected is not known."),
+                        )
+                        .await;
+                        continue;
+                    }
+                    Some(status) if !status.realtime_on && status.other_antivirus.is_empty() => {
+                        antivirus_unknown = status.antivirus_failed;
+                    }
+                    Some(status) => {
+                        let why = if status.realtime_on {
+                            "its real-time protection runs anyway".to_string()
+                        } else {
+                            format!("{} protects this PC", status.other_antivirus.join(", "))
+                        };
+                        send_progress(
+                            progress_tx,
+                            self.id(),
+                            70,
+                            "Defender policy left alone",
+                            Some(&format!("A policy switches Defender off, but {why}.")),
+                        )
+                        .await;
+                        continue;
+                    }
+                    None => {
+                        self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
+                        send_progress(
+                            progress_tx,
+                            self.id(),
+                            70,
+                            "Defender policy not judged",
+                            Some("A policy switches Defender off, but the Defender status check could not be run."),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+            }
+            issues.push(self.policy_issue(hit, antivirus_unknown));
+        }
+        if let Some(e) = outcome.error {
+            self.not_checked.push(POLICIES_NOT_CHECKED);
+            send_progress(progress_tx, self.id(), 70, "Policies not checked", Some(&e)).await;
+        }
+        issues
+    }
+
+    async fn scan_defender_exclusions(
+        &self,
+        safe_reg: &SafeRegistry,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            74,
+            "Checking Microsoft Defender exclusions...",
+            Some("Inspecting Defender exclusions for whole-drive or executable-wide rules"),
+        )
+        .await;
+        let mut combined_exclusions = DefenderExclusions::default();
+        let mp_exclusions = match self
+            .runner
+            .query_powershell(DEFENDER_EXCLUSIONS_SCRIPT, Duration::from_secs(20))
+            .await
+        {
+            Ok(out) if out.success => parse_defender_exclusions_json(&out.stdout),
+            Ok(out) => Err(format!(
+                "Defender exclusions query failed (exit code {:?}): {}",
+                out.exit_code,
+                out.stderr.trim()
+            )),
+            Err(e) => Err(e),
+        };
+        if let Ok(mp) = &mp_exclusions {
+            combined_exclusions.paths.extend(mp.paths.iter().cloned());
+            combined_exclusions
+                .extensions
+                .extend(mp.extensions.iter().cloned());
+        }
+        if let Ok(Some(pol_excl)) = safe_reg
+            .query_key(
+                r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
+                RegView::Default,
+                true,
+            )
+            .await
+        {
+            let pol = policy_defender_exclusions(&pol_excl);
+            combined_exclusions.paths.extend(pol.paths);
+            combined_exclusions.extensions.extend(pol.extensions);
+        }
+        let broad_exclusions = broad_defender_exclusions(&combined_exclusions);
+        if !broad_exclusions.is_empty() {
+            vec![self.broad_defender_exclusions_issue(&broad_exclusions)]
+        } else {
+            if mp_exclusions.is_err() {
+                self.not_checked.push(DEFENDER_EXCLUSIONS_NOT_CHECKED);
+            }
+            Vec::new()
+        }
+    }
+
+    async fn scan_bcd(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            78,
+            "Checking boot configuration (BCD / msconfig)...",
+            Some("Reading {current} boot elements via WMI BcdStore"),
+        )
+        .await;
+        match self.read_bcd_state().await {
+            Ok(bcd) => bcd_hits(&bcd)
+                .iter()
+                .map(|hit| self.bcd_issue(hit))
+                .collect(),
+            Err(e) => {
+                self.not_checked.push(BCD_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    79,
+                    "Boot configuration not checked",
+                    Some(&e),
+                )
+                .await;
+                Vec::new()
+            }
+        }
+    }
+
+    async fn scan_profiles(
+        &self,
+        safe_reg: &SafeRegistry,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            82,
+            "Checking user profiles (ProfileList)...",
+            Some("Checking for temporary profiles or .bak profile keys"),
+        )
+        .await;
+        match safe_reg
+            .query_key(PROFILE_LIST_KEY, RegView::Default, true)
+            .await
+        {
+            Ok(Some(keys)) => find_temp_profile(&keys)
+                .map(|finding| self.temp_profile_issue(&finding))
+                .into_iter()
+                .collect(),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                self.not_checked.push(PROFILES_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    83,
+                    "User profiles not checked",
+                    Some(&e.to_string()),
+                )
+                .await;
+                Vec::new()
+            }
+        }
+    }
+
+    async fn scan_shell_tools(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            86,
+            "Checking shell and core tool locks (IFEO / Winlogon)...",
+            Some("Checking Image File Execution Options and Winlogon\\Shell"),
+        )
+        .await;
+        let mut issues = Vec::new();
+        let mut shell_tools_error = false;
+        for tool in IFEO_CORE_TOOLS {
+            let key = ifeo_key(tool);
+            match self.read_string_value(&key, "Debugger").await {
+                Ok(Some(val)) => {
+                    if let Some(missing) =
+                        orphaned_debugger_target(&val.data, &self.windows_root, &*self.drive_type)
+                    {
+                        issues.push(self.ifeo_issue(tool, &val.data, &missing));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    shell_tools_error = true;
+                }
+            }
+        }
+        match self.read_string_value(WINLOGON_KEY, "Shell").await {
+            Ok(Some(val)) => {
+                if !is_default_winlogon_shell(&val.data, &self.windows_root) {
+                    issues.push(self.winlogon_shell_issue(&val.data));
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                shell_tools_error = true;
+            }
+        }
+        if shell_tools_error {
+            self.not_checked.push(SHELL_TOOLS_NOT_CHECKED);
+        }
+        issues
+    }
+
+    async fn scan_tls12(
+        &self,
+        safe_reg: &SafeRegistry,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            90,
+            "Checking SCHANNEL TLS 1.2 client settings...",
+            Some("Reading SCHANNEL\\Protocols\\TLS 1.2\\Client"),
+        )
+        .await;
+        match safe_reg
+            .query_key(TLS12_CLIENT_KEY, RegView::Default, false)
+            .await
+        {
+            Ok(Some(keys)) => {
+                let state = tls12_client_state(&keys);
+                if state.is_disabled() {
+                    vec![self.tls12_disabled_issue(&state)]
+                } else {
+                    Vec::new()
+                }
+            }
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                self.not_checked.push(TLS_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    91,
+                    "TLS 1.2 settings not checked",
+                    Some(&e.to_string()),
+                )
+                .await;
+                Vec::new()
+            }
+        }
+    }
+
+    async fn scan_hosts(&self, progress_tx: &Option<Sender<ModuleProgress>>) -> Vec<Issue> {
+        send_progress(
+            progress_tx,
+            self.id(),
+            97,
+            "Checking the hosts file...",
+            Some(&format!("Reading {}...", self.hosts_path.display())),
+        )
+        .await;
+        let hosts_path = self.hosts_path.clone();
+        let hosts_read = tokio::task::spawn_blocking(move || std::fs::read(&hosts_path))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|res| res);
+        match hosts_read {
+            Ok(bytes) => {
+                let blocks = hosts_blocks(&String::from_utf8_lossy(&bytes));
+                if blocks.is_empty() {
+                    return Vec::new();
+                }
+                let hosts: Vec<String> = blocks.iter().flat_map(|b| b.hosts.clone()).collect();
+                let mut issue = Issue::new(
+                    "tweak_hosts_blocks_windows",
+                    self.id(),
+                    format!("The hosts file blocks {} Windows endpoint(s)", hosts.len()),
+                    "Tweaks & Policies",
+                    Severity::Warning,
+                    RiskScore::Medium,
+                    "Entries in the hosts file send addresses Windows needs to a dead end: updates, the Store, activation, sign-in, the 'No internet' probe or certificate revocation checks. Privacy lists add them alongside telemetry addresses, whose blocking breaks nothing and is left alone.",
+                    format!(
+                        "{}:\n{}",
+                        self.hosts_path.display(),
+                        blocks
+                            .iter()
+                            .map(|b| format!("{} {}", b.address, b.hosts.join(" ")))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
+                    "Comment out these entries after backing up the hosts file",
+                    vec![
+                        "Copy the hosts file to the WinMedic backup folder".to_string(),
+                        format!("Comment out the entries for {}", hosts.join(", ")),
+                        "ipconfig /flushdns".to_string(),
+                    ],
+                )
+                .with_benefit(RepairBenefit::WindowsParts);
+                issue.is_selected = false;
+                vec![issue]
+            }
+            Err(e) => {
+                self.not_checked.push(HOSTS_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    85,
+                    "The hosts file could not be read",
+                    Some(&e.to_string()),
+                )
+                .await;
+                Vec::new()
+            }
+        }
+    }
+}
+
+async fn query_key_or_empty(
+    safe: &SafeRegistry,
+    key: &str,
+    recursive: bool,
+) -> Result<Vec<RegKeyValues>, String> {
+    Ok(safe
+        .query_key(key, RegView::Default, recursive)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default())
 }
 
 /// Extract the uppercase drive letter (`"C:"`) from `windows_root`, defaulting
@@ -2042,6 +2585,98 @@ pub(crate) async fn suspend_bitlocker_for_bcd_change(
     }
 }
 
+/// Export the current BCD store via `bcdedit.exe /export` into `backup_dir`
+/// under `bcd_<timestamp>_<label>.bak` and return the saved backup path.
+pub(crate) async fn export_bcd_backup(
+    runner: &dyn CommandRunner,
+    backup_dir: &std::path::Path,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let (_folder, backup_path) = RegBackupManager::with_dir(backup_dir.to_path_buf())
+        .reserve_file_path(&format!("bcd_{stamp}_{label}"), "bak")
+        .map_err(|e| {
+            format!("Aborted: BCD backup folder could not be prepared ({e}). Nothing was changed.")
+        })?;
+    let backup_arg = backup_path.to_string_lossy().into_owned();
+    let export_out = runner
+        .run(
+            "bcdedit.exe",
+            &["/export", &backup_arg],
+            Duration::from_secs(15),
+        )
+        .await?;
+    if !export_out.success {
+        return Err(format!(
+            "Aborted: bcdedit /export failed (exit code {:?}): {}. Nothing was changed.",
+            export_out.exit_code,
+            [export_out.stderr.trim(), export_out.stdout.trim()]
+                .join(" ")
+                .trim()
+        ));
+    }
+    Ok(backup_path)
+}
+
+/// Run a `bcdedit.exe` mutation on `{current}` guarded by optional BitLocker
+/// PCR-11 suspension and post-mutation read-back verification.
+///
+/// Safety invariants:
+/// - When `bitlocker_action` is `Some(desc)`, suspends BitLocker for one
+///   reboot before invoking `bcdedit.exe`.
+/// - If `bcdedit.exe` itself fails (spawn error or non-zero exit), rolls back
+///   any BitLocker suspension via [`BitLockerSuspension::rollback_on_error`].
+/// - Once `bcdedit.exe` succeeds, runs `verify`. On any verification error,
+///   keeps BitLocker suspended via
+///   [`BitLockerSuspension::keep_suspended_on_verify_error`] so PCR-11
+///   mismatch never triggers BitLocker recovery on the next reboot.
+pub(crate) async fn run_bitlocker_guarded_bcd_mutation<F, Fut>(
+    runner: &dyn CommandRunner,
+    windows_root: &std::path::Path,
+    bitlocker_action: Option<&str>,
+    bcdedit_args: &[&str],
+    verify: F,
+) -> Result<BitLockerSuspension, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let bitlocker = match bitlocker_action {
+        Some(action) => suspend_bitlocker_for_bcd_change(runner, windows_root, action).await?,
+        None => BitLockerSuspension::none(),
+    };
+
+    let bcd_result: Result<(), String> = async {
+        let out = runner
+            .run("bcdedit.exe", bcdedit_args, Duration::from_secs(15))
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "bcdedit {} failed (exit code {:?}): {}",
+                bcdedit_args.join(" "),
+                out.exit_code,
+                [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = bcd_result {
+        return Err(bitlocker.rollback_on_error(runner, err).await);
+    }
+
+    // `bcdedit` already succeeded, so the BCD store may have been modified.
+    // Never re-enable BitLocker protectors on verification read-back errors
+    // or mismatches: re-arming PCR 11 after a BCD change risks triggering
+    // the 48-digit BitLocker recovery screen on the next reboot.
+    if let Err(err) = verify().await {
+        return Err(bitlocker.keep_suspended_on_verify_error(err));
+    }
+
+    Ok(bitlocker)
+}
+
 fn fix_hosts_blocking(
     hosts_path: &std::path::Path,
     backup_dir: &std::path::Path,
@@ -2129,542 +2764,31 @@ impl DiagnosticModule for TweaksModule {
     ) -> Result<Vec<Issue>, String> {
         let mut issues = Vec::new();
         self.not_checked.clear();
+        let safe_reg = self.safe_registry();
 
         // 1. Services
-        send_progress(
-            &progress_tx,
-            self.id(),
-            10,
-            "Checking core Windows services...",
-            Some("Reading the start type of every service Windows depends on (sc qc)..."),
-        )
-        .await;
-        let mut disabled = 0usize;
-        let mut total_services = CORE_SERVICES.len();
-        let mut unreadable_services = 0usize;
-        for svc in CORE_SERVICES {
-            match service::start_type(&*self.runner, svc.name).await {
-                Ok(Some(SERVICE_DISABLED)) => {
-                    disabled += 1;
-                    issues.push(self.service_issue(svc));
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    unreadable_services += 1;
-                }
-            }
-        }
-        let mut disabled_conditional = Vec::new();
-        for cond in CONDITIONAL_SERVICES {
-            match service::start_type(&*self.runner, cond.service.name).await {
-                Ok(Some(SERVICE_DISABLED)) => disabled_conditional.push(cond),
-                Ok(_) => {}
-                Err(_) => {
-                    unreadable_services += 1;
-                }
-            }
-        }
-        if !disabled_conditional.is_empty() {
-            match self.query_wireless_hardware().await {
-                Ok(hw) => {
-                    let mut hw_gap = false;
-                    for cond in disabled_conditional {
-                        match cond.hardware {
-                            HardwareRequirement::PhysicalWlan => {
-                                if !hw.wlan_ok {
-                                    hw_gap = true;
-                                } else if hw.has_wlan {
-                                    total_services += 1;
-                                    disabled += 1;
-                                    issues.push(self.service_issue(&cond.service));
-                                }
-                            }
-                            HardwareRequirement::PhysicalBluetooth => {
-                                if !hw.bt_ok {
-                                    hw_gap = true;
-                                } else if hw.has_bluetooth {
-                                    total_services += 1;
-                                    disabled += 1;
-                                    issues.push(self.service_issue(&cond.service));
-                                }
-                            }
-                        }
-                    }
-                    if hw_gap {
-                        self.not_checked.push(CONDITIONAL_SERVICES_NOT_CHECKED);
-                    }
-                }
-                Err(_) => {
-                    self.not_checked.push(CONDITIONAL_SERVICES_NOT_CHECKED);
-                }
-            }
-        }
-        if unreadable_services > 0 {
-            self.not_checked.push(CORE_SERVICES_NOT_CHECKED);
-        }
-        let services_summary = if unreadable_services > 0 {
-            format!(
-                "{} of {} core services disabled ({} could not be checked).",
-                disabled, total_services, unreadable_services
-            )
-        } else {
-            format!("{} of {} core services disabled.", disabled, total_services)
-        };
-        send_progress(
-            &progress_tx,
-            self.id(),
-            35,
-            "Core services checked",
-            Some(&services_summary),
-        )
-        .await;
+        issues.extend(self.scan_services(&progress_tx).await);
 
-        // 2. Windows system devices
-        send_progress(
-            &progress_tx,
-            self.id(),
-            40,
-            "Checking Windows system devices...",
-            Some("Device Manager's problem codes (SetupAPI, CfgMgr32)"),
-        )
-        .await;
-        match self.runner.connected_devices().await {
-            Ok(devices) => {
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    43,
-                    "Following stopped services to their devices and drivers...",
-                    Some("sc query, sc qc: services that stopped with an error and what they depend on"),
-                )
-                .await;
-                let failing = match service_chain::failing(&*self.runner, &devices).await {
-                    Ok(failing) => failing,
-                    Err(e) => {
-                        self.not_checked.push(SERVICE_CHAINS_NOT_CHECKED);
-                        send_progress(
-                            &progress_tx,
-                            self.id(),
-                            44,
-                            "Service chains not checked",
-                            Some(&e),
-                        )
-                        .await;
-                        service_chain::Failing::default()
-                    }
-                };
-                let found = self.device_findings(&devices, &failing.chains);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    45,
-                    "Windows system devices checked",
-                    Some(&format!(
-                        "{} finding(s) about devices, {} service chain(s) to a device with a problem, {} to a driver that is switched off.",
-                        found.len(),
-                        failing.chains.len(),
-                        failing.drivers_off.len()
-                    )),
-                )
-                .await;
-                issues.extend(found);
-                issues.extend(self.driver_off_findings(&failing.drivers_off));
-            }
-            Err(e) => {
-                self.not_checked.push(SYSTEM_DEVICES_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    45,
-                    "System devices not checked",
-                    Some(&e),
-                )
-                .await;
-            }
-        }
-        match self.split_threshold().await {
-            Ok(Some(kb)) => {
-                let ram = (self.ram)();
-                if keeps_services_grouped(kb, ram) {
-                    issues.push(self.split_threshold_issue(kb, ram));
-                }
-            }
-            // Not set: Windows uses its own.
-            Ok(None) => {}
-            Err(e) => {
-                self.not_checked.push(SERVICE_GROUPING_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    47,
-                    "Service grouping not checked",
-                    Some(&e),
-                )
-                .await;
-            }
-        }
+        // 2. Windows system devices & service grouping
+        issues.extend(self.scan_devices_and_grouping(&progress_tx).await);
 
-        // 3. Policies
-        send_progress(
-            &progress_tx,
-            self.id(),
-            50,
-            "Checking Windows Update and Store policies...",
-            Some("reg query HKLM\\SOFTWARE\\Policies\\Microsoft\\..."),
-        )
-        .await;
-        // Only a PC both WMI and dsregcmd call standalone is judged: on a domain
-        // or Entra ID member these policies are its administrators' to set, and
-        // a PC whose membership could not be read may be one.
-        let membership = self.part_of_domain().await;
-        let entra = if membership == Some(false) {
-            self.entra_joined().await
-        } else {
-            None
-        };
-        if membership != Some(false) || entra != Some(false) {
-            let why = if membership == Some(true) {
-                "This PC is joined to a domain, whose administrators set these policies on purpose."
-            } else if entra == Some(true) {
-                "This PC is joined to Entra ID, whose administrators set these policies on purpose."
-            } else if membership.is_none() {
-                self.not_checked.push(MEMBERSHIP_NOT_KNOWN);
-                "WMI did not say whether this PC is joined to a domain, so its policies were not judged."
-            } else {
-                self.not_checked.push(MEMBERSHIP_NOT_KNOWN);
-                "dsregcmd did not say whether this PC is joined to Entra ID, so its policies were not judged."
-            };
-            send_progress(
-                &progress_tx,
-                self.id(),
-                70,
-                "Policies left alone",
-                Some(why),
-            )
-            .await;
-        } else {
-            let outcome = self.scan_policy_hits().await;
-            for hit in outcome.hits {
-                // Defender switched off by policy is only a fault
-                // while nothing else protects the PC.
-                // Set when Windows Security did not list the
-                // antivirus products: Defender is off, and whether
-                // anything else protects the PC is not known.
-                let mut antivirus_unknown = false;
-                if hit.id == DEFENDER_OFF {
-                    match self.defender_status().await {
-                        // Neither query answered (WMI or the Security
-                        // Center service is down). That read as
-                        // "protection off, no other antivirus" and
-                        // raised "this PC is unprotected" with
-                        // Defender or another product running.
-                        Some(status) if status.realtime_failed && status.antivirus_failed => {
-                            self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
-                            send_progress(
-                                &progress_tx,
-                                self.id(),
-                                70,
-                                "Defender policy not judged",
-                                Some("A policy switches Defender off, but neither Defender nor Windows Security answered, so whether this PC is protected is not known."),
-                            )
-                            .await;
-                            continue;
-                        }
-                        Some(status)
-                            if !status.realtime_on && status.other_antivirus.is_empty() =>
-                        {
-                            antivirus_unknown = status.antivirus_failed;
-                        }
-                        Some(status) => {
-                            let why = if status.realtime_on {
-                                "its real-time protection runs anyway".to_string()
-                            } else {
-                                format!("{} protects this PC", status.other_antivirus.join(", "))
-                            };
-                            send_progress(
-                                &progress_tx,
-                                self.id(),
-                                70,
-                                "Defender policy left alone",
-                                Some(&format!("A policy switches Defender off, but {why}.")),
-                            )
-                            .await;
-                            continue;
-                        }
-                        None => {
-                            self.not_checked.push(DEFENDER_POLICY_NOT_CHECKED);
-                            send_progress(
-                                &progress_tx,
-                                self.id(),
-                                70,
-                                "Defender policy not judged",
-                                Some("A policy switches Defender off, but the Defender status check could not be run."),
-                            )
-                            .await;
-                            continue;
-                        }
-                    }
-                }
-                let evidence = hit
-                    .values
-                    .iter()
-                    .map(|(key, name)| format!("{key}\\{name}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let (severity, description) = if antivirus_unknown {
-                    (
-                        Severity::Warning,
-                        "A policy switches Microsoft Defender's protection off. Windows Security did not answer, so whether another antivirus protects this PC is not known. Debloat tools set this policy.",
-                    )
-                } else {
-                    (hit.severity, hit.description)
-                };
-                let mut steps = Vec::new();
-                if self.config.auto_backup_registry {
-                    let mut keys: Vec<&str> = hit.values.iter().map(|(key, _)| *key).collect();
-                    keys.sort_unstable();
-                    keys.dedup();
-                    for key in keys {
-                        steps.push(format!("Back up {key} to the registry backups"));
-                    }
-                }
-                if hit.id == POLICY_DISABLE_REGEDIT_ID {
-                    steps.extend(hit.values.iter().map(|(key, name)| {
-                        format!(
-                            "Delete {key}\\{name} via the Windows Registry API (bypasses reg.exe lock)"
-                        )
-                    }));
-                } else {
-                    steps.extend(
-                        hit.values
-                            .iter()
-                            .map(|(key, name)| format!("reg delete \"{key}\" /v {name} /f")),
-                    );
-                }
-                if hit.id == DEFENDER_OFF {
-                    steps.push(format!("gpupdate {}", POLICY_REFRESH_ARGS.join(" ")));
-                    steps.push("Check that Defender's real-time protection is on".to_string());
-                }
-                let recommended_fix = if self.config.auto_backup_registry {
-                    "Remove the policy values after a registry backup"
-                } else {
-                    "Remove the policy values"
-                };
-                let mut issue = Issue::new(
-                    hit.id,
-                    self.id(),
-                    hit.title,
-                    "Tweaks & Policies",
-                    severity,
-                    RiskScore::Medium,
-                    format!(
-                        "{description} If this PC belongs to an organisation, ask its IT before changing it."
-                    ),
-                    evidence,
-                    recommended_fix,
-                    steps,
-                );
-                if let Some(benefit) = policy_benefit(hit.id) {
-                    issue = issue.with_benefit(benefit);
-                }
-                issue.is_selected = false;
-                issues.push(issue);
-            }
-            if let Some(e) = outcome.error {
-                self.not_checked.push(POLICIES_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    70,
-                    "Policies not checked",
-                    Some(&e),
-                )
-                .await;
-            }
-        }
+        // 3. Policies (domain / Entra ID gated)
+        issues.extend(self.scan_policies(&progress_tx).await);
 
         // 4. Broad Microsoft Defender exclusions (advice-only warning)
-        send_progress(
-            &progress_tx,
-            self.id(),
-            74,
-            "Checking Microsoft Defender exclusions...",
-            Some("Inspecting Defender exclusions for whole-drive or executable-wide rules"),
-        )
-        .await;
-        let mut combined_exclusions = DefenderExclusions::default();
-        let mp_exclusions = match self
-            .runner
-            .query_powershell(DEFENDER_EXCLUSIONS_SCRIPT, Duration::from_secs(20))
-            .await
-        {
-            Ok(out) if out.success => parse_defender_exclusions_json(&out.stdout),
-            Ok(out) => Err(format!(
-                "Defender exclusions query failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            )),
-            Err(e) => Err(e),
-        };
-        if let Ok(mp) = &mp_exclusions {
-            combined_exclusions.paths.extend(mp.paths.iter().cloned());
-            combined_exclusions
-                .extensions
-                .extend(mp.extensions.iter().cloned());
-        }
-        let safe_reg = self.safe_registry();
-        if let Ok(Some(pol_excl)) = safe_reg
-            .query_key(
-                r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
-                RegView::Default,
-                true,
-            )
-            .await
-        {
-            let pol = policy_defender_exclusions(&pol_excl);
-            combined_exclusions.paths.extend(pol.paths);
-            combined_exclusions.extensions.extend(pol.extensions);
-        }
-        let broad_exclusions = broad_defender_exclusions(&combined_exclusions);
-        if !broad_exclusions.is_empty() {
-            issues.push(self.broad_defender_exclusions_issue(&broad_exclusions));
-        } else if mp_exclusions.is_err() {
-            self.not_checked.push(DEFENDER_EXCLUSIONS_NOT_CHECKED);
-        }
+        issues.extend(self.scan_defender_exclusions(&safe_reg, &progress_tx).await);
 
         // 5. BCD / msconfig boot traps
-        send_progress(
-            &progress_tx,
-            self.id(),
-            78,
-            "Checking boot configuration (BCD / msconfig)...",
-            Some("Reading {current} boot elements via WMI BcdStore"),
-        )
-        .await;
-        match self.read_bcd_state().await {
-            Ok(bcd) => {
-                for hit in bcd_hits(&bcd) {
-                    issues.push(self.bcd_issue(&hit));
-                }
-            }
-            Err(e) => {
-                self.not_checked.push(BCD_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    79,
-                    "Boot configuration not checked",
-                    Some(&e),
-                )
-                .await;
-            }
-        }
+        issues.extend(self.scan_bcd(&progress_tx).await);
 
         // 6. Temporary user profile (.bak bug)
-        send_progress(
-            &progress_tx,
-            self.id(),
-            82,
-            "Checking user profiles (ProfileList)...",
-            Some("Checking for temporary profiles or .bak profile keys"),
-        )
-        .await;
-        match safe_reg
-            .query_key(PROFILE_LIST_KEY, RegView::Default, true)
-            .await
-        {
-            Ok(Some(keys)) => {
-                if let Some(finding) = find_temp_profile(&keys) {
-                    issues.push(self.temp_profile_issue(&finding));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.not_checked.push(PROFILES_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    83,
-                    "User profiles not checked",
-                    Some(&e.to_string()),
-                )
-                .await;
-            }
-        }
+        issues.extend(self.scan_profiles(&safe_reg, &progress_tx).await);
 
         // 7. Orphaned IFEO debuggers & broken Winlogon\Shell
-        send_progress(
-            &progress_tx,
-            self.id(),
-            86,
-            "Checking shell and core tool locks (IFEO / Winlogon)...",
-            Some("Checking Image File Execution Options and Winlogon\\Shell"),
-        )
-        .await;
-        let mut shell_tools_error = false;
-        for tool in IFEO_CORE_TOOLS {
-            let key = ifeo_key(tool);
-            match self.read_string_value(&key, "Debugger").await {
-                Ok(Some(val)) => {
-                    if let Some(missing) =
-                        orphaned_debugger_target(&val.data, &self.windows_root, &*self.drive_type)
-                    {
-                        issues.push(self.ifeo_issue(tool, &val.data, &missing));
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    shell_tools_error = true;
-                }
-            }
-        }
-        match self.read_string_value(WINLOGON_KEY, "Shell").await {
-            Ok(Some(val)) => {
-                if !is_default_winlogon_shell(&val.data, &self.windows_root) {
-                    issues.push(self.winlogon_shell_issue(&val.data));
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                shell_tools_error = true;
-            }
-        }
-        if shell_tools_error {
-            self.not_checked.push(SHELL_TOOLS_NOT_CHECKED);
-        }
+        issues.extend(self.scan_shell_tools(&progress_tx).await);
 
         // 8. TLS 1.2 Client disabled in SCHANNEL
-        send_progress(
-            &progress_tx,
-            self.id(),
-            90,
-            "Checking SCHANNEL TLS 1.2 client settings...",
-            Some("Reading SCHANNEL\\Protocols\\TLS 1.2\\Client"),
-        )
-        .await;
-        match safe_reg
-            .query_key(TLS12_CLIENT_KEY, RegView::Default, false)
-            .await
-        {
-            Ok(Some(keys)) => {
-                let state = tls12_client_state(&keys);
-                if state.is_disabled() {
-                    issues.push(self.tls12_disabled_issue(&state));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.not_checked.push(TLS_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    91,
-                    "TLS 1.2 settings not checked",
-                    Some(&e.to_string()),
-                )
-                .await;
-            }
-        }
+        issues.extend(self.scan_tls12(&safe_reg, &progress_tx).await);
 
         // 9. Windows traps & core environment (MSI lock, System PATH, file assoc/Winlogon/AppInit, Hypervisor BCD)
         send_progress(
@@ -2739,65 +2863,7 @@ impl DiagnosticModule for TweaksModule {
         );
 
         // 11. hosts
-        send_progress(
-            &progress_tx,
-            self.id(),
-            97,
-            "Checking the hosts file...",
-            Some(&format!("Reading {}...", self.hosts_path.display())),
-        )
-        .await;
-        let hosts_path = self.hosts_path.clone();
-        let hosts_read = tokio::task::spawn_blocking(move || std::fs::read(&hosts_path))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))
-            .and_then(|res| res);
-        match hosts_read {
-            Ok(bytes) => {
-                let blocks = hosts_blocks(&String::from_utf8_lossy(&bytes));
-                if !blocks.is_empty() {
-                    let hosts: Vec<String> = blocks.iter().flat_map(|b| b.hosts.clone()).collect();
-                    let mut issue = Issue::new(
-                        "tweak_hosts_blocks_windows",
-                        self.id(),
-                        format!("The hosts file blocks {} Windows endpoint(s)", hosts.len()),
-                        "Tweaks & Policies",
-                        Severity::Warning,
-                        RiskScore::Medium,
-                        "Entries in the hosts file send addresses Windows needs to a dead end: updates, the Store, activation, sign-in, the 'No internet' probe or certificate revocation checks. Privacy lists add them alongside telemetry addresses, whose blocking breaks nothing and is left alone.",
-                        format!(
-                            "{}:\n{}",
-                            self.hosts_path.display(),
-                            blocks
-                                .iter()
-                                .map(|b| format!("{} {}", b.address, b.hosts.join(" ")))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        ),
-                        "Comment out these entries after backing up the hosts file",
-                        vec![
-                            "Copy the hosts file to the WinMedic backup folder".to_string(),
-                            format!("Comment out the entries for {}", hosts.join(", ")),
-                            "ipconfig /flushdns".to_string(),
-                        ],
-                    )
-                    .with_benefit(RepairBenefit::WindowsParts);
-                    issue.is_selected = false;
-                    issues.push(issue);
-                }
-            }
-            Err(e) => {
-                self.not_checked.push(HOSTS_NOT_CHECKED);
-                send_progress(
-                    &progress_tx,
-                    self.id(),
-                    85,
-                    "The hosts file could not be read",
-                    Some(&e.to_string()),
-                )
-                .await;
-            }
-        }
+        issues.extend(self.scan_hosts(&progress_tx).await);
 
         send_progress(&progress_tx, self.id(), 100, "Tweak check complete", None).await;
         Ok(issues)

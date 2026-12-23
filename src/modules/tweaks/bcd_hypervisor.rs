@@ -16,7 +16,6 @@
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked, dism_finished};
-use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::CommandRunner;
 use serde::Deserialize;
 use std::path::Path;
@@ -465,82 +464,29 @@ pub(crate) async fn fix(
 
     let mut backup_note = String::new();
     if config.auto_backup_registry {
-        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let (_folder, backup_path) = RegBackupManager::with_dir(backup_dir.to_path_buf())
-            .reserve_file_path(&format!("bcd_{stamp}_hypervisorlaunchtype"), "bak")
-            .map_err(|e| {
-                format!(
-                    "Aborted: BCD backup folder could not be prepared ({e}). Nothing was changed."
-                )
-            })?;
-        let backup_arg = backup_path.to_string_lossy().into_owned();
-        let export_out = runner
-            .run(
-                "bcdedit.exe",
-                &["/export", &backup_arg],
-                Duration::from_secs(15),
-            )
-            .await?;
-        if !export_out.success {
-            return Err(format!(
-                "Aborted: bcdedit /export failed (exit code {:?}): {}. Nothing was changed.",
-                export_out.exit_code,
-                [export_out.stderr.trim(), export_out.stdout.trim()]
-                    .join(" ")
-                    .trim()
-            ));
-        }
+        let backup_path =
+            super::export_bcd_backup(runner, backup_dir, "hypervisorlaunchtype").await?;
         backup_note = format!(" A BCD backup was saved to {}.", backup_path.display());
     }
 
     // `hypervisorlaunchtype` (0x250000F0) is part of the BitLocker BCD
     // validation profile (PCR 11). Suspend BitLocker for one reboot if active
     // so changing it does not trigger the 48-digit BitLocker recovery screen.
-    let bitlocker = super::suspend_bitlocker_for_bcd_change(
+    let bitlocker = super::run_bitlocker_guarded_bcd_mutation(
         runner,
         windows_root,
-        "changing 'hypervisorlaunchtype'",
+        Some("changing 'hypervisorlaunchtype'"),
+        &["/set", "{current}", "hypervisorlaunchtype", "auto"],
+        || async {
+            match read_hypervisor_launch_type(runner).await? {
+                HypervisorLaunchType::Auto => Ok(()),
+                other => Err(format!(
+                    "bcdedit accepted the change, but hypervisorlaunchtype still reads {other:?} on {{current}}."
+                )),
+            }
+        },
     )
     .await?;
-
-    let bcd_result: Result<(), String> = async {
-        let out = runner
-            .run(
-                "bcdedit.exe",
-                &["/set", "{current}", "hypervisorlaunchtype", "auto"],
-                Duration::from_secs(15),
-            )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "bcdedit /set {{current}} hypervisorlaunchtype auto failed (exit code {:?}): {}",
-                out.exit_code,
-                [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-            ));
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = bcd_result {
-        return Err(bitlocker.rollback_on_error(runner, err).await);
-    }
-
-    // `bcdedit` already succeeded, so the BCD store may have been modified.
-    // Never re-enable BitLocker protectors on verification read-back failures
-    // or `Unknown` values: re-arming PCR 11 after a BCD change risks triggering
-    // the 48-digit BitLocker recovery screen on the next reboot.
-    match read_hypervisor_launch_type(runner).await {
-        Ok(HypervisorLaunchType::Auto) => {}
-        Ok(other) => {
-            return Err(bitlocker.keep_suspended_on_verify_error(format!(
-                "bcdedit accepted the change, but hypervisorlaunchtype still reads {other:?} on {{current}}."
-            )));
-        }
-        Err(err) => {
-            return Err(bitlocker.keep_suspended_on_verify_error(err));
-        }
-    }
 
     Ok(format!(
         "Set hypervisorlaunchtype to Auto on {{current}}.{backup_note}{} Restart Windows for the change to take effect.",

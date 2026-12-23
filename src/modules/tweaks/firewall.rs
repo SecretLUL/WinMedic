@@ -585,94 +585,16 @@ fn format_profile_list(profiles: &[FirewallProfileName]) -> String {
         .join(", ")
 }
 
-fn build_disabled_profiles_issue(
-    disabled: &[FirewallProfileName],
+fn format_profile_details(
     snapshot: &FirewallSnapshot,
-    config: &ModuleConfig,
-) -> Issue {
-    let names = format_profile_list(disabled);
-    let ps_names = disabled
-        .iter()
-        .map(|p| p.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    let all_disabled = !snapshot.profiles.is_empty() && disabled.len() == snapshot.profiles.len();
-    let severity = if all_disabled {
-        Severity::Critical
-    } else {
-        Severity::Warning
-    };
-    let title = if all_disabled {
-        "Windows Defender Firewall is disabled on all profiles".to_string()
-    } else {
-        format!("Windows Defender Firewall is disabled ({names})")
-    };
-
+    mark_active: bool,
+    extra_line: Option<String>,
+) -> String {
     let mut details: Vec<String> = snapshot
         .profiles
         .iter()
         .map(|p| {
-            format!(
-                "{} profile: Enabled={}, DefaultOutboundAction={:?}",
-                p.profile.as_str(),
-                p.enabled.map_or("Unknown".to_string(), |b| b.to_string()),
-                p.default_outbound
-            )
-        })
-        .collect();
-    details.push("SecurityCenter2 FirewallProduct: no active third-party firewall".to_string());
-
-    let mut steps = Vec::new();
-    if config.auto_backup_registry {
-        for profile in disabled {
-            steps.push(format!(
-                "Back up {} to the registry backups",
-                profile.registry_key()
-            ));
-        }
-    }
-    steps.push(format!(
-        "Set-NetFirewallProfile -Name {ps_names} -Enabled True"
-    ));
-    steps.push("Read firewall profile states back and verify they are enabled".to_string());
-
-    let mut issue = Issue::new(
-        FIREWALL_PROFILES_DISABLED_ID,
-        "tweaks",
-        title,
-        "Tweaks & Policies",
-        severity,
-        RiskScore::High,
-        format!(
-            "Windows Defender Firewall is switched off for the {names} profile(s), and Windows Security reports no active third-party firewall protecting this PC. Tweak tools, malware, or leftover uninstallers often leave the firewall off. Leave unticked if you deliberately manage traffic with an external or unregistered firewall."
-        ),
-        details.join("\n"),
-        format!("Re-enable Windows Defender Firewall for {names}"),
-        steps,
-    )
-    .with_repair_phase(RepairPhase::PoliciesAndServices)
-    .with_benefit(RepairBenefit::WindowsParts);
-    issue.is_selected = false;
-    issue
-}
-
-fn build_outbound_lockout_issue(
-    locked: &[FirewallProfileName],
-    snapshot: &FirewallSnapshot,
-    config: &ModuleConfig,
-) -> Issue {
-    let names = format_profile_list(locked);
-    let ps_names = locked
-        .iter()
-        .map(|p| p.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let mut details: Vec<String> = snapshot
-        .profiles
-        .iter()
-        .map(|p| {
-            let active_tag = if snapshot.active_profiles.contains(&p.profile) {
+            let active_tag = if mark_active && snapshot.active_profiles.contains(&p.profile) {
                 " [active]"
             } else {
                 ""
@@ -685,16 +607,40 @@ fn build_outbound_lockout_issue(
             )
         })
         .collect();
-    if !snapshot.active_profiles.is_empty() {
-        details.push(format!(
-            "Active network profile(s): {}",
-            format_profile_list(&snapshot.active_profiles)
-        ));
+    if let Some(line) = extra_line {
+        details.push(line);
     }
+    details.join("\n")
+}
+
+struct FirewallIssueSpec {
+    id: &'static str,
+    title: String,
+    severity: Severity,
+    description: String,
+    recommended_fix: String,
+    mark_active: bool,
+    extra_detail: Option<String>,
+    ps_flag: &'static str,
+    verify_step: &'static str,
+    benefit: RepairBenefit,
+}
+
+fn build_firewall_issue(
+    profiles: &[FirewallProfileName],
+    snapshot: &FirewallSnapshot,
+    config: &ModuleConfig,
+    spec: FirewallIssueSpec,
+) -> Issue {
+    let ps_names = profiles
+        .iter()
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
 
     let mut steps = Vec::new();
     if config.auto_backup_registry {
-        for profile in locked {
+        for profile in profiles {
             steps.push(format!(
                 "Back up {} to the registry backups",
                 profile.registry_key()
@@ -702,30 +648,103 @@ fn build_outbound_lockout_issue(
         }
     }
     steps.push(format!(
-        "Set-NetFirewallProfile -Name {ps_names} -DefaultOutboundAction Allow"
+        "Set-NetFirewallProfile -Name {ps_names} {}",
+        spec.ps_flag
     ));
-    steps.push(
-        "Read firewall profile states back and verify DefaultOutboundAction is Allow".to_string(),
-    );
+    steps.push(spec.verify_step.to_string());
 
     let mut issue = Issue::new(
-        FIREWALL_BLOCK_OUTBOUND_ID,
+        spec.id,
         "tweaks",
-        format!("Windows Firewall blocks all outbound traffic ({names})"),
+        spec.title,
         "Tweaks & Policies",
-        Severity::Warning,
+        spec.severity,
         RiskScore::High,
-        format!(
-            "Windows Defender Firewall is set to DefaultOutboundAction = Block on the {names} profile(s). Crashed or removed VPN killswitches commonly leave this lockout behind, cutting off browsers, Windows Update, and apps. Leave unticked if you intentionally use a strict outbound-whitelist firewall or an active VPN killswitch."
-        ),
-        details.join("\n"),
-        format!("Restore DefaultOutboundAction to Allow on {names}"),
+        spec.description,
+        format_profile_details(snapshot, spec.mark_active, spec.extra_detail),
+        spec.recommended_fix,
         steps,
     )
     .with_repair_phase(RepairPhase::PoliciesAndServices)
-    .with_benefit(RepairBenefit::Internet);
+    .with_benefit(spec.benefit);
     issue.is_selected = false;
     issue
+}
+
+fn build_disabled_profiles_issue(
+    disabled: &[FirewallProfileName],
+    snapshot: &FirewallSnapshot,
+    config: &ModuleConfig,
+) -> Issue {
+    let names = format_profile_list(disabled);
+    let all_disabled = !snapshot.profiles.is_empty() && disabled.len() == snapshot.profiles.len();
+    let (severity, title) = if all_disabled {
+        (
+            Severity::Critical,
+            "Windows Defender Firewall is disabled on all profiles".to_string(),
+        )
+    } else {
+        (
+            Severity::Warning,
+            format!("Windows Defender Firewall is disabled ({names})"),
+        )
+    };
+
+    build_firewall_issue(
+        disabled,
+        snapshot,
+        config,
+        FirewallIssueSpec {
+            id: FIREWALL_PROFILES_DISABLED_ID,
+            title,
+            severity,
+            description: format!(
+                "Windows Defender Firewall is switched off for the {names} profile(s), and Windows Security reports no active third-party firewall protecting this PC. Tweak tools, malware, or leftover uninstallers often leave the firewall off. Leave unticked if you deliberately manage traffic with an external or unregistered firewall."
+            ),
+            recommended_fix: format!("Re-enable Windows Defender Firewall for {names}"),
+            mark_active: false,
+            extra_detail: Some(
+                "SecurityCenter2 FirewallProduct: no active third-party firewall".to_string(),
+            ),
+            ps_flag: "-Enabled True",
+            verify_step: "Read firewall profile states back and verify they are enabled",
+            benefit: RepairBenefit::WindowsParts,
+        },
+    )
+}
+
+fn build_outbound_lockout_issue(
+    locked: &[FirewallProfileName],
+    snapshot: &FirewallSnapshot,
+    config: &ModuleConfig,
+) -> Issue {
+    let names = format_profile_list(locked);
+    let extra_detail = (!snapshot.active_profiles.is_empty()).then(|| {
+        format!(
+            "Active network profile(s): {}",
+            format_profile_list(&snapshot.active_profiles)
+        )
+    });
+
+    build_firewall_issue(
+        locked,
+        snapshot,
+        config,
+        FirewallIssueSpec {
+            id: FIREWALL_BLOCK_OUTBOUND_ID,
+            title: format!("Windows Firewall blocks all outbound traffic ({names})"),
+            severity: Severity::Warning,
+            description: format!(
+                "Windows Defender Firewall is set to DefaultOutboundAction = Block on the {names} profile(s). Crashed or removed VPN killswitches commonly leave this lockout behind, cutting off browsers, Windows Update, and apps. Leave unticked if you intentionally use a strict outbound-whitelist firewall or an active VPN killswitch."
+            ),
+            recommended_fix: format!("Restore DefaultOutboundAction to Allow on {names}"),
+            mark_active: true,
+            extra_detail,
+            ps_flag: "-DefaultOutboundAction Allow",
+            verify_step: "Read firewall profile states back and verify DefaultOutboundAction is Allow",
+            benefit: RepairBenefit::Internet,
+        },
+    )
 }
 
 /// Scan Windows Defender Firewall profiles and outbound lockout state.
@@ -823,6 +842,90 @@ pub(crate) async fn fix(
     }
 }
 
+struct FirewallChangeSpec {
+    backup_reason_prefix: &'static str,
+    ps_flag: &'static str,
+    still_broken_suffix: &'static str,
+    success_prefix: &'static str,
+}
+
+async fn apply_firewall_profile_change(
+    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
+    config: &ModuleConfig,
+    target_profiles: &[FirewallProfileName],
+    spec: FirewallChangeSpec,
+    is_still_broken: impl Fn(&FirewallSnapshot, FirewallProfileName) -> bool,
+) -> Result<String, String> {
+    ensure_mpssvc_ready(runner, config).await?;
+
+    let backups: Vec<BackupSpec> = target_profiles
+        .iter()
+        .map(|&profile| {
+            BackupSpec::key(
+                profile.registry_key(),
+                RegView::Default,
+                format!(
+                    "{} ({} profile)",
+                    spec.backup_reason_prefix,
+                    profile.as_str()
+                ),
+            )
+        })
+        .collect();
+
+    // Profile names come exclusively from the closed `FirewallProfileName` enum.
+    let ps_names = target_profiles
+        .iter()
+        .map(|p| format!("'{}'", p.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "Set-NetFirewallProfile -Name @({ps_names}) {} -ErrorAction Stop",
+        spec.ps_flag
+    );
+    let (_, out) = reg
+        .run_with_backups(&backups, || async {
+            runner
+                .run_powershell(&script, Duration::from_secs(20))
+                .await
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.success {
+        return Err(format!(
+            "Set-NetFirewallProfile failed (exit code {:?}): {}",
+            out.exit_code,
+            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
+        ));
+    }
+
+    let after = read_firewall_snapshot(runner, reg).await?;
+    let still_broken: Vec<FirewallProfileName> = target_profiles
+        .iter()
+        .copied()
+        .filter(|&target| is_still_broken(&after, target))
+        .collect();
+    if !still_broken.is_empty() {
+        return Err(format!(
+            "Set-NetFirewallProfile ran, but {} profile(s) {}",
+            format_profile_list(&still_broken),
+            spec.still_broken_suffix
+        ));
+    }
+
+    Ok(format!(
+        "{}: {}.{}",
+        spec.success_prefix,
+        format_profile_list(target_profiles),
+        if config.auto_backup_registry {
+            " A registry backup of the modified firewall profile key(s) was taken first."
+        } else {
+            ""
+        }
+    ))
+}
+
 async fn fix_disabled_profiles(
     runner: &dyn CommandRunner,
     reg: &SafeRegistry,
@@ -851,73 +954,26 @@ async fn fix_disabled_profiles(
         );
     }
 
-    ensure_mpssvc_ready(runner, config).await?;
-
-    let backups: Vec<BackupSpec> = target_profiles
-        .iter()
-        .map(|&profile| {
-            BackupSpec::key(
-                profile.registry_key(),
-                RegView::Default,
-                format!(
-                    "Before re-enabling Windows Defender Firewall ({} profile)",
-                    profile.as_str()
-                ),
-            )
-        })
-        .collect();
-
-    // Profile names come exclusively from the closed `FirewallProfileName` enum.
-    let ps_names = target_profiles
-        .iter()
-        .map(|p| format!("'{}'", p.as_str()))
-        .collect::<Vec<_>>()
-        .join(",");
-    let script =
-        format!("Set-NetFirewallProfile -Name @({ps_names}) -Enabled True -ErrorAction Stop");
-    let (_, out) = reg
-        .run_with_backups(&backups, || async {
-            runner
-                .run_powershell(&script, Duration::from_secs(20))
-                .await
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    if !out.success {
-        return Err(format!(
-            "Set-NetFirewallProfile failed (exit code {:?}): {}",
-            out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        ));
-    }
-
-    let after = read_firewall_snapshot(runner, reg).await?;
-    let still_disabled: Vec<FirewallProfileName> = target_profiles
-        .iter()
-        .copied()
-        .filter(|target| {
+    apply_firewall_profile_change(
+        runner,
+        reg,
+        config,
+        &target_profiles,
+        FirewallChangeSpec {
+            backup_reason_prefix: "Before re-enabling Windows Defender Firewall",
+            ps_flag: "-Enabled True",
+            still_broken_suffix:
+                "are still disabled - a Group Policy or security product may enforce it.",
+            success_prefix: "Re-enabled Windows Defender Firewall for",
+        },
+        |after, target| {
             !after
                 .profiles
                 .iter()
-                .any(|p| p.profile == *target && p.enabled == Some(true))
-        })
-        .collect();
-    if !still_disabled.is_empty() {
-        return Err(format!(
-            "Set-NetFirewallProfile ran, but {} profile(s) are still disabled - a Group Policy or security product may enforce it.",
-            format_profile_list(&still_disabled)
-        ));
-    }
-
-    Ok(format!(
-        "Re-enabled Windows Defender Firewall for: {}.{}",
-        format_profile_list(&target_profiles),
-        if config.auto_backup_registry {
-            " A registry backup of the modified firewall profile key(s) was taken first."
-        } else {
-            ""
-        }
-    ))
+                .any(|p| p.profile == target && p.enabled == Some(true))
+        },
+    )
+    .await
 }
 
 async fn fix_outbound_lockout(
@@ -934,73 +990,27 @@ async fn fix_outbound_lockout(
         );
     }
 
-    ensure_mpssvc_ready(runner, config).await?;
-
-    let backups: Vec<BackupSpec> = target_profiles
-        .iter()
-        .map(|&profile| {
-            BackupSpec::key(
-                profile.registry_key(),
-                RegView::Default,
-                format!(
-                    "Before restoring Windows Defender Firewall DefaultOutboundAction to Allow ({} profile)",
-                    profile.as_str()
-                ),
-            )
-        })
-        .collect();
-
-    let ps_names = target_profiles
-        .iter()
-        .map(|p| format!("'{}'", p.as_str()))
-        .collect::<Vec<_>>()
-        .join(",");
-    let script = format!(
-        "Set-NetFirewallProfile -Name @({ps_names}) -DefaultOutboundAction Allow -ErrorAction Stop"
-    );
-    let (_, out) = reg
-        .run_with_backups(&backups, || async {
-            runner
-                .run_powershell(&script, Duration::from_secs(20))
-                .await
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    if !out.success {
-        return Err(format!(
-            "Set-NetFirewallProfile failed (exit code {:?}): {}",
-            out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        ));
-    }
-
-    let after = read_firewall_snapshot(runner, reg).await?;
-    let still_blocked: Vec<FirewallProfileName> = target_profiles
-        .iter()
-        .copied()
-        .filter(|target| {
+    apply_firewall_profile_change(
+        runner,
+        reg,
+        config,
+        &target_profiles,
+        FirewallChangeSpec {
+            backup_reason_prefix:
+                "Before restoring Windows Defender Firewall DefaultOutboundAction to Allow",
+            ps_flag: "-DefaultOutboundAction Allow",
+            still_broken_suffix:
+                "still block all outbound traffic - a Group Policy or VPN client may enforce it.",
+            success_prefix: "Restored DefaultOutboundAction to Allow for",
+        },
+        |after, target| {
             after
                 .profiles
                 .iter()
-                .any(|p| p.profile == *target && p.default_outbound == OutboundAction::Block)
-        })
-        .collect();
-    if !still_blocked.is_empty() {
-        return Err(format!(
-            "Set-NetFirewallProfile ran, but {} profile(s) still block all outbound traffic - a Group Policy or VPN client may enforce it.",
-            format_profile_list(&still_blocked)
-        ));
-    }
-
-    Ok(format!(
-        "Restored DefaultOutboundAction to Allow for: {}.{}",
-        format_profile_list(&target_profiles),
-        if config.auto_backup_registry {
-            " A registry backup of the modified firewall profile key(s) was taken first."
-        } else {
-            ""
-        }
-    ))
+                .any(|p| p.profile == target && p.default_outbound == OutboundAction::Block)
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
