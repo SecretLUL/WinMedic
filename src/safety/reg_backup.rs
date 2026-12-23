@@ -15,14 +15,13 @@
 //! genuine.
 
 use crate::modules::shell_extensions::{BLOCKED_BY_WINMEDIC, BLOCKED_KEY};
-use crate::utils::acl::{self, Part};
+use crate::utils::acl;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegValue};
 use chrono::{DateTime, Local};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use winreg::RegKey;
@@ -159,7 +158,7 @@ impl RegBackupManager {
     /// backup before WinMedic hashes it. One that someone else made is not
     /// taken over, since links of theirs may be in it and handles of theirs
     /// may still be open.
-    fn open_folder_to_write(&self) -> Result<(File, PathBuf), String> {
+    fn open_folder_to_write(&self) -> Result<(acl::PinnedDir, PathBuf), String> {
         let unusable = |why: String| {
             format!(
                 "The backup folder {} cannot be used: {why}",
@@ -168,64 +167,27 @@ impl RegBackupManager {
         };
         // When checking permissions on the real backup tree (`%ProgramData%\WinMedic\backups`),
         // create, pin, and verify the non-root parent (`%ProgramData%\WinMedic`)
-        // with `Part::Store` BEFORE creating `self.backup_dir`. Otherwise an
-        // unprivileged user who pre-created an empty regular `WinMedic` folder
-        // (permitted by `C:\ProgramData`'s `Users: AD`) could have `backups`
-        // created inside a user-owned folder or race `FSCTL_SET_REPARSE_POINT`.
-        let _parent_guard = if self.checked
+        // with `Part::Store` BEFORE creating `self.backup_dir` via the central
+        // `acl` gatekeeper. Otherwise an unprivileged user who pre-created an
+        // empty regular `WinMedic` folder (permitted by `C:\ProgramData`'s
+        // `Users: AD`) could have `backups` created inside a user-owned folder
+        // or race `FSCTL_SET_REPARSE_POINT`.
+        let pinned = if self.checked
             && let Some(parent) = self.backup_dir.parent().filter(|p| p.parent().is_some())
+            && let Some(leaf) = self.backup_dir.file_name().and_then(|n| n.to_str())
         {
-            acl::create_admin_only_dir(parent).map_err(unusable)?;
-            let (parent_handle, parent_real) = open_held(parent, true).map_err(unusable)?;
-            #[cfg(windows)]
-            if !acl::same_final_path(parent, &parent_real) {
-                return Err(unusable(format!(
-                    "its parent {} leads to {} through a link or junction",
-                    parent.display(),
-                    parent_real.display()
-                )));
-            }
-            if let Some(who) =
-                acl::who_else_can_change_file(&parent_handle, Part::Store).map_err(|e| {
-                    unusable(format!(
-                        "the permissions of {} could not be read ({e})",
-                        parent.display()
-                    ))
-                })?
-            {
-                return Err(unusable(format!(
-                    "{who} can change {}; delete that folder, then repair again",
-                    parent.display()
-                )));
-            }
-            Some(parent_handle)
+            acl::open_app_dir_at(parent, Some(leaf), acl::DirAccess::AdminOnly, true, true)
         } else {
-            None
-        };
-
-        let created = if self.checked {
-            acl::create_admin_only_dir(&self.backup_dir)
-        } else {
-            create_dir_all_no_follow(&self.backup_dir)
-        };
-        created.map_err(unusable)?;
-        let (folder, real) = open_held(&self.backup_dir, true).map_err(unusable)?;
-        #[cfg(windows)]
-        if !acl::same_final_path(&self.backup_dir, &real) {
-            return Err(unusable(format!(
-                "it leads to {} through a link or junction",
-                real.display()
-            )));
+            acl::pin_dir(
+                &self.backup_dir,
+                true,
+                acl::DirAccess::AdminOnly,
+                self.checked,
+            )
         }
-        if self.checked
-            && let Some(who) = acl::who_else_can_change_file(&folder, Part::Store)
-                .map_err(|e| unusable(format!("its permissions could not be read ({e})")))?
-        {
-            return Err(unusable(format!(
-                "{who} can change it; delete that folder, then repair again"
-            )));
-        }
-        Ok((folder, real))
+        .map_err(|e| unusable(e.to_string()))?;
+        let real = pinned.path().to_path_buf();
+        Ok((pinned, real))
     }
 
     /// Export a Windows Registry Key into a standard .reg backup file before modification
@@ -468,17 +430,7 @@ impl RegBackupManager {
     /// but Administrators and SYSTEM may be able to change it, or it could
     /// have changed before it was opened.
     fn read_written(&self, path: &Path) -> Result<Vec<u8>, String> {
-        let (file, bytes) = read_held(path)?;
-        if self.checked
-            && let Some(who) = acl::who_else_can_change_file(&file, Part::File).map_err(|e| {
-                format!(
-                    "the permissions of {} could not be read ({e})",
-                    path.display()
-                )
-            })?
-        {
-            return Err(format!("{who} can change {}", path.display()));
-        }
+        let (_file, bytes) = read_held(path, self.checked)?;
         Ok(bytes)
     }
 
@@ -619,17 +571,10 @@ impl RegBackupManager {
             .filter(|_| path.parent() == Some(self.backup_dir.as_path()))
             .ok_or_else(|| refused(format!("it is not in {}", self.backup_dir.display())))?;
         let anchor = self.anchor_of(id).map_err(refused)?;
-        let (_folder, real) = open_held(&self.backup_dir, true).map_err(refused)?;
-        #[cfg(windows)]
-        if !acl::same_final_path(&self.backup_dir, &real) {
-            return Err(refused(format!(
-                "{} leads to {} through a link or junction",
-                self.backup_dir.display(),
-                real.display()
-            )));
-        }
-        let file = real.join(id);
-        let (_held, bytes) = read_held(&file).map_err(refused)?;
+        let pinned = acl::pin_dir(&self.backup_dir, false, acl::DirAccess::AdminOnly, false)
+            .map_err(|e| refused(e.to_string()))?;
+        let file = pinned.path().join(id);
+        let (_held, bytes) = read_held(&file, false).map_err(refused)?;
         if sha256(&bytes) != anchor.sha256 {
             return Err(refused(
                 "it is not the file WinMedic wrote, its content has changed since".to_string(),
@@ -688,9 +633,9 @@ impl RegBackupManager {
         stem: &str,
         extension: &str,
     ) -> Result<(File, PathBuf), String> {
-        let (folder, real) = self.open_folder_to_write()?;
+        let (pinned, real) = self.open_folder_to_write()?;
         let name = free_name(&real, stem, extension);
-        Ok((folder, real.join(name)))
+        Ok((pinned.into_leaf_handle(), real.join(name)))
     }
 
     /// Write `bytes` into the backup folder as `name`, for a copy that
@@ -712,47 +657,6 @@ impl RegBackupManager {
             .map_err(|e| format!("{} could not be written ({e})", path.display()))?;
         Ok(self.backup_dir.join(name))
     }
-}
-
-/// Create `dir` and any missing parents without traversing a symlink or
-/// directory junction on any component.
-fn create_dir_all_no_follow(dir: &Path) -> Result<(), String> {
-    let ancestors: Vec<&Path> = dir
-        .ancestors()
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
-    for folder in ancestors.into_iter().rev() {
-        match folder.symlink_metadata() {
-            Ok(meta) => {
-                #[cfg(windows)]
-                let is_reparse = {
-                    use std::os::windows::fs::MetadataExt;
-                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                    meta.file_type().is_symlink()
-                        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                };
-                #[cfg(not(windows))]
-                let is_reparse = meta.file_type().is_symlink();
-                if is_reparse {
-                    return Err(format!("{} is a link", folder.display()));
-                }
-                if !meta.is_dir() {
-                    return Err(format!("{} is not a directory", folder.display()));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(err) = std::fs::create_dir(folder)
-                    && err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(format!("{} could not be created ({err})", folder.display()));
-                }
-            }
-            Err(e) => {
-                return Err(format!("{} could not be inspected ({e})", folder.display()));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Read one named registry value directly via UTF-16 `winreg` (`RegQueryValueExW`),
@@ -894,7 +798,9 @@ fn free_name(folder: &Path, stem: &str, extension: &str) -> String {
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
-    let mut file = File::options().write(true).create_new(true).open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut file = acl::open_file_no_follow(path, &mut opts, false)?;
     file.write_all(bytes).inspect_err(|_| {
         let _ = std::fs::remove_file(path);
     })
@@ -918,83 +824,12 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// `path`, opened so that nobody can write, rename or delete it until the
-/// handle is dropped, nor rename or remove a folder above it; and the path
-/// Windows resolves it to. A folder stays open for files to be created and
-/// deleted in it. `path` itself must not be a link: it is not followed.
-fn open_held(path: &Path, folder: bool) -> Result<(File, PathBuf), String> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let (share, flags) = if folder {
-        (
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-        )
-    } else {
-        (FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)
-    };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(share)
-        .custom_flags(flags)
-        .open(path)
+/// The file at `path`, opened locked against writes/renames/deletions
+/// (`FILE_SHARE_READ` + `FILE_FLAG_OPEN_REPARSE_POINT` + `same_final_path` via
+/// the central `acl` gatekeeper), and what it holds.
+fn read_held(path: &Path, require_admin_acl: bool) -> Result<(File, Vec<u8>), String> {
+    let mut file = acl::open_locked_read_file(path, require_admin_acl)
         .map_err(|e| format!("{} could not be opened ({e})", path.display()))?;
-    let attributes = file
-        .metadata()
-        .map_err(|e| format!("{} could not be read ({e})", path.display()))?
-        .file_attributes();
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!("{} is a link", path.display()));
-    }
-    let real = final_path(&file)
-        .map_err(|e| format!("the path of {} could not be read ({e})", path.display()))?;
-    Ok((file, real))
-}
-
-/// The path of the file or folder `file` is open on, with every link on the
-/// way resolved, without the `\\?\` in front.
-fn final_path(file: &File) -> std::io::Result<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-
-    let mut buffer = vec![0u16; 512];
-    loop {
-        // Flags 0: the normalized name, with a drive letter.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                0,
-            )
-        } as usize;
-        match len {
-            0 => return Err(std::io::Error::last_os_error()),
-            len if len < buffer.len() => {
-                buffer.truncate(len);
-                let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
-                return Ok(acl::plain(&path));
-            }
-            // Too small: `len` is the size it needs, its NUL included.
-            len => buffer.resize(len, 0),
-        }
-    }
-}
-
-/// The file at `path`, held as [`open_held`] holds it, and what it holds. It
-/// must be at `path` itself, not reached through a link.
-fn read_held(path: &Path) -> Result<(File, Vec<u8>), String> {
-    let (mut file, real) = open_held(path, false)?;
-    let same = real
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&path.to_string_lossy());
-    if !same {
-        return Err(format!("{} leads to {}", path.display(), real.display()));
-    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|e| format!("{} could not be read ({e})", path.display()))?;

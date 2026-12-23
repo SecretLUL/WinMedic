@@ -403,21 +403,74 @@ impl DirAccess {
     }
 }
 
-/// Pinned handle(s) keeping `%ProgramData%\WinMedic` (and an optional child
-/// directory such as `tmp`, `logs`, `reports`, `backups`, or `staging`) open
-/// without `FILE_SHARE_DELETE` after reparse-point and ACL verification.
+/// Pinned handle(s) keeping a verified directory (and optionally its verified
+/// parent directory) open without `FILE_SHARE_DELETE` after reparse-point,
+/// `GetFinalPathNameByHandleW` (`same_final_path`), and optional admin-ACL
+/// verification.
 #[derive(Debug)]
-pub struct PinnedAppDir {
+pub struct PinnedDir {
     _root: std::fs::File,
     _child: Option<std::fs::File>,
     path: PathBuf,
 }
 
-impl PinnedAppDir {
+impl PinnedDir {
     /// Verified canonical path of the pinned target directory.
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Open a single-component file inside this pinned directory without
+    /// following reparse points, verifying the handle is a regular file whose
+    /// final path stays inside [`Self::path`] and (when `require_admin_acl` is
+    /// `true`) that only Administrators, SYSTEM, and TrustedInstaller can
+    /// modify it (`Part::File`).
+    pub(crate) fn open_file(
+        &self,
+        name: &std::ffi::OsStr,
+        opts: &mut std::fs::OpenOptions,
+        extra_flags: u32,
+        require_admin_acl: bool,
+    ) -> std::io::Result<std::fs::File> {
+        open_verified_file_in_dir(&self.path, name, opts, extra_flags, require_admin_acl)
+    }
+
+    /// Delete a verified plain file inside this pinned directory via its
+    /// non-following handle (`SetFileInformationByHandle(FileDispositionInfo)`
+    /// on Windows).
+    pub(crate) fn remove_file(&self, name: &std::ffi::OsStr) -> std::io::Result<()> {
+        remove_verified_file_in_dir(&self.path, name)
+    }
+
+    /// Consume the pin and return the leaf directory handle (still held open
+    /// without `FILE_SHARE_DELETE`, which keeps the directory and its
+    /// ancestors pinned on Windows).
+    pub(crate) fn into_leaf_handle(self) -> std::fs::File {
+        self._child.unwrap_or(self._root)
+    }
+}
+
+/// Compatibility alias for WinMedic's pinned `%ProgramData%\WinMedic`
+/// directory handles.
+pub type PinnedAppDir = PinnedDir;
+
+/// Pin `dir` open without `FILE_SHARE_DELETE` (preventing concurrent rename or
+/// junction-swap attacks on `dir` or any ancestor), verifying via
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, handle attributes, and
+/// `GetFinalPathNameByHandleW` (`same_final_path`) that neither `dir` nor any
+/// ancestor is a symlink or junction.
+///
+/// When `create` is `true`, missing directories are created component by
+/// component while holding each parent pinned without `FILE_SHARE_DELETE`.
+/// When `require_admin_acl` is `true`, new directories receive the protected
+/// SDDL for `access` and the opened handle is audited with [`Part::Store`].
+pub(crate) fn pin_dir(
+    dir: &Path,
+    create: bool,
+    access: DirAccess,
+    require_admin_acl: bool,
+) -> std::io::Result<PinnedDir> {
+    open_app_dir_at(dir, None, access, create, require_admin_acl)
 }
 
 /// Central gatekeeper for WinMedic's `%ProgramData%\WinMedic` tree (and its
@@ -426,7 +479,9 @@ impl PinnedAppDir {
 ///
 /// - When `create` is `true` and `root` does not exist: creates `root` directly
 ///   with a protected admin-only DACL (`SYSTEM` + `Administrators` Full
-///   Control, inheritance from `C:\ProgramData` blocked).
+///   Control, inheritance from `C:\ProgramData` blocked) when
+///   `require_admin_acl` is `true`, pinning each parent without
+///   `FILE_SHARE_DELETE` before creating its child.
 /// - When `root` already exists (for both `create = true` and `create = false`):
 ///   opens it without following reparse points and without `FILE_SHARE_DELETE`,
 ///   verifies it is a real directory whose canonical final path matches `root`
@@ -450,35 +505,31 @@ pub fn open_app_dir_at(
     create: bool,
     require_admin_acl: bool,
 ) -> std::io::Result<PinnedAppDir> {
-    if let Some(name) = sub {
-        let mut comps = Path::new(name).components();
-        let valid = matches!(
-            (comps.next(), comps.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        );
-        if !valid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{name} is not a single subdirectory name"),
-            ));
-        }
+    if let Some(name) = sub
+        && !is_single_normal_name(std::ffi::OsStr::new(name))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name} is not a single subdirectory name"),
+        ));
     }
 
-    if create {
-        if require_admin_acl {
-            create_dir_with_sddl_io(root, DirAccess::AdminOnly)?;
+    let (root_handle, root_canonical) = if create {
+        let root_access = if sub.is_some() {
+            DirAccess::AdminOnly
         } else {
-            create_dir_plain_no_follow(root)?;
-        }
-    }
-
-    let (root_handle, root_canonical) = open_dir_no_follow_pinned_io(root)?;
+            access
+        };
+        create_and_pin_dir_io(root, require_admin_acl.then_some(root_access))?
+    } else {
+        open_dir_no_follow_pinned_io(root)?
+    };
     if require_admin_acl {
         verify_store_acl(&root_handle, root)?;
     }
 
     let Some(sub_name) = sub else {
-        return Ok(PinnedAppDir {
+        return Ok(PinnedDir {
             _root: root_handle,
             _child: None,
             path: root_canonical,
@@ -501,7 +552,7 @@ pub fn open_app_dir_at(
         verify_store_acl(&child_handle, &child)?;
     }
 
-    Ok(PinnedAppDir {
+    Ok(PinnedDir {
         _root: root_handle,
         _child: Some(child_handle),
         path: child_canonical,
@@ -536,6 +587,31 @@ fn verify_store_acl(handle: &std::fs::File, display_path: &Path) -> std::io::Res
     }
 }
 
+fn verify_file_acl(handle: &std::fs::File, display_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        match who_else_can_change_file(handle, Part::File) {
+            Ok(None) => Ok(()),
+            Ok(Some(who)) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{who} can change {}", display_path.display()),
+            )),
+            Err(e) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "the permissions of {} could not be read ({e})",
+                    display_path.display()
+                ),
+            )),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (handle, display_path);
+        Ok(())
+    }
+}
+
 /// Create `dir`, and the folders missing above it, owned by Administrators
 /// and changeable by Administrators and SYSTEM only. A folder that is there
 /// already is left as it is: someone else may have made it, so the caller
@@ -546,16 +622,25 @@ fn verify_store_acl(handle: &std::fs::File, display_path: &Path) -> std::io::Res
 /// `%ProgramData%\WinMedic -> C:\Windows\System32`) is rejected before any
 /// child directory is created beneath it.
 pub fn create_admin_only_dir(dir: &Path) -> Result<(), String> {
-    create_dir_with_sddl_io(dir, DirAccess::AdminOnly).map_err(|e| e.to_string())
+    create_and_pin_dir_io(dir, Some(DirAccess::AdminOnly))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
-fn create_dir_with_sddl_io(dir: &Path, leaf_access: DirAccess) -> std::io::Result<()> {
+/// Create any missing components of `dir` (pinning each parent without
+/// `FILE_SHARE_DELETE` before creating its child), and return the pinned
+/// handle and verified canonical final path of `dir`.
+fn create_and_pin_dir_io(
+    dir: &Path,
+    leaf_access: Option<DirAccess>,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
     let ancestors: Vec<&Path> = dir
         .ancestors()
         .filter(|p| !p.as_os_str().is_empty())
         .collect();
     let mut pinned: Vec<std::fs::File> = Vec::new();
     let mut last_pinned: Option<PathBuf> = None;
+    let mut final_pinned: Option<(std::fs::File, PathBuf)> = None;
 
     for folder in ancestors.into_iter().rev() {
         match folder.symlink_metadata() {
@@ -576,76 +661,59 @@ fn create_dir_with_sddl_io(dir: &Path, leaf_access: DirAccess) -> std::io::Resul
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Pin the immediate non-root parent without FILE_SHARE_DELETE
                 // before creating a child so it cannot be swapped for a
-                // junction in between checking and CreateDirectoryW.
-                if let Some(parent) = folder.parent().filter(|p| p.parent().is_some())
+                // junction in between checking and creating the directory.
+                if let Some(parent) = folder
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.parent().is_some())
                     && last_pinned.as_deref() != Some(parent)
                 {
                     let (handle, _) = open_dir_no_follow_pinned_io(parent)?;
                     pinned.push(handle);
                 }
-                let access = if folder == dir {
-                    leaf_access
+                match leaf_access {
+                    Some(access) => {
+                        let dir_access = if folder == dir {
+                            access
+                        } else {
+                            DirAccess::AdminOnly
+                        };
+                        create_single_dir_with_access(folder, dir_access)?;
+                    }
+                    None => {
+                        if let Err(err) = std::fs::create_dir(folder)
+                            && err.kind() != std::io::ErrorKind::AlreadyExists
+                        {
+                            return Err(err);
+                        }
+                    }
+                }
+                let (handle, canonical) = open_dir_no_follow_pinned_io(folder)?;
+                if folder == dir {
+                    final_pinned = Some((handle, canonical));
                 } else {
-                    DirAccess::AdminOnly
-                };
-                create_single_dir_with_access(folder, access)?;
-                let (handle, _) = open_dir_no_follow_pinned_io(folder)?;
-                pinned.push(handle);
-                last_pinned = Some(folder.to_path_buf());
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn create_dir_plain_no_follow(dir: &Path) -> std::io::Result<()> {
-    let ancestors: Vec<&Path> = dir
-        .ancestors()
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
-    let mut pinned: Vec<std::fs::File> = Vec::new();
-    let mut last_pinned: Option<PathBuf> = None;
-
-    for folder in ancestors.into_iter().rev() {
-        match folder.symlink_metadata() {
-            Ok(meta) => {
-                if is_reparse_metadata(&meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("{} is a link or junction", folder.display()),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("{} is not a directory", folder.display()),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = folder.parent().filter(|p| p.parent().is_some())
-                    && last_pinned.as_deref() != Some(parent)
-                {
-                    let (handle, _) = open_dir_no_follow_pinned_io(parent)?;
                     pinned.push(handle);
+                    last_pinned = Some(folder.to_path_buf());
                 }
-                if let Err(err) = std::fs::create_dir(folder)
-                    && err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(err);
-                }
-                let (handle, _) = open_dir_no_follow_pinned_io(folder)?;
-                pinned.push(handle);
-                last_pinned = Some(folder.to_path_buf());
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+
+    if let Some(result) = final_pinned {
+        return Ok(result);
+    }
+    open_dir_no_follow_pinned_io(dir)
 }
 
-fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_single_normal_name(name: &std::ffi::OsStr) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+pub(crate) fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -661,6 +729,236 @@ fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+pub(crate) fn is_reparse_path(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| is_reparse_metadata(&meta))
+}
+
+/// Fail closed with `PermissionDenied` if `path` or any existing ancestor is a
+/// symlink/junction or cannot be inspected. Missing components are ignored so
+/// non-existent targets still report `NotFound` when opened without `create`.
+fn ensure_ancestors_no_reparse(path: &Path) -> std::io::Result<()> {
+    for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match ancestor.symlink_metadata() {
+            Ok(meta) => {
+                if is_reparse_metadata(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is a link or junction", ancestor.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} could not be inspected ({e})", ancestor.display()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Open `canonical_dir.join(name)` without following reparse points and verify
+/// the opened handle is a plain file whose final path matches the expected
+/// path inside the pinned directory. When `require_admin_acl` is `true`, also
+/// verifies via the handle that only Administrators, SYSTEM, and
+/// TrustedInstaller can modify it (`Part::File`).
+///
+/// Caller must keep the pinned directory handle alive across this call.
+pub(crate) fn open_verified_file_in_dir(
+    canonical_dir: &Path,
+    name: &std::ffi::OsStr,
+    opts: &mut std::fs::OpenOptions,
+    extra_flags: u32,
+    require_admin_acl: bool,
+) -> std::io::Result<std::fs::File> {
+    if !is_single_normal_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a single file name", Path::new(name).display()),
+        ));
+    }
+    let path = canonical_dir.join(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
+        let file = opts.open(&path)?;
+        let meta = file.metadata()?;
+        if is_reparse_metadata(&meta) || meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or non-file", path.display()),
+            ));
+        }
+        let actual = final_path_of_file(&file)?;
+        if !same_final_path(&path, &actual) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} resolved outside pinned dir to {}",
+                    path.display(),
+                    actual.display()
+                ),
+            ));
+        }
+        if require_admin_acl {
+            verify_file_acl(&file, &path)?;
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (extra_flags, require_admin_acl);
+        if is_reparse_path(&path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", path.display()),
+            ));
+        }
+        let file = opts.open(&path)?;
+        if file.metadata()?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a directory", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// Open `path` using `opts` without following a symlink or directory junction
+/// anywhere along `path` or on its final component.
+///
+/// Pins `path`'s parent directory without `FILE_SHARE_DELETE`, verifies
+/// `GetFinalPathNameByHandleW` (`same_final_path`) on both the parent
+/// directory and the opened file handle, checks the opened handle is not a
+/// reparse point or directory, and optionally audits `Part::File` admin ACL.
+pub(crate) fn open_file_no_follow(
+    path: &Path,
+    opts: &mut std::fs::OpenOptions,
+    require_admin_acl: bool,
+) -> std::io::Result<std::fs::File> {
+    ensure_ancestors_no_reparse(path)?;
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        ));
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pinned = pin_dir(parent, false, DirAccess::AdminOnly, false)?;
+    pinned.open_file(file_name, opts, 0, require_admin_acl)
+}
+
+/// Open `path` for reading without following reparse points and locked against
+/// concurrent writes, renames, or deletions (`FILE_SHARE_READ` only on
+/// Windows), verifying `same_final_path`, handle attributes, and optional
+/// `Part::File` admin ACL.
+pub(crate) fn open_locked_read_file(
+    path: &Path,
+    require_admin_acl: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        opts.share_mode(FILE_SHARE_READ);
+    }
+    open_file_no_follow(path, &mut opts, require_admin_acl)
+}
+
+/// Mark an already-open verified file handle for deletion on close via
+/// `SetFileInformationByHandle(FileDispositionInfo)`.
+#[cfg(windows)]
+pub(crate) fn mark_handle_delete_on_close(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Delete a verified plain file inside a pinned directory by opening it
+/// without following reparse points and marking that exact open handle for
+/// deletion on close. Refuses to delete symlinks, junctions, directories, or
+/// files whose final path escapes `canonical_dir`.
+pub(crate) fn remove_verified_file_in_dir(
+    canonical_dir: &Path,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0);
+        let file = open_verified_file_in_dir(canonical_dir, name, &mut opts, 0, false)?;
+        mark_handle_delete_on_close(&file)
+    }
+    #[cfg(not(windows))]
+    {
+        if !is_single_normal_name(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a single file name", Path::new(name).display()),
+            ));
+        }
+        let path = canonical_dir.join(name);
+        let meta = path.symlink_metadata()?;
+        if is_reparse_metadata(&meta) || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or non-file", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)
+    }
+}
+
+/// Delete a verified plain file at `path` by pinning its parent directory
+/// without `FILE_SHARE_DELETE` and deleting through a non-following handle.
+pub(crate) fn remove_file_no_follow(path: &Path) -> std::io::Result<()> {
+    ensure_ancestors_no_reparse(path)?;
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        ));
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pinned = pin_dir(parent, false, DirAccess::AdminOnly, false)?;
+    pinned.remove_file(file_name)
+}
+
 /// Open an existing directory without following reparse points and without
 /// `FILE_SHARE_DELETE`, verifying it is a real directory whose canonical final
 /// path matches `dir` (with no reparse point on any ancestor).
@@ -671,6 +969,8 @@ fn open_dir_no_follow_pinned_io(dir: &Path) -> std::io::Result<(std::fs::File, P
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
+
+    ensure_ancestors_no_reparse(dir)?;
 
     let handle = std::fs::OpenOptions::new()
         .read(true)
@@ -706,6 +1006,7 @@ fn open_dir_no_follow_pinned_io(dir: &Path) -> std::io::Result<(std::fs::File, P
 
 #[cfg(not(windows))]
 fn open_dir_no_follow_pinned_io(dir: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    ensure_ancestors_no_reparse(dir)?;
     let meta = dir.symlink_metadata()?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -2166,6 +2467,175 @@ mod tests {
             is_admin_only_dir(&junction),
             "junction must fail closed in is_admin_only_dir"
         );
+        let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gatekeeper_pins_dirs_and_opens_or_removes_files_without_following_reparse_points() {
+        use std::ffi::OsStr;
+        use std::io::ErrorKind;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = crate::utils::test_tmp::TempDir::new("acl_gatekeeper_unified");
+        let parent = dir.create_dir("parent");
+        let work = parent.join("nested").join("work");
+        let victim = dir.create_dir("victim");
+        let victim_file = victim.join("keep.txt");
+        std::fs::write(&victim_file, b"untouched").unwrap();
+
+        let junction = dir.join("junc");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        // 1. pin_dir(create=true) creates missing nested dirs while pinning
+        //    parents, blocks renames of both leaf and ancestor, and allows
+        //    concurrent read-pins.
+        {
+            let pinned = pin_dir(&work, true, DirAccess::AdminOnly, false).unwrap();
+            assert!(same_final_path(&work, pinned.path()));
+            let _second_pin = pin_dir(&work, false, DirAccess::AdminOnly, false).unwrap();
+            assert!(std::fs::rename(&work, parent.join("work_swapped")).is_err());
+            assert!(std::fs::rename(&parent, dir.join("parent_swapped")).is_err());
+        }
+
+        // 2. pin_dir(create=true) refuses junction ancestors without creating
+        //    anything inside the junction target.
+        let junc_create = pin_dir(&junction.join("new_sub"), true, DirAccess::AdminOnly, false);
+        assert_eq!(junc_create.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(!victim.join("new_sub").exists());
+
+        // 3. Table-driven open_file_no_follow & open_locked_read_file cases.
+        let plain_file = work.join("data.bin");
+        std::fs::write(&plain_file, b"payload").unwrap();
+        let leaf_junction = work.join("leaf_junc");
+        let made_leaf = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&leaf_junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made_leaf.status.success());
+
+        let open_cases: [(&str, PathBuf, bool, Option<ErrorKind>); 7] = [
+            ("plain_file_ok", plain_file.clone(), false, None),
+            (
+                "missing_file_not_found",
+                work.join("absent.bin"),
+                false,
+                Some(ErrorKind::NotFound),
+            ),
+            (
+                "missing_parent_not_found",
+                work.join("no_such_dir").join("absent.bin"),
+                false,
+                Some(ErrorKind::NotFound),
+            ),
+            (
+                "existing_behind_junction_denied",
+                junction.join("keep.txt"),
+                false,
+                Some(ErrorKind::PermissionDenied),
+            ),
+            (
+                "missing_behind_junction_denied",
+                junction.join("absent.txt"),
+                false,
+                Some(ErrorKind::PermissionDenied),
+            ),
+            (
+                "leaf_junction_denied",
+                leaf_junction.clone(),
+                false,
+                Some(ErrorKind::PermissionDenied),
+            ),
+            (
+                "user_file_admin_acl_denied",
+                plain_file.clone(),
+                true,
+                Some(ErrorKind::PermissionDenied),
+            ),
+        ];
+
+        for (case, path, require_admin_acl, expected_err) in open_cases {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            let res = open_file_no_follow(&path, &mut opts, require_admin_acl);
+            assert_eq!(
+                res.as_ref().err().map(std::io::Error::kind),
+                expected_err,
+                "open_file_no_follow case={case}"
+            );
+
+            let locked_res = open_locked_read_file(&path, require_admin_acl);
+            assert_eq!(
+                locked_res.as_ref().err().map(std::io::Error::kind),
+                expected_err,
+                "open_locked_read_file case={case}"
+            );
+        }
+
+        // 4. open_locked_read_file blocks concurrent write/delete while allowing read.
+        {
+            let _held = open_locked_read_file(&plain_file, false).unwrap();
+            assert_eq!(std::fs::read(&plain_file).unwrap(), b"payload");
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&plain_file)
+                    .is_err()
+            );
+            assert!(std::fs::remove_file(&plain_file).is_err());
+        }
+
+        // 5. Table-driven PinnedDir::remove_file & remove_file_no_follow cases.
+        let pinned = pin_dir(&work, false, DirAccess::AdminOnly, false).unwrap();
+        let remove_in_dir_cases: [(&str, &OsStr, Option<ErrorKind>); 4] = [
+            ("plain_file_removed", OsStr::new("data.bin"), None),
+            (
+                "already_gone_not_found",
+                OsStr::new("data.bin"),
+                Some(ErrorKind::NotFound),
+            ),
+            (
+                "leaf_junction_denied",
+                OsStr::new("leaf_junc"),
+                Some(ErrorKind::PermissionDenied),
+            ),
+            (
+                "traversal_invalid_input",
+                OsStr::new(r"..\outside.txt"),
+                Some(ErrorKind::InvalidInput),
+            ),
+        ];
+        for (case, name, expected_err) in remove_in_dir_cases {
+            let res = pinned.remove_file(name);
+            assert_eq!(
+                res.as_ref().err().map(std::io::Error::kind),
+                expected_err,
+                "PinnedDir::remove_file case={case}"
+            );
+        }
+        drop(pinned);
+
+        assert!(!plain_file.exists());
+        assert_eq!(
+            remove_file_no_follow(&junction.join("keep.txt"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&victim_file).unwrap(), b"untouched");
+
+        let _ = std::fs::remove_dir(&leaf_junction);
         let _ = std::fs::remove_dir(&junction);
     }
 }
