@@ -259,7 +259,7 @@ async fn a_repair_run_does_not_count_the_pending_restart() {
         )
         .await;
 
-    assert_eq!(counted, (0, 0));
+    assert_eq!(counted.counts(), (0, 0));
     assert!(!issues[0].is_fixed && !issues[0].is_reboot_pending);
     while let Ok(event) = rx.try_recv() {
         assert!(

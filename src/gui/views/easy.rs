@@ -131,8 +131,8 @@ fn patience_time(app: &App, elapsed: Duration) -> Option<String> {
 
 pub fn build_state(app: &App) -> EasyState {
     let failed_checks = failed_checks(app);
-    let (health_tone, health_word) =
-        health_rating(app.scan.health_score, !failed_checks.is_empty());
+    let health_score = app.health_score();
+    let (health_tone, health_word) = health_rating(health_score, !failed_checks.is_empty());
     let mut state = EasyState {
         stage: 0,
         headline: "This PC has not been checked yet".into(),
@@ -140,7 +140,7 @@ pub fn build_state(app: &App) -> EasyState {
         subtitle:
             "Run a quick check to find common Windows, update, network, and storage problems."
                 .into(),
-        health_score: i32::from(app.scan.health_score),
+        health_score: i32::from(health_score),
         has_health: false,
         health_tone,
         health_rating: health_word.into(),
@@ -385,7 +385,7 @@ pub fn build_state(app: &App) -> EasyState {
                 for benefit in &preview.benefits {
                     lines.push(benefit.text().into());
                 }
-                if preview.health_after > app.scan.health_score {
+                if preview.health_after > health_score {
                     lines.push(
                         format!("Health goes up to about {} / 100", preview.health_after).into(),
                     );
@@ -530,7 +530,6 @@ mod tests {
     fn result_stage_projects_issues_forecast_manual_only_dry_run_and_archived() {
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(20));
-        app.scan.health_score = 65;
 
         let mut repairable = sample_issue("sys_dism_corrupt", Severity::Critical)
             .with_benefit(RepairBenefit::SystemFiles)
@@ -574,7 +573,6 @@ mod tests {
         // Archiving all findings excludes them from Easy mode open counts.
         let mut archived = App::new();
         archived.scan.duration = Some(Duration::from_secs(10));
-        archived.scan.health_score = 100;
         archived.issues = vec![sample_issue("a", Severity::Warning)];
         archived.archive_issue(0);
         let arch_state = build_state(&archived);
@@ -588,7 +586,6 @@ mod tests {
     fn failed_checks_never_look_healthy() {
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(5));
-        app.scan.health_score = 100;
         let healthy = build_state(&app);
         assert_eq!((healthy.headline_tone, healthy.health_tone), (1, 1));
 
@@ -610,12 +607,10 @@ mod tests {
     fn nothing_to_remove_and_clean_scan_do_not_report_repaired_state() {
         let mut healthy = App::new();
         healthy.scan.duration = Some(Duration::from_secs(20));
-        healthy.scan.health_score = 100;
         let healthy_state = build_state(&healthy);
 
         let mut repaired = App::new();
         repaired.scan.duration = Some(Duration::from_secs(20));
-        repaired.scan.health_score = 100;
         let mut fixed = sample_issue("storage_temp_bloat", Severity::Warning);
         fixed.is_fixed = true;
         repaired.issues.push(fixed);
@@ -630,7 +625,6 @@ mod tests {
         // NothingToRemove with settled last_repair must report healthy, not repaired (#228).
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(18));
-        app.scan.health_score = 100;
         let mut ntr = sample_issue("sys_clean_winsxs", Severity::Warning);
         ntr.record_repair(&Ok(crate::modules::Repaired::NothingToRemove(
             "kept".into(),

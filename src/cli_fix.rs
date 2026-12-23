@@ -13,15 +13,15 @@ use crate::config::AppConfig;
 use crate::engine::exit_code;
 use crate::engine::issue::{Issue, RepairPhase, RiskScore};
 use crate::engine::runner::{
-    DiagnosticEngine, ModuleFilter, RepairEvent, RepairOptions, ScanEvent,
+    DiagnosticEngine, IssueRepairDisposition, ModuleFilter, RepairEvent, RepairOptions,
+    RepairRunOutcome, ScanEvent,
 };
-use crate::modules::{DiagnosticModule, Repaired};
+use crate::modules::DiagnosticModule;
 use crate::utils::crash_report::Identity;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc::channel;
 use tokio_util::sync::CancellationToken;
 
@@ -74,9 +74,6 @@ pub struct CliFixEnv {
     /// runner scans `engine` directly so repairs always act on live state
     /// rather than a stale or tampered cached scan file.
     pub initial_issues: Option<Vec<Issue>>,
-    /// Wait for stopped services and pending dismounts after live repairs.
-    /// Always `false` in tests; `true` in production.
-    pub restart_stopped_services: bool,
     /// Privacy identity used when [`CliFixOptions::redact`] is enabled.
     pub identity: Identity,
 }
@@ -431,15 +428,9 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
     };
 
     let (fix_tx, mut fix_rx) = channel::<RepairEvent>(100);
-    let collector = tokio::spawn(async move {
-        let mut tracker = RepairRunTracker::default();
-        while let Some(evt) = fix_rx.recv().await {
-            tracker.record(evt);
-        }
-        tracker
-    });
+    let drain = tokio::spawn(async move { while fix_rx.recv().await.is_some() {} });
 
-    let _ = env
+    let outcome = env
         .engine
         .run_repairs(
             &mut selected_issues,
@@ -448,21 +439,14 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
             env.cancel.clone(),
         )
         .await;
-    let tracker = collector.await.unwrap_or_default();
+    let _ = drain.await;
 
-    if env.restart_stopped_services {
-        tokio::join!(
-            crate::utils::service::started_again(crate::utils::service::START_AGAIN_LIMIT),
-            crate::modules::system_integrity::pending_dismounts(Duration::from_secs(60)),
-        );
-    }
-
-    let mut results = build_fix_results(&selected_issues, &tracker);
+    let mut results = build_fix_results(&selected_issues, &outcome);
     let vss = VssStatus {
-        requested: tracker.vss_requested,
-        success: tracker.vss_success,
-        missing_aborted: tracker.restore_point_missing,
-        message: tracker.vss_message,
+        requested: outcome.vss.requested,
+        success: outcome.vss.success,
+        missing_aborted: outcome.vss.missing_aborted,
+        message: outcome.vss.message.clone(),
     };
 
     // 5. Optional targeted post-repair verification (`--verify`), re-scanning only
@@ -471,7 +455,7 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
     let mut verify_failed_modules = HashSet::new();
     let mut verify_cancelled = false;
 
-    if options.verify && !tracker.cancelled && !vss.missing_aborted {
+    if options.verify && !outcome.is_cancelled() && !vss.missing_aborted {
         let affected_module_ids = collect_verify_module_ids(&results);
         if !affected_module_ids.is_empty() {
             let (selected_mods, missing_mods) =
@@ -508,7 +492,7 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
     let code = compute_fix_exit_code(
         &results,
         &vss,
-        tracker.cancelled || verify_cancelled,
+        outcome.is_cancelled() || verify_cancelled,
         !verify_failed_modules.is_empty(),
     );
 
@@ -837,127 +821,42 @@ async fn scan_specific_modules(
     (issues, failed, cancelled)
 }
 
-#[derive(Default)]
-struct RepairRunTracker {
-    vss_requested: bool,
-    vss_success: Option<bool>,
-    restore_point_missing: bool,
-    vss_message: Option<String>,
-    cancelled: bool,
-    started_order: Vec<String>,
-    finished: HashMap<String, Result<Repaired, String>>,
-    cancelled_ids: HashSet<String>,
-}
-
-impl RepairRunTracker {
-    fn record(&mut self, event: RepairEvent) {
-        match event {
-            RepairEvent::VssStarted => {
-                self.vss_requested = true;
-            }
-            RepairEvent::VssCompleted { success, message } => {
-                self.vss_success = Some(success);
-                self.vss_message = Some(message);
-            }
-            RepairEvent::RestorePointMissing { message } => {
-                self.restore_point_missing = true;
-                self.vss_success = Some(false);
-                self.vss_message = Some(message);
-            }
-            RepairEvent::FixStarted { issue_id, .. } => {
-                self.started_order.push(issue_id);
-            }
-            RepairEvent::FixFinished { issue_id, result } => {
-                self.finished.insert(issue_id, result);
-            }
-            RepairEvent::FixCancelled { issue_id } => {
-                self.cancelled_ids.insert(issue_id);
-                self.cancelled = true;
-            }
-            RepairEvent::RepairsCancelled { .. } => {
-                self.cancelled = true;
-            }
-            RepairEvent::DryRunStarted { .. }
-            | RepairEvent::FixStep { .. }
-            | RepairEvent::FixOutput { .. }
-            | RepairEvent::AllRepairsCompleted { .. } => {}
-        }
-    }
-}
-
-fn build_fix_results(selected_issues: &[Issue], tracker: &RepairRunTracker) -> Vec<FixIssueResult> {
+fn build_fix_results(selected_issues: &[Issue], outcome: &RepairRunOutcome) -> Vec<FixIssueResult> {
     let by_id: HashMap<&str, &Issue> = selected_issues
         .iter()
         .map(|issue| (issue.id.as_str(), issue))
         .collect();
 
-    let mut ordered_ids: Vec<&str> = Vec::with_capacity(selected_issues.len());
-    let mut seen: HashSet<&str> = HashSet::new();
+    outcome
+        .issues
+        .iter()
+        .filter_map(|item| {
+            let issue = by_id.get(item.issue_id.as_str())?;
+            let (repair_status, message, reboot_required) = match &item.disposition {
+                IssueRepairDisposition::Fixed { message } => {
+                    (RepairStatus::Fixed, message.clone(), false)
+                }
+                IssueRepairDisposition::NothingToRemove { reason } => {
+                    (RepairStatus::NothingToRemove, reason.clone(), false)
+                }
+                IssueRepairDisposition::RebootPending { message } => {
+                    (RepairStatus::RebootPending, message.clone(), true)
+                }
+                IssueRepairDisposition::Simulated { message } => {
+                    (RepairStatus::Fixed, message.clone(), false)
+                }
+                IssueRepairDisposition::Failed { error } => {
+                    (RepairStatus::Failed, error.clone(), false)
+                }
+                IssueRepairDisposition::Cancelled { reason, .. } => {
+                    (RepairStatus::Cancelled, reason.clone(), false)
+                }
+                IssueRepairDisposition::SkippedVssMissing { reason } => {
+                    (RepairStatus::SkippedVssMissing, reason.clone(), false)
+                }
+            };
 
-    for started_id in &tracker.started_order {
-        if let Some((key, _)) = by_id.get_key_value(started_id.as_str())
-            && seen.insert(*key)
-        {
-            ordered_ids.push(*key);
-        }
-    }
-    for issue in selected_issues {
-        if seen.insert(issue.id.as_str()) {
-            ordered_ids.push(issue.id.as_str());
-        }
-    }
-
-    ordered_ids
-        .into_iter()
-        .map(|id| {
-            let issue = by_id[id];
-            let (repair_status, message, reboot_required) =
-                if let Some(result) = tracker.finished.get(id) {
-                    match result {
-                        Ok(Repaired::NothingToRemove(why)) => {
-                            (RepairStatus::NothingToRemove, why.clone(), false)
-                        }
-                        Ok(Repaired::Changed(msg)) if issue.requires_reboot => {
-                            (RepairStatus::RebootPending, msg.clone(), true)
-                        }
-                        Ok(Repaired::Changed(msg)) => (RepairStatus::Fixed, msg.clone(), false),
-                        Err(err) => (RepairStatus::Failed, err.clone(), false),
-                    }
-                } else if tracker.cancelled_ids.contains(id) {
-                    (
-                        RepairStatus::Cancelled,
-                        issue
-                            .fix_error
-                            .clone()
-                            .unwrap_or_else(|| "Repair cancelled by the user.".to_string()),
-                        false,
-                    )
-                } else if tracker.restore_point_missing {
-                    (
-                        RepairStatus::SkippedVssMissing,
-                        issue.fix_error.clone().unwrap_or_else(|| {
-                            "Repair was not started because no VSS restore point was created."
-                                .to_string()
-                        }),
-                        false,
-                    )
-                } else if tracker.cancelled {
-                    (
-                        RepairStatus::Cancelled,
-                        "Repair was not started because the run was cancelled.".to_string(),
-                        false,
-                    )
-                } else {
-                    (
-                        RepairStatus::Failed,
-                        issue.fix_error.clone().unwrap_or_else(|| {
-                            "Repair did not report a completion event.".to_string()
-                        }),
-                        false,
-                    )
-                };
-
-            FixIssueResult {
+            Some(FixIssueResult {
                 issue_id: issue.id.clone(),
                 module_id: issue.module_id.clone(),
                 title: issue.title.clone(),
@@ -967,7 +866,7 @@ fn build_fix_results(selected_issues: &[Issue], tracker: &RepairRunTracker) -> V
                 message,
                 reboot_required,
                 verified_resolved: None,
-            }
+            })
         })
         .collect()
 }
@@ -1234,7 +1133,7 @@ fn render_text_report(report: &CliFixReport) -> String {
 mod tests {
     use super::*;
     use crate::engine::issue::Severity;
-    use crate::modules::{FixProgress, ModuleProgress};
+    use crate::modules::{FixProgress, ModuleProgress, Repaired};
     use crate::safety::audit::AuditLogger;
     use crate::safety::reg_backup::RegBackupManager;
     use crate::safety::restore_point::RestorePointService;
@@ -1383,7 +1282,6 @@ mod tests {
             engine: Arc::new(DiagnosticEngine::with_modules(modules).with_restore_points(rp)),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity: Identity::default(),
         }
     }
@@ -1495,7 +1393,6 @@ mod tests {
             ),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity: Identity::default(),
         };
 
@@ -1754,7 +1651,6 @@ mod tests {
             ),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity: Identity::default(),
         };
 
@@ -2073,7 +1969,6 @@ mod tests {
             ),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity,
         };
 

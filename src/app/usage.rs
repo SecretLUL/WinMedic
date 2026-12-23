@@ -202,7 +202,7 @@ impl App {
         Report::scan(&ScanSummary {
             advanced: self.config.advanced_mode,
             seconds: self.scan.duration.map_or(0, |duration| duration.as_secs()),
-            health: self.scan.health_score,
+            health: self.health_score(),
             found: &found,
             failed_checks: &failed,
             not_checked: &not_checked,
@@ -463,7 +463,6 @@ pub(crate) mod tests {
             issue("dev_problem_other", "devices"),
             issue("dns", "network"),
         ];
-        app.scan.health_score = 70;
         app.scan.duration = Some(std::time::Duration::from_secs(74));
         if let Some(status) = app.module_statuses.first_mut() {
             status.3 = ModuleStatus::Failed(r"C:\Users\Bob could not be read".into());

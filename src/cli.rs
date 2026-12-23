@@ -15,7 +15,7 @@ use crate::engine::exit_code;
 use crate::engine::issue::Issue;
 use crate::engine::reporter::DiagnosticReporter;
 use crate::engine::runner::{
-    DiagnosticEngine, ModuleFilter, RepairEvent, RepairOptions, ScanEvent,
+    DiagnosticEngine, ModuleFilter, PostRepairCleanup, RepairEvent, RepairOptions, ScanEvent,
 };
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot, ScanSnapshotStore};
 use crate::modules;
@@ -692,7 +692,6 @@ pub struct HeadlessEnv {
     pub audit_logger: AuditLogger,
     pub engine: Arc<DiagnosticEngine>,
     pub cancel: CancellationToken,
-    pub restart_stopped_services: bool,
     /// Where the compact before/after scan snapshot is persisted. Inert in
     /// tests; wired to [`ScanSnapshotStore::real`] in [`run_headless`].
     pub snapshot_store: ScanSnapshotStore,
@@ -817,7 +816,8 @@ pub async fn run_headless(args: CliArgs) -> Result<u8, Box<dyn std::error::Error
     let engine = Arc::new(
         DiagnosticEngine::new(&config)
             .with_restore_points(RestorePointService::real())
-            .with_audit_log(audit_logger.clone()),
+            .with_audit_log(audit_logger.clone())
+            .with_post_repair_cleanup(PostRepairCleanup::real()),
     );
 
     let env = HeadlessEnv {
@@ -826,7 +826,6 @@ pub async fn run_headless(args: CliArgs) -> Result<u8, Box<dyn std::error::Error
         audit_logger,
         engine,
         cancel,
-        restart_stopped_services: true,
         snapshot_store: ScanSnapshotStore::real(),
         offline_runner: Arc::new(SystemCommandRunner::new()),
         offline_live: true,
@@ -1053,7 +1052,6 @@ async fn run_headless_impl(
             engine: env.engine.clone(),
             cancel: env.cancel.clone(),
             initial_issues: None,
-            restart_stopped_services: env.restart_stopped_services,
             identity: env.ai_prompt_context.identity.clone(),
         };
         let outcome = cli_fix::run_targeted_fix_with(&fix_opts, &fix_env).await;
@@ -1331,16 +1329,13 @@ async fn run_headless_impl(
         let engine_for_fix = active_engine.clone();
         let mut issues_for_fix = std::mem::take(&mut issues);
         let fix_handle = tokio::spawn(async move {
-            let result = engine_for_fix
+            let outcome = engine_for_fix
                 .run_repairs(&mut issues_for_fix, options, fix_tx, fix_cancel)
                 .await;
-            (issues_for_fix, result)
+            (issues_for_fix, outcome)
         });
 
         while let Some(evt) = fix_rx.recv().await {
-            if let RepairEvent::RepairsCancelled { .. } = evt {
-                repairs_cancelled = true;
-            }
             if quiet {
                 continue;
             }
@@ -1394,9 +1389,11 @@ async fn run_headless_impl(
             }
         }
 
-        let (fixed_issues, (fixed, failed)) = fix_handle.await?;
+        let (fixed_issues, outcome) = fix_handle.await?;
+        let (fixed, failed) = outcome.counts();
         issues = fixed_issues;
         failed_fixes = failed;
+        repairs_cancelled = outcome.is_cancelled();
         if !args.dry_run && fixed > 0 {
             // The pre-repair diff reflects the before-repair score and open
             // findings; clear it (matching the GUI) so post-repair reports
@@ -1411,12 +1408,6 @@ async fn run_headless_impl(
             if env.offline_live {
                 unload_all_live_hives_sync();
             }
-        }
-        if !is_offline && env.restart_stopped_services {
-            tokio::join!(
-                utils::service::started_again(utils::service::START_AGAIN_LIMIT),
-                modules::system_integrity::pending_dismounts(Duration::from_secs(60)),
-            );
         }
 
         if !quiet {
@@ -2059,7 +2050,6 @@ mod tests {
             audit_logger,
             engine,
             cancel,
-            restart_stopped_services: false,
             snapshot_store,
             offline_runner: mock,
             offline_live: false,
