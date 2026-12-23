@@ -768,10 +768,9 @@ impl CliCommand {
             })
         } else if let Some(issue_id) = args.archive {
             Some(SafetyCommand::Archive { issue_id })
-        } else if let Some(issue_id) = args.unarchive {
-            Some(SafetyCommand::Unarchive { issue_id })
         } else {
-            None
+            args.unarchive
+                .map(|issue_id| SafetyCommand::Unarchive { issue_id })
         } {
             return Ok(Self::Safety { command, output });
         }
