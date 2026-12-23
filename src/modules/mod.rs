@@ -29,6 +29,9 @@ pub mod offline;
 pub(crate) mod oom_events;
 /// A graphics card whose OpenGL driver Windows cannot find, for [`devices`].
 pub mod opengl_driver;
+/// Leaves the per-user parts out when WinMedic runs as another account than
+/// the one signed in.
+mod other_account;
 /// Explorer crashing in a program's add-on, for [`crash_analysis`].
 pub mod shell_extensions;
 /// NVMe/SSD reliability counter and BitLocker / Device Encryption checks, for [`storage`].
@@ -444,6 +447,7 @@ pub fn get_all_modules_with_runner_and_paths(
         cleaner_paths,
         crate::safety::audit::AuditLogger::inert(),
         false,
+        false,
     )
 }
 
@@ -453,6 +457,7 @@ fn all_modules(
     cleaner_paths: system_cleaner::CleanerPaths,
     history: crate::safety::audit::AuditLogger,
     live: bool,
+    other_account: bool,
 ) -> Vec<Arc<dyn DiagnosticModule>> {
     let registry: Arc<dyn crate::utils::registry::RegistryStore> = if live {
         Arc::new(crate::utils::registry::WindowsRegistryStore::live(
@@ -463,6 +468,21 @@ fn all_modules(
             runner.clone(),
         ))
     };
+    let (registry, cleaner_paths) = if other_account {
+        let registry: Arc<dyn crate::utils::registry::RegistryStore> =
+            Arc::new(other_account::WithoutHkcu(registry));
+        (registry, cleaner_paths.without_the_account())
+    } else {
+        (registry, cleaner_paths)
+    };
+    let storage_module = {
+        let m = storage::StorageModule::with_runner(cfg.clone(), runner.clone());
+        if other_account {
+            m.without_the_account()
+        } else {
+            m
+        }
+    };
     let tweaks_module = {
         let m = tweaks::TweaksModule::with_runner(cfg.clone(), runner.clone());
         if live {
@@ -471,7 +491,7 @@ fn all_modules(
             m.with_registry(registry.clone())
         }
     };
-    vec![
+    let modules: Vec<Arc<dyn DiagnosticModule>> = vec![
         Arc::new(
             system_integrity::SystemIntegrityModule::with_runner(runner.clone())
                 .restarting_services(cfg.auto_restart_services),
@@ -487,10 +507,7 @@ fn all_modules(
                 .restarting_services(cfg.auto_restart_services),
         ),
         Arc::new(event_log::EventLogModule::with_runner(runner.clone())),
-        Arc::new(storage::StorageModule::with_runner(
-            cfg.clone(),
-            runner.clone(),
-        )),
+        Arc::new(storage_module),
         Arc::new(
             registry_startup::RegistryStartupModule::with_runner(cfg.clone(), runner.clone())
                 .with_registry(registry.clone()),
@@ -538,7 +555,12 @@ fn all_modules(
             cfg.clone(),
             runner,
         )),
-    ]
+    ];
+    if other_account {
+        other_account::leaving_out_the_account(modules)
+    } else {
+        modules
+    }
 }
 
 /// Create every diagnostic module, configured from the user's settings using the default OS runner.
@@ -555,6 +577,7 @@ pub fn get_all_modules(cfg: &ModuleConfig) -> Vec<Arc<dyn DiagnosticModule>> {
         system_cleaner::CleanerPaths::from_env_remembering(),
         crate::safety::audit::AuditLogger::real(),
         true,
+        crate::utils::admin::runs_as_another_account(),
     )
 }
 
@@ -629,6 +652,37 @@ mod tests {
             closed.is_ok(),
             "console_lines forwarding task should exit once progress_tx closes"
         );
+    }
+
+    /// Running as another account, the checks are built without the account's
+    /// registry, and each one with a per-user part says so.
+    #[tokio::test]
+    async fn as_another_account_no_check_asks_for_hkcu() {
+        let build = |other_account: bool| {
+            let runner = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+            let modules = all_modules(
+                &ModuleConfig::default(),
+                runner.clone(),
+                system_cleaner::CleanerPaths::inert(),
+                crate::safety::audit::AuditLogger::inert(),
+                false,
+                other_account,
+            );
+            (runner, modules)
+        };
+        for other_account in [false, true] {
+            let (runner, modules) = build(other_account);
+            let noted = modules.iter().filter(|m| !m.not_checked().is_empty());
+            assert_eq!(noted.count(), if other_account { 6 } else { 0 });
+            for module in modules
+                .iter()
+                .filter(|m| matches!(m.id(), "registry_startup" | "shell_folders" | "tweaks"))
+            {
+                let _ = module.scan(None).await;
+            }
+            let asked = runner.executed().iter().any(|cmd| cmd.contains("HKCU"));
+            assert_eq!(asked, !other_account, "{:?}", runner.executed());
+        }
     }
 
     #[test]
