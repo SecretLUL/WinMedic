@@ -1,21 +1,24 @@
 //! Shell, core tool locks, and orphaned Image File Execution Options (IFEO)
 //! `Debugger` entries.
 //!
-//! Covers three distinct classes of damage:
-//! 1. Orphaned IFEO `Debugger` values for core Windows tools (`taskmgr.exe`,
-//!    `cmd.exe`, `regedit.exe`, `msconfig.exe`, `powershell.exe`, `explorer.exe`)
-//!    whose target executable no longer exists on a fixed drive. Legitimate
-//!    existing debuggers (such as Sysinternals Process Explorer replacing Task
-//!    Manager) are left untouched.
-//! 2. Broken `Winlogon\Shell` values not pointing to `explorer.exe`.
-//! 3. Non-domain policy locks (`DisableTaskMgr`, `DisableRegistryTools`,
-//!    `DisableCMD`, and `AppPrivacy` microphone/camera hard-deny), integrated
-//!    into the existing domain/Entra-aware policy pipeline.
+//! Pure `Winlogon\Shell` and tool/privacy policy rules live in
+//! [`crate::modules::windows_rules`]. This module retains online IFEO
+//! `Debugger` target probing and re-exports the shared rules for `tweaks`.
 
-use super::policies::{PolicyHit, is_on};
-use crate::engine::issue::Severity;
+use crate::modules::windows_rules::expand_system_root;
+pub(super) use crate::modules::windows_rules::policies::{
+    APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
+    HKLM_SYSTEM_POLICY_KEY, HKLM_WINDOWS_SYSTEM_POLICY_KEY, disable_regedit_policy_hit,
+};
+pub use crate::modules::windows_rules::policies::{
+    POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
+    POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, tool_and_privacy_policy_hits,
+};
+pub(super) use crate::modules::windows_rules::winlogon::WINLOGON_KEY;
+use crate::modules::windows_rules::winlogon::{
+    WinlogonTarget, is_default_winlogon_shell as shared_is_default_winlogon_shell,
+};
 use crate::utils::pnp::slug;
-use crate::utils::registry::{self, RegKeyValues};
 use crate::utils::system_info::on_fixed_drive;
 use std::path::{Path, PathBuf};
 
@@ -23,25 +26,7 @@ pub(super) const IFEO_BASE_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 pub const IFEO_ID_PREFIX: &str = "tweak_ifeo_";
 
-pub(super) const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 pub const WINLOGON_SHELL_ID: &str = "tweak_winlogon_shell";
-
-pub(super) const HKCU_SYSTEM_POLICY_KEY: &str =
-    r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-pub(super) const HKLM_SYSTEM_POLICY_KEY: &str =
-    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-pub(super) const HKCU_WINDOWS_SYSTEM_POLICY_KEY: &str =
-    r"HKCU\SOFTWARE\Policies\Microsoft\Windows\System";
-pub(super) const HKLM_WINDOWS_SYSTEM_POLICY_KEY: &str =
-    r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System";
-pub(super) const APP_PRIVACY_POLICY_KEY: &str =
-    r"HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy";
-
-pub const POLICY_DISABLE_TASKMGR_ID: &str = "tweak_policy_disable_taskmgr";
-pub const POLICY_DISABLE_REGEDIT_ID: &str = "tweak_policy_disable_regedit";
-pub const POLICY_DISABLE_CMD_ID: &str = "tweak_policy_disable_cmd";
-pub const POLICY_APP_PRIVACY_MIC_ID: &str = "tweak_policy_app_privacy_mic";
-pub const POLICY_APP_PRIVACY_CAMERA_ID: &str = "tweak_policy_app_privacy_camera";
 
 /// Core Windows tools whose IFEO `Debugger` hijack breaks troubleshooting or
 /// the desktop itself when the target executable is missing.
@@ -106,29 +91,6 @@ fn word_ends(command: &str) -> impl Iterator<Item = usize> + '_ {
         })
         .map(|(at, _)| at)
         .chain(std::iter::once(command.len()))
-}
-
-/// Expand leading `%SystemRoot%` or `%windir%` using `windows_root` so paths
-/// like `%SystemRoot%\System32\missing.exe` can be checked reliably without
-/// reading arbitrary user environment variables.
-fn expand_system_root(raw: &str, windows_root: &Path) -> String {
-    let trimmed = raw.trim();
-    for var in ["%SystemRoot%", "%windir%"] {
-        if trimmed
-            .get(..var.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(var))
-        {
-            let rest = &trimmed[var.len()..];
-            if rest.is_empty() || rest.starts_with(['\\', '/']) {
-                return format!(
-                    "{}{}",
-                    windows_root.to_string_lossy().trim_end_matches(['\\', '/']),
-                    rest
-                );
-            }
-        }
-    }
-    trimmed.to_string()
 }
 
 /// Primary target path and every candidate executable path Windows could invoke
@@ -233,13 +195,7 @@ pub fn orphaned_debugger_target(
 
 /// Whether `shell_value` is Windows' standard `explorer.exe` desktop shell.
 pub fn is_default_winlogon_shell(shell_value: &str, windows_root: &Path) -> bool {
-    let trimmed = shell_value.trim().trim_matches('"').trim();
-    if trimmed.eq_ignore_ascii_case("explorer.exe") || trimmed.eq_ignore_ascii_case("explorer") {
-        return true;
-    }
-    let expanded = expand_system_root(trimmed, windows_root);
-    let expected = windows_root.join("explorer.exe");
-    expanded.eq_ignore_ascii_case(&expected.to_string_lossy())
+    shared_is_default_winlogon_shell(shell_value, WinlogonTarget::Online { windows_root })
 }
 
 /// Classify a non-default `Winlogon\Shell` value: returns `true` when it is
@@ -255,119 +211,6 @@ pub fn is_winlogon_shell_missing_target(
         return true;
     }
     orphaned_debugger_target(trimmed, windows_root, drive_type).is_some()
-}
-
-fn is_nonzero_dword(keys: &[RegKeyValues], key: &str, name: &str) -> bool {
-    registry::find(keys, key, name)
-        .and_then(|v| v.number())
-        .is_some_and(|n| n != 0)
-}
-
-fn is_dword_eq(keys: &[RegKeyValues], key: &str, name: &str, expected: u64) -> bool {
-    registry::find(keys, key, name).and_then(|v| v.number()) == Some(expected)
-}
-
-pub(super) fn disable_regedit_policy_hit(keys: &[&'static str]) -> Option<PolicyHit> {
-    if keys.is_empty() {
-        return None;
-    }
-    Some(PolicyHit {
-        id: POLICY_DISABLE_REGEDIT_ID,
-        title: "Registry Editor is disabled by policy",
-        severity: Severity::Warning,
-        description: "A registry policy (DisableRegistryTools) blocks regedit and registry editing tools. Malware and lockdown tools commonly set this on standalone PCs.",
-        values: keys.iter().map(|&k| (k, "DisableRegistryTools")).collect(),
-    })
-}
-
-/// Non-domain policy locks restricting core tools (`DisableTaskMgr`,
-/// `DisableRegistryTools`, `DisableCMD`) and `AppPrivacy` microphone/camera
-/// hard-deny (`== 2`).
-pub fn tool_and_privacy_policy_hits(
-    hkcu_sys: &[RegKeyValues],
-    hklm_sys: &[RegKeyValues],
-    hkcu_win_sys: &[RegKeyValues],
-    hklm_win_sys: &[RegKeyValues],
-    app_privacy: &[RegKeyValues],
-) -> Vec<PolicyHit> {
-    let mut hits = Vec::new();
-
-    let mut taskmgr_vals = Vec::new();
-    if is_on(hkcu_sys, HKCU_SYSTEM_POLICY_KEY, "DisableTaskMgr") {
-        taskmgr_vals.push((HKCU_SYSTEM_POLICY_KEY, "DisableTaskMgr"));
-    }
-    if is_on(hklm_sys, HKLM_SYSTEM_POLICY_KEY, "DisableTaskMgr") {
-        taskmgr_vals.push((HKLM_SYSTEM_POLICY_KEY, "DisableTaskMgr"));
-    }
-    if !taskmgr_vals.is_empty() {
-        hits.push(PolicyHit {
-            id: POLICY_DISABLE_TASKMGR_ID,
-            title: "Task Manager is disabled by policy",
-            severity: Severity::Warning,
-            description: "A registry policy (DisableTaskMgr) blocks Task Manager from opening. Malware and aggressive lockdown scripts commonly set this on standalone PCs.",
-            values: taskmgr_vals,
-        });
-    }
-
-    let mut regedit_keys = Vec::new();
-    if is_nonzero_dword(hkcu_sys, HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools") {
-        regedit_keys.push(HKCU_SYSTEM_POLICY_KEY);
-    }
-    if is_nonzero_dword(hklm_sys, HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools") {
-        regedit_keys.push(HKLM_SYSTEM_POLICY_KEY);
-    }
-    if let Some(hit) = disable_regedit_policy_hit(&regedit_keys) {
-        hits.push(hit);
-    }
-
-    let mut cmd_vals = Vec::new();
-    if is_nonzero_dword(hkcu_win_sys, HKCU_WINDOWS_SYSTEM_POLICY_KEY, "DisableCMD") {
-        cmd_vals.push((HKCU_WINDOWS_SYSTEM_POLICY_KEY, "DisableCMD"));
-    }
-    if is_nonzero_dword(hklm_win_sys, HKLM_WINDOWS_SYSTEM_POLICY_KEY, "DisableCMD") {
-        cmd_vals.push((HKLM_WINDOWS_SYSTEM_POLICY_KEY, "DisableCMD"));
-    }
-    if !cmd_vals.is_empty() {
-        hits.push(PolicyHit {
-            id: POLICY_DISABLE_CMD_ID,
-            title: "Command Prompt is disabled by policy",
-            severity: Severity::Warning,
-            description: "A registry policy (DisableCMD) blocks Command Prompt (and optionally batch scripts) from running. Lockdown tools or malware set this on standalone PCs.",
-            values: cmd_vals,
-        });
-    }
-
-    if is_dword_eq(
-        app_privacy,
-        APP_PRIVACY_POLICY_KEY,
-        "LetAppsAccessMicrophone",
-        2,
-    ) {
-        hits.push(PolicyHit {
-            id: POLICY_APP_PRIVACY_MIC_ID,
-            title: "Microphone access is force-denied for apps by policy",
-            severity: Severity::Warning,
-            description: "An AppPrivacy policy (LetAppsAccessMicrophone = 2) blocks all apps from using the microphone, greying out the toggle in Windows Settings. Privacy/debloat tools commonly set this.",
-            values: vec![(APP_PRIVACY_POLICY_KEY, "LetAppsAccessMicrophone")],
-        });
-    }
-
-    if is_dword_eq(
-        app_privacy,
-        APP_PRIVACY_POLICY_KEY,
-        "LetAppsAccessCamera",
-        2,
-    ) {
-        hits.push(PolicyHit {
-            id: POLICY_APP_PRIVACY_CAMERA_ID,
-            title: "Camera access is force-denied for apps by policy",
-            severity: Severity::Warning,
-            description: "An AppPrivacy policy (LetAppsAccessCamera = 2) blocks all apps from using the camera, greying out the toggle in Windows Settings. Privacy/debloat tools commonly set this.",
-            values: vec![(APP_PRIVACY_POLICY_KEY, "LetAppsAccessCamera")],
-        });
-    }
-
-    hits
 }
 
 #[cfg(test)]
@@ -435,8 +278,6 @@ mod tests {
         let _prefix_dir = dir.create_dir("Program Files");
         let fixed = |_: char| DRIVE_FIXED;
 
-        // `%VAR%` appears AFTER a space so `candidates.first()` (`...\Program`)
-        // does not contain `%` — fail-safe must still inspect the full path.
         let unquoted_mid_var = format!(
             r"{}\Program Files\%CUSTOM_APP%\debugger.exe",
             dir.path().display()
@@ -465,8 +306,6 @@ mod tests {
             &fixed
         ));
 
-        // Known `%SystemRoot%` prefix is expanded, while a later unknown `%VAR%`
-        // still triggers the fail-safe.
         assert_eq!(
             orphaned_debugger_target(
                 r"%SystemRoot%\System32\%CUSTOM%\missing.exe",
@@ -480,8 +319,6 @@ mod tests {
             None
         );
 
-        // Quoted path with `%VAR%` inside quotes fails safe, whereas `%1` outside
-        // quotes is an argument and still detects the missing executable.
         let quoted_var = format!(
             r#""{}\Program Files\%CUSTOM%\debugger.exe" /t"#,
             dir.path().display()
@@ -498,7 +335,6 @@ mod tests {
             Some(missing_quoted_target)
         );
 
-        // Known `%SystemRoot%` without any remaining `%VAR%` still detects missing targets.
         let expected_sysroot_target = win_root.join(r"System32\missing_debugger.exe");
         assert_eq!(
             orphaned_debugger_target(

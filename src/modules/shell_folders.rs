@@ -29,11 +29,12 @@ use crate::modules::{
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
-use crate::utils::registry::{self, RegValue};
+use crate::utils::registry::{
+    BackupSpec, RegData, RegValue, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+};
 use crate::utils::system_info::{DriveTypeSource, on_fixed_drive, real_drive_type};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 
 /// Registry key holding per-user expandable shell folder paths.
@@ -525,7 +526,7 @@ pub fn dead_shell_folder_issue(
 /// local fixed-drive paths and offering opt-in restore-to-default repair.
 pub struct ShellFoldersModule {
     config: ModuleConfig,
-    runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     drive_type: DriveTypeSource,
     env_lookup: EnvLookup,
     path_probe: PathProbe,
@@ -535,19 +536,33 @@ pub struct ShellFoldersModule {
 
 impl ShellFoldersModule {
     pub fn new(config: ModuleConfig) -> Self {
-        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_registry(registry)
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             config,
-            runner,
+            registry: Arc::new(WindowsRegistryStore::via_runner(runner)),
             drive_type: real_drive_type(),
             env_lookup: real_env_lookup(),
             path_probe: real_path_probe(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             not_checked: Default::default(),
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.config.auto_backup_registry)
     }
 
     /// For tests: override drive classification (`GetDriveTypeW`).
@@ -574,34 +589,13 @@ impl ShellFoldersModule {
         self
     }
 
-    /// Read all string values under [`USER_SHELL_FOLDERS_KEY`].
-    ///
-    /// Uses native Unicode registry access on the real runner (preserving
-    /// non-ASCII user profile names) and falls back to `reg query` when a mock
-    /// runner does not supply `registry_string_values`.
+    /// Read all string values under [`USER_SHELL_FOLDERS_KEY`] through
+    /// [`SafeRegistry`].
     async fn read_shell_folder_values(&self) -> Result<Vec<RegValue>, String> {
-        if let Some(values) = self.runner.registry_string_values(USER_SHELL_FOLDERS_KEY) {
-            return values;
-        }
-        let keys = registry::query(&*self.runner, USER_SHELL_FOLDERS_KEY, false)
-            .await?
-            .unwrap_or_default();
-        Ok(keys.into_iter().flat_map(|k| k.values).collect())
-    }
-
-    async fn backup_before_change(&self, description: &str) -> Result<(), String> {
-        if !self.config.auto_backup_registry {
-            return Ok(());
-        }
-        RegBackupManager::with_dir(self.backup_dir.clone())
-            .export_key_with(&*self.runner, USER_SHELL_FOLDERS_KEY, description)
+        self.safe_registry()
+            .read_string_values(USER_SHELL_FOLDERS_KEY, RegView::Default)
             .await
-            .map(|_| ())
-            .map_err(|e| {
-                format!(
-                    "Aborted: the registry backup of '{USER_SHELL_FOLDERS_KEY}' failed ({e}). Nothing was changed."
-                )
-            })
+            .map_err(|e| e.to_string())
     }
 
     /// Restore a single monitored shell folder to its canonical
@@ -688,11 +682,6 @@ impl ShellFoldersModule {
                 "Backing up HKCU User Shell Folders key...",
             )
             .await;
-            self.backup_before_change(&format!(
-                "Before restoring User Shell Folder '{}' ({}) to default",
-                spec.display_name, spec.value_name
-            ))
-            .await?;
         }
 
         send_fix_step(
@@ -704,64 +693,37 @@ impl ShellFoldersModule {
             ),
         )
         .await;
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    USER_SHELL_FOLDERS_KEY,
-                    "/v",
-                    spec.value_name,
-                    "/t",
-                    "REG_EXPAND_SZ",
-                    "/d",
-                    default_raw,
-                    "/f",
-                ],
-                Duration::from_secs(10),
-            )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not update {USER_SHELL_FOLDERS_KEY}\\{} (exit code {:?}): {}",
-                spec.value_name,
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
 
-        // Read-back verification: confirm both value data and REG_EXPAND_SZ type.
-        let after =
-            registry::query_value(&*self.runner, USER_SHELL_FOLDERS_KEY, spec.value_name).await?;
-        match after {
-            Some(v)
-                if v.kind.eq_ignore_ascii_case("REG_EXPAND_SZ")
-                    && normalize_path_str(&v.data) == normalize_path_str(default_raw) =>
-            {
-                Ok(Repaired::Changed(format!(
-                    "Restored '{}' ({}) from '{}' to '{}' (REG_EXPAND_SZ verified). Sign out and back in or restart Windows so File Explorer applies the change.{}",
-                    spec.display_name,
-                    spec.value_name,
-                    dead.raw_value,
-                    default_raw,
-                    if self.config.auto_backup_registry {
-                        " The previous User Shell Folders key was saved to the registry backups."
-                    } else {
-                        ""
-                    }
-                )))
-            }
-            other => Err(format!(
-                "Verification failed: {USER_SHELL_FOLDERS_KEY}\\{} reads back as {} instead of '{}' (REG_EXPAND_SZ).",
+        self.safe_registry()
+            .set_value_verified(
+                USER_SHELL_FOLDERS_KEY,
                 spec.value_name,
-                other.map_or_else(
-                    || "missing".to_string(),
-                    |v| format!("'{}' ({})", v.data, v.kind)
-                ),
-                default_raw
-            )),
-        }
+                &RegData::ExpandSz(default_raw.to_string()),
+                RegView::Default,
+                Some(BackupSpec::key(
+                    USER_SHELL_FOLDERS_KEY,
+                    RegView::Default,
+                    format!(
+                        "Before restoring User Shell Folder '{}' ({}) to default",
+                        spec.display_name, spec.value_name
+                    ),
+                )),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(Repaired::Changed(format!(
+            "Restored '{}' ({}) from '{}' to '{}' (REG_EXPAND_SZ verified). Sign out and back in or restart Windows so File Explorer applies the change.{}",
+            spec.display_name,
+            spec.value_name,
+            dead.raw_value,
+            default_raw,
+            if self.config.auto_backup_registry {
+                " The previous User Shell Folders key was saved to the registry backups."
+            } else {
+                ""
+            }
+        )))
     }
 }
 

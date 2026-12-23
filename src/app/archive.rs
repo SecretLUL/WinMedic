@@ -9,7 +9,6 @@
 use super::state::App;
 use crate::config::ArchivedFinding;
 use crate::engine::issue::Issue;
-use crate::engine::runner::DiagnosticEngine;
 use crate::modules::ModuleStatus;
 
 /// Sort `issues` into the ones shown and the ones archived, each in the order
@@ -84,12 +83,11 @@ impl App {
     /// the archive could not be saved.
     fn archive_changed(&mut self) -> String {
         self.clear_ai_copied_feedback();
-        self.scan.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
         self.recount_module_statuses();
         self.clamp_filtered_selection();
         self.save_scan_state();
-        if self.system_actions.persist_config
-            && let Err(e) = self.config.save()
+        if self.host.persistence_enabled()
+            && let Err(e) = self.host.save_config(&self.config)
         {
             return format!(" The archive could not be saved: {e}");
         }
@@ -117,7 +115,7 @@ mod tests {
     use crate::app::ScanState;
     use crate::config::{AppConfig, ConfigStatus};
     use crate::engine::issue::{RiskScore, Severity};
-    use crate::engine::runner::ScanEvent;
+    use crate::engine::runner::{DiagnosticEngine, ScanEvent};
     use crate::utils::test_tmp::TempDir;
 
     fn finding(id: &str, severity: Severity) -> Issue {
@@ -157,7 +155,6 @@ mod tests {
             finding("crit", Severity::Critical),
             finding("warn", Severity::Warning),
         ];
-        app.scan.health_score = health(&app.issues);
         app.scan.last_timestamp = Some("2026-10-09 18:30:00".to_string());
         app
     }
@@ -172,7 +169,7 @@ mod tests {
 
         // Archiving removes from active list, records ISO date, and recalculates health.
         let mut app = scanned();
-        let before = app.scan.health_score;
+        let before = app.health_score();
         app.archive_issue(0);
         assert_eq!(ids(&app.issues), ["warn"]);
         assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
@@ -185,13 +182,13 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(app.scan.health_score > before && app.scan.health_score == health(&app.issues));
+        assert!(app.health_score() > before && app.health_score() == health(&app.issues));
 
         // Showing an archived finding again restores it immediately with original health.
         app.show_archived_again("crit");
         assert!(app.config.archived_findings.is_empty() && app.scan.archived_issues.is_empty());
         assert_eq!(ids(&app.issues), ["warn", "crit"]);
-        assert_eq!(app.scan.health_score, before);
+        assert_eq!(app.health_score(), before);
 
         // Unarchiving an ID absent from the last scan clears config entry without adding an issue.
         app.config.archived_findings.push(entry("elsewhere"));
@@ -243,7 +240,7 @@ mod tests {
         assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
         let network = app.module_statuses.iter().find(|m| m.0 == "network");
         assert_eq!(network.map(|m| &m.3), Some(&ModuleStatus::Warning(1)));
-        assert_eq!(app.scan.health_score, health(&app.issues));
+        assert_eq!(app.health_score(), health(&app.issues));
 
         // Starting a new scan clears both active and archived findings.
         app.engine = std::sync::Arc::new(DiagnosticEngine::with_modules(Vec::new()));
@@ -266,10 +263,15 @@ mod tests {
         .with_archived(vec![finding("old", Severity::Warning)]);
         let mut config = AppConfig::default();
         config.archived_findings.push(entry("crit"));
-        let app = App::build(config, ConfigStatus::Loaded, Some(saved), false);
+        let app = App::build(
+            config,
+            ConfigStatus::Loaded,
+            Some(saved),
+            std::sync::Arc::new(crate::app::InertDesktopHost),
+        );
         assert_eq!(ids(&app.issues), ["warn", "old"]);
         assert_eq!(ids(&app.scan.archived_issues), ["crit"]);
-        assert_eq!(app.scan.health_score, health(&app.issues));
+        assert_eq!(app.health_score(), health(&app.issues));
 
         // Saved scan excludes archived findings from health_score and preserves them across reload.
         let mut app = scanned();
@@ -286,7 +288,12 @@ mod tests {
         let path = dir.join("scan.json");
         state.save_to(&path).unwrap();
         let loaded = ScanState::load_from(&path);
-        let mut reopened = App::build(app.config.clone(), ConfigStatus::Loaded, loaded, false);
+        let mut reopened = App::build(
+            app.config.clone(),
+            ConfigStatus::Loaded,
+            loaded,
+            std::sync::Arc::new(crate::app::InertDesktopHost),
+        );
         assert_eq!(ids(&reopened.issues), ["warn"]);
         assert_eq!(ids(&reopened.scan.archived_issues), ["crit"]);
         reopened.show_archived_again("crit");

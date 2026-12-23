@@ -9,24 +9,27 @@
 //! so targeted repairs and `--verify` module re-scans never overwrite the
 //! full-scan baseline.
 
+use crate::cli::output::{CliOutcome, OutputOptions, redact_str, redact_via_json};
+pub use crate::cli::{
+    IssueIdError as FixIdError, MAX_ISSUE_ID_LEN as MAX_FIX_ID_LEN,
+    parse_issue_id_list as parse_fix_ids,
+};
+use crate::cli::{TargetedFixCommand, TargetedFixMode};
 use crate::config::AppConfig;
 use crate::engine::exit_code;
 use crate::engine::issue::{Issue, RepairPhase, RiskScore};
 use crate::engine::runner::{
-    DiagnosticEngine, ModuleFilter, RepairEvent, RepairOptions, ScanEvent,
+    DiagnosticEngine, IssueRepairDisposition, ModuleFilter, RepairEvent, RepairOptions,
+    RepairRunOutcome, ScanEvent,
 };
-use crate::modules::{DiagnosticModule, Repaired};
+use crate::modules::DiagnosticModule;
 use crate::utils::crash_report::Identity;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc::channel;
 use tokio_util::sync::CancellationToken;
-
-/// Maximum accepted length for a single issue ID passed to `--fix`.
-pub const MAX_FIX_ID_LEN: usize = 128;
 
 /// Windows registry hive prefixes recognized when previewing referenced keys.
 const REGISTRY_HIVE_PREFIXES: &[&str] = &[
@@ -61,10 +64,42 @@ pub struct CliFixOptions {
     pub redact: bool,
 }
 
+impl CliFixOptions {
+    /// Extract shared CLI formatting/redaction options.
+    pub fn output_options(&self) -> OutputOptions {
+        OutputOptions {
+            json: self.json,
+            redact: self.redact,
+        }
+    }
+}
+
+impl From<TargetedFixCommand> for CliFixOptions {
+    fn from(cmd: TargetedFixCommand) -> Self {
+        let (dry_run, no_vss, allow_high_risk, verify) = match cmd.mode {
+            TargetedFixMode::DryRun => (true, false, false, false),
+            TargetedFixMode::Live {
+                no_vss,
+                allow_high_risk,
+                verify,
+            } => (false, no_vss, allow_high_risk, verify),
+        };
+        Self {
+            raw_fix_ids: cmd.raw_fix_ids,
+            dry_run,
+            no_vss,
+            allow_high_risk,
+            verify,
+            json: cmd.output.json,
+            redact: cmd.output.redact,
+        }
+    }
+}
+
 /// External dependencies injected into [`run_targeted_fix_with`].
 ///
 /// The caller owns wiring production seams (e.g. `RestorePointService::real()`
-/// and `AuditLogger::real()` inside `src/cli.rs`) versus inert/mock seams in
+/// and `AuditLogger::real()` inside `src/cli/mod.rs`) versus inert/mock seams in
 /// tests.
 pub struct CliFixEnv {
     pub config: AppConfig,
@@ -74,38 +109,9 @@ pub struct CliFixEnv {
     /// runner scans `engine` directly so repairs always act on live state
     /// rather than a stale or tampered cached scan file.
     pub initial_issues: Option<Vec<Issue>>,
-    /// Wait for stopped services and pending dismounts after live repairs.
-    /// Always `false` in tests; `true` in production.
-    pub restart_stopped_services: bool,
     /// Privacy identity used when [`CliFixOptions::redact`] is enabled.
     pub identity: Identity,
 }
-
-/// Validation failure returned by [`parse_fix_ids`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum FixIdError {
-    /// No issue IDs were provided after trimming whitespace.
-    Empty,
-    /// A comma-separated argument contained an empty segment (e.g. `a,,b` or `a,`).
-    EmptySegment { raw: String },
-    /// An ID exceeded [`MAX_FIX_ID_LEN`] or contained disallowed characters/patterns.
-    Invalid { id: String, reason: String },
-}
-
-impl std::fmt::Display for FixIdError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => write!(f, "--fix requires at least one issue ID."),
-            Self::EmptySegment { raw } => {
-                write!(f, "--fix contains an empty issue ID segment in '{raw}'.")
-            }
-            Self::Invalid { id, reason } => write!(f, "Invalid issue ID '{id}': {reason}."),
-        }
-    }
-}
-
-impl std::error::Error for FixIdError {}
 
 /// High-level execution mode recorded in [`CliFixReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,91 +224,8 @@ pub struct CliFixReport {
     pub exit_code: u8,
 }
 
-/// Return value from [`run_targeted_fix_with`], pairing exit code with both
-/// structured data and pre-rendered JSON/text output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CliFixOutcome {
-    /// Process exit code (`crate::engine::exit_code::*`).
-    pub exit_code: u8,
-    /// Structured report (already redacted when `options.redact` is `true`).
-    pub report: CliFixReport,
-    /// Pre-rendered JSON (when `options.json` is `true`) or human-readable text.
-    pub output: String,
-}
-
-/// Parse one or more `--fix` flag values (each optionally comma-separated).
-///
-/// Trims whitespace around segments, deduplicates ASCII case-insensitively
-/// while preserving first-seen spelling and order, and rejects empty inputs,
-/// empty comma segments alongside valid IDs, or syntactically invalid IDs.
-pub fn parse_fix_ids<S: AsRef<str>>(raw_values: &[S]) -> Result<Vec<String>, FixIdError> {
-    if raw_values.is_empty() {
-        return Err(FixIdError::Empty);
-    }
-
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
-    let mut empty_segment_raw: Option<String> = None;
-
-    for raw_item in raw_values {
-        let raw = raw_item.as_ref();
-        for segment in raw.split(',') {
-            let trimmed = segment.trim();
-            if trimmed.is_empty() {
-                if empty_segment_raw.is_none() {
-                    empty_segment_raw = Some(raw.to_string());
-                }
-                continue;
-            }
-            validate_single_fix_id(trimmed)?;
-            if seen.insert(trimmed.to_ascii_lowercase()) {
-                ids.push(trimmed.to_string());
-            }
-        }
-    }
-
-    if ids.is_empty() {
-        return Err(FixIdError::Empty);
-    }
-    if let Some(raw) = empty_segment_raw {
-        return Err(FixIdError::EmptySegment { raw });
-    }
-    Ok(ids)
-}
-
-fn validate_single_fix_id(id: &str) -> Result<(), FixIdError> {
-    if id.len() > MAX_FIX_ID_LEN {
-        return Err(FixIdError::Invalid {
-            id: id.to_string(),
-            reason: format!("exceeds maximum length of {MAX_FIX_ID_LEN} characters"),
-        });
-    }
-    if id.starts_with('-') {
-        return Err(FixIdError::Invalid {
-            id: id.to_string(),
-            reason: "must not start with '-'".to_string(),
-        });
-    }
-    if id.starts_with('.') || id.ends_with('.') || id.contains("..") {
-        return Err(FixIdError::Invalid {
-            id: id.to_string(),
-            reason: "must not contain leading/trailing dots or '..'".to_string(),
-        });
-    }
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        return Err(FixIdError::Invalid {
-            id: id.to_string(),
-            reason: "only ASCII letters, digits, '_', '-', and '.' are allowed".to_string(),
-        });
-    }
-    Ok(())
-}
-
 /// Execute targeted single- or multi-ID repair (or `--dry-run` preview) using
-/// the injected seams in `env`.
+/// the injected seams in `env`, returning the unified [`CliOutcome`].
 ///
 /// Safety guarantees:
 /// - Invalid, empty, or unknown IDs fail closed with [`exit_code::USAGE`] (`8`).
@@ -317,7 +240,17 @@ fn validate_single_fix_id(id: &str) -> Result<(), FixIdError> {
 ///   6-phase pipeline, VSS restore-point gate, audit logging).
 /// - `--verify` re-scans only affected module(s) for settled repairs and never
 ///   touches `last_scan.json` or `last_scan_snapshot.json`.
-pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> CliFixOutcome {
+pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> CliOutcome {
+    run_targeted_fix_report(options, env).await.1
+}
+
+/// Execute targeted repair and return both the structured [`CliFixReport`]
+/// (already enum-safely redacted when `options.redact` is `true`) and the
+/// rendered [`CliOutcome`].
+pub async fn run_targeted_fix_report(
+    options: &CliFixOptions,
+    env: &CliFixEnv,
+) -> (CliFixReport, CliOutcome) {
     let requested_ids = match parse_fix_ids(&options.raw_fix_ids) {
         Ok(ids) => ids,
         Err(err) => {
@@ -431,15 +364,9 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
     };
 
     let (fix_tx, mut fix_rx) = channel::<RepairEvent>(100);
-    let collector = tokio::spawn(async move {
-        let mut tracker = RepairRunTracker::default();
-        while let Some(evt) = fix_rx.recv().await {
-            tracker.record(evt);
-        }
-        tracker
-    });
+    let drain = tokio::spawn(async move { while fix_rx.recv().await.is_some() {} });
 
-    let _ = env
+    let outcome = env
         .engine
         .run_repairs(
             &mut selected_issues,
@@ -448,21 +375,14 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
             env.cancel.clone(),
         )
         .await;
-    let tracker = collector.await.unwrap_or_default();
+    let _ = drain.await;
 
-    if env.restart_stopped_services {
-        tokio::join!(
-            crate::utils::service::started_again(crate::utils::service::START_AGAIN_LIMIT),
-            crate::modules::system_integrity::pending_dismounts(Duration::from_secs(60)),
-        );
-    }
-
-    let mut results = build_fix_results(&selected_issues, &tracker);
+    let mut results = build_fix_results(&selected_issues, &outcome);
     let vss = VssStatus {
-        requested: tracker.vss_requested,
-        success: tracker.vss_success,
-        missing_aborted: tracker.restore_point_missing,
-        message: tracker.vss_message,
+        requested: outcome.vss.requested,
+        success: outcome.vss.success,
+        missing_aborted: outcome.vss.missing_aborted,
+        message: outcome.vss.message.clone(),
     };
 
     // 5. Optional targeted post-repair verification (`--verify`), re-scanning only
@@ -471,7 +391,7 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
     let mut verify_failed_modules = HashSet::new();
     let mut verify_cancelled = false;
 
-    if options.verify && !tracker.cancelled && !vss.missing_aborted {
+    if options.verify && !outcome.is_cancelled() && !vss.missing_aborted {
         let affected_module_ids = collect_verify_module_ids(&results);
         if !affected_module_ids.is_empty() {
             let (selected_mods, missing_mods) =
@@ -508,7 +428,7 @@ pub async fn run_targeted_fix_with(options: &CliFixOptions, env: &CliFixEnv) -> 
     let code = compute_fix_exit_code(
         &results,
         &vss,
-        tracker.cancelled || verify_cancelled,
+        outcome.is_cancelled() || verify_cancelled,
         !verify_failed_modules.is_empty(),
     );
 
@@ -533,7 +453,7 @@ fn refused_cancelled(
     requested_ids: Vec<String>,
     options: &CliFixOptions,
     identity: &Identity,
-) -> CliFixOutcome {
+) -> (CliFixReport, CliOutcome) {
     let report = CliFixReport {
         mode: CliFixMode::Refused,
         requested_ids,
@@ -837,127 +757,42 @@ async fn scan_specific_modules(
     (issues, failed, cancelled)
 }
 
-#[derive(Default)]
-struct RepairRunTracker {
-    vss_requested: bool,
-    vss_success: Option<bool>,
-    restore_point_missing: bool,
-    vss_message: Option<String>,
-    cancelled: bool,
-    started_order: Vec<String>,
-    finished: HashMap<String, Result<Repaired, String>>,
-    cancelled_ids: HashSet<String>,
-}
-
-impl RepairRunTracker {
-    fn record(&mut self, event: RepairEvent) {
-        match event {
-            RepairEvent::VssStarted => {
-                self.vss_requested = true;
-            }
-            RepairEvent::VssCompleted { success, message } => {
-                self.vss_success = Some(success);
-                self.vss_message = Some(message);
-            }
-            RepairEvent::RestorePointMissing { message } => {
-                self.restore_point_missing = true;
-                self.vss_success = Some(false);
-                self.vss_message = Some(message);
-            }
-            RepairEvent::FixStarted { issue_id, .. } => {
-                self.started_order.push(issue_id);
-            }
-            RepairEvent::FixFinished { issue_id, result } => {
-                self.finished.insert(issue_id, result);
-            }
-            RepairEvent::FixCancelled { issue_id } => {
-                self.cancelled_ids.insert(issue_id);
-                self.cancelled = true;
-            }
-            RepairEvent::RepairsCancelled { .. } => {
-                self.cancelled = true;
-            }
-            RepairEvent::DryRunStarted { .. }
-            | RepairEvent::FixStep { .. }
-            | RepairEvent::FixOutput { .. }
-            | RepairEvent::AllRepairsCompleted { .. } => {}
-        }
-    }
-}
-
-fn build_fix_results(selected_issues: &[Issue], tracker: &RepairRunTracker) -> Vec<FixIssueResult> {
+fn build_fix_results(selected_issues: &[Issue], outcome: &RepairRunOutcome) -> Vec<FixIssueResult> {
     let by_id: HashMap<&str, &Issue> = selected_issues
         .iter()
         .map(|issue| (issue.id.as_str(), issue))
         .collect();
 
-    let mut ordered_ids: Vec<&str> = Vec::with_capacity(selected_issues.len());
-    let mut seen: HashSet<&str> = HashSet::new();
+    outcome
+        .issues
+        .iter()
+        .filter_map(|item| {
+            let issue = by_id.get(item.issue_id.as_str())?;
+            let (repair_status, message, reboot_required) = match &item.disposition {
+                IssueRepairDisposition::Fixed { message } => {
+                    (RepairStatus::Fixed, message.clone(), false)
+                }
+                IssueRepairDisposition::NothingToRemove { reason } => {
+                    (RepairStatus::NothingToRemove, reason.clone(), false)
+                }
+                IssueRepairDisposition::RebootPending { message } => {
+                    (RepairStatus::RebootPending, message.clone(), true)
+                }
+                IssueRepairDisposition::Simulated { message } => {
+                    (RepairStatus::Fixed, message.clone(), false)
+                }
+                IssueRepairDisposition::Failed { error } => {
+                    (RepairStatus::Failed, error.clone(), false)
+                }
+                IssueRepairDisposition::Cancelled { reason, .. } => {
+                    (RepairStatus::Cancelled, reason.clone(), false)
+                }
+                IssueRepairDisposition::SkippedVssMissing { reason } => {
+                    (RepairStatus::SkippedVssMissing, reason.clone(), false)
+                }
+            };
 
-    for started_id in &tracker.started_order {
-        if let Some((key, _)) = by_id.get_key_value(started_id.as_str())
-            && seen.insert(*key)
-        {
-            ordered_ids.push(*key);
-        }
-    }
-    for issue in selected_issues {
-        if seen.insert(issue.id.as_str()) {
-            ordered_ids.push(issue.id.as_str());
-        }
-    }
-
-    ordered_ids
-        .into_iter()
-        .map(|id| {
-            let issue = by_id[id];
-            let (repair_status, message, reboot_required) =
-                if let Some(result) = tracker.finished.get(id) {
-                    match result {
-                        Ok(Repaired::NothingToRemove(why)) => {
-                            (RepairStatus::NothingToRemove, why.clone(), false)
-                        }
-                        Ok(Repaired::Changed(msg)) if issue.requires_reboot => {
-                            (RepairStatus::RebootPending, msg.clone(), true)
-                        }
-                        Ok(Repaired::Changed(msg)) => (RepairStatus::Fixed, msg.clone(), false),
-                        Err(err) => (RepairStatus::Failed, err.clone(), false),
-                    }
-                } else if tracker.cancelled_ids.contains(id) {
-                    (
-                        RepairStatus::Cancelled,
-                        issue
-                            .fix_error
-                            .clone()
-                            .unwrap_or_else(|| "Repair cancelled by the user.".to_string()),
-                        false,
-                    )
-                } else if tracker.restore_point_missing {
-                    (
-                        RepairStatus::SkippedVssMissing,
-                        issue.fix_error.clone().unwrap_or_else(|| {
-                            "Repair was not started because no VSS restore point was created."
-                                .to_string()
-                        }),
-                        false,
-                    )
-                } else if tracker.cancelled {
-                    (
-                        RepairStatus::Cancelled,
-                        "Repair was not started because the run was cancelled.".to_string(),
-                        false,
-                    )
-                } else {
-                    (
-                        RepairStatus::Failed,
-                        issue.fix_error.clone().unwrap_or_else(|| {
-                            "Repair did not report a completion event.".to_string()
-                        }),
-                        false,
-                    )
-                };
-
-            FixIssueResult {
+            Some(FixIssueResult {
                 issue_id: issue.id.clone(),
                 module_id: issue.module_id.clone(),
                 title: issue.title.clone(),
@@ -967,7 +802,7 @@ fn build_fix_results(selected_issues: &[Issue], tracker: &RepairRunTracker) -> V
                 message,
                 reboot_required,
                 verified_resolved: None,
-            }
+            })
         })
         .collect()
 }
@@ -1070,64 +905,27 @@ fn finalize_outcome(
     report: CliFixReport,
     options: &CliFixOptions,
     identity: &Identity,
-) -> CliFixOutcome {
+) -> (CliFixReport, CliOutcome) {
     let report = if options.redact {
-        redact_report(report, identity)
+        redact_via_json(&report, identity)
     } else {
         report
     };
 
-    let output = if options.json {
-        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+    let outcome = if options.json {
+        let json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
+        CliOutcome::stdout(report.exit_code, json)
     } else {
         let rendered = render_text_report(&report);
-        if options.redact {
-            identity.scrub_for_sharing(&rendered)
+        let text = redact_str(&rendered, options.redact, identity).into_owned();
+        if report.mode == CliFixMode::Refused {
+            CliOutcome::stderr(report.exit_code, text)
         } else {
-            rendered
+            CliOutcome::stdout(report.exit_code, text)
         }
     };
 
-    CliFixOutcome {
-        exit_code: report.exit_code,
-        report,
-        output,
-    }
-}
-
-fn redact_report(report: CliFixReport, identity: &Identity) -> CliFixReport {
-    let Ok(mut value) = serde_json::to_value(&report) else {
-        return report;
-    };
-    redact_json_value(&mut value, identity);
-    serde_json::from_value(value).unwrap_or(report)
-}
-
-fn redact_json_value(value: &mut serde_json::Value, identity: &Identity) {
-    match value {
-        serde_json::Value::String(s) => {
-            *s = identity.scrub_for_sharing(s);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_json_value(item, identity);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                // Keep machine-readable enum tags untouched even if a user's
-                // account name happens to collide with an enum variant string.
-                if matches!(
-                    key.as_str(),
-                    "mode" | "code" | "repair_status" | "risk_score" | "repair_phase"
-                ) {
-                    continue;
-                }
-                redact_json_value(val, identity);
-            }
-        }
-        _ => {}
-    }
+    (report, outcome)
 }
 
 fn render_text_report(report: &CliFixReport) -> String {
@@ -1234,7 +1032,7 @@ fn render_text_report(report: &CliFixReport) -> String {
 mod tests {
     use super::*;
     use crate::engine::issue::Severity;
-    use crate::modules::{FixProgress, ModuleProgress};
+    use crate::modules::{FixProgress, ModuleProgress, Repaired};
     use crate::safety::audit::AuditLogger;
     use crate::safety::reg_backup::RegBackupManager;
     use crate::safety::restore_point::RestorePointService;
@@ -1383,7 +1181,6 @@ mod tests {
             engine: Arc::new(DiagnosticEngine::with_modules(modules).with_restore_points(rp)),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity: Identity::default(),
         }
     }
@@ -1445,12 +1242,30 @@ mod tests {
         )
         .await;
         assert_eq!(outcome.exit_code, exit_code::USAGE);
-        assert_eq!(outcome.report.mode, CliFixMode::Refused);
-        assert_eq!(outcome.report.refusals.len(), 1);
-        assert_eq!(outcome.report.refusals[0].code, RefusalCode::InvalidFixId);
-        let parsed: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(outcome.stderr, None);
+        let report: CliFixReport =
+            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(report.mode, CliFixMode::Refused);
+        assert_eq!(report.refusals.len(), 1);
+        assert_eq!(report.refusals[0].code, RefusalCode::InvalidFixId);
+        let parsed: serde_json::Value =
+            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
         assert_eq!(parsed["exit_code"], exit_code::USAGE);
         assert_eq!(parsed["refusals"][0]["code"], "invalid_fix_id");
+
+        // Text-mode refusal routes to stderr.
+        let text_outcome = run_targeted_fix_with(
+            &CliFixOptions {
+                raw_fix_ids: vec!["bad id".to_string()],
+                json: false,
+                ..CliFixOptions::default()
+            },
+            &env,
+        )
+        .await;
+        assert_eq!(text_outcome.exit_code, exit_code::USAGE);
+        assert_eq!(text_outcome.stdout, None);
+        assert!(text_outcome.stderr.is_some());
     }
 
     #[tokio::test]
@@ -1495,7 +1310,6 @@ mod tests {
             ),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity: Identity::default(),
         };
 
@@ -1511,20 +1325,19 @@ mod tests {
         .await;
 
         assert_eq!(outcome.exit_code, exit_code::OK);
-        assert_eq!(outcome.report.mode, CliFixMode::DryRun);
-        assert!(!outcome.report.vss.requested);
+        let report: CliFixReport =
+            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(report.mode, CliFixMode::DryRun);
+        assert!(!report.vss.requested);
         assert!(calls.lock().unwrap().is_empty());
 
         // Plan follows deterministic phase order: Phase 1 (clock_offset) before Phase 2 (tweak_bcd_numproc).
-        assert_eq!(outcome.report.plan.len(), 2);
-        assert_eq!(outcome.report.plan[0].issue_id, "clock_offset");
-        assert_eq!(
-            outcome.report.plan[0].repair_phase,
-            RepairPhase::NetworkAndTime
-        );
-        assert!(!outcome.report.plan[0].requires_allow_high_risk);
+        assert_eq!(report.plan.len(), 2);
+        assert_eq!(report.plan[0].issue_id, "clock_offset");
+        assert_eq!(report.plan[0].repair_phase, RepairPhase::NetworkAndTime);
+        assert!(!report.plan[0].requires_allow_high_risk);
 
-        let bcd = &outcome.report.plan[1];
+        let bcd = &report.plan[1];
         assert_eq!(bcd.issue_id, "tweak_bcd_numproc");
         assert_eq!(bcd.risk_score, RiskScore::High);
         assert_eq!(bcd.repair_phase, RepairPhase::PoliciesAndServices);
@@ -1539,9 +1352,6 @@ mod tests {
         );
         assert_eq!(bcd.backup_targets, bcd.registry_keys);
         assert_eq!(bcd.fix_steps.len(), 2);
-
-        let roundtrip: CliFixReport = serde_json::from_str(&outcome.output).unwrap();
-        assert_eq!(roundtrip, outcome.report);
 
         let actions: Vec<String> = audit
             .get_history()
@@ -1643,11 +1453,12 @@ mod tests {
                 exit_code::USAGE,
                 "raw={raw} dry_run={dry_run}"
             );
-            assert_eq!(outcome.report.mode, CliFixMode::Refused);
-            assert!(outcome.report.results.is_empty());
+            let report: CliFixReport =
+                serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
+            assert_eq!(report.mode, CliFixMode::Refused);
+            assert!(report.results.is_empty());
             assert!(calls.lock().unwrap().is_empty());
-            let actual: Vec<(Option<&str>, RefusalCode)> = outcome
-                .report
+            let actual: Vec<(Option<&str>, RefusalCode)> = report
                 .refusals
                 .iter()
                 .map(|r| (Some(r.issue_id.as_str()), r.code))
@@ -1687,14 +1498,16 @@ mod tests {
         )
         .await;
         assert_eq!(refused.exit_code, exit_code::USAGE);
-        assert_eq!(refused.report.mode, CliFixMode::Refused);
-        assert_eq!(refused.report.refusals.len(), 1);
-        assert_eq!(refused.report.refusals[0].issue_id, "tweak_risky");
+        let refused_report: CliFixReport =
+            serde_json::from_str(refused.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(refused_report.mode, CliFixMode::Refused);
+        assert_eq!(refused_report.refusals.len(), 1);
+        assert_eq!(refused_report.refusals[0].issue_id, "tweak_risky");
         assert_eq!(
-            refused.report.refusals[0].code,
+            refused_report.refusals[0].code,
             RefusalCode::HighRiskRequiresApproval
         );
-        assert_eq!(refused.report.refusals[0].risk_score, Some(RiskScore::High));
+        assert_eq!(refused_report.refusals[0].risk_score, Some(RiskScore::High));
         assert!(calls.lock().unwrap().is_empty());
 
         // With --allow-high-risk, the high-risk repair runs cleanly.
@@ -1709,10 +1522,12 @@ mod tests {
         )
         .await;
         assert_eq!(allowed.exit_code, exit_code::OK);
-        assert_eq!(allowed.report.mode, CliFixMode::Repair);
-        assert_eq!(allowed.report.results.len(), 1);
-        assert_eq!(allowed.report.results[0].issue_id, "tweak_risky");
-        assert_eq!(allowed.report.results[0].repair_status, RepairStatus::Fixed);
+        let allowed_report: CliFixReport =
+            serde_json::from_str(allowed.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(allowed_report.mode, CliFixMode::Repair);
+        assert_eq!(allowed_report.results.len(), 1);
+        assert_eq!(allowed_report.results[0].issue_id, "tweak_risky");
+        assert_eq!(allowed_report.results[0].repair_status, RepairStatus::Fixed);
         assert_eq!(*calls.lock().unwrap(), vec!["tweak_risky"]);
     }
 
@@ -1754,7 +1569,6 @@ mod tests {
             ),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity: Identity::default(),
         };
 
@@ -1770,11 +1584,13 @@ mod tests {
         )
         .await;
         assert_eq!(blocked.exit_code, exit_code::FIX_FAILED);
-        assert!(blocked.report.vss.requested);
-        assert_eq!(blocked.report.vss.success, Some(false));
-        assert!(blocked.report.vss.missing_aborted);
+        let blocked_report: CliFixReport =
+            serde_json::from_str(blocked.stdout.as_deref().unwrap()).unwrap();
+        assert!(blocked_report.vss.requested);
+        assert_eq!(blocked_report.vss.success, Some(false));
+        assert!(blocked_report.vss.missing_aborted);
         assert_eq!(
-            blocked.report.results[0].repair_status,
+            blocked_report.results[0].repair_status,
             RepairStatus::SkippedVssMissing
         );
         assert!(calls.lock().unwrap().is_empty());
@@ -1798,10 +1614,12 @@ mod tests {
         )
         .await;
         assert_eq!(bypassed.exit_code, exit_code::OK);
-        assert!(!bypassed.report.vss.requested);
-        assert!(!bypassed.report.vss.missing_aborted);
+        let bypassed_report: CliFixReport =
+            serde_json::from_str(bypassed.stdout.as_deref().unwrap()).unwrap();
+        assert!(!bypassed_report.vss.requested);
+        assert!(!bypassed_report.vss.missing_aborted);
         assert_eq!(
-            bypassed.report.results[0].repair_status,
+            bypassed_report.results[0].repair_status,
             RepairStatus::Fixed
         );
         assert_eq!(*calls.lock().unwrap(), vec!["tweak_policy_test"]);
@@ -1917,16 +1735,14 @@ mod tests {
 
         assert_eq!(outcome.exit_code, exit_code::OK);
         assert_eq!(*log.lock().unwrap(), expected);
-        let reported_order: Vec<&str> = outcome
-            .report
-            .results
-            .iter()
-            .map(|r| r.issue_id.as_str())
-            .collect();
+        let report: CliFixReport =
+            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
+        let reported_order: Vec<&str> =
+            report.results.iter().map(|r| r.issue_id.as_str()).collect();
         assert_eq!(reported_order, expected);
-        assert!(outcome.report.results.last().unwrap().reboot_required);
+        assert!(report.results.last().unwrap().reboot_required);
         assert_eq!(
-            outcome.report.results.last().unwrap().repair_status,
+            report.results.last().unwrap().repair_status,
             RepairStatus::RebootPending
         );
     }
@@ -2000,11 +1816,13 @@ mod tests {
         assert_eq!(tweaks.scan_count(), 2);
         assert_eq!(pagefile.scan_count(), 1);
         assert_eq!(storage.scan_count(), 1);
-        assert_eq!(outcome.report.verified_modules, vec!["network", "tweaks"]);
         assert_eq!(outcome.exit_code, exit_code::FIX_FAILED);
 
-        let by_id: HashMap<&str, &FixIssueResult> = outcome
-            .report
+        let body = outcome.stdout.as_deref().unwrap();
+        let report: CliFixReport = serde_json::from_str(body).unwrap();
+        assert_eq!(report.verified_modules, vec!["network", "tweaks"]);
+
+        let by_id: HashMap<&str, &FixIssueResult> = report
             .results
             .iter()
             .map(|r| (r.issue_id.as_str(), r))
@@ -2023,7 +1841,7 @@ mod tests {
         assert_eq!(std::fs::read(&state_path).unwrap(), state_before);
 
         // JSON exposes the exact verification contract fields.
-        let json: serde_json::Value = serde_json::from_str(&outcome.output).unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
         let net_entry = json["results"]
             .as_array()
             .unwrap()
@@ -2073,12 +1891,11 @@ mod tests {
             ),
             cancel: CancellationToken::new(),
             initial_issues: None,
-            restart_stopped_services: false,
             identity,
         };
 
         for (dry_run, as_json) in [(false, true), (false, false), (true, true), (true, false)] {
-            let outcome = run_targeted_fix_with(
+            let (report, outcome) = run_targeted_fix_report(
                 &CliFixOptions {
                     raw_fix_ids: vec!["net_dns_failure".to_string()],
                     dry_run,
@@ -2091,25 +1908,20 @@ mod tests {
             .await;
 
             assert_eq!(outcome.exit_code, exit_code::OK);
-            assert!(outcome.report.redacted);
+            assert!(report.redacted);
             if dry_run {
-                assert_eq!(outcome.report.plan[0].issue_id, "net_dns_failure");
-                assert_eq!(outcome.report.plan[0].risk_score, RiskScore::Low);
-                assert_eq!(
-                    outcome.report.plan[0].repair_phase,
-                    RepairPhase::NetworkAndTime
-                );
+                assert_eq!(report.plan[0].issue_id, "net_dns_failure");
+                assert_eq!(report.plan[0].risk_score, RiskScore::Low);
+                assert_eq!(report.plan[0].repair_phase, RepairPhase::NetworkAndTime);
             } else {
-                assert_eq!(outcome.report.results[0].issue_id, "net_dns_failure");
-                assert_eq!(outcome.report.results[0].repair_status, RepairStatus::Fixed);
-                assert_eq!(outcome.report.results[0].risk_score, RiskScore::Low);
-                assert_eq!(
-                    outcome.report.results[0].repair_phase,
-                    RepairPhase::NetworkAndTime
-                );
+                assert_eq!(report.results[0].issue_id, "net_dns_failure");
+                assert_eq!(report.results[0].repair_status, RepairStatus::Fixed);
+                assert_eq!(report.results[0].risk_score, RiskScore::Low);
+                assert_eq!(report.results[0].repair_phase, RepairPhase::NetworkAndTime);
             }
 
-            let lowered = outcome.output.to_ascii_lowercase();
+            let output = outcome.stdout.as_deref().unwrap();
+            let lowered = output.to_ascii_lowercase();
             for secret in [
                 "alicedev",
                 "workstation-99",
@@ -2119,17 +1931,69 @@ mod tests {
             ] {
                 assert!(
                     !lowered.contains(secret),
-                    "sensitive token '{secret}' leaked (dry_run={dry_run}, json={as_json}):\n{}",
-                    outcome.output
+                    "sensitive token '{secret}' leaked (dry_run={dry_run}, json={as_json}):\n{output}"
                 );
             }
             if !dry_run {
                 assert!(
                     !lowered.contains("s-1-5-21-"),
-                    "SID leaked (json={as_json}):\n{}",
-                    outcome.output
+                    "SID leaked (json={as_json}):\n{output}"
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn redact_preserves_fix_enums_when_identity_collides() {
+        let mut issue = make_issue(
+            "net_dns_failure",
+            "network",
+            Severity::Warning,
+            RiskScore::Low,
+        );
+        issue.title = r"Profile C:\Users\repair\net.log on fixed".to_string();
+
+        let module = Arc::new(
+            FakeModule::new("network", vec![issue]).with_fix_handler(|_| {
+                Ok(Repaired::Changed(
+                    r"Cleaned C:\Users\repair on fixed".to_string(),
+                ))
+            }),
+        );
+        let env = CliFixEnv {
+            config: AppConfig::default(),
+            engine: Arc::new(
+                DiagnosticEngine::with_modules(vec![module])
+                    .with_restore_points(RestorePointService::created()),
+            ),
+            cancel: CancellationToken::new(),
+            initial_issues: None,
+            identity: Identity {
+                profile: r"C:\Users\repair".to_string(),
+                user: "repair".to_string(),
+                computer: "fixed".to_string(),
+                domain: "Low".to_string(),
+            },
+        };
+
+        let outcome = run_targeted_fix_with(
+            &CliFixOptions {
+                raw_fix_ids: vec!["net_dns_failure".to_string()],
+                json: true,
+                redact: true,
+                ..CliFixOptions::default()
+            },
+            &env,
+        )
+        .await;
+        assert_eq!(outcome.exit_code, exit_code::OK);
+        let report: CliFixReport =
+            serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(report.mode, CliFixMode::Repair);
+        assert_eq!(report.results[0].repair_status, RepairStatus::Fixed);
+        assert_eq!(report.results[0].risk_score, RiskScore::Low);
+        assert_eq!(report.results[0].repair_phase, RepairPhase::NetworkAndTime);
+        assert!(!report.results[0].title.contains("repair"));
+        assert!(!report.results[0].message.contains("fixed"));
     }
 }

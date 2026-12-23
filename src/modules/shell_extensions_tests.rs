@@ -3,6 +3,11 @@ use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::{CodePage, decode_output, decode_output_in};
 use crate::utils::event_xml::parse_events;
 use crate::utils::test_tmp::TempDir;
+use std::sync::Arc;
+
+fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
+    SafeRegistry::via_runner(Arc::new(mock.clone()))
+}
 
 // Captured on a German Windows 11; see tests/fixtures/README.md.
 const APP_ERRORS: &[u8] = include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000.bin");
@@ -145,9 +150,15 @@ fn the_program_is_named_from_its_version_resource() {
 async fn an_add_on_updated_since_its_crashes_is_not_reported_or_blocked() {
     // Crashes in the version the file has now: reported.
     let mock = scan_mock(decode_output(BLOCKED));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(issues.len(), 1);
 
     // The same crashes in an older version of the file.
@@ -155,17 +166,29 @@ async fn an_add_on_updated_since_its_crashes_is_not_reported_or_blocked() {
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(old.clone()));
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert!(issues.is_empty(), "{issues:?}");
 
     // Even when `block()` is invoked from a stale saved scan after the DLL was
     // updated, it re-checks the installed file version and refuses to block.
     let tmp = TempDir::new("shellext_updated_block");
-    let err = block(&mock, &visshe_issue_id(), r"C:\Windows", Some(tmp.path()))
-        .await
-        .unwrap_err();
+    let err = block(
+        &mock,
+        &reg_for(&mock),
+        &visshe_issue_id(),
+        r"C:\Windows",
+        Some(tmp.path()),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.contains("updated since those crashes") && err.contains("nothing was changed"),
         "{err}"
@@ -175,9 +198,15 @@ async fn an_add_on_updated_since_its_crashes_is_not_reported_or_blocked() {
     // The file's version cannot be read: the crashes stand.
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(old));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(issues.len(), 1);
 }
 
@@ -524,7 +553,7 @@ async fn registered_clsids_sorts_and_dedups_across_hklm_and_hkcu() {
             "HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{bbbbbbbb-0000-0000-0000-000000000000}\\InprocServer32\r\n    (Default)    REG_SZ    C:\\Program Files\\Foo\\ShellExt.dll\r\n\r\n",
         ),
     );
-    let clsids = registered_clsids(&mock, r"C:\Program Files\Foo\ShellExt.dll")
+    let clsids = registered_clsids(&reg_for(&mock), r"C:\Program Files\Foo\ShellExt.dll")
         .await
         .unwrap();
     assert_eq!(
@@ -545,11 +574,17 @@ async fn access_denied_clsid_query_returns_error_instead_of_suppressing_finding(
         CmdOutput::with_output(1, "", "ERROR: Access is denied."),
     );
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
-    assert!(registered_clsids(&mock, VISSHE).await.is_err());
+    assert!(registered_clsids(&reg_for(&mock), VISSHE).await.is_err());
     // Because `left_to_block` returns Err (not Ok(empty)), the finding stays visible.
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(issues.len(), 1);
 }
 
@@ -564,6 +599,7 @@ async fn blocking_backs_up_adds_and_reads_back() {
     let mock = block_mock(blocked_with(&all));
     let msg = block(
         &mock,
+        &reg_for(&mock),
         &visshe_issue_id(),
         r"C:\Windows",
         Some(backups.path()),
@@ -603,9 +639,15 @@ async fn blocking_skips_backup_when_backup_dir_is_none() {
         "{D66DC78C-4F61-447F-942B-3FB6980118CF}",
     ];
     let mock = block_mock(blocked_with(&all));
-    let msg = block(&mock, &visshe_issue_id(), r"C:\Windows", None)
-        .await
-        .unwrap();
+    let msg = block(
+        &mock,
+        &reg_for(&mock),
+        &visshe_issue_id(),
+        r"C:\Windows",
+        None,
+    )
+    .await
+    .unwrap();
     assert!(msg.contains("Blocked 3 Explorer add-on(s)"), "{msg}");
     assert!(
         !mock
@@ -622,6 +664,7 @@ async fn a_value_that_is_not_there_afterwards_is_a_failure() {
     let mock = block_mock(blocked_with(&["{506F4668-F13E-4AA1-BB04-B43203AB3CC0}"]));
     let err = block(
         &mock,
+        &reg_for(&mock),
         &visshe_issue_id(),
         r"C:\Windows",
         Some(backups.path()),
@@ -647,22 +690,46 @@ async fn a_blocked_add_on_is_not_reported_again() {
     let backups = TempDir::new("shellext_blocked_again");
     let id = visshe_issue_id();
     let mock = block_mock(blocked_with(&ALL_VISSHE));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(issues.len(), 1, "only the Epson add-on is blocked yet");
 
-    block(&mock, &id, r"C:\Windows", Some(backups.path()))
-        .await
-        .unwrap();
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    block(
+        &mock,
+        &reg_for(&mock),
+        &id,
+        r"C:\Windows",
+        Some(backups.path()),
+    )
+    .await
+    .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert!(!issues.iter().any(|i| i.id == id), "{issues:?}");
 
-    let err = block(&mock, &id, r"C:\Windows", Some(backups.path()))
-        .await
-        .unwrap_err();
+    let err = block(
+        &mock,
+        &reg_for(&mock),
+        &id,
+        r"C:\Windows",
+        Some(backups.path()),
+    )
+    .await
+    .unwrap_err();
     assert!(err.contains("nothing was changed"), "{err}");
     assert_eq!(
         mock.executed()
@@ -677,9 +744,15 @@ async fn a_blocked_add_on_is_not_reported_again() {
 #[tokio::test]
 async fn an_add_on_blocked_in_part_is_still_reported() {
     let mock = scan_mock(blocked_with(&ALL_VISSHE[..1]));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert_eq!(issues[0].id, visshe_issue_id());
 }
@@ -699,9 +772,15 @@ async fn an_add_on_that_is_no_longer_registered_is_not_reported() {
         ),
     );
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert!(issues.is_empty(), "{issues:?}");
 }
 
@@ -712,9 +791,15 @@ async fn the_finding_names_the_program_marks_manual_steps_and_reflects_backup_co
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(issues.len(), 1);
     assert_eq!(
         issues[0].title,
@@ -728,9 +813,15 @@ async fn the_finding_names_the_program_marks_manual_steps_and_reflects_backup_co
     assert!(issues[0].fix_steps[1].contains("registry backup"));
     assert!(issues[0].fix_steps[2].starts_with(BY_HAND));
 
-    let issues_no_backup = findings(&mock, "crash_analysis", r"C:\Windows", false)
-        .await
-        .unwrap();
+    let issues_no_backup = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        false,
+    )
+    .await
+    .unwrap();
     assert!(!issues_no_backup[0].fix_steps[1].contains("registry backup"));
 
     let query = mock
@@ -744,9 +835,15 @@ async fn the_finding_names_the_program_marks_manual_steps_and_reflects_backup_co
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
     mock.add_response("VersionInfo", CmdOutput::failed(1, "not found"));
-    let issues = findings(&mock, "crash_analysis", r"C:\Windows", true)
-        .await
-        .unwrap();
+    let issues = findings(
+        &mock,
+        &reg_for(&mock),
+        "crash_analysis",
+        r"C:\Windows",
+        true,
+    )
+    .await
+    .unwrap();
     assert!(
         issues[0].title.ends_with("an add-on of Office16"),
         "{}",

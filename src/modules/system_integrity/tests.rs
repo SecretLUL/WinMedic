@@ -1045,9 +1045,36 @@ async fn vss_scan_and_fix_respect_auto_restart_and_readback() {
         assert_eq!(issues[0].fix_steps, expected_steps);
     }
 
-    for (label, restart, readback_type, expect_ok) in [
-        ("readback_still_disabled_fails", true, 4, false),
-        ("auto_restart_off_skips_net_start", false, 3, true),
+    for (label, restart, readback_type, query_state, expect_ok, expected_cmds) in [
+        (
+            "readback_still_disabled_fails_without_starting",
+            true,
+            4,
+            None,
+            false,
+            &["sc.exe config vss start= demand", "sc.exe qc vss"][..],
+        ),
+        (
+            "auto_restart_off_skips_net_start",
+            false,
+            3,
+            None,
+            true,
+            &["sc.exe config vss start= demand", "sc.exe qc vss"][..],
+        ),
+        (
+            "auto_restart_on_verifies_start_type_before_starting_and_reads_state",
+            true,
+            3,
+            Some(4),
+            true,
+            &[
+                "sc.exe config vss start= demand",
+                "sc.exe qc vss",
+                "net.exe start vss",
+                "sc.exe query vss",
+            ][..],
+        ),
     ] {
         let mock = MockCommandRunner::new();
         mock.add_response(
@@ -1056,18 +1083,15 @@ async fn vss_scan_and_fix_respect_auto_restart_and_readback() {
         );
         mock.add_response("net.exe", CmdOutput::ok(""));
         mock.add_response("qc vss", CmdOutput::ok(sc_qc_output("vss", readback_type)));
+        if let Some(st) = query_state {
+            mock.add_response("query vss", CmdOutput::ok(sc_query_output("vss", st)));
+        }
         let result = module_with(mock.clone())
             .restarting_services(restart)
             .fix("sys_vss_disabled", None)
             .await;
         assert_eq!(result.is_ok(), expect_ok, "{label}: {result:?}");
-        let ran = mock.executed();
-        assert!(ran_cmd(&ran, "sc.exe config vss"), "{label}: {ran:?}");
-        assert_eq!(
-            ran.iter().any(|c| c.starts_with("net.exe")),
-            restart,
-            "{label}: {ran:?}"
-        );
+        assert_eq!(mock.executed(), expected_cmds, "{label}");
     }
 }
 

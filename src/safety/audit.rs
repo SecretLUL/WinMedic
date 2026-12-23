@@ -8,6 +8,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// Active append-only JSONL history filename inside the log directory.
+pub const HISTORY_FILE_NAME: &str = "history.jsonl";
 /// Default maximum size in bytes before rotating log files (5 MB).
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// How many entries "Recent activity" shows.
@@ -15,11 +17,46 @@ pub const RECENT_ENTRIES: usize = 10;
 /// How much of the history's end is read first. An entry is about 225 bytes
 /// on the development PC (17,232 in 3.9 MB), so this holds some 290.
 const FIRST_WINDOW_BYTES: u64 = 64 * 1024;
+/// Upper bound on bytes scanned from the tail of `history.jsonl` so a corrupt
+/// multi-gigabyte file can never exhaust memory (64 MiB).
+pub const MAX_HISTORY_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of rotated log backup files to keep.
 pub const MAX_ROTATED_FILES: usize = 5;
 /// The status of an entry written before a repair starts. The entry with its
 /// result follows; when none does, WinMedic or the PC went down during it.
 pub const STARTED: &str = "STARTED";
+
+/// Result of a bounded, pinned tail read of a JSONL history file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryTail {
+    /// Up to `limit` entries in chronological order (oldest first), with
+    /// finished [`STARTED`] entries collapsed.
+    pub entries: Vec<AuditEntry>,
+    /// `true` when additional entries or unparsed bytes exist before the
+    /// returned slice.
+    pub truncated: bool,
+    /// `false` when the history directory or file does not exist yet.
+    pub file_present: bool,
+}
+
+/// Structured failure returned when reading an audit history file fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryReadError {
+    /// Path is or lies behind a symlink/junction, or access was denied.
+    UnsafeOrDenied(String),
+    /// Any other filesystem or I/O error.
+    Io(String),
+}
+
+impl std::fmt::Display for HistoryReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsafeOrDenied(detail) | Self::Io(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for HistoryReadError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -251,6 +288,31 @@ impl AuditLogger {
             .and_then(|mut f| append_entry(&mut f, &entry))
             .is_ok();
         text_written && entry_written
+    }
+
+    /// Read up to the last `limit` structured entries from this logger's
+    /// active `history.jsonl` without following symlinks/junctions or mutating
+    /// disk state.
+    pub fn read_tail(&self, limit: usize) -> Result<HistoryTail, HistoryReadError> {
+        let Some(dir) = self.log_dir.as_deref() else {
+            return Ok(HistoryTail {
+                entries: Vec::new(),
+                truncated: false,
+                file_present: false,
+            });
+        };
+        Self::read_tail_from(&dir.join(HISTORY_FILE_NAME), limit)
+    }
+
+    /// Read up to the last `limit` structured entries from `path` using a
+    /// pinned directory handle, non-following file open, bounded tail window
+    /// (capped at [`MAX_HISTORY_SCAN_BYTES`]), torn UTF-8 recovery, glued JSON
+    /// line recovery, and finished-[`STARTED`] collapsing.
+    ///
+    /// A missing directory or file returns `Ok(HistoryTail { file_present: false, .. })`;
+    /// symlink/junction paths or I/O failures return a typed [`HistoryReadError`].
+    pub fn read_tail_from(path: &Path, limit: usize) -> Result<HistoryTail, HistoryReadError> {
+        read_tail_from_bounded(path, limit, MAX_HISTORY_SCAN_BYTES)
     }
 
     /// The end of the history, oldest first: at least the last
@@ -510,18 +572,134 @@ fn acquire_rotation_lock(canonical_dir: &Path, filename: &str, ext: &str) -> Opt
     open_verified_file(canonical_dir, &lock_name, &mut opts, extra_flags).ok()
 }
 
-/// Read the tail of one JSONL file, growing the window until `enough` holds or
-/// the entire file has been read.
-fn read_file_end(path: &Path, enough: impl Fn(&[AuditEntry]) -> bool) -> Vec<AuditEntry> {
-    let mut window = FIRST_WINDOW_BYTES;
+fn map_history_io_err(err: std::io::Error) -> HistoryReadError {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        HistoryReadError::UnsafeOrDenied(err.to_string())
+    } else {
+        HistoryReadError::Io(err.to_string())
+    }
+}
+
+/// Open `path` for reading through a pinned parent directory without following
+/// reparse points or junctions. Returns `Ok(None)` when either the directory
+/// or the file does not exist yet.
+fn open_history_file_pinned(
+    path: &Path,
+) -> Result<Option<(fs_stats::PinnedDir, File)>, HistoryReadError> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| HistoryReadError::Io("history path has no file name".to_string()))?;
+
+    let (pinned, canonical_dir) = match fs_stats::open_pinned_dir(dir, false) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_history_io_err(err)),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    match fs_stats::open_verified_file(&canonical_dir, name, &mut opts, 0) {
+        Ok(file) => Ok(Some((pinned, file))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(map_history_io_err(err)),
+    }
+}
+
+/// Read the tail of one JSONL file on a single pinned open handle, growing the
+/// window up to `max_scan_bytes` until `transform_and_enough` is satisfied or
+/// the entire file (or cap) has been scanned.
+fn read_tail_windowed(
+    file: &mut File,
+    len: u64,
+    max_scan_bytes: u64,
+    transform_and_enough: impl Fn(Vec<AuditEntry>) -> (Vec<AuditEntry>, bool),
+) -> Result<(Vec<AuditEntry>, bool), HistoryReadError> {
+    let mut window = FIRST_WINDOW_BYTES.min(max_scan_bytes.max(1));
     loop {
+        let capped = window >= max_scan_bytes;
+        let effective_window = window.min(max_scan_bytes);
+        let start = len.saturating_sub(effective_window);
+        let whole_file = start == 0;
+
+        file.seek(SeekFrom::Start(start))
+            .map_err(map_history_io_err)?;
+        let mut reader = BufReader::new(&*file);
+        if start > 0 {
+            let mut discard = Vec::new();
+            reader
+                .read_until(b'\n', &mut discard)
+                .map_err(map_history_io_err)?;
+        }
+
         let mut entries = Vec::new();
-        let whole_file = read_end(path, window, &mut entries);
-        if whole_file || enough(&entries) {
-            return entries;
+        entries_from(reader, None, &mut entries);
+        let (entries, enough) = transform_and_enough(entries);
+        if whole_file || enough || capped {
+            return Ok((entries, whole_file));
         }
         window = window.saturating_mul(4);
     }
+}
+
+/// Bounded tail read with configurable scan cap (used by [`AuditLogger::read_tail_from`]
+/// and unit tests).
+fn read_tail_from_bounded(
+    path: &Path,
+    limit: usize,
+    max_scan_bytes: u64,
+) -> Result<HistoryTail, HistoryReadError> {
+    let Some((_pinned, mut file)) = open_history_file_pinned(path)? else {
+        return Ok(HistoryTail {
+            entries: Vec::new(),
+            truncated: false,
+            file_present: false,
+        });
+    };
+
+    let len = file.metadata().map_err(map_history_io_err)?.len();
+    if limit == 0 {
+        return Ok(HistoryTail {
+            entries: Vec::new(),
+            truncated: len > 0,
+            file_present: true,
+        });
+    }
+
+    let (mut entries, whole_file) = read_tail_windowed(&mut file, len, max_scan_bytes, |raw| {
+        let collapsed = without_finished_starts(raw);
+        let enough = collapsed.len() >= limit;
+        (collapsed, enough)
+    })?;
+    let dropped = entries.len() > limit;
+    if dropped {
+        entries.drain(0..entries.len() - limit);
+    }
+    Ok(HistoryTail {
+        entries,
+        truncated: !whole_file || dropped,
+        file_present: true,
+    })
+}
+
+/// Read the tail of one JSONL file, growing the window until `enough` holds or
+/// the entire file (up to [`MAX_HISTORY_SCAN_BYTES`]) has been read.
+fn read_file_end(path: &Path, enough: impl Fn(&[AuditEntry]) -> bool) -> Vec<AuditEntry> {
+    let Ok(Some((_pinned, mut file))) = open_history_file_pinned(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return Vec::new();
+    };
+    read_tail_windowed(&mut file, len, MAX_HISTORY_SCAN_BYTES, |entries| {
+        let done = enough(&entries);
+        (entries, done)
+    })
+    .map(|(entries, _)| entries)
+    .unwrap_or_default()
 }
 
 /// Compare two audit timestamps, using UTC instants when both carry an offset
@@ -546,51 +724,9 @@ fn parse_utc_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 /// order; with a `needle`, only those on a line that holds it. A file that
 /// is not there, or is a link/junction, adds nothing.
 fn read_entries(path: &Path, needle: Option<&str>, entries: &mut Vec<AuditEntry>) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return;
-    };
-    let Some((_pinned, canonical_dir)) = open_pinned_log_dir(dir, false) else {
-        return;
-    };
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    if let Ok(file) = open_verified_file(&canonical_dir, name, &mut opts, 0) {
+    if let Ok(Some((_pinned, file))) = open_history_file_pinned(path) {
         entries_from(BufReader::new(file), needle, entries);
     }
-}
-
-/// Add the entries in the last `window` bytes of the JSONL file `path` to
-/// `entries`, in the file's order. Whether that was the whole file: also
-/// said of a file that is not there or cannot be read, which has no more to
-/// give.
-///
-/// A window that starts inside the file starts inside a line, so what comes
-/// before the first line break is left out.
-fn read_end(path: &Path, window: u64, entries: &mut Vec<AuditEntry>) -> bool {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return true;
-    };
-    let Some((_pinned, canonical_dir)) = open_pinned_log_dir(dir, false) else {
-        return true;
-    };
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    let Ok(mut file) = open_verified_file(&canonical_dir, name, &mut opts, 0) else {
-        return true;
-    };
-    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
-        return true;
-    };
-    let start = len.saturating_sub(window);
-    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
-        return true;
-    }
-    let mut reader = BufReader::new(file);
-    if start > 0 && reader.read_until(b'\n', &mut Vec::new()).is_err() {
-        return true;
-    }
-    entries_from(reader, None, entries);
-    start == 0
 }
 
 /// Add the entries `reader` gives to `entries`; with a `needle`, only those
@@ -1379,6 +1515,141 @@ mod tests {
         assert!(!log_dir.join("history.jsonl").exists());
 
         let _ = std::fs::remove_dir(&planted_legacy);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zone_a_read_tail_handles_missing_torn_utf8_glued_started_limits_and_cap() {
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_audit_tail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // 1. Inert logger and missing directory/file return file_present = false.
+        assert_eq!(
+            AuditLogger::inert().read_tail(10),
+            Ok(HistoryTail {
+                entries: Vec::new(),
+                truncated: false,
+                file_present: false,
+            })
+        );
+        let missing_logger = AuditLogger::with_dir_and_size(base.clone(), MAX_LOG_FILE_BYTES);
+        assert_eq!(
+            missing_logger.read_tail(10),
+            Ok(HistoryTail {
+                entries: Vec::new(),
+                truncated: false,
+                file_present: false,
+            })
+        );
+        assert!(!base.exists());
+
+        // 2. Build a file with torn UTF-8, glued JSON lines, finished STARTED,
+        //    and an unfinished STARTED (10 effective entries: e0..e8 + unfinished).
+        std::fs::create_dir_all(&base).unwrap();
+        let history_path = base.join(HISTORY_FILE_NAME);
+        let make = |title: &str, status: &str| AuditEntry {
+            timestamp: "2026-12-20 10:00:00".to_string(),
+            action_type: "FIX".to_string(),
+            module_id: "network".to_string(),
+            title: title.to_string(),
+            status: status.to_string(),
+            details: "d".repeat(64),
+            duration_ms: None,
+        };
+        let mut raw = Vec::new();
+        // Finished STARTED pair collapses into a single entry ("e0").
+        raw.extend(serde_json::to_vec(&make("e0", STARTED)).unwrap());
+        raw.push(b'\n');
+        raw.extend(serde_json::to_vec(&make("e0", "SUCCESS")).unwrap());
+        raw.push(b'\n');
+        // Torn UTF-8 line in the middle.
+        raw.extend_from_slice(b"{\"timestamp\":\"2026-12-20\",\"title\":\"torn\xC3\n");
+        // Glued pair on one line ("e1", "e2").
+        raw.extend(serde_json::to_vec(&make("e1", "SUCCESS")).unwrap());
+        raw.extend(serde_json::to_vec(&make("e2", "SUCCESS")).unwrap());
+        raw.push(b'\n');
+        for i in 3..9 {
+            raw.extend(serde_json::to_vec(&make(&format!("e{i}"), "SUCCESS")).unwrap());
+            raw.push(b'\n');
+        }
+        // Unfinished STARTED stays visible at the end.
+        raw.extend(serde_json::to_vec(&make("unfinished", STARTED)).unwrap());
+        raw.push(b'\n');
+        std::fs::write(&history_path, &raw).unwrap();
+
+        let logger = AuditLogger::with_dir_and_size(base.clone(), MAX_LOG_FILE_BYTES);
+        for (case, limit, expected_len, expected_truncated, expected_first, expected_last) in [
+            ("zero", 0, 0, true, None, None),
+            ("small", 3, 3, true, Some("e7"), Some("unfinished")),
+            ("exact", 10, 10, false, Some("e0"), Some("unfinished")),
+            ("over", 50, 10, false, Some("e0"), Some("unfinished")),
+        ] {
+            let tail = logger.read_tail(limit).unwrap();
+            assert!(tail.file_present, "{case}");
+            assert_eq!(tail.entries.len(), expected_len, "{case}");
+            assert_eq!(tail.truncated, expected_truncated, "{case}");
+            assert_eq!(
+                tail.entries.first().map(|e| e.title.as_str()),
+                expected_first,
+                "{case}"
+            );
+            assert_eq!(
+                tail.entries.last().map(|e| e.title.as_str()),
+                expected_last,
+                "{case}"
+            );
+        }
+
+        // 3. Scan cap stops window growth and marks `truncated = true`.
+        let capped = read_tail_from_bounded(&history_path, 50, 400).unwrap();
+        assert!(capped.file_present);
+        assert!(capped.truncated);
+        assert!(capped.entries.len() < 10);
+        assert_eq!(
+            capped.entries.last().map(|e| e.title.as_str()),
+            Some("unfinished")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_a_read_tail_rejects_ntfs_junctions_with_typed_error() {
+        let base = std::env::temp_dir().join(format!(
+            "winmedic_audit_tail_junc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join(HISTORY_FILE_NAME), b"{}\n").unwrap();
+
+        let link_dir = base.join("link_logs");
+        make_junction(&link_dir, &target);
+        let dir_err = AuditLogger::with_dir_and_size(link_dir.clone(), MAX_LOG_FILE_BYTES)
+            .read_tail(5)
+            .unwrap_err();
+        assert!(matches!(dir_err, HistoryReadError::UnsafeOrDenied(_)));
+        let _ = std::fs::remove_dir(&link_dir);
+
+        let real_dir = base.join("real_logs");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let file_link = real_dir.join(HISTORY_FILE_NAME);
+        make_junction(&file_link, &target);
+        let file_err = AuditLogger::read_tail_from(&file_link, 5).unwrap_err();
+        assert!(matches!(file_err, HistoryReadError::UnsafeOrDenied(_)));
+        let _ = std::fs::remove_dir(&file_link);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

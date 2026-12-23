@@ -1,10 +1,12 @@
 use super::*;
+use crate::app::host::RecordingHost;
 use crate::engine::ai_prompt::AiPromptContext;
 use crate::engine::issue::{Issue, RiskScore, Severity};
+use crate::engine::scan_diff::ScanSnapshotStore;
+use crate::safety::audit::AuditLogger;
 use crate::utils::crash_report::Identity;
-use std::cell::RefCell;
+use crate::utils::test_tmp::TempDir;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RELEASE_URL: &str = "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0";
 
@@ -38,15 +40,17 @@ fn update_request(download: Option<UpdateDownload>) -> ConfirmRequest {
 }
 
 #[test]
-fn default_app_is_inert_and_desktop_opt_in_enables_real_actions() {
+fn default_app_is_inert_and_injected_host_builds_once() {
     let app = App::new();
-    let actions = &app.system_actions;
-    assert!((actions.open_release_page)("not a release url").is_ok());
-    assert!((actions.restore_registry)("not a backup").is_ok());
-    assert!((actions.start_installed_update)(Path::new("not an exe")).is_ok());
-    assert!(actions.copy_to_clipboard("inert-clipboard").is_ok());
-    assert!(!actions.restore_point.is_live() && !actions.self_update.is_live());
-    assert!(!actions.persist_scan_state && !actions.persist_config);
+    let host = &app.host;
+    assert!(host.open_release_page("not a release url").is_ok());
+    assert!(host.open_issue_form("not an issue url").is_ok());
+    assert!(host.restore_registry("not a backup").is_ok());
+    assert!(host.start_installed_update(Path::new("not an exe")).is_ok());
+    assert!(host.copy_to_clipboard("inert-clipboard").is_ok());
+    assert!(host.open_folder(Path::new("not a folder")).is_ok());
+    assert!(!host.restore_point_service().is_live() && !host.self_update_service().is_live());
+    assert!(!host.persistence_enabled());
     assert!(!app.scan.snapshot_store.is_live() && !app.engine.creates_real_restore_points());
     assert!(!app.safety.audit_logger.is_live() && !app.engine.records_audit_log());
 
@@ -56,15 +60,22 @@ fn default_app_is_inert_and_desktop_opt_in_enables_real_actions() {
     default_remove.confirm_pending_action();
     assert!(default_remove.should_quit && !self_remove::requested());
 
-    // Desktop front end explicitly opts into all live actions.
-    let mut live = App::new();
-    live.enable_real_system_actions();
-    assert!(
-        live.system_actions.restore_point.is_live() && live.system_actions.self_update.is_live()
-    );
-    assert!(live.system_actions.persist_scan_state && live.system_actions.persist_config);
-    assert!(live.scan.snapshot_store.is_live() && live.safety.audit_logger.is_live());
-    assert!(live.engine.records_audit_log());
+    // Injecting a host at construction wires subsystems once without double startup construction.
+    let dir = TempDir::new("host_single_construct");
+    let recording = RecordingHost::shared();
+    recording.set_persistence(true);
+    recording.set_audit_logger(AuditLogger::with_dir_and_size(
+        dir.path().to_path_buf(),
+        1024 * 1024,
+    ));
+    recording.set_snapshot_store(ScanSnapshotStore::at_path(dir.join("snapshot.json")));
+
+    let wired = App::with_host(recording.clone());
+    assert_eq!(recording.engine_builds(), 1);
+    assert_eq!(recording.list_backups_calls(), 1);
+    assert!(wired.host.persistence_enabled());
+    assert!(wired.scan.snapshot_store.is_live() && wired.safety.audit_logger.is_live());
+    assert!(wired.engine.records_audit_log());
 }
 
 #[test]
@@ -103,12 +114,9 @@ fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
 
     let mut app = App::new();
     app.request_remove();
-    let cached = app
-        .overlays
-        .cached_remove_body
-        .clone()
-        .expect("cached body");
-    assert_eq!(app.confirm_body().as_deref(), Some(cached.as_slice()));
+    let cached = app.confirm_body().expect("precomputed body").to_vec();
+    // Repeated read-only reads return the exact body built on open.
+    assert_eq!(app.confirm_body(), Some(cached.as_slice()));
     let joined = cached.join("\n");
     let config_dir = AppConfig::config_path()
         .parent()
@@ -122,7 +130,7 @@ fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
         .to_string();
     assert!(joined.contains(&config_dir) && joined.contains(&backup_parent));
     app.dismiss_confirm();
-    assert!(app.overlays.cached_remove_body.is_none());
+    assert!(app.confirm_body().is_none());
 }
 
 #[tokio::test]
@@ -131,25 +139,25 @@ async fn update_notice_and_install_dialog_state_transitions() {
     app.available_update = Some(update_info(Some(sample_download())));
     app.show_update_notice();
     assert!(matches!(
-        app.pending_confirm,
-        Some(ConfirmRequest::UpdateAvailable { download: Some(ref d), .. })
+        app.pending_confirm(),
+        Some(ConfirmRequest::UpdateAvailable { download: Some(d), .. })
             if d.binary_name == "winmedic-v0.2.0.exe"
     ));
 
-    app.pending_confirm = None;
+    app.dismiss_confirm();
     app.is_updating = true;
     app.show_update_notice();
-    assert!(app.pending_confirm.is_none());
+    assert!(app.pending_confirm().is_none());
 
     let mut app = App::new();
-    app.pending_confirm = Some(update_request(None));
+    app.open_confirm(update_request(None));
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && !app.is_updating && app.status_message.is_some());
+    assert!(app.pending_confirm().is_none() && !app.is_updating && app.status_message.is_some());
 
     let mut app = App::new();
-    app.pending_confirm = Some(update_request(Some(sample_download())));
+    app.open_confirm(update_request(Some(sample_download())));
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && app.is_updating && app.status_message.is_some());
+    assert!(app.pending_confirm().is_none() && app.is_updating && app.status_message.is_some());
 
     let mut app = App::new();
     app.available_update = Some(update_info(Some(sample_download())));
@@ -170,15 +178,17 @@ fn restart_confirm_handles_success_refusal_and_dismiss() {
 
     // Inert confirm sets should_quit.
     let mut app = App::new();
-    app.pending_confirm = Some(req());
+    app.open_confirm(req());
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && app.should_quit);
+    assert!(app.pending_confirm().is_none() && app.should_quit);
 
     // Refused OS restart leaves window open and records failure reason.
-    let mut app = App::new();
-    app.system_actions.restart_system = || Err("shutdown.exe exited with code 1190".to_string());
-    app.pending_confirm = Some(req());
+    let host = RecordingHost::shared();
+    host.set_restart_result(Err("shutdown.exe exited with code 1190".to_string()));
+    let mut app = App::with_host(host.clone());
+    app.open_confirm(req());
     app.confirm_pending_action();
+    assert_eq!(host.restart_calls(), 1);
     assert!(!app.should_quit);
     assert!(
         app.status_message
@@ -188,9 +198,9 @@ fn restart_confirm_handles_success_refusal_and_dismiss() {
 
     // Dismissing postpones without quitting.
     let mut app = App::new();
-    app.pending_confirm = Some(req());
+    app.open_confirm(req());
     app.dismiss_confirm();
-    assert!(app.pending_confirm.is_none() && !app.should_quit && app.status_message.is_some());
+    assert!(app.pending_confirm().is_none() && !app.should_quit && app.status_message.is_some());
 }
 
 #[test]
@@ -206,51 +216,39 @@ fn remove_flow_guards_busy_states_dismiss_and_disables_persistence() {
         let mut app = App::new();
         make_busy(&mut app);
         app.request_remove();
-        assert!(app.pending_confirm.is_none() && app.status_message.is_some());
+        assert!(app.pending_confirm().is_none() && app.status_message.is_some());
     }
 
     // Dismissing removal changes nothing.
     let mut app = App::new();
     app.config.verbose_logging = true;
     app.request_remove();
-    assert!(matches!(app.pending_confirm, Some(ConfirmRequest::Remove)));
+    assert!(matches!(
+        app.pending_confirm(),
+        Some(ConfirmRequest::Remove)
+    ));
     app.dismiss_confirm();
-    assert!(app.config.verbose_logging && app.pending_confirm.is_none() && !app.should_quit);
+    assert!(app.config.verbose_logging && app.pending_confirm().is_none() && !app.should_quit);
 
-    // Confirming removal invokes seam once, disables persistence, clears parked update, and quits.
-    static NOTED: AtomicUsize = AtomicUsize::new(0);
-    NOTED.store(0, Ordering::SeqCst);
-    let mut app = App::new();
-    app.system_actions.request_removal = || {
-        NOTED.fetch_add(1, Ordering::SeqCst);
-    };
-    app.system_actions.persist_config = true;
-    app.system_actions.persist_scan_state = true;
+    // Confirming removal invokes host once, disables all persistence, clears parked update, and quits.
+    let dir = TempDir::new("remove_disables_persistence");
+    let host = RecordingHost::shared();
+    host.set_persistence(true);
+    host.set_snapshot_store(ScanSnapshotStore::at_path(dir.join("snapshot.json")));
+    let mut app = App::with_host(host.clone());
     app.update.restart_into = Some(PathBuf::from("winmedic-v9.9.9.exe"));
 
     app.request_remove();
-    assert_eq!(NOTED.load(Ordering::SeqCst), 0);
+    assert_eq!(host.removal_calls(), 0);
     app.confirm_pending_action();
-    assert_eq!(NOTED.load(Ordering::SeqCst), 1);
+    assert_eq!(host.removal_calls(), 1);
     assert!(app.should_quit);
-    assert!(!app.system_actions.persist_config && !app.system_actions.persist_scan_state);
+    assert!(!app.host.persistence_enabled() && !app.scan.snapshot_store.is_live());
     assert_eq!(app.update.restart_into, None);
 }
 
 #[test]
 fn copy_for_ai_uses_clipboard_seam_redacts_identity_and_resets_feedback() {
-    thread_local! {
-        static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-    fn spy_clipboard(text: &str) -> Result<(), String> {
-        COPIED.with(|buf| buf.borrow_mut().push(text.to_string()));
-        Ok(())
-    }
-    fn failing_clipboard(_text: &str) -> Result<(), String> {
-        Err("clipboard busy".to_string())
-    }
-    COPIED.with(|buf| buf.borrow_mut().clear());
-
     let ctx = AiPromptContext {
         winmedic_version: "0.19.0".to_string(),
         windows_build: "Windows 11 Pro 25H2, build 26200.9550".to_string(),
@@ -264,12 +262,12 @@ fn copy_for_ai_uses_clipboard_seam_redacts_identity_and_resets_feedback() {
     };
 
     // Unscanned app refuses without touching clipboard.
-    let mut app = App::new();
-    app.system_actions.copy_to_clipboard_fn = spy_clipboard;
+    let host = RecordingHost::shared();
+    let mut app = App::with_host(host.clone());
     assert!(app.copy_for_ai_with(&ctx).is_err() && !app.is_ai_copied());
-    assert!(COPIED.with(|buf| buf.borrow().is_empty()));
+    assert!(host.copied_texts().is_empty());
 
-    // Scanned app redacts user/host identity and delivers prompt via clipboard seam.
+    // Scanned app redacts user/host identity and delivers prompt via host clipboard.
     app.scan.duration = Some(std::time::Duration::from_secs(12));
     app.issues = vec![
         Issue::new(
@@ -291,11 +289,11 @@ fn copy_for_ai_uses_clipboard_seam_redacts_identity_and_resets_feedback() {
     assert!(app.is_ai_copied());
     assert!(!prompt.contains("SecretUser") && !prompt.contains("SECRET-BOX"));
     assert!(prompt.contains("%USERPROFILE%") && prompt.contains("<computer>"));
-    assert_eq!(COPIED.with(|buf| buf.borrow().clone()), vec![prompt]);
+    assert_eq!(host.copied_texts(), vec![prompt]);
 
     app.clear_ai_copied_feedback();
     assert!(!app.is_ai_copied());
 
-    app.system_actions.copy_to_clipboard_fn = failing_clipboard;
+    host.set_clipboard_result(Err("clipboard busy".to_string()));
     assert!(app.copy_for_ai_with(&ctx).is_err() && !app.is_ai_copied());
 }

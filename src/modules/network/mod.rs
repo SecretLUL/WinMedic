@@ -41,7 +41,10 @@ use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, is_timeout};
-use crate::utils::registry::{self, RegKeyValues};
+use crate::utils::registry::{
+    self, BackupSpec, RegData, RegKeyValues, RegValue, RegView, RegistryError, RegistryStore,
+    SafeRegistry, WindowsRegistryStore,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +53,7 @@ use tokio::time::sleep;
 
 pub struct NetworkModule {
     runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     proxy_probe: ProxyProbe,
     /// Where registry backups go.
     backup_dir: PathBuf,
@@ -89,18 +93,35 @@ impl Default for NetworkModule {
 
 impl NetworkModule {
     pub fn new() -> Self {
-        Self::with_runner(Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(runner).with_registry(registry)
     }
 
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             runner,
+            registry,
             proxy_probe: real_proxy_probe(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             auto_backup_registry: true,
             auto_restart_services: true,
             not_checked: Default::default(),
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.auto_backup_registry)
     }
 
     /// Control whether registry-editing repairs back up their target key first.
@@ -128,20 +149,24 @@ impl NetworkModule {
     }
 
     async fn configured_winhttp_proxy(&self) -> Result<Option<WinHttpProxy>, String> {
-        let keys = crate::utils::registry::query(&*self.runner, WINHTTP_KEY, false)
-            .await?
+        let keys = self
+            .safe_registry()
+            .query_key(WINHTTP_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        Ok(
-            crate::utils::registry::find(&keys, WINHTTP_KEY, "WinHttpSettings")
-                .and_then(|v| winhttp_proxy(&v.data)),
-        )
+        Ok(registry::find(&keys, WINHTTP_KEY, "WinHttpSettings")
+            .and_then(|v| winhttp_proxy(&v.data)))
     }
 
     /// Both manual proxy (`ProxyEnable`/`ProxyServer`) and automatic setup
     /// script (`AutoConfigURL`) read from [`INTERNET_SETTINGS_KEY`] in one query.
     async fn configured_internet_settings(&self) -> Result<UserInternetSettings, String> {
-        let keys = crate::utils::registry::query(&*self.runner, INTERNET_SETTINGS_KEY, false)
-            .await?
+        let keys = self
+            .safe_registry()
+            .query_key(INTERNET_SETTINGS_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
         Ok(parse_user_internet_settings(&keys))
     }
@@ -174,49 +199,36 @@ impl NetworkModule {
         let Some(url) = self.configured_autoconfig_url().await? else {
             return Ok("No automatic proxy script (AutoConfigURL) is configured.".to_string());
         };
-        if self.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_key_with(
-                    &*self.runner,
-                    INTERNET_SETTINGS_KEY,
-                    &format!("Before removing the automatic proxy script '{url}'"),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{INTERNET_SETTINGS_KEY}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &["delete", INTERNET_SETTINGS_KEY, "/v", "AutoConfigURL", "/f"],
-                Duration::from_secs(10),
-            )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "AutoConfigURL could not be removed (reg delete exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
-        match self.configured_autoconfig_url().await? {
-            None => Ok(format!(
-                "The automatic proxy script (AutoConfigURL) '{url}' was removed. To restore it, re-enter it under Settings > Network & internet > Proxy > Use setup script."
+        let safe = self.safe_registry();
+        safe.delete_value_verified(
+            INTERNET_SETTINGS_KEY,
+            "AutoConfigURL",
+            RegView::Default,
+            Some(BackupSpec::key(
+                INTERNET_SETTINGS_KEY,
+                RegView::Default,
+                format!("Before removing the automatic proxy script '{url}'"),
             )),
-            Some(still) => Err(format!(
-                "AutoConfigURL is still set to '{still}' after removal. A group policy or the program that set it is putting it back."
-            )),
-        }
+        )
+        .await
+        .map_err(|e| match e {
+            RegistryError::StillPresent { .. } => format!(
+                "AutoConfigURL is still set to '{url}' after removal. A group policy or the program that set it is putting it back."
+            ),
+            other => other.to_string(),
+        })?;
+        Ok(format!(
+            "The automatic proxy script (AutoConfigURL) '{url}' was removed. To restore it, re-enter it under Settings > Network & internet > Proxy > Use setup script."
+        ))
     }
 
     /// All local NRPT rules under [`NRPT_KEY`]; empty when the key is absent.
     async fn nrpt_rules(&self) -> Result<Vec<NrptRule>, String> {
-        let keys = registry::query(&*self.runner, NRPT_KEY, true)
-            .await?
+        let keys = self
+            .safe_registry()
+            .query_key(NRPT_KEY, RegView::Default, true)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
         Ok(parse_nrpt_rules(&keys))
     }
@@ -274,35 +286,27 @@ impl NetworkModule {
             ));
         }
         let key = rule.registry_path();
-        if self.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_key_with(
-                    &*self.runner,
+        self.safe_registry()
+            .delete_key_verified(
+                &key,
+                RegView::Default,
+                Some(BackupSpec::key(
                     &key,
-                    &format!(
+                    RegView::Default,
+                    format!(
                         "Before removing the blocking NRPT DNS policy rule '{}'",
                         rule.subkey_name
                     ),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-        let out = self
-            .runner
-            .run("reg.exe", &["delete", &key, "/f"], Duration::from_secs(10))
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "The NRPT rule '{}' could not be removed (reg delete exit code {:?}): {}",
-                rule.subkey_name,
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
+                )),
+            )
+            .await
+            .map_err(|e| match e {
+                RegistryError::StillPresent { .. } => format!(
+                    "The NRPT rule '{}' is still present after removal. A VPN client or group policy is putting it back.",
+                    rule.subkey_name
+                ),
+                other => other.to_string(),
+            })?;
         // Best-effort DNS cache flush so Dnscache drops cached negative lookups.
         let _ = self
             .runner
@@ -331,8 +335,15 @@ impl NetworkModule {
     }
 
     /// Read `EnableActiveProbing` under [`NCSI_INTERNET_KEY`].
-    async fn configured_ncsi_probing(&self) -> Result<Option<registry::RegValue>, String> {
-        registry::query_value(&*self.runner, NCSI_INTERNET_KEY, NCSI_ACTIVE_PROBING_VALUE).await
+    async fn configured_ncsi_probing(&self) -> Result<Option<RegValue>, String> {
+        self.safe_registry()
+            .read_value(
+                NCSI_INTERNET_KEY,
+                NCSI_ACTIVE_PROBING_VALUE,
+                RegView::Default,
+            )
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Re-enable NCSI active internet probing (`EnableActiveProbing = 1`)
@@ -344,58 +355,31 @@ impl NetworkModule {
                 "Windows internet connectivity probing (NCSI) is already enabled.".to_string(),
             );
         }
-        if self.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_value_with(
-                    &*self.runner,
+        self.safe_registry()
+            .set_value_verified(
+                NCSI_INTERNET_KEY,
+                NCSI_ACTIVE_PROBING_VALUE,
+                &RegData::Dword(1),
+                RegView::Default,
+                Some(BackupSpec::value(
                     NCSI_INTERNET_KEY,
                     NCSI_ACTIVE_PROBING_VALUE,
+                    RegView::Default,
                     "Before re-enabling NCSI active internet probing (EnableActiveProbing = 1)",
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{NCSI_INTERNET_KEY}\\{NCSI_ACTIVE_PROBING_VALUE}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    NCSI_INTERNET_KEY,
-                    "/v",
-                    NCSI_ACTIVE_PROBING_VALUE,
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "1",
-                    "/f",
-                ],
-                Duration::from_secs(10),
+                )),
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "EnableActiveProbing could not be set to 1 (reg add exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
-        let after = self.configured_ncsi_probing().await?;
-        if after.as_ref().and_then(|v| v.number()) == Some(1) {
-            Ok(
-                "Windows internet connectivity probing (NCSI) is enabled again (EnableActiveProbing = 1). The taskbar status and Store, Office, or OneDrive connectivity update on the next network check or after reconnecting."
-                    .to_string(),
-            )
-        } else {
-            Err(
-                "EnableActiveProbing did not stay set to 1 after the change. A group policy or privacy tool is reverting it."
-                    .to_string(),
-            )
-        }
+            .await
+            .map_err(|e| match e {
+                RegistryError::VerifyMismatch { .. } => {
+                    "EnableActiveProbing did not stay set to 1 after the change. A group policy or privacy tool is reverting it."
+                        .to_string()
+                }
+                other => other.to_string(),
+            })?;
+        Ok(
+            "Windows internet connectivity probing (NCSI) is enabled again (EnableActiveProbing = 1). The taskbar status and Store, Office, or OneDrive connectivity update on the next network check or after reconnecting."
+                .to_string(),
+        )
     }
 
     /// Switch the user's proxy off, then read the setting back. The proxy's
@@ -404,53 +388,28 @@ impl NetworkModule {
         let Some(server) = self.configured_user_proxy().await? else {
             return Ok("The proxy is already switched off.".to_string());
         };
-        if self.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_key_with(
-                    &*self.runner,
+        self.safe_registry()
+            .set_value_verified(
+                INTERNET_SETTINGS_KEY,
+                "ProxyEnable",
+                &RegData::Dword(0),
+                RegView::Default,
+                Some(BackupSpec::key(
                     INTERNET_SETTINGS_KEY,
-                    &format!("Before switching off the user proxy '{server}'"),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{INTERNET_SETTINGS_KEY}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    INTERNET_SETTINGS_KEY,
-                    "/v",
-                    "ProxyEnable",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "0",
-                    "/f",
-                ],
-                Duration::from_secs(10),
+                    RegView::Default,
+                    format!("Before switching off the user proxy '{server}'"),
+                )),
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "The proxy could not be switched off (reg add exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
-        match self.configured_user_proxy().await? {
-            None => Ok(format!(
-                "The proxy {server} is switched off. Its address is kept: to use it again, switch on 'Use a proxy server' under Settings > Network & internet > Proxy."
-            )),
-            Some(_) => Err(format!(
-                "The proxy {server} is still switched on after the change. A group policy or the program that set it is putting it back."
-            )),
-        }
+            .await
+            .map_err(|e| match e {
+                RegistryError::VerifyMismatch { .. } => format!(
+                    "The proxy {server} is still switched on after the change. A group policy or the program that set it is putting it back."
+                ),
+                other => other.to_string(),
+            })?;
+        Ok(format!(
+            "The proxy {server} is switched off. Its address is kept: to use it again, switch on 'Use a proxy server' under Settings > Network & internet > Proxy."
+        ))
     }
 
     /// `Ok(())` as soon as one endpoint of `server` answers, otherwise what
@@ -473,28 +432,24 @@ impl NetworkModule {
         let Some(before) = self.configured_winhttp_proxy().await? else {
             return Ok("WinHTTP already connects directly.".to_string());
         };
-        if self.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_key_with(
-                    &*self.runner,
-                    WINHTTP_KEY,
-                    &format!("Before resetting the WinHTTP proxy '{}'", before.server),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{WINHTTP_KEY}' failed ({e}). Nothing was changed."
+        let backups = [BackupSpec::key(
+            WINHTTP_KEY,
+            RegView::Default,
+            format!("Before resetting the WinHTTP proxy '{}'", before.server),
+        )];
+        let (_, out) = self
+            .safe_registry()
+            .run_with_backups(&backups, || async {
+                self.runner
+                    .run(
+                        "netsh.exe",
+                        &["winhttp", "reset", "proxy"],
+                        Duration::from_secs(15),
                     )
-                })?;
-        }
-        let out = self
-            .runner
-            .run(
-                "netsh.exe",
-                &["winhttp", "reset", "proxy"],
-                Duration::from_secs(15),
-            )
-            .await?;
+                    .await
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         if !out.success {
             // Without elevation: "Error writing proxy settings. (5)".
             let said = [out.stdout.trim(), out.stderr.trim()]
@@ -536,8 +491,11 @@ impl NetworkModule {
     }
 
     async fn tcpip_interfaces(&self) -> Result<Vec<RegKeyValues>, String> {
-        Ok(registry::query(&*self.runner, TCPIP_INTERFACES_KEY, true)
-            .await?
+        Ok(self
+            .safe_registry()
+            .query_key(TCPIP_INTERFACES_KEY, RegView::Default, true)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default())
     }
 
@@ -615,57 +573,45 @@ impl NetworkModule {
                 servers.join(", ")
             ));
         }
-        if self.auto_backup_registry {
-            let key = format!(r"{TCPIP_INTERFACES_KEY}\{}", adapter.guid);
-            let backup_mgr = RegBackupManager::with_dir(self.backup_dir.clone());
-            backup_mgr
-                .export_key_with(
-                    &*self.runner,
-                    &key,
-                    &format!("Before resetting the DNS servers of '{}'", adapter.name),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-            // `Set-DnsClientServerAddress -ResetServerAddresses` resets both
-            // IPv4 and IPv6 DNS servers on the interface; back up Tcpip6 too
-            // when it exists so rollback preserves any IPv6 DNS entries.
-            let key6 = format!(
-                r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{}",
-                adapter.guid
-            );
-            if let Ok(Some(keys)) = registry::query(&*self.runner, &key6, false).await
-                && keys.iter().any(|k| {
-                    k.key.to_ascii_lowercase().contains("tcpip6")
-                        && k.value("NameServer")
-                            .is_some_and(|v| !v.data.trim().is_empty())
-                })
-            {
-                backup_mgr
-                    .export_key_with(
-                        &*self.runner,
-                        &key6,
-                        &format!(
-                            "Before resetting the IPv6 DNS servers of '{}'",
-                            adapter.name
-                        ),
-                    )
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "Aborted: the registry backup of '{key6}' failed ({e}). Nothing was changed."
-                        )
-                    })?;
-            }
+        let safe = self.safe_registry();
+        let mut backups = vec![BackupSpec::key(
+            format!(r"{TCPIP_INTERFACES_KEY}\{}", adapter.guid),
+            RegView::Default,
+            format!("Before resetting the DNS servers of '{}'", adapter.name),
+        )];
+        // `Set-DnsClientServerAddress -ResetServerAddresses` resets both
+        // IPv4 and IPv6 DNS servers on the interface; back up Tcpip6 too
+        // when it has static servers so rollback preserves IPv6 DNS entries.
+        let key6 = format!(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{}",
+            adapter.guid
+        );
+        if self.auto_backup_registry
+            && let Ok(Some(keys)) = safe.query_key(&key6, RegView::Default, false).await
+            && keys.iter().any(|k| {
+                k.key.to_ascii_lowercase().contains("tcpip6")
+                    && k.value("NameServer")
+                        .is_some_and(|v| !v.data.trim().is_empty())
+            })
+        {
+            backups.push(BackupSpec::key(
+                key6,
+                RegView::Default,
+                format!(
+                    "Before resetting the IPv6 DNS servers of '{}'",
+                    adapter.name
+                ),
+            ));
         }
 
-        let out = self
-            .runner
-            .run_powershell(&reset_dns_script(&adapter.guid), Duration::from_secs(30))
-            .await?;
+        let (_, out) = safe
+            .run_with_backups(&backups, || async {
+                self.runner
+                    .run_powershell(&reset_dns_script(&adapter.guid), Duration::from_secs(30))
+                    .await
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         let still = static_dns_servers(&self.tcpip_interfaces().await?, &adapter.guid);
         if !still.is_empty() {
             return Err(format!(
@@ -1703,12 +1649,16 @@ impl DiagnosticModule for NetworkModule {
         )
         .await;
 
-        let catalog = match registry::query(&*self.runner, WINSOCK_CATALOG, true).await {
+        let catalog = match self
+            .safe_registry()
+            .query_key(WINSOCK_CATALOG, RegView::Default, true)
+            .await
+        {
             Ok(Some(keys)) => winsock_catalog_providers(&keys).ok_or_else(|| {
                 "an entry holds no provider path, or the catalog's key was not listed".to_string()
             }),
             Ok(None) => Err("reg query found no catalog".to_string()),
-            Err(err) => Err(err),
+            Err(err) => Err(err.to_string()),
         };
         match catalog {
             // A catalog that could not be read is not one without providers
@@ -1856,24 +1806,20 @@ impl DiagnosticModule for NetworkModule {
             // addresses and DNS servers, which have nothing to do with a
             // catalog entry whose file is gone.
             "net_winsock_corrupt" => {
-                if self.auto_backup_registry {
-                    RegBackupManager::with_dir(self.backup_dir.clone())
-                        .export_key_with(
-                            &*self.runner,
-                            WINSOCK_CATALOG,
-                            "Before resetting the Winsock catalog (netsh winsock reset)",
-                        )
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "Aborted: the registry backup of '{WINSOCK_CATALOG}' failed ({e}). Nothing was changed."
-                            )
-                        })?;
-                }
-                let out = self
-                    .runner
-                    .run("netsh.exe", &["winsock", "reset"], Duration::from_secs(30))
-                    .await?;
+                let backups = [BackupSpec::key(
+                    WINSOCK_CATALOG,
+                    RegView::Default,
+                    "Before resetting the Winsock catalog (netsh winsock reset)",
+                )];
+                let (_, out) = self
+                    .safe_registry()
+                    .run_with_backups(&backups, || async {
+                        self.runner
+                            .run("netsh.exe", &["winsock", "reset"], Duration::from_secs(30))
+                            .await
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if out.success {
                     Ok(
                         "The Winsock catalog was reset. It takes effect after a restart."

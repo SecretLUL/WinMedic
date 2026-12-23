@@ -123,7 +123,7 @@ async fn test_tier3_engine_full_scan_dry_run_then_real_repair_lifecycle() {
         }
         evts
     });
-    let (succeeded, failed) = engine
+    let outcome = engine
         .run_repairs(
             &mut detected_issues,
             RepairOptions {
@@ -141,7 +141,7 @@ async fn test_tier3_engine_full_scan_dry_run_then_real_repair_lifecycle() {
             .iter()
             .any(|e| matches!(e, RepairEvent::DryRunStarted { .. }))
     );
-    assert_eq!((succeeded, failed), (1, 0));
+    assert_eq!(outcome.counts(), (1, 0));
     assert!(
         !detected_issues
             .iter()
@@ -159,7 +159,7 @@ async fn test_tier3_engine_full_scan_dry_run_then_real_repair_lifecycle() {
         }
         evts
     });
-    let (succeeded, failed) = engine
+    let outcome = engine
         .run_repairs(
             &mut detected_issues,
             RepairOptions {
@@ -179,7 +179,7 @@ async fn test_tier3_engine_full_scan_dry_run_then_real_repair_lifecycle() {
             result: Ok(Repaired::Changed(_))
         } if issue_id == "sys_clean_winsxs"
     )));
-    assert_eq!((succeeded, failed), (1, 0));
+    assert_eq!(outcome.counts(), (1, 0));
     assert!(
         detected_issues
             .iter()
@@ -250,10 +250,9 @@ async fn test_tier3_triage_selection_winsxs_browser_with_dry_run() {
         }
     }
 
-    let (repaired_issues, (fixed, failed)) = fix_handle.await.unwrap();
+    let (repaired_issues, outcome) = fix_handle.await.unwrap();
     assert!(dry_run_started);
-    assert_eq!(fixed, 2);
-    assert_eq!(failed, 0);
+    assert_eq!(outcome.counts(), (2, 0));
 
     // In dry-run, issues remain is_fixed = false and files are untouched.
     assert!(!repaired_issues[0].is_fixed);
@@ -309,8 +308,8 @@ async fn test_tier3_triage_selection_logs_temp_with_real_fix() {
 
     while let Some(_evt) = rx.recv().await {}
 
-    let (repaired_issues, (fixed, _failed)) = fix_handle.await.unwrap();
-    assert_eq!(fixed, 1);
+    let (repaired_issues, outcome) = fix_handle.await.unwrap();
+    assert_eq!(outcome.fixed_count, 1);
     assert!(repaired_issues[0].is_fixed);
     // Only the system temp was swept; the unrelated log file survives.
     assert!(!temp_payload.exists());
@@ -581,9 +580,9 @@ async fn test_tier3_repair_cancellation_between_cleaner_fixes() {
         }
     }
 
-    let (repaired_issues, (fixed, _)) = fix_handle.await.unwrap();
+    let (repaired_issues, outcome) = fix_handle.await.unwrap();
     assert!(cancelled);
-    assert_eq!(fixed, 0);
+    assert_eq!(outcome.fixed_count, 0);
     assert!(!repaired_issues[0].is_fixed);
 }
 
@@ -660,7 +659,6 @@ async fn test_tier3_mixed_cleaner_and_integrity_repairs() {
 
     while let Some(_evt) = rx.recv().await {}
 
-    let (_, (fixed, failed)) = fix_handle.await.unwrap();
-    assert_eq!(fixed, 2);
-    assert_eq!(failed, 0);
+    let (_, outcome) = fix_handle.await.unwrap();
+    assert_eq!(outcome.counts(), (2, 0));
 }

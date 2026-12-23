@@ -10,7 +10,10 @@ use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cli::{CliArgs, crash_mode, run_headless, run_inspection, run_retired_helper, run_uninstall};
+use cli::{
+    CliArgs, CliCommand, run_headless_command, run_inspection_command, run_retired_helper,
+    run_uninstall,
+};
 use engine::exit_code;
 use utils::admin::is_admin;
 
@@ -43,14 +46,21 @@ fn main() -> ExitCode {
             return ExitCode::from(exit_code::from_command_line(error.use_stderr()));
         }
     };
+    let command = match CliCommand::resolve(args) {
+        Ok(command) => command,
+        Err(err) => {
+            eprintln!("WinMedic: {err}");
+            return ExitCode::from(exit_code::USAGE);
+        }
+    };
     if let Some(dir) = safety::audit::AuditLogger::real().log_dir() {
-        utils::crash_log::install(dir.to_path_buf(), crash_mode(&args));
+        utils::crash_log::install(dir.to_path_buf(), command.crash_mode());
     }
 
     // A panic nothing caught on its way here has left its crash log by now. It
     // ends the run with the exit code for WinMedic itself failing, not the 101
     // Rust exits with.
-    match std::panic::catch_unwind(AssertUnwindSafe(move || run(args))) {
+    match std::panic::catch_unwind(AssertUnwindSafe(move || run(command))) {
         Ok(Ok(code)) => ExitCode::from(code),
         Ok(Err(err)) => {
             eprintln!("WinMedic: {}", err);
@@ -119,12 +129,12 @@ fn load_dlls_from_system32_only() {
 /// inside a runtime, and `run_gui` has to build one it can hold open for the
 /// life of the window — building a runtime from inside another one panics.
 /// Each branch therefore owns its own.
-fn run(args: CliArgs) -> Result<u8, Box<dyn std::error::Error>> {
+fn run(command: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
     // Read-only inspection commands (`--status`, `--show`, `--list-modules`,
     // `--history`) do not mutate Windows, so they run cleanly without
     // Administrator rights, leftover sweeping, or spawning a Tokio runtime.
-    if args.is_read_only_inspection() {
-        return Ok(run_inspection(&args));
+    if let CliCommand::Inspect { command, output } = command {
+        return Ok(run_inspection_command(&command, output));
     }
 
     // The manifest has Windows ask for Administrator rights before WinMedic
@@ -133,7 +143,7 @@ fn run(args: CliArgs) -> Result<u8, Box<dyn std::error::Error>> {
     // check and repair would then fail on "access denied".
     if !is_admin() {
         const WHY: &str = "WinMedic needs Administrator rights. Start it as Administrator.";
-        if args.is_headless() || args.uninstall {
+        if command.uses_console() {
             eprintln!("WinMedic: {WHY}");
         } else {
             utils::console::show_error_dialog("WinMedic", WHY);
@@ -152,19 +162,20 @@ fn run(args: CliArgs) -> Result<u8, Box<dyn std::error::Error>> {
     // Windows' once-a-day limit for them lifted; this start puts it back.
     safety::restore_point::put_back_daily_limit();
 
-    if args.uninstall {
-        return Ok(run_uninstall(args.purge));
-    }
-
-    if args.helper {
-        utils::console::release_console_if_owned();
-        return Ok(run_retired_helper());
-    }
-
-    if args.is_headless() {
-        utils::cmd::block_on_bounded_shutdown(run_headless(args), HEADLESS_RUNTIME_SHUTDOWN_GRACE)?
-    } else {
-        run_gui()
+    match command {
+        CliCommand::Gui => run_gui(),
+        CliCommand::Helper => {
+            utils::console::release_console_if_owned();
+            Ok(run_retired_helper())
+        }
+        CliCommand::Uninstall { purge } => Ok(run_uninstall(purge)),
+        CliCommand::Inspect { command, output } => Ok(run_inspection_command(&command, output)),
+        headless @ (CliCommand::Fix(_) | CliCommand::Safety { .. } | CliCommand::Scan(_)) => {
+            utils::cmd::block_on_bounded_shutdown(
+                run_headless_command(headless),
+                HEADLESS_RUNTIME_SHUTDOWN_GRACE,
+            )?
+        }
     }
 }
 
@@ -192,9 +203,10 @@ fn run_gui() -> Result<u8, Box<dyn std::error::Error>> {
         std::panic::catch_unwind(AssertUnwindSafe(gui::run_native))
     };
 
-    // A repair the window cancelled to close may have left services stopped
-    // or a Windows ISO mounted; both are cleaned up on this runtime, which has
-    // to live that long.
+    // The engine waits for this after every repair run that ends normally. A
+    // panic in the window or in a run skips that, and may leave services
+    // stopped or a Windows ISO mounted; both are cleaned up on this runtime,
+    // which has to live that long. With nothing pending it returns at once.
     runtime.block_on(async {
         tokio::join!(
             utils::service::started_again(utils::service::START_AGAIN_LIMIT),

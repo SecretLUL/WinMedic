@@ -379,7 +379,10 @@ async fn fix_restarts_wsearch_when_reg_write_or_readback_fails() {
         .fix(SEARCH_INDEX_CORRUPT_ID, None)
         .await
         .unwrap_err();
-    assert!(err_rb.contains("Verification failed"), "{err_rb}");
+    assert!(
+        err_rb.contains("SetupCompletedSuccessfully") && err_rb.contains("0x1"),
+        "{err_rb}"
+    );
     assert!(err_rb.contains("WSearch was started again"), "{err_rb}");
     assert!(
         mock_readback_fail

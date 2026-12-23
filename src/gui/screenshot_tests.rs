@@ -18,8 +18,7 @@ fn rich_easy_result_app(theme: ThemePreference) -> App {
     let mut app = easy_fresh_app();
     app.config.theme = theme;
     app.scan.duration = Some(Duration::from_secs(38));
-    app.scan.health_score = 62;
-    app.status_message = Some("Scan finished: 3 issues found (health: 62/100)".into());
+    app.status_message = Some("Scan finished: 3 issues found (health: 63/100)".into());
 
     let mut dism = Issue::new(
         "sys_dism_corrupt",
@@ -127,7 +126,6 @@ fn rich_easy_restart_app(theme: ThemePreference) -> App {
 fn rich_advanced_findings_app(theme: ThemePreference) -> App {
     let mut app = fresh_app();
     app.config.theme = theme;
-    app.scan.health_score = 68;
     app.scan.last_timestamp = Some("2026-12-12 00:15".into());
     app.scan.duration = Some(Duration::from_secs(42));
     app.scan
@@ -259,9 +257,8 @@ fn rich_banners_all_app(theme: ThemePreference) -> App {
 fn rich_unicode_cjk_app(theme: ThemePreference) -> App {
     let mut app = fresh_app();
     app.config.theme = theme;
-    app.scan.health_score = 76;
     app.scan.duration = Some(Duration::from_secs(21));
-    app.search_query = "ÄÖÜ".into();
+    app.set_search_query("ÄÖÜ");
     app.status_message = Some("Prüfung abgeschlossen · 日本語テスト / 中文测试 / 한국어".into());
     app.issues = vec![
         Issue::new(
@@ -411,7 +408,7 @@ fn capture_all_visual_screenshots() {
         confirm.config.theme = theme;
         confirm.active_tab = TAB_SETTINGS;
         confirm.open_settings_page(SettingsPage::General);
-        confirm.pending_confirm = Some(ConfirmRequest::Remove);
+        confirm.open_confirm(ConfirmRequest::Remove);
         capture(
             &format!("modal_confirm_{tag}_960x640"),
             confirm,
@@ -422,7 +419,7 @@ fn capture_all_visual_screenshots() {
 
         // 8. modal_help_{dark,light}_960x640.png
         let mut help = rich_advanced_findings_app(theme);
-        help.overlays.show_help = true;
+        help.open_help();
         capture(&format!("modal_help_{tag}_960x640"), help, 960, 640, noop);
 
         // 9. advanced_findings_{dark,light}_{960x640,1280x820}.png
@@ -542,7 +539,7 @@ fn capture_copy_ai_and_diff_screenshots() {
     ] {
         // Easy Mode (960x640): ScanDiff + Copy for AI button visible with open advice & fixable issues.
         let mut easy_app = rich_easy_result_app(theme);
-        let easy_diff = make_diff(&easy_app.issues, easy_app.scan.health_score);
+        let easy_diff = make_diff(&easy_app.issues, easy_app.health_score());
         easy_app.scan.last_diff = Some(easy_diff);
         let h_easy = GuiHarness::sized(easy_app, 960, 640);
         let buf = h_easy.save_png(&out_dir.join(format!("easy_diff_copy_ai_{tag}_960x640.png")));
@@ -552,7 +549,6 @@ fn capture_copy_ai_and_diff_screenshots() {
         let mut easy_advice = easy_fresh_app();
         easy_advice.config.theme = theme;
         easy_advice.scan.duration = Some(Duration::from_secs(31));
-        easy_advice.scan.health_score = 82;
         let tdr = Issue::new(
             "crash_gpu_tdr_resets",
             "crash_analysis",
@@ -567,7 +563,8 @@ fn capture_copy_ai_and_diff_screenshots() {
         )
         .with_advice_only();
         easy_advice.issues = vec![tdr];
-        easy_advice.scan.last_diff = Some(make_diff(&easy_advice.issues, 82));
+        let advice_health = easy_advice.health_score();
+        easy_advice.scan.last_diff = Some(make_diff(&easy_advice.issues, advice_health));
         easy_advice.overlays.ai_copied_at = Some(Instant::now());
         easy_advice.status_message =
             Some("Copied redacted diagnostic summary for AI to clipboard.".into());
@@ -577,8 +574,7 @@ fn capture_copy_ai_and_diff_screenshots() {
 
         // Advanced Mode (960x640 min width): Verify RGB/Aurora "Copy for AI" button and layout.
         let mut adv_min_ai = rich_advanced_findings_app(theme);
-        adv_min_ai.scan.last_diff =
-            Some(make_diff(&adv_min_ai.issues, adv_min_ai.scan.health_score));
+        adv_min_ai.scan.last_diff = Some(make_diff(&adv_min_ai.issues, adv_min_ai.health_score()));
         let h_adv_min_ai = GuiHarness::sized(adv_min_ai, 960, 640);
         let buf = h_adv_min_ai
             .save_png(&out_dir.join(format!("advanced_diff_copy_ai_{tag}_960x640.png")));
@@ -586,7 +582,7 @@ fn capture_copy_ai_and_diff_screenshots() {
 
         // Advanced Mode (1280x820): ScanDiff strip + Copy for AI button + Findings master-detail.
         let mut adv_app = rich_advanced_findings_app(theme);
-        let adv_diff = make_diff(&adv_app.issues, adv_app.scan.health_score);
+        let adv_diff = make_diff(&adv_app.issues, adv_app.health_score());
         adv_app.scan.last_diff = Some(adv_diff);
         let h_adv = GuiHarness::sized(adv_app, 1280, 820);
         let buf =
@@ -595,7 +591,7 @@ fn capture_copy_ai_and_diff_screenshots() {
 
         // Advanced Mode (960x640 min width): Verify zero clipping/overflow with ScanDiff + Copied for AI.
         let mut adv_min = rich_advanced_findings_app(theme);
-        let adv_min_diff = make_diff(&adv_min.issues, adv_min.scan.health_score);
+        let adv_min_diff = make_diff(&adv_min.issues, adv_min.health_score());
         adv_min.scan.last_diff = Some(adv_min_diff);
         adv_min.overlays.ai_copied_at = Some(Instant::now());
         adv_min.status_message =

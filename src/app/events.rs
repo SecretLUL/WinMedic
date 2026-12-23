@@ -9,12 +9,15 @@ use super::archive::split as split_archived;
 use super::state::{AI_COPIED_FEEDBACK_DURATION, App, ModuleScanProgress, carry_over};
 use super::{BackgroundEvent, ConfirmRequest, push_bounded_log};
 use crate::engine::issue::Issue;
-use crate::engine::runner::{DiagnosticEngine, RepairEvent, ScanEvent};
+use crate::engine::runner::{
+    IssueRepairDisposition, RepairEvent, RepairRunOutcome, RepairTermination, ScanEvent,
+};
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot};
 use crate::modules::ModuleStatus;
 use crate::utils::progress::percent;
 use std::time::Instant;
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::oneshot::error::TryRecvError as OneshotTryRecvError;
 
 impl App {
     pub fn process_background_events(&mut self) {
@@ -199,7 +202,6 @@ impl App {
                         self.module_statuses = before.module_statuses;
                         self.scan.module_progress_list = before.module_progress_list;
                         self.scan.not_checked = before.not_checked;
-                        self.scan.health_score = before.health_score;
                         self.scan.last_diff = before.last_diff;
                         self.repair.last_repair = before.last_repair;
                         self.repair.last_simulation = before.last_simulation;
@@ -233,7 +235,6 @@ impl App {
                 }
                 // The engine counted the archived findings too.
                 ScanEvent::ScanCompleted { .. } => {
-                    self.scan.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
                     self.scan.overall_progress = 100;
                     self.scan.is_scanning = false;
                     scan_ended = Some(ScanEnd::Completed);
@@ -250,7 +251,7 @@ impl App {
                     };
                     self.status_message = Some(format!(
                         "Scan finished: health {} / 100{gap}",
-                        self.scan.health_score
+                        self.health_score()
                     ));
                 }
             }
@@ -264,7 +265,6 @@ impl App {
                 self.module_statuses = before.module_statuses;
                 self.scan.module_progress_list = before.module_progress_list;
                 self.scan.not_checked = before.not_checked;
-                self.scan.health_score = before.health_score;
                 self.scan.last_diff = before.last_diff;
                 self.repair.last_repair = before.last_repair;
                 self.repair.last_simulation = before.last_simulation;
@@ -300,11 +300,8 @@ impl App {
                 // Compute before/after diff against the previously persisted
                 // scan snapshot, and update the baseline only when every module
                 // completed without failing.
-                let snapshot = ScanSnapshot::from_issues_at(
-                    &self.issues,
-                    self.scan.health_score,
-                    completed_ts,
-                );
+                let snapshot =
+                    ScanSnapshot::from_issues_at(&self.issues, self.health_score(), completed_ts);
                 self.scan.last_diff = self
                     .scan
                     .snapshot_store
@@ -364,12 +361,14 @@ impl App {
         push_bounded_log(&mut self.repair.console_lines, line);
     }
 
-    fn process_repair_events(&mut self) {
-        let mut repair_ended = false;
-        let mut repair_recorded = false;
+    /// Drain live repair progress events (`RepairEvent`) for UI progress
+    /// display and console output. The one event that changes findings is
+    /// `FixFinished`, which records and saves its repair right away;
+    /// [`RepairRunOutcome`] settles everything else when the run ends.
+    ///
+    /// Returns `true` when the progress channel has disconnected.
+    fn drain_repair_progress_events(&mut self) -> bool {
         let mut disconnected = false;
-        // Taken out while it drains, so that handling an event can reach the
-        // rest of `App`; see `process_scan_events`.
         if let Some(mut rx) = self.repair.event_rx.take() {
             loop {
                 let event = match rx.try_recv() {
@@ -391,73 +390,19 @@ impl App {
                         );
                     }
                     RepairEvent::VssStarted => {
-                        self.repair.vss_started_at = Some(Instant::now());
                         self.start_repair_step("Creating a restore point");
                         push_bounded_log(
                             &mut self.repair.console_lines,
                             "Creating a Windows System Restore point (VSS)...",
                         );
                     }
-                    RepairEvent::VssCompleted {
-                        success: _,
-                        message,
-                    } => {
-                        self.repair.vss_seconds = self
-                            .repair
-                            .vss_started_at
-                            .take()
-                            .map(|started| started.elapsed().as_secs());
+                    RepairEvent::VssCompleted { message, .. } => {
                         push_bounded_log(
                             &mut self.repair.console_lines,
                             format!("VSS: {}", message),
                         );
                     }
-                    RepairEvent::RestorePointMissing { message } => {
-                        self.repair.is_fixing = false;
-                        self.repair.vss_failed = true;
-                        repair_ended = true;
-                        // Recalculate health score now so any VSS prerequisite
-                        // repair that already succeeded before restore-point
-                        // creation failed is reflected in both UI and saved
-                        // `last_scan.json`.
-                        self.scan.health_score =
-                            DiagnosticEngine::calculate_health_score(&self.issues);
-                        if self.repair.fixed_count > 0 || self.repair.failed_count > 0 {
-                            self.record_repair_run();
-                        }
-                        if self.repair.fixed_count > 0 {
-                            let fixed = self.repair.fixed_count;
-                            let noun = if fixed == 1 { "repair" } else { "repairs" };
-                            push_bounded_log(
-                                &mut self.repair.console_lines,
-                                format!(
-                                    "[STOP] Stopped after {fixed} prerequisite {noun} - no further repairs started: {message}"
-                                ),
-                            );
-                            self.status_message = Some(format!(
-                                "Stopped after {fixed} prerequisite {noun}: Windows created no restore point."
-                            ));
-                        } else {
-                            push_bounded_log(
-                                &mut self.repair.console_lines,
-                                format!("[STOP] Nothing was repaired: {message}"),
-                            );
-                            self.status_message = Some(
-                                "Nothing was repaired: Windows created no restore point."
-                                    .to_string(),
-                            );
-                        }
-                        if !self.quit_when_repairs_end {
-                            let req = ConfirmRequest::RepairWithoutRestorePoint { reason: message };
-                            if self.pending_confirm.is_none() {
-                                self.pending_confirm = Some(req);
-                            } else {
-                                self.overlays.deferred_confirm = Some(req);
-                            }
-                        }
-                    }
-                    RepairEvent::FixStarted { issue_id: _, title } => {
-                        self.repair.fix_started_at = Some(Instant::now());
+                    RepairEvent::FixStarted { title, .. } => {
                         self.start_repair_step(&title);
                         push_bounded_log(
                             &mut self.repair.console_lines,
@@ -468,61 +413,24 @@ impl App {
                             },
                         );
                     }
-                    RepairEvent::FixStep { issue_id: _, step } => {
+                    RepairEvent::FixStep { step, .. } => {
                         if self.repair.current_fix_title != step {
                             self.start_repair_step(&step);
                         }
                     }
-                    RepairEvent::FixOutput { issue_id: _, line } => {
+                    RepairEvent::FixOutput { line, .. } => {
                         self.push_fix_output(line);
                     }
                     RepairEvent::FixFinished { issue_id, result } => {
                         self.end_repair_step();
-                        let fix_secs = self
-                            .repair
-                            .fix_started_at
-                            .take()
-                            .map(|started| started.elapsed().as_secs());
-                        // A simulation must never flip an issue to "fixed".
+                        // Now, not when the run ends: what this repair did
+                        // stays on record whatever ends WinMedic before the
+                        // last one is through. A simulation changes nothing.
                         if !self.dry_run
                             && let Some(issue) = self.issues.iter_mut().find(|i| i.id == issue_id)
                         {
                             issue.record_repair(&result);
-                            // Now, not when the run ends: what this repair
-                            // did stays on record whatever ends WinMedic
-                            // before the last one is through.
-                            repair_recorded = true;
-                        }
-                        // For the usage report: the check's word, the built-in
-                        // fix kind, and a count — nothing of the PC itself.
-                        if !self.dry_run
-                            && let Some(check) = self
-                                .issues
-                                .iter()
-                                .find(|i| i.id == issue_id)
-                                .map(|i| i.module_id.clone())
-                        {
-                            let fix = crate::utils::usage_data::fix_kind(&issue_id);
-                            if let Some(secs) = fix_secs
-                                && self
-                                    .repair
-                                    .slowest
-                                    .as_ref()
-                                    .is_none_or(|(_, _, prev)| secs >= *prev)
-                            {
-                                self.repair.slowest = Some((check.clone(), fix, secs));
-                            }
-                            let counts = self.repair.tally.entry(check).or_default();
-                            match &result {
-                                Ok(_) => counts.repaired += 1,
-                                Err(err) => {
-                                    counts.failed += 1;
-                                    self.repair.last_failed = Some((
-                                        fix,
-                                        crate::utils::usage_data::failure_reason_kind(err),
-                                    ));
-                                }
-                            }
+                            self.save_scan_state();
                         }
                         match result {
                             Ok(repaired) => {
@@ -541,139 +449,231 @@ impl App {
                             }
                         }
                     }
-                    RepairEvent::FixCancelled { issue_id } => {
+                    RepairEvent::FixCancelled { .. } => {
                         self.end_repair_step();
-                        let fix_secs = self
-                            .repair
-                            .fix_started_at
-                            .take()
-                            .map(|started| started.elapsed().as_secs());
-                        if !self.dry_run
-                            && let Some(issue) = self.issues.iter_mut().find(|i| i.id == issue_id)
-                        {
-                            issue.is_fixed = false;
-                            issue.is_reboot_pending = false;
-                            issue.fix_error = Some("Cancelled by the user.".to_string());
-                            repair_recorded = true;
-                        }
-                        if !self.dry_run
-                            && let Some(check) = self
-                                .issues
-                                .iter()
-                                .find(|i| i.id == issue_id)
-                                .map(|i| i.module_id.clone())
-                        {
-                            let fix = crate::utils::usage_data::fix_kind(&issue_id);
-                            if let Some(secs) = fix_secs
-                                && self
-                                    .repair
-                                    .slowest
-                                    .as_ref()
-                                    .is_none_or(|(_, _, prev)| secs >= *prev)
-                            {
-                                self.repair.slowest = Some((check.clone(), fix, secs));
-                            }
-                            self.repair.tally.entry(check).or_default().cancelled += 1;
-                            self.repair.cancelled_fix = Some(fix);
-                        }
                         push_bounded_log(
                             &mut self.repair.console_lines,
                             "[STOP] Repair cancelled by the user.".to_string(),
                         );
                     }
-                    RepairEvent::RepairsCancelled {
-                        fixed_count,
-                        failed_count,
-                        remaining,
-                    } => {
-                        self.repair.is_fixing = false;
-                        self.repair.remaining_on_cancel = remaining as u64;
-                        repair_ended = true;
-                        self.repair.fixed_count = fixed_count;
-                        self.repair.failed_count = failed_count;
-                        self.record_repair_run();
-                        self.scan.health_score =
-                            DiagnosticEngine::calculate_health_score(&self.issues);
-                        let msg = format!(
-                            "Repairs cancelled: {} done, {} failed, {} never attempted.",
-                            fixed_count, failed_count, remaining
-                        );
-                        push_bounded_log(&mut self.repair.console_lines, format!("[STOP] {}", msg));
-                        self.status_message = Some(msg);
-                    }
-                    RepairEvent::AllRepairsCompleted {
-                        fixed_count,
-                        failed_count,
-                    } => {
-                        self.repair.is_fixing = false;
-                        repair_ended = true;
-                        self.repair.fixed_count = fixed_count;
-                        self.repair.failed_count = failed_count;
-                        self.record_repair_run();
-                        self.scan.health_score =
-                            DiagnosticEngine::calculate_health_score(&self.issues);
-                        self.status_message = Some(if self.dry_run {
-                            format!(
-                                "Simulation finished: {} repair(s) planned, nothing changed.",
-                                fixed_count
-                            )
-                        } else {
-                            format!(
-                                "Repairs finished: {} fixed, {} failed",
-                                fixed_count, failed_count
-                            )
-                        });
-
-                        // A restart that is due is offered by the banner and,
-                        // in Easy mode, by the page; it never opens a dialog
-                        // by itself. A key pressed just as the run ended
-                        // would have answered it and restarted the PC at
-                        // once, like the update notice below.
-                    }
+                    // Authoritative final state arrives via `RepairRunOutcome`
+                    // on `self.repair.outcome_rx`.
+                    RepairEvent::RestorePointMissing { .. }
+                    | RepairEvent::RepairsCancelled { .. }
+                    | RepairEvent::AllRepairsCompleted { .. } => {}
                 }
             }
-            self.repair.event_rx = Some(rx);
-        }
-        if !repair_ended && disconnected {
-            self.repair.is_fixing = false;
-            repair_ended = true;
-            self.scan.health_score = DiagnosticEngine::calculate_health_score(&self.issues);
-            let msg = "Repairs stopped unexpectedly.".to_string();
-            push_bounded_log(&mut self.repair.console_lines, format!("[X] {}", msg));
-            self.status_message = Some(msg);
-        }
-        if repair_recorded && !repair_ended {
-            self.save_scan_state();
-        }
-        if repair_ended {
-            if !self.dry_run && self.repair.fixed_count > 0 {
-                self.scan.last_diff = None;
+            if !disconnected {
+                self.repair.event_rx = Some(rx);
             }
-            self.repair.current_fix_title.clear();
-            self.end_repair_step();
-            self.repair.event_rx = None;
-            self.cancel_token = None;
-            self.safety.audit_entries = self.safety.audit_logger.recent_history();
-            self.safety.backup_records = (self.system_actions.list_backups)();
-            self.clamp_backup_selection();
-            self.save_scan_state();
-            if let Some(report) = self.repair_usage_report() {
-                self.report_usage(report);
+        }
+        disconnected
+    }
+
+    fn process_repair_events(&mut self) {
+        let progress_disconnected = self.drain_repair_progress_events();
+
+        let outcome_result = if let Some(mut rx) = self.repair.outcome_rx.take() {
+            match rx.try_recv() {
+                Ok(outcome) => Some(Ok(outcome)),
+                Err(OneshotTryRecvError::Closed) => Some(Err(())),
+                Err(OneshotTryRecvError::Empty) => {
+                    self.repair.outcome_rx = Some(rx);
+                    None
+                }
             }
-            self.repair.started_at = None;
-            self.repair.fix_started_at = None;
-            self.repair.vss_started_at = None;
-            self.catch_up_on_settings();
-            if self.quit_when_repairs_end && !self.is_mutating() {
-                self.should_quit = true;
+        } else if progress_disconnected && self.repair.is_fixing {
+            Some(Err(()))
+        } else {
+            None
+        };
+
+        let Some(outcome_result) = outcome_result else {
+            return;
+        };
+
+        match outcome_result {
+            Ok(outcome) => {
+                // `outcome_tx.send(outcome)` happens-after every progress event
+                // sent during `run_repairs`, so one final drain guarantees no
+                // trailing live log line is missed before finalization.
+                let _ = self.drain_repair_progress_events();
+                self.apply_repair_outcome(outcome);
             }
+            Err(()) => {
+                self.repair.is_fixing = false;
+                let msg = "Repairs stopped unexpectedly.".to_string();
+                push_bounded_log(&mut self.repair.console_lines, format!("[X] {}", msg));
+                self.status_message = Some(msg);
+                self.finish_repair_session(!self.dry_run && self.repair.fixed_count > 0);
+            }
+        }
+    }
+
+    /// Apply the authoritative [`RepairRunOutcome`] returned by
+    /// [`crate::engine::runner::DiagnosticEngine::run_repairs`].
+    fn apply_repair_outcome(&mut self, outcome: RepairRunOutcome) {
+        self.repair.is_fixing = false;
+        outcome.apply_to_issues(&mut self.issues);
+
+        self.repair.vss_seconds = outcome.vss.elapsed.map(|d| d.as_secs());
+        self.repair.vss_failed = outcome.vss.missing_aborted;
+        self.repair.tally.clear();
+        self.repair.slowest = None;
+        self.repair.last_failed = None;
+        self.repair.cancelled_fix = None;
+
+        if !outcome.dry_run {
+            for item in &outcome.issues {
+                let fix = crate::utils::usage_data::fix_kind(&item.issue_id);
+                if let Some(elapsed) = item.elapsed {
+                    let secs = elapsed.as_secs();
+                    if self
+                        .repair
+                        .slowest
+                        .as_ref()
+                        .is_none_or(|(_, _, prev)| secs >= *prev)
+                    {
+                        self.repair.slowest = Some((item.module_id.clone(), fix, secs));
+                    }
+                }
+                match &item.disposition {
+                    IssueRepairDisposition::Fixed { .. }
+                    | IssueRepairDisposition::NothingToRemove { .. }
+                    | IssueRepairDisposition::RebootPending { .. } => {
+                        self.repair
+                            .tally
+                            .entry(item.module_id.clone())
+                            .or_default()
+                            .repaired += 1;
+                    }
+                    IssueRepairDisposition::Failed { error } => {
+                        self.repair
+                            .tally
+                            .entry(item.module_id.clone())
+                            .or_default()
+                            .failed += 1;
+                        self.repair.last_failed =
+                            Some((fix, crate::utils::usage_data::failure_reason_kind(error)));
+                    }
+                    IssueRepairDisposition::Cancelled {
+                        was_started: true, ..
+                    } => {
+                        self.repair
+                            .tally
+                            .entry(item.module_id.clone())
+                            .or_default()
+                            .cancelled += 1;
+                        self.repair.cancelled_fix = Some(fix);
+                    }
+                    IssueRepairDisposition::Cancelled {
+                        was_started: false, ..
+                    }
+                    | IssueRepairDisposition::SkippedVssMissing { .. }
+                    | IssueRepairDisposition::Simulated { .. } => {}
+                }
+            }
+        }
+
+        match outcome.termination {
+            RepairTermination::RestorePointMissing => {
+                let message = outcome.vss.message.clone().unwrap_or_default();
+                self.repair.fixed_count = outcome.fixed_count;
+                self.repair.failed_count = outcome.attempted_failed_count();
+                if self.repair.fixed_count > 0 || self.repair.failed_count > 0 {
+                    self.record_repair_run(outcome.dry_run);
+                }
+                if self.repair.fixed_count > 0 {
+                    let fixed = self.repair.fixed_count;
+                    let noun = if fixed == 1 { "repair" } else { "repairs" };
+                    push_bounded_log(
+                        &mut self.repair.console_lines,
+                        format!(
+                            "[STOP] Stopped after {fixed} prerequisite {noun} - no further repairs started: {message}"
+                        ),
+                    );
+                    self.status_message = Some(format!(
+                        "Stopped after {fixed} prerequisite {noun}: Windows created no restore point."
+                    ));
+                } else {
+                    push_bounded_log(
+                        &mut self.repair.console_lines,
+                        format!("[STOP] Nothing was repaired: {message}"),
+                    );
+                    self.status_message =
+                        Some("Nothing was repaired: Windows created no restore point.".to_string());
+                }
+                if !self.quit_when_repairs_end {
+                    self.open_or_defer_confirm(ConfirmRequest::RepairWithoutRestorePoint {
+                        reason: message,
+                    });
+                }
+            }
+            RepairTermination::Cancelled { remaining } => {
+                self.repair.remaining_on_cancel = remaining as u64;
+                self.repair.fixed_count = outcome.fixed_count;
+                self.repair.failed_count = outcome.failed_count;
+                self.record_repair_run(outcome.dry_run);
+                let msg = format!(
+                    "Repairs cancelled: {} done, {} failed, {} never attempted.",
+                    outcome.fixed_count, outcome.failed_count, remaining
+                );
+                push_bounded_log(&mut self.repair.console_lines, format!("[STOP] {}", msg));
+                self.status_message = Some(msg);
+            }
+            RepairTermination::Completed => {
+                self.repair.fixed_count = outcome.fixed_count;
+                self.repair.failed_count = outcome.failed_count;
+                self.record_repair_run(outcome.dry_run);
+                self.status_message = Some(if outcome.dry_run {
+                    format!(
+                        "Simulation finished: {} repair(s) planned, nothing changed.",
+                        outcome.fixed_count
+                    )
+                } else {
+                    format!(
+                        "Repairs finished: {} fixed, {} failed",
+                        outcome.fixed_count, outcome.failed_count
+                    )
+                });
+                // A restart that is due is offered by the banner and,
+                // in Easy mode, by the page; it never opens a dialog
+                // by itself. A key pressed just as the run ended
+                // would have answered it and restarted the PC at
+                // once, like the update notice below.
+            }
+        }
+
+        self.finish_repair_session(!outcome.dry_run && self.repair.fixed_count > 0);
+    }
+
+    fn finish_repair_session(&mut self, clear_scan_diff: bool) {
+        if clear_scan_diff {
+            self.scan.last_diff = None;
+        }
+        self.repair.current_fix_title.clear();
+        self.end_repair_step();
+        self.repair.event_rx = None;
+        self.repair.outcome_rx = None;
+        self.cancel_token = None;
+        self.safety.audit_entries = self.safety.audit_logger.recent_history();
+        self.safety.backup_records = self.host.list_backups();
+        self.clamp_backup_selection();
+        self.save_scan_state();
+        if let Some(report) = self.repair_usage_report() {
+            self.report_usage(report);
+        }
+        self.repair.started_at = None;
+        self.catch_up_on_settings();
+        if self.quit_when_repairs_end && !self.is_mutating() {
+            self.should_quit = true;
         }
     }
 
     /// Keep how the run that just ended went, for the header: a simulation
     /// repaired nothing, so it leaves the last real run's counts alone.
-    fn record_repair_run(&mut self) {
-        if self.dry_run {
+    fn record_repair_run(&mut self, dry_run: bool) {
+        if dry_run {
             self.repair.last_simulation = Some(self.repair.fixed_count);
         } else {
             self.repair.last_repair = Some((self.repair.fixed_count, self.repair.failed_count));

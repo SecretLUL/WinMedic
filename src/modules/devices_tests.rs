@@ -802,7 +802,7 @@ async fn a_spooler_that_does_not_stop_keeps_the_jobs_and_is_started_again() {
         .unwrap_err();
     assert!(err.contains("did not stop"), "{err}");
     assert_eq!(files_in(spool.path()), Ok(1));
-    settle().await;
+    // Synchronous restart must complete BEFORE fix() returns (no settle() needed).
     assert_eq!(spooler_starts(&mock), 1, "{:?}", mock.executed());
 }
 
@@ -944,8 +944,8 @@ impl CommandRunner for StuckAfterStop {
     }
 }
 
-/// A `sc query` that fails after the stop: the state check returns early,
-/// and the spooler is still started again.
+/// A `sc query` that fails after the stop: the state check fails,
+/// and the spooler is still restarted synchronously inline before returning.
 #[tokio::test]
 async fn a_spooler_whose_state_cannot_be_read_after_the_stop_is_started_again() {
     let spool = Spool::new("unreadable");
@@ -959,7 +959,7 @@ async fn a_spooler_whose_state_cannot_be_read_after_the_stop_is_started_again() 
         .fix(PRINT_QUEUE_STUCK, None)
         .await;
     assert!(result.is_err());
-    settle().await;
+    // Synchronous restart must complete BEFORE fix() returns (no settle() needed).
     assert_eq!(spooler_starts(&mock), 1, "{:?}", mock.executed());
     assert_eq!(files_in(spool.path()), Ok(1));
 }

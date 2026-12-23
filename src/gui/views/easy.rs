@@ -2,15 +2,15 @@
 //! for the centered Windows 11 Fluent Easy Mode experience.
 
 use super::home::{
-    deletes_ticked_files, failed_checks, format_duration, format_scan_diff, has_scanned,
-    health_rating, plural, repair_label, selected_for_repair,
+    deletes_ticked_files, failed_checks, format_duration, format_scan_diff, health_rating, plural,
+    repair_label,
 };
 use crate::app::App;
 use crate::app::state::{ModuleScanProgress, waits_for_restart};
 use crate::engine::issue::Severity;
 use crate::gui::EasyState;
-use slint::{ModelRc, SharedString, VecModel};
-use std::rc::Rc;
+use crate::gui::bridge::{UiModels, sync_vec_model};
+use slint::{ModelRc, SharedString};
 use std::time::Duration;
 
 /// How long a scan or a single repair step runs before showing a Patience Card.
@@ -27,7 +27,7 @@ pub(crate) fn asks_for_restart(app: &App) -> bool {
     !app.config.advanced_mode
         && !app.scan.is_scanning
         && !app.repair.is_fixing
-        && has_scanned(app)
+        && app.has_scanned()
         && app.restart_pending()
         && app
             .issues
@@ -129,10 +129,11 @@ fn patience_time(app: &App, elapsed: Duration) -> Option<String> {
     })
 }
 
-pub fn build_state(app: &App) -> EasyState {
+pub fn build_state(app: &App, models: &UiModels) -> EasyState {
     let failed_checks = failed_checks(app);
-    let (health_tone, health_word) =
-        health_rating(app.scan.health_score, !failed_checks.is_empty());
+    let health_score = app.health_score();
+    let (health_tone, health_word) = health_rating(health_score, !failed_checks.is_empty());
+    let mut forecast_lines_buf: Vec<SharedString> = Vec::new();
     let mut state = EasyState {
         stage: 0,
         headline: "This PC has not been checked yet".into(),
@@ -140,7 +141,7 @@ pub fn build_state(app: &App) -> EasyState {
         subtitle:
             "Run a quick check to find common Windows, update, network, and storage problems."
                 .into(),
-        health_score: i32::from(app.scan.health_score),
+        health_score: i32::from(health_score),
         has_health: false,
         health_tone,
         health_rating: health_word.into(),
@@ -265,7 +266,7 @@ pub fn build_state(app: &App) -> EasyState {
             "Save any open work first. WinMedic asks for confirmation before restarting Windows."
                 .into();
         state.scan_is_primary = false;
-    } else if has_scanned(app) {
+    } else if app.has_scanned() {
         state.stage = 3;
         state.has_health = true;
         state.safety_note = SharedString::new();
@@ -283,7 +284,7 @@ pub fn build_state(app: &App) -> EasyState {
             .map(|i| i.severity)
             .collect();
         let problems = open.len();
-        let to_repair = selected_for_repair(app);
+        let to_repair = app.selected_for_repair_count();
 
         // A repair that found nothing to remove fixed nothing (#228).
         let repaired_issues = app
@@ -378,20 +379,18 @@ pub fn build_state(app: &App) -> EasyState {
             if to_repair > 0 {
                 state.repair_label = repair_label(app.dry_run, to_repair, "problem").into();
                 let preview = app.repair_preview();
-                let mut lines: Vec<SharedString> = Vec::new();
                 if let Some(space) = preview.space_line() {
-                    lines.push(space.into());
+                    forecast_lines_buf.push(space.into());
                 }
                 for benefit in &preview.benefits {
-                    lines.push(benefit.text().into());
+                    forecast_lines_buf.push(benefit.text().into());
                 }
-                if preview.health_after > app.scan.health_score {
-                    lines.push(
+                if preview.health_after > health_score {
+                    forecast_lines_buf.push(
                         format!("Health goes up to about {} / 100", preview.health_after).into(),
                     );
                 }
-                state.show_forecast = !lines.is_empty();
-                state.forecast_lines = ModelRc::from(Rc::new(VecModel::from(lines)));
+                state.show_forecast = !forecast_lines_buf.is_empty();
                 if !app.dry_run {
                     state.pace_text = preview.pace.text().into();
                 }
@@ -442,6 +441,8 @@ pub fn build_state(app: &App) -> EasyState {
         }
     }
 
+    state.forecast_lines = sync_vec_model(&models.forecast_lines, &forecast_lines_buf);
+
     if !app.scan.is_scanning && !failed_checks.is_empty() {
         state.failed_checks_text = format!("Could not check {}.", failed_checks.join(", ")).into();
         more = true;
@@ -473,10 +474,14 @@ mod tests {
         )
     }
 
+    fn build(app: &App) -> EasyState {
+        build_state(app, &UiModels::default())
+    }
+
     #[test]
     fn stages_project_unscanned_scanning_repairing_and_restart() {
         // Stage 0: unscanned.
-        let s0 = build_state(&App::new());
+        let s0 = build(&App::new());
         assert_eq!(s0.stage, 0);
         assert!(!s0.has_health && s0.scan_is_primary && !s0.can_repair && !s0.show_advanced_link);
 
@@ -485,7 +490,7 @@ mod tests {
         scanning.scan.is_scanning = true;
         scanning.scan.overall_progress = 64;
         scanning.scan.started_at = Instant::now().checked_sub(Duration::from_secs(15));
-        assert!(!build_state(&scanning).show_reassurance);
+        assert!(!build(&scanning).show_reassurance);
 
         scanning.scan.started_at = Instant::now().checked_sub(Duration::from_secs(45));
         for m in &mut scanning.scan.module_progress_list {
@@ -495,7 +500,7 @@ mod tests {
             first.is_done = false;
             first.step = "Scanning component store".into();
         }
-        let s1 = build_state(&scanning);
+        let s1 = build(&scanning);
         assert_eq!(s1.stage, 1);
         assert!(!s1.progress_indeterminate && (s1.progress_fraction - 0.64).abs() < 0.01);
         assert!(s1.show_reassurance && !s1.reassurance_detail.is_empty());
@@ -508,7 +513,7 @@ mod tests {
         repairing.repair.current_fix_title = "Repair component store".into();
         repairing.repair.step_percent = Some(50.0);
         repairing.repair.step_since = Instant::now().checked_sub(Duration::from_secs(180));
-        let s2 = build_state(&repairing);
+        let s2 = build(&repairing);
         assert_eq!(s2.stage, 2);
         assert!(s2.show_reassurance && !s2.reassurance_detail.is_empty());
 
@@ -521,7 +526,7 @@ mod tests {
         reboot_issue.is_reboot_pending = true;
         restart.issues = vec![reboot_issue];
         assert!(asks_for_restart(&restart));
-        let s4 = build_state(&restart);
+        let s4 = build(&restart);
         assert_eq!(s4.stage, 4);
         assert!(s4.can_restart && !s4.scan_is_primary);
     }
@@ -530,7 +535,6 @@ mod tests {
     fn result_stage_projects_issues_forecast_manual_only_dry_run_and_archived() {
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(20));
-        app.scan.health_score = 65;
 
         let mut repairable = sample_issue("sys_dism_corrupt", Severity::Critical)
             .with_benefit(RepairBenefit::SystemFiles)
@@ -545,7 +549,7 @@ mod tests {
         failed.is_selected = false;
         app.issues = vec![repairable, manual, failed];
 
-        let state = build_state(&app);
+        let state = build(&app);
         assert_eq!(state.stage, 3);
         assert_eq!(state.headline_tone, 3);
         assert!(state.can_repair && !state.scan_is_primary && state.show_forecast);
@@ -558,7 +562,7 @@ mod tests {
         let mut advice_app = App::new();
         advice_app.scan.duration = Some(Duration::from_secs(12));
         advice_app.issues = vec![sample_issue("smart_warn", Severity::Warning).with_advice_only()];
-        let adv = build_state(&advice_app);
+        let adv = build(&advice_app);
         assert_eq!(adv.headline_tone, 2);
         assert!(!adv.can_repair && adv.scan_is_primary && !adv.show_forecast);
         assert!(adv.show_advanced_link && !adv.left_alone_text.is_empty());
@@ -568,16 +572,15 @@ mod tests {
         sim.dry_run = true;
         sim.scan.duration = Some(Duration::from_secs(10));
         sim.issues = vec![sample_issue("storage_temp_bloat", Severity::Warning)];
-        let sim_state = build_state(&sim);
+        let sim_state = build(&sim);
         assert!(sim_state.dry_run && sim_state.can_repair && sim_state.pace_text.is_empty());
 
         // Archiving all findings excludes them from Easy mode open counts.
         let mut archived = App::new();
         archived.scan.duration = Some(Duration::from_secs(10));
-        archived.scan.health_score = 100;
         archived.issues = vec![sample_issue("a", Severity::Warning)];
         archived.archive_issue(0);
-        let arch_state = build_state(&archived);
+        let arch_state = build(&archived);
         assert_eq!(arch_state.stage, 3);
         assert_eq!(arch_state.headline_tone, 1);
         assert!(!arch_state.can_repair);
@@ -588,8 +591,7 @@ mod tests {
     fn failed_checks_never_look_healthy() {
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(5));
-        app.scan.health_score = 100;
-        let healthy = build_state(&app);
+        let healthy = build(&app);
         assert_eq!((healthy.headline_tone, healthy.health_tone), (1, 1));
 
         app.module_statuses[0].3 = crate::modules::ModuleStatus::Failed("access denied".into());
@@ -597,7 +599,7 @@ mod tests {
         repaired.is_fixed = true;
         for issues in [vec![], vec![repaired]] {
             app.issues = issues;
-            let state = build_state(&app);
+            let state = build(&app);
             assert_eq!(
                 (state.stage, state.headline_tone, state.health_tone),
                 (3, 2, 2)
@@ -610,27 +612,24 @@ mod tests {
     fn nothing_to_remove_and_clean_scan_do_not_report_repaired_state() {
         let mut healthy = App::new();
         healthy.scan.duration = Some(Duration::from_secs(20));
-        healthy.scan.health_score = 100;
-        let healthy_state = build_state(&healthy);
+        let healthy_state = build(&healthy);
 
         let mut repaired = App::new();
         repaired.scan.duration = Some(Duration::from_secs(20));
-        repaired.scan.health_score = 100;
         let mut fixed = sample_issue("storage_temp_bloat", Severity::Warning);
         fixed.is_fixed = true;
         repaired.issues.push(fixed);
         repaired.repair.last_repair = Some((1, 0));
-        let repaired_state = build_state(&repaired);
+        let repaired_state = build(&repaired);
         assert_ne!(healthy_state.headline, repaired_state.headline);
 
         // Stale last_repair on a clean scan reports healthy, not repaired.
         healthy.repair.last_repair = Some((2, 0));
-        assert_eq!(build_state(&healthy).headline, healthy_state.headline);
+        assert_eq!(build(&healthy).headline, healthy_state.headline);
 
         // NothingToRemove with settled last_repair must report healthy, not repaired (#228).
         let mut app = App::new();
         app.scan.duration = Some(Duration::from_secs(18));
-        app.scan.health_score = 100;
         let mut ntr = sample_issue("sys_clean_winsxs", Severity::Warning);
         ntr.record_repair(&Ok(crate::modules::Repaired::NothingToRemove(
             "kept".into(),
@@ -638,7 +637,7 @@ mod tests {
         app.issues = vec![ntr];
         app.repair.last_repair = Some((1, 0));
 
-        let ntr_state = build_state(&app);
+        let ntr_state = build(&app);
         assert_eq!(ntr_state.stage, 3);
         assert_eq!(ntr_state.headline, healthy_state.headline);
         assert_ne!(ntr_state.headline, repaired_state.headline);

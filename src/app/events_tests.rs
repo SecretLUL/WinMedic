@@ -1,17 +1,24 @@
 use super::*;
-use crate::app::state::SettingInput;
+use crate::app::host::RecordingHost;
 use crate::config::SettingId;
 use crate::engine::issue::{RiskScore, Severity};
+use crate::engine::runner::{
+    DiagnosticEngine, IssueRepairDisposition, IssueRepairOutcome, PostRepairCleanup,
+    RepairRunOutcome, RepairTermination, VssRunOutcome,
+};
 use crate::engine::scan_diff::{SCAN_SNAPSHOT_FILE_NAME, ScanSnapshotStore};
-use crate::modules::{ModuleProgress, NotChecked, Repaired};
+use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, NotChecked, Repaired};
 use crate::safety::audit::AuditLogger;
+use crate::safety::restore_point::RestorePointService;
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::self_update::{InstalledUpdate, SignatureStatus, UpdateFailure};
 use crate::utils::test_tmp::TempDir;
-use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::oneshot;
 
 const RELEASE_URL: &str = "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0";
 
@@ -31,13 +38,66 @@ fn scanning_app() -> (App, Sender<ScanEvent>) {
     (app, tx)
 }
 
-fn repairing_app(total: usize) -> (App, Sender<RepairEvent>) {
+fn repairing_app(total: usize) -> (App, Sender<RepairEvent>, oneshot::Sender<RepairRunOutcome>) {
     let mut app = App::new();
     let (tx, rx) = channel::<RepairEvent>(64);
+    let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
     app.repair.event_rx = Some(rx);
+    app.repair.outcome_rx = Some(outcome_rx);
     app.repair.is_fixing = true;
     app.repair.total_to_fix = total;
-    (app, tx)
+    (app, tx, outcome_tx)
+}
+
+fn deliver_outcome(
+    app: &mut App,
+    outcome_tx: oneshot::Sender<RepairRunOutcome>,
+    outcome: RepairRunOutcome,
+) {
+    outcome_tx.send(outcome).expect("outcome channel open");
+    app.process_background_events();
+}
+
+fn issue_outcome(
+    issue_id: &str,
+    module_id: &str,
+    disposition: IssueRepairDisposition,
+    elapsed: Option<Duration>,
+) -> IssueRepairOutcome {
+    let (is_fixed, is_reboot_pending, is_selected, fix_error, nothing_to_remove) =
+        match &disposition {
+            IssueRepairDisposition::Fixed { .. } => (true, false, true, None, None),
+            IssueRepairDisposition::NothingToRemove { reason } => {
+                (true, false, true, None, Some(reason.clone()))
+            }
+            IssueRepairDisposition::RebootPending { .. } => (false, true, false, None, None),
+            IssueRepairDisposition::Simulated { .. } => (false, false, true, None, None),
+            IssueRepairDisposition::Failed { error } => {
+                (false, false, true, Some(error.clone()), None)
+            }
+            IssueRepairDisposition::Cancelled {
+                reason,
+                was_started: true,
+            } => (false, false, true, Some(reason.clone()), None),
+            IssueRepairDisposition::Cancelled {
+                was_started: false, ..
+            } => (false, false, true, None, None),
+            IssueRepairDisposition::SkippedVssMissing { reason } => {
+                (false, false, true, Some(reason.clone()), None)
+            }
+        };
+    IssueRepairOutcome {
+        issue_id: issue_id.to_string(),
+        module_id: module_id.to_string(),
+        title: format!("Title for {issue_id}"),
+        disposition,
+        is_fixed,
+        is_reboot_pending,
+        is_selected,
+        fix_error,
+        nothing_to_remove,
+        elapsed,
+    }
 }
 
 fn progress(id: &str, percent: u8, step: &str) -> ScanEvent {
@@ -99,24 +159,58 @@ fn fix_done(id: &str, result: Result<Repaired, String>) -> RepairEvent {
     }
 }
 
-fn repairs_done(fixed_count: usize, failed_count: usize) -> RepairEvent {
-    RepairEvent::AllRepairsCompleted {
+fn completed_outcome(
+    dry_run: bool,
+    fixed_count: usize,
+    failed_count: usize,
+    issues: Vec<IssueRepairOutcome>,
+) -> RepairRunOutcome {
+    RepairRunOutcome {
+        dry_run,
+        termination: RepairTermination::Completed,
         fixed_count,
         failed_count,
+        vss: VssRunOutcome::default(),
+        issues,
     }
 }
 
-fn repairs_cancelled(fixed_count: usize, failed_count: usize, remaining: usize) -> RepairEvent {
-    RepairEvent::RepairsCancelled {
+fn cancelled_outcome(
+    dry_run: bool,
+    fixed_count: usize,
+    failed_count: usize,
+    remaining: usize,
+    issues: Vec<IssueRepairOutcome>,
+) -> RepairRunOutcome {
+    RepairRunOutcome {
+        dry_run,
+        termination: RepairTermination::Cancelled { remaining },
         fixed_count,
         failed_count,
-        remaining,
+        vss: VssRunOutcome::default(),
+        issues,
     }
 }
 
-fn vss_missing(msg: &str) -> RepairEvent {
-    RepairEvent::RestorePointMissing {
-        message: msg.into(),
+fn vss_missing_outcome(
+    msg: &str,
+    fixed_count: usize,
+    unstarted_count: usize,
+    issues: Vec<IssueRepairOutcome>,
+) -> RepairRunOutcome {
+    RepairRunOutcome {
+        dry_run: false,
+        termination: RepairTermination::RestorePointMissing,
+        fixed_count,
+        failed_count: unstarted_count,
+        vss: VssRunOutcome {
+            requested: true,
+            success: Some(false),
+            missing_aborted: true,
+            message: Some(msg.to_string()),
+            elapsed: Some(Duration::from_secs(2)),
+        },
+        issues,
     }
 }
 
@@ -174,27 +268,59 @@ fn finish_scan(app: &mut App, tx: &Sender<ScanEvent>, reports: Vec<(&str, Vec<Is
 
 fn finish_repair_run(app: &mut App, first: &str, second: &str) {
     let (tx, rx) = channel::<RepairEvent>(16);
+    let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
     app.repair.event_rx = Some(rx);
+    app.repair.outcome_rx = Some(outcome_rx);
     app.repair.is_fixing = true;
     app.repair.tally.clear();
-    drain(
+    let module_of = |id: &str| {
+        app.issues
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.module_id.clone())
+            .unwrap_or_else(|| "page_file".to_string())
+    };
+    let outcomes = vec![
+        issue_outcome(
+            first,
+            &module_of(first),
+            IssueRepairDisposition::Fixed {
+                message: "Done.".into(),
+            },
+            Some(Duration::from_secs(1)),
+        ),
+        issue_outcome(
+            second,
+            &module_of(second),
+            IssueRepairDisposition::Failed {
+                error: "access denied".into(),
+            },
+            Some(Duration::from_secs(1)),
+        ),
+    ];
+    drop(tx);
+    deliver_outcome(
         app,
-        &tx,
-        [
-            fix_done(first, Ok(Repaired::Changed("Done.".into()))),
-            fix_done(second, Err("access denied".into())),
-            repairs_done(1, 1),
-        ],
+        outcome_tx,
+        completed_outcome(app.dry_run, 1, 1, outcomes),
     );
 }
 
 fn app_with_scratch_audit_log() -> (App, TempDir) {
-    let dir = TempDir::new("events_audit");
-    let mut app = App::new();
-    app.safety.audit_logger =
-        AuditLogger::with_dir_and_size(dir.path().to_path_buf(), 5 * 1024 * 1024);
-    app.is_updating = true;
+    let (app, _host, dir) = app_with_scratch_audit_log_and_host();
     (app, dir)
+}
+
+fn app_with_scratch_audit_log_and_host() -> (App, Arc<RecordingHost>, TempDir) {
+    let dir = TempDir::new("events_audit");
+    let host = RecordingHost::shared();
+    host.set_audit_logger(AuditLogger::with_dir_and_size(
+        dir.path().to_path_buf(),
+        5 * 1024 * 1024,
+    ));
+    let mut app = App::with_host(host.clone());
+    app.is_updating = true;
+    (app, host, dir)
 }
 
 fn installed_update() -> InstalledUpdate {
@@ -343,22 +469,13 @@ fn overall_progress_weights_system_cleaner_above_other_modules() {
 
 #[test]
 fn self_update_install_retarget_active_run_wait_and_failure_audit() {
-    thread_local! {
-        static STARTED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    }
-
     // 1. Standard install restarts into new binary and writes SUCCESS audit entry with SHA256.
-    STARTED.with(|s| *s.borrow_mut() = None);
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |exe| {
-        STARTED.with(|s| *s.borrow_mut() = Some(exe.to_path_buf()));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.is_updating && app.available_update.is_none() && app.should_quit);
     assert_eq!(
-        STARTED.with(|s| s.borrow().clone()).as_deref(),
-        Some(Path::new(r"C:\Tools\winmedic.exe"))
+        host.started_updates(),
+        vec![PathBuf::from(r"C:\Tools\winmedic.exe")]
     );
     let entry = app
         .safety
@@ -370,18 +487,15 @@ fn self_update_install_retarget_active_run_wait_and_failure_audit() {
     assert!(entry.details.contains(&"a".repeat(64)));
 
     // 2. A renamed install launches the new filename.
-    STARTED.with(|s| *s.borrow_mut() = None);
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |exe| {
-        STARTED.with(|s| *s.borrow_mut() = Some(exe.to_path_buf()));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     let mut renamed = installed_update();
     renamed.replaced = PathBuf::from(r"C:\Tools\winmedic-v0.1.0.exe");
     renamed.installed = PathBuf::from(r"C:\Tools\winmedic-v0.2.0.exe");
     finish_update(&mut app, Ok(renamed));
-    let expected = Some(Path::new(r"C:\Tools\winmedic-v0.2.0.exe"));
-    assert_eq!(STARTED.with(|s| s.borrow().clone()).as_deref(), expected);
+    assert_eq!(
+        host.started_updates().first().map(PathBuf::as_path),
+        Some(Path::new(r"C:\Tools\winmedic-v0.2.0.exe"))
+    );
 
     // 3. Active repair run defers restart until the run ends.
     let (mut app, _dir) = app_with_scratch_audit_log();
@@ -393,8 +507,8 @@ fn self_update_install_retarget_active_run_wait_and_failure_audit() {
     assert!(app.should_quit);
 
     // 4. Failed relaunch stays open and clears restart_into so it does not retry every frame.
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |_| Err("access denied".into());
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
+    host.set_start_update_result(Err("access denied".into()));
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.should_quit && app.update.restart_into.is_none() && app.status_message.is_some());
 
@@ -469,47 +583,35 @@ fn self_update_download_fraction_and_late_progress_cleanup() {
 
 #[test]
 fn explicit_quit_during_update_or_repair_never_relaunches_update() {
-    thread_local! {
-        static RELAUNCHED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    RELAUNCHED.with(|r| r.set(false));
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |_| {
-        RELAUNCHED.with(|r| r.set(true));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     app.request_quit();
     assert!(!app.should_quit && app.quit_when_repairs_end);
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.is_updating && app.should_quit && app.update.restart_into.is_none());
-    assert!(!RELAUNCHED.with(Cell::get));
+    assert!(host.started_updates().is_empty());
 
-    RELAUNCHED.with(|r| r.set(false));
-    let (mut app, tx) = repairing_app(1);
-    app.system_actions.start_installed_update = |_| {
-        RELAUNCHED.with(|r| r.set(true));
-        Ok(())
-    };
+    let host = RecordingHost::shared();
+    let mut app = App::with_host(host.clone());
+    let (_tx, rx) = channel::<RepairEvent>(64);
+    let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
+    app.repair.event_rx = Some(rx);
+    app.repair.outcome_rx = Some(outcome_rx);
+    app.repair.is_fixing = true;
+    app.repair.total_to_fix = 1;
     app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic.exe"));
     app.request_quit();
     assert!(app.quit_when_repairs_end && app.update.restart_into.is_none());
-    drain(&mut app, &tx, [repairs_cancelled(0, 0, 1)]);
-    assert!(app.should_quit && !RELAUNCHED.with(Cell::get));
+    deliver_outcome(
+        &mut app,
+        outcome_tx,
+        cancelled_outcome(false, 0, 0, 1, vec![]),
+    );
+    assert!(app.should_quit && host.started_updates().is_empty());
 }
 
 #[test]
 fn deferred_self_update_waits_for_open_non_confirm_modals() {
-    thread_local! {
-        static RELAUNCH_COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-    RELAUNCH_COUNT.with(|c| c.set(0));
-
-    let (mut app, _dir) = app_with_scratch_audit_log();
-    app.system_actions.start_installed_update = |_| {
-        RELAUNCH_COUNT.with(|c| c.set(c.get() + 1));
-        Ok(())
-    };
+    let (mut app, host, _dir) = app_with_scratch_audit_log_and_host();
     let crash_bytes =
         include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000_winmedic.bin");
     let crash_events =
@@ -518,30 +620,23 @@ fn deferred_self_update_waits_for_open_non_confirm_modals() {
         chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 10, 13, 22, 0, 0).unwrap();
     app.offer_crashes(&[], &crash_events, offer_time);
     app.open_crash_report();
-    assert!(app.overlays.crash_report.is_some());
+    assert!(app.crash_report().is_some());
 
     finish_update(&mut app, Ok(installed_update()));
     assert!(!app.should_quit && app.update.restart_into.is_some());
-    assert_eq!(RELAUNCH_COUNT.with(Cell::get), 0);
+    assert_eq!(host.started_updates().len(), 0);
 
-    app.overlays.crash_report = None;
-    app.overlays.setting_input = Some(SettingInput {
-        setting_id: SettingId::TempCleanThresholdMb,
-        setting_name: "Cleanup threshold".into(),
-        unit: "MB".into(),
-        min_value: 100,
-        max_value: 100_000,
-        buffer: "500".into(),
-        error_msg: None,
-    });
+    app.close_crash_report();
+    app.select_setting(SettingId::TempCleanThresholdMb);
+    app.open_setting_input();
     app.process_background_events();
     assert!(!app.should_quit && app.update.restart_into.is_some());
-    assert_eq!(RELAUNCH_COUNT.with(Cell::get), 0);
+    assert_eq!(host.started_updates().len(), 0);
 
-    app.overlays.setting_input = None;
+    app.cancel_setting_input();
     app.process_background_events();
     assert!(app.should_quit && app.update.restart_into.is_none());
-    assert_eq!(RELAUNCH_COUNT.with(Cell::get), 1);
+    assert_eq!(host.started_updates().len(), 1);
 }
 
 #[test]
@@ -553,27 +648,32 @@ fn setting_changed_during_scan_or_repair_reaches_engine_on_completion() {
     drain(&mut app, &tx, [scan_done(0, 100)]);
     assert!(app.engine.verbose_logging);
 
-    let (mut app, tx) = repairing_app(0);
+    let (mut app, _tx, outcome_tx) = repairing_app(0);
     app.select_setting(SettingId::VerboseLogging);
     app.toggle_current_setting();
     assert!(app.config.verbose_logging && !app.engine.verbose_logging);
-    drain(&mut app, &tx, [repairs_done(0, 0)]);
+    deliver_outcome(&mut app, outcome_tx, completed_outcome(false, 0, 0, vec![]));
     assert!(app.engine.verbose_logging);
 }
 
 #[test]
 fn dry_run_preserves_real_repair_counts_and_scan_diff_rules() {
-    let (mut app, tx) = repairing_app(3);
-    drain(&mut app, &tx, [repairs_done(2, 1)]);
+    let (mut app, _tx, outcome_tx) = repairing_app(3);
+    deliver_outcome(&mut app, outcome_tx, completed_outcome(false, 2, 1, vec![]));
     assert_eq!(app.repair.last_repair, Some((2, 1)));
     assert_eq!(app.repair.last_simulation, None);
 
-    for (end, planned) in [(repairs_done(3, 0), 3), (repairs_cancelled(1, 0, 2), 1)] {
-        let (tx, rx) = channel::<RepairEvent>(4);
+    for (outcome, planned) in [
+        (completed_outcome(true, 3, 0, vec![]), 3),
+        (cancelled_outcome(true, 1, 0, 2, vec![]), 1),
+    ] {
+        let (_tx, rx) = channel::<RepairEvent>(4);
+        let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
         app.repair.event_rx = Some(rx);
+        app.repair.outcome_rx = Some(outcome_rx);
         app.repair.is_fixing = true;
         app.dry_run = true;
-        drain(&mut app, &tx, [end]);
+        deliver_outcome(&mut app, outcome_tx, outcome);
         assert!(!app.repair.is_fixing && app.repair.last_repair == Some((2, 1)));
         assert_eq!(app.repair.last_simulation, Some(planned));
     }
@@ -589,16 +689,16 @@ fn dry_run_preserves_real_repair_counts_and_scan_diff_rules() {
         "2026-10-10 10:00:00",
     );
     let expected = ScanDiff::compute(&prev, &curr);
-    for (dry_run, end, clears) in [
-        (false, repairs_done(1, 0), true),
-        (false, repairs_cancelled(1, 0, 1), true),
-        (true, repairs_done(1, 0), false),
-        (false, repairs_done(0, 1), false),
+    for (dry_run, outcome, clears) in [
+        (false, completed_outcome(false, 1, 0, vec![]), true),
+        (false, cancelled_outcome(false, 1, 0, 1, vec![]), true),
+        (true, completed_outcome(true, 1, 0, vec![]), false),
+        (false, completed_outcome(false, 0, 1, vec![]), false),
     ] {
-        let (mut app, tx) = repairing_app(1);
+        let (mut app, _tx, outcome_tx) = repairing_app(1);
         app.dry_run = dry_run;
         app.scan.last_diff = Some(expected.clone());
-        drain(&mut app, &tx, [end]);
+        deliver_outcome(&mut app, outcome_tx, outcome);
         assert_eq!(
             app.scan.last_diff,
             if clears { None } else { Some(expected.clone()) }
@@ -607,69 +707,148 @@ fn dry_run_preserves_real_repair_counts_and_scan_diff_rules() {
 }
 
 #[tokio::test]
+async fn finished_repair_is_recorded_and_saved_before_the_run_ends() {
+    for (dry_run, recorded) in [(false, true), (true, false)] {
+        let host = RecordingHost::shared();
+        host.set_persistence(true);
+        let mut app = App::with_host(host.clone());
+        let (tx, rx) = channel::<RepairEvent>(64);
+        let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
+        app.repair.event_rx = Some(rx);
+        app.repair.outcome_rx = Some(outcome_rx);
+        app.repair.is_fixing = true;
+        app.dry_run = dry_run;
+        app.scan.last_timestamp = Some("2026-01-01 12:00:00".into());
+        app.issues = vec![
+            sample_issue("net_dns_failure", "network", Severity::Critical),
+            sample_issue("sys_dism_corrupt", "system_integrity", Severity::Critical),
+        ];
+        drain(
+            &mut app,
+            &tx,
+            [RepairEvent::FixFinished {
+                issue_id: "net_dns_failure".into(),
+                result: Ok(Repaired::Changed("done".into())),
+            }],
+        );
+        assert!(app.repair.is_fixing);
+        assert_eq!(app.issues[0].is_fixed, recorded, "dry_run: {dry_run}");
+        assert_eq!(host.saved_scan_states(), usize::from(recorded));
+
+        // The run dies without an outcome: what it finished stays recorded.
+        drop(outcome_tx);
+        app.process_background_events();
+        assert!(!app.repair.is_fixing);
+        assert_eq!(app.issues[0].is_fixed, recorded, "dry_run: {dry_run}");
+        assert!(!app.issues[1].is_fixed);
+    }
+}
+
+#[tokio::test]
 async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
-    // 1. Missing restore point halts repair (0-fixed leaves last_repair None), opens confirm gate,
-    //    and confirming starts repair.
-    let (mut app, tx) = repairing_app(1);
+    // 1. Missing restore point halts repair (0-fixed leaves last_repair None), never marks
+    //    unstarted issues as failed, opens confirm gate, and confirming starts repair.
+    let (mut app, _tx, outcome_tx) = repairing_app(1);
     app.issues = vec![sample_issue(
         "sys_dism_corrupt",
         "system_integrity",
         Severity::Critical,
     )];
-    app.scan.health_score = DiagnosticEngine::calculate_health_score(&app.issues);
-    drain(&mut app, &tx, [vss_missing("System Protection is off")]);
+    let blocked_note = "Nothing was repaired: System Protection is off";
+    deliver_outcome(
+        &mut app,
+        outcome_tx,
+        vss_missing_outcome(
+            "System Protection is off",
+            0,
+            1,
+            vec![issue_outcome(
+                "sys_dism_corrupt",
+                "system_integrity",
+                IssueRepairDisposition::SkippedVssMissing {
+                    reason: blocked_note.into(),
+                },
+                None,
+            )],
+        ),
+    );
     assert!(!app.repair.is_fixing && !app.issues[0].is_fixed && app.repair.vss_failed);
+    assert_eq!(app.issues[0].fix_error, None);
     assert_eq!(app.repair.last_repair, None);
     assert!(matches!(
-        &app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::RepairWithoutRestorePoint { reason })
-            if reason.contains("System Protection is off")
+            if reason == "System Protection is off"
     ));
     app.confirm_pending_action();
-    assert!(app.pending_confirm.is_none() && app.repair.is_fixing);
+    assert!(app.pending_confirm().is_none() && app.repair.is_fixing);
 
-    // 2. Partial VSS prerequisite repair before RestorePointMissing updates health & last_repair (Bug #36).
-    let (mut app, tx) = repairing_app(2);
+    // 2. Partial VSS prerequisite repair before RestorePointMissing updates derived health,
+    //    `last_repair`, and leaves the unstarted issue open but not failed (Bug #36).
+    let (mut app, _tx, outcome_tx) = repairing_app(2);
     app.issues = vec![
         sample_issue("sys_vss_disabled", "system_integrity", Severity::Critical),
         sample_issue("net_dns_failure", "network", Severity::Critical),
     ];
-    let initial_health = DiagnosticEngine::calculate_health_score(&app.issues);
-    app.scan.health_score = initial_health;
-    drain(
+    let initial_health = app.health_score();
+    deliver_outcome(
         &mut app,
-        &tx,
-        [
-            fix_started("sys_vss_disabled", "VSS disabled"),
-            fix_done("sys_vss_disabled", Ok(Repaired::Changed("enabled".into()))),
-            vss_missing("System Protection is off"),
-        ],
+        outcome_tx,
+        vss_missing_outcome(
+            "System Protection is off",
+            1,
+            1,
+            vec![
+                issue_outcome(
+                    "sys_vss_disabled",
+                    "system_integrity",
+                    IssueRepairDisposition::Fixed {
+                        message: "enabled".into(),
+                    },
+                    Some(Duration::from_secs(1)),
+                ),
+                issue_outcome(
+                    "net_dns_failure",
+                    "network",
+                    IssueRepairDisposition::SkippedVssMissing {
+                        reason: "No further repairs were started: System Protection is off".into(),
+                    },
+                    None,
+                ),
+            ],
+        ),
     );
     let expected_health = DiagnosticEngine::calculate_health_score(&app.issues);
-    assert!(expected_health > initial_health && app.scan.health_score == expected_health);
+    assert!(expected_health > initial_health && app.health_score() == expected_health);
+    assert!(app.issues[0].is_fixed && app.issues[0].fix_error.is_none());
+    assert!(!app.issues[1].is_fixed && app.issues[1].fix_error.is_none());
     assert_eq!(app.repair.last_repair, Some((1, 0)));
     assert!(!app.repair.is_fixing && app.repair.vss_failed);
 
     // 3. Open confirm modal is not overwritten; deferred RestorePointMissing promotes on dismiss
     //    and holds pending restart_into until all modals close.
-    let (mut app, tx) = repairing_app(1);
-    app.pending_confirm = Some(ConfirmRequest::UpdateAvailable {
+    let (mut app, _tx, outcome_tx) = repairing_app(1);
+    app.open_confirm(ConfirmRequest::UpdateAvailable {
         current_version: "0.1.0".into(),
         latest_version: "0.2.0".into(),
         release_url: RELEASE_URL.into(),
         download: None,
     });
     app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic-v0.2.0.exe"));
-    drain(&mut app, &tx, [vss_missing("System Protection is off")]);
+    deliver_outcome(
+        &mut app,
+        outcome_tx,
+        vss_missing_outcome("System Protection is off", 0, 1, vec![]),
+    );
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::UpdateAvailable { .. })
     ));
     assert!(!app.should_quit && app.update.restart_into.is_some());
 
     app.dismiss_confirm();
     assert!(matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::RepairWithoutRestorePoint { .. })
     ));
     app.process_background_events();
@@ -683,7 +862,7 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
 #[test]
 fn repair_progress_dism_dedup_new_steps_and_substep_reset() {
     // 1. Step percentage tracking, fraction calculation, and finish reset.
-    let (mut app, tx) = repairing_app(4);
+    let (mut app, tx, _outcome_tx) = repairing_app(4);
     app.repair.console_lines.clear();
     drain(
         &mut app,
@@ -718,7 +897,7 @@ fn repair_progress_dism_dedup_new_steps_and_substep_reset() {
     let mut decoder = crate::utils::decode::LineDecoder::new();
     let mut lines = decoder.push(captured);
     lines.extend(decoder.finish());
-    let (mut app, tx) = repairing_app(1);
+    let (mut app, tx, _outcome_tx) = repairing_app(1);
     app.repair.console_lines.clear();
     drain(&mut app, &tx, [fix_started("sys_dism_corrupt", "DISM")]);
     for line in lines {
@@ -740,7 +919,7 @@ fn repair_progress_dism_dedup_new_steps_and_substep_reset() {
     );
 
     // 3. Separate steps get separate progress lines; FixStep resets stale percentage.
-    let (mut app, tx) = repairing_app(2);
+    let (mut app, tx, _outcome_tx) = repairing_app(2);
     app.repair.console_lines.clear();
     drain(
         &mut app,
@@ -779,44 +958,57 @@ fn repair_progress_dism_dedup_new_steps_and_substep_reset() {
 
 #[test]
 fn repair_outcomes_reboot_pending_and_nothing_to_remove() {
-    let (mut app, tx) = repairing_app(1);
+    let (mut app, _tx, outcome_tx) = repairing_app(1);
     app.issues = vec![
         sample_issue("pagefile_disabled", "page_file", Severity::Warning)
             .with_requires_reboot(true),
     ];
-    drain(
+    deliver_outcome(
         &mut app,
-        &tx,
-        [
-            fix_done("pagefile_disabled", Ok(Repaired::Changed("reboot".into()))),
-            repairs_done(1, 0),
-        ],
+        outcome_tx,
+        completed_outcome(
+            false,
+            1,
+            0,
+            vec![issue_outcome(
+                "pagefile_disabled",
+                "page_file",
+                IssueRepairDisposition::RebootPending {
+                    message: "reboot".into(),
+                },
+                Some(Duration::from_secs(1)),
+            )],
+        ),
     );
     assert!(!app.repair.is_fixing && app.issues[0].is_reboot_pending && !app.issues[0].is_fixed);
     assert_eq!(app.repairs_waiting_for_restart(), 1);
     assert!(!matches!(
-        app.pending_confirm,
+        app.pending_confirm(),
         Some(ConfirmRequest::RestartRequired { .. })
     ));
 
     // Repaired::NothingToRemove is recorded as fixed, never failed (#228).
-    let (mut app, tx) = repairing_app(1);
+    let (mut app, _tx, outcome_tx) = repairing_app(1);
     app.issues = vec![sample_issue(
         "sys_clean_winsxs",
         "system_cleaner",
         Severity::Warning,
     )];
     let why = "DISM still reports 2 reclaimable package(s).";
-    drain(
+    deliver_outcome(
         &mut app,
-        &tx,
-        [
-            fix_done(
+        outcome_tx,
+        completed_outcome(
+            false,
+            1,
+            0,
+            vec![issue_outcome(
                 "sys_clean_winsxs",
-                Ok(Repaired::NothingToRemove(why.into())),
-            ),
-            repairs_done(1, 0),
-        ],
+                "system_cleaner",
+                IssueRepairDisposition::NothingToRemove { reason: why.into() },
+                Some(Duration::from_secs(1)),
+            )],
+        ),
     );
     assert!(app.issues[0].is_fixed && app.issues[0].fix_error.is_none());
     assert_eq!(app.issues[0].nothing_to_remove.as_deref(), Some(why));
@@ -834,8 +1026,8 @@ async fn quit_lifecycle_idle_scanning_repair_cancel_disconnect_and_rollback_pani
     scanning.request_quit();
     assert!(scanning.should_quit);
 
-    // Quit during repair cancels token and waits until RepairsCancelled (#255).
-    let (mut app, tx) = repairing_app(3);
+    // Quit during repair cancels token and waits until RepairRunOutcome arrives (#255).
+    let (mut app, _tx, outcome_tx) = repairing_app(3);
     let cancel = tokio_util::sync::CancellationToken::new();
     app.cancel_token = Some(cancel.clone());
     app.request_quit();
@@ -843,21 +1035,27 @@ async fn quit_lifecycle_idle_scanning_repair_cancel_disconnect_and_rollback_pani
     app.process_background_events();
     assert!(!app.should_quit);
 
-    drain(&mut app, &tx, [repairs_cancelled(1, 0, 2)]);
+    deliver_outcome(
+        &mut app,
+        outcome_tx,
+        cancelled_outcome(false, 1, 0, 2, vec![]),
+    );
     assert!(!app.repair.is_fixing && app.should_quit && app.repair.last_repair == Some((1, 0)));
 
-    // Repair channel disconnect resets is_fixing and completes deferred quit.
-    let (mut app, tx) = repairing_app(2);
+    // Repair outcome channel disconnect resets is_fixing and completes deferred quit.
+    let (mut app, tx, outcome_tx) = repairing_app(2);
     app.request_quit();
     assert!(app.quit_when_repairs_end && !app.should_quit);
     drop(tx);
+    drop(outcome_tx);
     app.process_background_events();
     assert!(!app.repair.is_fixing && app.repair.event_rx.is_none() && app.should_quit);
 
     // Rollback panic clears is_restoring via DropGuard and completes deferred quit.
-    let mut app = App::new();
-    app.system_actions.restore_registry = |_| panic!("simulated reg import crash");
-    app.pending_confirm = Some(ConfirmRequest::Rollback {
+    let host = RecordingHost::shared();
+    host.set_restore_registry_handler(|_| panic!("simulated reg import crash"));
+    let mut app = App::with_host(host);
+    app.open_confirm(ConfirmRequest::Rollback {
         description: "Test backup".into(),
         key_path: r"HKCU\Test".into(),
         file_path: r"C:\nonexistent.reg".into(),
@@ -894,7 +1092,6 @@ async fn scan_cancel_disconnect_and_background_ingestion_restore_or_clear_state(
     let scanned_at = "2026-11-01 10:00:00";
     let mut app = App::new();
     app.issues = vec![dirty_bit()];
-    app.scan.health_score = DiagnosticEngine::calculate_health_score(&app.issues);
     app.scan.last_timestamp = Some(scanned_at.into());
     app.scan.duration = Some(Duration::from_secs(42));
     app.repair.last_repair = Some((1, 0));
@@ -905,7 +1102,7 @@ async fn scan_cancel_disconnect_and_background_ingestion_restore_or_clear_state(
         .position(|m| m.0 == "storage")
         .unwrap();
     app.module_statuses[storage].3 = ModuleStatus::Critical(1);
-    let health = app.scan.health_score;
+    let health = app.health_score();
     let last_time = NotChecked::of("storage", &["Not checked last time.".into()]);
     app.scan.not_checked = last_time.clone();
 
@@ -927,7 +1124,7 @@ async fn scan_cancel_disconnect_and_background_ingestion_restore_or_clear_state(
     assert!(
         !app.scan.is_scanning && app.issues.len() == 1 && app.issues[0].id == "storage_dirty_bit"
     );
-    assert_eq!(app.scan.health_score, health);
+    assert_eq!(app.health_score(), health);
     assert_eq!(app.module_statuses[storage].3, ModuleStatus::Critical(1));
     assert_eq!(app.scan.not_checked, last_time);
     assert_eq!(app.scan.last_timestamp.as_deref(), Some(scanned_at));
@@ -991,7 +1188,7 @@ async fn scan_carry_over_reboot_pending_selection_errors_and_not_checked() {
         app.scan.not_checked,
         NotChecked::of("system_cleaner", &["WinSxS skipped.".into()])
     );
-    assert!(app.issues.is_empty() && app.scan.health_score == 100);
+    assert!(app.issues.is_empty() && app.health_score() == 100);
 
     // 2. Reboot-pending repairs stay waiting across re-scans whether re-reported or not (#158);
     //    archived waiting repairs stay archived; Windows' own pending reboot is not carried over.
@@ -1182,7 +1379,7 @@ async fn usage_reporting_consent_gate_scan_repair_cancel_and_vss() {
     assert_eq!(app.usage.last_report, None);
 
     // 3. Cancelled repair distinguishes cancelled vs failed and redacts PC-specific task names.
-    let (app, tx) = repairing_app(5);
+    let (app, _tx, outcome_tx) = repairing_app(5);
     let mut app = with_usage(app, true);
     app.repair.started_at = Some(Instant::now());
     app.issues = vec![
@@ -1194,23 +1391,42 @@ async fn usage_reporting_consent_gate_scan_repair_cancel_and_vss() {
         sample_issue("sys_dism_corrupt", "system_integrity", Severity::Critical),
         sample_issue("sys_clean_winsxs", "system_cleaner", Severity::Warning),
     ];
-    drain(
+    deliver_outcome(
         &mut app,
-        &tx,
-        [
-            fix_done(
-                "sched_failing_bobs_task_1234",
-                Ok(Repaired::Changed("disabled".into())),
-            ),
-            fix_done(
-                "sys_dism_corrupt",
-                Err("Command 'dism.exe' timed out after 3600s".into()),
-            ),
-            RepairEvent::FixCancelled {
-                issue_id: "sys_clean_winsxs".into(),
-            },
-            repairs_cancelled(1, 1, 2),
-        ],
+        outcome_tx,
+        cancelled_outcome(
+            false,
+            1,
+            1,
+            2,
+            vec![
+                issue_outcome(
+                    "sched_failing_bobs_task_1234",
+                    "scheduled_tasks",
+                    IssueRepairDisposition::Fixed {
+                        message: "disabled".into(),
+                    },
+                    Some(Duration::from_secs(1)),
+                ),
+                issue_outcome(
+                    "sys_dism_corrupt",
+                    "system_integrity",
+                    IssueRepairDisposition::Failed {
+                        error: "Command 'dism.exe' timed out after 3600s".into(),
+                    },
+                    Some(Duration::from_secs(3)),
+                ),
+                issue_outcome(
+                    "sys_clean_winsxs",
+                    "system_cleaner",
+                    IssueRepairDisposition::Cancelled {
+                        reason: "Repair cancelled by the user.".into(),
+                        was_started: true,
+                    },
+                    Some(Duration::from_secs(2)),
+                ),
+            ],
+        ),
     );
     let raw = app.usage.last_report.expect("cancelled repair report");
     assert!(!raw.contains("bobs_task"), "no PC text in report: {raw}");
@@ -1233,24 +1449,154 @@ async fn usage_reporting_consent_gate_scan_repair_cancel_and_vss() {
     assert_eq!(props["cancelled_fix"], "sys_clean_winsxs");
 
     // 4. Missing restore point reports vss_failed and vss_seconds.
-    let (app, tx) = repairing_app(3);
+    let (app, _tx, outcome_tx) = repairing_app(3);
     let mut app = with_usage(app, true);
     app.repair.started_at = Some(Instant::now());
-    drain(
+    deliver_outcome(
         &mut app,
-        &tx,
-        [
-            RepairEvent::VssStarted,
-            RepairEvent::VssCompleted {
-                success: false,
-                message: "System Protection is off".into(),
-            },
-            vss_missing("System Protection is off"),
-        ],
+        outcome_tx,
+        vss_missing_outcome("System Protection is off", 0, 3, vec![]),
     );
     let vss_props = &take_json(&mut app)[0]["props"];
     for (k, v) in [("vss_failed", 1), ("repaired", 0), ("failed", 0)] {
         assert_eq!(vss_props[k], v, "vss prop {k}");
     }
     assert!(vss_props.get("vss_seconds").is_some());
+}
+
+/// Fake module with an optional gate that blocks a repair until cancelled,
+/// keeping GUI repair tests strictly off the live OS.
+struct GatedRepairModule {
+    id: &'static str,
+    started: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[async_trait::async_trait]
+impl DiagnosticModule for GatedRepairModule {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn name(&self) -> &'static str {
+        self.id
+    }
+    fn description(&self) -> &'static str {
+        ""
+    }
+    fn icon(&self) -> &'static str {
+        ""
+    }
+    async fn scan(
+        &self,
+        _progress_tx: Option<Sender<ModuleProgress>>,
+    ) -> Result<Vec<Issue>, String> {
+        Ok(Vec::new())
+    }
+    async fn fix(
+        &self,
+        _issue_id: &str,
+        _progress_tx: Option<Sender<FixProgress>>,
+    ) -> Result<String, String> {
+        Ok("repaired".to_string())
+    }
+    async fn repair_cancellable(
+        &self,
+        _issue_id: &str,
+        _progress_tx: Option<Sender<FixProgress>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<Result<Repaired, String>> {
+        if let Some(ref notify) = self.started {
+            notify.notify_one();
+            cancel.cancelled().await;
+            return None;
+        }
+        Some(Ok(Repaired::Changed("repaired".to_string())))
+    }
+}
+
+async fn poll_repair_until_idle(app: &mut App) {
+    for _ in 0..200 {
+        app.process_background_events();
+        if !app.repair.is_fixing {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("repair run did not finish in time");
+}
+
+#[tokio::test]
+async fn gui_start_repairs_runs_cleanup_on_missing_restore_point_finish_and_cancel() {
+    // 1. RestorePointMissing leaves App.issues open but not failed AND runs post-repair
+    //    cleanup via engine seam.
+    let cleanup_count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&cleanup_count);
+    let mut app = App::new();
+    app.config.create_vss_before_repair = true;
+    app.engine = Arc::new(
+        DiagnosticEngine::with_modules(vec![Arc::new(GatedRepairModule {
+            id: "network",
+            started: None,
+        })])
+        .with_restore_points(RestorePointService::declined())
+        .with_post_repair_cleanup(PostRepairCleanup::custom(move || {
+            let counter = Arc::clone(&counter);
+            Box::pin(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        })),
+    );
+    app.issues = vec![sample_issue(
+        "net_dns_failure",
+        "network",
+        Severity::Warning,
+    )];
+    app.start_repairs();
+    assert!(app.repair.is_fixing);
+    poll_repair_until_idle(&mut app).await;
+    assert!(!app.issues[0].is_fixed);
+    assert!(app.issues[0].fix_error.is_none());
+    assert_eq!(cleanup_count.load(Ordering::SeqCst), 1);
+
+    // 2. Normal completion updates App.issues, updates derived health_score, and runs cleanup.
+    app.config.create_vss_before_repair = false;
+    app.dismiss_confirm();
+    assert_eq!(app.health_score(), 90);
+    app.start_repairs();
+    poll_repair_until_idle(&mut app).await;
+    assert!(app.issues[0].is_fixed && app.issues[0].fix_error.is_none());
+    assert_eq!(app.health_score(), 100);
+    assert_eq!(cleanup_count.load(Ordering::SeqCst), 2);
+
+    // 3. GUI cancellation runs post-repair cleanup immediately (not deferred until exit)
+    //    and records cancelled fix_error on the interrupted issue.
+    let cancel_cleanup = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&cancel_cleanup);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mut cancel_app = App::new();
+    cancel_app.config.create_vss_before_repair = false;
+    cancel_app.engine = Arc::new(
+        DiagnosticEngine::with_modules(vec![Arc::new(GatedRepairModule {
+            id: "network",
+            started: Some(Arc::clone(&started)),
+        })])
+        .with_post_repair_cleanup(PostRepairCleanup::custom(move || {
+            let counter = Arc::clone(&counter);
+            Box::pin(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        })),
+    );
+    cancel_app.issues = vec![sample_issue(
+        "net_dns_failure",
+        "network",
+        Severity::Warning,
+    )];
+    cancel_app.start_repairs();
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("repair started");
+    assert!(cancel_app.cancel_current_operation());
+    poll_repair_until_idle(&mut cancel_app).await;
+    assert_eq!(cancel_cleanup.load(Ordering::SeqCst), 1);
+    assert!(!cancel_app.issues[0].is_fixed && cancel_app.issues[0].fix_error.is_some());
 }

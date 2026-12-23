@@ -31,7 +31,10 @@ use crate::modules::{
     dism_restart_note, send_progress,
 };
 use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
-use crate::utils::service::{self, SERVICE_DISABLED, SERVICE_RUNNING};
+use crate::utils::service::{
+    self, EnableError, EnableStartOutcome, SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_STOPPED,
+    StartAfterEnable, StartMode,
+};
 use dism::{
     DISM_CHECK_HEALTH_ARGS, DISM_RESTORE_HEALTH_ARGS, Dismount, MEDIA_TIMEOUT,
     STORE_REPORT_TAIL_BYTES, dism_code, dism_failure, holds_store_report, only_backups_missing,
@@ -979,34 +982,40 @@ impl DiagnosticModule for SystemIntegrityModule {
                 }
             }
             "sys_vss_disabled" => {
-                let config = self
-                    .runner
-                    .run(
-                        "sc.exe",
-                        &["config", "vss", "start=", "demand"],
-                        Duration::from_secs(10),
-                    )
-                    .await?;
-                if !config.success {
-                    return Err(format!("sc config vss failed: {}", config.stdout.trim()));
-                }
-                if self.restart_services {
-                    let _ = self
-                        .runner
-                        .run("net.exe", &["start", "vss"], Duration::from_secs(10))
-                        .await;
-                }
-                match service::start_type(&*self.runner, "vss").await? {
-                    Some(SERVICE_DISABLED) => Err(
-                        "Windows accepted the change but VSS is still disabled - a group policy may enforce it"
-                            .to_string(),
-                    ),
-                    _ if !self.restart_services => Ok(
+                let outcome = service::enable_service(
+                    &*self.runner,
+                    "vss",
+                    StartMode::Demand,
+                    StartAfterEnable::IfAllowed(self.restart_services),
+                )
+                .await
+                .map_err(|err| match err {
+                    EnableError::ConfigFailed(e) | EnableError::ReadbackFailed(e) => e,
+                    EnableError::StillDisabled => "Windows accepted the change but VSS is still disabled - a group policy may enforce it".to_string(),
+                    EnableError::ServiceMissing => "Windows accepted the change for VSS, but its start type could not be verified (service not found)".to_string(),
+                })?;
+
+                Ok(match outcome.start {
+                    EnableStartOutcome::SkippedByPolicy | EnableStartOutcome::NotRequested => {
                         "Volume Shadow Copy (VSS) service set to start on demand. Starting it was skipped because 'Restart services automatically' is off in the settings."
-                            .to_string(),
+                            .to_string()
+                    }
+                    EnableStartOutcome::Running(_) => {
+                        "Volume Shadow Copy (VSS) service set to start on demand and started."
+                            .to_string()
+                    }
+                    EnableStartOutcome::NotRunning(state) => format!(
+                        "Volume Shadow Copy (VSS) service set to start on demand, but it did not start ({}). Windows starts VSS on demand when a shadow copy is requested.",
+                        match state {
+                            Some(SERVICE_STOPPED) => "it is stopped".to_string(),
+                            Some(other) => format!("state {other}"),
+                            None => "its state is unknown".to_string(),
+                        }
                     ),
-                    _ => Ok("Volume Shadow Copy (VSS) service set to start on demand.".to_string()),
-                }
+                    EnableStartOutcome::StateUnverified(e) => format!(
+                        "Volume Shadow Copy (VSS) service set to start on demand; whether it started could not be checked: {e}"
+                    ),
+                })
             }
             "sys_winre_disabled" => {
                 let out = self

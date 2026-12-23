@@ -18,19 +18,21 @@
 //! require a restart (`requires_reboot = true`).
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
+use crate::modules::windows_rules::expand_system_root;
+pub use crate::modules::windows_rules::winlogon::WINLOGON_KEY;
+use crate::modules::windows_rules::winlogon::{
+    WinlogonTarget, default_winlogon_userinit as shared_default_winlogon_userinit,
+    is_valid_winlogon_userinit as shared_is_valid_winlogon_userinit,
+};
 use crate::modules::{ModuleConfig, Unchecked};
-use crate::safety::reg_backup::RegBackupManager;
-use crate::utils::cmd::CommandRunner;
-use crate::utils::registry::{self, RegValue};
+use crate::utils::registry::{self, BackupSpec, RegData, RegValue, RegView, SafeRegistry};
 use crate::utils::system_info::{is_gone, on_fixed_drive};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const LNK_USERCHOICE_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.lnk\UserChoice";
 pub const HKLM_EXEFILE_OPEN_KEY: &str = r"HKLM\SOFTWARE\Classes\exefile\shell\open\command";
 pub const HKCU_EXEFILE_OPEN_KEY: &str = r"HKCU\SOFTWARE\Classes\exefile\shell\open\command";
-pub const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 pub const APPINIT_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
 pub const APPINIT_WOW64_KEY: &str =
     r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows";
@@ -58,78 +60,13 @@ pub(crate) fn handles_issue(issue_id: &str) -> bool {
 }
 
 async fn read_string_value(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     key: &str,
     name: &str,
 ) -> Result<Option<RegValue>, String> {
-    if let Some(res) = runner.registry_string_values(key) {
-        let values = res?;
-        return Ok(values
-            .into_iter()
-            .find(|v| v.name.eq_ignore_ascii_case(name)));
-    }
-    registry::query_value(runner, key, name).await
-}
-
-/// Read the unnamed default `(Default)` value of `key` language-neutrally using
-/// `reg.exe query <key> /ve`.
-///
-/// Returns `Ok(None)` if the key does not exist, `Ok(Some(None))` if the key
-/// exists without a set default value, or `Ok(Some(Some(val)))` with the
-/// default value. Access denied / syntax / transport errors return `Err`.
-async fn query_default_value(
-    runner: &dyn CommandRunner,
-    key: &str,
-) -> Result<Option<Option<RegValue>>, String> {
-    let out = runner
-        .run("reg.exe", &["query", key, "/ve"], Duration::from_secs(10))
-        .await?;
-    match out.exit_code {
-        Some(0) => {
-            let parsed = registry::parse_reg_query(&out.stdout);
-            let wanted = registry::expand_hive(key);
-            let found_key = parsed
-                .into_iter()
-                .find(|k| registry::expand_hive(&k.key).eq_ignore_ascii_case(&wanted));
-            let Some(k) = found_key else {
-                return Err(format!(
-                    "reg query {key} /ve succeeded but returned no matching key"
-                ));
-            };
-            Ok(Some(k.values.into_iter().next()))
-        }
-        Some(1)
-            if !registry::is_reg_fatal_error(&out.stderr)
-                && !registry::is_reg_fatal_error(&out.stdout) =>
-        {
-            Ok(None)
-        }
-        code => Err(format!(
-            "reg query {key} /ve failed (exit code {code:?}): {}",
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        )),
-    }
-}
-
-fn expand_system_root(raw: &str, windows_root: &Path) -> String {
-    let trimmed = raw.trim();
-    let root = windows_root
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    for var in ["%SystemRoot%", "%windir%"] {
-        if trimmed
-            .get(..var.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(var))
-        {
-            let rest = &trimmed[var.len()..];
-            if rest.is_empty() || rest.starts_with(['\\', '/']) {
-                return format!("{root}{}", rest.replace('/', "\\"));
-            }
-        }
-    }
-    trimmed.to_string()
+    reg.read_value(key, name, RegView::Default)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // =============================================================================
@@ -188,54 +125,28 @@ fn lnk_userchoice_issue(config: &ModuleConfig, prog_id: &str) -> Issue {
     issue
 }
 
-async fn fix_lnk_userchoice(
-    runner: &dyn CommandRunner,
-    config: &ModuleConfig,
-    backup_dir: &Path,
-) -> Result<String, String> {
-    let before = registry::query(runner, LNK_USERCHOICE_KEY, false).await?;
+async fn fix_lnk_userchoice(reg: &SafeRegistry, config: &ModuleConfig) -> Result<String, String> {
+    let before = reg
+        .query_key(LNK_USERCHOICE_KEY, RegView::Default, false)
+        .await
+        .map_err(|e| e.to_string())?;
     if broken_lnk_userchoice(before.as_deref()).is_none() {
         return Ok(
             "The .lnk UserChoice override is no longer present - nothing to change.".to_string(),
         );
     }
 
-    if config.auto_backup_registry {
-        RegBackupManager::with_dir(backup_dir.to_path_buf())
-            .export_key_with(
-                runner,
-                LNK_USERCHOICE_KEY,
-                "Before removing broken .lnk UserChoice override",
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Aborted: the registry backup of '{LNK_USERCHOICE_KEY}' failed ({e}). Nothing was changed."
-                )
-            })?;
-    }
-
-    let out = runner
-        .run(
-            "reg.exe",
-            &["delete", LNK_USERCHOICE_KEY, "/f"],
-            Duration::from_secs(10),
-        )
-        .await?;
-    if !out.success {
-        return Err(format!(
-            "Could not delete {LNK_USERCHOICE_KEY} (exit code {:?}): {}",
-            out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        ));
-    }
-
-    let after = registry::query(runner, LNK_USERCHOICE_KEY, false).await?;
-    if broken_lnk_userchoice(after.as_deref()).is_some() {
-        return Err(format!(
-            "{LNK_USERCHOICE_KEY} was deleted but is still present - Windows or another tool recreated it."
-        ));
-    }
+    reg.delete_key_verified(
+        LNK_USERCHOICE_KEY,
+        RegView::Default,
+        Some(BackupSpec::key(
+            LNK_USERCHOICE_KEY,
+            RegView::Default,
+            "Before removing broken .lnk UserChoice override",
+        )),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(format!(
         "Removed the broken .lnk UserChoice override.{}",
@@ -288,8 +199,11 @@ impl ExefileOpenState {
     }
 }
 
-async fn read_exefile_open_state(runner: &dyn CommandRunner) -> Result<ExefileOpenState, String> {
-    let hklm = query_default_value(runner, HKLM_EXEFILE_OPEN_KEY).await?;
+async fn read_exefile_open_state(reg: &SafeRegistry) -> Result<ExefileOpenState, String> {
+    let hklm = reg
+        .read_default_value_state(HKLM_EXEFILE_OPEN_KEY, RegView::Default)
+        .await
+        .map_err(|e| e.to_string())?;
     let (hklm_key_exists, hklm_value, hklm_broken) = match hklm {
         None => (false, None, true),
         Some(None) => (true, None, true),
@@ -299,7 +213,10 @@ async fn read_exefile_open_state(runner: &dyn CommandRunner) -> Result<ExefileOp
         }
     };
 
-    let hkcu = query_default_value(runner, HKCU_EXEFILE_OPEN_KEY).await?;
+    let hkcu = reg
+        .read_default_value_state(HKCU_EXEFILE_OPEN_KEY, RegView::Default)
+        .await
+        .map_err(|e| e.to_string())?;
     let (hkcu_broken, hkcu_value) = match hkcu {
         None | Some(None) => (false, None),
         Some(Some(val)) => {
@@ -374,91 +291,56 @@ fn exefile_open_issue(config: &ModuleConfig, state: &ExefileOpenState) -> Issue 
     issue
 }
 
-async fn fix_exefile_open(
-    runner: &dyn CommandRunner,
-    config: &ModuleConfig,
-    backup_dir: &Path,
-) -> Result<String, String> {
-    let before = read_exefile_open_state(runner).await?;
+async fn fix_exefile_open(reg: &SafeRegistry, config: &ModuleConfig) -> Result<String, String> {
+    let before = read_exefile_open_state(reg).await?;
     if !before.is_broken() {
         return Ok(format!(
             "exefile\\shell\\open\\command is already set to {EXEFILE_DEFAULT_CMD} - nothing to change."
         ));
     }
 
-    let manager = RegBackupManager::with_dir(backup_dir.to_path_buf());
-    if before.hklm_broken {
-        if config.auto_backup_registry && before.hklm_key_exists {
-            manager
-                .export_key_with(
-                    runner,
-                    HKLM_EXEFILE_OPEN_KEY,
-                    "Before restoring HKLM exefile\\shell\\open\\command",
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{HKLM_EXEFILE_OPEN_KEY}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-        let out = runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    HKLM_EXEFILE_OPEN_KEY,
-                    "/ve",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    EXEFILE_DEFAULT_CMD,
-                    "/f",
-                ],
-                Duration::from_secs(10),
-            )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not restore {HKLM_EXEFILE_OPEN_KEY} (exit code {:?}): {}",
-                out.exit_code,
-                [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-            ));
-        }
+    // Back up ALL keys to be touched BEFORE mutating either HKLM or HKCU.
+    let mut backups = Vec::new();
+    if before.hklm_broken && before.hklm_key_exists {
+        backups.push(BackupSpec::key(
+            HKLM_EXEFILE_OPEN_KEY,
+            RegView::Default,
+            "Before restoring HKLM exefile\\shell\\open\\command",
+        ));
     }
-
     if before.hkcu_broken {
-        if config.auto_backup_registry {
-            manager
-                .export_key_with(
-                    runner,
-                    HKCU_EXEFILE_OPEN_KEY,
-                    "Before removing broken HKCU exefile\\shell\\open\\command override",
+        backups.push(BackupSpec::key(
+            HKCU_EXEFILE_OPEN_KEY,
+            RegView::Default,
+            "Before removing broken HKCU exefile\\shell\\open\\command override",
+        ));
+    }
+    let no_backup = reg.clone().with_auto_backup(false);
+    reg.run_with_backups(&backups, || async {
+        if before.hklm_broken {
+            no_backup
+                .set_default_value_verified(
+                    HKLM_EXEFILE_OPEN_KEY,
+                    &RegData::Sz(EXEFILE_DEFAULT_CMD.to_string()),
+                    RegView::Default,
+                    None,
                 )
                 .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{HKCU_EXEFILE_OPEN_KEY}' failed ({e}). Nothing was changed."
-                    )
-                })?;
+                .map_err(|e| e.to_string())?;
         }
-        let out = runner
-            .run(
-                "reg.exe",
-                &["delete", HKCU_EXEFILE_OPEN_KEY, "/f"],
-                Duration::from_secs(10),
-            )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not delete {HKCU_EXEFILE_OPEN_KEY} (exit code {:?}): {}",
-                out.exit_code,
-                [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-            ));
-        }
-    }
 
-    let after = read_exefile_open_state(runner).await?;
+        if before.hkcu_broken {
+            no_backup
+                .delete_key_verified(HKCU_EXEFILE_OPEN_KEY, RegView::Default, None)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let after = read_exefile_open_state(reg).await?;
     if after.is_broken() {
         return Err(format!(
             "exefile\\shell\\open\\command was updated but verification still shows a broken handler (HKLM: {}, HKCU: {}).",
@@ -484,35 +366,12 @@ async fn fix_exefile_open(
 /// Default `Winlogon\Userinit` value for `windows_root`, e.g.
 /// `C:\Windows\system32\userinit.exe,`.
 pub fn default_winlogon_userinit(windows_root: &Path) -> String {
-    let root = windows_root
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    format!(r"{root}\system32\userinit.exe,")
+    shared_default_winlogon_userinit(WinlogonTarget::Online { windows_root })
 }
 
 /// Whether `raw` contains Windows' `userinit.exe` entry so sign-in succeeds.
 pub fn is_valid_winlogon_userinit(raw: &str, windows_root: &Path) -> bool {
-    let expected_full = format!(
-        r"{}\system32\userinit.exe",
-        windows_root
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-    );
-
-    raw.split(',').any(|segment| {
-        let trimmed = segment.trim().trim_matches('"').trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let expanded = expand_system_root(trimmed, windows_root).replace('/', "\\");
-        expanded.eq_ignore_ascii_case("userinit.exe")
-            || expanded.eq_ignore_ascii_case("userinit")
-            || expanded.eq_ignore_ascii_case(r"system32\userinit.exe")
-            || expanded.eq_ignore_ascii_case(&expected_full)
-    })
+    shared_is_valid_winlogon_userinit(raw, WinlogonTarget::Online { windows_root })
 }
 
 fn winlogon_userinit_issue(
@@ -563,12 +422,11 @@ fn winlogon_userinit_issue(
 }
 
 async fn fix_winlogon_userinit(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
     windows_root: &Path,
 ) -> Result<String, String> {
-    let current = read_string_value(runner, WINLOGON_KEY, "Userinit").await?;
+    let current = read_string_value(reg, WINLOGON_KEY, "Userinit").await?;
     if let Some(ref val) = current
         && is_valid_winlogon_userinit(&val.data, windows_root)
     {
@@ -577,62 +435,34 @@ async fn fix_winlogon_userinit(
         );
     }
 
-    if config.auto_backup_registry && current.is_some() {
-        RegBackupManager::with_dir(backup_dir.to_path_buf())
-            .export_value_with(
-                runner,
-                WINLOGON_KEY,
-                "Userinit",
-                "Before restoring Winlogon\\Userinit to userinit.exe",
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Aborted: the registry backup of {WINLOGON_KEY}\\Userinit failed ({e}). Nothing was changed."
-                )
-            })?;
-    }
-
     let default_val = default_winlogon_userinit(windows_root);
-    let out = runner
-        .run(
-            "reg.exe",
-            &[
-                "add",
-                WINLOGON_KEY,
-                "/v",
-                "Userinit",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &default_val,
-                "/f",
-            ],
-            Duration::from_secs(10),
+    let backup = current.as_ref().map(|_| {
+        BackupSpec::value(
+            WINLOGON_KEY,
+            "Userinit",
+            RegView::Default,
+            "Before restoring Winlogon\\Userinit to userinit.exe",
         )
-        .await?;
-    if !out.success {
-        return Err(format!(
-            "Could not restore {WINLOGON_KEY}\\Userinit (exit code {:?}): {}",
-            out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        ));
-    }
+    });
 
-    match read_string_value(runner, WINLOGON_KEY, "Userinit").await? {
-        Some(after) if is_valid_winlogon_userinit(&after.data, windows_root) => Ok(format!(
-            "Restored Winlogon\\Userinit to {default_val}. Restart Windows for the change to take effect.{}",
-            if config.auto_backup_registry && current.is_some() {
-                " Its old value is in the registry backups."
-            } else {
-                ""
-            }
-        )),
-        other => Err(format!(
-            "{WINLOGON_KEY}\\Userinit was set to '{default_val}' but reads {}.",
-            other.map_or("nothing".to_string(), |v| format!("'{}'", v.data))
-        )),
-    }
+    reg.set_value_verified(
+        WINLOGON_KEY,
+        "Userinit",
+        &RegData::Sz(default_val.clone()),
+        RegView::Default,
+        backup,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(format!(
+        "Restored Winlogon\\Userinit to {default_val}. Restart Windows for the change to take effect.{}",
+        if config.auto_backup_registry && current.is_some() {
+            " Its old value is in the registry backups."
+        } else {
+            ""
+        }
+    ))
 }
 
 // =============================================================================
@@ -834,13 +664,12 @@ fn appinit_issue(
 
 async fn fix_appinit(
     key: &'static str,
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
     windows_root: &Path,
     drive_type: &(dyn Fn(char) -> u32 + Sync),
 ) -> Result<String, String> {
-    let Some(current) = read_string_value(runner, key, "AppInit_DLLs").await? else {
+    let Some(current) = read_string_value(reg, key, "AppInit_DLLs").await? else {
         return Ok(format!(
             "{key}\\AppInit_DLLs is not set - nothing to change."
         ));
@@ -852,63 +681,21 @@ async fn fix_appinit(
         ));
     }
 
-    if config.auto_backup_registry {
-        RegBackupManager::with_dir(backup_dir.to_path_buf())
-            .export_value_with(
-                runner,
-                key,
-                "AppInit_DLLs",
-                &format!("Before removing dead AppInit_DLLs entries from {key}"),
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Aborted: the registry backup of {key}\\AppInit_DLLs failed ({e}). Nothing was changed."
-                )
-            })?;
-    }
-
     let replacement = partition.kept_raw.join(",");
-    let out = runner
-        .run(
-            "reg.exe",
-            &[
-                "add",
-                key,
-                "/v",
-                "AppInit_DLLs",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &replacement,
-                "/f",
-            ],
-            Duration::from_secs(10),
-        )
-        .await?;
-    if !out.success {
-        return Err(format!(
-            "Could not update {key}\\AppInit_DLLs (exit code {:?}): {}",
-            out.exit_code,
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        ));
-    }
-
-    let after = read_string_value(runner, key, "AppInit_DLLs").await?;
-    let after_dead = after
-        .as_ref()
-        .map(|v| partition_appinit_entries(&v.data, windows_root, drive_type).dead)
-        .unwrap_or_default();
-    if !after_dead.is_empty() {
-        return Err(format!(
-            "{key}\\AppInit_DLLs was updated but dead entries are still present: {}",
-            after_dead
-                .iter()
-                .map(|(raw, _)| raw.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
+    reg.set_value_verified(
+        key,
+        "AppInit_DLLs",
+        &RegData::Sz(replacement),
+        RegView::Default,
+        Some(BackupSpec::value(
+            key,
+            "AppInit_DLLs",
+            RegView::Default,
+            format!("Before removing dead AppInit_DLLs entries from {key}"),
+        )),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     Ok(format!(
         "Removed {} dead AppInit_DLLs entry/entries from {key} (preserved {}). Restart Windows for the change to take effect.{}",
@@ -929,7 +716,7 @@ async fn fix_appinit(
 /// Scan `.lnk` `UserChoice`, `exefile\shell\open\command`, `Winlogon\Userinit`,
 /// and native/WOW64 `AppInit_DLLs`.
 pub(crate) async fn scan(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
     windows_root: &Path,
     drive_type: &(dyn Fn(char) -> u32 + Sync),
@@ -939,7 +726,10 @@ pub(crate) async fn scan(
     let mut had_error = false;
 
     // 1. .lnk UserChoice override
-    match registry::query(runner, LNK_USERCHOICE_KEY, false).await {
+    match reg
+        .query_key(LNK_USERCHOICE_KEY, RegView::Default, false)
+        .await
+    {
         Ok(keys) => {
             if let Some(prog_id) = broken_lnk_userchoice(keys.as_deref()) {
                 issues.push(lnk_userchoice_issue(config, &prog_id));
@@ -949,7 +739,7 @@ pub(crate) async fn scan(
     }
 
     // 2. exefile\shell\open\command
-    match read_exefile_open_state(runner).await {
+    match read_exefile_open_state(reg).await {
         Ok(state) if state.is_broken() => {
             issues.push(exefile_open_issue(config, &state));
         }
@@ -958,7 +748,7 @@ pub(crate) async fn scan(
     }
 
     // 3. Winlogon\Userinit
-    match read_string_value(runner, WINLOGON_KEY, "Userinit").await {
+    match read_string_value(reg, WINLOGON_KEY, "Userinit").await {
         Ok(Some(val)) => {
             if !is_valid_winlogon_userinit(&val.data, windows_root) {
                 issues.push(winlogon_userinit_issue(
@@ -979,7 +769,7 @@ pub(crate) async fn scan(
         (APPINIT_DLLS_ID, APPINIT_KEY, "native"),
         (APPINIT_DLLS_WOW64_ID, APPINIT_WOW64_KEY, "WOW6432Node"),
     ] {
-        match read_string_value(runner, key, "AppInit_DLLs").await {
+        match read_string_value(reg, key, "AppInit_DLLs").await {
             Ok(Some(val)) if !val.data.trim().is_empty() => {
                 let partition = partition_appinit_entries(&val.data, windows_root, drive_type);
                 if !partition.dead.is_empty() {
@@ -1000,39 +790,18 @@ pub(crate) async fn scan(
 /// Dispatch repair for any issue emitted by [`scan`].
 pub(crate) async fn fix(
     issue_id: &str,
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     config: &ModuleConfig,
-    backup_dir: &Path,
     windows_root: &Path,
     drive_type: &(dyn Fn(char) -> u32 + Sync),
 ) -> Result<String, String> {
     match issue_id {
-        LNK_USERCHOICE_ID => fix_lnk_userchoice(runner, config, backup_dir).await,
-        EXEFILE_OPEN_ID => fix_exefile_open(runner, config, backup_dir).await,
-        WINLOGON_USERINIT_ID => {
-            fix_winlogon_userinit(runner, config, backup_dir, windows_root).await
-        }
-        APPINIT_DLLS_ID => {
-            fix_appinit(
-                APPINIT_KEY,
-                runner,
-                config,
-                backup_dir,
-                windows_root,
-                drive_type,
-            )
-            .await
-        }
+        LNK_USERCHOICE_ID => fix_lnk_userchoice(reg, config).await,
+        EXEFILE_OPEN_ID => fix_exefile_open(reg, config).await,
+        WINLOGON_USERINIT_ID => fix_winlogon_userinit(reg, config, windows_root).await,
+        APPINIT_DLLS_ID => fix_appinit(APPINIT_KEY, reg, config, windows_root, drive_type).await,
         APPINIT_DLLS_WOW64_ID => {
-            fix_appinit(
-                APPINIT_WOW64_KEY,
-                runner,
-                config,
-                backup_dir,
-                windows_root,
-                drive_type,
-            )
-            .await
+            fix_appinit(APPINIT_WOW64_KEY, reg, config, windows_root, drive_type).await
         }
         other => Err(format!("Unknown file_assoc_logon issue id: {other}")),
     }
@@ -1041,11 +810,26 @@ pub(crate) async fn fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safety::reg_backup::RegBackupManager;
     use crate::safety::reg_backup::test_support::utf16;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::system_info::DRIVE_FIXED;
     use crate::utils::test_tmp::TempDir;
+    use std::sync::Arc;
+
+    fn reg_for(
+        mock: &MockCommandRunner,
+        cfg: &ModuleConfig,
+        backup_dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
+            .with_auto_backup(cfg.auto_backup_registry);
+        if let Some(dir) = backup_dir {
+            reg = reg.with_backup_dir(dir.to_path_buf());
+        }
+        reg
+    }
 
     /// Real Windows 11 Pro (German, CP850) `reg query` raw pipe bytes.
     const REG_EXEFILE_OPEN_REAL: &[u8] =
@@ -1211,6 +995,11 @@ mod tests {
             format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"),
             reg_missing(),
         );
+        mock_hijacked.add_response_after(
+            "reg.exe delete",
+            format!("query {HKCU_EXEFILE_OPEN_KEY}"),
+            reg_missing(),
+        );
         mock_hijacked.add_response(
             "/v Userinit",
             CmdOutput::ok(decode_output_in(
@@ -1232,29 +1021,17 @@ mod tests {
         mock_hijacked.add_response("reg.exe delete", CmdOutput::ok(""));
 
         let win = PathBuf::from(r"C:\Windows");
+        let cfg = ModuleConfig::default();
+        let reg = reg_for(&mock_hijacked, &cfg, Some(&backup_dir));
         let unchecked = Unchecked::default();
-        let issues = scan(
-            &mock_hijacked,
-            &ModuleConfig::default(),
-            &win,
-            &|_| DRIVE_FIXED,
-            &unchecked,
-        )
-        .await;
+        let issues = scan(&reg, &cfg, &win, &|_| DRIVE_FIXED, &unchecked).await;
         assert!(unchecked.notes().is_empty());
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert_eq!(issues[0].id, EXEFILE_OPEN_ID);
 
-        let msg = fix(
-            EXEFILE_OPEN_ID,
-            &mock_hijacked,
-            &ModuleConfig::default(),
-            &backup_dir,
-            &win,
-            &|_| DRIVE_FIXED,
-        )
-        .await
-        .unwrap();
+        let msg = fix(EXEFILE_OPEN_ID, &reg, &cfg, &win, &|_| DRIVE_FIXED)
+            .await
+            .unwrap();
         assert!(msg.contains(EXEFILE_DEFAULT_CMD), "{msg}");
         assert!(
             mock_hijacked
@@ -1274,10 +1051,11 @@ mod tests {
     async fn scan_is_clean_on_healthy_system_including_german_standard_label() {
         let mock = healthy_mock();
         let win = PathBuf::from(r"C:\Windows");
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
         let issues = scan(
-            &mock,
-            &ModuleConfig::default(),
+            &reg_for(&mock, &cfg, None),
+            &cfg,
             &win,
             &|_| DRIVE_FIXED,
             &unchecked,
@@ -1325,10 +1103,11 @@ mod tests {
             )),
         );
 
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
         let issues = scan(
-            &mock,
-            &ModuleConfig::default(),
+            &reg_for(&mock, &cfg, None),
+            &cfg,
             &win,
             &|_| DRIVE_FIXED,
             &unchecked,
@@ -1365,10 +1144,11 @@ mod tests {
             CmdOutput::with_output(1, "", "ERROR: Access is denied."),
         );
         let win = PathBuf::from(r"C:\Windows");
+        let cfg = ModuleConfig::default();
         let unchecked = Unchecked::default();
         let issues = scan(
-            &mock,
-            &ModuleConfig::default(),
+            &reg_for(&mock, &cfg, None),
+            &cfg,
             &win,
             &|_| DRIVE_FIXED,
             &unchecked,
@@ -1387,7 +1167,9 @@ mod tests {
         ] {
             let mock = MockCommandRunner::new();
             mock.add_response("reg.exe", CmdOutput::with_output(1, "", blocked_stderr));
-            let err = read_exefile_open_state(&mock).await.unwrap_err();
+            let cfg = ModuleConfig::default();
+            let reg = reg_for(&mock, &cfg, None);
+            let err = read_exefile_open_state(&reg).await.unwrap_err();
             assert!(
                 err.contains("failed"),
                 "read_exefile_open_state must propagate error for '{blocked_stderr}': {err}"
@@ -1395,14 +1177,7 @@ mod tests {
 
             let win = PathBuf::from(r"C:\Windows");
             let unchecked = Unchecked::default();
-            let issues = scan(
-                &mock,
-                &ModuleConfig::default(),
-                &win,
-                &|_| DRIVE_FIXED,
-                &unchecked,
-            )
-            .await;
+            let issues = scan(&reg, &cfg, &win, &|_| DRIVE_FIXED, &unchecked).await;
             assert!(
                 issues.is_empty(),
                 "must NOT emit false-positive Critical exefile finding for '{blocked_stderr}': {issues:?}"
@@ -1439,11 +1214,11 @@ mod tests {
         mock.add_response("reg.exe export", CmdOutput::ok(""));
         mock.add_response("reg.exe delete", CmdOutput::ok(""));
 
+        let cfg = ModuleConfig::default();
         let msg = fix(
             LNK_USERCHOICE_ID,
-            &mock,
-            &ModuleConfig::default(),
-            &backup_dir,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
             Path::new(r"C:\Windows"),
             &|_| DRIVE_FIXED,
         )
@@ -1487,11 +1262,11 @@ mod tests {
         mock.add_response("reg.exe export", CmdOutput::ok(""));
         mock.add_response("reg.exe add", CmdOutput::ok(""));
 
+        let cfg = ModuleConfig::default();
         let msg = fix(
             EXEFILE_OPEN_ID,
-            &mock,
-            &ModuleConfig::default(),
-            &backup_dir,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
             Path::new(r"C:\Windows"),
             &|_| DRIVE_FIXED,
         )
@@ -1537,11 +1312,11 @@ mod tests {
         mock.add_response("reg.exe export", CmdOutput::ok(""));
         mock.add_response("reg.exe add", CmdOutput::ok(""));
 
+        let cfg = ModuleConfig::default();
         let msg = fix(
             WINLOGON_USERINIT_ID,
-            &mock,
-            &ModuleConfig::default(),
-            &backup_dir,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
             &win,
             &|_| DRIVE_FIXED,
         )
@@ -1562,20 +1337,23 @@ mod tests {
             ),
         );
         mock_stale.add_response("reg.exe add", CmdOutput::ok(""));
+        let cfg_no_backup = ModuleConfig {
+            auto_backup_registry: false,
+            ..ModuleConfig::default()
+        };
         let err = fix(
             WINLOGON_USERINIT_ID,
-            &mock_stale,
-            &ModuleConfig {
-                auto_backup_registry: false,
-                ..ModuleConfig::default()
-            },
-            dir.path(),
+            &reg_for(&mock_stale, &cfg_no_backup, Some(dir.path())),
+            &cfg_no_backup,
             &win,
             &|_| DRIVE_FIXED,
         )
         .await
         .unwrap_err();
-        assert!(err.contains("reads 'C:\\Bad\\hijack.exe,'"), "{err}");
+        assert!(
+            err.contains("Userinit") && err.contains(r"C:\Bad\hijack.exe,"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1625,11 +1403,11 @@ mod tests {
         mock.add_response("reg.exe export", CmdOutput::ok(""));
         mock.add_response("reg.exe add", CmdOutput::ok(""));
 
+        let cfg = ModuleConfig::default();
         let msg = fix(
             APPINIT_DLLS_ID,
-            &mock,
-            &ModuleConfig::default(),
-            &backup_dir,
+            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &cfg,
             &win,
             &drives,
         )

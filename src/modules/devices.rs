@@ -19,9 +19,13 @@ use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 pub(crate) use crate::utils::pnp::slug;
 use crate::utils::pnp::{NO_DRIVER, PnpDevice};
 pub use crate::utils::pnp::{Remedy, meaning, remedy};
-use crate::utils::registry::{self, WU_POLICY_KEY, drivers_excluded_from_updates};
+use crate::utils::registry::{
+    RegView, RegistryStore, SafeRegistry, WU_POLICY_KEY, WindowsRegistryStore,
+    drivers_excluded_from_updates,
+};
 use crate::utils::service::{
-    self, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, StartAgain,
+    self, RestartOutcome, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, ScopedStopError,
+    ScopedStopOutput, ScopedStopPolicy,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -166,6 +170,7 @@ fn files_in(dir: &Path) -> Result<usize, String> {
 
 pub struct DevicesModule {
     runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     /// `%SystemRoot%\System32\spool\PRINTERS`, where waiting print jobs are.
     spool_dir: PathBuf,
     /// The setting "Restart services automatically".
@@ -197,13 +202,18 @@ impl Default for DevicesModule {
 
 impl DevicesModule {
     pub fn new() -> Self {
-        Self::with_runner(Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(runner).with_registry(registry)
     }
 
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
         let root = crate::utils::cmd::windows_root();
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             runner,
+            registry,
             spool_dir: root.join(r"System32\spool\PRINTERS"),
             restart_services: true,
             backup_registry: true,
@@ -212,6 +222,18 @@ impl DevicesModule {
             vulkan_env: VulkanEnv::for_this_pc(),
             not_checked: Default::default(),
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.backup_registry)
     }
 
     /// Whether a repair may stop a service and start it again: the setting
@@ -320,23 +342,29 @@ impl DevicesModule {
 
     /// Stop the spooler, after the services that depend on it, and check it
     /// stopped, delete the waiting jobs, start them all again, then check
-    /// they run and the folder is empty. A repair that is cancelled or fails
-    /// in between starts what it stopped again itself.
+    /// they run and the folder is empty. Both `Ok` and `Err` paths await
+    /// synchronous restart inline; a cancelled repair still restarts what it
+    /// stopped via the scoped guard's drop safety net.
     async fn clear_print_queue(&self) -> Result<String, String> {
-        if !self.restart_services {
-            return Err(
-                "Skipped: clearing the print queue stops the print spooler and starts it again. Turn on 'Restart services automatically' in the settings."
-                    .to_string(),
-            );
-        }
-        let mut services = StartAgain::new(self.runner.clone());
-        services
-            .stop(SPOOLER)
-            .await
-            .map_err(|e| format!("{e}, so no print job was deleted."))?;
-        let mut deleted = 0;
-        let read_err = match std::fs::read_dir(&self.spool_dir) {
-            Ok(entries) => {
+        let restart_note = |restart: &RestartOutcome| {
+            restart.error_note(
+                "The stopped services were started again.",
+                "Restart Windows to start them.",
+                "Restart Windows if printing fails.",
+            )
+        };
+
+        let outcome = service::with_stopped_services(
+            self.runner.clone(),
+            &[SPOOLER],
+            ScopedStopPolicy {
+                auto_restart_services: self.restart_services,
+                require_enabled: false,
+            },
+            || async {
+                let entries = std::fs::read_dir(&self.spool_dir)
+                    .map_err(|e| format!("{} could not be read: {e}", self.spool_dir.display()))?;
+                let mut deleted = 0usize;
                 for entry in entries.flatten() {
                     if entry.metadata().is_ok_and(|m| m.is_file())
                         && std::fs::remove_file(entry.path()).is_ok()
@@ -344,17 +372,47 @@ impl DevicesModule {
                         deleted += 1;
                     }
                 }
-                None
+                Ok::<_, String>(deleted)
+            },
+        )
+        .await;
+
+        let ScopedStopOutput {
+            value: deleted,
+            restart,
+        } = match outcome {
+            Ok(out) => out,
+            Err(ScopedStopError::RestartDisallowed) => {
+                return Err(
+                    "Skipped: clearing the print queue stops the print spooler and starts it again. Turn on 'Restart services automatically' in the settings."
+                        .to_string(),
+                );
             }
-            Err(e) => Some(format!(
-                "{} could not be read: {e}",
-                self.spool_dir.display()
-            )),
+            Err(ScopedStopError::StopFailed { error, restart }) => {
+                return Err(format!(
+                    "{error}, so no print job was deleted. {}",
+                    restart_note(&restart)
+                ));
+            }
+            Err(ScopedStopError::WorkFailed { error, restart }) => {
+                return Err(format!(
+                    "The print queue could not be cleared: {error}. {}",
+                    restart_note(&restart)
+                ));
+            }
+            Err(
+                ScopedStopError::NotInstalled(s)
+                | ScopedStopError::Disabled(s)
+                | ScopedStopError::ConfigQueryFailed { error: s, .. },
+            ) => return Err(s),
         };
-        let not_running = services.start().await?;
-        if let Some(err) = read_err {
-            return Err(format!("The print queue could not be cleared: {err}"));
-        }
+
+        let not_running = match restart {
+            RestartOutcome::AllRunning => Vec::new(),
+            RestartOutcome::NotRunning(list) => list,
+            RestartOutcome::VerifyFailed(e) => return Err(e),
+        };
+
         let left = files_in(&self.spool_dir).map_err(|e| {
             format!("The print spooler runs again, but the print queue could not be checked: {e}")
         })?;
@@ -364,13 +422,9 @@ impl DevicesModule {
             ));
         }
         if !not_running.is_empty() {
-            let names: Vec<String> = not_running
-                .iter()
-                .map(|(name, state)| format!("{name} (state {state:?})"))
-                .collect();
             return Err(format!(
                 "The print queue was cleared ({deleted} file(s)) and the print spooler runs again, but these services that depend on it did not start again: {}. Restart Windows to start them.",
-                names.join(", ")
+                RestartOutcome::format_not_running(&not_running)
             ));
         }
         if left > 0 {
@@ -415,20 +469,15 @@ impl DevicesModule {
     /// `/scan-devices`: Windows 10 2004 (build 19041) and later. Unknown
     /// counts as yes, as it did before.
     async fn pnputil_can_repair(&self) -> bool {
-        let Ok(out) = self
-            .runner
-            .run(
-                "reg.exe",
-                &["query", CURRENT_VERSION_KEY, "/v", "CurrentBuild"],
-                Duration::from_secs(10),
-            )
+        let Ok(value) = self
+            .safe_registry()
+            .read_value(CURRENT_VERSION_KEY, "CurrentBuild", RegView::Default)
             .await
         else {
             return true;
         };
-        let keys = registry::parse_reg_query(&out.stdout);
-        registry::find(&keys, CURRENT_VERSION_KEY, "CurrentBuild")
-            .and_then(|value| value.data.trim().parse::<u32>().ok())
+        value
+            .and_then(|v| v.data.trim().parse::<u32>().ok())
             .is_none_or(|build| build >= PNPUTIL_REPAIR_BUILD)
     }
 
@@ -583,7 +632,11 @@ impl DevicesModule {
     /// cannot be read counts as no policy: the findings about the devices
     /// stand without the hint.
     async fn drivers_excluded(&self) -> bool {
-        match registry::query(&*self.runner, WU_POLICY_KEY, true).await {
+        match self
+            .safe_registry()
+            .query_key(WU_POLICY_KEY, RegView::Default, true)
+            .await
+        {
             Ok(Some(keys)) => drivers_excluded_from_updates(&keys),
             _ => false,
         }
@@ -724,6 +777,7 @@ impl DiagnosticModule for DevicesModule {
             issues.push(self.drivers_excluded_finding(&without_driver));
         }
 
+        let safe_reg = self.safe_registry();
         // After the pnputil check above, which is not theirs.
         for card in opengl_driver::graphics_cards(&connected) {
             send_progress(
@@ -738,7 +792,7 @@ impl DiagnosticModule for DevicesModule {
             )
             .await;
             match opengl_driver::finding(
-                &*self.runner,
+                &safe_reg,
                 &self.driver_store,
                 card,
                 self.id(),
@@ -774,7 +828,7 @@ impl DiagnosticModule for DevicesModule {
         )
         .await;
         match vulkan_driver::findings(
-            &*self.runner,
+            &safe_reg,
             &self.vulkan_env,
             &connected,
             self.id(),
@@ -843,8 +897,10 @@ impl DiagnosticModule for DevicesModule {
         } else if issue_id == PRINT_QUEUE_STUCK {
             self.clear_print_queue().await
         } else if issue_id.starts_with(opengl_driver::ID_PREFIX) {
+            let safe_reg = self.safe_registry();
             opengl_driver::repair(
                 &*self.runner,
+                &safe_reg,
                 &self.driver_store,
                 issue_id,
                 self.backup_registry.then_some(self.backup_dir.as_path()),
@@ -853,8 +909,10 @@ impl DiagnosticModule for DevicesModule {
         } else if issue_id.starts_with(audio_health::AUDIO_SVC_ID_PREFIX) {
             audio_health::repair_service(&*self.runner, issue_id, self.restart_services).await
         } else if issue_id.starts_with(vulkan_driver::ORPHAN_ID_PREFIX) {
+            let safe_reg = self.safe_registry();
             vulkan_driver::repair(
                 &*self.runner,
+                &safe_reg,
                 &self.vulkan_env,
                 issue_id,
                 self.backup_registry.then_some(self.backup_dir.as_path()),
@@ -871,8 +929,10 @@ impl DiagnosticModule for DevicesModule {
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<Repaired, String> {
         if issue_id.starts_with(opengl_driver::ID_PREFIX) {
+            let safe_reg = self.safe_registry();
             opengl_driver::repair_status(
                 &*self.runner,
+                &safe_reg,
                 &self.driver_store,
                 issue_id,
                 self.backup_registry.then_some(self.backup_dir.as_path()),
@@ -882,8 +942,10 @@ impl DiagnosticModule for DevicesModule {
             audio_health::repair_service_status(&*self.runner, issue_id, self.restart_services)
                 .await
         } else if issue_id.starts_with(vulkan_driver::ORPHAN_ID_PREFIX) {
+            let safe_reg = self.safe_registry();
             vulkan_driver::repair_status(
                 &*self.runner,
+                &safe_reg,
                 &self.vulkan_env,
                 issue_id,
                 self.backup_registry.then_some(self.backup_dir.as_path()),

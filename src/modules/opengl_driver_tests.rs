@@ -1,12 +1,24 @@
 use super::test_support::*;
 use super::*;
+use crate::safety::reg_backup::RegBackupManager;
 use crate::safety::reg_backup::test_support::{hex7_lines, text_of};
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use std::sync::Arc;
+
+fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
+    SafeRegistry::via_runner(Arc::new(mock.clone()))
+}
 
 async fn found(mock: &MockCommandRunner, store: &Store, backing_up: bool) -> Option<Issue> {
-    finding(mock, &store.store(), &card(), "devices", backing_up)
-        .await
-        .unwrap()
+    finding(
+        &reg_for(mock),
+        &store.store(),
+        &card(),
+        "devices",
+        backing_up,
+    )
+    .await
+    .unwrap()
 }
 
 #[test]
@@ -238,7 +250,7 @@ async fn a_key_that_cannot_be_read_is_an_error() {
     );
     for mock in [refused, MockCommandRunner::new()] {
         assert!(
-            finding(&mock, &store.store(), &card(), "devices", true)
+            finding(&reg_for(&mock), &store.store(), &card(), "devices", true)
                 .await
                 .is_err()
         );
@@ -258,6 +270,7 @@ async fn the_entries_are_backed_up_pointed_back_and_read_back() {
     let mock = repairable(&[]);
     let done = repair(
         &mock,
+        &reg_for(&mock),
         &store.store(),
         &issue_id(&card()),
         Some(&store.backups()),
@@ -327,9 +340,15 @@ async fn the_entries_are_backed_up_pointed_back_and_read_back() {
 async fn without_backups_the_entries_are_set_straight_away() {
     let store = Store::new("no_backup");
     let mock = repairable(&[]);
-    let done = repair(&mock, &store.store(), &issue_id(&card()), None)
-        .await
-        .unwrap();
+    let done = repair(
+        &mock,
+        &reg_for(&mock),
+        &store.store(),
+        &issue_id(&card()),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(!done.contains("backup"), "{done}");
     let calls = reg_calls(&mock);
     assert!(!calls.iter().any(|c| c.starts_with("reg.exe export")));
@@ -351,6 +370,7 @@ async fn a_failed_backup_changes_nothing() {
     )]);
     let error = repair(
         &mock,
+        &reg_for(&mock),
         &store.store(),
         &issue_id(&card()),
         Some(&store.backups()),
@@ -372,9 +392,15 @@ async fn a_refused_entry_says_what_is_set_already() {
         "/v OpenGLDriverNameWow /t",
         CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert"),
     )]);
-    let error = repair(&mock, &store.store(), &issue_id(&card()), None)
-        .await
-        .unwrap_err();
+    let error = repair(
+        &mock,
+        &reg_for(&mock),
+        &store.store(),
+        &issue_id(&card()),
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error.contains(&format!("Could not set {KEY}\\OpenGLDriverNameWow")),
         "{error}"
@@ -390,15 +416,19 @@ async fn an_entry_that_reads_back_unchanged_is_an_error() {
     let store = Store::new("unchanged");
     let mock = pc(&[ICD, ICD_WOW]);
     mock.add_response("reg.exe add", CmdOutput::ok(""));
-    let error = repair(&mock, &store.store(), &issue_id(&card()), None)
-        .await
-        .unwrap_err();
+    let error = repair(
+        &mock,
+        &reg_for(&mock),
+        &store.store(),
+        &issue_id(&card()),
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(
-        error.contains(&format!(
-            "was set to {} but reads REG_MULTI_SZ {}",
-            own(ICD),
-            in_opengl_package(ICD)
-        )),
+        error.contains("OpenGLDriverName")
+            && error.contains(&own(ICD))
+            && error.contains(&in_opengl_package(ICD)),
         "{error}"
     );
 }
@@ -411,9 +441,15 @@ async fn what_is_in_order_by_now_is_left_alone() {
     let gone = pc(&[ICD, ICD_WOW]);
     gone.set_devices(Vec::new());
     for mock in [healthy, gone] {
-        let res = repair_status(&mock, &store.store(), &id, Some(&store.backups()))
-            .await
-            .unwrap();
+        let res = repair_status(
+            &mock,
+            &reg_for(&mock),
+            &store.store(),
+            &id,
+            Some(&store.backups()),
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(&res, Repaired::NothingToRemove(why) if why.contains("nothing was changed")),
             "{res:?}"
@@ -433,6 +469,7 @@ async fn without_the_file_beside_the_direct3d_driver_nothing_is_changed() {
     let mock = repairable(&[]);
     let error = repair(
         &mock,
+        &reg_for(&mock),
         &store.store(),
         &issue_id(&card()),
         Some(&store.backups()),
