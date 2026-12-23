@@ -12,7 +12,9 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{self, RegKeyValues};
-use crate::utils::service;
+use crate::utils::service::{
+    self, EnsureRunningError, EnsureRunningOptions, RestartPolicy, StartPoll,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,11 +44,6 @@ const POWER_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Power";
 /// "Require use of fast startup" (WinInit.admx): 1 forces it on, anything
 /// else leaves the local setting in charge.
 const FAST_STARTUP_POLICY_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System";
-
-/// How often, and how far apart, a time service that is still starting is
-/// looked at again before the resync is sent: ten seconds at most.
-const STARTING_POLLS: usize = 20;
-const STARTING_POLL: Duration = Duration::from_millis(500);
 
 /// What a `w32tm /resync` that failed said about it: its last line, which
 /// is where w32tm puts the reason ("Folgender Fehler ist aufgetreten:
@@ -242,33 +239,52 @@ impl ClockRestartModule {
     }
 
     async fn fix_clock(&self) -> Result<String, String> {
-        if service::start_type(&*self.runner, "W32Time").await? == Some(service::SERVICE_DISABLED) {
-            return Err("The Windows Time service (W32Time) is disabled, so Windows cannot set its clock. Nothing was changed; re-enable the service first (the Tweaks & Policies check reports it).".to_string());
-        }
-        if self.config.auto_restart_services {
-            // Already running is fine; anything else shows in the result below.
-            let _ = self
-                .runner
-                .run("sc.exe", &["start", "W32Time"], Duration::from_secs(15))
-                .await;
-            // `sc start` returns while the service is still starting, and a
-            // resync sent at once can fail for that alone.
-            for _ in 0..STARTING_POLLS {
-                if service::state(&*self.runner, "W32Time")
-                    .await
-                    .ok()
-                    .flatten()
-                    != Some(service::SERVICE_START_PENDING)
-                {
-                    break;
+        let policy = if self.config.auto_restart_services {
+            RestartPolicy::AllowStart
+        } else {
+            RestartPolicy::AllowOnlyIfAlreadyRunning
+        };
+        if let Err(err) = service::ensure_running(
+            &*self.runner,
+            "W32Time",
+            EnsureRunningOptions {
+                policy,
+                poll: StartPoll::WAIT_RUNNING,
+            },
+        )
+        .await
+        {
+            return Err(match err {
+                EnsureRunningError::Disabled => {
+                    "The Windows Time service (W32Time) is disabled, so Windows cannot set its clock. Nothing was changed; re-enable the service first (the Tweaks & Policies check reports it)."
+                        .to_string()
                 }
-                tokio::time::sleep(STARTING_POLL).await;
-            }
-        } else if !matches!(
-            service::state(&*self.runner, "W32Time").await?,
-            Some(service::SERVICE_RUNNING | service::SERVICE_START_PENDING)
-        ) {
-            return Err("Skipped: setting the clock needs the Windows Time service (W32Time), which is stopped, and 'Restart services automatically' is off in the settings. Nothing was changed.".to_string());
+                EnsureRunningError::NotInstalled => {
+                    "The Windows Time service (W32Time) is not installed on this system. Nothing was changed."
+                        .to_string()
+                }
+                EnsureRunningError::RestartDisallowed => {
+                    "Skipped: setting the clock needs the Windows Time service (W32Time), which is stopped, and 'Restart services automatically' is off in the settings. Nothing was changed."
+                        .to_string()
+                }
+                EnsureRunningError::QueryFailed(e)
+                | EnsureRunningError::StartCommandError(e)
+                | EnsureRunningError::VerifyFailed(e) => e,
+                EnsureRunningError::Disappeared => {
+                    "Attempted to start the Windows Time service (W32Time), but the service could not be found."
+                        .to_string()
+                }
+                EnsureRunningError::DidNotStart {
+                    status,
+                    start_output,
+                } => {
+                    let detail = service::format_start_output_detail(&start_output);
+                    format!(
+                        "The Windows Time service (W32Time) did not start (STATE {}, WIN32_EXIT_CODE {}){detail}.",
+                        status.state, status.exit_code
+                    )
+                }
+            });
         }
         // Waits for the synchronisation unless /nowait is given.
         let resync = self

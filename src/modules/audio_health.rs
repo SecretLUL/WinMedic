@@ -28,9 +28,11 @@ use crate::engine::issue::{
 use crate::modules::Repaired;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted};
 use crate::utils::event_xml::{EventRecord, event_query, read_events};
+pub use crate::utils::service::SERVICE_DEMAND_START;
 use crate::utils::service::{
-    self, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NEVER_STARTED, SERVICE_AUTO_START,
-    SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED, ServiceStatus,
+    self, ERROR_SERVICE_NEVER_STARTED, EnsureRunningError, EnsureRunningOptions,
+    EnsureRunningOutcome, RestartPolicy, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED,
+    ServiceStatus, StartPoll,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -42,9 +44,6 @@ const AUDIODG_EXE: &str = "audiodg.exe";
 pub const CRASH_DAYS: u64 = 30;
 /// One isolated crash may be transient; require at least two.
 pub const MIN_CRASHES: usize = 2;
-
-/// `START_TYPE` 3 (`SERVICE_DEMAND_START`): Manual start.
-pub const SERVICE_DEMAND_START: u32 = 3;
 
 /// Finding ID prefix for third-party Audio APO crashes inside `audiodg.exe`.
 pub const APO_ID_PREFIX: &str = "audio_apo_crash_";
@@ -667,56 +666,6 @@ pub struct ServiceScanResult {
     pub unchecked: Vec<String>,
 }
 
-/// Query a single service's numeric state and `WIN32_EXIT_CODE` via
-/// `sc.exe query <service>`. Returns `Ok(None)` only when the service does not
-/// exist (exit code 1060).
-async fn query_service_status(
-    runner: &dyn CommandRunner,
-    service_name: &str,
-) -> Result<Option<ServiceStatus>, String> {
-    let out = runner
-        .run("sc.exe", &["query", service_name], Duration::from_secs(8))
-        .await?;
-    if !out.success {
-        if out.exit_code == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
-            return Ok(None);
-        }
-        let detail = [out.stdout.trim(), out.stderr.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        return Err(if detail.is_empty() {
-            format!(
-                "sc query '{service_name}' failed (exit code {:?})",
-                out.exit_code
-            )
-        } else {
-            format!(
-                "sc query '{service_name}' failed (exit code {:?}): {detail}",
-                out.exit_code
-            )
-        });
-    }
-    if let Some(status) = service::parse_status_list(&out.stdout)
-        .into_iter()
-        .find(|s| s.state != 0)
-    {
-        return Ok(Some(status));
-    }
-    if let Some(state) = service::parse_state(&out.stdout) {
-        return Ok(Some(ServiceStatus {
-            name: service_name.to_string(),
-            display_name: String::new(),
-            state,
-            exit_code: 0,
-        }));
-    }
-    Err(format!(
-        "sc query '{service_name}' succeeded but reported no STATE"
-    ))
-}
-
 /// Whether a non-disabled audio service is unexpectedly stopped or failed.
 fn is_unhealthy_audio_service(start_type: u32, status: &ServiceStatus) -> bool {
     if start_type == SERVICE_DISABLED {
@@ -805,7 +754,7 @@ pub async fn service_findings(runner: &dyn CommandRunner, module_id: &str) -> Se
         if start_type == SERVICE_DISABLED {
             continue;
         }
-        let status = match query_service_status(runner, service_name).await {
+        let status = match service::status(runner, service_name).await {
             Ok(Some(st)) => st,
             Ok(None) => continue,
             Err(_) => {
@@ -844,79 +793,58 @@ pub async fn repair_service_status(
     let Some((service_name, display_name)) = service_for_issue(issue_id) else {
         return Err(format!("Unknown audio service issue id: {issue_id}"));
     };
-    if !auto_restart_services {
-        return Err(format!(
-            "Skipped: starting {display_name} ({service_name}) requires 'Restart services automatically' to be enabled in Settings. Turn on 'Restart services automatically' or start {service_name} manually in services.msc."
-        ));
-    }
 
-    let start_type = service::start_type(runner, service_name)
-        .await?
-        .ok_or_else(|| {
-            format!("Service '{service_name}' is not installed - nothing was changed.")
-        })?;
-    if start_type == SERVICE_DISABLED {
-        return Err(format!(
-            "{display_name} ({service_name}) is disabled (START_TYPE {SERVICE_DISABLED}) and cannot be started. Enable it first (or repair it under Tweaks & Policies). Nothing was changed."
-        ));
-    }
+    let policy = if auto_restart_services {
+        RestartPolicy::AllowStart
+    } else {
+        RestartPolicy::DisallowImmediate
+    };
 
-    let before = query_service_status(runner, service_name)
-        .await?
-        .ok_or_else(|| {
-            format!("Service '{service_name}' is not installed - nothing was changed.")
-        })?;
-    if matches!(before.state, SERVICE_RUNNING | SERVICE_START_PENDING) {
-        return Ok(Repaired::NothingToRemove(format!(
+    match service::ensure_running(
+        runner,
+        service_name,
+        EnsureRunningOptions {
+            policy,
+            poll: StartPoll::IMMEDIATE,
+        },
+    )
+    .await
+    {
+        Ok(EnsureRunningOutcome::AlreadyRunning(_)) => Ok(Repaired::NothingToRemove(format!(
             "{display_name} ({service_name}) is already running - nothing was changed."
-        )));
-    }
-
-    let start_out = runner
-        .run("net.exe", &["start", service_name], Duration::from_secs(60))
-        .await?;
-
-    let after = query_service_status(runner, service_name)
-        .await
-        .map_err(|e| {
-            format!(
-                "Attempted to start {display_name} ({service_name}), but its state could not be verified: {e}"
-            )
-        })?
-        .ok_or_else(|| {
-            format!(
-                "Attempted to start {display_name} ({service_name}), but the service disappeared."
-            )
-        })?;
-
-    if matches!(after.state, SERVICE_RUNNING | SERVICE_START_PENDING) {
-        Ok(Repaired::Changed(format!(
+        ))),
+        Ok(EnsureRunningOutcome::Started(after)) => Ok(Repaired::Changed(format!(
             "Started {display_name} ({service_name}) and verified it is running (STATE {}).",
             after.state
-        )))
-    } else {
-        let start_detail = if start_out.success {
-            String::new()
-        } else {
-            let msg = [start_out.stderr.trim(), start_out.stdout.trim()]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if msg.is_empty() {
-                format!(" (net start exit code {:?})", start_out.exit_code)
-            } else {
-                format!(
-                    " (net start exit code {:?}: {})",
-                    start_out.exit_code,
-                    msg.lines().next().unwrap_or("")
-                )
-            }
-        };
-        Err(format!(
-            "{display_name} ({service_name}) did not start (STATE {}, WIN32_EXIT_CODE {}){start_detail}. Check its dependencies and audio driver.",
-            after.state, after.exit_code
-        ))
+        ))),
+        Err(EnsureRunningError::RestartDisallowed) => Err(format!(
+            "Skipped: starting {display_name} ({service_name}) requires 'Restart services automatically' to be enabled in Settings. Turn on 'Restart services automatically' or start {service_name} manually in services.msc."
+        )),
+        Err(EnsureRunningError::NotInstalled) => Err(format!(
+            "Service '{service_name}' is not installed - nothing was changed."
+        )),
+        Err(EnsureRunningError::Disabled) => Err(format!(
+            "{display_name} ({service_name}) is disabled (START_TYPE {SERVICE_DISABLED}) and cannot be started. Enable it first (or repair it under Tweaks & Policies). Nothing was changed."
+        )),
+        Err(EnsureRunningError::QueryFailed(e) | EnsureRunningError::StartCommandError(e)) => {
+            Err(e)
+        }
+        Err(EnsureRunningError::VerifyFailed(e)) => Err(format!(
+            "Attempted to start {display_name} ({service_name}), but its state could not be verified: {e}"
+        )),
+        Err(EnsureRunningError::Disappeared) => Err(format!(
+            "Attempted to start {display_name} ({service_name}), but the service disappeared."
+        )),
+        Err(EnsureRunningError::DidNotStart {
+            status: after,
+            start_output,
+        }) => {
+            let start_detail = service::format_start_output_detail(&start_output);
+            Err(format!(
+                "{display_name} ({service_name}) did not start (STATE {}, WIN32_EXIT_CODE {}){start_detail}. Check its dependencies and audio driver.",
+                after.state, after.exit_code
+            ))
+        }
     }
 }
 
