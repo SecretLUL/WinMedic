@@ -69,11 +69,42 @@ pub(crate) use crate::utils::system_info::{on_fixed_drive, real_drive_type};
 /// damaged file system, invalid path syntax, or an App Execution Alias
 /// reparse point) fails closed (`false`) so working entries are never falsely
 /// deleted.
-fn is_executable_gone(path: &Path) -> bool {
+pub(crate) fn is_executable_gone(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(meta) => meta.is_dir(),
         Err(err) => err.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+/// Whether `candidates` is non-empty and every candidate is confirmed missing
+/// according to `is_missing`.
+pub(crate) fn all_candidates_missing(
+    candidates: &[PathBuf],
+    mut is_missing: impl FnMut(&Path) -> bool,
+) -> bool {
+    !candidates.is_empty() && candidates.iter().all(|candidate| is_missing(candidate))
+}
+
+/// The extensions a Run command's program is recognised by.
+pub(crate) const PROGRAM_EXTENSIONS: [&str; 5] = [".exe", ".com", ".bat", ".cmd", ".vbs"];
+
+/// Extensions Windows tries when an executable path omits its extension.
+pub(crate) const IMPLICIT_EXECUTABLE_EXTENSIONS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
+
+/// Parameters controlling [`parse_command_candidates`].
+pub(crate) struct CandidateParseConfig<'a> {
+    /// Extensions used to pick the primary executable prefix in an unquoted command.
+    pub primary_extensions: &'a [&'a str],
+    /// Extensions appended to extensionless candidate names (e.g. `.exe`/`.com`/`.bat`/`.cmd`).
+    /// Pass `&[]` when implicit completion is not desired.
+    pub implicit_extensions: &'a [&'a str],
+}
+
+/// Primary executable target and every `CreateProcessW`-style candidate path
+/// Windows could probe for a command line.
+pub(crate) struct CommandCandidates {
+    pub primary: PathBuf,
+    pub candidates: Vec<PathBuf>,
 }
 
 /// The file a Run value starts, if it names one by an absolute path on a
@@ -97,19 +128,17 @@ fn missing_target(value: &RegValue, drive_type: &dyn Fn(char) -> u32) -> Option<
     if path.to_string_lossy().contains('%') {
         return None;
     }
-    let candidates = program_candidates(&value.data);
-    let nothing_there = !candidates.is_empty()
-        && candidates
-            .iter()
-            .all(|candidate| is_executable_gone(candidate));
+    let parsed = parse_command_candidates(
+        &value.data,
+        &CandidateParseConfig {
+            primary_extensions: &PROGRAM_EXTENSIONS,
+            implicit_extensions: &IMPLICIT_EXECUTABLE_EXTENSIONS,
+        },
+        |s| s.to_string(),
+    )?;
+    let nothing_there = all_candidates_missing(&parsed.candidates, is_executable_gone);
     (path.is_absolute() && on_fixed_drive(&path, drive_type) && nothing_there).then_some(path)
 }
-
-/// The extensions a Run command's program is recognised by.
-const PROGRAM_EXTENSIONS: [&str; 5] = [".exe", ".com", ".bat", ".cmd", ".vbs"];
-
-/// Extensions Windows tries when an executable path omits its extension.
-const IMPLICIT_EXECUTABLE_EXTENSIONS: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
 
 /// Characters illegal in a Windows file/folder component (outside the drive
 /// prefix). Unquoted argument tokens such as `--url=https://.../?a=1` or
@@ -133,48 +162,87 @@ fn word_ends(command: &str) -> impl Iterator<Item = usize> + '_ {
         .chain(std::iter::once(command.len()))
 }
 
-/// Every file Windows would start for a Run command, in the order it tries
-/// them.
+/// Parse a Windows `CreateProcessW`-style command line into its primary target
+/// path and every candidate executable path Windows would try, in order.
 ///
-/// A quoted program is that file. For an unquoted command `CreateProcess`
+/// A quoted program is that file. For an unquoted command `CreateProcessW`
 /// tries each run of words from the start (`C:\Program`, then
-/// `C:\Program Files\App\launcher`, ...), and completes a name that has no
-/// extension with `.exe`/`.com`/`.bat`/`.cmd`. The entry works when any of
-/// them is there.
-fn program_candidates(command: &str) -> Vec<PathBuf> {
+/// `C:\Program Files\App\launcher`, ...), stopping before argument tokens with
+/// illegal path characters, and optionally completes extensionless names with
+/// `config.implicit_extensions`. `expand` runs on the quoted executable or the
+/// unquoted command before prefix splitting.
+pub(crate) fn parse_command_candidates(
+    command: &str,
+    config: &CandidateParseConfig<'_>,
+    expand: impl Fn(&str) -> String,
+) -> Option<CommandCandidates> {
     let trimmed = command.trim();
-    let named: Vec<&str> = match trimmed
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (primary, named): (String, Vec<String>) = match trimmed
         .strip_prefix('"')
         .and_then(|rest| rest.split_once('"'))
     {
-        Some((quoted, _)) => vec![quoted],
+        Some((quoted, _)) => {
+            let expanded = expand(quoted);
+            if expanded.is_empty() {
+                return None;
+            }
+            (expanded.clone(), vec![expanded])
+        }
         None => {
+            let expanded = expand(trimmed);
             let mut prefixes = Vec::new();
             let mut prev_end = 0;
-            for (idx, end) in word_ends(trimmed).enumerate() {
-                if idx > 0 && has_illegal_path_char(&trimmed[prev_end..end]) {
+            for (idx, end) in word_ends(&expanded).enumerate() {
+                if idx > 0 && has_illegal_path_char(&expanded[prev_end..end]) {
                     break;
                 }
-                prefixes.push(&trimmed[..end]);
+                let prefix = expanded[..end].to_string();
+                if !prefix.is_empty() {
+                    prefixes.push(prefix);
+                }
                 prev_end = end;
             }
-            prefixes
+            // Prefer the first word-delimited prefix ending in a recognized
+            // extension so unquoted paths with spaces and arguments report the
+            // actual missing binary rather than the first whitespace token.
+            let primary = prefixes
+                .iter()
+                .find(|p| {
+                    let lower = p.to_ascii_lowercase();
+                    config
+                        .primary_extensions
+                        .iter()
+                        .any(|ext| lower.ends_with(ext))
+                })
+                .or_else(|| prefixes.last())
+                .cloned()?;
+            (primary, prefixes)
         }
     };
-    named
+
+    let candidates: Vec<PathBuf> = named
         .into_iter()
         .filter(|name| !name.is_empty())
         .flat_map(|name| {
-            let path = PathBuf::from(name);
+            let path = PathBuf::from(&name);
             let mut out = vec![path.clone()];
-            if path.extension().is_none() {
-                for ext in IMPLICIT_EXECUTABLE_EXTENSIONS {
+            if !config.implicit_extensions.is_empty() && path.extension().is_none() {
+                for ext in config.implicit_extensions {
                     out.push(PathBuf::from(format!("{name}{ext}")));
                 }
             }
             out
         })
-        .collect()
+        .collect();
+
+    (!candidates.is_empty()).then(|| CommandCandidates {
+        primary: PathBuf::from(primary),
+        candidates,
+    })
 }
 
 pub struct RegistryStartupModule {

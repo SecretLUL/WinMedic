@@ -29,6 +29,9 @@
 //! needed.
 
 use crate::engine::issue::{BY_HAND, Issue, RepairPhase, RiskScore, Severity};
+use crate::modules::registry_startup::{
+    CandidateParseConfig, all_candidates_missing, parse_command_candidates,
+};
 use crate::modules::{ModuleConfig, Unchecked};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted};
@@ -470,94 +473,41 @@ pub fn is_builtin_defender(product: &AvProduct) -> bool {
     rep.ends_with(r"\windows defender\msmpeng.exe")
 }
 
+const AV_PRIMARY_EXTENSIONS: [&str; 3] = [".exe", ".com", ".dll"];
+
 fn expand_known_env_prefix(raw: &str, roots: &KnownRoots) -> String {
     let trimmed = raw.trim();
-    let mappings: [(&str, String); 8] = [
-        (
-            "%SystemRoot%",
-            roots
-                .windows_root
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-        ),
-        (
-            "%windir%",
-            roots
-                .windows_root
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-        ),
-        ("%SystemDrive%", roots.system_drive.clone()),
-        (
-            "%ProgramFiles%",
-            roots
-                .program_files
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-        ),
-        (
-            "%ProgramFiles(x86)%",
-            roots
-                .program_files_x86
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-        ),
-        (
-            "%ProgramW6432%",
-            roots
-                .program_files
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-        ),
-        (
-            "%ProgramData%",
-            roots
-                .program_data
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-        ),
-        (
-            "%ALLUSERSPROFILE%",
-            roots
-                .program_data
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_string(),
-        ),
+    if !trimmed.starts_with('%') {
+        return trimmed.to_string();
+    }
+    let trim_path = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string()
+    };
+    let mappings: [(&str, Option<&Path>); 8] = [
+        ("%SystemRoot%", Some(&roots.windows_root)),
+        ("%windir%", Some(&roots.windows_root)),
+        ("%SystemDrive%", None),
+        ("%ProgramFiles%", Some(&roots.program_files)),
+        ("%ProgramFiles(x86)%", Some(&roots.program_files_x86)),
+        ("%ProgramW6432%", Some(&roots.program_files)),
+        ("%ProgramData%", Some(&roots.program_data)),
+        ("%ALLUSERSPROFILE%", Some(&roots.program_data)),
     ];
-    for (token, target) in &mappings {
+    for (token, path_opt) in mappings {
         if trimmed
             .get(..token.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(token))
         {
             let rest = &trimmed[token.len()..];
             if rest.is_empty() || rest.starts_with(['\\', '/']) {
+                let target = path_opt.map_or_else(|| roots.system_drive.clone(), trim_path);
                 return format!("{target}{rest}");
             }
         }
     }
     trimmed.to_string()
-}
-
-fn word_ends(text: &str) -> impl Iterator<Item = usize> + '_ {
-    text.char_indices()
-        .filter(|&(at, c)| {
-            c.is_whitespace() && at > 0 && !text[..at].ends_with(char::is_whitespace)
-        })
-        .map(|(at, _)| at)
-        .chain(std::iter::once(text.len()))
-}
-
-fn has_illegal_path_char(segment: &str) -> bool {
-    segment
-        .chars()
-        .any(|c| matches!(c, ':' | '?' | '*' | '<' | '>' | '"' | '|'))
 }
 
 enum CandidateParse {
@@ -583,60 +533,32 @@ fn parse_av_exe_candidate(
         return CandidateParse::Skip;
     }
 
-    let (primary_str, candidate_strs) = match trimmed
-        .strip_prefix('"')
-        .and_then(|rest| rest.split_once('"'))
-    {
-        Some((quoted, _)) => {
-            let expanded = expand_known_env_prefix(quoted, roots);
-            if expanded.is_empty() {
-                return CandidateParse::Skip;
-            }
-            (expanded.clone(), vec![expanded])
-        }
-        None => {
-            let expanded = expand_known_env_prefix(trimmed, roots);
-            let mut prefixes = Vec::new();
-            let mut prev = 0;
-            for (idx, end) in word_ends(&expanded).enumerate() {
-                if idx > 0 && has_illegal_path_char(&expanded[prev..end]) {
-                    break;
-                }
-                let prefix = expanded[..end].to_string();
-                if !prefix.is_empty() {
-                    prefixes.push(prefix);
-                }
-                prev = end;
-            }
-            let Some(primary) = prefixes
-                .iter()
-                .find(|p| {
-                    let lower = p.to_ascii_lowercase();
-                    [".exe", ".com", ".dll"]
-                        .iter()
-                        .any(|ext| lower.ends_with(ext))
-                })
-                .or_else(|| prefixes.last())
-                .cloned()
-            else {
-                return CandidateParse::Skip;
-            };
-            (primary, prefixes)
-        }
+    let Some(parsed) = parse_command_candidates(
+        trimmed,
+        &CandidateParseConfig {
+            primary_extensions: &AV_PRIMARY_EXTENSIONS,
+            implicit_extensions: &[],
+        },
+        |s| expand_known_env_prefix(s, roots),
+    ) else {
+        return CandidateParse::Skip;
     };
 
-    if candidate_strs.iter().any(|c| c.contains('%')) {
+    if parsed
+        .candidates
+        .iter()
+        .any(|c| c.to_string_lossy().contains('%'))
+    {
         return CandidateParse::FailSafe;
     }
 
-    let primary = PathBuf::from(primary_str);
-    if !primary.is_absolute() || !on_fixed_drive(&primary, drive_type) {
+    if !parsed.primary.is_absolute() || !on_fixed_drive(&parsed.primary, drive_type) {
         return CandidateParse::FailSafe;
     }
 
     CandidateParse::LocalFixed {
-        primary,
-        candidates: candidate_strs.into_iter().map(PathBuf::from).collect(),
+        primary: parsed.primary,
+        candidates: parsed.candidates,
     }
 }
 
@@ -671,17 +593,9 @@ pub fn find_orphaned_av_products(
                     primary,
                     candidates,
                 } => {
-                    let mut all_missing = true;
-                    for candidate in &candidates {
-                        match path_probe.probe(candidate) {
-                            PathProbe::Exists | PathProbe::Unknown => {
-                                all_missing = false;
-                                break;
-                            }
-                            PathProbe::Missing => {}
-                        }
-                    }
-                    if !all_missing {
+                    if !all_candidates_missing(&candidates, |candidate| {
+                        path_probe.probe(candidate) == PathProbe::Missing
+                    }) {
                         skip_product = true;
                         break;
                     }
