@@ -1,4 +1,6 @@
-use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::engine::issue::{
+    Issue, RepairBenefit, RepairPace, RiskScore, Severity, hashed_issue_id,
+};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
@@ -51,7 +53,7 @@ fn issue_id(prefix: &str, name: &str) -> String {
         })
         .collect();
     let hash = fnv1a_32(name.to_lowercase().as_bytes());
-    format!("{prefix}{slug}_{hash:08x}")
+    hashed_issue_id(prefix, &slug, &format!("{hash:08x}"))
 }
 
 pub use crate::utils::system_info::{DRIVE_FIXED, DriveTypeSource};

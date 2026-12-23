@@ -16,9 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-/// Maximum accepted length for a single CLI issue ID across all commands
-/// (`--show`, `--fix`, `--archive`, `--unarchive`).
-pub const MAX_ISSUE_ID_LEN: usize = 128;
+pub use crate::engine::issue::MAX_ISSUE_ID_LEN;
 
 /// Validation failure returned by [`validate_issue_id`] and
 /// [`parse_issue_id_list`].
@@ -51,7 +49,7 @@ impl std::error::Error for IssueIdError {}
 /// `--archive`, and `--unarchive`.
 ///
 /// Rejects empty strings, leading/trailing whitespace, IDs longer than
-/// [`MAX_ISSUE_ID_LEN`] (`128`), leading `-`, leading/trailing `.` or `..`,
+/// [`MAX_ISSUE_ID_LEN`], leading `-`, leading/trailing `.` or `..`,
 /// and any byte outside ASCII alphanumerics, `_`, `-`, and `.`.
 pub fn validate_issue_id(id: &str) -> Result<&str, IssueIdError> {
     if id.is_empty() || id.trim() != id {

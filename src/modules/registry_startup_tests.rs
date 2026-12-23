@@ -634,3 +634,15 @@ async fn scan_and_remove_orphans_handles_unquoted_program_files_x86_entry() {
         mock.executed()
     );
 }
+
+/// `--show`, `--fix` and `--archive` have to accept every ID a scan prints,
+/// and a cut slug must not merge two entries into one finding.
+#[test]
+fn an_id_from_a_long_value_name_is_accepted_by_the_command_line_and_unique() {
+    let mut ids = std::collections::HashSet::new();
+    for name in ["a".repeat(110), "a".repeat(5000), "a".repeat(5001)] {
+        let id = issue_id(RUN_KEYS[1].1, &name);
+        assert!(crate::cli::validate_issue_id(&id).is_ok(), "{}", id.len());
+        assert!(ids.insert(id));
+    }
+}
