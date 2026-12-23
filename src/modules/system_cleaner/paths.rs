@@ -377,6 +377,19 @@ impl CleanerPaths {
         }
     }
 
+    /// Only the folders of the PC: WinMedic runs as another account than the
+    /// one signed in, whose profile and Recycle Bin are not those of the
+    /// person at the PC.
+    pub(crate) fn without_the_account(self) -> Self {
+        Self {
+            local_app_data: PathBuf::new(),
+            app_data: PathBuf::new(),
+            user_profile: PathBuf::new(),
+            recycle_bins: Vec::new(),
+            ..self
+        }
+    }
+
     /// Empty/no-op roots that never scan, read, or delete anything on the host
     /// machine. Default for test seams such as `get_all_modules_with_runner`
     /// and `SystemCleanerModule::with_runner`.

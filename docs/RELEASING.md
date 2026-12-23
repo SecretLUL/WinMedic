@@ -24,6 +24,7 @@ Run `release.yml` on the feature branch with `prerelease=true`:
 gh workflow run release.yml --ref <branch> -f bump=patch -f prerelease=true
 ```
 
+- **Required for storage changes:** A change to where or how WinMedic stores its data (settings, logs, backups, scan state) ships as a pre-release first, never straight to stable. Update from the last stable release with it and check that the data is taken over and nothing stays behind in the old place.
 - Tags `vX.Y.Z-pre.N` without pushing the bump to the branch. Requires green PR CI on `<branch>`.
 - Any `-` suffix marks a pre-release everywhere: GitHub keeps *Latest* on the last stable release; WinGet and Chocolatey skip it, and the in-app updater skips it unless *Search for pre-releases* is enabled (default `on` on pre-release builds, `off` on stable builds).
 - **Ordering:** Release `main` first, merge `main` into `<branch>`, then cut the pre-release so numbering stays ahead of `main`.

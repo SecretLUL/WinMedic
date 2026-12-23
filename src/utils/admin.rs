@@ -54,8 +54,7 @@ pub fn is_admin() -> bool {
 /// The SID of the account this process runs as, e.g. `S-1-5-21-...-1001`:
 /// the name of its folder in every `$Recycle.Bin`.
 pub fn current_user_sid() -> Option<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -80,8 +79,164 @@ pub fn current_user_sid() -> Option<String> {
             return None;
         }
         let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        sid_to_text(user.User.Sid)
+    }
+}
+
+/// Whether this process runs as another account than the one signed in to its
+/// session: a standard user started WinMedic and typed an administrator's
+/// password, so `HKCU` and the profile folders are the administrator's.
+///
+/// `false` when Windows does not name either account: only a proven
+/// difference takes checks away. Asked once, neither account changes while
+/// the process runs.
+pub fn runs_as_another_account() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        let Some((domain, user)) = session_account() else {
+            return false;
+        };
+        // Looking up a domain account can wait for a domain controller, and
+        // this runs before the window is up. The own account's name is known
+        // here, and on almost every PC it is the one signed in.
+        if own_account().is_some_and(|(own_domain, own_user)| {
+            own_domain.eq_ignore_ascii_case(&domain) && own_user.eq_ignore_ascii_case(&user)
+        }) {
+            return false;
+        }
+        differ(
+            current_user_sid(),
+            account_sid(&format!(r"{domain}\{user}")),
+        )
+    })
+}
+
+fn differ(own: Option<String>, signed_in: Option<String>) -> bool {
+    matches!((own, signed_in), (Some(own), Some(signed_in)) if own != signed_in)
+}
+
+/// Domain and name of the account signed in to this process's session; `None`
+/// in a session nobody is signed in to, such as that of the services.
+fn session_account() -> Option<(String, String)> {
+    use windows_sys::Win32::System::RemoteDesktop::{WTSDomainName, WTSUserName};
+    let user = session_text(WTSUserName)?;
+    let domain = session_text(WTSDomainName)?;
+    Some((domain, user))
+}
+
+/// One text Windows keeps about this process's session; `None` when empty.
+fn session_text(
+    class: windows_sys::Win32::System::RemoteDesktop::WTS_INFO_CLASS,
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::FALSE;
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSQuerySessionInformationW,
+    };
+
+    let mut text: *mut u16 = core::ptr::null_mut();
+    let mut bytes = 0u32;
+    // SAFETY: on success `text` is a NUL-terminated string that is freed once,
+    // after it was copied.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            class,
+            &mut text,
+            &mut bytes,
+        ) == FALSE
+            || text.is_null()
+        {
+            return None;
+        }
+        let len = (0..bytes as usize / 2)
+            .take_while(|&i| *text.add(i) != 0)
+            .count();
+        let value = String::from_utf16_lossy(core::slice::from_raw_parts(text, len));
+        WTSFreeMemory(text.cast());
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+/// Domain and name of the account this process runs as.
+fn own_account() -> Option<(String, String)> {
+    use windows_sys::Win32::Foundation::{FALSE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::LookupAccountSidW;
+
+    let sid_text = wide(&current_user_sid()?);
+    let mut name = [0u16; 512];
+    let mut domain = [0u16; 512];
+    let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+    let mut kind = 0;
+    // SAFETY: the lengths are those of the buffers, and `sid` is freed once.
+    unsafe {
+        let mut sid = core::ptr::null_mut();
+        if ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) == FALSE {
+            return None;
+        }
+        let ok = LookupAccountSidW(
+            core::ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        );
+        LocalFree(sid);
+        if ok == FALSE {
+            return None;
+        }
+    }
+    Some((
+        String::from_utf16_lossy(domain.get(..domain_len as usize)?),
+        String::from_utf16_lossy(name.get(..name_len as usize)?),
+    ))
+}
+
+/// The SID of the user account `domain\name`; `None` when Windows does not
+/// know it, or knows something else than a user under that name.
+fn account_sid(account: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::FALSE;
+    use windows_sys::Win32::Security::{LookupAccountNameW, SidTypeUser};
+
+    let account = wide(account);
+    // The longest SID has 68 bytes; u64 keeps it aligned.
+    let mut sid = [0u64; 16];
+    let mut sid_len = size_of_val(&sid) as u32;
+    let mut domain = [0u16; 512];
+    let mut domain_len = domain.len() as u32;
+    let mut kind = 0;
+    // SAFETY: the lengths are those of the buffers.
+    let ok = unsafe {
+        LookupAccountNameW(
+            core::ptr::null(),
+            account.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if ok == FALSE || kind != SidTypeUser {
+        return None;
+    }
+    // SAFETY: Windows has just written a SID there.
+    unsafe { sid_to_text(sid.as_mut_ptr().cast()) }
+}
+
+/// `S-1-5-...` for `sid`.
+///
+/// # Safety
+/// `sid` has to point to a valid SID.
+unsafe fn sid_to_text(sid: windows_sys::Win32::Security::PSID) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FALSE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    unsafe {
         let mut text: *mut u16 = core::ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut text) == FALSE {
+        if ConvertSidToStringSidW(sid, &mut text) == FALSE {
             return None;
         }
         let len = (0..).take_while(|&i| *text.add(i) != 0).count();
@@ -89,6 +244,10 @@ pub fn current_user_sid() -> Option<String> {
         LocalFree(text.cast());
         Some(sid)
     }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
 }
 
 #[cfg(test)]
@@ -105,5 +264,28 @@ mod tests {
     fn the_current_account_has_a_sid() {
         let sid = current_user_sid().expect("the process token names its user");
         assert!(sid.starts_with("S-1-5-"), "{sid}");
+    }
+
+    /// The name Windows gives an account leads back to the same SID: if it
+    /// did not, WinMedic would leave checks out for its own user.
+    #[test]
+    fn the_own_account_is_not_another_one() {
+        let (domain, user) = own_account().expect("the own account has a name");
+        let looked_up = account_sid(&format!(r"{domain}\{user}"));
+        assert!(!differ(current_user_sid(), looked_up));
+    }
+
+    #[test]
+    fn only_two_known_accounts_can_differ() {
+        let sid = |text: &str| Some(text.to_string());
+        for (own, signed_in, expected) in [
+            (sid("S-1-5-21-1-500"), sid("S-1-5-21-1-1001"), true),
+            (sid("S-1-5-21-1-500"), sid("S-1-5-21-1-500"), false),
+            (sid("S-1-5-21-1-500"), None, false),
+            (None, sid("S-1-5-21-1-1001"), false),
+        ] {
+            let case = format!("{own:?} {signed_in:?}");
+            assert_eq!(differ(own, signed_in), expected, "{case}");
+        }
     }
 }
