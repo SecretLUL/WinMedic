@@ -28,7 +28,9 @@ use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
 use crate::utils::registry;
-use crate::utils::service::{self, SERVICE_DISABLED, StartAgain};
+use crate::utils::service::{
+    self, RestartOutcome, SERVICE_DISABLED, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
+};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -511,28 +513,12 @@ impl SearchIndexModule {
             .max()
     }
 
-    /// Synchronously restart `WSearch` (and any dependents we stopped) on error
-    /// paths so a failed backup, write, or verification never leaves Windows
-    /// Search stopped.
-    async fn restart_after_error(&self, services: StartAgain) -> String {
-        match services.start().await {
-            Ok(not_running) if not_running.is_empty() => {
-                "WSearch was started again cleanly.".to_string()
-            }
-            Ok(not_running) => {
-                let list = not_running
-                    .into_iter()
-                    .map(|(svc, state)| format!("{svc} (state {state:?})"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "Could not restart these services: {list}. Start WSearch manually or restart Windows."
-                )
-            }
-            Err(e) => format!(
-                "Could not confirm that WSearch started again ({e}). Start WSearch manually or restart Windows."
-            ),
-        }
+    fn restart_error_note(restart: &RestartOutcome) -> String {
+        restart.error_note(
+            "WSearch was started again cleanly.",
+            "Start WSearch manually or restart Windows.",
+            "Start WSearch manually or restart Windows.",
+        )
     }
 
     /// Back up `SetupCompletedSuccessfully` (or the `Windows Search` key if
@@ -579,138 +565,153 @@ impl SearchIndexModule {
         &self,
         progress_tx: Option<&Sender<FixProgress>>,
     ) -> Result<String, String> {
-        if !self.config.auto_restart_services {
-            return Err(
-                "Skipped: rebuilding the Windows Search index requires stopping and restarting WSearch. Turn on 'Restart services automatically' in the settings."
-                    .to_string(),
-            );
+        let tx_opt = progress_tx.cloned();
+        if self.config.auto_restart_services {
+            send_fix_step(
+                &tx_opt,
+                SEARCH_INDEX_CORRUPT_ID,
+                "Stopping WSearch and verifying stopped state...",
+            )
+            .await;
         }
 
-        match service::start_type(&*self.runner, WSEARCH_SERVICE).await? {
-            None => {
+        let outcome = service::with_stopped_services(
+            self.runner.clone(),
+            &[WSEARCH_SERVICE],
+            ScopedStopPolicy {
+                auto_restart_services: self.config.auto_restart_services,
+                require_enabled: true,
+            },
+            || async {
+                if self.config.auto_backup_registry {
+                    send_fix_step(
+                        &tx_opt,
+                        SEARCH_INDEX_CORRUPT_ID,
+                        "Backing up Windows Search SetupCompletedSuccessfully registry value...",
+                    )
+                    .await;
+                    self.backup_search_setup_flag()
+                        .await
+                        .map_err(|e| format!("Aborted: {e}. Nothing was changed."))?;
+                }
+
+                send_fix_step(
+                    &tx_opt,
+                    SEARCH_INDEX_CORRUPT_ID,
+                    "Setting SetupCompletedSuccessfully = 0 (REG_DWORD)...",
+                )
+                .await;
+                let write_res = self
+                    .runner
+                    .run(
+                        "reg.exe",
+                        &[
+                            "add",
+                            WINDOWS_SEARCH_KEY,
+                            "/v",
+                            SETUP_COMPLETED_VALUE,
+                            "/t",
+                            "REG_DWORD",
+                            "/d",
+                            "0",
+                            "/f",
+                        ],
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                match write_res {
+                    Ok(out) if out.success => {}
+                    Ok(out) => {
+                        return Err(format!(
+                            "Could not write {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} (exit code {:?}): {}.",
+                            out.exit_code,
+                            out.stderr.trim()
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Could not write {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} ({e})."
+                        ));
+                    }
+                }
+
+                // Read-back verification before starting WSearch again.
+                match registry::query_value(
+                    &*self.runner,
+                    WINDOWS_SEARCH_KEY,
+                    SETUP_COMPLETED_VALUE,
+                )
+                .await
+                {
+                    Ok(Some(val)) if val.number() == Some(0) => {}
+                    Ok(other) => {
+                        return Err(format!(
+                            "Verification failed: {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} reads back as {} instead of 0.",
+                            other.map_or_else(
+                                || "missing".to_string(),
+                                |v| format!("{} ({})", v.data, v.kind)
+                            )
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Verification failed: could not read back {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} ({e})."
+                        ));
+                    }
+                }
+
+                send_fix_step(
+                    &tx_opt,
+                    SEARCH_INDEX_CORRUPT_ID,
+                    "Starting WSearch and verifying running state...",
+                )
+                .await;
+                Ok(())
+            },
+        )
+        .await;
+
+        let ScopedStopOutput { restart, .. } = match outcome {
+            Ok(out) => out,
+            Err(ScopedStopError::RestartDisallowed) => {
+                return Err(
+                    "Skipped: rebuilding the Windows Search index requires stopping and restarting WSearch. Turn on 'Restart services automatically' in the settings."
+                        .to_string(),
+                );
+            }
+            Err(ScopedStopError::NotInstalled(_)) => {
                 return Err(
                     "Aborted: the Windows Search service (WSearch) is not installed on this system."
                         .to_string(),
                 );
             }
-            Some(SERVICE_DISABLED) => {
+            Err(ScopedStopError::Disabled(_)) => {
                 return Err(
                     "Aborted: the Windows Search service (WSearch) is disabled. Re-enable WSearch first before rebuilding the search index."
                         .to_string(),
                 );
             }
-            Some(_) => {}
-        }
-
-        let tx_opt = progress_tx.cloned();
-        send_fix_step(
-            &tx_opt,
-            SEARCH_INDEX_CORRUPT_ID,
-            "Stopping WSearch and verifying stopped state...",
-        )
-        .await;
-
-        let mut guard = StartAgain::new(self.runner.clone());
-        if let Err(e) = guard.stop(WSEARCH_SERVICE).await {
-            let restart_note = self.restart_after_error(guard).await;
-            return Err(format!(
-                "Aborted: {e}, so {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was not modified. {restart_note}"
-            ));
-        }
-
-        if self.config.auto_backup_registry {
-            send_fix_step(
-                &tx_opt,
-                SEARCH_INDEX_CORRUPT_ID,
-                "Backing up Windows Search SetupCompletedSuccessfully registry value...",
-            )
-            .await;
-            if let Err(e) = self.backup_search_setup_flag().await {
-                let restart_note = self.restart_after_error(guard).await;
-                return Err(format!("Aborted: {e}. Nothing was changed. {restart_note}"));
-            }
-        }
-
-        send_fix_step(
-            &tx_opt,
-            SEARCH_INDEX_CORRUPT_ID,
-            "Setting SetupCompletedSuccessfully = 0 (REG_DWORD)...",
-        )
-        .await;
-        let write_res = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    WINDOWS_SEARCH_KEY,
-                    "/v",
-                    SETUP_COMPLETED_VALUE,
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "0",
-                    "/f",
-                ],
-                Duration::from_secs(10),
-            )
-            .await;
-        match write_res {
-            Ok(out) if out.success => {}
-            Ok(out) => {
-                let restart_note = self.restart_after_error(guard).await;
+            Err(ScopedStopError::ConfigQueryFailed { error, .. }) => return Err(error),
+            Err(ScopedStopError::StopFailed { error, restart }) => {
                 return Err(format!(
-                    "Could not write {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} (exit code {:?}): {}. {restart_note}",
-                    out.exit_code,
-                    out.stderr.trim()
+                    "Aborted: {error}, so {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was not modified. {}",
+                    Self::restart_error_note(&restart)
                 ));
             }
-            Err(e) => {
-                let restart_note = self.restart_after_error(guard).await;
-                return Err(format!(
-                    "Could not write {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} ({e}). {restart_note}"
-                ));
+            Err(ScopedStopError::WorkFailed { error, restart }) => {
+                return Err(format!("{error} {}", Self::restart_error_note(&restart)));
             }
-        }
+        };
 
-        // Read-back verification before starting WSearch again.
-        match registry::query_value(&*self.runner, WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE).await
-        {
-            Ok(Some(val)) if val.number() == Some(0) => {}
-            Ok(other) => {
-                let restart_note = self.restart_after_error(guard).await;
+        match restart {
+            RestartOutcome::AllRunning => {}
+            RestartOutcome::NotRunning(not_running) => {
                 return Err(format!(
-                    "Verification failed: {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} reads back as {} instead of 0. {restart_note}",
-                    other.map_or_else(
-                        || "missing".to_string(),
-                        |v| format!("{} ({})", v.data, v.kind)
-                    )
+                    "{WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was set to 0, but the following service(s) did not start again: {}. Start WSearch manually or restart Windows to begin re-indexing.",
+                    RestartOutcome::format_not_running(&not_running)
                 ));
             }
-            Err(e) => {
-                let restart_note = self.restart_after_error(guard).await;
-                return Err(format!(
-                    "Verification failed: could not read back {WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} ({e}). {restart_note}"
-                ));
-            }
-        }
-
-        send_fix_step(
-            &tx_opt,
-            SEARCH_INDEX_CORRUPT_ID,
-            "Starting WSearch and verifying running state...",
-        )
-        .await;
-        let not_running = guard.start().await?;
-        if !not_running.is_empty() {
-            let list = not_running
-                .into_iter()
-                .map(|(svc, state)| format!("{svc} (state {state:?})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!(
-                "{WINDOWS_SEARCH_KEY}\\{SETUP_COMPLETED_VALUE} was set to 0, but the following service(s) did not start again: {list}. Start WSearch manually or restart Windows to begin re-indexing."
-            ));
+            RestartOutcome::VerifyFailed(err) => return Err(err),
         }
 
         self.record_rebuild_timestamp((self.clock)());

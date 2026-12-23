@@ -1,5 +1,6 @@
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::service::SERVICE_RUNNING;
 use crate::utils::service::test_support::{
     ServiceManager, enumdepend_cryptsvc, enumdepend_cryptsvc_running, enumdepend_none,
     sc_qc_output, sc_query_output,
@@ -334,21 +335,13 @@ async fn a_service_that_does_not_stop_leaves_the_cache_and_is_started_again() {
         .unwrap_err();
     assert!(err.contains("'wuauserv' did not stop"), "{err}");
     assert!(cache.join("sub").join("update.cab").exists());
-    settle().await;
-    // What it tried to stop, and only that.
+    // What it tried to stop, and only that — restarted synchronously inline.
     let started: Vec<String> = mock
         .executed()
         .into_iter()
         .filter(|c| c.starts_with("net.exe start"))
         .collect();
     assert_eq!(started, ["net.exe start wuauserv"]);
-}
-
-/// Lets the start that a dropped repair spawns on the runtime run.
-async fn settle() {
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
 }
 
 /// The three services, and those that depend on cryptsvc running, as in
@@ -432,7 +425,6 @@ async fn a_dependent_that_does_not_stop_leaves_the_cache_and_is_named() {
     );
     assert!(err.contains("the cache was left alone"), "{err}");
     assert!(cache.join("sub").join("update.cab").exists());
-    settle().await;
     assert_eq!(
         scm.net_commands(),
         [

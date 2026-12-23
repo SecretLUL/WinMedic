@@ -21,7 +21,8 @@ use crate::utils::pnp::{NO_DRIVER, PnpDevice};
 pub use crate::utils::pnp::{Remedy, meaning, remedy};
 use crate::utils::registry::{self, WU_POLICY_KEY, drivers_excluded_from_updates};
 use crate::utils::service::{
-    self, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, StartAgain,
+    self, RestartOutcome, SERVICE_AUTO_START, SERVICE_DISABLED, SERVICE_STOPPED, ScopedStopError,
+    ScopedStopOutput, ScopedStopPolicy,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -320,23 +321,29 @@ impl DevicesModule {
 
     /// Stop the spooler, after the services that depend on it, and check it
     /// stopped, delete the waiting jobs, start them all again, then check
-    /// they run and the folder is empty. A repair that is cancelled or fails
-    /// in between starts what it stopped again itself.
+    /// they run and the folder is empty. Both `Ok` and `Err` paths await
+    /// synchronous restart inline; a cancelled repair still restarts what it
+    /// stopped via the scoped guard's drop safety net.
     async fn clear_print_queue(&self) -> Result<String, String> {
-        if !self.restart_services {
-            return Err(
-                "Skipped: clearing the print queue stops the print spooler and starts it again. Turn on 'Restart services automatically' in the settings."
-                    .to_string(),
-            );
-        }
-        let mut services = StartAgain::new(self.runner.clone());
-        services
-            .stop(SPOOLER)
-            .await
-            .map_err(|e| format!("{e}, so no print job was deleted."))?;
-        let mut deleted = 0;
-        let read_err = match std::fs::read_dir(&self.spool_dir) {
-            Ok(entries) => {
+        let restart_note = |restart: &RestartOutcome| {
+            restart.error_note(
+                "The stopped services were started again.",
+                "Restart Windows to start them.",
+                "Restart Windows if printing fails.",
+            )
+        };
+
+        let outcome = service::with_stopped_services(
+            self.runner.clone(),
+            &[SPOOLER],
+            ScopedStopPolicy {
+                auto_restart_services: self.restart_services,
+                require_enabled: false,
+            },
+            || async {
+                let entries = std::fs::read_dir(&self.spool_dir)
+                    .map_err(|e| format!("{} could not be read: {e}", self.spool_dir.display()))?;
+                let mut deleted = 0usize;
                 for entry in entries.flatten() {
                     if entry.metadata().is_ok_and(|m| m.is_file())
                         && std::fs::remove_file(entry.path()).is_ok()
@@ -344,17 +351,47 @@ impl DevicesModule {
                         deleted += 1;
                     }
                 }
-                None
+                Ok::<_, String>(deleted)
+            },
+        )
+        .await;
+
+        let ScopedStopOutput {
+            value: deleted,
+            restart,
+        } = match outcome {
+            Ok(out) => out,
+            Err(ScopedStopError::RestartDisallowed) => {
+                return Err(
+                    "Skipped: clearing the print queue stops the print spooler and starts it again. Turn on 'Restart services automatically' in the settings."
+                        .to_string(),
+                );
             }
-            Err(e) => Some(format!(
-                "{} could not be read: {e}",
-                self.spool_dir.display()
-            )),
+            Err(ScopedStopError::StopFailed { error, restart }) => {
+                return Err(format!(
+                    "{error}, so no print job was deleted. {}",
+                    restart_note(&restart)
+                ));
+            }
+            Err(ScopedStopError::WorkFailed { error, restart }) => {
+                return Err(format!(
+                    "The print queue could not be cleared: {error}. {}",
+                    restart_note(&restart)
+                ));
+            }
+            Err(
+                ScopedStopError::NotInstalled(s)
+                | ScopedStopError::Disabled(s)
+                | ScopedStopError::ConfigQueryFailed { error: s, .. },
+            ) => return Err(s),
         };
-        let not_running = services.start().await?;
-        if let Some(err) = read_err {
-            return Err(format!("The print queue could not be cleared: {err}"));
-        }
+
+        let not_running = match restart {
+            RestartOutcome::AllRunning => Vec::new(),
+            RestartOutcome::NotRunning(list) => list,
+            RestartOutcome::VerifyFailed(e) => return Err(e),
+        };
+
         let left = files_in(&self.spool_dir).map_err(|e| {
             format!("The print spooler runs again, but the print queue could not be checked: {e}")
         })?;
@@ -364,13 +401,9 @@ impl DevicesModule {
             ));
         }
         if !not_running.is_empty() {
-            let names: Vec<String> = not_running
-                .iter()
-                .map(|(name, state)| format!("{name} (state {state:?})"))
-                .collect();
             return Err(format!(
                 "The print queue was cleared ({deleted} file(s)) and the print spooler runs again, but these services that depend on it did not start again: {}. Restart Windows to start them.",
-                names.join(", ")
+                RestartOutcome::format_not_running(&not_running)
             ));
         }
         if left > 0 {

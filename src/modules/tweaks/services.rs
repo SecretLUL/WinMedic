@@ -1,38 +1,5 @@
 use crate::engine::issue::{RepairBenefit, Severity};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StartMode {
-    Auto,
-    DelayedAuto,
-    Demand,
-}
-
-impl StartMode {
-    pub(super) fn sc_arg(self) -> &'static str {
-        match self {
-            StartMode::Auto => "auto",
-            StartMode::DelayedAuto => "delayed-auto",
-            StartMode::Demand => "demand",
-        }
-    }
-
-    /// The `Start` value Windows stores for it; a delayed start is 2 as well,
-    /// with `DelayedAutostart` 1 beside it.
-    pub(super) fn start_value(self) -> u64 {
-        match self {
-            StartMode::Auto | StartMode::DelayedAuto => 2,
-            StartMode::Demand => 3,
-        }
-    }
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            StartMode::Auto => "Automatic",
-            StartMode::DelayedAuto => "Automatic (Delayed Start)",
-            StartMode::Demand => "Manual",
-        }
-    }
-}
+pub(super) use crate::utils::service::StartMode;
 
 /// A service Windows needs, and what goes wrong without it.
 pub(super) struct CoreService {

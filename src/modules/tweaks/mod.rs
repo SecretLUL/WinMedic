@@ -98,7 +98,9 @@ use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::pnp::{PnpDevice, Remedy, meaning, remedy};
 use crate::utils::registry;
-use crate::utils::service::{self, SERVICE_DISABLED};
+use crate::utils::service::{
+    self, EnableError, EnableStartOutcome, SERVICE_DISABLED, StartAfterEnable,
+};
 use crate::utils::system_info::{DriveTypeSource, RamSource, real_drive_type, real_ram};
 use service_chain::{Chain, DriverOff};
 use std::path::PathBuf;
@@ -720,63 +722,44 @@ impl TweaksModule {
         if svc.start_in_registry {
             return self.fix_service_in_registry(svc).await;
         }
-        let out = self
-            .runner
-            .run(
-                "sc.exe",
-                &["config", svc.name, "start=", svc.restore.sc_arg()],
-                Duration::from_secs(10),
-            )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "sc config {} failed: {}",
-                svc.name,
-                out.stdout.trim()
-            ));
-        }
-        match service::start_type(&*self.runner, svc.name).await? {
-            Some(st) if st != SERVICE_DISABLED => {}
-            Some(_) => {
-                return Err(format!(
+        let start_after = if svc.restore == StartMode::Demand {
+            StartAfterEnable::Skip
+        } else {
+            StartAfterEnable::IfAllowed(self.config.auto_restart_services)
+        };
+        let outcome = service::enable_service(&*self.runner, svc.name, svc.restore, start_after)
+            .await
+            .map_err(|err| match err {
+                EnableError::ConfigFailed(e) | EnableError::ReadbackFailed(e) => e,
+                EnableError::StillDisabled => format!(
                     "Windows accepted the change but '{}' is still disabled - a group policy may enforce it",
                     svc.name
-                ));
-            }
-            None => {
-                return Err(format!(
+                ),
+                EnableError::ServiceMissing => format!(
                     "Windows accepted the change for '{}' but its start type could not be verified (service not found)",
                     svc.name
-                ));
-            }
-        }
+                ),
+            })?;
+
         let set = format!(
             "'{}' is set to start {} again.",
             svc.display,
             svc.restore.label()
         );
-        if svc.restore == StartMode::Demand {
-            return Ok(set);
-        }
-        if !self.config.auto_restart_services {
-            return Ok(format!(
+        match outcome.start {
+            EnableStartOutcome::NotRequested => Ok(set),
+            EnableStartOutcome::SkippedByPolicy => Ok(format!(
                 "{set} Starting it was skipped because 'Restart services automatically' is off in the settings; Windows starts it at the next start."
-            ));
-        }
-        let _ = self
-            .runner
-            .run("net.exe", &["start", svc.name], Duration::from_secs(20))
-            .await;
-        match service::state(&*self.runner, svc.name).await {
-            Ok(Some(service::SERVICE_RUNNING | service::SERVICE_START_PENDING)) => {
-                Ok(format!("{set} It is now running."))
-            }
-            Ok(Some(state)) => Ok(format!(
+            )),
+            EnableStartOutcome::Running(_) => Ok(format!("{set} It is now running.")),
+            EnableStartOutcome::NotRunning(Some(state)) => Ok(format!(
                 "{set} Starting it did not bring it to a running state yet (state {state}); Windows will start it at the next restart."
             )),
-            Ok(None) | Err(_) => Ok(format!(
-                "{set} Tried to start it, but its running state could not be verified; Windows will start it at the next restart."
-            )),
+            EnableStartOutcome::NotRunning(None) | EnableStartOutcome::StateUnverified(_) => {
+                Ok(format!(
+                    "{set} Tried to start it, but its running state could not be verified; Windows will start it at the next restart."
+                ))
+            }
         }
     }
 

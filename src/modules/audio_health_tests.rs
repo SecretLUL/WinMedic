@@ -3,6 +3,7 @@ use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::{CodePage, decode_output_in};
 use crate::utils::event_xml::parse_events;
 use crate::utils::service::test_support::{sc_qc_output, sc_query_list, sc_query_output};
+use crate::utils::service::{ERROR_SERVICE_DOES_NOT_EXIST, SERVICE_RUNNING};
 use std::collections::HashMap;
 
 const APP_ERRORS: &[u8] = include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000.bin");

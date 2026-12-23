@@ -10,7 +10,8 @@ use crate::utils::event_xml::{
 };
 use crate::utils::fs_stats::{dir_stats_recursive, format_bytes, measure_dirs};
 use crate::utils::service::{
-    self, SERVICE_DISABLED, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED, StartAgain,
+    self, EnableError, EnableStartOutcome, RestartOutcome, SERVICE_DISABLED, SERVICE_STOPPED,
+    ScopedStopError, ScopedStopOutput, ScopedStopPolicy, StartAfterEnable, StartMode,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -551,47 +552,12 @@ impl WindowsUpdatesModule {
         self
     }
 
-    /// Stop [`CACHE_SERVICES`], each after the services that depend on it
-    /// and run, and check each one stopped. On a synchronous failure, any
-    /// already-stopped services are awaited back up inline before returning
-    /// `Err` (so subsequent repair phases never race a detached `StartAgain::drop`
-    /// task and restart failures are surfaced accurately).
-    async fn stop_services(&self, untouched: &str) -> Result<StartAgain, String> {
-        let mut services = StartAgain::new(self.runner.clone());
-        for svc in CACHE_SERVICES {
-            if let Err(e) = services.stop(svc).await {
-                let restart_note = self.restart_after_error(services).await;
-                return Err(format!("{e}, so {untouched}. {restart_note}"));
-            }
-        }
-        Ok(services)
-    }
-
-    /// Start the services again; the ones that did not, with their state.
-    async fn start_services(&self, services: StartAgain) -> Result<Vec<String>, String> {
-        Ok(services
-            .start()
-            .await?
-            .into_iter()
-            .map(|(svc, state)| format!("{svc} (state {state:?})"))
-            .collect())
-    }
-
-    /// Synchronously await restarting any stopped services on an error path
-    /// and describe the outcome truthfully.
-    async fn restart_after_error(&self, services: StartAgain) -> String {
-        match self.start_services(services).await {
-            Ok(not_running) if not_running.is_empty() => {
-                "The stopped services were started again.".to_string()
-            }
-            Ok(not_running) => format!(
-                "These services could not be started again: {}. Restart Windows to start them.",
-                not_running.join(", ")
-            ),
-            Err(e) => format!(
-                "Could not confirm that the stopped services started again ({e}). Restart Windows if updates fail."
-            ),
-        }
+    fn restart_error_note(restart: &RestartOutcome) -> String {
+        restart.error_note(
+            "The stopped services were started again.",
+            "Restart Windows to start them.",
+            "Restart Windows if updates fail.",
+        )
     }
 
     /// Reset Windows Update's components the way Microsoft describes it: stop
@@ -606,83 +572,124 @@ impl WindowsUpdatesModule {
                 let _ = tx.send(line).await;
             }
         };
-        say("Stopping the Windows Update services...".to_string()).await;
-        let guard = self.stop_services("nothing was renamed").await?;
+        if self.config.auto_restart_services {
+            say("Stopping the Windows Update services...".to_string()).await;
+        }
 
-        // Snapshot prior `.winmedic-*` copies before renaming, but DO NOT
-        // delete them until both renames succeed so a failed rename truly
-        // leaves everything unchanged.
-        let prior_copies: Vec<PathBuf> = self
-            .component_dirs
-            .iter()
-            .flat_map(|dir| earlier_copies(dir))
-            .collect();
-
-        let suffix = format!("winmedic-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for dir in &self.component_dirs {
-            if !dir.exists() {
-                continue;
-            }
-            let to = next_backup_path(dir, &suffix);
-            say(format!("Renaming {} to {}...", dir.display(), to.display())).await;
-            if let Err(e) = std::fs::rename(dir, &to) {
-                let undone = renamed
+        let outcome = service::with_stopped_services(
+            self.runner.clone(),
+            &CACHE_SERVICES,
+            ScopedStopPolicy {
+                auto_restart_services: self.config.auto_restart_services,
+                require_enabled: false,
+            },
+            || async {
+                // Snapshot prior `.winmedic-*` copies before renaming, but DO NOT
+                // delete them until both renames succeed so a failed rename truly
+                // leaves everything unchanged.
+                let prior_copies: Vec<PathBuf> = self
+                    .component_dirs
                     .iter()
-                    .rev()
-                    .all(|(from, to)| std::fs::rename(to, from).is_ok());
-                let restart_note = self.restart_after_error(guard).await;
-                return Err(format!(
-                    "{} could not be renamed ({e}); a service or another program still uses it. {} {restart_note}",
-                    dir.display(),
-                    if undone {
-                        "Nothing was changed."
-                    } else {
-                        "The folder renamed before it could not be renamed back either."
+                    .flat_map(|dir| earlier_copies(dir))
+                    .collect();
+
+                let suffix =
+                    format!("winmedic-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+                let mut renamed: Vec<(PathBuf, PathBuf)> = Vec::new();
+                for dir in &self.component_dirs {
+                    if !dir.exists() {
+                        continue;
                     }
+                    let to = next_backup_path(dir, &suffix);
+                    say(format!("Renaming {} to {}...", dir.display(), to.display())).await;
+                    if let Err(e) = std::fs::rename(dir, &to) {
+                        let undone = renamed
+                            .iter()
+                            .rev()
+                            .all(|(from, to)| std::fs::rename(to, from).is_ok());
+                        return Err(format!(
+                            "{} could not be renamed ({e}); a service or another program still uses it. {}",
+                            dir.display(),
+                            if undone {
+                                "Nothing was changed."
+                            } else {
+                                "The folder renamed before it could not be renamed back either."
+                            }
+                        ));
+                    }
+                    renamed.push((dir.clone(), to));
+                }
+
+                // Both renames succeeded; now remove earlier `.winmedic-*` copies on a
+                // blocking thread so multi-GB deletions do not block Tokio workers.
+                let mut cleared = 0;
+                for old in prior_copies {
+                    say(format!(
+                        "Deleting {} from an earlier reset...",
+                        old.display()
+                    ))
+                    .await;
+                    if sweep_blocking(move || std::fs::remove_dir_all(&old).is_ok())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        cleared += 1;
+                    }
+                }
+
+                say("Starting the Windows Update services again...".to_string()).await;
+                Ok((renamed, cleared))
+            },
+        )
+        .await;
+
+        let ScopedStopOutput {
+            value: (renamed, cleared),
+            restart,
+        } = match outcome {
+            Ok(out) => out,
+            Err(ScopedStopError::RestartDisallowed) => {
+                return Err(
+                    "Skipped: the reset requires stopping and restarting wuauserv, bits and cryptsvc. Turn on 'Restart services automatically' in the settings."
+                        .to_string(),
+                );
+            }
+            Err(ScopedStopError::StopFailed { error, restart }) => {
+                return Err(format!(
+                    "{error}, so nothing was renamed. {}",
+                    Self::restart_error_note(&restart)
                 ));
             }
-            renamed.push((dir.clone(), to));
-        }
-
-        // Both renames succeeded; now remove earlier `.winmedic-*` copies on a
-        // blocking thread so multi-GB deletions do not block Tokio workers.
-        let mut cleared = 0;
-        for old in prior_copies {
-            say(format!(
-                "Deleting {} from an earlier reset...",
-                old.display()
-            ))
-            .await;
-            if sweep_blocking(move || std::fs::remove_dir_all(&old).is_ok())
-                .await
-                .unwrap_or(false)
-            {
-                cleared += 1;
+            Err(ScopedStopError::WorkFailed { error, restart }) => {
+                return Err(format!("{error} {}", Self::restart_error_note(&restart)));
             }
-        }
+            Err(
+                ScopedStopError::NotInstalled(s)
+                | ScopedStopError::Disabled(s)
+                | ScopedStopError::ConfigQueryFailed { error: s, .. },
+            ) => return Err(s),
+        };
 
-        say("Starting the Windows Update services again...".to_string()).await;
-        let not_running = self.start_services(guard).await?;
         let moved = renamed
             .iter()
             .map(|(from, to)| format!("{} -> {}", from.display(), to.display()))
             .collect::<Vec<_>>()
             .join(", ");
-        if !not_running.is_empty() {
-            return Err(format!(
+        match restart {
+            RestartOutcome::AllRunning => Ok(format!(
+                "Windows Update's components were reset ({moved}) and its services run. Run Windows Update now; the next scan shows whether the update installs. The update history in Settings starts empty. Once updates install again, the renamed folders can be deleted.{}",
+                if cleared > 0 {
+                    format!(" {cleared} folder(s) an earlier reset had renamed were deleted.")
+                } else {
+                    String::new()
+                }
+            )),
+            RestartOutcome::NotRunning(not_running) => Err(format!(
                 "The components were reset ({moved}), but these services did not start again: {}. Restart Windows to start them.",
-                not_running.join(", ")
-            ));
+                RestartOutcome::format_not_running(&not_running)
+            )),
+            RestartOutcome::VerifyFailed(e) => Err(e),
         }
-        Ok(format!(
-            "Windows Update's components were reset ({moved}) and its services run. Run Windows Update now; the next scan shows whether the update installs. The update history in Settings starts empty. Once updates install again, the renamed folders can be deleted.{}",
-            if cleared > 0 {
-                format!(" {cleared} folder(s) an earlier reset had renamed were deleted.")
-            } else {
-                String::new()
-            }
-        ))
     }
 
     /// Stop the services, empty the cache and start them again, checking
@@ -697,31 +704,68 @@ impl WindowsUpdatesModule {
             }
         };
 
-        say("Stopping the Windows Update services...").await;
-        let guard = self.stop_services("the cache was left alone").await?;
+        if self.config.auto_restart_services {
+            say("Stopping the Windows Update services...").await;
+        }
 
-        say("Emptying SoftwareDistribution\\Download...").await;
-        let dir = self.download_dir.clone();
-        let Some(stats) = sweep_blocking(move || clean_path_contents(&dir)).await else {
-            let restart_note = self.restart_after_error(guard).await;
-            return Err(format!(
-                "The cache sweep stopped before it was through. {restart_note}"
-            ));
+        let outcome = service::with_stopped_services(
+            self.runner.clone(),
+            &CACHE_SERVICES,
+            ScopedStopPolicy {
+                auto_restart_services: self.config.auto_restart_services,
+                require_enabled: false,
+            },
+            || async {
+                say("Emptying SoftwareDistribution\\Download...").await;
+                let dir = self.download_dir.clone();
+                let stats = sweep_blocking(move || clean_path_contents(&dir))
+                    .await
+                    .ok_or_else(|| "The cache sweep stopped before it was through.".to_string())?;
+                say("Starting the Windows Update services again...").await;
+                Ok::<_, String>(stats)
+            },
+        )
+        .await;
+
+        let ScopedStopOutput {
+            value: stats,
+            restart,
+        } = match outcome {
+            Ok(out) => out,
+            Err(ScopedStopError::RestartDisallowed) => {
+                return Err(
+                    "Skipped: emptying the update cache requires stopping and restarting wuauserv, bits and cryptsvc. Turn on 'Restart services automatically' in the settings."
+                        .to_string(),
+                );
+            }
+            Err(ScopedStopError::StopFailed { error, restart }) => {
+                return Err(format!(
+                    "{error}, so the cache was left alone. {}",
+                    Self::restart_error_note(&restart)
+                ));
+            }
+            Err(ScopedStopError::WorkFailed { error, restart }) => {
+                return Err(format!("{error} {}", Self::restart_error_note(&restart)));
+            }
+            Err(
+                ScopedStopError::NotInstalled(s)
+                | ScopedStopError::Disabled(s)
+                | ScopedStopError::ConfigQueryFailed { error: s, .. },
+            ) => return Err(s),
         };
 
-        say("Starting the Windows Update services again...").await;
-        let not_running = self.start_services(guard).await?;
-        if !not_running.is_empty() {
-            return Err(format!(
+        match restart {
+            RestartOutcome::AllRunning => cleanup_result(
+                "Update download cache emptied, services started again",
+                stats,
+            ),
+            RestartOutcome::NotRunning(not_running) => Err(format!(
                 "The cache was emptied ({} freed), but these services did not start again: {}. Restart Windows to start them.",
                 format_bytes(stats.freed_bytes),
-                not_running.join(", ")
-            ));
+                RestartOutcome::format_not_running(&not_running)
+            )),
+            RestartOutcome::VerifyFailed(e) => Err(e),
         }
-        cleanup_result(
-            "Update download cache emptied, services started again",
-            stats,
-        )
     }
 }
 
@@ -981,49 +1025,34 @@ impl DiagnosticModule for WindowsUpdatesModule {
             if !CACHE_SERVICES.contains(&svc) {
                 return Err(format!("Unknown issue ID: {}", issue_id));
             }
-            let config = self
-                .runner
-                .run(
-                    "sc.exe",
-                    &["config", svc, "start=", "demand"],
-                    Duration::from_secs(10),
-                )
-                .await?;
-            if !config.success {
-                return Err(format!(
-                    "sc config {} failed: {}",
-                    svc,
-                    config.stdout.trim()
-                ));
-            }
-            // Read back: a group policy can pin a service to disabled, and
-            // Windows then accepts the change without keeping it.
-            if service::start_type(&*self.runner, svc).await? == Some(SERVICE_DISABLED) {
-                return Err(format!(
+            let outcome = service::enable_service(
+                &*self.runner,
+                svc,
+                StartMode::Demand,
+                StartAfterEnable::IfAllowed(self.config.auto_restart_services),
+            )
+            .await
+            .map_err(|err| match err {
+                EnableError::ConfigFailed(e) | EnableError::ReadbackFailed(e) => e,
+                EnableError::StillDisabled => format!(
                     "Windows accepted the change but '{}' is still disabled - a group policy may enforce it",
                     svc
-                ));
-            }
+                ),
+                EnableError::ServiceMissing => format!(
+                    "Windows accepted the change for '{}' but its start type could not be verified (service not found)",
+                    svc
+                ),
+            })?;
 
-            if !self.config.auto_restart_services {
-                return Ok(format!(
+            return Ok(match outcome.start {
+                EnableStartOutcome::SkippedByPolicy | EnableStartOutcome::NotRequested => format!(
                     "Service '{}' was set to start type 'Manual'. Starting it was skipped because 'Restart services automatically' is off in the settings.",
                     svc
-                ));
-            }
-
-            let _ = self
-                .runner
-                .run("net.exe", &["start", svc], Duration::from_secs(10))
-                .await;
-            // Read back, as the cache repair does: net start's own verdict is
-            // a translated sentence. The start type is repaired either way, so
-            // a service that stays stopped is reported, not failed.
-            return Ok(match service::state(&*self.runner, svc).await {
-                Ok(Some(SERVICE_RUNNING | SERVICE_START_PENDING)) => {
+                ),
+                EnableStartOutcome::Running(_) => {
                     format!("Service '{svc}' was set to start type 'Manual' and started.")
                 }
-                Ok(state) => format!(
+                EnableStartOutcome::NotRunning(state) => format!(
                     "Service '{svc}' was set to start type 'Manual', but it did not start ({}). Windows starts a Manual service when something needs it.",
                     match state {
                         Some(SERVICE_STOPPED) => "it is stopped".to_string(),
@@ -1031,34 +1060,15 @@ impl DiagnosticModule for WindowsUpdatesModule {
                         None => "its state is unknown".to_string(),
                     }
                 ),
-                Err(e) => format!(
+                EnableStartOutcome::StateUnverified(e) => format!(
                     "Service '{svc}' was set to start type 'Manual'; whether it started could not be checked: {e}"
                 ),
             });
         }
 
         match issue_id {
-            "wu_cache_bloat" => {
-                // Clearing the cache requires stopping wuauserv/bits/cryptsvc. Doing
-                // that without being allowed to start them again would leave Windows
-                // Update broken, so refuse instead of half-applying the fix.
-                if !self.config.auto_restart_services {
-                    return Err(
-                        "Skipped: emptying the update cache requires stopping and restarting wuauserv, bits and cryptsvc. Turn on 'Restart services automatically' in the settings."
-                            .to_string(),
-                    );
-                }
-                self.clean_update_cache(log_tx.as_ref()).await
-            }
-            UPDATE_RESET => {
-                if !self.config.auto_restart_services {
-                    return Err(
-                        "Skipped: the reset requires stopping and restarting wuauserv, bits and cryptsvc. Turn on 'Restart services automatically' in the settings."
-                            .to_string(),
-                    );
-                }
-                self.reset_components(log_tx.as_ref()).await
-            }
+            "wu_cache_bloat" => self.clean_update_cache(log_tx.as_ref()).await,
+            UPDATE_RESET => self.reset_components(log_tx.as_ref()).await,
             _ => Err(format!("Unknown issue ID: {}", issue_id)),
         }
     }

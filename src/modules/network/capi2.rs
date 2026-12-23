@@ -24,7 +24,8 @@
 //!   opt-in `RiskScore::High` repair (unticked by default, no reboot required,
 //!   pinned to [`RepairPhase::PoliciesAndServices`] so Phase 1 network/DNS/
 //!   proxy/clock repairs complete before fetching fresh AuthRoot data). It
-//!   stops `cryptsvc` (and running dependents via [`StartAgain`]), clears the
+//!   stops `cryptsvc` (and running dependents via
+//!   [`crate::utils::service::with_stopped_services`]), clears the
 //!   Cryptnet URL cache (`certutil -urlcache * delete`), restarts `cryptsvc`
 //!   and verifies its running state via `sc query`, and verifies a fresh
 //!   AuthRoot CTL download via `certutil -generateSSTFromWU` into a temporary
@@ -37,7 +38,9 @@ use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore
 use crate::modules::Unchecked;
 use crate::utils::cmd::CommandRunner;
 use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
-use crate::utils::service::{self, SERVICE_DISABLED, StartAgain};
+use crate::utils::service::{
+    self, RestartOutcome, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
+};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -324,92 +327,112 @@ async fn fix_capi2_cache_with_temp_dir(
     auto_restart_services: bool,
     temp_dir: &Path,
 ) -> Result<String, String> {
-    if !auto_restart_services {
-        return Err(
-            "Skipped: refreshing the CAPI2 certificate cache requires stopping and restarting Cryptographic Services (cryptsvc). Turn on 'Restart services automatically' in the settings, or run 'certutil -urlcache * delete' and restart cryptsvc manually."
-                .to_string(),
-        );
-    }
+    let restart_note = |restart: &RestartOutcome| {
+        restart.error_note(
+            "Cryptographic Services (cryptsvc) and its dependent services were started again.",
+            "Restart Windows to start them.",
+            "Restart Windows if certificate validation fails.",
+        )
+    };
 
-    match service::start_type(&*runner, CRYPTSVC).await {
-        Ok(Some(SERVICE_DISABLED)) => {
+    let runner_work = runner.clone();
+    let outcome = service::with_stopped_services(
+        runner.clone(),
+        &[CRYPTSVC],
+        ScopedStopPolicy {
+            auto_restart_services,
+            require_enabled: true,
+        },
+        || async move {
+            let clear_res = runner_work
+                .run(
+                    "certutil.exe",
+                    &["-urlcache", "*", "delete"],
+                    Duration::from_secs(30),
+                )
+                .await;
+
+            match clear_res {
+                Ok(out) if out.success => {}
+                Ok(out) => {
+                    return Err(format!(
+                        "certutil -urlcache * delete failed (exit code {:?}): {}",
+                        out.exit_code,
+                        first_non_empty(&out.stderr, &out.stdout)
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "certutil -urlcache * delete could not be run: {err}"
+                    ));
+                }
+            }
+
+            // Best-effort LocalSystem CryptnetUrlCache cleanup (SID 22) used by
+            // cryptsvc for machine-wide AuthRoot retrieval.
+            let system_cache_cleared = runner_work
+                .run(
+                    "certutil.exe",
+                    &["-sid", "22", "-urlcache", "*", "delete"],
+                    Duration::from_secs(30),
+                )
+                .await
+                .is_ok_and(|out| out.success);
+
+            Ok(system_cache_cleared)
+        },
+    )
+    .await;
+
+    let ScopedStopOutput {
+        value: system_cache_cleared,
+        restart,
+    } = match outcome {
+        Ok(out) => out,
+        Err(ScopedStopError::RestartDisallowed) => {
+            return Err(
+                "Skipped: refreshing the CAPI2 certificate cache requires stopping and restarting Cryptographic Services (cryptsvc). Turn on 'Restart services automatically' in the settings, or run 'certutil -urlcache * delete' and restart cryptsvc manually."
+                    .to_string(),
+            );
+        }
+        Err(ScopedStopError::Disabled(_)) => {
             return Err(
                 "Cryptographic Services (cryptsvc) is disabled. Re-enable cryptsvc first before refreshing the CAPI2 certificate cache."
                     .to_string(),
             );
         }
-        Ok(None) => {
+        Err(ScopedStopError::NotInstalled(_)) => {
             return Err(
                 "Cryptographic Services (cryptsvc) is not installed on this system.".to_string(),
             );
         }
-        Ok(Some(_)) => {}
-        Err(err) => {
+        Err(ScopedStopError::ConfigQueryFailed { error, .. }) => {
             return Err(format!(
-                "Could not read Cryptographic Services (cryptsvc) configuration before repair: {err}"
+                "Could not read Cryptographic Services (cryptsvc) configuration before repair: {error}"
             ));
         }
-    }
-
-    let mut guard = StartAgain::new(runner.clone());
-    if let Err(err) = guard.stop(CRYPTSVC).await {
-        let restart_note = restart_after_error(guard).await;
-        return Err(format!(
-            "{err}, so the Cryptnet URL cache was not cleared. {restart_note}"
-        ));
-    }
-
-    let clear_res = runner
-        .run(
-            "certutil.exe",
-            &["-urlcache", "*", "delete"],
-            Duration::from_secs(30),
-        )
-        .await;
-
-    let clear_err = match clear_res {
-        Ok(out) if out.success => None,
-        Ok(out) => Some(format!(
-            "certutil -urlcache * delete failed (exit code {:?}): {}",
-            out.exit_code,
-            first_non_empty(&out.stderr, &out.stdout)
-        )),
-        Err(err) => Some(format!(
-            "certutil -urlcache * delete could not be run: {err}"
-        )),
+        Err(ScopedStopError::StopFailed { error, restart }) => {
+            return Err(format!(
+                "{error}, so the Cryptnet URL cache was not cleared. {}",
+                restart_note(&restart)
+            ));
+        }
+        Err(ScopedStopError::WorkFailed { error, restart }) => {
+            return Err(format!("{error}. {}", restart_note(&restart)));
+        }
     };
 
-    if let Some(err) = clear_err {
-        let restart_note = restart_after_error(guard).await;
-        return Err(format!("{err}. {restart_note}"));
-    }
-
-    // Best-effort LocalSystem CryptnetUrlCache cleanup (SID 22) used by
-    // cryptsvc for machine-wide AuthRoot retrieval.
-    let system_cache_cleared = runner
-        .run(
-            "certutil.exe",
-            &["-sid", "22", "-urlcache", "*", "delete"],
-            Duration::from_secs(30),
-        )
-        .await
-        .is_ok_and(|out| out.success);
-
-    // Start cryptsvc (and any stopped dependent services) back up and verify
-    // each one reaches SERVICE_RUNNING / SERVICE_START_PENDING via `sc query`.
-    match guard.start().await {
-        Ok(not_running) if not_running.is_empty() => {}
-        Ok(not_running) => {
-            let list = not_running
-                .into_iter()
-                .map(|(svc, state)| format!("{svc} (state {state:?})"))
-                .collect::<Vec<_>>()
-                .join(", ");
+    // Confirm cryptsvc (and any stopped dependent services) returned to a
+    // running state via `sc query`.
+    match restart {
+        RestartOutcome::AllRunning => {}
+        RestartOutcome::NotRunning(not_running) => {
             return Err(format!(
-                "Cleared the Cryptnet URL cache, but these services did not return to a running state: {list}. Restart Windows to start them."
+                "Cleared the Cryptnet URL cache, but these services did not return to a running state: {}. Restart Windows to start them.",
+                RestartOutcome::format_not_running(&not_running)
             ));
         }
-        Err(err) => {
+        RestartOutcome::VerifyFailed(err) => {
             return Err(format!(
                 "Cleared the Cryptnet URL cache, but could not verify that Cryptographic Services (cryptsvc) started again: {err}"
             ));
@@ -454,28 +477,6 @@ async fn fix_capi2_cache_with_temp_dir(
         Err(err) => Err(format!(
             "Cleared the Cryptnet URL cache and verified Cryptographic Services (cryptsvc) is running again, but certutil -generateSSTFromWU could not be run: {err}"
         )),
-    }
-}
-
-async fn restart_after_error(guard: StartAgain) -> String {
-    match guard.start().await {
-        Ok(not_running) if not_running.is_empty() => {
-            "Cryptographic Services (cryptsvc) and its dependent services were started again."
-                .to_string()
-        }
-        Ok(not_running) => {
-            let list = not_running
-                .into_iter()
-                .map(|(svc, state)| format!("{svc} (state {state:?})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "These services could not be started again: {list}. Restart Windows to start them."
-            )
-        }
-        Err(err) => format!(
-            "Could not confirm that stopped services started again ({err}). Restart Windows if certificate validation fails."
-        ),
     }
 }
 
