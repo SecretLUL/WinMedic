@@ -174,6 +174,39 @@ pub fn real_path_probe() -> PathProbe {
     })
 }
 
+/// Expand Windows `%VAR%` placeholders in `raw` using `resolver`.
+///
+/// Calls `resolver` with each variable name between `%` delimiters. When
+/// `keep_unmatched_percent` is `true`, a lone `%` with no closing partner
+/// keeps the remainder of the string verbatim (preserving already-expanded
+/// prefixes); otherwise an unmatched `%` returns `None`. Returning `None`
+/// from `resolver` always aborts and returns `None`.
+pub(crate) fn expand_percent_vars(
+    raw: &str,
+    keep_unmatched_percent: bool,
+    resolver: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('%') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('%') else {
+            if keep_unmatched_percent {
+                out.push('%');
+                out.push_str(after_open);
+                return Some(out);
+            }
+            return None;
+        };
+        let expanded = resolver(&after_open[..close])?;
+        out.push_str(&expanded);
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 /// Expand Windows `%VAR%` environment placeholders in `raw` using `env_lookup`.
 ///
 /// Returns `None` if `raw` is empty, contains an unmatched `%`, or references
@@ -185,13 +218,7 @@ pub fn expand_env_vars(raw: &str, env_lookup: &dyn Fn(&str) -> Option<String>) -
         return None;
     }
 
-    let mut out = String::with_capacity(trimmed.len());
-    let mut rest = trimmed;
-    while let Some(open) = rest.find('%') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let close = after_open.find('%')?;
-        let var_name = &after_open[..close];
+    let out = expand_percent_vars(trimmed, false, |var_name| {
         if var_name.is_empty() {
             return None;
         }
@@ -199,11 +226,8 @@ pub fn expand_env_vars(raw: &str, env_lookup: &dyn Fn(&str) -> Option<String>) -
         if expanded.trim().is_empty() {
             return None;
         }
-        let clean = expanded.trim_end_matches(['\\', '/']);
-        out.push_str(clean);
-        rest = &after_open[close + 1..];
-    }
-    out.push_str(rest);
+        Some(expanded.trim_end_matches(['\\', '/']).to_string())
+    })?;
 
     if out.contains('%') || out.trim().is_empty() {
         return None;
@@ -642,23 +666,22 @@ impl ShellFoldersModule {
                 spec.display_name
             )));
         };
+        let missing_default_err = |default_expanded: &Path| {
+            format!(
+                "Aborted: the default target folder '{}' for '{}' does not exist on disk. Create it first so restoring the registry value does not leave the folder broken.",
+                default_expanded.display(),
+                spec.display_name
+            )
+        };
         match &dead.eligibility {
             RestoreEligibility::CanRestoreDefault(default_expanded) => {
                 // Re-confirm the canonical default target still exists before writing.
                 if (self.path_probe)(default_expanded) != PathState::Exists {
-                    return Err(format!(
-                        "Aborted: the default target folder '{}' for '{}' does not exist on disk. Create it first so restoring the registry value does not leave the folder broken.",
-                        default_expanded.display(),
-                        spec.display_name
-                    ));
+                    return Err(missing_default_err(default_expanded));
                 }
             }
             RestoreEligibility::DefaultTargetMissing(default_expanded) => {
-                return Err(format!(
-                    "Aborted: the default target folder '{}' for '{}' does not exist on disk. Create it first so restoring the registry value does not leave the folder broken.",
-                    default_expanded.display(),
-                    spec.display_name
-                ));
+                return Err(missing_default_err(default_expanded));
             }
             RestoreEligibility::AlreadyAtDefault => {
                 return Err(format!(

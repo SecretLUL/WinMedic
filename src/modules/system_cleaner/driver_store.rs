@@ -22,7 +22,7 @@
 
 use crate::engine::issue::{Issue, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::modules::Repaired;
-use crate::utils::cmd::CommandRunner;
+use crate::utils::cmd::{CmdOutput, CommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::fs_stats::{
     dir_stats_recursive, format_bytes, open_no_follow, reached_without_link,
@@ -923,26 +923,41 @@ pub fn extract_all_oem_infs_raw(stdout: &str) -> HashSet<String> {
     found
 }
 
-async fn query_oem_drivers(
+fn first_error_line(out: &CmdOutput) -> &str {
+    let stream = if out.stderr.trim().is_empty() {
+        &out.stdout
+    } else {
+        &out.stderr
+    };
+    stream
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map_or("", str::trim)
+}
+
+async fn run_pnputil_enum_drivers(
     runner: &Arc<dyn CommandRunner>,
     dbg: &DebugTrace,
-) -> Result<Vec<OemDriverPackage>, String> {
+) -> Result<String, String> {
     let out = dbg
         .run(runner, "pnputil.exe", &["/enum-drivers"], PNPUTIL_TIMEOUT)
         .await?;
     if !out.success {
-        let detail = if out.stderr.trim().is_empty() {
-            out.stdout.trim()
-        } else {
-            out.stderr.trim()
-        };
         return Err(format!(
             "pnputil /enum-drivers failed (exit code {:?}): {}",
             out.exit_code,
-            detail.lines().next().unwrap_or("")
+            first_error_line(&out)
         ));
     }
-    parse_pnputil_enum_drivers(&out.stdout)
+    Ok(out.stdout)
+}
+
+async fn query_oem_drivers(
+    runner: &Arc<dyn CommandRunner>,
+    dbg: &DebugTrace,
+) -> Result<Vec<OemDriverPackage>, String> {
+    let stdout = run_pnputil_enum_drivers(runner, dbg).await?;
+    parse_pnputil_enum_drivers(&stdout)
         .ok_or_else(|| "pnputil /enum-drivers output could not be parsed".to_string())
 }
 
@@ -952,26 +967,12 @@ async fn query_remaining_oem_infs_raw(
     runner: &Arc<dyn CommandRunner>,
     dbg: &DebugTrace,
 ) -> Result<HashSet<String>, String> {
-    let out = dbg
-        .run(runner, "pnputil.exe", &["/enum-drivers"], PNPUTIL_TIMEOUT)
-        .await?;
-    if !out.success {
-        let detail = if out.stderr.trim().is_empty() {
-            out.stdout.trim()
-        } else {
-            out.stderr.trim()
-        };
-        return Err(format!(
-            "pnputil /enum-drivers failed (exit code {:?}): {}",
-            out.exit_code,
-            detail.lines().next().unwrap_or("")
-        ));
-    }
-    let raw_infs = extract_all_oem_infs_raw(&out.stdout);
+    let stdout = run_pnputil_enum_drivers(runner, dbg).await?;
+    let raw_infs = extract_all_oem_infs_raw(&stdout);
     if raw_infs.is_empty() {
         // Accept an empty set ONLY when stdout is a recognized empty-store
         // response; blank or garbled output fails verification honestly.
-        match parse_pnputil_enum_drivers(&out.stdout) {
+        match parse_pnputil_enum_drivers(&stdout) {
             Some(empty) if empty.is_empty() => Ok(raw_infs),
             _ => Err("pnputil /enum-drivers read-back output could not be verified".to_string()),
         }
@@ -988,15 +989,10 @@ async fn query_bound_drivers(
         .query_powershell(BOUND_DRIVERS_SCRIPT, BOUND_DRIVERS_TIMEOUT)
         .await?;
     if !out.success {
-        let detail = if out.stderr.trim().is_empty() {
-            out.stdout.trim()
-        } else {
-            out.stderr.trim()
-        };
         return Err(format!(
             "Win32_PnPSignedDriver query failed (exit code {:?}): {}",
             out.exit_code,
-            detail.lines().next().unwrap_or("")
+            first_error_line(&out)
         ));
     }
     let drivers = parse_bound_drivers(&out.stdout);
@@ -1006,6 +1002,36 @@ async fn query_bound_drivers(
         return Err("Win32_PnPSignedDriver returned no bound drivers".to_string());
     }
     Ok(drivers)
+}
+
+/// Identify superseded OEM packages and measure only those candidates on disk
+/// (or via an injected test seam) before sorting by size.
+async fn find_and_size_superseded_drivers(
+    packages: &[OemDriverPackage],
+    bound: &[BoundPnpDriver],
+    repo_dir: Option<PathBuf>,
+    measurer: Option<PackageSizeMeasurer>,
+) -> Vec<SupersededDriver> {
+    // Filter superseded packages first so we only measure superseded packages
+    // on disk rather than walking the entire DriverStore repository.
+    let candidates = find_superseded_drivers(packages, bound, &HashMap::new());
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let candidate_pkgs: Vec<OemDriverPackage> =
+        candidates.iter().map(|c| c.package.clone()).collect();
+    let sizes = if let Some(measure) = measurer {
+        measure(&candidate_pkgs)
+    } else if let Some(repo) = repo_dir {
+        tokio::task::spawn_blocking(move || measure_driver_packages_in_repo(&repo, &candidate_pkgs))
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    find_superseded_drivers(packages, bound, &sizes)
 }
 
 /// Scan the Driver Store for provably superseded OEM packages using `sys_root`
@@ -1068,26 +1094,7 @@ pub async fn scan_driver_store_with_seam(
         }
     };
 
-    // Filter superseded packages first so we only measure superseded packages
-    // on disk rather than walking the entire DriverStore repository.
-    let candidates = find_superseded_drivers(&packages, &bound, &HashMap::new());
-    if candidates.is_empty() {
-        return result;
-    }
-
-    let candidate_pkgs: Vec<OemDriverPackage> =
-        candidates.iter().map(|c| c.package.clone()).collect();
-    let sizes = if let Some(measure) = measurer {
-        measure(&candidate_pkgs)
-    } else if let Some(repo) = repo_dir {
-        tokio::task::spawn_blocking(move || measure_driver_packages_in_repo(&repo, &candidate_pkgs))
-            .await
-            .unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
-
-    let superseded = find_superseded_drivers(&packages, &bound, &sizes);
+    let superseded = find_and_size_superseded_drivers(&packages, &bound, repo_dir, measurer).await;
     result.issue = driver_store_finding(module_id, &superseded, min_bytes);
     result.superseded = superseded;
     result
@@ -1122,24 +1129,12 @@ pub async fn fix_driver_store_with_seam(
         .await
         .map_err(|err| format!("Cannot verify active PnP driver bindings before cleanup: {err}"))?;
 
-    let initial = find_superseded_drivers(&packages, &bound, &HashMap::new());
-    if initial.is_empty() {
+    let targets = find_and_size_superseded_drivers(&packages, &bound, repo_dir, measurer).await;
+    if targets.is_empty() {
         return Ok(Repaired::NothingToRemove(
             "No superseded third-party driver packages remain in the Driver Store.".to_string(),
         ));
     }
-
-    let candidate_pkgs: Vec<OemDriverPackage> = initial.iter().map(|c| c.package.clone()).collect();
-    let sizes = if let Some(measure) = measurer {
-        measure(&candidate_pkgs)
-    } else if let Some(repo) = repo_dir {
-        tokio::task::spawn_blocking(move || measure_driver_packages_in_repo(&repo, &candidate_pkgs))
-            .await
-            .unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
-    let targets = find_superseded_drivers(&packages, &bound, &sizes);
 
     let mut delete_errors: HashMap<String, String> = HashMap::new();
     for item in &targets {
@@ -1161,20 +1156,9 @@ pub async fn fix_driver_store_with_seam(
         {
             Ok(out) if out.success => {}
             Ok(out) => {
-                let reason = if out.stderr.trim().is_empty() {
-                    out.stdout
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                } else {
-                    out.stderr
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                };
                 delete_errors.insert(
                     inf.clone(),
-                    format!("exit code {:?}: {}", out.exit_code, reason.trim()),
+                    format!("exit code {:?}: {}", out.exit_code, first_error_line(&out)),
                 );
             }
             Err(err) => {
@@ -1247,7 +1231,7 @@ pub async fn fix_driver_store_with_seam(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    use crate::utils::cmd::MockCommandRunner;
     use crate::utils::test_tmp::TempDir;
 
     const PNPUTIL_EN_SAMPLE: &str = "\

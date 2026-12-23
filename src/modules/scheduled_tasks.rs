@@ -9,6 +9,7 @@
 //! task, which Task Scheduler reverses with a single `Enable-ScheduledTask`.
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPace, RiskScore, Severity};
+use crate::modules::shell_folders::expand_percent_vars;
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
 use crate::safety::audit::{AuditEntry, AuditLogger};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
@@ -410,42 +411,18 @@ impl ScheduledTasksModule {
     /// in the wrong profile and reported as pointing at a deleted program
     /// (#268).
     fn expand_env_vars(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let mut rest = raw;
-
-        while let Some(start) = rest.find('%') {
-            out.push_str(&rest[..start]);
-            let after = &rest[start + 1..];
-
-            match after.find('%') {
-                Some(end) => {
-                    let var_name = &after[..end];
-                    let machine_wide = MACHINE_WIDE_VARIABLES
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(var_name));
-                    match std::env::var(var_name) {
-                        Ok(value) if machine_wide => out.push_str(&value),
-                        _ => {
-                            // Another account's, unset, or an empty `%%`:
-                            // keep the text verbatim.
-                            out.push('%');
-                            out.push_str(var_name);
-                            out.push('%');
-                        }
-                    }
-                    rest = &after[end + 1..];
-                }
-                None => {
-                    // A lone `%` with no closing partner ends the expansion.
-                    out.push('%');
-                    out.push_str(after);
-                    return out;
-                }
-            }
-        }
-
-        out.push_str(rest);
-        out
+        expand_percent_vars(raw, true, |var_name| {
+            let machine_wide = MACHINE_WIDE_VARIABLES
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(var_name));
+            Some(match std::env::var(var_name) {
+                Ok(value) if machine_wide => value,
+                // Another account's, unset, or an empty `%%`:
+                // keep the text verbatim.
+                _ => format!("%{var_name}%"),
+            })
+        })
+        .unwrap_or_else(|| raw.to_string())
     }
 
     /// The program a task launches, if it can be resolved to an absolute path
@@ -663,40 +640,13 @@ impl ScheduledTasksModule {
         .unwrap_or_default()
     }
 
-    /// What an orphaned task's program looks like now, read again from Task
-    /// Scheduler: `Ok(None)` while the task still points at a missing file,
-    /// and otherwise why there is nothing to switch off any more.
-    ///
-    /// The repair acted on the scan's verdict. The window offers the last
-    /// scan from disk, hours or days old: a program reinstalled since still had its task switched off. The Run-key repair
-    /// and the tweaks look again; this one now does too.
-    async fn settled_since_the_scan(&self, task: &TaskRef) -> Result<Option<String>, String> {
-        let now = self.task_now(task).await?;
-        Ok(match now {
-            None => Some(format!(
-                "'{}{}' is no longer registered. Nothing was changed.",
-                task.path, task.name
-            )),
-            Some(now) if now.is_disabled() => Some(format!(
-                "'{}{}' is disabled already. Nothing was changed.",
-                task.path, task.name
-            )),
-            Some(now) if Self::missing_target(&now.execute, &*self.drive_type).is_none() => {
-                Some(format!(
-                    "The program of '{}{}' is there again ({}). The task was left on.",
-                    task.path,
-                    task.name,
-                    now.execute.trim()
-                ))
-            }
-            Some(_) => None,
-        })
-    }
-
-    /// Re-verify a failing task before disabling it.
-    async fn failing_settled_since_the_scan(
+    /// Re-read `task` from Task Scheduler and return `Some(reason)` when it
+    /// is gone, already disabled, or `still_settled` explains why there is
+    /// nothing left to disable.
+    async fn check_settled_since_scan(
         &self,
         task: &TaskRef,
+        still_settled: impl FnOnce(&ScheduledTask) -> Option<String>,
     ) -> Result<Option<String>, String> {
         let now = self.task_now(task).await?;
         Ok(match now {
@@ -708,12 +658,47 @@ impl ScheduledTasksModule {
                 "'{}{}' is disabled already. Nothing was changed.",
                 task.path, task.name
             )),
-            Some(now) if !now.last_run_failed() => Some(format!(
-                "'{}{}' no longer reports a failed last run. The task was left on.",
-                task.path, task.name
-            )),
-            Some(_) => None,
+            Some(now) => still_settled(&now),
         })
+    }
+
+    /// What an orphaned task's program looks like now, read again from Task
+    /// Scheduler: `Ok(None)` while the task still points at a missing file,
+    /// and otherwise why there is nothing to switch off any more.
+    ///
+    /// The repair acted on the scan's verdict. The window offers the last
+    /// scan from disk, hours or days old: a program reinstalled since still had its task switched off. The Run-key repair
+    /// and the tweaks look again; this one now does too.
+    async fn settled_since_the_scan(&self, task: &TaskRef) -> Result<Option<String>, String> {
+        self.check_settled_since_scan(task, |now| {
+            Self::missing_target(&now.execute, &*self.drive_type)
+                .is_none()
+                .then(|| {
+                    format!(
+                        "The program of '{}{}' is there again ({}). The task was left on.",
+                        task.path,
+                        task.name,
+                        now.execute.trim()
+                    )
+                })
+        })
+        .await
+    }
+
+    /// Re-verify a failing task before disabling it.
+    async fn failing_settled_since_the_scan(
+        &self,
+        task: &TaskRef,
+    ) -> Result<Option<String>, String> {
+        self.check_settled_since_scan(task, |now| {
+            (!now.last_run_failed()).then(|| {
+                format!(
+                    "'{}{}' no longer reports a failed last run. The task was left on.",
+                    task.path, task.name
+                )
+            })
+        })
+        .await
     }
 
     /// Look up a task by issue id, dynamically falling back to querying the system
@@ -862,89 +847,20 @@ impl ScheduledTasksModule {
             task.path, task.name
         ))
     }
-}
-
-#[async_trait::async_trait]
-impl DiagnosticModule for ScheduledTasksModule {
-    fn id(&self) -> &'static str {
-        "scheduled_tasks"
-    }
-
-    fn name(&self) -> &'static str {
-        "Scheduled Tasks"
-    }
-
-    fn description(&self) -> &'static str {
-        "Checks for scheduled tasks pointing at deleted programs, tasks whose last run failed, and Windows' own tasks an earlier WinMedic switched off"
-    }
-
-    fn icon(&self) -> &'static str {
-        "[TSK]"
-    }
-
-    fn not_checked(&self) -> Vec<String> {
-        self.not_checked.notes()
-    }
-
-    async fn scan(
+    /// Phase 1: tasks whose program no longer exists.
+    ///
+    /// Tasks that are already switched off are skipped here and in phase 2:
+    /// disabling is the only thing a repair here does, so re-reporting a
+    /// disabled task would re-raise findings the user already dealt with.
+    async fn scan_orphaned_tasks(
         &self,
-        progress_tx: Option<Sender<ModuleProgress>>,
-    ) -> Result<Vec<Issue>, String> {
-        let mut issues = Vec::new();
-        self.not_checked.clear();
-
-        send_progress(
-            &progress_tx,
-            self.id(),
-            15,
-            "Reading the registered scheduled tasks...",
-            Some("Task Scheduler: every task and its last result..."),
-        )
-        .await;
-
-        let inventory = self
-            .runner
-            .query_powershell(TASK_INVENTORY_SCRIPT, Duration::from_secs(45))
-            .await?;
-
-        if !inventory.success && inventory.stdout.trim().is_empty() {
-            let detail = inventory.stderr.trim();
-            let detail = if detail.is_empty() { NO_DETAIL } else { detail };
-            return Err(format!(
-                "The scheduled task inventory could not be read: {}",
-                detail
-            ));
-        }
-        if !inventory.success {
-            self.not_checked.push(PARTIAL_INVENTORY_NOT_CHECKED);
-        }
-
-        let tasks: Vec<ScheduledTask> = inventory
-            .stdout
-            .lines()
-            .filter_map(Self::parse_task_line)
-            .collect();
-
-        send_progress(
-            &progress_tx,
-            self.id(),
-            45,
-            "Checking task targets...",
-            Some(&format!("{} registered tasks read.", tasks.len())),
-        )
-        .await;
-
-        // 1. Tasks whose program no longer exists.
-        //
-        // Tasks that are already switched off are skipped in both checks below.
-        // Disabling is the only thing a repair here does, so re-reporting a
-        // disabled task means reporting a finding the user has already dealt
-        // with — and one no repair could ever clear, since neither the missing
-        // program nor the recorded `LastTaskResult` changes by switching a task
-        // off. That is what made these findings return on every single scan.
+        tasks: &[ScheduledTask],
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> (usize, usize) {
         let mut already_disabled = 0;
         let mut orphaned = 0;
-        for task in &tasks {
+        for task in tasks {
             if task.is_disabled() {
                 already_disabled += 1;
                 continue;
@@ -954,7 +870,7 @@ impl DiagnosticModule for ScheduledTasksModule {
             };
             if task.is_known_retired_windows_task(&missing) {
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     45,
                     "Checking task targets...",
@@ -1033,26 +949,20 @@ impl DiagnosticModule for ScheduledTasksModule {
                 .with_pace(RepairPace::Quick),
             );
         }
+        (already_disabled, orphaned)
+    }
 
-        send_progress(
-            &progress_tx,
-            self.id(),
-            75,
-            "Checking the last run results...",
-            Some(&format!("{} tasks with a missing target found.", orphaned)),
-        )
-        .await;
-
-        // 2. Tasks whose last run failed. Reported separately from the orphans:
-        //    a task that fails while its program is still installed may well be
-        //    something the user wants repaired rather than switched off.
+    /// Phase 2: tasks whose last run failed (separate from orphans).
+    async fn scan_failing_tasks(
+        &self,
+        tasks: &[ScheduledTask],
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> (usize, usize) {
         let mut failing = 0;
         let mut left_to_their_owner = 0;
-        for task in &tasks {
-            if task.is_disabled() {
-                continue;
-            }
-            if !task.last_run_failed() {
+        for task in tasks {
+            if task.is_disabled() || !task.last_run_failed() {
                 continue;
             }
             // Already reported above, with a more specific explanation.
@@ -1074,7 +984,7 @@ impl DiagnosticModule for ScheduledTasksModule {
             if let Some(owner) = owner {
                 left_to_their_owner += 1;
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     75,
                     "Checking the last run results...",
@@ -1152,16 +1062,19 @@ impl DiagnosticModule for ScheduledTasksModule {
             issue.is_selected = false;
             issues.push(issue);
         }
+        (failing, left_to_their_owner)
+    }
 
-        // 3. Windows' own tasks that WinMedic switched off. Up to 0.9.0 that
-        //    was the only repair for a task that failed, Windows' own
-        //    included, and the two checks above skip a disabled task: what
-        //    those versions switched off stayed off, and nothing said so
-        //    (#217). A task the audit log does not name is the user's or
-        //    another tool's doing and is left alone.
+    /// Phase 3: Windows' own tasks that an earlier WinMedic switched off (#217).
+    async fn scan_switched_off_windows_tasks(
+        &self,
+        tasks: &[ScheduledTask],
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> usize {
         let switched_off = self.switched_off().await;
         let mut to_switch_on = 0;
-        for task in &tasks {
+        for task in tasks {
             if !task.is_disabled() || task.owner() != TaskOwner::Windows {
                 continue;
             }
@@ -1175,7 +1088,7 @@ impl DiagnosticModule for ScheduledTasksModule {
             // says so.
             if let Some(missing) = Self::missing_target(&task.execute, &*self.drive_type) {
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     90,
                     "Checking what WinMedic switched off...",
@@ -1222,6 +1135,100 @@ impl DiagnosticModule for ScheduledTasksModule {
                 .with_pace(RepairPace::Quick),
             );
         }
+        to_switch_on
+    }
+}
+
+#[async_trait::async_trait]
+impl DiagnosticModule for ScheduledTasksModule {
+    fn id(&self) -> &'static str {
+        "scheduled_tasks"
+    }
+
+    fn name(&self) -> &'static str {
+        "Scheduled Tasks"
+    }
+
+    fn description(&self) -> &'static str {
+        "Checks for scheduled tasks pointing at deleted programs, tasks whose last run failed, and Windows' own tasks an earlier WinMedic switched off"
+    }
+
+    fn icon(&self) -> &'static str {
+        "[TSK]"
+    }
+
+    fn not_checked(&self) -> Vec<String> {
+        self.not_checked.notes()
+    }
+
+    async fn scan(
+        &self,
+        progress_tx: Option<Sender<ModuleProgress>>,
+    ) -> Result<Vec<Issue>, String> {
+        let mut issues = Vec::new();
+        self.not_checked.clear();
+
+        send_progress(
+            &progress_tx,
+            self.id(),
+            15,
+            "Reading the registered scheduled tasks...",
+            Some("Task Scheduler: every task and its last result..."),
+        )
+        .await;
+
+        let inventory = self
+            .runner
+            .query_powershell(TASK_INVENTORY_SCRIPT, Duration::from_secs(45))
+            .await?;
+
+        if !inventory.success && inventory.stdout.trim().is_empty() {
+            let detail = inventory.stderr.trim();
+            let detail = if detail.is_empty() { NO_DETAIL } else { detail };
+            return Err(format!(
+                "The scheduled task inventory could not be read: {}",
+                detail
+            ));
+        }
+        if !inventory.success {
+            self.not_checked.push(PARTIAL_INVENTORY_NOT_CHECKED);
+        }
+
+        let tasks: Vec<ScheduledTask> = inventory
+            .stdout
+            .lines()
+            .filter_map(Self::parse_task_line)
+            .collect();
+
+        send_progress(
+            &progress_tx,
+            self.id(),
+            45,
+            "Checking task targets...",
+            Some(&format!("{} registered tasks read.", tasks.len())),
+        )
+        .await;
+
+        let (already_disabled, orphaned) = self
+            .scan_orphaned_tasks(&tasks, &mut issues, &progress_tx)
+            .await;
+
+        send_progress(
+            &progress_tx,
+            self.id(),
+            75,
+            "Checking the last run results...",
+            Some(&format!("{} tasks with a missing target found.", orphaned)),
+        )
+        .await;
+
+        let (failing, left_to_their_owner) = self
+            .scan_failing_tasks(&tasks, &mut issues, &progress_tx)
+            .await;
+
+        let to_switch_on = self
+            .scan_switched_off_windows_tasks(&tasks, &mut issues, &progress_tx)
+            .await;
 
         send_progress(
             &progress_tx,

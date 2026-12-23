@@ -85,6 +85,48 @@ const NCSI_NOT_CHECKED: &str =
     "Windows internet connectivity probing (NCSI) was not checked: its setting could not be read.";
 const WINSOCK_NOT_CHECKED: &str = "The Winsock catalog was not checked: it could not be read.";
 
+/// Connectivity baseline captured early in [`NetworkModule::scan`] so
+/// adapter, DNS, NRPT, and proxy checks share one consistent view (#272).
+struct ConnectivityState {
+    resolver: Option<bool>,
+    probe_log: Vec<String>,
+    dns_healthy: bool,
+    ip_reachable: Option<bool>,
+    connected: bool,
+}
+
+impl ConnectivityState {
+    /// With nothing reachable at all, a remote proxy cannot be judged (#272).
+    fn is_offline(&self) -> bool {
+        self.resolver == Some(false) && self.ip_reachable == Some(false)
+    }
+}
+
+struct AdapterIssueSpec<'a> {
+    id: String,
+    title: String,
+    description_prefix: &'a str,
+    connected_consequence: &'a str,
+    offline_consequence: &'a str,
+    description_suffix: &'a str,
+    details: String,
+    recommended_fix: &'a str,
+    steps: Vec<String>,
+}
+
+struct DeadProxyIssueSpec<'a> {
+    id: &'a str,
+    title: String,
+    description: String,
+    details: String,
+    on_this_pc: bool,
+    backup_key: &'a str,
+    fix_with_backup: &'a str,
+    fix_without_backup: &'a str,
+    action_steps: Vec<String>,
+    benefit: RepairBenefit,
+}
+
 impl Default for NetworkModule {
     fn default() -> Self {
         Self::new()
@@ -233,10 +275,10 @@ impl NetworkModule {
         Ok(parse_nrpt_rules(&keys))
     }
 
-    /// Probe every DNS server listed by an NRPT rule; returns `Some(log)` only
-    /// when every server is unreachable (`ERROR_TIMEOUT`, `10054`
-    /// `WSAECONNRESET`, `10061` `WSAECONNREFUSED`, etc.).
-    async fn nrpt_servers_all_dead(&self, servers: &[String]) -> Option<Vec<String>> {
+    /// Probe every DNS server in `servers`; returns `Some(log)` only when
+    /// every server is unreachable (`ERROR_TIMEOUT`, `10054` `WSAECONNRESET`,
+    /// `10061` `WSAECONNREFUSED`, etc.).
+    async fn dns_servers_all_dead(&self, servers: &[String]) -> Option<Vec<String>> {
         if servers.is_empty() {
             return None;
         }
@@ -508,22 +550,7 @@ impl NetworkModule {
         interfaces: &[RegKeyValues],
     ) -> Option<(Vec<String>, Vec<String>)> {
         let servers = static_dns_servers(interfaces, &adapter.guid);
-        if servers.is_empty() {
-            return None;
-        }
-        let mut log = Vec::new();
-        for server in &servers {
-            match self
-                .runner
-                .run_powershell(&server_probe_script(server), Duration::from_secs(20))
-                .await
-            {
-                Ok(out) if server_timed_out(&out) => {
-                    log.push(format!("{server}: {}", dns_probe_failure(&out)))
-                }
-                _ => return None,
-            }
-        }
+        let log = self.dns_servers_all_dead(&servers).await?;
         Some((servers, log))
     }
 
@@ -808,40 +835,76 @@ impl NetworkModule {
         let (state, log) = self.resolver_state().await;
         (state == Some(true), log)
     }
-}
 
-#[async_trait::async_trait]
-impl DiagnosticModule for NetworkModule {
-    fn id(&self) -> &'static str {
-        "network"
+    fn build_adapter_issue(&self, connected: bool, spec: AdapterIssueSpec<'_>) -> Issue {
+        let (severity, consequence) = if connected {
+            (Severity::Info, spec.connected_consequence)
+        } else {
+            (Severity::Warning, spec.offline_consequence)
+        };
+        let mut issue = Issue::new(
+            spec.id,
+            self.id(),
+            spec.title,
+            "Network & DNS",
+            severity,
+            RiskScore::Low,
+            format!(
+                "{}{consequence}{}",
+                spec.description_prefix, spec.description_suffix
+            ),
+            spec.details,
+            spec.recommended_fix,
+            spec.steps,
+        )
+        .with_benefit(RepairBenefit::Internet);
+        issue.is_selected = severity == Severity::Warning;
+        issue
     }
 
-    fn name(&self) -> &'static str {
-        "Network & DNS Connectivity"
+    fn build_dead_proxy_issue(&self, spec: DeadProxyIssueSpec<'_>) -> Issue {
+        // A remote proxy may belong to a corporate or school network that is
+        // only reachable on VPN: keep it unticked (`Medium` risk) so Easy mode
+        // does not wipe it automatically off-VPN (#373).
+        let risk = if spec.on_this_pc {
+            RiskScore::Low
+        } else {
+            RiskScore::Medium
+        };
+        let recommended_fix = if self.auto_backup_registry {
+            spec.fix_with_backup
+        } else {
+            spec.fix_without_backup
+        };
+        let mut steps = Vec::new();
+        if self.auto_backup_registry {
+            steps.push(format!("Back up {}", spec.backup_key));
+        }
+        steps.extend(spec.action_steps);
+        let mut issue = Issue::new(
+            spec.id,
+            self.id(),
+            spec.title,
+            "Network & DNS",
+            Severity::Warning,
+            risk,
+            spec.description,
+            spec.details,
+            recommended_fix,
+            steps,
+        )
+        .with_benefit(spec.benefit);
+        issue.is_selected = spec.on_this_pc;
+        issue
     }
 
-    fn description(&self) -> &'static str {
-        "Checks DHCP addresses, DNS resolution, NRPT rules, NCSI probing, the Winsock catalog, the TCP/IP stack and broken proxy/PAC configurations"
-    }
-
-    fn icon(&self) -> &'static str {
-        "[NET]"
-    }
-
-    fn not_checked(&self) -> Vec<String> {
-        self.not_checked.notes()
-    }
-
-    async fn scan(
+    /// Phase 1: enumerate physical adapters once for both DHCP and disabled checks.
+    async fn scan_physical_adapters(
         &self,
-        progress_tx: Option<Sender<ModuleProgress>>,
-    ) -> Result<Vec<Issue>, String> {
-        let mut issues = Vec::new();
-        self.not_checked.clear();
-
-        // 1. Adapters that got no address from DHCP
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> Vec<PhysicalAdapter> {
         send_progress(
-            &progress_tx,
+            progress_tx,
             self.id(),
             10,
             "Checking the network adapters' addresses...",
@@ -849,14 +912,12 @@ impl DiagnosticModule for NetworkModule {
         )
         .await;
 
-        // One query for the addresses judged here and for the switched-off
-        // adapters judged below.
-        let physical = match self.physical_adapters().await {
+        match self.physical_adapters().await {
             Ok(physical) => physical,
             Err(err) => {
                 self.not_checked.push(ADAPTERS_NOT_CHECKED);
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     15,
                     "The network adapters could not be read",
@@ -865,13 +926,18 @@ impl DiagnosticModule for NetworkModule {
                 .await;
                 Vec::new()
             }
-        };
+        }
+    }
 
-        // 2. DNS Resolution Check. Before the adapters are judged: what the
-        // resolver and the ping say is also what tells whether this PC is
-        // connected at all.
+    /// Phase 2: test DNS name resolution and, when it fails, direct IP
+    /// reachability to decide whether the PC is connected at all (#272).
+    async fn probe_connectivity(
+        &self,
+        physical: &[PhysicalAdapter],
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> ConnectivityState {
         send_progress(
-            &progress_tx,
+            progress_tx,
             self.id(),
             12,
             "Testing DNS name resolution...",
@@ -899,87 +965,86 @@ impl DiagnosticModule for NetworkModule {
         let connected = dns_healthy
             || ip_reachable == Some(true)
             || physical.iter().any(PhysicalAdapter::has_usable_address);
-        for adapter in physical.iter().filter(|a| a.dhcp_failed()) {
-            let (severity, consequence) = if connected {
-                (
-                    Severity::Info,
-                    "Another adapter is connected, so this may be a cable to a device that hands out no addresses.",
-                )
-            } else {
-                (
-                    Severity::Warning,
-                    "No other adapter has an address either, so this PC is cut off from the network.",
-                )
-            };
-            let mut issue = Issue::new(
-                no_dhcp_issue_id(adapter),
-                self.id(),
-                format!("'{}' received no address from the router", adapter.name),
-                "Network & DNS",
-                severity,
-                RiskScore::Low,
-                format!(
-                    "The adapter asked for an address (DHCP) and nobody answered, so Windows gave it a stand-in address from 169.254.x.x that reaches nothing. {consequence} Usual causes: the router is off or hung, a loose cable, or a Wi-Fi connection that has not finished."
-                ),
-                format!(
-                    "Adapter: {}\nInterfaceGuid: {}\nDHCP: enabled\nIPv4: {}",
-                    adapter.name,
-                    adapter.guid,
-                    adapter.addresses.join(", ")
-                ),
-                "Ask the DHCP server for an address again (ipconfig /renew)",
-                vec![
-                    format!("Run ipconfig /renew \"{}\"", adapter.name),
-                    "Check that the adapter now holds a real address".to_string(),
-                ],
-            )
-            .with_benefit(RepairBenefit::Internet);
-            issue.is_selected = severity == Severity::Warning;
-            issues.push(issue);
+
+        ConnectivityState {
+            resolver,
+            probe_log,
+            dns_healthy,
+            ip_reachable,
+            connected,
         }
-        let mut adapter_explains_offline =
-            !connected && physical.iter().any(PhysicalAdapter::dhcp_failed);
+    }
+
+    /// Phase 3: flag physical adapters with DHCP failure (APIPA) or switched
+    /// off in Windows. Returns `adapter_explains_offline`.
+    fn scan_adapter_findings(
+        &self,
+        physical: &[PhysicalAdapter],
+        connected: bool,
+        issues: &mut Vec<Issue>,
+    ) -> bool {
+        for adapter in physical.iter().filter(|a| a.dhcp_failed()) {
+            issues.push(self.build_adapter_issue(
+                connected,
+                AdapterIssueSpec {
+                    id: no_dhcp_issue_id(adapter),
+                    title: format!("'{}' received no address from the router", adapter.name),
+                    description_prefix: "The adapter asked for an address (DHCP) and nobody answered, so Windows gave it a stand-in address from 169.254.x.x that reaches nothing. ",
+                    connected_consequence: "Another adapter is connected, so this may be a cable to a device that hands out no addresses.",
+                    offline_consequence: "No other adapter has an address either, so this PC is cut off from the network.",
+                    description_suffix: " Usual causes: the router is off or hung, a loose cable, or a Wi-Fi connection that has not finished.",
+                    details: format!(
+                        "Adapter: {}\nInterfaceGuid: {}\nDHCP: enabled\nIPv4: {}",
+                        adapter.name,
+                        adapter.guid,
+                        adapter.addresses.join(", ")
+                    ),
+                    recommended_fix: "Ask the DHCP server for an address again (ipconfig /renew)",
+                    steps: vec![
+                        format!("Run ipconfig /renew \"{}\"", adapter.name),
+                        "Check that the adapter now holds a real address".to_string(),
+                    ],
+                },
+            ));
+        }
 
         // Physical adapters switched off in Windows.
         for adapter in physical.iter().filter(|a| a.switched_off()) {
-            let (severity, consequence) = if connected {
-                (
-                    Severity::Info,
-                    "This PC is connected without it, so it may have been switched off on purpose.",
-                )
-            } else {
-                (
-                    Severity::Warning,
-                    "No other adapter is connected, so this PC has no network.",
-                )
-            };
-            let mut issue = Issue::new(
-                adapter_off_issue_id(adapter),
-                self.id(),
-                format!("Network adapter '{}' is switched off", adapter.name),
-                "Network & DNS",
-                severity,
-                RiskScore::Low,
-                format!(
-                    "The adapter is disabled in Windows, so it does not connect at all. {consequence}"
-                ),
-                format!(
-                    "Adapter: {}\nStatus: {}\nAdminStatus: {}\nInterfaceGuid: {}",
-                    adapter.name, adapter.status, adapter.admin_status, adapter.guid
-                ),
-                "Switch the adapter on (Enable-NetAdapter)",
-                vec![
-                    format!("Enable-NetAdapter \"{}\"", adapter.name),
-                    "Check that the adapter is switched on".to_string(),
-                ],
-            )
-            .with_benefit(RepairBenefit::Internet);
-            issue.is_selected = severity == Severity::Warning;
-            issues.push(issue);
+            issues.push(self.build_adapter_issue(
+                connected,
+                AdapterIssueSpec {
+                    id: adapter_off_issue_id(adapter),
+                    title: format!("Network adapter '{}' is switched off", adapter.name),
+                    description_prefix: "The adapter is disabled in Windows, so it does not connect at all. ",
+                    connected_consequence: "This PC is connected without it, so it may have been switched off on purpose.",
+                    offline_consequence: "No other adapter is connected, so this PC has no network.",
+                    description_suffix: "",
+                    details: format!(
+                        "Adapter: {}\nStatus: {}\nAdminStatus: {}\nInterfaceGuid: {}",
+                        adapter.name, adapter.status, adapter.admin_status, adapter.guid
+                    ),
+                    recommended_fix: "Switch the adapter on (Enable-NetAdapter)",
+                    steps: vec![
+                        format!("Enable-NetAdapter \"{}\"", adapter.name),
+                        "Check that the adapter is switched on".to_string(),
+                    ],
+                },
+            ));
         }
-        // Switching it on is the repair; a Winsock reset is not.
-        adapter_explains_offline |= !connected && physical.iter().any(|a| a.switched_off());
 
+        // Switching an adapter on or renewing DHCP is the repair; a Winsock
+        // reset or generic offline warning is not.
+        !connected && physical.iter().any(|a| a.dhcp_failed() || a.switched_off())
+    }
+
+    /// Phase 4: dead manually-configured DNS servers on connected adapters.
+    async fn scan_static_dns(
+        &self,
+        physical: &[PhysicalAdapter],
+        conn: &ConnectivityState,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> bool {
         // DNS servers typed in on a connected adapter, left behind by a VPN
         // or an ad blocker that is gone. Judged only while names do not
         // resolve: asked directly, a server does not answer either where a
@@ -989,108 +1054,120 @@ impl DiagnosticModule for NetworkModule {
         // is off answers nothing either, and only when none of them answers.
         let mut dead_static_dns = false;
         let up: Vec<&PhysicalAdapter> = physical.iter().filter(|a| a.is_up()).collect();
-        if resolver == Some(false) && !up.is_empty() {
-            match self.tcpip_interfaces().await {
-                Ok(interfaces) => {
-                    for adapter in up {
-                        let Some((servers, log)) = self.dead_static_dns(adapter, &interfaces).await
-                        else {
-                            continue;
-                        };
-                        if ip_reachable != Some(true) {
-                            send_progress(
-                                &progress_tx,
-                                self.id(),
-                                18,
-                                "DNS servers not judged",
-                                Some(&format!(
-                                    "No DNS server set on '{}' answers, but neither does 1.1.1.1.",
-                                    adapter.name
-                                )),
-                            )
-                            .await;
-                            continue;
-                        }
-                        dead_static_dns = true;
-                        if !adapter.dhcp {
-                            let mut issue = Issue::new(
-                                dead_dns_issue_id(adapter),
-                                self.id(),
-                                format!("'{}' uses static DNS servers that do not answer", adapter.name),
-                                "Network & DNS",
-                                Severity::Warning,
-                                RiskScore::Medium,
-                                "The DNS servers set on this adapter do not answer, and DHCP is disabled (static IP configuration). Switching to automatic DNS without DHCP would leave this adapter with no DNS servers at all. Verify your static IP/DNS configuration or update the DNS servers manually in Windows Settings.",
-                                format!(
-                                    "{TCPIP_INTERFACES_KEY}\\{}\nEnableDHCP: 0\nNameServer: {}\n{}\nping 1.1.1.1 succeeded",
-                                    adapter.guid,
-                                    servers.join(","),
-                                    log.join("\n")
-                                ),
-                                "Update the adapter's static DNS servers manually in Windows Network Settings",
-                                vec![format!(
-                                    "Check or replace the static DNS servers ({}) on '{}' in Settings > Network & internet",
-                                    servers.join(", "),
-                                    adapter.name
-                                )],
-                            )
-                            .with_advice_only()
-                            .with_benefit(RepairBenefit::Internet);
-                            issue.is_selected = false;
-                            issues.push(issue);
-                            continue;
-                        }
-                        let recommended_fix = if self.auto_backup_registry {
-                            "Switch the adapter back to automatic DNS (after a registry backup)"
-                        } else {
-                            "Switch the adapter back to automatic DNS"
-                        };
-                        let mut steps = Vec::new();
-                        if self.auto_backup_registry {
-                            steps.push("Back up the adapter's TCP/IP settings".to_string());
-                        }
-                        steps.push(format!(
-                            "Set-DnsClientServerAddress -InterfaceAlias \"{}\" -ResetServerAddresses",
-                            adapter.name
-                        ));
-                        steps.push("Check that names resolve again".to_string());
-                        issues.push(
-                            Issue::new(
-                                dead_dns_issue_id(adapter),
-                                self.id(),
-                                format!("'{}' uses DNS servers that do not answer", adapter.name),
-                                "Network & DNS",
-                                Severity::Warning,
-                                RiskScore::Low,
-                                "The DNS servers of this adapter were set by hand or by a program, often a VPN or an ad blocker that has since been removed, and none of them answers. Websites then do not open although the connection works. Automatic DNS uses the router's servers again.",
-                                format!(
-                                    "{TCPIP_INTERFACES_KEY}\\{}\nNameServer: {}\n{}\nping 1.1.1.1 succeeded",
-                                    adapter.guid,
-                                    servers.join(","),
-                                    log.join("\n")
-                                ),
-                                recommended_fix,
-                                steps,
-                            )
-                            .with_benefit(RepairBenefit::Internet),
-                        );
+        if conn.resolver != Some(false) || up.is_empty() {
+            return false;
+        }
+        match self.tcpip_interfaces().await {
+            Ok(interfaces) => {
+                for adapter in up {
+                    let Some((servers, log)) = self.dead_static_dns(adapter, &interfaces).await
+                    else {
+                        continue;
+                    };
+                    if conn.ip_reachable != Some(true) {
+                        send_progress(
+                            progress_tx,
+                            self.id(),
+                            18,
+                            "DNS servers not judged",
+                            Some(&format!(
+                                "No DNS server set on '{}' answers, but neither does 1.1.1.1.",
+                                adapter.name
+                            )),
+                        )
+                        .await;
+                        continue;
                     }
-                }
-                Err(err) => {
-                    self.not_checked.push(DNS_SERVERS_NOT_CHECKED);
-                    send_progress(
-                        &progress_tx,
-                        self.id(),
-                        18,
-                        "The DNS server settings could not be read",
-                        Some(&err),
-                    )
-                    .await;
+                    dead_static_dns = true;
+                    if !adapter.dhcp {
+                        let mut issue = Issue::new(
+                            dead_dns_issue_id(adapter),
+                            self.id(),
+                            format!(
+                                "'{}' uses static DNS servers that do not answer",
+                                adapter.name
+                            ),
+                            "Network & DNS",
+                            Severity::Warning,
+                            RiskScore::Medium,
+                            "The DNS servers set on this adapter do not answer, and DHCP is disabled (static IP configuration). Switching to automatic DNS without DHCP would leave this adapter with no DNS servers at all. Verify your static IP/DNS configuration or update the DNS servers manually in Windows Settings.",
+                            format!(
+                                "{TCPIP_INTERFACES_KEY}\\{}\nEnableDHCP: 0\nNameServer: {}\n{}\nping 1.1.1.1 succeeded",
+                                adapter.guid,
+                                servers.join(","),
+                                log.join("\n")
+                            ),
+                            "Update the adapter's static DNS servers manually in Windows Network Settings",
+                            vec![format!(
+                                "Check or replace the static DNS servers ({}) on '{}' in Settings > Network & internet",
+                                servers.join(", "),
+                                adapter.name
+                            )],
+                        )
+                        .with_advice_only()
+                        .with_benefit(RepairBenefit::Internet);
+                        issue.is_selected = false;
+                        issues.push(issue);
+                        continue;
+                    }
+                    let recommended_fix = if self.auto_backup_registry {
+                        "Switch the adapter back to automatic DNS (after a registry backup)"
+                    } else {
+                        "Switch the adapter back to automatic DNS"
+                    };
+                    let mut steps = Vec::new();
+                    if self.auto_backup_registry {
+                        steps.push("Back up the adapter's TCP/IP settings".to_string());
+                    }
+                    steps.push(format!(
+                        "Set-DnsClientServerAddress -InterfaceAlias \"{}\" -ResetServerAddresses",
+                        adapter.name
+                    ));
+                    steps.push("Check that names resolve again".to_string());
+                    issues.push(
+                        Issue::new(
+                            dead_dns_issue_id(adapter),
+                            self.id(),
+                            format!("'{}' uses DNS servers that do not answer", adapter.name),
+                            "Network & DNS",
+                            Severity::Warning,
+                            RiskScore::Low,
+                            "The DNS servers of this adapter were set by hand or by a program, often a VPN or an ad blocker that has since been removed, and none of them answers. Websites then do not open although the connection works. Automatic DNS uses the router's servers again.",
+                            format!(
+                                "{TCPIP_INTERFACES_KEY}\\{}\nNameServer: {}\n{}\nping 1.1.1.1 succeeded",
+                                adapter.guid,
+                                servers.join(","),
+                                log.join("\n")
+                            ),
+                            recommended_fix,
+                            steps,
+                        )
+                        .with_benefit(RepairBenefit::Internet),
+                    );
                 }
             }
+            Err(err) => {
+                self.not_checked.push(DNS_SERVERS_NOT_CHECKED);
+                send_progress(
+                    progress_tx,
+                    self.id(),
+                    18,
+                    "The DNS server settings could not be read",
+                    Some(&err),
+                )
+                .await;
+            }
         }
+        dead_static_dns
+    }
 
-        // NRPT (Name Resolution Policy Table) rules under Dnscache.
+    /// Phase 5: catch-all NRPT (Name Resolution Policy Table) rules under Dnscache.
+    async fn scan_nrpt_rules(
+        &self,
+        conn: &ConnectivityState,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) -> bool {
         // Orphaned VPN killswitch rules leave a catch-all `.` rule whose
         // GenericDNSServers are empty, unspecified (0.0.0.0 / ::), dead
         // loopback, or unreachable tunnel IPs.
@@ -1111,7 +1188,7 @@ impl DiagnosticModule for NetworkModule {
         //   setup is never silently removed.
         let mut dead_nrpt = false;
         send_progress(
-            &progress_tx,
+            progress_tx,
             self.id(),
             30,
             "Checking DNS policy rules (NRPT)...",
@@ -1135,17 +1212,18 @@ impl DiagnosticModule for NetworkModule {
                                     "GenericDNSServers ('{raw}') contains no routable DNS server address."
                                 ),
                             };
-                            let active = resolver == Some(false) && ip_reachable == Some(true);
+                            let active =
+                                conn.resolver == Some(false) && conn.ip_reachable == Some(true);
                             (detail, Vec::new(), active)
                         }
                         NrptServersKind::Loopback(servers) => {
-                            if resolver != Some(false) {
+                            if conn.resolver != Some(false) {
                                 continue;
                             }
-                            let Some(log) = self.nrpt_servers_all_dead(servers).await else {
+                            let Some(log) = self.dns_servers_all_dead(servers).await else {
                                 continue;
                             };
-                            let active = ip_reachable == Some(true);
+                            let active = conn.ip_reachable == Some(true);
                             (
                                 format!(
                                     "All loopback DNS servers on this rule did not answer ({}).",
@@ -1156,10 +1234,10 @@ impl DiagnosticModule for NetworkModule {
                             )
                         }
                         NrptServersKind::Remote(servers) => {
-                            if resolver != Some(false) || ip_reachable != Some(true) {
+                            if conn.resolver != Some(false) || conn.ip_reachable != Some(true) {
                                 continue;
                             }
-                            let Some(log) = self.nrpt_servers_all_dead(servers).await else {
+                            let Some(log) = self.dns_servers_all_dead(servers).await else {
                                 continue;
                             };
                             (
@@ -1203,7 +1281,7 @@ impl DiagnosticModule for NetworkModule {
                     }
                     details.push(reason.clone());
                     details.extend(probe_lines);
-                    if ip_reachable == Some(true) {
+                    if conn.ip_reachable == Some(true) {
                         details.push("ping 1.1.1.1 succeeded".to_string());
                     }
 
@@ -1250,7 +1328,7 @@ impl DiagnosticModule for NetworkModule {
             Err(err) => {
                 self.not_checked.push(NRPT_NOT_CHECKED);
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     35,
                     "DNS policy rules (NRPT) could not be read",
@@ -1259,21 +1337,34 @@ impl DiagnosticModule for NetworkModule {
                 .await;
             }
         }
+        dead_nrpt
+    }
 
-        if resolver.is_none() {
+    /// Phase 6: record the DNS resolver / offline verdict when no more specific
+    /// adapter, static-DNS, or NRPT fault already explains it.
+    async fn record_resolver_verdict(
+        &self,
+        conn: &ConnectivityState,
+        dead_static_dns: bool,
+        dead_nrpt: bool,
+        adapter_explains_offline: bool,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
+        if conn.resolver.is_none() {
             // Nobody asked the resolver, so there is no verdict on it.
             self.not_checked.push(RESOLVER_NOT_CHECKED);
             send_progress(
-                &progress_tx,
+                progress_tx,
                 self.id(),
                 45,
                 "DNS name resolution not checked",
-                Some(&probe_log.join("; ")),
+                Some(&conn.probe_log.join("; ")),
             )
             .await;
-        } else if !dns_healthy {
-            let ip_reachable = ip_reachable == Some(true);
-            let evidence = probe_log.join("\n");
+        } else if !conn.dns_healthy {
+            let ip_reachable = conn.ip_reachable == Some(true);
+            let evidence = conn.probe_log.join("\n");
 
             if ip_reachable && (dead_static_dns || dead_nrpt) {
                 // Flushing the cache cannot bring a dead server back or remove
@@ -1329,7 +1420,7 @@ impl DiagnosticModule for NetworkModule {
             }
         } else {
             send_progress(
-                &progress_tx,
+                progress_tx,
                 self.id(),
                 45,
                 "DNS resolution successful",
@@ -1337,12 +1428,17 @@ impl DiagnosticModule for NetworkModule {
             )
             .await;
         }
+    }
 
-        // 3. The proxy and automatic setup script (PAC / AutoConfigURL) set for
-        // this user. A company or school proxy that answers is how that network
-        // works, so only a dead one is a finding.
+    /// Phase 7: user proxy (`ProxyEnable`/`ProxyServer`) and PAC (`AutoConfigURL`).
+    async fn scan_user_proxy_and_pac(
+        &self,
+        offline: bool,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
         send_progress(
-            &progress_tx,
+            progress_tx,
             self.id(),
             65,
             "Checking the proxy settings...",
@@ -1350,21 +1446,14 @@ impl DiagnosticModule for NetworkModule {
         )
         .await;
 
-        // With nothing reachable at all, a proxy that does not answer says
-        // nothing about the proxy: a router that is off answers nowhere. The
-        // finding was raised then, ticked, and Repair switched off the proxy
-        // a school or company network needs (#272). One on this PC itself is
-        // judged all the same.
-        let offline = resolver == Some(false) && ip_reachable == Some(false);
-        let not_judged = |server: &str| offline && !proxy_is_on_this_pc(server);
-
         match self.configured_internet_settings().await {
             Ok(settings) => {
                 match settings.proxy_server {
                     Some(server) => {
-                        if not_judged(&server) {
+                        let on_this_pc = proxy_is_on_this_pc(&server);
+                        if offline && !on_this_pc {
                             send_progress(
-                                &progress_tx,
+                                progress_tx,
                                 self.id(),
                                 70,
                                 "Proxy not judged",
@@ -1374,54 +1463,33 @@ impl DiagnosticModule for NetworkModule {
                             )
                             .await;
                         } else if let Err(log) = self.proxy_answers(&server).await {
-                            // A remote proxy may belong to a corporate or school
-                            // network that is only reachable on VPN: keep it
-                            // unticked (`Medium` risk) so Easy mode does not wipe
-                            // it automatically off-VPN (#373).
-                            let on_this_pc = proxy_is_on_this_pc(&server);
-                            let risk = if on_this_pc {
-                                RiskScore::Low
-                            } else {
-                                RiskScore::Medium
-                            };
-                            let recommended_fix = if self.auto_backup_registry {
-                                "Switch the proxy off (the address is kept, after a registry backup)"
-                            } else {
-                                "Switch the proxy off (the address is kept)"
-                            };
-                            let mut steps = Vec::new();
-                            if self.auto_backup_registry {
-                                steps.push(format!("Back up {INTERNET_SETTINGS_KEY}"));
-                            }
-                            steps.push(format!(
-                                "Set ProxyEnable to 0 under {INTERNET_SETTINGS_KEY}"
-                            ));
-                            steps.push("Check that the proxy is switched off".to_string());
-                            let mut issue = Issue::new(
-                                "net_proxy_active",
-                                self.id(),
-                                format!("The proxy set for this user does not answer: {server}"),
-                                "Network & DNS",
-                                Severity::Warning,
-                                risk,
-                                format!(
+                            issues.push(self.build_dead_proxy_issue(DeadProxyIssueSpec {
+                                id: "net_proxy_active",
+                                title: format!(
+                                    "The proxy set for this user does not answer: {server}"
+                                ),
+                                description: format!(
                                     "Browsers and most programs connect through the proxy {server}, and nothing answers there, so their connections fail. VPN clients and debugging tools leave such a setting behind. If this PC is managed by a company or school, ask its IT first."
                                 ),
-                                format!(
+                                details: format!(
                                     "{INTERNET_SETTINGS_KEY}\nProxyEnable: 1\nProxyServer: {server}\n{}",
                                     log.join("\n")
                                 ),
-                                recommended_fix,
-                                steps,
-                            )
-                            .with_benefit(RepairBenefit::Internet);
-                            issue.is_selected = on_this_pc;
-                            issues.push(issue);
+                                on_this_pc,
+                                backup_key: INTERNET_SETTINGS_KEY,
+                                fix_with_backup: "Switch the proxy off (the address is kept, after a registry backup)",
+                                fix_without_backup: "Switch the proxy off (the address is kept)",
+                                action_steps: vec![
+                                    format!("Set ProxyEnable to 0 under {INTERNET_SETTINGS_KEY}"),
+                                    "Check that the proxy is switched off".to_string(),
+                                ],
+                                benefit: RepairBenefit::Internet,
+                            }));
                         }
                     }
                     None if settings.auto_config_url.is_none() => {
                         send_progress(
-                            &progress_tx,
+                            progress_tx,
                             self.id(),
                             70,
                             "No proxy set",
@@ -1435,9 +1503,10 @@ impl DiagnosticModule for NetworkModule {
                 if let Some(url) = settings.auto_config_url
                     && let Some(endpoint) = pac_url_endpoint(&url)
                 {
-                    if offline && !pac_url_is_on_this_pc(&url) {
+                    let on_this_pc = pac_url_is_on_this_pc(&url);
+                    if offline && !on_this_pc {
                         send_progress(
-                            &progress_tx,
+                            progress_tx,
                             self.id(),
                             72,
                             "PAC proxy not judged",
@@ -1447,51 +1516,34 @@ impl DiagnosticModule for NetworkModule {
                         )
                         .await;
                     } else if let Err(why) = self.probe_endpoint(&endpoint).await {
-                        let on_this_pc = pac_url_is_on_this_pc(&url);
-                        let risk = if on_this_pc {
-                            RiskScore::Low
-                        } else {
-                            RiskScore::Medium
-                        };
-                        let recommended_fix = if self.auto_backup_registry {
-                            "Remove the unreachable AutoConfigURL (PAC) setting (after a registry backup)"
-                        } else {
-                            "Remove the unreachable AutoConfigURL (PAC) setting"
-                        };
-                        let mut steps = Vec::new();
-                        if self.auto_backup_registry {
-                            steps.push(format!("Back up {INTERNET_SETTINGS_KEY}"));
-                        }
-                        steps.push(format!(
-                            "Delete AutoConfigURL under {INTERNET_SETTINGS_KEY}"
-                        ));
-                        steps.push("Check that AutoConfigURL is removed".to_string());
-                        let mut issue = Issue::new(
-                            "net_autoconfig_url",
-                            self.id(),
-                            format!("The automatic proxy script (PAC) does not answer: {url}"),
-                            "Network & DNS",
-                            Severity::Warning,
-                            risk,
-                            format!(
+                        issues.push(self.build_dead_proxy_issue(DeadProxyIssueSpec {
+                            id: "net_autoconfig_url",
+                            title: format!(
+                                "The automatic proxy script (PAC) does not answer: {url}"
+                            ),
+                            description: format!(
                                 "Windows and browsers try to fetch proxy rules from {url}, and nothing answers at {endpoint}, causing slow or failing connections. VPN clients, proxy tools, and former corporate networks often leave AutoConfigURL behind. If this PC is managed by a company or school, ask its IT first."
                             ),
-                            format!(
+                            details: format!(
                                 "{INTERNET_SETTINGS_KEY}\nAutoConfigURL: {url}\n{endpoint}: {why}"
                             ),
-                            recommended_fix,
-                            steps,
-                        )
-                        .with_benefit(RepairBenefit::Internet);
-                        issue.is_selected = on_this_pc;
-                        issues.push(issue);
+                            on_this_pc,
+                            backup_key: INTERNET_SETTINGS_KEY,
+                            fix_with_backup: "Remove the unreachable AutoConfigURL (PAC) setting (after a registry backup)",
+                            fix_without_backup: "Remove the unreachable AutoConfigURL (PAC) setting",
+                            action_steps: vec![
+                                format!("Delete AutoConfigURL under {INTERNET_SETTINGS_KEY}"),
+                                "Check that AutoConfigURL is removed".to_string(),
+                            ],
+                            benefit: RepairBenefit::Internet,
+                        }));
                     }
                 }
             }
             Err(err) => {
                 self.not_checked.push(PROXY_NOT_CHECKED);
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     70,
                     "The proxy settings could not be read",
@@ -1500,21 +1552,29 @@ impl DiagnosticModule for NetworkModule {
                 .await;
             }
         }
+    }
 
-        // 4. The WinHTTP proxy services and Windows Update connect through
+    /// Phase 8: WinHTTP system proxy used by services and Windows Update.
+    async fn scan_winhttp_proxy(
+        &self,
+        offline: bool,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
         match self.configured_winhttp_proxy().await {
             Ok(Some(proxy)) => {
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     75,
                     "Checking the WinHTTP proxy...",
                     Some(&format!("WinHTTP proxy: {}", proxy.server)),
                 )
                 .await;
-                if not_judged(&proxy.server) {
+                let on_this_pc = proxy_is_on_this_pc(&proxy.server);
+                if offline && !on_this_pc {
                     send_progress(
-                        &progress_tx,
+                        progress_tx,
                         self.id(),
                         75,
                         "WinHTTP proxy not judged",
@@ -1522,53 +1582,36 @@ impl DiagnosticModule for NetworkModule {
                     )
                     .await;
                 } else if let Err(log) = self.proxy_answers(&proxy.server).await {
-                    let on_this_pc = proxy_is_on_this_pc(&proxy.server);
-                    let risk = if on_this_pc {
-                        RiskScore::Low
-                    } else {
-                        RiskScore::Medium
-                    };
-                    let recommended_fix = if self.auto_backup_registry {
-                        "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy, after a registry backup)"
-                    } else {
-                        "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy)"
-                    };
-                    let mut steps = Vec::new();
-                    if self.auto_backup_registry {
-                        steps.push(format!("Back up {WINHTTP_KEY}"));
-                    }
-                    steps.push("Run netsh winhttp reset proxy".to_string());
-                    steps.push("Check that WinHTTP no longer names a proxy".to_string());
-                    let mut issue = Issue::new(
-                        "net_winhttp_proxy_dead",
-                        self.id(),
-                        format!("Windows Update's proxy does not answer: {}", proxy.server),
-                        "Network & DNS",
-                        Severity::Warning,
-                        risk,
-                        format!(
+                    issues.push(self.build_dead_proxy_issue(DeadProxyIssueSpec {
+                        id: "net_winhttp_proxy_dead",
+                        title: format!("Windows Update's proxy does not answer: {}", proxy.server),
+                        description: format!(
                             "Windows Update, the Microsoft Store and many background services connect through the WinHTTP proxy, which is set apart from the browser's. It points at {}, and nothing answers there, so those connections fail while the browser still works. VPN clients, debugging proxies and company networks leave such a setting behind. If this PC is managed by a company, ask its IT first.",
                             proxy.server
                         ),
-                        format!(
+                        details: format!(
                             "{WINHTTP_KEY}\\WinHttpSettings\nProxy: {}\nBypass list: {}\n{}",
                             proxy.server,
                             proxy.bypass.as_deref().unwrap_or("(none)"),
                             log.join("\n")
                         ),
-                        recommended_fix,
-                        steps,
-                    )
-                    .with_benefit(RepairBenefit::Updates);
-                    issue.is_selected = on_this_pc;
-                    issues.push(issue);
+                        on_this_pc,
+                        backup_key: WINHTTP_KEY,
+                        fix_with_backup: "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy, after a registry backup)",
+                        fix_without_backup: "Switch WinHTTP back to a direct connection (netsh winhttp reset proxy)",
+                        action_steps: vec![
+                            "Run netsh winhttp reset proxy".to_string(),
+                            "Check that WinHTTP no longer names a proxy".to_string(),
+                        ],
+                        benefit: RepairBenefit::Updates,
+                    }));
                 }
             }
             Ok(None) => {}
             Err(err) => {
                 self.not_checked.push(WINHTTP_NOT_CHECKED);
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     75,
                     "The WinHTTP proxy could not be read",
@@ -1577,13 +1620,19 @@ impl DiagnosticModule for NetworkModule {
                 .await;
             }
         }
+    }
 
-        // 5. NCSI active internet connectivity probing (`EnableActiveProbing`).
+    /// Phase 9: NCSI active internet connectivity probing (`EnableActiveProbing`).
+    async fn scan_ncsi_probing(
+        &self,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
         // Windows defaults to active (1) when the value is absent; only an
         // explicit `0` disables probing and causes false "No internet" status
         // in the taskbar, Microsoft Store, Office, and OneDrive.
         send_progress(
-            &progress_tx,
+            progress_tx,
             self.id(),
             80,
             "Checking Windows connectivity status probing (NCSI)...",
@@ -1629,7 +1678,7 @@ impl DiagnosticModule for NetworkModule {
             Err(err) => {
                 self.not_checked.push(NCSI_NOT_CHECKED);
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     82,
                     "NCSI connectivity probing not checked",
@@ -1638,10 +1687,16 @@ impl DiagnosticModule for NetworkModule {
                 .await;
             }
         }
+    }
 
-        // 6. Winsock Catalog
+    /// Phase 10: Winsock catalog provider DLL integrity.
+    async fn scan_winsock_catalog(
+        &self,
+        issues: &mut Vec<Issue>,
+        progress_tx: &Option<Sender<ModuleProgress>>,
+    ) {
         send_progress(
-            &progress_tx,
+            progress_tx,
             self.id(),
             85,
             "Checking Winsock catalog integrity...",
@@ -1666,7 +1721,7 @@ impl DiagnosticModule for NetworkModule {
             Err(reason) => {
                 self.not_checked.push(WINSOCK_NOT_CHECKED);
                 send_progress(
-                    &progress_tx,
+                    progress_tx,
                     self.id(),
                     95,
                     "Winsock catalog not checked",
@@ -1726,7 +1781,7 @@ impl DiagnosticModule for NetworkModule {
                     issues.push(issue);
                 } else {
                     send_progress(
-                        &progress_tx,
+                        progress_tx,
                         self.id(),
                         95,
                         "Winsock catalog intact",
@@ -1736,8 +1791,80 @@ impl DiagnosticModule for NetworkModule {
                 }
             }
         }
+    }
+}
 
-        // 7. TCP Receive Window Auto-Tuning, stale default routes, and CAPI2 certificate cache
+#[async_trait::async_trait]
+impl DiagnosticModule for NetworkModule {
+    fn id(&self) -> &'static str {
+        "network"
+    }
+
+    fn name(&self) -> &'static str {
+        "Network & DNS Connectivity"
+    }
+
+    fn description(&self) -> &'static str {
+        "Checks DHCP addresses, DNS resolution, NRPT rules, NCSI probing, the Winsock catalog, the TCP/IP stack and broken proxy/PAC configurations"
+    }
+
+    fn icon(&self) -> &'static str {
+        "[NET]"
+    }
+
+    fn not_checked(&self) -> Vec<String> {
+        self.not_checked.notes()
+    }
+
+    async fn scan(
+        &self,
+        progress_tx: Option<Sender<ModuleProgress>>,
+    ) -> Result<Vec<Issue>, String> {
+        let mut issues = Vec::new();
+        self.not_checked.clear();
+
+        // 1-2. Enumerate physical adapters and establish DNS/IP connectivity
+        // before judging adapters, static DNS, NRPT, or remote proxies (#272).
+        let physical = self.scan_physical_adapters(&progress_tx).await;
+        let conn = self.probe_connectivity(&physical, &progress_tx).await;
+
+        // 3. Physical adapters with DHCP failure or switched off
+        let adapter_explains_offline =
+            self.scan_adapter_findings(&physical, conn.connected, &mut issues);
+
+        // 4. Dead static DNS servers on connected adapters
+        let dead_static_dns = self
+            .scan_static_dns(&physical, &conn, &mut issues, &progress_tx)
+            .await;
+
+        // 5. Catch-all NRPT rules under Dnscache
+        let dead_nrpt = self.scan_nrpt_rules(&conn, &mut issues, &progress_tx).await;
+
+        // 6. Overall DNS resolution / offline verdict
+        self.record_resolver_verdict(
+            &conn,
+            dead_static_dns,
+            dead_nrpt,
+            adapter_explains_offline,
+            &mut issues,
+            &progress_tx,
+        )
+        .await;
+
+        // 7-8. User proxy, PAC (AutoConfigURL), and WinHTTP system proxy
+        let offline = conn.is_offline();
+        self.scan_user_proxy_and_pac(offline, &mut issues, &progress_tx)
+            .await;
+        self.scan_winhttp_proxy(offline, &mut issues, &progress_tx)
+            .await;
+
+        // 9. NCSI active internet connectivity probing
+        self.scan_ncsi_probing(&mut issues, &progress_tx).await;
+
+        // 10. Winsock catalog integrity
+        self.scan_winsock_catalog(&mut issues, &progress_tx).await;
+
+        // 11. TCP Receive Window Auto-Tuning, stale default routes, and CAPI2 certificate cache
         send_progress(
             &progress_tx,
             self.id(),
