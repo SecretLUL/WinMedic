@@ -157,7 +157,8 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
     let selected = selected_for_repair(app);
     let scanned = has_scanned(app);
     let failed_checks = failed_checks(app).len();
-    let (health_tone, health_word) = health_rating(app.scan.health_score, failed_checks > 0);
+    let health_score = app.health_score();
+    let (health_tone, health_word) = health_rating(health_score, failed_checks > 0);
     let show_checks = app.scan.is_scanning || app.issues.is_empty();
 
     let mut state = HomeState {
@@ -175,7 +176,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind) -> HomeState {
         cancel_label: SharedString::new(),
         cancel_show_esc: !app.has_active_filters(),
         last_scan_text: SharedString::new(),
-        health_text: format!("Health {} / 100 · {health_word}", app.scan.health_score).into(),
+        health_text: format!("Health {} / 100 · {health_word}", health_score).into(),
         health_tone,
         has_last_repair: false,
         last_repaired_text: SharedString::new(),

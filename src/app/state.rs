@@ -9,7 +9,7 @@ use crate::config::{AppConfig, ConfigStatus, SettingId};
 use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::reporter::DiagnosticReporter;
-use crate::engine::runner::{DiagnosticEngine, RepairEvent, ScanEvent};
+use crate::engine::runner::{DiagnosticEngine, RepairEvent, RepairRunOutcome, ScanEvent};
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshotStore};
 use crate::modules::clock_restart::RESTART_OVERDUE;
 use crate::modules::windows_updates::REBOOT_PENDING;
@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::split as split_archived;
@@ -149,7 +150,6 @@ pub(super) struct BeforeScan {
     pub module_statuses: Vec<(String, String, String, ModuleStatus)>,
     pub module_progress_list: Vec<ModuleScanProgress>,
     pub not_checked: Vec<NotChecked>,
-    pub health_score: u8,
     pub last_diff: Option<ScanDiff>,
     pub last_repair: Option<(usize, usize)>,
     pub last_simulation: Option<usize>,
@@ -180,7 +180,6 @@ pub struct ScanSession {
     /// What the running scan took off the screen, for a scan that is
     /// cancelled; see [`BeforeScan`].
     pub(super) before_scan: Option<BeforeScan>,
-    pub health_score: u8,
     /// Delta between the previous completed scan snapshot and the latest scan.
     pub last_diff: Option<ScanDiff>,
     /// Inert-by-default persistence seam for `last_scan_snapshot.json`;
@@ -213,10 +212,6 @@ pub struct RepairSession {
         std::collections::BTreeMap<String, crate::utils::usage_data::CheckRepairCounts>,
     /// When the current repair run started, for its total duration.
     pub(super) started_at: Option<Instant>,
-    /// When the current issue's repair started (not reset on sub-steps).
-    pub(super) fix_started_at: Option<Instant>,
-    /// When the pre-repair restore point step started.
-    pub(super) vss_started_at: Option<Instant>,
     /// How many seconds the pre-repair restore point took, when it ran.
     pub(super) vss_seconds: Option<u64>,
     /// True when the repair run stopped because Windows created no restore point.
@@ -230,6 +225,9 @@ pub struct RepairSession {
     /// Built-in fix kind of a repair cancelled mid-flight, if any.
     pub(super) cancelled_fix: Option<&'static str>,
     pub event_rx: Option<Receiver<RepairEvent>>,
+    /// Authoritative structured outcome delivered once `DiagnosticEngine::run_repairs`
+    /// finishes (after post-repair cleanup).
+    pub(super) outcome_rx: Option<oneshot::Receiver<RepairRunOutcome>>,
 }
 
 /// Safety surface state: audit log, registry backups, restore points, rollback.
@@ -465,7 +463,6 @@ impl App {
         let (
             saved_issues,
             archived_issues,
-            saved_health,
             module_statuses,
             saved_duration,
             saved_timestamp,
@@ -494,7 +491,6 @@ impl App {
             (
                 shown,
                 archived,
-                health,
                 reconciled_statuses,
                 saved.scan_duration_secs.map(Duration::from_secs),
                 Some(saved.timestamp),
@@ -504,7 +500,6 @@ impl App {
             (
                 Vec::new(),
                 Vec::new(),
-                100,
                 default_module_statuses,
                 None,
                 None,
@@ -550,7 +545,6 @@ impl App {
                 archived_issues,
                 last_findings: Vec::new(),
                 before_scan: None,
-                health_score: saved_health,
                 last_diff: None,
                 snapshot_store,
                 event_rx: None,
@@ -568,8 +562,6 @@ impl App {
                 console_lines: VecDeque::from([String::from("Repair centre ready.")]),
                 tally: std::collections::BTreeMap::new(),
                 started_at: None,
-                fix_started_at: None,
-                vss_started_at: None,
                 vss_seconds: None,
                 vss_failed: false,
                 remaining_on_cancel: 0,
@@ -577,6 +569,7 @@ impl App {
                 last_failed: None,
                 cancelled_fix: None,
                 event_rx: None,
+                outcome_rx: None,
             },
             safety: SafetyState {
                 audit_logger,
@@ -811,6 +804,11 @@ impl App {
             .collect()
     }
 
+    /// Current health score (0-100), derived on demand from the visible findings.
+    pub fn health_score(&self) -> u8 {
+        DiagnosticEngine::calculate_health_score(&self.issues)
+    }
+
     /// How long the scan has been running, or how long the last one took.
     pub fn scan_elapsed(&self) -> Option<Duration> {
         match self.scan.started_at {
@@ -978,7 +976,7 @@ impl App {
         let filename = format!("winmedic_report_{}.html", timestamp);
         let path = report_dir.join(filename);
 
-        let health = DiagnosticEngine::calculate_health_score(&self.issues);
+        let health = self.health_score();
         self.safety.audit_entries = self.safety.audit_logger.recent_history();
         let entries = match self.scan_started() {
             Some(since) => DiagnosticReporter::audit_since(
@@ -1044,7 +1042,7 @@ impl App {
             return Err(msg);
         }
 
-        let health = DiagnosticEngine::calculate_health_score(&self.issues);
+        let health = self.health_score();
         let notes: Vec<String> = self
             .scan
             .not_checked
@@ -1098,7 +1096,7 @@ impl App {
         // a new scan. Nothing scanned, nothing to save.
         let timestamp = self.scan.last_timestamp.clone()?;
         let mut state = ScanState::new(
-            self.scan.health_score,
+            self.health_score(),
             self.issues.clone(),
             self.module_statuses.clone(),
             self.scan.duration.map(|d| d.as_secs()),

@@ -101,7 +101,8 @@ async fn test_scenario_1_full_system_scan_and_dry_run_triage() {
         }
     }
 
-    let (repaired, (fixed, failed)) = dry_run_handle.await.unwrap();
+    let (repaired, outcome) = dry_run_handle.await.unwrap();
+    let (fixed, failed) = outcome.counts();
     assert!(dry_run_event_seen);
     assert_eq!(failed, 0);
     assert!(fixed > 0);
@@ -194,7 +195,8 @@ async fn test_scenario_2_selective_cleanup_browser_and_logs() {
     });
     while let Some(_evt) = rx.recv().await {}
 
-    let (repaired, (fixed, failed)) = fix_handle.await.unwrap();
+    let (repaired, outcome) = fix_handle.await.unwrap();
+    let (fixed, failed) = outcome.counts();
     assert_eq!(fixed, 2);
     assert_eq!(failed, 0);
     assert!(repaired[0].is_fixed);

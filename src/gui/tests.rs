@@ -360,7 +360,6 @@ fn scanned_app() -> App {
         issue("a", "DNS cache full", Severity::Critical),
         issue("b", "Temp bloat files", Severity::Warning),
     ];
-    app.scan.health_score = 60;
     app.scan.last_timestamp = Some("2026-09-22 14:30:00".into());
     app.scan.duration = Some(Duration::from_secs(74));
     app.push_scan_log("Module 'network' finished.");
@@ -1528,7 +1527,6 @@ fn ai_button_border_is_uniform_across_dpi_and_hover_pauses_without_reset() {
         };
         app.config.theme = ThemePreference::Dark;
         app.scan.duration = Some(Duration::from_secs(12));
-        app.scan.health_score = 72;
         app.issues = vec![issue("a", "DNS cache full", Severity::Warning)];
         app
     };

@@ -261,3 +261,77 @@ async fn opening_the_window_removes_what_an_earlier_version_registered() {
         assert_eq!(app.status_message.is_some(), told);
     }
 }
+
+#[test]
+fn health_score_is_derived_live_from_visible_findings() {
+    let mk = |id: &str, severity: Severity, is_fixed: bool| {
+        let mut issue = Issue::new(
+            id,
+            "network",
+            id,
+            "Network",
+            severity,
+            RiskScore::Low,
+            "",
+            "",
+            "",
+            vec![],
+        );
+        issue.is_fixed = is_fixed;
+        issue
+    };
+
+    let cases: &[(&str, Vec<Issue>, u8)] = &[
+        ("empty", vec![], 100),
+        (
+            "one_critical",
+            vec![mk("c1", Severity::Critical, false)],
+            75,
+        ),
+        (
+            "mixed_open",
+            vec![
+                mk("c1", Severity::Critical, false),
+                mk("w1", Severity::Warning, false),
+                mk("i1", Severity::Info, false),
+            ],
+            63,
+        ),
+        (
+            "fixed_issue_excluded",
+            vec![
+                mk("c1", Severity::Critical, true),
+                mk("w1", Severity::Warning, false),
+            ],
+            90,
+        ),
+        (
+            "clamped_at_zero",
+            vec![
+                mk("c1", Severity::Critical, false),
+                mk("c2", Severity::Critical, false),
+                mk("c3", Severity::Critical, false),
+                mk("c4", Severity::Critical, false),
+                mk("c5", Severity::Critical, false),
+            ],
+            0,
+        ),
+    ];
+
+    let mut app = App::new();
+    for (name, issues, expected) in cases {
+        app.issues = issues.clone();
+        assert_eq!(app.health_score(), *expected, "case {name}");
+    }
+
+    // Archiving removes the finding from `app.issues`, immediately updating derived score.
+    app.issues = vec![
+        mk("c1", Severity::Critical, false),
+        mk("w1", Severity::Warning, false),
+    ];
+    assert_eq!(app.health_score(), 65);
+    app.archive_issue(0);
+    assert_eq!(app.health_score(), 90);
+    app.show_archived_again("c1");
+    assert_eq!(app.health_score(), 65);
+}

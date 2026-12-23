@@ -14,7 +14,7 @@
 
 use crate::app::ScanState;
 use crate::config::AppConfig;
-use crate::engine::runner::DiagnosticEngine;
+use crate::engine::runner::{DiagnosticEngine, PostRepairCleanup};
 use crate::engine::scan_diff::ScanSnapshotStore;
 use crate::safety::audit::AuditLogger;
 use crate::safety::reg_backup::{BackupRecord, RegBackupManager};
@@ -294,6 +294,7 @@ impl DesktopHost for RealDesktopHost {
         DiagnosticEngine::new(config)
             .with_restore_points(self.restore_point_service())
             .with_audit_log(audit_logger)
+            .with_post_repair_cleanup(PostRepairCleanup::real())
     }
 
     fn audit_logger(&self) -> AuditLogger {
