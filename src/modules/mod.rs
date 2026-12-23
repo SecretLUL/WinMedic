@@ -454,12 +454,12 @@ pub fn get_all_modules_with_runner_and_paths(
 fn all_modules(
     cfg: &ModuleConfig,
     runner: Arc<dyn crate::utils::cmd::CommandRunner>,
-    cleaner_paths: system_cleaner::CleanerPaths,
+    mut cleaner_paths: system_cleaner::CleanerPaths,
     history: crate::safety::audit::AuditLogger,
     live: bool,
     other_account: bool,
 ) -> Vec<Arc<dyn DiagnosticModule>> {
-    let registry: Arc<dyn crate::utils::registry::RegistryStore> = if live {
+    let mut registry: Arc<dyn crate::utils::registry::RegistryStore> = if live {
         Arc::new(crate::utils::registry::WindowsRegistryStore::live(
             runner.clone(),
         ))
@@ -468,21 +468,12 @@ fn all_modules(
             runner.clone(),
         ))
     };
-    let (registry, cleaner_paths) = if other_account {
-        let registry: Arc<dyn crate::utils::registry::RegistryStore> =
-            Arc::new(other_account::WithoutHkcu(registry));
-        (registry, cleaner_paths.without_the_account())
-    } else {
-        (registry, cleaner_paths)
-    };
-    let storage_module = {
-        let m = storage::StorageModule::with_runner(cfg.clone(), runner.clone());
-        if other_account {
-            m.without_the_account()
-        } else {
-            m
-        }
-    };
+    let mut storage_module = storage::StorageModule::with_runner(cfg.clone(), runner.clone());
+    if other_account {
+        registry = Arc::new(other_account::WithoutHkcu(registry));
+        cleaner_paths = cleaner_paths.without_the_account();
+        storage_module = storage_module.without_the_account();
+    }
     let tweaks_module = {
         let m = tweaks::TweaksModule::with_runner(cfg.clone(), runner.clone());
         if live {
