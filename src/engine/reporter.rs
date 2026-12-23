@@ -1,5 +1,5 @@
 use crate::engine::issue::{Issue, Severity};
-use crate::engine::scan_diff::ScanDiff;
+use crate::engine::scan_diff::{ScanDiff, SnapshotIssue};
 use crate::safety::audit::AuditEntry;
 use colored::*;
 use std::path::Path;
@@ -24,16 +24,40 @@ fn is_line_break(c: char) -> bool {
     )
 }
 
+/// Collapse every run of line breaks into a single space so values stay on
+/// the Markdown line (heading, list item, or table row) they are written into.
+fn flatten_line_breaks(value: &str) -> String {
+    value
+        .split(is_line_break)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Length of the longest consecutive run of backticks in `content`.
+fn max_backtick_run(content: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in content.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    longest
+}
+
+/// Machine hostname shown in diagnostic reports.
+pub(super) fn report_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Windows PC".to_string())
+}
+
 /// Escape a value for Markdown text outside a code block: a heading, a list
 /// item, a paragraph or a table cell. Every character in `MD_SPECIAL` is
 /// backslash-escaped, so the value stays text, and each run of line breaks
 /// becomes one space, so the value stays on the line it was written on.
 fn escape_md(value: &str) -> String {
-    let flat = value
-        .split(is_line_break)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let flat = flatten_line_breaks(value);
     let mut escaped = String::with_capacity(flat.len());
     for c in flat.chars() {
         if MD_SPECIAL.contains(&c) {
@@ -92,14 +116,14 @@ impl Status {
 /// are open: everything else. Like the window, the fixed ones include those
 /// whose repair found nothing to remove.
 pub(super) fn status_counts(issues: &[Issue]) -> (usize, usize, usize) {
-    let fixed = issues
-        .iter()
-        .filter(|i| matches!(Status::of(i), Status::Fixed | Status::NothingToRemove))
-        .count();
-    let restart = issues
-        .iter()
-        .filter(|i| Status::of(i) == Status::Restart)
-        .count();
+    let (mut fixed, mut restart) = (0, 0);
+    for issue in issues {
+        match Status::of(issue) {
+            Status::Fixed | Status::NothingToRemove => fixed += 1,
+            Status::Restart => restart += 1,
+            _ => {}
+        }
+    }
     (fixed, restart, issues.len() - fixed - restart)
 }
 
@@ -115,13 +139,7 @@ pub(super) fn archived_note(archived: usize) -> Option<String> {
 /// than the longest run inside the content (and never shorter than three), so
 /// no line of the content can close the block early.
 fn md_code_block(content: &str) -> String {
-    let mut longest = 0;
-    let mut run = 0;
-    for c in content.chars() {
-        run = if c == '`' { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    let fence = "`".repeat((longest + 1).max(3));
+    let fence = "`".repeat((max_backtick_run(content) + 1).max(3));
     format!("{fence}\n{content}\n{fence}")
 }
 
@@ -134,18 +152,8 @@ fn md_code_block(content: &str) -> String {
 /// space is added on both sides whenever `content` starts or ends with a
 /// backtick or both starts and ends with a space (CommonMark 0.31.2 §6.1).
 fn md_inline_code(content: &str) -> String {
-    let flat = content
-        .split(is_line_break)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut longest = 0usize;
-    let mut run = 0usize;
-    for c in flat.chars() {
-        run = if c == '`' { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    let fence = "`".repeat(longest + 1);
+    let flat = flatten_line_breaks(content);
+    let fence = "`".repeat(max_backtick_run(&flat) + 1);
     let starts_or_ends_with_backtick = flat.starts_with('`') || flat.ends_with('`');
     let all_spaces = !flat.is_empty() && flat.bytes().all(|b| b == b' ');
     let needs_pad = starts_or_ends_with_backtick
@@ -155,6 +163,21 @@ fn md_inline_code(content: &str) -> String {
     } else {
         format!("{fence}{flat}{fence}")
     }
+}
+
+fn append_md_diff_list(md: &mut String, heading: &str, items: &[SnapshotIssue]) {
+    if items.is_empty() {
+        return;
+    }
+    md.push_str(&format!("**{heading}:**\n"));
+    for item in items {
+        md.push_str(&format!(
+            "- {} ({})\n",
+            escape_md(&item.title),
+            md_inline_code(&item.id)
+        ));
+    }
+    md.push('\n');
 }
 
 impl DiagnosticReporter {
@@ -246,20 +269,9 @@ impl DiagnosticReporter {
         }
     }
 
-    /// Generate JSON representation with metadata, findings, and audit history.
-    /// `not_checked` is one more field, empty after a scan that checked
-    /// everything; the others are as they were.
-    pub fn to_json(
-        issues: &[Issue],
-        health_score: u8,
-        audit_entries: &[AuditEntry],
-        not_checked: &[String],
-    ) -> String {
-        Self::to_json_with_diff(issues, health_score, audit_entries, not_checked, None)
-    }
-
-    /// Generate JSON representation, optionally including the before/after
-    /// [`ScanDiff`] when a previous scan snapshot existed.
+    /// Generate JSON representation with metadata, findings, audit history, and
+    /// an optional before/after [`ScanDiff`] when a previous scan snapshot
+    /// existed. `not_checked` is empty after a scan that checked everything.
     pub fn to_json_with_diff(
         issues: &[Issue],
         health_score: u8,
@@ -281,14 +293,10 @@ impl DiagnosticReporter {
             audit_entries: &'a [AuditEntry],
         }
 
-        let hostname = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "Windows PC".to_string());
-
         let rep = Report {
             version: env!("CARGO_PKG_VERSION"),
             timestamp: chrono::Local::now().to_rfc3339(),
-            hostname,
+            hostname: report_hostname(),
             health_score,
             issues_count: issues.len(),
             issues,
@@ -300,30 +308,12 @@ impl DiagnosticReporter {
         serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Export report as Markdown. Every value that does not come from WinMedic
+    /// Export report as Markdown, optionally including a before/after
+    /// [`ScanDiff`] section. Every value that does not come from WinMedic
     /// itself is escaped for Markdown text, and the technical details are
     /// fenced, so no value can break a table, a heading or a list, or put
     /// markup into the page. The labels, counts and dates WinMedic writes stay
     /// readable as they are.
-    pub fn to_markdown(
-        issues: &[Issue],
-        health_score: u8,
-        audit_entries: &[AuditEntry],
-        archived: usize,
-        not_checked: &[String],
-    ) -> String {
-        Self::to_markdown_with_diff(
-            issues,
-            health_score,
-            audit_entries,
-            archived,
-            not_checked,
-            None,
-        )
-    }
-
-    /// Export report as Markdown, optionally including a before/after
-    /// [`ScanDiff`] section.
     pub fn to_markdown_with_diff(
         issues: &[Issue],
         health_score: u8,
@@ -333,22 +323,9 @@ impl DiagnosticReporter {
         scan_diff: Option<&ScanDiff>,
     ) -> String {
         let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let hostname = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "Windows PC".to_string());
+        let hostname = report_hostname();
 
-        let crit_count = issues
-            .iter()
-            .filter(|i| i.severity == Severity::Critical)
-            .count();
-        let warn_count = issues
-            .iter()
-            .filter(|i| i.severity == Severity::Warning)
-            .count();
-        let info_count = issues
-            .iter()
-            .filter(|i| i.severity == Severity::Info)
-            .count();
+        let (crit_count, warn_count, info_count) = Severity::counts(issues);
         let (fixed_count, restart_count, open_count) = status_counts(issues);
         let waiting = if restart_count > 0 {
             format!(", {restart_count} waiting for a restart")
@@ -383,28 +360,8 @@ impl DiagnosticReporter {
         if let Some(diff) = scan_diff {
             md.push_str("---\n\n## Changes Since Last Scan\n\n");
             md.push_str(&format!("{}\n\n", escape_md(&diff.summary_line())));
-            if !diff.resolved.is_empty() {
-                md.push_str("**Resolved:**\n");
-                for item in &diff.resolved {
-                    md.push_str(&format!(
-                        "- {} ({})\n",
-                        escape_md(&item.title),
-                        md_inline_code(&item.id)
-                    ));
-                }
-                md.push('\n');
-            }
-            if !diff.new.is_empty() {
-                md.push_str("**New findings:**\n");
-                for item in &diff.new {
-                    md.push_str(&format!(
-                        "- {} ({})\n",
-                        escape_md(&item.title),
-                        md_inline_code(&item.id)
-                    ));
-                }
-                md.push('\n');
-            }
+            append_md_diff_list(&mut md, "Resolved", &diff.resolved);
+            append_md_diff_list(&mut md, "New findings", &diff.new);
         }
         md.push_str("---\n\n## Findings\n\n");
 
@@ -478,24 +435,6 @@ impl DiagnosticReporter {
         md
     }
 
-    /// Export report as a self-contained, responsive HTML file.
-    pub fn to_html(
-        issues: &[Issue],
-        health_score: u8,
-        audit_entries: &[AuditEntry],
-        archived: usize,
-        not_checked: &[String],
-    ) -> String {
-        Self::to_html_with_diff(
-            issues,
-            health_score,
-            audit_entries,
-            archived,
-            not_checked,
-            None,
-        )
-    }
-
     /// Export report as a self-contained, responsive HTML file, optionally
     /// including the before/after [`ScanDiff`] section.
     pub fn to_html_with_diff(
@@ -535,7 +474,9 @@ impl DiagnosticReporter {
         }
     }
 
-    /// Save report to `path` detecting format by extension (`.html`, `.md`, `.json`).
+    /// Save report to `path` detecting format by extension (`.html`, `.md`,
+    /// `.json`), optionally including a before/after [`ScanDiff`].
+    ///
     /// The HTML and Markdown reports say how many `archived` findings they
     /// leave out; the JSON report is for scripts and stays as it was. All
     /// three say what the scan left unchecked (`not_checked`): a report
@@ -544,27 +485,6 @@ impl DiagnosticReporter {
     /// The report is written beside its place and then renamed there, so a
     /// write that fails partway (a full disk, a share that went away) leaves
     /// the report of the last run as it was instead of an empty file.
-    pub fn save_report(
-        path: &Path,
-        issues: &[Issue],
-        health_score: u8,
-        audit_entries: &[AuditEntry],
-        archived: usize,
-        not_checked: &[String],
-    ) -> std::io::Result<()> {
-        Self::save_report_with_diff(
-            path,
-            issues,
-            health_score,
-            audit_entries,
-            archived,
-            not_checked,
-            None,
-        )
-    }
-
-    /// Save report to `path` detecting format by extension (`.html`, `.md`,
-    /// `.json`), optionally including a before/after [`ScanDiff`].
     pub fn save_report_with_diff(
         path: &Path,
         issues: &[Issue],
@@ -643,7 +563,7 @@ mod tests {
     #[test]
     fn test_to_json_validity() {
         let issues = sample_issues();
-        let json = DiagnosticReporter::to_json(&issues, 75, &[], &[]);
+        let json = DiagnosticReporter::to_json_with_diff(&issues, 75, &[], &[], None);
         assert!(json.contains("sys_sfc_corrupt"));
         assert!(json.contains("\"health_score\": 75"));
     }
@@ -651,7 +571,7 @@ mod tests {
     #[test]
     fn test_to_markdown_contains_sections() {
         let issues = sample_issues();
-        let md = DiagnosticReporter::to_markdown(&issues, 65, &[], 0, &[]);
+        let md = DiagnosticReporter::to_markdown_with_diff(&issues, 65, &[], 0, &[], None);
         assert!(md.contains("# WinMedic Diagnostic & System Report"));
         assert!(md.contains("Corrupted system files found"));
         assert!(md.contains("65/100"));
@@ -660,7 +580,7 @@ mod tests {
     #[test]
     fn test_to_html_contains_structure() {
         let issues = sample_issues();
-        let html = DiagnosticReporter::to_html(&issues, 80, &[], 0, &[]);
+        let html = DiagnosticReporter::to_html_with_diff(&issues, 80, &[], 0, &[], None);
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("WinMedic Diagnostic Report"));
         assert!(html.contains("CRITICAL"));
@@ -671,7 +591,7 @@ mod tests {
     /// The header carries the app icon itself, not a text stand-in for it.
     #[test]
     fn the_html_report_header_draws_the_logo() {
-        let html = DiagnosticReporter::to_html(&sample_issues(), 80, &[], 0, &[]);
+        let html = DiagnosticReporter::to_html_with_diff(&sample_issues(), 80, &[], 0, &[], None);
         let header = &html[html.find("<header>").unwrap()..html.find("</header>").unwrap()];
         assert!(header.contains("<svg"), "no logo in the header");
         assert!(header.contains(r#"viewBox="0 0 256 256""#));
@@ -686,20 +606,38 @@ mod tests {
     fn a_report_says_what_the_scan_left_unchecked() {
         let notes = ["The <store> was not checked: DISM's analysis | did not finish.".to_string()];
 
-        let html = DiagnosticReporter::to_html(&[], 100, &[], 0, &notes);
+        let html = DiagnosticReporter::to_html_with_diff(&[], 100, &[], 0, &notes, None);
         assert!(html.contains("<strong>The &lt;store&gt; was not checked"));
-        let md = DiagnosticReporter::to_markdown(&[], 100, &[], 0, &notes);
+        let md = DiagnosticReporter::to_markdown_with_diff(&[], 100, &[], 0, &notes, None);
         assert!(md.contains("**The "), "{md}");
         assert!(!md.contains("<store>"), "{md}");
-        let json: serde_json::Value =
-            serde_json::from_str(&DiagnosticReporter::to_json(&[], 100, &[], &notes)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&DiagnosticReporter::to_json_with_diff(
+            &[],
+            100,
+            &[],
+            &notes,
+            None,
+        ))
+        .unwrap();
         assert_eq!(json["not_checked"][0], notes[0]);
 
         // A scan that checked everything: nothing about it, and an empty list.
-        assert!(!DiagnosticReporter::to_html(&[], 100, &[], 0, &[]).contains("not checked"));
-        assert!(!DiagnosticReporter::to_markdown(&[], 100, &[], 0, &[]).contains("not checked"));
-        let json: serde_json::Value =
-            serde_json::from_str(&DiagnosticReporter::to_json(&[], 100, &[], &[])).unwrap();
+        assert!(
+            !DiagnosticReporter::to_html_with_diff(&[], 100, &[], 0, &[], None)
+                .contains("not checked")
+        );
+        assert!(
+            !DiagnosticReporter::to_markdown_with_diff(&[], 100, &[], 0, &[], None)
+                .contains("not checked")
+        );
+        let json: serde_json::Value = serde_json::from_str(&DiagnosticReporter::to_json_with_diff(
+            &[],
+            100,
+            &[],
+            &[],
+            None,
+        ))
+        .unwrap();
         assert_eq!(json["not_checked"], serde_json::json!([]));
         assert_eq!(json["issues_count"], 0);
     }
@@ -707,17 +645,17 @@ mod tests {
     #[test]
     fn a_report_says_how_many_archived_findings_it_leaves_out() {
         let issues = sample_issues();
-        let md = DiagnosticReporter::to_markdown(&issues, 80, &[], 2, &[]);
+        let md = DiagnosticReporter::to_markdown_with_diff(&issues, 80, &[], 2, &[], None);
         assert!(
             md.contains("\n2 archived findings are not included.\n"),
             "{md}"
         );
-        let html = DiagnosticReporter::to_html(&issues, 80, &[], 1, &[]);
+        let html = DiagnosticReporter::to_html_with_diff(&issues, 80, &[], 1, &[], None);
         assert!(html.contains(">1 archived finding is not included.<"));
 
         for report in [
-            DiagnosticReporter::to_markdown(&issues, 80, &[], 0, &[]),
-            DiagnosticReporter::to_html(&issues, 80, &[], 0, &[]),
+            DiagnosticReporter::to_markdown_with_diff(&issues, 80, &[], 0, &[], None),
+            DiagnosticReporter::to_html_with_diff(&issues, 80, &[], 0, &[], None),
         ] {
             assert!(!report.contains("archived finding"));
         }
@@ -736,7 +674,7 @@ mod tests {
     #[test]
     fn a_repair_waiting_for_the_restart_is_not_open_in_the_markdown_report() {
         let issues = vec![waiting_for_restart(), sample_issues().remove(1)];
-        let md = DiagnosticReporter::to_markdown(&issues, 80, &[], 0, &[]);
+        let md = DiagnosticReporter::to_markdown_with_diff(&issues, 80, &[], 0, &[], None);
         assert!(
             md.contains("### 1. [!] CRITICAL [[RESTART]] Corrupted system files found"),
             "{md}"
@@ -750,7 +688,14 @@ mod tests {
     fn a_repair_waiting_for_the_restart_is_not_open_in_the_html_report() {
         let mut fixed = sample_issues().remove(1);
         fixed.is_fixed = true;
-        let html = DiagnosticReporter::to_html(&[waiting_for_restart(), fixed], 80, &[], 0, &[]);
+        let html = DiagnosticReporter::to_html_with_diff(
+            &[waiting_for_restart(), fixed],
+            80,
+            &[],
+            0,
+            &[],
+            None,
+        );
         assert!(html.contains(r#"<span class="status-pill status-restart">RESTART</span>"#));
         assert!(html.contains(r#"<span class="status-pill status-fixed">FIXED</span>"#));
         assert!(!html.contains(">OPEN</span>"));
@@ -761,9 +706,9 @@ mod tests {
     /// Without a repair waiting for the restart, the counts read as before.
     #[test]
     fn a_report_without_a_waiting_repair_counts_fixed_and_open() {
-        let md = DiagnosticReporter::to_markdown(&sample_issues(), 80, &[], 0, &[]);
+        let md = DiagnosticReporter::to_markdown_with_diff(&sample_issues(), 80, &[], 0, &[], None);
         assert!(md.contains("- **Status:** 0 fixed, 2 open\n"));
-        let html = DiagnosticReporter::to_html(&sample_issues(), 80, &[], 0, &[]);
+        let html = DiagnosticReporter::to_html_with_diff(&sample_issues(), 80, &[], 0, &[], None);
         assert!(html.contains(">Fixed / open<"));
         assert!(!html.contains("status-pill status-restart"));
         assert!(!html.contains("<span class=\"val-warn\">"));
@@ -778,13 +723,13 @@ mod tests {
             "Windows keeps both packages.".to_string(),
         )));
 
-        let md = DiagnosticReporter::to_markdown(&issues, 80, &[], 0, &[]);
+        let md = DiagnosticReporter::to_markdown_with_diff(&issues, 80, &[], 0, &[], None);
         assert!(
             md.contains("### 2. [!] WARNING [[NOTHING TO REMOVE]] Temp files"),
             "{md}"
         );
         assert!(md.contains("- **Status:** 1 fixed, 1 open\n"), "{md}");
-        let html = DiagnosticReporter::to_html(&issues, 80, &[], 0, &[]);
+        let html = DiagnosticReporter::to_html_with_diff(&issues, 80, &[], 0, &[], None);
         assert!(html.contains(r#"<span class="status-pill status-open">NOTHING TO REMOVE</span>"#));
         assert!(!html.contains(">FIXED</span>"));
     }
@@ -800,12 +745,23 @@ mod tests {
         // The folder cannot be made: its place is taken by a file.
         std::fs::write(dir.join("taken"), "a file").unwrap();
         let below_a_file = dir.join("taken").join("report.html");
-        assert!(DiagnosticReporter::save_report(&below_a_file, &issues, 80, &[], 0, &[]).is_err());
+        assert!(
+            DiagnosticReporter::save_report_with_diff(
+                &below_a_file,
+                &issues,
+                80,
+                &[],
+                0,
+                &[],
+                None,
+            )
+            .is_err()
+        );
 
         // A second report replaces the first, and only the report is there.
         let report = dir.join("report.json");
-        DiagnosticReporter::save_report(&report, &issues, 80, &[], 0, &[]).unwrap();
-        DiagnosticReporter::save_report(&report, &issues, 55, &[], 0, &[]).unwrap();
+        DiagnosticReporter::save_report_with_diff(&report, &issues, 80, &[], 0, &[], None).unwrap();
+        DiagnosticReporter::save_report_with_diff(&report, &issues, 55, &[], 0, &[], None).unwrap();
         assert!(
             std::fs::read_to_string(&report)
                 .unwrap()
@@ -827,7 +783,10 @@ mod tests {
         let issues = sample_issues();
 
         let html_path = temp_dir.join("report.html");
-        assert!(DiagnosticReporter::save_report(&html_path, &issues, 80, &[], 0, &[]).is_ok());
+        assert!(
+            DiagnosticReporter::save_report_with_diff(&html_path, &issues, 80, &[], 0, &[], None)
+                .is_ok()
+        );
         assert!(
             std::fs::read_to_string(&html_path)
                 .unwrap()
@@ -835,7 +794,10 @@ mod tests {
         );
 
         let md_path = temp_dir.join("report.md");
-        assert!(DiagnosticReporter::save_report(&md_path, &issues, 80, &[], 0, &[]).is_ok());
+        assert!(
+            DiagnosticReporter::save_report_with_diff(&md_path, &issues, 80, &[], 0, &[], None)
+                .is_ok()
+        );
         assert!(
             std::fs::read_to_string(&md_path)
                 .unwrap()
@@ -843,7 +805,10 @@ mod tests {
         );
 
         let json_path = temp_dir.join("report.json");
-        assert!(DiagnosticReporter::save_report(&json_path, &issues, 80, &[], 0, &[]).is_ok());
+        assert!(
+            DiagnosticReporter::save_report_with_diff(&json_path, &issues, 80, &[], 0, &[], None)
+                .is_ok()
+        );
         assert!(
             std::fs::read_to_string(&json_path)
                 .unwrap()
@@ -978,12 +943,13 @@ mod tests {
 
     #[test]
     fn a_pipe_in_a_title_or_a_cell_does_not_add_a_column() {
-        let md = DiagnosticReporter::to_markdown(
+        let md = DiagnosticReporter::to_markdown_with_diff(
             &[finding("Cache | stale", "details")],
             60,
             &[audit_entry("Repair | retry", "two | cells")],
             0,
             &[],
+            None,
         );
         let (outside, _) = outside_and_blocks(&md);
         assert_eq!(outside.lines().filter(|l| l.starts_with('|')).count(), 3);
@@ -995,7 +961,14 @@ mod tests {
     #[test]
     fn a_fence_longer_than_any_backtick_run_in_the_details_holds_them() {
         let details = "before\n```\nmiddle\n````\nafter";
-        let md = DiagnosticReporter::to_markdown(&[finding("Title", details)], 60, &[], 0, &[]);
+        let md = DiagnosticReporter::to_markdown_with_diff(
+            &[finding("Title", details)],
+            60,
+            &[],
+            0,
+            &[],
+            None,
+        );
         let (outside, blocks) = outside_and_blocks(&md);
         assert_eq!(blocks, vec![(5, details.to_string())]);
         assert!(outside.contains(r"**Recommended fix:** A fix\."));
@@ -1004,12 +977,13 @@ mod tests {
     #[test]
     fn a_tag_in_a_name_is_shown_as_text_not_markup() {
         let tag = "<img src=x onerror=alert(1)>";
-        let md = DiagnosticReporter::to_markdown(
+        let md = DiagnosticReporter::to_markdown_with_diff(
             &[finding(tag, "details")],
             60,
             &[audit_entry(tag, "details")],
             0,
             &[],
+            None,
         );
         let (outside, _) = outside_and_blocks(&md);
         for line in outside.lines() {
@@ -1027,12 +1001,13 @@ mod tests {
     fn a_line_break_in_a_value_stays_on_its_line() {
         let mut issue = finding("Title", "details");
         issue.description = "first\n# not a heading\n| not a cell |".to_string();
-        let md = DiagnosticReporter::to_markdown(
+        let md = DiagnosticReporter::to_markdown_with_diff(
             &[issue],
             60,
             &[audit_entry("Title", "one\r\ntwo")],
             0,
             &[],
+            None,
         );
         let (outside, _) = outside_and_blocks(&md);
         assert!(
@@ -1050,7 +1025,8 @@ mod tests {
         let mut partial = audit_entry("Scan", "1 failed");
         partial.status = "PARTIAL".to_string();
 
-        let html = DiagnosticReporter::to_html(&[], 100, &[cancelled, partial], 0, &[]);
+        let html =
+            DiagnosticReporter::to_html_with_diff(&[], 100, &[cancelled, partial], 0, &[], None);
         assert!(html.contains("<span class=\"badge badge-warn\">CANCELLED</span>"));
         assert!(html.contains("<span class=\"badge badge-warn\">PARTIAL</span>"));
     }
@@ -1098,9 +1074,10 @@ mod tests {
         let diff = prev.diff_against(&curr);
 
         // JSON includes `scan_diff` only when provided.
-        let json_none: serde_json::Value =
-            serde_json::from_str(&DiagnosticReporter::to_json(&[still.clone()], 80, &[], &[]))
-                .unwrap();
+        let json_none: serde_json::Value = serde_json::from_str(
+            &DiagnosticReporter::to_json_with_diff(&[still.clone()], 80, &[], &[], None),
+        )
+        .unwrap();
         assert!(json_none.get("scan_diff").is_none());
 
         let json_some: serde_json::Value = serde_json::from_str(
@@ -1123,7 +1100,7 @@ mod tests {
         assert!(md.contains(r"Broken \<DNS\>"), "{md}");
         assert!(md.contains("New issue"), "{md}");
         assert!(
-            !DiagnosticReporter::to_markdown(&[still.clone()], 80, &[], 0, &[])
+            !DiagnosticReporter::to_markdown_with_diff(&[still.clone()], 80, &[], 0, &[], None)
                 .contains("## Changes Since Last Scan")
         );
 
@@ -1140,7 +1117,8 @@ mod tests {
         assert!(html.contains("+20 health"), "{html}");
         assert!(html.contains("Broken &lt;DNS&gt;"), "{html}");
         assert!(
-            !DiagnosticReporter::to_html(&[], 100, &[], 0, &[]).contains("Changes Since Last Scan")
+            !DiagnosticReporter::to_html_with_diff(&[], 100, &[], 0, &[], None)
+                .contains("Changes Since Last Scan")
         );
     }
 

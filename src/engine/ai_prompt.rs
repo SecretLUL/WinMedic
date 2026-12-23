@@ -104,15 +104,7 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
         }
     }
 
-    let crit_count = open
-        .iter()
-        .filter(|i| i.severity == Severity::Critical)
-        .count();
-    let warn_count = open
-        .iter()
-        .filter(|i| i.severity == Severity::Warning)
-        .count();
-    let info_count = open.iter().filter(|i| i.severity == Severity::Info).count();
+    let (crit_count, warn_count, info_count) = Severity::counts(open.iter().copied());
     let advice_count = open.iter().filter(|i| i.advice_only).count();
 
     // 2. System context block.
@@ -164,8 +156,18 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
             diff.current_health_score,
             delta_str
         );
-        append_diff_list(&mut out, "Resolved", &diff.resolved);
-        append_diff_list(&mut out, "New", &diff.new);
+        append_title_list(
+            &mut out,
+            "Resolved",
+            diff.resolved.iter().map(|i| i.title.as_str()),
+            Some(MAX_DIFF_ITEMS),
+        );
+        append_title_list(
+            &mut out,
+            "New",
+            diff.new.iter().map(|i| i.title.as_str()),
+            Some(MAX_DIFF_ITEMS),
+        );
     }
 
     // 4. Incomplete checks (if any module left checks unverified).
@@ -183,11 +185,7 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
     } else {
         open.sort_by_key(|issue| finding_priority_key(issue));
         for (idx, issue) in open.iter().enumerate() {
-            let sev = match issue.severity {
-                Severity::Critical => "CRITICAL",
-                Severity::Warning => "WARNING",
-                Severity::Info => "INFO",
-            };
+            let sev = issue.severity.name();
             let kind_tag = if issue.fix_error.is_some() {
                 "REPAIR FAILED"
             } else if issue.advice_only {
@@ -253,35 +251,20 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
     if !restart_pending.is_empty() || !fixed.is_empty() {
         out.push_str("\n## Already Handled in This Session\n");
         if !restart_pending.is_empty() {
-            let titles: Vec<String> = restart_pending
-                .iter()
-                .map(|i| collapse_whitespace(&i.title))
-                .collect();
-            let _ = writeln!(
-                out,
-                "- Waiting for Windows restart ({}): {}",
-                restart_pending.len(),
-                titles.join("; ")
+            append_title_list(
+                &mut out,
+                &format!("Waiting for Windows restart ({})", restart_pending.len()),
+                restart_pending.iter().map(|i| i.title.as_str()),
+                None,
             );
         }
         if !fixed.is_empty() {
-            let titles: Vec<String> = fixed
-                .iter()
-                .take(MAX_DIFF_ITEMS)
-                .map(|i| collapse_whitespace(&i.title))
-                .collect();
-            let more = fixed.len().saturating_sub(MAX_DIFF_ITEMS);
-            if more > 0 {
-                let _ = writeln!(
-                    out,
-                    "- Fixed ({}): {} (+{} more)",
-                    fixed.len(),
-                    titles.join("; "),
-                    more
-                );
-            } else {
-                let _ = writeln!(out, "- Fixed ({}): {}", fixed.len(), titles.join("; "));
-            }
+            append_title_list(
+                &mut out,
+                &format!("Fixed ({})", fixed.len()),
+                fixed.iter().map(|i| i.title.as_str()),
+                Some(MAX_DIFF_ITEMS),
+            );
         }
     }
 
@@ -299,15 +282,39 @@ pub fn build_ai_prompt(input: &AiPromptInput<'_>, ctx: &AiPromptContext) -> Stri
     ctx.identity.scrub_for_sharing(&out)
 }
 
+/// Modules whose findings always receive the expanded diagnostic-details budget.
+const HIGH_SIGNAL_MODULES: &[&str] = &[
+    "crash_analysis",
+    "whea",
+    "memory",
+    "storage",
+    "system_integrity",
+    "power_battery",
+    "offline",
+];
+
+/// Finding ID prefixes that receive the expanded diagnostic-details budget.
+const HIGH_SIGNAL_ID_PREFIXES: &[&str] = &[
+    "crash_",
+    "whea_",
+    "storage_",
+    "audio_apo_crash_",
+    "dev_vulkan_",
+    "power_",
+    "tweak_temp_user_profile",
+    "tweak_bcd_",
+    "tweak_uac_",
+    "tweak_pol_",
+    "tweak_secure_boot_",
+    "tweak_hvci_",
+    "tweak_firewall_",
+    "offline_",
+];
+
 /// Sort key for open findings:
-/// 1. Severity (Critical -> Warning -> Info)
+/// 1. Severity (`Critical < Warning < Info` via derived `Ord`)
 /// 2. Diagnostic priority (Failed repair / Advice-only / Hardware & stability first)
-fn finding_priority_key(issue: &Issue) -> (u8, u8) {
-    let sev_rank = match issue.severity {
-        Severity::Critical => 0,
-        Severity::Warning => 1,
-        Severity::Info => 2,
-    };
+fn finding_priority_key(issue: &Issue) -> (Severity, u8) {
     let focus_rank = if issue.fix_error.is_some() {
         0
     } else if issue.advice_only {
@@ -317,7 +324,7 @@ fn finding_priority_key(issue: &Issue) -> (u8, u8) {
     } else {
         3
     };
-    (sev_rank, focus_rank)
+    (issue.severity, focus_rank)
 }
 
 /// Whether `issue` carries rich diagnostic signals (stop codes, WHEA, SMART,
@@ -327,32 +334,12 @@ fn finding_priority_key(issue: &Issue) -> (u8, u8) {
 /// offline rescue, crash timeline, or manual advice) that deserve the larger
 /// technical-details budget.
 fn is_high_signal_diagnostic(issue: &Issue) -> bool {
-    if issue.advice_only || issue.fix_error.is_some() {
-        return true;
-    }
-    matches!(
-        issue.module_id.as_str(),
-        "crash_analysis"
-            | "whea"
-            | "memory"
-            | "storage"
-            | "system_integrity"
-            | "power_battery"
-            | "offline"
-    ) || issue.id.starts_with("crash_")
-        || issue.id.starts_with("whea_")
-        || issue.id.starts_with("storage_")
-        || issue.id.starts_with("audio_apo_crash_")
-        || issue.id.starts_with("dev_vulkan_")
-        || issue.id.starts_with("power_")
-        || issue.id.starts_with("tweak_temp_user_profile")
-        || issue.id.starts_with("tweak_bcd_")
-        || issue.id.starts_with("tweak_uac_")
-        || issue.id.starts_with("tweak_pol_")
-        || issue.id.starts_with("tweak_secure_boot_")
-        || issue.id.starts_with("tweak_hvci_")
-        || issue.id.starts_with("tweak_firewall_")
-        || issue.id.starts_with("offline_")
+    issue.advice_only
+        || issue.fix_error.is_some()
+        || HIGH_SIGNAL_MODULES.contains(&issue.module_id.as_str())
+        || HIGH_SIGNAL_ID_PREFIXES
+            .iter()
+            .any(|prefix| issue.id.starts_with(prefix))
 }
 
 /// Extract clean, compact, non-empty technical detail lines within a bounded
@@ -397,20 +384,19 @@ fn compact_technical_details(issue: &Issue) -> String {
     kept.join("\n")
 }
 
-fn append_diff_list(
-    out: &mut String,
-    label: &str,
-    items: &[crate::engine::scan_diff::SnapshotIssue],
-) {
-    if items.is_empty() {
+fn append_title_list<'a, I>(out: &mut String, label: &str, titles: I, cap: Option<usize>)
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let iter = titles.into_iter();
+    let total = iter.len();
+    if total == 0 {
         return;
     }
-    let names: Vec<String> = items
-        .iter()
-        .take(MAX_DIFF_ITEMS)
-        .map(|i| collapse_whitespace(&i.title))
-        .collect();
-    let more = items.len().saturating_sub(MAX_DIFF_ITEMS);
+    let limit = cap.unwrap_or(total);
+    let names: Vec<String> = iter.take(limit).map(collapse_whitespace).collect();
+    let more = total.saturating_sub(limit);
     if more > 0 {
         let _ = writeln!(out, "- {label}: {} (+{more} more)", names.join("; "));
     } else {

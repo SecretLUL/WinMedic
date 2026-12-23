@@ -48,12 +48,17 @@ impl Severity {
         }
     }
 
-    pub fn short_label(&self) -> &'static str {
-        match self {
-            Severity::Critical => "CRIT",
-            Severity::Warning => "WARN",
-            Severity::Info => "INFO",
+    /// Count `(critical, warning, info)` findings in `issues` in a single pass.
+    pub fn counts<'a>(issues: impl IntoIterator<Item = &'a Issue>) -> (usize, usize, usize) {
+        let (mut crit, mut warn, mut info) = (0, 0, 0);
+        for issue in issues {
+            match issue.severity {
+                Self::Critical => crit += 1,
+                Self::Warning => warn += 1,
+                Self::Info => info += 1,
+            }
         }
+        (crit, warn, info)
     }
 }
 
@@ -160,6 +165,57 @@ pub enum RepairPhase {
     RebootAndRemaining,
 }
 
+/// Non-rebooting prerequisite services required by Phase 1 network and clock
+/// repairs (`Dhcp`, `nsi`, `Wcmsvc`, `WlanSvc`, `W32Time`).
+const NETWORK_TIME_SERVICE_IDS: &[&str] = &[
+    "tweak_svc_dhcp",
+    "tweak_svc_nsi",
+    "tweak_svc_wcmsvc",
+    "tweak_svc_wlansvc",
+    "tweak_svc_w32time",
+];
+
+const COMPONENT_STORE_IDS: &[&str] = &[
+    "sys_dism_corrupt",
+    "offline_dism_corrupt",
+    "offline_pending_updates",
+];
+
+const SYSTEM_FILES_IDS: &[&str] = &["sys_sfc_corrupt", "offline_sfc_corrupt"];
+
+const NETWORK_PHASE_SUBSTRINGS: &[&str] = &["nrpt", "autoconfig", "pac_proxy", "ncsi"];
+
+const POLICIES_PREFIXES: &[&str] = &[
+    "wu_svc_",
+    "tweak_svc_",
+    "tweak_policy",
+    "tweak_bcd",
+    "tweak_hypervisor_",
+    "tweak_ifeo",
+    "tweak_tls",
+    "tweak_authroot",
+    "tweak_winlogon",
+    "tweak_shell",
+    "tweak_firewall_",
+    "tweak_file_assoc_",
+    "tweak_appinit_",
+    "tweak_msi_",
+    "tweak_system_path_",
+    "net_capi2_",
+    "audio_svc_",
+    "dev_vulkan_",
+    "search_index_",
+    "shell_folder_",
+];
+
+const POLICIES_SUBSTRINGS: &[&str] = &[
+    "_bcd_", "ifeo", "winlogon", "authroot", "tls_", "_tls", "wlansvc", "bthserv", "policy",
+];
+
+const STORAGE_CLEANUP_IDS: &[&str] = &["wu_cache_bloat", "crash_stale_dumps"];
+
+const CRASH_POLICIES_SUBSTRINGS: &[&str] = &["throttle", "cpu", "power"];
+
 impl RepairPhase {
     /// Human-readable phase label for logs and diagnostics.
     pub fn label(self) -> &'static str {
@@ -188,15 +244,12 @@ impl RepairPhase {
         let module = issue.module_id.as_str();
 
         // Phase 4 & Phase 5: DISM (and offline pending update revert) must always precede SFC.
-        if id == "sys_dism_corrupt"
-            || id == "offline_dism_corrupt"
-            || id == "offline_pending_updates"
+        if COMPONENT_STORE_IDS.contains(&id.as_str())
             || (matches!(module, "system_integrity" | "offline") && id.contains("dism"))
         {
             return Self::ComponentStore;
         }
-        if id == "sys_sfc_corrupt"
-            || id == "offline_sfc_corrupt"
+        if SYSTEM_FILES_IDS.contains(&id.as_str())
             || (matches!(module, "system_integrity" | "offline") && id.contains("sfc"))
         {
             return Self::SystemFiles;
@@ -211,16 +264,11 @@ impl RepairPhase {
         if id.starts_with("tweak_hosts") || id == "clock_offset" {
             return Self::NetworkAndTime;
         }
-        if module == "network" && !issue.requires_reboot && !id.starts_with("net_capi2_") {
-            return Self::NetworkAndTime;
-        }
         if !issue.requires_reboot
             && !id.starts_with("net_capi2_")
-            && (id.starts_with("net_")
-                || id.contains("nrpt")
-                || id.contains("autoconfig")
-                || id.contains("pac_proxy")
-                || id.contains("ncsi"))
+            && (module == "network"
+                || id.starts_with("net_")
+                || NETWORK_PHASE_SUBSTRINGS.iter().any(|s| id.contains(s)))
         {
             return Self::NetworkAndTime;
         }
@@ -231,42 +279,15 @@ impl RepairPhase {
         // disabled core/update/VSS/BT/audio services (plus any reboot-requiring
         // network services such as Dnscache).
         if id == "sys_vss_disabled"
-            || id.starts_with("wu_svc_")
-            || id.starts_with("tweak_svc_")
-            || id.starts_with("tweak_policy")
-            || id.starts_with("tweak_bcd")
-            || id.starts_with("tweak_hypervisor_")
-            || id.starts_with("tweak_ifeo")
-            || id.starts_with("tweak_tls")
-            || id.starts_with("tweak_authroot")
-            || id.starts_with("tweak_winlogon")
-            || id.starts_with("tweak_shell")
-            || id.starts_with("tweak_firewall_")
-            || id.starts_with("tweak_file_assoc_")
-            || id.starts_with("tweak_appinit_")
-            || id.starts_with("tweak_msi_")
-            || id.starts_with("tweak_system_path_")
-            || id.starts_with("net_capi2_")
-            || id.starts_with("audio_svc_")
-            || id.starts_with("dev_vulkan_")
-            || id.starts_with("search_index_")
-            || id.starts_with("shell_folder_")
-            || id.contains("_bcd_")
-            || id.contains("ifeo")
-            || id.contains("winlogon")
-            || id.contains("authroot")
-            || id.contains("tls_")
-            || id.contains("_tls")
-            || id.contains("wlansvc")
-            || id.contains("bthserv")
-            || id.contains("policy")
+            || POLICIES_PREFIXES.iter().any(|p| id.starts_with(p))
+            || POLICIES_SUBSTRINGS.iter().any(|s| id.contains(s))
         {
             return Self::PoliciesAndServices;
         }
 
         // Phase 3 explicit overrides (cache cleanup inside windows_updates,
         // stale crash dumps, VSS shadow storage expansion).
-        if id == "wu_cache_bloat" || id == "crash_stale_dumps" || id.starts_with("storage_vss_") {
+        if STORAGE_CLEANUP_IDS.contains(&id.as_str()) || id.starts_with("storage_vss_") {
             return Self::StorageAndCleanup;
         }
 
@@ -283,18 +304,15 @@ impl RepairPhase {
             "tweaks" | "devices" | "windows_updates" | "registry_startup" | "scheduled_tasks"
             | "system_integrity" | "search_index" | "shell_folders" => Self::PoliciesAndServices,
             "system_cleaner" | "storage" | "page_file" => Self::StorageAndCleanup,
-            "crash_analysis" => {
-                if id.contains("throttle") || id.contains("cpu") || id.contains("power") {
-                    Self::PoliciesAndServices
-                } else {
-                    Self::RebootAndRemaining
-                }
+            "crash_analysis" if CRASH_POLICIES_SUBSTRINGS.iter().any(|s| id.contains(s)) => {
+                Self::PoliciesAndServices
             }
             _ => Self::RebootAndRemaining,
         }
     }
 
-    /// Deterministic sub-ordering within a [`RepairPhase`].
+    /// Deterministic sub-ordering within `self` when the caller has already
+    /// computed [`Issue::effective_repair_phase`].
     ///
     /// Within Phase 1 (`NetworkAndTime`), concurrent scan completion order must
     /// not let `clock_offset` or network repairs run before their prerequisite
@@ -305,8 +323,8 @@ impl RepairPhase {
     /// - `2`: `clock_offset` (NTP resync requires `W32Time` and working network)
     ///
     /// Other phases return `0` to preserve stable relative order.
-    pub(crate) fn intra_phase_rank(issue: &Issue) -> u8 {
-        if issue.effective_repair_phase() != Self::NetworkAndTime {
+    pub(crate) fn intra_phase_rank_for(self, issue: &Issue) -> u8 {
+        if self != Self::NetworkAndTime {
             return 0;
         }
         if is_network_or_time_service_id(&issue.id) {
@@ -317,19 +335,19 @@ impl RepairPhase {
             1
         }
     }
+
+    /// Deterministic sub-ordering within a [`RepairPhase`].
+    pub(crate) fn intra_phase_rank(issue: &Issue) -> u8 {
+        issue.effective_repair_phase().intra_phase_rank_for(issue)
+    }
 }
 
 /// Non-rebooting prerequisite services required by Phase 1 network and clock
 /// repairs (`Dhcp`, `nsi`, `Wcmsvc`, `WlanSvc`, `W32Time`).
 pub(crate) fn is_network_or_time_service_id(id: &str) -> bool {
-    matches!(
-        id.to_ascii_lowercase().as_str(),
-        "tweak_svc_dhcp"
-            | "tweak_svc_nsi"
-            | "tweak_svc_wcmsvc"
-            | "tweak_svc_wlansvc"
-            | "tweak_svc_w32time"
-    )
+    NETWORK_TIME_SERVICE_IDS
+        .iter()
+        .any(|svc| id.eq_ignore_ascii_case(svc))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
