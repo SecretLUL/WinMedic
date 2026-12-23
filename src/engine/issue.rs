@@ -397,6 +397,7 @@ impl Issue {
     // scan path, so it is tracked separately rather than hidden behind a
     // crate-wide lint allow.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(test, track_caller)]
     pub fn new(
         id: impl Into<String>,
         module_id: impl Into<String>,
@@ -409,9 +410,13 @@ impl Issue {
         recommended_fix: impl Into<String>,
         fix_steps: Vec<String>,
     ) -> Self {
+        let id = id.into();
+        let module_id = module_id.into();
+        #[cfg(test)]
+        assert_has_a_kind(&id, &module_id, std::panic::Location::caller().file());
         Self {
-            id: id.into(),
-            module_id: module_id.into(),
+            id,
+            module_id,
             title: title.into(),
             category: category.into(),
             severity,
@@ -543,6 +548,24 @@ impl Issue {
     /// The dependency phase this finding executes in during a repair run.
     pub fn effective_repair_phase(&self) -> RepairPhase {
         RepairPhase::classify(self)
+    }
+}
+
+/// Fails the test of a check that makes a finding
+/// [`crate::utils::usage_data::fix_kind`] does not know: its repairs would be
+/// counted as `other`, and nothing else would say so (#428).
+///
+/// Only for findings made in `src/modules`; other tests make up their IDs.
+/// The offline checks are left out, they never report usage data.
+#[cfg(test)]
+fn assert_has_a_kind(id: &str, module_id: &str, made_in: &str) {
+    let by_a_check = made_in.replace('\\', "/").contains("src/modules/");
+    if by_a_check && module_id != "offline" {
+        assert_ne!(
+            crate::utils::usage_data::fix_kind(id),
+            "other",
+            "add the finding '{id}' to usage_data::fix_kind"
+        );
     }
 }
 
