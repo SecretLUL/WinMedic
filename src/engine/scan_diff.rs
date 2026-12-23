@@ -10,7 +10,7 @@ use crate::engine::issue::{Issue, Severity};
 use crate::utils::fs_stats::{read_to_string_bounded_no_follow, write_atomic_no_follow};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// File name of the compact scan snapshot inside `%ProgramData%\WinMedic`.
@@ -135,8 +135,7 @@ impl ScanDiff {
     /// Compute the delta from `previous` to `current`, preserving each scan's
     /// finding order within `resolved`, `persisting`, and `new`.
     pub fn compute(previous: &ScanSnapshot, current: &ScanSnapshot) -> Self {
-        let prev_by_id: HashMap<&str, &SnapshotIssue> =
-            previous.issues.iter().map(|i| (i.id.as_str(), i)).collect();
+        let prev_ids: HashSet<&str> = previous.issues.iter().map(|i| i.id.as_str()).collect();
         let curr_ids: HashSet<&str> = current.issues.iter().map(|i| i.id.as_str()).collect();
 
         let resolved: Vec<SnapshotIssue> = previous
@@ -149,7 +148,7 @@ impl ScanDiff {
         let mut persisting = Vec::new();
         let mut new = Vec::new();
         for issue in &current.issues {
-            if prev_by_id.contains_key(issue.id.as_str()) {
+            if prev_ids.contains(issue.id.as_str()) {
                 persisting.push(issue.clone());
             } else {
                 new.push(issue.clone());
@@ -170,11 +169,6 @@ impl ScanDiff {
     /// Signed change in health score (`current - previous`).
     pub fn health_score_delta(&self) -> i16 {
         i16::from(self.current_health_score) - i16::from(self.previous_health_score)
-    }
-
-    /// Whether any findings were resolved or newly introduced.
-    pub fn has_changes(&self) -> bool {
-        !self.resolved.is_empty() || !self.new.is_empty()
     }
 
     /// Concise single-line human summary suitable for CLI output, banners, and
@@ -402,7 +396,6 @@ mod tests {
         assert_eq!(diff.previous_timestamp, "2026-12-12 09:00:00");
         assert_eq!(diff.current_timestamp, "2026-12-12 12:00:00");
         assert_eq!(diff.health_score_delta(), 0);
-        assert!(diff.has_changes());
 
         assert_eq!(diff.resolved.len(), 1);
         assert_eq!(diff.resolved[0].id, "net_dns_failure");

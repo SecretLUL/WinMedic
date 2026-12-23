@@ -1,6 +1,7 @@
 //! Advanced mode Home view-model builder and shared formatting helpers.
 
 use crate::app::App;
+use crate::app::state::ModuleScanProgress;
 use crate::engine::issue::{Issue, Severity};
 use crate::engine::scan_diff::ScanDiff;
 use crate::gui::bridge::{LogKind, UiModels, sync_vec_model};
@@ -59,6 +60,20 @@ pub(super) fn health_rating(score: u8, incomplete: bool) -> (i32, &'static str) 
         (50.., _) => (2, "Fair"),
         _ => (3, "Needs attention"),
     }
+}
+
+/// Headline tone for the most severe finding present (`3 = red` for Critical,
+/// `2 = amber` for Warning, `4 = blue` for Info or empty).
+pub(super) fn worst_severity_tone(severities: impl IntoIterator<Item = Severity>) -> i32 {
+    let mut tone = 4;
+    for severity in severities {
+        match severity {
+            Severity::Critical => return 3,
+            Severity::Warning => tone = 2,
+            Severity::Info => {}
+        }
+    }
+    tone
 }
 
 pub(crate) fn plural(count: usize, noun: &str) -> String {
@@ -141,6 +156,285 @@ pub(crate) fn format_scan_diff(diff: &ScanDiff) -> (String, String, i32) {
         ("Unchanged".to_string(), 0)
     };
     (summary, badge, tone)
+}
+
+fn apply_scanning_stage(state: &mut HomeState, app: &App) {
+    state.stage = 1;
+    state.headline = "Scanning this PC...".into();
+    state.headline_tone = 4;
+    state.body_text = SharedString::new();
+    state.progress_fraction = f32::from(app.scan.overall_progress) / 100.0;
+    state.progress_indeterminate = app.scan.overall_progress == 0;
+    let done_modules = app
+        .scan
+        .module_progress_list
+        .iter()
+        .filter(|m| m.is_done)
+        .count();
+    let total_modules = app.scan.module_progress_list.len();
+    let mut parts = vec![format!("{}% complete", app.scan.overall_progress)];
+    if total_modules > 0 {
+        parts.push(format!(
+            "{done_modules} of {total_modules} modules finished"
+        ));
+    }
+    if let Some(elapsed) = app.scan_elapsed() {
+        parts.push(format!("running for {}", format_duration(elapsed)));
+    }
+    state.progress_line = parts.join(" · ").into();
+    state.cancel_label = "Cancel scan".into();
+}
+
+fn apply_repairing_stage(state: &mut HomeState, app: &App) {
+    state.stage = 2;
+    state.headline = if app.dry_run {
+        "Simulating repairs...".into()
+    } else {
+        "Repairing...".into()
+    };
+    state.headline_tone = if app.repair.failed_count > 0 { 2 } else { 4 };
+    state.body_text = SharedString::new();
+    let done = app.repair.fixed_count + app.repair.failed_count;
+    state.progress_fraction = app.repair_fraction();
+    state.progress_indeterminate = state.progress_fraction <= 0.0;
+    state.progress_warn = app.repair.failed_count > 0;
+    let mut line = format!("{done} of {} done", app.repair.total_to_fix);
+    if !app.repair.current_fix_title.is_empty() {
+        line.push_str(&format!(" · now: {}", app.repair.current_fix_title));
+    }
+    if let Some(percent) = app.repair.step_percent {
+        line.push_str(&format!(" · {percent:.0}%"));
+    }
+    if let Some(elapsed) = app.repair_step_elapsed() {
+        line.push_str(&format!(" · running for {}", format_duration(elapsed)));
+    }
+    state.progress_line = line.into();
+    state.cancel_label = "Cancel repair".into();
+}
+
+fn apply_scanned_stage(
+    state: &mut HomeState,
+    app: &App,
+    open: usize,
+    selected: usize,
+    failed_checks: usize,
+) {
+    state.stage = 3;
+    if open == 0 {
+        if failed_checks > 0 {
+            state.headline = format!(
+                "No open findings, but {} could not run",
+                plural(failed_checks, "check")
+            )
+            .into();
+            state.headline_tone = 2;
+        } else {
+            state.headline = "No open findings".into();
+            state.headline_tone = 1;
+        }
+        state.body_text = SharedString::new();
+    } else {
+        state.headline = format!(
+            "{open} open {}",
+            if open == 1 { "finding" } else { "findings" }
+        )
+        .into();
+        state.headline_tone = worst_severity_tone(
+            app.issues
+                .iter()
+                .filter(|i| !i.is_fixed)
+                .map(|i| i.severity),
+        );
+        state.body_text = if app.dry_run {
+            "Simulation mode is active — no system changes or restore points will be made.".into()
+        } else if app.config.create_vss_before_repair {
+            if deletes_ticked_files(app) {
+                "A System Restore point is created before repairs run. Deleted files cannot be recovered."
+                    .into()
+            } else {
+                "A System Restore point is created automatically before repairs run.".into()
+            }
+        } else {
+            "System Restore points are switched off in Settings.".into()
+        };
+        let hidden = app.selected_but_hidden();
+        if hidden > 0 {
+            state.body_text = format!(
+                "The filter hides {hidden} of the {} selected. Repair includes them.",
+                plural(selected, "finding")
+            )
+            .into();
+            state.body_is_caution = true;
+        }
+    }
+
+    state.last_scan_text = match (&app.scan.last_timestamp, app.scan.duration) {
+        (Some(ts), Some(dur)) => format!("Last scan: {ts} ({})", format_duration(dur)).into(),
+        (Some(ts), None) => format!("Last scan: {ts}").into(),
+        (None, Some(dur)) => format!("Last scan took {}", format_duration(dur)).into(),
+        (None, None) => SharedString::new(),
+    };
+    if let Some((repaired, failed)) = app.repair.last_repair {
+        state.has_last_repair = true;
+        state.last_repaired_text = format!("{repaired} repaired").into();
+        if failed > 0 {
+            state.last_failed_text = format!("{failed} failed").into();
+        }
+    }
+    if let Some(planned) = app.repair.last_simulation.filter(|_| app.dry_run) {
+        state.last_simulation_text = format!("Last simulation: {planned} planned").into();
+    }
+    if let Some(ref diff) = app.scan.last_diff {
+        let (summary, badge, tone) = format_scan_diff(diff);
+        state.diff_summary = summary.into();
+        state.diff_badge = badge.into();
+        state.diff_tone = tone;
+    }
+}
+
+fn build_scanning_check_row(
+    module: &ModuleScanProgress,
+    status: Option<&ModuleStatus>,
+    partly: bool,
+) -> ModuleCheckItem {
+    let (status_text, status_tone) = if module.failure.is_some() {
+        ("Failed".to_string(), 3)
+    } else if module.is_done {
+        match status {
+            Some(ModuleStatus::Passed) if partly => ("Partly checked".to_string(), 2),
+            Some(ModuleStatus::Passed) => ("Done".to_string(), 1),
+            Some(ModuleStatus::Warning(n)) => (plural(*n, "warning"), 2),
+            Some(ModuleStatus::Critical(n)) => (format!("{n} critical"), 3),
+            Some(ModuleStatus::Failed(_)) => ("Failed".to_string(), 3),
+            _ => ("Done".to_string(), 1),
+        }
+    } else if !module.step.is_empty() || module.percent > 0 {
+        (format!("Running ({}%)", module.percent), 4)
+    } else {
+        ("Waiting".to_string(), 0)
+    };
+
+    let elapsed_text = module
+        .step_elapsed()
+        .filter(|e| *e >= Duration::from_secs(3))
+        .map(|e| format!("({})", format_duration(e)))
+        .unwrap_or_default();
+    let has_failure = module.failure.is_some() || matches!(status, Some(ModuleStatus::Failed(_)));
+    let step_text = match (&module.failure, status) {
+        (Some(err), _) | (None, Some(ModuleStatus::Failed(err))) => err.clone(),
+        _ if module.is_done => String::new(),
+        _ => module.step.clone(),
+    };
+    let percent = if module.is_done && !has_failure {
+        1.0
+    } else {
+        f32::from(module.percent) / 100.0
+    };
+
+    ModuleCheckItem {
+        id: module.id.clone().into(),
+        name: module.name.clone().into(),
+        percent,
+        is_done: module.is_done,
+        has_failure,
+        step_text: step_text.into(),
+        elapsed_text: elapsed_text.into(),
+        status_text: status_text.into(),
+        status_tone,
+    }
+}
+
+fn build_idle_check_row(
+    module: &ModuleScanProgress,
+    status: Option<&ModuleStatus>,
+    partly: bool,
+    scanned: bool,
+) -> ModuleCheckItem {
+    let (status_text, status_tone) = match status {
+        Some(ModuleStatus::Passed) if partly => ("Partly checked".to_string(), 2),
+        Some(ModuleStatus::Passed) => ("Passed".to_string(), 1),
+        Some(ModuleStatus::Warning(n)) => (with_gap(plural(*n, "warning"), partly), 2),
+        Some(ModuleStatus::Critical(n)) => (with_gap(plural(*n, "critical finding"), partly), 3),
+        Some(ModuleStatus::Failed(_)) => ("Failed".to_string(), 3),
+        Some(ModuleStatus::Scanning) => ("Running".to_string(), 4),
+        Some(ModuleStatus::Idle) | None => {
+            if scanned {
+                ("Skipped".to_string(), 0)
+            } else {
+                (String::new(), 0)
+            }
+        }
+    };
+
+    let has_failure = matches!(status, Some(ModuleStatus::Failed(_)));
+    let step_text = match status {
+        Some(ModuleStatus::Failed(err)) => err.clone(),
+        _ => String::new(),
+    };
+    let is_done = !matches!(
+        status,
+        Some(ModuleStatus::Idle | ModuleStatus::Scanning) | None
+    );
+    let percent = if matches!(
+        status,
+        Some(ModuleStatus::Passed | ModuleStatus::Warning(_) | ModuleStatus::Critical(_))
+    ) {
+        1.0
+    } else {
+        0.0
+    };
+
+    ModuleCheckItem {
+        id: module.id.clone().into(),
+        name: module.name.clone().into(),
+        percent,
+        is_done,
+        has_failure,
+        step_text: step_text.into(),
+        elapsed_text: SharedString::new(),
+        status_text: status_text.into(),
+        status_tone,
+    }
+}
+
+fn build_check_rows(app: &App, scanned: bool) -> Vec<ModuleCheckItem> {
+    app.scan
+        .module_progress_list
+        .iter()
+        .map(|module| {
+            let status = app
+                .module_statuses
+                .iter()
+                .find(|(id, ..)| *id == module.id)
+                .map(|(.., status)| status);
+            let partly = app
+                .scan
+                .not_checked
+                .iter()
+                .any(|n| n.module_id == module.id);
+            if app.scan.is_scanning {
+                build_scanning_check_row(module, status, partly)
+            } else {
+                build_idle_check_row(module, status, partly, scanned)
+            }
+        })
+        .collect()
+}
+
+fn build_log_lines(app: &App, log_kind: LogKind) -> Vec<LogLine> {
+    let source = match log_kind {
+        LogKind::Scan => &app.scan.log_messages,
+        LogKind::Repair => &app.repair.console_lines,
+    };
+    let skip = source.len().saturating_sub(MAX_VISIBLE_LOG_LINES);
+    source
+        .iter()
+        .skip(skip)
+        .map(|line| LogLine {
+            text: line.clone().into(),
+            tone: classify_log_tone(line),
+        })
+        .collect()
 }
 
 pub fn build_state(app: &App, log_open: bool, log_kind: LogKind, models: &UiModels) -> HomeState {
@@ -232,269 +526,19 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind, models: &UiMode
     };
 
     if app.scan.is_scanning {
-        state.stage = 1;
-        state.headline = "Scanning this PC...".into();
-        state.headline_tone = 4;
-        state.body_text = SharedString::new();
-        state.progress_fraction = f32::from(app.scan.overall_progress) / 100.0;
-        state.progress_indeterminate = app.scan.overall_progress == 0;
-        let done_modules = app
-            .scan
-            .module_progress_list
-            .iter()
-            .filter(|m| m.is_done)
-            .count();
-        let total_modules = app.scan.module_progress_list.len();
-        let mut parts = vec![format!("{}% complete", app.scan.overall_progress)];
-        if total_modules > 0 {
-            parts.push(format!(
-                "{done_modules} of {total_modules} modules finished"
-            ));
-        }
-        if let Some(elapsed) = app.scan_elapsed() {
-            parts.push(format!("running for {}", format_duration(elapsed)));
-        }
-        state.progress_line = parts.join(" · ").into();
-        state.cancel_label = "Cancel scan".into();
+        apply_scanning_stage(&mut state, app);
     } else if app.repair.is_fixing {
-        state.stage = 2;
-        state.headline = if app.dry_run {
-            "Simulating repairs...".into()
-        } else {
-            "Repairing...".into()
-        };
-        state.headline_tone = if app.repair.failed_count > 0 { 2 } else { 4 };
-        state.body_text = SharedString::new();
-        let done = app.repair.fixed_count + app.repair.failed_count;
-        state.progress_fraction = app.repair_fraction();
-        state.progress_indeterminate = state.progress_fraction <= 0.0;
-        state.progress_warn = app.repair.failed_count > 0;
-        let mut line = format!("{done} of {} done", app.repair.total_to_fix);
-        if !app.repair.current_fix_title.is_empty() {
-            line.push_str(&format!(" · now: {}", app.repair.current_fix_title));
-        }
-        if let Some(percent) = app.repair.step_percent {
-            line.push_str(&format!(" · {percent:.0}%"));
-        }
-        if let Some(elapsed) = app.repair_step_elapsed() {
-            line.push_str(&format!(" · running for {}", format_duration(elapsed)));
-        }
-        state.progress_line = line.into();
-        state.cancel_label = "Cancel repair".into();
+        apply_repairing_stage(&mut state, app);
     } else if scanned {
-        state.stage = 3;
-        if open == 0 {
-            if failed_checks > 0 {
-                state.headline = format!(
-                    "No open findings, but {} could not run",
-                    plural(failed_checks, "check")
-                )
-                .into();
-                state.headline_tone = 2;
-            } else {
-                state.headline = "No open findings".into();
-                state.headline_tone = 1;
-            }
-            state.body_text = SharedString::new();
-        } else {
-            let worst = [Severity::Critical, Severity::Warning, Severity::Info]
-                .into_iter()
-                .find(|s| app.issues.iter().any(|i| !i.is_fixed && i.severity == *s))
-                .unwrap_or(Severity::Info);
-            state.headline = format!(
-                "{open} open {}",
-                if open == 1 { "finding" } else { "findings" }
-            )
-            .into();
-            state.headline_tone = match worst {
-                Severity::Critical => 3,
-                Severity::Warning => 2,
-                Severity::Info => 4,
-            };
-            state.body_text = if app.dry_run {
-                "Simulation mode is active — no system changes or restore points will be made."
-                    .into()
-            } else if app.config.create_vss_before_repair {
-                if deletes_ticked_files(app) {
-                    "A System Restore point is created before repairs run. Deleted files cannot be recovered."
-                        .into()
-                } else {
-                    "A System Restore point is created automatically before repairs run.".into()
-                }
-            } else {
-                "System Restore points are switched off in Settings.".into()
-            };
-            let hidden = app.selected_but_hidden();
-            if hidden > 0 {
-                state.body_text = format!(
-                    "The filter hides {hidden} of the {} selected. Repair includes them.",
-                    plural(selected, "finding")
-                )
-                .into();
-                state.body_is_caution = true;
-            }
-        }
-
-        state.last_scan_text = match (&app.scan.last_timestamp, app.scan.duration) {
-            (Some(ts), Some(dur)) => format!("Last scan: {ts} ({})", format_duration(dur)).into(),
-            (Some(ts), None) => format!("Last scan: {ts}").into(),
-            (None, Some(dur)) => format!("Last scan took {}", format_duration(dur)).into(),
-            (None, None) => SharedString::new(),
-        };
-        if let Some((repaired, failed)) = app.repair.last_repair {
-            state.has_last_repair = true;
-            state.last_repaired_text = format!("{repaired} repaired").into();
-            if failed > 0 {
-                state.last_failed_text = format!("{failed} failed").into();
-            }
-        }
-        if let Some(planned) = app.repair.last_simulation.filter(|_| app.dry_run) {
-            state.last_simulation_text = format!("Last simulation: {planned} planned").into();
-        }
-        if let Some(ref diff) = app.scan.last_diff {
-            let (summary, badge, tone) = format_scan_diff(diff);
-            state.diff_summary = summary.into();
-            state.diff_badge = badge.into();
-            state.diff_tone = tone;
-        }
+        apply_scanned_stage(&mut state, app, open, selected, failed_checks);
     }
 
-    // Build per-module progress / status rows.
-    let checks: Vec<ModuleCheckItem> = app
-        .scan
-        .module_progress_list
-        .iter()
-        .map(|module| {
-            let status = app
-                .module_statuses
-                .iter()
-                .find(|(id, ..)| *id == module.id)
-                .map(|(.., status)| status);
-            let partly = app
-                .scan
-                .not_checked
-                .iter()
-                .any(|n| n.module_id == module.id);
-            let (status_text, status_tone) = if app.scan.is_scanning {
-                if module.failure.is_some() {
-                    ("Failed".to_string(), 3)
-                } else if module.is_done {
-                    match status {
-                        Some(ModuleStatus::Passed) if partly => ("Partly checked".to_string(), 2),
-                        Some(ModuleStatus::Passed) => ("Done".to_string(), 1),
-                        Some(ModuleStatus::Warning(n)) => (plural(*n, "warning"), 2),
-                        Some(ModuleStatus::Critical(n)) => (format!("{n} critical"), 3),
-                        Some(ModuleStatus::Failed(_)) => ("Failed".to_string(), 3),
-                        _ => ("Done".to_string(), 1),
-                    }
-                } else if !module.step.is_empty() || module.percent > 0 {
-                    (format!("Running ({}%)", module.percent), 4)
-                } else {
-                    ("Waiting".to_string(), 0)
-                }
-            } else {
-                match status {
-                    Some(ModuleStatus::Passed) if partly => ("Partly checked".to_string(), 2),
-                    Some(ModuleStatus::Passed) => ("Passed".to_string(), 1),
-                    Some(ModuleStatus::Warning(n)) => (with_gap(plural(*n, "warning"), partly), 2),
-                    Some(ModuleStatus::Critical(n)) => {
-                        (with_gap(plural(*n, "critical finding"), partly), 3)
-                    }
-                    Some(ModuleStatus::Failed(_)) => ("Failed".to_string(), 3),
-                    Some(ModuleStatus::Scanning) => ("Running".to_string(), 4),
-                    Some(ModuleStatus::Idle) | None => {
-                        if scanned {
-                            ("Skipped".to_string(), 0)
-                        } else {
-                            (String::new(), 0)
-                        }
-                    }
-                }
-            };
-
-            let elapsed_text = if app.scan.is_scanning {
-                module
-                    .step_elapsed()
-                    .filter(|e| *e >= Duration::from_secs(3))
-                    .map(|e| format!("({})", format_duration(e)))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-
-            let has_failure = if app.scan.is_scanning {
-                module.failure.is_some() || matches!(status, Some(ModuleStatus::Failed(_)))
-            } else {
-                matches!(status, Some(ModuleStatus::Failed(_)))
-            };
-
-            let step_text = if app.scan.is_scanning {
-                match (&module.failure, status) {
-                    (Some(err), _) | (None, Some(ModuleStatus::Failed(err))) => err.clone(),
-                    _ if module.is_done => String::new(),
-                    _ => module.step.clone(),
-                }
-            } else {
-                match status {
-                    Some(ModuleStatus::Failed(err)) => err.clone(),
-                    _ => String::new(),
-                }
-            };
-
-            let is_done = if app.scan.is_scanning {
-                module.is_done
-            } else {
-                !matches!(
-                    status,
-                    Some(ModuleStatus::Idle | ModuleStatus::Scanning) | None
-                )
-            };
-
-            let percent = if app.scan.is_scanning {
-                if module.is_done && !has_failure {
-                    1.0
-                } else {
-                    f32::from(module.percent) / 100.0
-                }
-            } else if matches!(
-                status,
-                Some(ModuleStatus::Passed | ModuleStatus::Warning(_) | ModuleStatus::Critical(_))
-            ) {
-                1.0
-            } else {
-                0.0
-            };
-
-            ModuleCheckItem {
-                id: module.id.clone().into(),
-                name: module.name.clone().into(),
-                percent,
-                is_done,
-                has_failure,
-                step_text: step_text.into(),
-                elapsed_text: elapsed_text.into(),
-                status_text: status_text.into(),
-                status_tone,
-            }
-        })
-        .collect();
+    let checks = build_check_rows(app, scanned);
     state.checks = sync_vec_model(&models.checks, &checks);
 
     // Always project active log lines so the header card's `Logs (N)` counter
     // stays live even when the collapsible log drawer is closed.
-    let source = match log_kind {
-        LogKind::Scan => &app.scan.log_messages,
-        LogKind::Repair => &app.repair.console_lines,
-    };
-    let skip = source.len().saturating_sub(MAX_VISIBLE_LOG_LINES);
-    let lines: Vec<LogLine> = source
-        .iter()
-        .skip(skip)
-        .map(|line| LogLine {
-            text: line.clone().into(),
-            tone: classify_log_tone(line),
-        })
-        .collect();
+    let lines = build_log_lines(app, log_kind);
     state.log_lines = sync_vec_model(&models.log_lines, &lines);
 
     state

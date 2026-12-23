@@ -143,11 +143,6 @@ impl PersistedGeometry {
         crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
     }
 
-    /// Persist geometry to WinMedic's standard configuration folder.
-    pub fn save(&self) -> std::io::Result<()> {
-        self.save_to(&geometry_path())
-    }
-
     /// Clamp size and position safely inside `work_area` (at `scale`) so a
     /// restored window can never open off-screen or larger than the monitor.
     pub fn clamped_to(self, work_area: PhysicalRect, scale: f32) -> Self {
@@ -188,18 +183,6 @@ impl PersistedGeometry {
             x,
             y,
             maximized: self.maximized,
-        }
-    }
-
-    /// Convert to a runtime [`Geometry`] without monitor info.
-    pub fn into_geometry(self) -> Geometry {
-        Geometry {
-            size: (self.width, self.height),
-            position: self.x.zip(self.y),
-            maximized: self.maximized,
-            monitor: None,
-            work_area_physical: None,
-            scale: 1.0,
         }
     }
 }
@@ -261,41 +244,6 @@ impl Geometry {
             maximized: self.maximized,
         };
         candidate.is_valid().then_some(candidate)
-    }
-
-    /// Compact legacy text representation: `1600 1000 0`.
-    pub fn stored(&self) -> String {
-        format!(
-            "{} {} {}",
-            self.size.0.round(),
-            self.size.1.round(),
-            u8::from(self.maximized)
-        )
-    }
-
-    /// Parse [`Self::stored`]. Rejects invalid or out-of-range values.
-    pub fn from_stored(text: &str) -> Option<Self> {
-        let mut parts = text.split_whitespace();
-        let width: f32 = parts.next()?.parse().ok()?;
-        let height: f32 = parts.next()?.parse().ok()?;
-        let maximized = match parts.next()? {
-            "0" => false,
-            "1" => true,
-            _ => return None,
-        };
-        let sane = |length: f32, least: f32| {
-            length.is_finite() && (least..=MAX_DIMENSION).contains(&length)
-        };
-        (parts.next().is_none() && sane(width, MIN_SIZE.0) && sane(height, MIN_SIZE.1)).then_some(
-            Self {
-                size: (width, height),
-                position: None,
-                maximized,
-                monitor: None,
-                work_area_physical: None,
-                scale: 1.0,
-            },
-        )
     }
 }
 
@@ -1198,18 +1146,10 @@ mod tests {
         assert!((FHD_AREA.left..=FHD_AREA.right).contains(&clamped.x.unwrap()));
         assert!((FHD_AREA.top..=FHD_AREA.bottom).contains(&clamped.y.unwrap()));
 
-        // ICO entries & stored geometry string round-trip.
+        // ICO entries.
         assert!(!select_ico_entry(EMBEDDED_ICON_ICO, 16).unwrap().is_empty());
         assert!(!select_ico_entry(EMBEDDED_ICON_ICO, 32).unwrap().is_empty());
         assert_eq!(select_ico_entry(&[], 16), None);
-        assert_eq!(
-            Geometry::from_stored("1600 1000 0").unwrap().stored(),
-            "1600 1000 0"
-        );
-        assert!(Geometry::from_stored("2560 1400 1").unwrap().maximized);
-        for bad in ["", "1600", "10 10 0", "NaN 1000 0", "1600 1000 2"] {
-            assert_eq!(Geometry::from_stored(bad), None);
-        }
     }
 
     #[cfg(windows)]

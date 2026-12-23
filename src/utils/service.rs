@@ -76,13 +76,7 @@ const NET_SERVICE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The `START_TYPE` number in `sc qc` output.
 pub fn parse_start_type(sc_qc_output: &str) -> Option<u32> {
-    sc_qc_output.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        if key.trim() != "START_TYPE" {
-            return None;
-        }
-        value.split_whitespace().next()?.parse().ok()
-    })
+    parse_numeric_field(sc_qc_output, "START_TYPE")
 }
 
 /// `STATE` numbers `sc query` prints, the same in every language.
@@ -98,13 +92,7 @@ pub fn is_running_state(state: u32) -> bool {
 
 /// The `STATE` number in `sc query` output.
 pub fn parse_state(sc_query_output: &str) -> Option<u32> {
-    sc_query_output.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        if key.trim() != "STATE" {
-            return None;
-        }
-        value.split_whitespace().next()?.parse().ok()
-    })
+    parse_numeric_field(sc_query_output, "STATE")
 }
 
 /// `TYPE` numbers `sc qc` prints, in hex: a kernel driver and a file system
@@ -151,6 +139,18 @@ fn fields(output: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+fn parse_first_u32(value: &str) -> Option<u32> {
+    value.split_whitespace().next()?.parse().ok()
+}
+
+fn parse_numeric_field(output: &str, field_name: &str) -> Option<u32> {
+    fields(output).find_map(|(key, value)| {
+        (key == field_name)
+            .then_some(value)
+            .and_then(parse_first_u32)
+    })
+}
+
 /// The configuration in `sc qc` output, or `None` when it holds none (the
 /// service is not installed, or `sc` was refused).
 pub fn parse_config(sc_qc_output: &str) -> Option<ServiceConfig> {
@@ -172,12 +172,7 @@ pub fn parse_config(sc_qc_output: &str) -> Option<ServiceConfig> {
                     .next()
                     .and_then(|hex| u32::from_str_radix(hex, 16).ok());
             }
-            "START_TYPE" => {
-                start_type = value
-                    .split_whitespace()
-                    .next()
-                    .and_then(|number| number.parse().ok());
-            }
+            "START_TYPE" => start_type = parse_first_u32(value),
             "DISPLAY_NAME" => display_name = value.to_string(),
             _ if in_dependencies && !value.is_empty() && !value.starts_with('+') => {
                 dependencies.push(value.to_string());
@@ -204,7 +199,6 @@ pub struct ServiceStatus {
 
 /// Every service in `sc query` output, which lists one or many.
 pub fn parse_status_list(sc_query_output: &str) -> Vec<ServiceStatus> {
-    let number = |value: &str| value.split_whitespace().next()?.parse().ok();
     let mut services: Vec<ServiceStatus> = Vec::new();
     for (key, value) in fields(sc_query_output) {
         if key == "SERVICE_NAME" {
@@ -221,12 +215,46 @@ pub fn parse_status_list(sc_query_output: &str) -> Vec<ServiceStatus> {
         };
         match key {
             "DISPLAY_NAME" => service.display_name = value.to_string(),
-            "STATE" => service.state = number(value).unwrap_or(0),
-            "WIN32_EXIT_CODE" => service.exit_code = number(value).unwrap_or(0),
+            "STATE" => service.state = parse_first_u32(value).unwrap_or(0),
+            "WIN32_EXIT_CODE" => service.exit_code = parse_first_u32(value).unwrap_or(0),
             _ => {}
         }
     }
     services
+}
+
+/// Run `sc.exe <subcommand> <service>`, returning `Ok(None)` only when Windows
+/// reports exit code 1060 (`ERROR_SERVICE_DOES_NOT_EXIST`).
+async fn run_sc_query(
+    runner: &dyn CommandRunner,
+    subcommand: &str,
+    service: &str,
+) -> Result<Option<String>, String> {
+    let out = runner
+        .run("sc.exe", &[subcommand, service], SC_QUERY_TIMEOUT)
+        .await?;
+    if !out.success {
+        if out.exit_code == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
+            return Ok(None);
+        }
+        let detail = [out.stdout.trim(), out.stderr.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Err(if detail.is_empty() {
+            format!(
+                "sc {subcommand} '{service}' failed (exit code {:?})",
+                out.exit_code
+            )
+        } else {
+            format!(
+                "sc {subcommand} '{service}' failed (exit code {:?}): {detail}",
+                out.exit_code
+            )
+        });
+    }
+    Ok(Some(out.stdout))
 }
 
 /// Whether the service runs, is stopped, ..., or `None` when `sc query` did
@@ -247,37 +275,16 @@ pub async fn status(
     runner: &dyn CommandRunner,
     service: &str,
 ) -> Result<Option<ServiceStatus>, String> {
-    let out = runner
-        .run("sc.exe", &["query", service], SC_QUERY_TIMEOUT)
-        .await?;
-    if !out.success {
-        if out.exit_code == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
-            return Ok(None);
-        }
-        let detail = [out.stdout.trim(), out.stderr.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        return Err(if detail.is_empty() {
-            format!(
-                "sc query '{service}' failed (exit code {:?})",
-                out.exit_code
-            )
-        } else {
-            format!(
-                "sc query '{service}' failed (exit code {:?}): {detail}",
-                out.exit_code
-            )
-        });
-    }
-    if let Some(svc_status) = parse_status_list(&out.stdout)
+    let Some(stdout) = run_sc_query(runner, "query", service).await? else {
+        return Ok(None);
+    };
+    if let Some(svc_status) = parse_status_list(&stdout)
         .into_iter()
         .find(|s| s.state != 0)
     {
         return Ok(Some(svc_status));
     }
-    if let Some(st) = parse_state(&out.stdout) {
+    if let Some(st) = parse_state(&stdout) {
         return Ok(Some(ServiceStatus {
             name: service.to_string(),
             display_name: String::new(),
@@ -299,28 +306,10 @@ pub const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 /// code (such as 5 Access Denied or 1722 RPC server unavailable) or a zero
 /// exit without a `START_TYPE` field returns `Err`.
 pub async fn start_type(runner: &dyn CommandRunner, service: &str) -> Result<Option<u32>, String> {
-    let out = runner
-        .run("sc.exe", &["qc", service], SC_QUERY_TIMEOUT)
-        .await?;
-    if !out.success {
-        if out.exit_code == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
-            return Ok(None);
-        }
-        let detail = [out.stdout.trim(), out.stderr.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        return Err(if detail.is_empty() {
-            format!("sc qc '{service}' failed (exit code {:?})", out.exit_code)
-        } else {
-            format!(
-                "sc qc '{service}' failed (exit code {:?}): {detail}",
-                out.exit_code
-            )
-        });
-    }
-    parse_start_type(&out.stdout)
+    let Some(stdout) = run_sc_query(runner, "qc", service).await? else {
+        return Ok(None);
+    };
+    parse_start_type(&stdout)
         .map(Some)
         .ok_or_else(|| format!("sc qc '{service}' succeeded but reported no START_TYPE"))
 }

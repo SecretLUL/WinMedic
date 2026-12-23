@@ -579,16 +579,17 @@ pub async fn query(
     query_with_view(runner, key, RegView::Default, recursive).await
 }
 
-async fn query_with_view(
+async fn run_reg_query(
     runner: &dyn CommandRunner,
     key: &str,
+    extra_args: &[&str],
     view: RegView,
-    recursive: bool,
-) -> Result<Option<Vec<RegKeyValues>>, String> {
-    let mut args = vec!["query", key];
-    if recursive {
-        args.push("/s");
-    }
+    label: &str,
+) -> Result<Option<String>, String> {
+    let mut args = Vec::with_capacity(2 + extra_args.len() + 1);
+    args.push("query");
+    args.push(key);
+    args.extend_from_slice(extra_args);
     if view == RegView::Wow64_32 {
         args.push("/reg:32");
     }
@@ -596,13 +597,25 @@ async fn query_with_view(
         .run("reg.exe", &args, Duration::from_secs(10))
         .await?;
     match out.exit_code {
-        Some(0) => Ok(Some(parse_reg_query(&out.stdout))),
+        Some(0) => Ok(Some(out.stdout)),
         Some(1) if !is_reg_fatal_error(&out.stderr) && !is_reg_fatal_error(&out.stdout) => Ok(None),
         code => Err(format!(
-            "reg query {key} failed (exit code {code:?}): {}",
+            "reg query {label} failed (exit code {code:?}): {}",
             [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
         )),
     }
+}
+
+async fn query_with_view(
+    runner: &dyn CommandRunner,
+    key: &str,
+    view: RegView,
+    recursive: bool,
+) -> Result<Option<Vec<RegKeyValues>>, String> {
+    let extra: &[&str] = if recursive { &["/s"] } else { &[] };
+    Ok(run_reg_query(runner, key, extra, view, key)
+        .await?
+        .map(|stdout| parse_reg_query(&stdout)))
 }
 
 /// The value `name` of `key`, or `None` when the key or the value does not
@@ -621,21 +634,10 @@ async fn query_value_with_view(
     name: &str,
     view: RegView,
 ) -> Result<Option<RegValue>, String> {
-    let mut args = vec!["query", key, "/v", name];
-    if view == RegView::Wow64_32 {
-        args.push("/reg:32");
-    }
-    let out = runner
-        .run("reg.exe", &args, Duration::from_secs(10))
-        .await?;
-    match out.exit_code {
-        Some(0) => Ok(find(&parse_reg_query(&out.stdout), key, name).cloned()),
-        Some(1) if !is_reg_fatal_error(&out.stderr) && !is_reg_fatal_error(&out.stdout) => Ok(None),
-        code => Err(format!(
-            "reg query {key} /v {name} failed (exit code {code:?}): {}",
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        )),
-    }
+    let label = format!("{key} /v {name}");
+    Ok(run_reg_query(runner, key, &["/v", name], view, &label)
+        .await?
+        .and_then(|stdout| find(&parse_reg_query(&stdout), key, name).cloned()))
 }
 
 async fn query_default_value_with_view(
@@ -643,33 +645,21 @@ async fn query_default_value_with_view(
     key: &str,
     view: RegView,
 ) -> Result<Option<Option<RegValue>>, String> {
-    let mut args = vec!["query", key, "/ve"];
-    if view == RegView::Wow64_32 {
-        args.push("/reg:32");
-    }
-    let out = runner
-        .run("reg.exe", &args, Duration::from_secs(10))
-        .await?;
-    match out.exit_code {
-        Some(0) => {
-            let parsed = parse_reg_query(&out.stdout);
-            let wanted = expand_hive(key);
-            let found_key = parsed
-                .into_iter()
-                .find(|k| expand_hive(&k.key).eq_ignore_ascii_case(&wanted));
-            let Some(k) = found_key else {
-                return Err(format!(
-                    "reg query {key} /ve succeeded but returned no matching key"
-                ));
-            };
-            Ok(Some(k.values.into_iter().next()))
-        }
-        Some(1) if !is_reg_fatal_error(&out.stderr) && !is_reg_fatal_error(&out.stdout) => Ok(None),
-        code => Err(format!(
-            "reg query {key} /ve failed (exit code {code:?}): {}",
-            [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
-        )),
-    }
+    let label = format!("{key} /ve");
+    let Some(stdout) = run_reg_query(runner, key, &["/ve"], view, &label).await? else {
+        return Ok(None);
+    };
+    let parsed = parse_reg_query(&stdout);
+    let wanted = expand_hive(key);
+    let found_key = parsed
+        .into_iter()
+        .find(|k| expand_hive(&k.key).eq_ignore_ascii_case(&wanted));
+    let Some(k) = found_key else {
+        return Err(format!(
+            "reg query {key} /ve succeeded but returned no matching key"
+        ));
+    };
+    Ok(Some(k.values.into_iter().next()))
 }
 
 fn parse_hive_and_subkey(path: &str) -> Result<(winreg::HKEY, &str), String> {
@@ -766,6 +756,28 @@ pub(crate) fn read_all_values_from_regkey(key: &winreg::RegKey) -> Vec<RegValue>
         .collect()
 }
 
+fn encode_utf16le_nul(s: &str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.extend_from_slice(&[0, 0]);
+    bytes
+}
+
+fn encode_multi_sz_utf16le(parts: &[String]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for part in parts {
+        if !part.is_empty() {
+            bytes.extend(part.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes.extend_from_slice(&[0, 0]);
+        }
+    }
+    if bytes.is_empty() {
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+    } else {
+        bytes.extend_from_slice(&[0, 0]);
+    }
+    bytes
+}
+
 fn encode_winreg_value(data: &RegData) -> winreg::RegValue<'_> {
     use winreg::enums::RegType::{
         REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
@@ -780,40 +792,18 @@ fn encode_winreg_value(data: &RegData) -> winreg::RegValue<'_> {
             bytes: n.to_le_bytes().to_vec().into(),
             vtype: REG_QWORD,
         },
-        RegData::Sz(s) => {
-            let mut bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            bytes.extend_from_slice(&[0, 0]);
-            winreg::RegValue {
-                bytes: bytes.into(),
-                vtype: REG_SZ,
-            }
-        }
-        RegData::ExpandSz(s) => {
-            let mut bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            bytes.extend_from_slice(&[0, 0]);
-            winreg::RegValue {
-                bytes: bytes.into(),
-                vtype: REG_EXPAND_SZ,
-            }
-        }
-        RegData::MultiSz(parts) => {
-            let mut bytes = Vec::new();
-            for part in parts {
-                if !part.is_empty() {
-                    bytes.extend(part.encode_utf16().flat_map(u16::to_le_bytes));
-                    bytes.extend_from_slice(&[0, 0]);
-                }
-            }
-            if bytes.is_empty() {
-                bytes.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                bytes.extend_from_slice(&[0, 0]);
-            }
-            winreg::RegValue {
-                bytes: bytes.into(),
-                vtype: REG_MULTI_SZ,
-            }
-        }
+        RegData::Sz(s) => winreg::RegValue {
+            bytes: encode_utf16le_nul(s).into(),
+            vtype: REG_SZ,
+        },
+        RegData::ExpandSz(s) => winreg::RegValue {
+            bytes: encode_utf16le_nul(s).into(),
+            vtype: REG_EXPAND_SZ,
+        },
+        RegData::MultiSz(parts) => winreg::RegValue {
+            bytes: encode_multi_sz_utf16le(parts).into(),
+            vtype: REG_MULTI_SZ,
+        },
         RegData::Binary(b) => winreg::RegValue {
             bytes: b.clone().into(),
             vtype: REG_BINARY,
@@ -1114,26 +1104,11 @@ fn format_reg_data_line(name: Option<&str>, data: &RegData) -> String {
         RegData::Dword(n) => format!("dword:{n:08x}"),
         RegData::Qword(n) => format!("hex(b):{}", format_hex_bytes(&n.to_le_bytes())),
         RegData::Sz(s) => format!("\"{}\"", escape_reg_text(s)),
-        RegData::ExpandSz(s) => {
-            let mut bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            bytes.extend_from_slice(&[0, 0]);
-            format!("hex(2):{}", format_hex_bytes(&bytes))
-        }
-        RegData::MultiSz(parts) => {
-            let mut bytes = Vec::new();
-            for p in parts {
-                if !p.is_empty() {
-                    bytes.extend(p.encode_utf16().flat_map(u16::to_le_bytes));
-                    bytes.extend_from_slice(&[0, 0]);
-                }
-            }
-            if bytes.is_empty() {
-                bytes.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                bytes.extend_from_slice(&[0, 0]);
-            }
-            format!("hex(7):{}", format_hex_bytes(&bytes))
-        }
+        RegData::ExpandSz(s) => format!("hex(2):{}", format_hex_bytes(&encode_utf16le_nul(s))),
+        RegData::MultiSz(parts) => format!(
+            "hex(7):{}",
+            format_hex_bytes(&encode_multi_sz_utf16le(parts))
+        ),
         RegData::Binary(b) => format!("hex:{}", format_hex_bytes(b)),
     };
     format!("{lhs}={rhs}")
@@ -1696,6 +1671,19 @@ struct InMemoryState {
     direct_api: bool,
 }
 
+impl InMemoryState {
+    fn prepare_read(&self, key: &str, view: RegView) -> Result<String, String> {
+        let (lookup, _) = InMemoryRegistryStore::canonical_key(key, view);
+        if self.mutated_since_verify_arm
+            && let Some(ref err) = self.verify_read_error
+        {
+            return Err(err.clone());
+        }
+        InMemoryRegistryStore::check_error(&self.read_errors, &lookup)?;
+        Ok(lookup)
+    }
+}
+
 /// Adapter 2: Pure in-memory [`RegistryStore`] for deterministic Zone A/B tests
 /// with zero host registry or subprocess side effects.
 #[derive(Clone)]
@@ -1931,13 +1919,7 @@ impl RegistryStore for InMemoryRegistryStore {
         recursive: bool,
     ) -> Result<Option<Vec<RegKeyValues>>, String> {
         let st = self.state.lock().unwrap();
-        let (lookup, _) = Self::canonical_key(key, view);
-        if st.mutated_since_verify_arm
-            && let Some(ref err) = st.verify_read_error
-        {
-            return Err(err.clone());
-        }
-        Self::check_error(&st.read_errors, &lookup)?;
+        let lookup = st.prepare_read(key, view)?;
 
         let prefix = format!(r"{lookup}\");
         let mut results = Vec::new();
@@ -1970,13 +1952,7 @@ impl RegistryStore for InMemoryRegistryStore {
         view: RegView,
     ) -> Result<Option<RegValue>, String> {
         let st = self.state.lock().unwrap();
-        let (lookup, _) = Self::canonical_key(key, view);
-        if st.mutated_since_verify_arm
-            && let Some(ref err) = st.verify_read_error
-        {
-            return Err(err.clone());
-        }
-        Self::check_error(&st.read_errors, &lookup)?;
+        let lookup = st.prepare_read(key, view)?;
 
         let Some(entry) = st.keys.get(&lookup) else {
             return Ok(None);
@@ -1996,13 +1972,7 @@ impl RegistryStore for InMemoryRegistryStore {
         view: RegView,
     ) -> Result<Option<Option<RegValue>>, String> {
         let st = self.state.lock().unwrap();
-        let (lookup, _) = Self::canonical_key(key, view);
-        if st.mutated_since_verify_arm
-            && let Some(ref err) = st.verify_read_error
-        {
-            return Err(err.clone());
-        }
-        Self::check_error(&st.read_errors, &lookup)?;
+        let lookup = st.prepare_read(key, view)?;
 
         let Some(entry) = st.keys.get(&lookup) else {
             return Ok(None);
@@ -2014,13 +1984,7 @@ impl RegistryStore for InMemoryRegistryStore {
 
     async fn read_string_values(&self, key: &str, view: RegView) -> Result<Vec<RegValue>, String> {
         let st = self.state.lock().unwrap();
-        let (lookup, _) = Self::canonical_key(key, view);
-        if st.mutated_since_verify_arm
-            && let Some(ref err) = st.verify_read_error
-        {
-            return Err(err.clone());
-        }
-        Self::check_error(&st.read_errors, &lookup)?;
+        let lookup = st.prepare_read(key, view)?;
 
         let Some(entry) = st.keys.get(&lookup) else {
             return Ok(Vec::new());
@@ -2494,20 +2458,8 @@ impl SafeRegistry {
         view: RegView,
         backup: Option<BackupSpec>,
     ) -> Result<Option<BackupRecord>, RegistryError> {
-        let records = match backup {
-            Some(spec) => self.backup_all(&[spec]).await?,
-            None => Vec::new(),
-        };
-        self.store
-            .set_value(key, ValueTarget::Named(name), data, view)
-            .await
-            .map_err(|reason| RegistryError::WriteFailed {
-                key: key.to_string(),
-                value: Some(name.to_string()),
-                reason,
-            })?;
-        self.verify_written(key, ValueTarget::Named(name), data, view)
-            .await?;
+        let op = SetValueOp::named(key, name, data.clone(), view);
+        let records = self.set_values_verified(&[op], backup.as_slice()).await?;
         Ok(records.into_iter().next())
     }
 
@@ -2520,20 +2472,8 @@ impl SafeRegistry {
         view: RegView,
         backup: Option<BackupSpec>,
     ) -> Result<Option<BackupRecord>, RegistryError> {
-        let records = match backup {
-            Some(spec) => self.backup_all(&[spec]).await?,
-            None => Vec::new(),
-        };
-        self.store
-            .set_value(key, ValueTarget::Default, data, view)
-            .await
-            .map_err(|reason| RegistryError::WriteFailed {
-                key: key.to_string(),
-                value: None,
-                reason,
-            })?;
-        self.verify_written(key, ValueTarget::Default, data, view)
-            .await?;
+        let op = SetValueOp::default_value(key, data.clone(), view);
+        let records = self.set_values_verified(&[op], backup.as_slice()).await?;
         Ok(records.into_iter().next())
     }
 
@@ -2571,33 +2511,10 @@ impl SafeRegistry {
         view: RegView,
         backup: Option<BackupSpec>,
     ) -> Result<Option<BackupRecord>, RegistryError> {
-        let records = match backup {
-            Some(spec) => self.backup_all(&[spec]).await?,
-            None => Vec::new(),
-        };
-        self.store
-            .delete_value(key, ValueTarget::Named(name), view)
-            .await
-            .map_err(|reason| RegistryError::DeleteFailed {
-                key: key.to_string(),
-                value: Some(name.to_string()),
-                reason,
-            })?;
-        let after = self
-            .store
-            .read_value(key, ValueTarget::Named(name), view)
-            .await
-            .map_err(|reason| RegistryError::VerifyReadFailed {
-                key: key.to_string(),
-                value: Some(name.to_string()),
-                reason,
-            })?;
-        if after.is_some() {
-            return Err(RegistryError::StillPresent {
-                key: key.to_string(),
-                value: Some(name.to_string()),
-            });
-        }
+        let op = DeleteValueOp::new(key, name, view);
+        let records = self
+            .delete_values_verified(&[op], backup.as_slice())
+            .await?;
         Ok(records.into_iter().next())
     }
 
@@ -2647,10 +2564,7 @@ impl SafeRegistry {
         view: RegView,
         backup: Option<BackupSpec>,
     ) -> Result<Option<BackupRecord>, RegistryError> {
-        let records = match backup {
-            Some(spec) => self.backup_all(&[spec]).await?,
-            None => Vec::new(),
-        };
+        let records = self.backup_all(backup.as_slice()).await?;
         self.store
             .delete_key(key, view)
             .await

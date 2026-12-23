@@ -12,7 +12,7 @@ use common::{
     sandboxed_engine_14,
 };
 use winmedic::app::{App, ConfirmRequest, TAB_SETTINGS};
-use winmedic::config::AppConfig;
+use winmedic::config::{AppConfig, SettingId};
 use winmedic::engine::exit_code;
 use winmedic::engine::issue::{Issue, RiskScore, Severity};
 use winmedic::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions, ScanEvent};
@@ -284,11 +284,11 @@ async fn test_scenario_4_disabled_update_check_workflow() {
     // User navigates to Settings tab and toggles automatic update checks ON.
     app.active_tab = TAB_SETTINGS;
     app.selected_setting_index = 3;
-    assert_eq!(app.config.setting_row(3).unwrap().1, "OFF");
+    assert_eq!(app.config.describe_id(SettingId::CheckForUpdates).1, "OFF");
 
     app.toggle_current_setting();
     assert!(app.config.check_for_updates);
-    assert_eq!(app.config.setting_row(3).unwrap().1, "ON");
+    assert_eq!(app.config.describe_id(SettingId::CheckForUpdates).1, "ON");
 
     // Verify config round-trip persistence.
     let json = serde_json::to_string(&app.config).unwrap();

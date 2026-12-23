@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::engine::issue::{Issue, RepairPhase, Severity};
+use crate::engine::issue::{Issue, Severity};
 use crate::modules::{
     DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, Repaired, get_all_modules,
     get_all_modules_with_runner,
@@ -11,7 +11,7 @@ use crate::utils::crash_log::Running;
 use crate::utils::debug_log::{
     DebugTag, extract_os_error_code, render_debug_kv, render_debug_line,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Sender, channel};
@@ -36,9 +36,16 @@ async fn drain_forward_handle(mut handle: tokio::task::JoinHandle<()>, limit: Du
     }
 }
 
+struct ScanTaskOutput {
+    mod_id: String,
+    mod_name: String,
+    result: Result<(Vec<Issue>, Vec<String>), String>,
+    elapsed: Duration,
+}
+
 async fn forward_scan_progress(
     prog: ModuleProgress,
-    steps: &std::collections::HashMap<String, Running>,
+    steps: &HashMap<String, Running>,
     finished: &Mutex<HashSet<String>>,
     event_tx: &Sender<ScanEvent>,
 ) {
@@ -54,6 +61,53 @@ async fn forward_scan_progress(
         running.set_step(&prog.current_step);
     }
     let _ = event_tx.send(ScanEvent::ModuleProgressUpdate(prog)).await;
+}
+
+fn spawn_scan_progress_forwarder(
+    steps: HashMap<String, Running>,
+    finished: Arc<Mutex<HashSet<String>>>,
+    event_tx: Sender<ScanEvent>,
+    flush_capacity: usize,
+) -> (
+    Sender<ModuleProgress>,
+    Sender<oneshot::Sender<()>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (prog_tx, mut prog_rx) = channel::<ModuleProgress>(100);
+    let (flush_tx, mut flush_rx) = channel::<oneshot::Sender<()>>(flush_capacity.max(1));
+    let handle = tokio::spawn(async move {
+        let mut flush_closed = false;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_prog = prog_rx.recv() => {
+                    match maybe_prog {
+                        Some(prog) => {
+                            forward_scan_progress(prog, &steps, &finished, &event_tx).await;
+                        }
+                        None => {
+                            while let Ok(ack) = flush_rx.try_recv() {
+                                let _ = ack.send(());
+                            }
+                            break;
+                        }
+                    }
+                }
+                maybe_ack = flush_rx.recv(), if !flush_closed => {
+                    match maybe_ack {
+                        Some(ack) => {
+                            while let Ok(prog) = prog_rx.try_recv() {
+                                forward_scan_progress(prog, &steps, &finished, &event_tx).await;
+                            }
+                            let _ = ack.send(());
+                        }
+                        None => flush_closed = true,
+                    }
+                }
+            }
+        }
+    });
+    (prog_tx, flush_tx, handle)
 }
 
 #[derive(Debug, Clone)]
@@ -140,7 +194,7 @@ pub type CleanupFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> 
 ///
 /// Inert on every engine constructor so unit tests never touch host Windows
 /// services or mounted ISOs. Only live entry points
-/// ([`crate::app::RealDesktopHost::build_engine`] and [`crate::cli::run_headless`])
+/// ([`crate::app::RealDesktopHost::build_engine`] and [`crate::cli::run_headless_with`])
 /// opt in via [`DiagnosticEngine::with_post_repair_cleanup`].
 #[derive(Clone)]
 pub struct PostRepairCleanup {
@@ -643,13 +697,7 @@ impl DiagnosticEngine {
     /// the live system — which is how tests exercise `run_repairs` end to end
     /// without the file-deleting fixes reaching the real machine.
     pub fn with_modules(modules: Vec<Arc<dyn DiagnosticModule>>) -> Self {
-        Self {
-            modules,
-            audit_logger: AuditLogger::inert(),
-            verbose_logging: false,
-            restore_point: RestorePointService::inert(),
-            post_repair_cleanup: PostRepairCleanup::inert(),
-        }
+        Self::from_modules(modules, false)
     }
 
     pub fn modules(&self) -> &[Arc<dyn DiagnosticModule>] {
@@ -759,13 +807,14 @@ impl DiagnosticEngine {
         let total_modules = modules.len();
 
         if cancel.is_cancelled() {
-            self.finish_cancelled_scan(&event_tx, 0, total_modules)
+            let _ = event_tx
+                .send(ScanEvent::ScanCancelled {
+                    completed_modules: 0,
+                    total_modules,
+                })
                 .await;
             return all_issues;
         }
-
-        let (prog_tx, mut prog_rx) = channel::<ModuleProgress>(100);
-        let evt_tx_clone = event_tx.clone();
 
         if self.verbose_logging {
             let _ = event_tx
@@ -783,7 +832,7 @@ impl DiagnosticEngine {
 
         // What a crash log names when a check panics: the check, and the step
         // its progress last named.
-        let running: std::collections::HashMap<String, Running> = modules
+        let running: HashMap<String, Running> = modules
             .iter()
             .map(|m| {
                 (
@@ -792,58 +841,17 @@ impl DiagnosticEngine {
                 )
             })
             .collect();
-        let steps = running.clone();
         let finished_modules = Arc::new(Mutex::new(HashSet::<String>::new()));
-        let finished_for_fwd = Arc::clone(&finished_modules);
-        let (flush_tx, mut flush_rx) = channel::<oneshot::Sender<()>>(total_modules.max(1));
-        let forward_handle = tokio::spawn(async move {
-            let mut flush_closed = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    maybe_prog = prog_rx.recv() => {
-                        match maybe_prog {
-                            Some(prog) => {
-                                forward_scan_progress(
-                                    prog,
-                                    &steps,
-                                    &finished_for_fwd,
-                                    &evt_tx_clone,
-                                )
-                                .await;
-                            }
-                            None => {
-                                while let Ok(ack) = flush_rx.try_recv() {
-                                    let _ = ack.send(());
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    maybe_ack = flush_rx.recv(), if !flush_closed => {
-                        match maybe_ack {
-                            Some(ack) => {
-                                while let Ok(prog) = prog_rx.try_recv() {
-                                    forward_scan_progress(
-                                        prog,
-                                        &steps,
-                                        &finished_for_fwd,
-                                        &evt_tx_clone,
-                                    )
-                                    .await;
-                                }
-                                let _ = ack.send(());
-                            }
-                            None => flush_closed = true,
-                        }
-                    }
-                }
-            }
-        });
+        let (prog_tx, flush_tx, forward_handle) = spawn_scan_progress_forwarder(
+            running.clone(),
+            Arc::clone(&finished_modules),
+            event_tx.clone(),
+            total_modules,
+        );
 
         let mut set = JoinSet::new();
         // A module that panics leaves no result to name it by, only its task.
-        let mut module_of_task = std::collections::HashMap::new();
+        let mut module_of_task = HashMap::new();
         for module in modules {
             let mod_id = module.id().to_string();
             let mod_name = module.name().to_string();
@@ -875,9 +883,16 @@ impl DiagnosticEngine {
                         .await;
                 }
                 let module_started = Instant::now();
-                let result = module.scan(Some(p_tx)).await;
-                let result = result.map(|issues| (issues, module.not_checked()));
-                (mod_id, mod_name, result, module_started.elapsed())
+                let result = module
+                    .scan(Some(p_tx))
+                    .await
+                    .map(|issues| (issues, module.not_checked()));
+                ScanTaskOutput {
+                    mod_id,
+                    mod_name,
+                    result,
+                    elapsed: module_started.elapsed(),
+                }
             }));
             module_of_task.insert(task.id(), named);
         }
@@ -893,13 +908,14 @@ impl DiagnosticEngine {
                     set.shutdown().await;
                     drop(flush_tx);
                     drain_forward_handle(forward_handle, PROGRESS_DRAIN_LIMIT).await;
+                    let target = if modules.len() == self.modules.len() {
+                        "all"
+                    } else {
+                        "filtered"
+                    };
                     self.audit_logger.log(
                         "SCAN",
-                        if modules.len() == self.modules.len() {
-                            "all"
-                        } else {
-                            "filtered"
-                        },
+                        target,
                         "System diagnostics",
                         "WARNING",
                         &format!(
@@ -907,7 +923,11 @@ impl DiagnosticEngine {
                             completed_modules, total_modules
                         ),
                     );
-                    self.finish_cancelled_scan(&event_tx, completed_modules, total_modules)
+                    let _ = event_tx
+                        .send(ScanEvent::ScanCancelled {
+                            completed_modules,
+                            total_modules,
+                        })
                         .await;
                     return all_issues;
                 }
@@ -921,156 +941,14 @@ impl DiagnosticEngine {
                     if flush_tx.send(ack_tx).await.is_ok() {
                         let _ = tokio::time::timeout(SCAN_FLUSH_LIMIT, ack_rx).await;
                     }
-                    match join_result {
-                        Ok((mod_id, mod_name, scan_result, elapsed)) => {
-                            if let Ok(mut done) = finished_modules.lock() {
-                                done.insert(mod_id.clone());
-                            }
-                            match scan_result {
-                                Ok((issues, not_checked)) => {
-                                    if self.verbose_logging {
-                                        let crit = issues
-                                            .iter()
-                                            .filter(|i| i.severity == Severity::Critical)
-                                            .count();
-                                        let warn = issues
-                                            .iter()
-                                            .filter(|i| i.severity == Severity::Warning)
-                                            .count();
-                                        let info = issues
-                                            .iter()
-                                            .filter(|i| i.severity == Severity::Info)
-                                            .count();
-                                        let _ = event_tx
-                                            .send(ScanEvent::ModuleProgressUpdate(
-                                                ModuleProgress {
-                                                    module_id: mod_id.clone(),
-                                                    progress_percent: 100,
-                                                    current_step: "Module finished".to_string(),
-                                                    log_message: Some(render_debug_line(
-                                                        DebugTag::Exit,
-                                                        &format!(
-                                                            "module '{}' finished: {} findings (critical {}, warning {}, info {})",
-                                                            mod_id,
-                                                            issues.len(),
-                                                            crit,
-                                                            warn,
-                                                            info
-                                                        ),
-                                                    )),
-                                                },
-                                            ))
-                                            .await;
-                                    }
-
-                                    let not_checked_count = not_checked.len();
-                                    let _ = event_tx
-                                        .send(ScanEvent::ModuleFinished {
-                                            module_id: mod_id.clone(),
-                                            issues: issues.clone(),
-                                            not_checked,
-                                        })
-                                        .await;
-
-                                    let summary = if not_checked_count > 0 {
-                                        format!(
-                                            "Scan completed with {} issues detected ({} part(s) not checked).",
-                                            issues.len(),
-                                            not_checked_count
-                                        )
-                                    } else {
-                                        format!(
-                                            "Scan completed with {} issues detected.",
-                                            issues.len()
-                                        )
-                                    };
-                                    self.audit_logger.log_timed(
-                                        "SCAN",
-                                        &mod_id,
-                                        &mod_name,
-                                        "SUCCESS",
-                                        &summary,
-                                        elapsed,
-                                    );
-
-                                    all_issues.extend(issues);
-                                }
-                                Err(err) => {
-                                    if self.verbose_logging {
-                                        let mut lines = vec![render_debug_line(
-                                            DebugTag::Warn,
-                                            &format!("module '{}' aborted: {}", mod_id, err),
-                                        )];
-                                        if let Some(code) = extract_os_error_code(&err)
-                                            && let Some(desc) = describe_os_error(code)
-                                        {
-                                            lines.push(render_debug_line(
-                                                DebugTag::Hint,
-                                                &format!("{} - {}", desc.name, desc.meaning),
-                                            ));
-                                        }
-                                        for line in lines {
-                                            let _ = event_tx
-                                                .send(ScanEvent::ModuleProgressUpdate(
-                                                    ModuleProgress {
-                                                        module_id: mod_id.clone(),
-                                                        progress_percent: 100,
-                                                        current_step: "Module failed".to_string(),
-                                                        log_message: Some(line),
-                                                    },
-                                                ))
-                                                .await;
-                                        }
-                                    }
-
-                                    let _ = event_tx
-                                        .send(ScanEvent::ModuleFailed {
-                                            module_id: mod_id.clone(),
-                                            error: err.clone(),
-                                        })
-                                        .await;
-
-                                    self.audit_logger.log_timed(
-                                        "SCAN",
-                                        &mod_id,
-                                        &mod_name,
-                                        "FAILED",
-                                        &format!("Scan error: {}", err),
-                                        elapsed,
-                                    );
-                                }
-                            }
-                        }
-                        Err(join_err) => {
-                            // A check that panicked; the release build unwinds
-                            // too (#224). The module's findings are missing
-                            // just as when its check is refused, so it is
-                            // reported the same way: logged here, it left the
-                            // run looking complete.
-                            let Some((mod_id, mod_name)) = module_of_task.remove(&join_err.id())
-                            else {
-                                eprintln!("Scan task was aborted or failed: {}", join_err);
-                                continue;
-                            };
-                            if let Ok(mut done) = finished_modules.lock() {
-                                done.insert(mod_id.clone());
-                            }
-                            let err = format!("The check stopped unexpectedly: {}", join_err);
-                            let _ = event_tx
-                                .send(ScanEvent::ModuleFailed {
-                                    module_id: mod_id.clone(),
-                                    error: err.clone(),
-                                })
-                                .await;
-                            self.audit_logger.log(
-                                "SCAN",
-                                &mod_id,
-                                &mod_name,
-                                "FAILED",
-                                &format!("Scan error: {}", err),
-                            );
-                        }
-                    }
+                    self.handle_scan_join_result(
+                        join_result,
+                        &mut module_of_task,
+                        &finished_modules,
+                        &event_tx,
+                        &mut all_issues,
+                    )
+                    .await;
                 }
             }
         }
@@ -1090,18 +968,169 @@ impl DiagnosticEngine {
         all_issues
     }
 
-    async fn finish_cancelled_scan(
+    async fn handle_scan_join_result(
+        &self,
+        join_result: Result<ScanTaskOutput, tokio::task::JoinError>,
+        module_of_task: &mut HashMap<tokio::task::Id, (String, String)>,
+        finished_modules: &Mutex<HashSet<String>>,
+        event_tx: &Sender<ScanEvent>,
+        all_issues: &mut Vec<Issue>,
+    ) {
+        match join_result {
+            Ok(output) => {
+                if let Ok(mut done) = finished_modules.lock() {
+                    done.insert(output.mod_id.clone());
+                }
+                match output.result {
+                    Ok(scan_ok) => {
+                        let issues = self
+                            .record_module_finished(
+                                event_tx,
+                                &output.mod_id,
+                                &output.mod_name,
+                                scan_ok,
+                                output.elapsed,
+                            )
+                            .await;
+                        all_issues.extend(issues);
+                    }
+                    Err(err) => {
+                        self.record_module_failed(
+                            event_tx,
+                            &output.mod_id,
+                            &output.mod_name,
+                            err,
+                            Some(output.elapsed),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err(join_err) => {
+                // A check that panicked; the release build unwinds
+                // too (#224). The module's findings are missing
+                // just as when its check is refused, so it is
+                // reported the same way: logged here, it left the
+                // run looking complete.
+                let Some((mod_id, mod_name)) = module_of_task.remove(&join_err.id()) else {
+                    eprintln!("Scan task was aborted or failed: {}", join_err);
+                    return;
+                };
+                if let Ok(mut done) = finished_modules.lock() {
+                    done.insert(mod_id.clone());
+                }
+                let err = format!("The check stopped unexpectedly: {}", join_err);
+                self.record_module_failed(event_tx, &mod_id, &mod_name, err, None)
+                    .await;
+            }
+        }
+    }
+
+    async fn record_module_finished(
         &self,
         event_tx: &Sender<ScanEvent>,
-        completed_modules: usize,
-        total_modules: usize,
-    ) {
+        mod_id: &str,
+        mod_name: &str,
+        (issues, not_checked): (Vec<Issue>, Vec<String>),
+        elapsed: Duration,
+    ) -> Vec<Issue> {
+        if self.verbose_logging {
+            let (crit, warn, info) = Severity::counts(&issues);
+            let _ = event_tx
+                .send(ScanEvent::ModuleProgressUpdate(ModuleProgress {
+                    module_id: mod_id.to_string(),
+                    progress_percent: 100,
+                    current_step: "Module finished".to_string(),
+                    log_message: Some(render_debug_line(
+                        DebugTag::Exit,
+                        &format!(
+                            "module '{}' finished: {} findings (critical {}, warning {}, info {})",
+                            mod_id,
+                            issues.len(),
+                            crit,
+                            warn,
+                            info
+                        ),
+                    )),
+                }))
+                .await;
+        }
+
+        let not_checked_count = not_checked.len();
         let _ = event_tx
-            .send(ScanEvent::ScanCancelled {
-                completed_modules,
-                total_modules,
+            .send(ScanEvent::ModuleFinished {
+                module_id: mod_id.to_string(),
+                issues: issues.clone(),
+                not_checked,
             })
             .await;
+
+        let summary = if not_checked_count > 0 {
+            format!(
+                "Scan completed with {} issues detected ({} part(s) not checked).",
+                issues.len(),
+                not_checked_count
+            )
+        } else {
+            format!("Scan completed with {} issues detected.", issues.len())
+        };
+        self.audit_logger
+            .log_timed("SCAN", mod_id, mod_name, "SUCCESS", &summary, elapsed);
+
+        issues
+    }
+
+    async fn record_module_failed(
+        &self,
+        event_tx: &Sender<ScanEvent>,
+        mod_id: &str,
+        mod_name: &str,
+        err: String,
+        elapsed: Option<Duration>,
+    ) {
+        if self.verbose_logging && elapsed.is_some() {
+            let mut lines = vec![render_debug_line(
+                DebugTag::Warn,
+                &format!("module '{}' aborted: {}", mod_id, err),
+            )];
+            if let Some(code) = extract_os_error_code(&err)
+                && let Some(desc) = describe_os_error(code)
+            {
+                lines.push(render_debug_line(
+                    DebugTag::Hint,
+                    &format!("{} - {}", desc.name, desc.meaning),
+                ));
+            }
+            for line in lines {
+                let _ = event_tx
+                    .send(ScanEvent::ModuleProgressUpdate(ModuleProgress {
+                        module_id: mod_id.to_string(),
+                        progress_percent: 100,
+                        current_step: "Module failed".to_string(),
+                        log_message: Some(line),
+                    }))
+                    .await;
+            }
+        }
+
+        let _ = event_tx
+            .send(ScanEvent::ModuleFailed {
+                module_id: mod_id.to_string(),
+                error: err.clone(),
+            })
+            .await;
+
+        let details = format!("Scan error: {}", err);
+        match elapsed {
+            Some(elapsed) => {
+                self.audit_logger
+                    .log_timed("SCAN", mod_id, mod_name, "FAILED", &details, elapsed);
+            }
+            None => {
+                self.audit_logger
+                    .log("SCAN", mod_id, mod_name, "FAILED", &details);
+            }
+        }
     }
 
     /// Execute (or simulate) repairs for the selected issues in deterministic
@@ -1160,39 +1189,8 @@ impl DiagnosticEngine {
         let pending = order.len();
 
         let run_trace = RepairTrace::new(event_tx, "engine", options.verbose_logging);
-        run_trace.section("repair run environment").await;
-        run_trace.kv("winmedic", env!("CARGO_PKG_VERSION")).await;
-        run_trace.kv("architecture", std::env::consts::ARCH).await;
-        run_trace
-            .kv(
-                "mode",
-                if options.dry_run {
-                    "simulation"
-                } else {
-                    "live repair"
-                },
-            )
-            .await;
-        run_trace
-            .kv(
-                "restore point",
-                match (
-                    options.create_vss && !options.dry_run,
-                    self.restore_point.is_live(),
-                ) {
-                    (true, true) => "requested before the first repair",
-                    (true, false) => "engine has no restore point service - none will be created",
-                    (false, _) => "skipped",
-                },
-            )
-            .await;
-        run_trace.kv("selected repairs", pending.to_string()).await;
-
-        let mut fixed_count = 0;
-        let mut failed_count = 0;
-        let mut processed = 0;
-        let mut vss = VssRunOutcome::default();
-        let mut outcomes: Vec<IssueRepairOutcome> = Vec::with_capacity(pending);
+        let mut run = RepairRun::new(self, options, event_tx, &cancel, pending);
+        run.log_repair_env(&run_trace).await;
 
         if options.dry_run {
             let _ = event_tx
@@ -1220,339 +1218,26 @@ impl DiagnosticEngine {
                 .hint("nothing is selected, so no restore point is created")
                 .await;
         } else if options.create_vss {
-            if cancel.is_cancelled() {
-                push_unstarted_cancelled(&mut outcomes, issues, &order);
-                self.audit_logger.log(
-                    "FIX",
-                    "engine",
-                    "Repair run",
-                    "WARNING",
-                    &format!("Cancelled before creating restore point ({pending} still open)."),
-                );
-                return RepairRunOutcome {
-                    dry_run: false,
-                    termination: RepairTermination::Cancelled { remaining: pending },
-                    fixed_count: 0,
-                    failed_count: 0,
-                    vss,
-                    issues: outcomes,
-                };
-            }
-
-            // Special case: if the Volume Shadow Copy (VSS) service itself is
-            // disabled or VSS shadow storage is cramped and selected for repair
-            // in this run, repair them first (in phase order: VSS service
-            // before shadow storage resize) so Windows can actually create the
-            // restore point. Never silently bypass restore-point protection if
-            // a prerequisite fails.
-            let (vss_indices, remaining_order): (Vec<usize>, Vec<usize>) = order
-                .into_iter()
-                .partition(|&idx| is_vss_prerequisite_repair(&issues[idx]));
-            order = remaining_order;
-
-            let mut vss_repair_error: Option<(bool, String)> = None;
-            if !vss_indices.is_empty() {
-                run_trace
-                    .hint(
-                        "VSS prerequisite repair selected; preparing VSS before creating the restore point",
-                    )
-                    .await;
-                for (vss_pos, &idx) in vss_indices.iter().enumerate() {
-                    if cancel.is_cancelled() {
-                        push_unstarted_cancelled(&mut outcomes, issues, &vss_indices[vss_pos..]);
-                        push_unstarted_cancelled(&mut outcomes, issues, &order);
-                        let remaining = pending.saturating_sub(processed);
-                        self.audit_logger.log(
-                            "FIX",
-                            "engine",
-                            "Repair run",
-                            "WARNING",
-                            &format!(
-                                "Cancelled before creating restore point ({remaining} still open)."
-                            ),
-                        );
-                        return RepairRunOutcome {
-                            dry_run: false,
-                            termination: RepairTermination::Cancelled { remaining },
-                            fixed_count,
-                            failed_count,
-                            vss,
-                            issues: outcomes,
-                        };
-                    }
-                    processed += 1;
-                    let is_shadow_storage = issues[idx]
-                        .id
-                        .eq_ignore_ascii_case("storage_vss_shadowstorage_low");
-                    let (step_outcome, issue_outcome) = self
-                        .execute_single_repair(
-                            &mut issues[idx],
-                            processed,
-                            pending,
-                            options,
-                            event_tx,
-                            &cancel,
-                        )
-                        .await;
-                    outcomes.push(issue_outcome);
-                    match step_outcome {
-                        SingleRepairOutcome::Fixed => fixed_count += 1,
-                        SingleRepairOutcome::Failed(err) => {
-                            failed_count += 1;
-                            if vss_repair_error.is_none() {
-                                vss_repair_error = Some((is_shadow_storage, err));
-                            }
-                        }
-                        SingleRepairOutcome::Cancelled => {
-                            push_unstarted_cancelled(
-                                &mut outcomes,
-                                issues,
-                                &vss_indices[vss_pos + 1..],
-                            );
-                            push_unstarted_cancelled(&mut outcomes, issues, &order);
-                            return RepairRunOutcome {
-                                dry_run: false,
-                                termination: RepairTermination::Cancelled {
-                                    remaining: pending.saturating_sub(processed),
-                                },
-                                fixed_count,
-                                failed_count,
-                                vss,
-                                issues: outcomes,
-                            };
-                        }
-                    }
+            match run
+                .prepare_vss_and_restore_point(issues, order, &run_trace)
+                .await
+            {
+                Ok((next_run, remaining_order)) => {
+                    run = next_run;
+                    order = remaining_order;
                 }
-            }
-
-            if let Some((is_shadow_storage, vss_err)) = vss_repair_error {
-                if !order.is_empty() {
-                    let message = if is_shadow_storage {
-                        format!(
-                            "VSS shadow storage could not be expanded ({vss_err}), so no restore point could be created."
-                        )
-                    } else {
-                        format!(
-                            "Volume Shadow Copy (VSS) could not be enabled ({vss_err}), so no restore point could be created."
-                        )
-                    };
-                    run_trace
-                        .hint("no remaining repair runs without a new restore point unless the user says so")
-                        .await;
-                    let _ = event_tx
-                        .send(RepairEvent::VssCompleted {
-                            success: false,
-                            message: message.clone(),
-                        })
-                        .await;
-                    self.audit_logger.log(
-                        "BACKUP",
-                        "vss",
-                        "System Restore Point",
-                        "WARNING",
-                        &message,
-                    );
-                    let unstarted = order.len();
-                    let note = format!("Nothing else was repaired: {message}");
-                    for &idx in &order {
-                        issues[idx].fix_error = Some(note.clone());
-                        outcomes.push(IssueRepairOutcome::from_issue(
-                            &issues[idx],
-                            IssueRepairDisposition::SkippedVssMissing {
-                                reason: note.clone(),
-                            },
-                            None,
-                        ));
-                    }
-                    self.audit_logger.log(
-                        "FIX",
-                        "engine",
-                        "Repair run",
-                        "WARNING",
-                        &format!("{note} {unstarted} remaining selected repairs were not started."),
-                    );
-                    vss.success = Some(false);
-                    vss.missing_aborted = true;
-                    vss.message = Some(message);
-                    return RepairRunOutcome {
-                        dry_run: false,
-                        termination: RepairTermination::RestorePointMissing,
-                        fixed_count,
-                        failed_count: failed_count + unstarted,
-                        vss,
-                        issues: outcomes,
-                    };
-                }
-            } else if order.is_empty() {
-                // Only VSS itself was selected and it has now been enabled;
-                // there are no further repairs left to protect with a point.
-                run_trace
-                    .hint("VSS was the only selected repair; no restore point is needed after it")
-                    .await;
-            } else {
-                vss.requested = true;
-                let _ = event_tx.send(RepairEvent::VssStarted).await;
-                let vss_started = Instant::now();
-                let vss_outcome = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => None,
-                    res = self
-                        .restore_point
-                        .create("WinMedic Auto-Restore Point (before repairs)") => Some(res),
-                };
-                let Some(vss_res) = vss_outcome else {
-                    vss.elapsed = Some(vss_started.elapsed());
-                    push_unstarted_cancelled(&mut outcomes, issues, &order);
-                    let remaining = pending.saturating_sub(processed);
-                    self.audit_logger.log(
-                        "FIX",
-                        "engine",
-                        "Repair run",
-                        "WARNING",
-                        &format!(
-                            "Cancelled while creating restore point ({remaining} still open)."
-                        ),
-                    );
-                    return RepairRunOutcome {
-                        dry_run: false,
-                        termination: RepairTermination::Cancelled { remaining },
-                        fixed_count,
-                        failed_count,
-                        vss,
-                        issues: outcomes,
-                    };
-                };
-                let vss_took = vss_started.elapsed();
-                vss.elapsed = Some(vss_took);
-                vss.success = Some(vss_res.success);
-                vss.message = Some(vss_res.message.clone());
-                run_trace
-                    .time(format!("restore point took {:.2?}", vss_took))
-                    .await;
-                if !vss_res.success {
-                    run_trace.explain_failure(&vss_res.message).await;
-                }
-                let _ = event_tx
-                    .send(RepairEvent::VssCompleted {
-                        success: vss_res.success,
-                        message: vss_res.message.clone(),
-                    })
-                    .await;
-
-                self.audit_logger.log(
-                    "BACKUP",
-                    "vss",
-                    "System Restore Point",
-                    if vss_res.success {
-                        "SUCCESS"
-                    } else {
-                        "WARNING"
-                    },
-                    &vss_res.audit_details(vss_took),
-                );
-
-                // A repair run promises a restore point first. Without a new one,
-                // going on is the user's decision, not the engine's. An engine with
-                // no restore point service (the tests) was never asked for one.
-                if !vss_res.success && vss_res.outcome != RestorePointOutcome::NotRequested {
-                    run_trace
-                        .hint("no repair runs without a new restore point unless the user says so")
-                        .await;
-                    let unstarted = order.len();
-                    let note = if fixed_count == 0 {
-                        format!("Nothing was repaired: {}", vss_res.message)
-                    } else {
-                        format!("No further repairs were started: {}", vss_res.message)
-                    };
-                    for &idx in &order {
-                        issues[idx].fix_error = Some(note.clone());
-                        outcomes.push(IssueRepairOutcome::from_issue(
-                            &issues[idx],
-                            IssueRepairDisposition::SkippedVssMissing {
-                                reason: note.clone(),
-                            },
-                            None,
-                        ));
-                    }
-                    self.audit_logger.log(
-                        "FIX",
-                        "engine",
-                        "Repair run",
-                        "WARNING",
-                        &format!("{note} {unstarted} selected repairs were not started."),
-                    );
-                    vss.missing_aborted = true;
-                    return RepairRunOutcome {
-                        dry_run: false,
-                        termination: RepairTermination::RestorePointMissing,
-                        fixed_count,
-                        failed_count: failed_count + unstarted,
-                        vss,
-                        issues: outcomes,
-                    };
-                }
+                Err(early_outcome) => return early_outcome,
             }
         }
 
-        for (pos, &idx) in order.iter().enumerate() {
-            if cancel.is_cancelled() {
-                push_unstarted_cancelled(&mut outcomes, issues, &order[pos..]);
-                let remaining = pending.saturating_sub(processed);
-                self.audit_logger.log(
-                    "FIX",
-                    "engine",
-                    "Repair run",
-                    "WARNING",
-                    &format!("Cancelled after {processed} repairs ({remaining} still open)."),
-                );
-                return RepairRunOutcome {
-                    dry_run: options.dry_run,
-                    termination: RepairTermination::Cancelled { remaining },
-                    fixed_count,
-                    failed_count,
-                    vss,
-                    issues: outcomes,
-                };
-            }
-
-            processed += 1;
-            let (step_outcome, issue_outcome) = self
-                .execute_single_repair(
-                    &mut issues[idx],
-                    processed,
-                    pending,
-                    options,
-                    event_tx,
-                    &cancel,
-                )
-                .await;
-            outcomes.push(issue_outcome);
-            match step_outcome {
-                SingleRepairOutcome::Fixed => fixed_count += 1,
-                SingleRepairOutcome::Failed(_) => failed_count += 1,
-                SingleRepairOutcome::Cancelled => {
-                    push_unstarted_cancelled(&mut outcomes, issues, &order[pos + 1..]);
-                    return RepairRunOutcome {
-                        dry_run: options.dry_run,
-                        termination: RepairTermination::Cancelled {
-                            remaining: pending.saturating_sub(processed),
-                        },
-                        fixed_count,
-                        failed_count,
-                        vss,
-                        issues: outcomes,
-                    };
-                }
-            }
-        }
-
-        RepairRunOutcome {
-            dry_run: options.dry_run,
-            termination: RepairTermination::Completed,
-            fixed_count,
-            failed_count,
-            vss,
-            issues: outcomes,
+        match run
+            .run_batch(issues, &order, &[], |processed, remaining| {
+                format!("Cancelled after {processed} repairs ({remaining} still open).")
+            })
+            .await
+        {
+            Ok((run, _)) => run.into_completed(),
+            Err(cancelled) => cancelled,
         }
     }
 
@@ -1830,6 +1515,381 @@ impl DiagnosticEngine {
     }
 }
 
+struct RepairRun<'a> {
+    engine: &'a DiagnosticEngine,
+    options: RepairOptions,
+    event_tx: &'a Sender<RepairEvent>,
+    cancel: &'a CancellationToken,
+    pending: usize,
+    fixed_count: usize,
+    failed_count: usize,
+    processed: usize,
+    vss: VssRunOutcome,
+    outcomes: Vec<IssueRepairOutcome>,
+}
+
+impl<'a> RepairRun<'a> {
+    fn new(
+        engine: &'a DiagnosticEngine,
+        options: RepairOptions,
+        event_tx: &'a Sender<RepairEvent>,
+        cancel: &'a CancellationToken,
+        pending: usize,
+    ) -> Self {
+        Self {
+            engine,
+            options,
+            event_tx,
+            cancel,
+            pending,
+            fixed_count: 0,
+            failed_count: 0,
+            processed: 0,
+            vss: VssRunOutcome::default(),
+            outcomes: Vec::with_capacity(pending),
+        }
+    }
+
+    async fn log_repair_env(&self, run_trace: &RepairTrace<'_>) {
+        run_trace.section("repair run environment").await;
+        run_trace.kv("winmedic", env!("CARGO_PKG_VERSION")).await;
+        run_trace.kv("architecture", std::env::consts::ARCH).await;
+        run_trace
+            .kv(
+                "mode",
+                if self.options.dry_run {
+                    "simulation"
+                } else {
+                    "live repair"
+                },
+            )
+            .await;
+        run_trace
+            .kv(
+                "restore point",
+                match (
+                    self.options.create_vss && !self.options.dry_run,
+                    self.engine.restore_point.is_live(),
+                ) {
+                    (true, true) => "requested before the first repair",
+                    (true, false) => "engine has no restore point service - none will be created",
+                    (false, _) => "skipped",
+                },
+            )
+            .await;
+        run_trace
+            .kv("selected repairs", self.pending.to_string())
+            .await;
+    }
+
+    fn into_completed(self) -> RepairRunOutcome {
+        RepairRunOutcome {
+            dry_run: self.options.dry_run,
+            termination: RepairTermination::Completed,
+            fixed_count: self.fixed_count,
+            failed_count: self.failed_count,
+            vss: self.vss,
+            issues: self.outcomes,
+        }
+    }
+
+    fn into_cancelled(
+        mut self,
+        issues: &[Issue],
+        remaining_slices: &[&[usize]],
+    ) -> RepairRunOutcome {
+        for slice in remaining_slices {
+            push_unstarted_cancelled(&mut self.outcomes, issues, slice);
+        }
+        RepairRunOutcome {
+            dry_run: self.options.dry_run,
+            termination: RepairTermination::Cancelled {
+                remaining: self.pending.saturating_sub(self.processed),
+            },
+            fixed_count: self.fixed_count,
+            failed_count: self.failed_count,
+            vss: self.vss,
+            issues: self.outcomes,
+        }
+    }
+
+    fn into_cancelled_with_audit(
+        self,
+        issues: &[Issue],
+        remaining_slices: &[&[usize]],
+        audit_details: &str,
+    ) -> RepairRunOutcome {
+        self.engine
+            .audit_logger
+            .log("FIX", "engine", "Repair run", "WARNING", audit_details);
+        self.into_cancelled(issues, remaining_slices)
+    }
+
+    fn abort_vss_missing(
+        mut self,
+        issues: &mut [Issue],
+        unstarted_order: &[usize],
+        note: &str,
+        audit_details: &str,
+    ) -> RepairRunOutcome {
+        for &idx in unstarted_order {
+            issues[idx].fix_error = Some(note.to_string());
+            self.outcomes.push(IssueRepairOutcome::from_issue(
+                &issues[idx],
+                IssueRepairDisposition::SkippedVssMissing {
+                    reason: note.to_string(),
+                },
+                None,
+            ));
+        }
+        self.engine
+            .audit_logger
+            .log("FIX", "engine", "Repair run", "WARNING", audit_details);
+        self.vss.missing_aborted = true;
+        RepairRunOutcome {
+            dry_run: false,
+            termination: RepairTermination::RestorePointMissing,
+            fixed_count: self.fixed_count,
+            failed_count: self.failed_count + unstarted_order.len(),
+            vss: self.vss,
+            issues: self.outcomes,
+        }
+    }
+
+    /// Execute `batch` of selected issue indices in order, recording `trailing`
+    /// indices as unstarted if cancelled mid-batch.
+    ///
+    /// Pre-step cancellation emits a run-level `"Repair run"` audit entry via
+    /// `cancel_audit`. Mid-step [`SingleRepairOutcome::Cancelled`]
+    /// intentionally skips that duplicate audit entry because
+    /// `execute_single_repair` already logged the cancelled issue.
+    async fn run_batch(
+        mut self,
+        issues: &mut [Issue],
+        batch: &[usize],
+        trailing: &[usize],
+        cancel_audit: impl Fn(usize, usize) -> String,
+    ) -> Result<(Self, Option<(usize, String)>), RepairRunOutcome> {
+        let mut first_error: Option<(usize, String)> = None;
+        for (pos, &idx) in batch.iter().enumerate() {
+            if self.cancel.is_cancelled() {
+                let remaining = self.pending.saturating_sub(self.processed);
+                let details = cancel_audit(self.processed, remaining);
+                return Err(self.into_cancelled_with_audit(
+                    issues,
+                    &[&batch[pos..], trailing],
+                    &details,
+                ));
+            }
+            self.processed += 1;
+            let (step_outcome, issue_outcome) = self
+                .engine
+                .execute_single_repair(
+                    &mut issues[idx],
+                    self.processed,
+                    self.pending,
+                    self.options,
+                    self.event_tx,
+                    self.cancel,
+                )
+                .await;
+            self.outcomes.push(issue_outcome);
+            match step_outcome {
+                SingleRepairOutcome::Fixed => self.fixed_count += 1,
+                SingleRepairOutcome::Failed(err) => {
+                    self.failed_count += 1;
+                    if first_error.is_none() {
+                        first_error = Some((idx, err));
+                    }
+                }
+                SingleRepairOutcome::Cancelled => {
+                    return Err(self.into_cancelled(issues, &[&batch[pos + 1..], trailing]));
+                }
+            }
+        }
+        Ok((self, first_error))
+    }
+
+    async fn prepare_vss_and_restore_point(
+        mut self,
+        issues: &mut [Issue],
+        order: Vec<usize>,
+        run_trace: &RepairTrace<'_>,
+    ) -> Result<(Self, Vec<usize>), RepairRunOutcome> {
+        if self.cancel.is_cancelled() {
+            let details = format!(
+                "Cancelled before creating restore point ({} still open).",
+                self.pending
+            );
+            return Err(self.into_cancelled_with_audit(issues, &[&order], &details));
+        }
+
+        // Special case: if the Volume Shadow Copy (VSS) service itself is
+        // disabled or VSS shadow storage is cramped and selected for repair
+        // in this run, repair them first (in phase order: VSS service
+        // before shadow storage resize) so Windows can actually create the
+        // restore point. Never silently bypass restore-point protection if
+        // a prerequisite fails.
+        let (vss_indices, remaining_order): (Vec<usize>, Vec<usize>) = order
+            .into_iter()
+            .partition(|&idx| is_vss_prerequisite_repair(&issues[idx]));
+
+        let mut vss_repair_error: Option<(bool, String)> = None;
+        if !vss_indices.is_empty() {
+            run_trace
+                .hint(
+                    "VSS prerequisite repair selected; preparing VSS before creating the restore point",
+                )
+                .await;
+            let (next_self, first_err) = self
+                .run_batch(issues, &vss_indices, &remaining_order, |_, remaining| {
+                    format!("Cancelled before creating restore point ({remaining} still open).")
+                })
+                .await?;
+            self = next_self;
+            vss_repair_error = first_err.map(|(idx, err)| {
+                (
+                    issues[idx]
+                        .id
+                        .eq_ignore_ascii_case("storage_vss_shadowstorage_low"),
+                    err,
+                )
+            });
+        }
+
+        if let Some((is_shadow_storage, vss_err)) = vss_repair_error {
+            if !remaining_order.is_empty() {
+                let message = if is_shadow_storage {
+                    format!(
+                        "VSS shadow storage could not be expanded ({vss_err}), so no restore point could be created."
+                    )
+                } else {
+                    format!(
+                        "Volume Shadow Copy (VSS) could not be enabled ({vss_err}), so no restore point could be created."
+                    )
+                };
+                run_trace
+                    .hint(
+                        "no remaining repair runs without a new restore point unless the user says so",
+                    )
+                    .await;
+                let _ = self
+                    .event_tx
+                    .send(RepairEvent::VssCompleted {
+                        success: false,
+                        message: message.clone(),
+                    })
+                    .await;
+                self.engine.audit_logger.log(
+                    "BACKUP",
+                    "vss",
+                    "System Restore Point",
+                    "WARNING",
+                    &message,
+                );
+                let unstarted = remaining_order.len();
+                let note = format!("Nothing else was repaired: {message}");
+                let audit_details =
+                    format!("{note} {unstarted} remaining selected repairs were not started.");
+                self.vss.success = Some(false);
+                self.vss.message = Some(message);
+                return Err(self.abort_vss_missing(
+                    issues,
+                    &remaining_order,
+                    &note,
+                    &audit_details,
+                ));
+            }
+        } else if remaining_order.is_empty() {
+            // Only VSS itself was selected and it has now been enabled;
+            // there are no further repairs left to protect with a point.
+            run_trace
+                .hint("VSS was the only selected repair; no restore point is needed after it")
+                .await;
+        } else {
+            self = self
+                .create_restore_point_gate(issues, &remaining_order, run_trace)
+                .await?;
+        }
+
+        Ok((self, remaining_order))
+    }
+
+    async fn create_restore_point_gate(
+        mut self,
+        issues: &mut [Issue],
+        order: &[usize],
+        run_trace: &RepairTrace<'_>,
+    ) -> Result<Self, RepairRunOutcome> {
+        self.vss.requested = true;
+        let _ = self.event_tx.send(RepairEvent::VssStarted).await;
+        let vss_started = Instant::now();
+        let vss_outcome = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            res = self
+                .engine
+                .restore_point
+                .create("WinMedic Auto-Restore Point (before repairs)") => Some(res),
+        };
+        let Some(vss_res) = vss_outcome else {
+            self.vss.elapsed = Some(vss_started.elapsed());
+            let remaining = self.pending.saturating_sub(self.processed);
+            let details =
+                format!("Cancelled while creating restore point ({remaining} still open).");
+            return Err(self.into_cancelled_with_audit(issues, &[order], &details));
+        };
+        let vss_took = vss_started.elapsed();
+        self.vss.elapsed = Some(vss_took);
+        self.vss.success = Some(vss_res.success);
+        self.vss.message = Some(vss_res.message.clone());
+        run_trace
+            .time(format!("restore point took {:.2?}", vss_took))
+            .await;
+        if !vss_res.success {
+            run_trace.explain_failure(&vss_res.message).await;
+        }
+        let _ = self
+            .event_tx
+            .send(RepairEvent::VssCompleted {
+                success: vss_res.success,
+                message: vss_res.message.clone(),
+            })
+            .await;
+
+        self.engine.audit_logger.log(
+            "BACKUP",
+            "vss",
+            "System Restore Point",
+            if vss_res.success {
+                "SUCCESS"
+            } else {
+                "WARNING"
+            },
+            &vss_res.audit_details(vss_took),
+        );
+
+        // A repair run promises a restore point first. Without a new one,
+        // going on is the user's decision, not the engine's. An engine with
+        // no restore point service (the tests) was never asked for one.
+        if !vss_res.success && vss_res.outcome != RestorePointOutcome::NotRequested {
+            run_trace
+                .hint("no repair runs without a new restore point unless the user says so")
+                .await;
+            let unstarted = order.len();
+            let note = if self.fixed_count == 0 {
+                format!("Nothing was repaired: {}", vss_res.message)
+            } else {
+                format!("No further repairs were started: {}", vss_res.message)
+            };
+            let audit_details = format!("{note} {unstarted} selected repairs were not started.");
+            return Err(self.abort_vss_missing(issues, order, &note, &audit_details));
+        }
+
+        Ok(self)
+    }
+}
+
 fn push_unstarted_cancelled(
     outcomes: &mut Vec<IssueRepairOutcome>,
     issues: &[Issue],
@@ -1865,12 +1925,10 @@ pub(crate) fn repair_order(issues: &[Issue]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..issues.len())
         .filter(|&idx| issues[idx].will_repair())
         .collect();
-    order.sort_by_key(|&idx| {
+    order.sort_by_cached_key(|&idx| {
         let issue = &issues[idx];
-        (
-            issue.effective_repair_phase(),
-            RepairPhase::intra_phase_rank(issue),
-        )
+        let phase = issue.effective_repair_phase();
+        (phase, phase.intra_phase_rank_for(issue))
     });
     order
 }

@@ -692,10 +692,6 @@ async fn fetch_reporting(
 }
 
 /// Read the digest the release published for `binary_name`.
-pub fn read_checksum_manifest(manifest: &Path, binary_name: &str) -> Result<String, UpdateFailure> {
-    read_checksum_manifest_with_acl(manifest, binary_name, false)
-}
-
 fn read_checksum_manifest_with_acl(
     manifest: &Path,
     binary_name: &str,
@@ -727,18 +723,6 @@ fn read_checksum_manifest_with_acl(
     })?;
 
     parse_sha256_manifest(&content, binary_name).map_err(UpdateFailure::Verification)
-}
-
-/// Hold the staged file to the digest the release published for it.
-pub fn verify_staged(staged: &Path, expected_hex: &str) -> Result<String, UpdateFailure> {
-    let actual = sha256_file(staged).map_err(|e| {
-        UpdateFailure::Verification(format!(
-            "the download could not be read back for hashing: {}",
-            e
-        ))
-    })?;
-
-    check_digest(&actual, expected_hex)
 }
 
 /// Hash the already-locked staging handle and verify it against `expected_hex`.
@@ -880,69 +864,6 @@ fn is_winget_install(exe: &Path) -> bool {
     parts
         .windows(2)
         .any(|pair| pair[0] == "winget" && pair[1] == "packages")
-}
-
-/// Move `staged` to `target`, parking the running image at `retired`.
-///
-/// `target` is normally `exe` itself; see [`install_target`]. The two renames
-/// are the whole reason this works while WinMedic is running: Windows refuses
-/// to delete or overwrite a mapped image but is happy to rename one. If the
-/// second rename fails the first is undone, because "the update did not
-/// install" must never also mean "and now there is no WinMedic here".
-pub fn swap_in_place(
-    exe: &Path,
-    staged: &Path,
-    retired: &Path,
-    target: &Path,
-) -> Result<(), UpdateFailure> {
-    if acl::is_reparse_path(staged) || acl::is_reparse_path(retired) || acl::is_reparse_path(target)
-    {
-        return Err(UpdateFailure::Verification(
-            "refused to install through a link or junction".to_string(),
-        ));
-    }
-
-    // A retired binary from an earlier update in this same session is still
-    // mapped and cannot be removed; the rename below would then fail. Sweeping
-    // it first costs nothing and covers the case where it *is* removable.
-    let _ = fs::remove_file(retired);
-
-    swap_in_place_with(exe, staged, retired, target, |from, to| {
-        fs::rename(from, to)
-    })
-}
-
-fn swap_in_place_with(
-    exe: &Path,
-    staged: &Path,
-    retired: &Path,
-    target: &Path,
-    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), UpdateFailure> {
-    rename(exe, retired).map_err(|e| {
-        UpdateFailure::Install(format!(
-            "could not move the running binary aside to {}: {}",
-            retired.display(),
-            e
-        ))
-    })?;
-
-    if let Err(e) = rename(staged, target) {
-        let recovery = match rename(retired, exe) {
-            Ok(()) => "the installed version was put back and is unchanged".to_string(),
-            Err(restore_err) => format!(
-                "and it could not be put back ({}); the previous binary is at {}",
-                restore_err,
-                retired.display()
-            ),
-        };
-        return Err(UpdateFailure::Install(format!(
-            "could not move the verified download into place: {} - {}",
-            e, recovery
-        )));
-    }
-
-    Ok(())
 }
 
 /// Park `exe` at `retired` and stream the verified bytes directly from the
@@ -1596,24 +1517,26 @@ mod tests {
     }
 
     #[test]
-    fn verify_staged_accepts_the_matching_digest_in_either_case() {
+    fn verify_held_accepts_the_matching_digest_in_either_case() {
         let dir = TempDir::new("verify_ok");
         let file = dir.file("payload", "abc");
+        let (mut held, _) = open_staged_locked(&file, false).unwrap();
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-        assert_eq!(verify_staged(&file, expected).unwrap(), expected);
+        assert_eq!(verify_held(&mut held, expected).unwrap(), expected);
         assert_eq!(
-            verify_staged(&file, &expected.to_ascii_uppercase()).unwrap(),
+            verify_held(&mut held, &expected.to_ascii_uppercase()).unwrap(),
             expected
         );
     }
 
     #[test]
-    fn verify_staged_reports_both_digests_on_a_mismatch() {
+    fn verify_held_reports_both_digests_on_a_mismatch() {
         let dir = TempDir::new("verify_bad");
         let file = dir.file("payload", "abc");
+        let (mut held, _) = open_staged_locked(&file, false).unwrap();
 
-        let err = verify_staged(&file, &"0".repeat(64)).unwrap_err();
+        let err = verify_held(&mut held, &"0".repeat(64)).unwrap_err();
         assert!(err.is_verification_failure());
         assert!(err.reason().contains("ba7816bf"), "{}", err.reason());
         assert!(err.reason().contains(&"0".repeat(64)));
@@ -1627,7 +1550,8 @@ mod tests {
         let hash = "a".repeat(64);
         let manifest = dir.file("m.sha256", &format!("{}  winmedic-v0.0.1.exe\n", hash));
 
-        let err = read_checksum_manifest(&manifest, "winmedic-v0.3.3.exe").unwrap_err();
+        let err =
+            read_checksum_manifest_with_acl(&manifest, "winmedic-v0.3.3.exe", false).unwrap_err();
         assert!(err.is_verification_failure());
         assert!(err.reason().contains("winmedic-v0.0.1.exe"));
     }
@@ -1639,7 +1563,7 @@ mod tests {
         let manifest = dir.file("m.sha256", &format!("{}  winmedic-v0.3.3.exe\n", hash));
 
         assert_eq!(
-            read_checksum_manifest(&manifest, "winmedic-v0.3.3.exe").unwrap(),
+            read_checksum_manifest_with_acl(&manifest, "winmedic-v0.3.3.exe", false).unwrap(),
             "a".repeat(64)
         );
     }
@@ -1649,41 +1573,43 @@ mod tests {
         let dir = TempDir::new("manifest_big");
         let manifest = dir.file("m.sha256", &"x".repeat(MAX_CHECKSUM_BYTES as usize + 1));
 
-        let err = read_checksum_manifest(&manifest, "winmedic.exe").unwrap_err();
+        let err = read_checksum_manifest_with_acl(&manifest, "winmedic.exe", false).unwrap_err();
         assert!(err.is_verification_failure());
     }
 
     // ---------------------------------------------------------------- swap
 
     #[test]
-    fn the_swap_installs_the_new_binary_and_parks_the_old_one() {
+    fn install_from_held_installs_the_new_binary_and_parks_the_old_one() {
         let dir = TempDir::new("swap_ok");
         let exe = dir.file("winmedic.exe", "old");
         let staged = dir.file("winmedic.exe.new-v1", "new");
         let retired = dir.path.join("winmedic.exe.old-v1");
+        let (mut held, _) = open_staged_locked(&staged, false).unwrap();
 
-        swap_in_place(&exe, &staged, &retired, &exe).unwrap();
+        install_from_held(&exe, &mut held, &retired, &exe).unwrap();
 
         assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
         assert_eq!(fs::read_to_string(&retired).unwrap(), "old");
-        assert!(!staged.exists());
     }
 
     /// The half-applied state is the dangerous one: the old binary has already
-    /// moved aside when the second rename fails, so there would be no WinMedic
-    /// at the path the user launches.
+    /// moved aside when creating `target` fails, so `exe` must be restored and
+    /// any pre-existing file at `target` must remain intact.
     #[test]
-    fn a_failed_second_rename_puts_the_old_binary_back() {
+    fn a_failed_target_create_puts_the_old_binary_back_without_clobbering_target() {
         let dir = TempDir::new("swap_rollback");
         let exe = dir.file("winmedic.exe", "old");
-        let staged = dir.path.join("winmedic.exe.new-v1"); // never created
+        let staged = dir.file("winmedic.exe.new-v1", "new");
         let retired = dir.path.join("winmedic.exe.old-v1");
+        let target = dir.file("winmedic-v2.exe", "existing");
+        let (mut held, _) = open_staged_locked(&staged, false).unwrap();
 
-        let err = swap_in_place(&exe, &staged, &retired, &exe).unwrap_err();
+        let err = install_from_held(&exe, &mut held, &retired, &target).unwrap_err();
 
         assert_eq!(err.kind(), "INSTALL");
-        assert!(err.reason().contains("put back"), "{}", err.reason());
         assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "existing");
         assert!(!retired.exists());
     }
 
@@ -2451,45 +2377,6 @@ mod tests {
                 "new verified bytes"
             );
         }
-    }
-
-    /// When moving `staged -> target` fails AND restoring `retired -> exe`
-    /// also fails, the error reports the recovery failure and tells the user
-    /// where `retired` is parked.
-    #[test]
-    fn double_rename_failure_reports_unrecovered_retired_path() {
-        let exe = Path::new(r"C:\Tools\winmedic.exe");
-        let staged = Path::new(r"C:\Tools\winmedic.exe.new-v1");
-        let retired = Path::new(r"C:\Tools\winmedic.exe.old-v1");
-
-        let mut step = 0usize;
-        let err = swap_in_place_with(exe, staged, retired, exe, |_from, _to| {
-            step += 1;
-            match step {
-                1 => Ok(()),
-                2 => Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "target locked",
-                )),
-                _ => Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "restore blocked",
-                )),
-            }
-        })
-        .unwrap_err();
-
-        assert_eq!(err.kind(), "INSTALL");
-        assert!(
-            err.reason().contains("could not be put back"),
-            "{}",
-            err.reason()
-        );
-        assert!(
-            err.reason().contains(&retired.display().to_string()),
-            "{}",
-            err.reason()
-        );
     }
 
     #[cfg(windows)]

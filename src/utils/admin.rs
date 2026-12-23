@@ -51,9 +51,10 @@ pub fn is_admin() -> bool {
     false
 }
 
-/// The SID of the account this process runs as, e.g. `S-1-5-21-...-1001`:
-/// the name of its folder in every `$Recycle.Bin`.
-pub fn current_user_sid() -> Option<String> {
+/// Run `f` with the `PSID` of the account this process runs as.
+fn with_current_user_sid<T>(
+    f: impl FnOnce(windows_sys::Win32::Security::PSID) -> Option<T>,
+) -> Option<T> {
     use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -79,8 +80,47 @@ pub fn current_user_sid() -> Option<String> {
             return None;
         }
         let user = &*(buffer.as_ptr() as *const TOKEN_USER);
-        sid_to_text(user.User.Sid)
+        f(user.User.Sid)
     }
+}
+
+/// The SID of the account this process runs as, e.g. `S-1-5-21-...-1001`:
+/// the name of its folder in every `$Recycle.Bin`.
+pub fn current_user_sid() -> Option<String> {
+    with_current_user_sid(|sid| unsafe { sid_to_text(sid) })
+}
+
+/// Domain and name of the account this process runs as, resolved directly from
+/// the process token (never from mutable environment variables).
+pub(crate) fn current_user_account() -> Option<(String, String)> {
+    use windows_sys::Win32::Foundation::FALSE;
+    use windows_sys::Win32::Security::LookupAccountSidW;
+
+    with_current_user_sid(|sid| {
+        let mut name = [0u16; 512];
+        let mut domain = [0u16; 512];
+        let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+        let mut kind = 0;
+        // SAFETY: `sid` is valid for the duration of this closure, and the
+        // lengths are those of the buffers.
+        let ok = unsafe {
+            LookupAccountSidW(
+                core::ptr::null(),
+                sid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        };
+        if ok == FALSE {
+            return None;
+        }
+        let domain = String::from_utf16_lossy(domain.get(..domain_len as usize)?);
+        let name = String::from_utf16_lossy(name.get(..name_len as usize)?);
+        (!name.is_empty()).then_some((domain, name))
+    })
 }
 
 /// Whether this process runs as another account than the one signed in to its
@@ -99,7 +139,7 @@ pub fn runs_as_another_account() -> bool {
         // Looking up a domain account can wait for a domain controller, and
         // this runs before the window is up. The own account's name is known
         // here, and on almost every PC it is the one signed in.
-        if own_account().is_some_and(|(own_domain, own_user)| {
+        if current_user_account().is_some_and(|(own_domain, own_user)| {
             own_domain.eq_ignore_ascii_case(&domain) && own_user.eq_ignore_ascii_case(&user)
         }) {
             return false;
@@ -156,43 +196,6 @@ fn session_text(
         WTSFreeMemory(text.cast());
         (!value.is_empty()).then_some(value)
     }
-}
-
-/// Domain and name of the account this process runs as.
-fn own_account() -> Option<(String, String)> {
-    use windows_sys::Win32::Foundation::{FALSE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-    use windows_sys::Win32::Security::LookupAccountSidW;
-
-    let sid_text = wide(&current_user_sid()?);
-    let mut name = [0u16; 512];
-    let mut domain = [0u16; 512];
-    let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
-    let mut kind = 0;
-    // SAFETY: the lengths are those of the buffers, and `sid` is freed once.
-    unsafe {
-        let mut sid = core::ptr::null_mut();
-        if ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) == FALSE {
-            return None;
-        }
-        let ok = LookupAccountSidW(
-            core::ptr::null(),
-            sid,
-            name.as_mut_ptr(),
-            &mut name_len,
-            domain.as_mut_ptr(),
-            &mut domain_len,
-            &mut kind,
-        );
-        LocalFree(sid);
-        if ok == FALSE {
-            return None;
-        }
-    }
-    Some((
-        String::from_utf16_lossy(domain.get(..domain_len as usize)?),
-        String::from_utf16_lossy(name.get(..name_len as usize)?),
-    ))
 }
 
 /// The SID of the user account `domain\name`; `None` when Windows does not
@@ -270,7 +273,7 @@ mod tests {
     /// did not, WinMedic would leave checks out for its own user.
     #[test]
     fn the_own_account_is_not_another_one() {
-        let (domain, user) = own_account().expect("the own account has a name");
+        let (domain, user) = current_user_account().expect("the own account has a name");
         let looked_up = account_sid(&format!(r"{domain}\{user}"));
         assert!(!differ(current_user_sid(), looked_up));
     }

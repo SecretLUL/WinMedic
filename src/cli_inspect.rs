@@ -210,11 +210,6 @@ pub fn registered_modules() -> Vec<ModuleInfo> {
 
 // --------------------------------------------------------- public entrypoints
 
-/// Run `--status` against the live machine's saved scan state.
-pub fn run_status(options: InspectOptions) -> CliOutcome {
-    run_status_with(options, &InspectEnv::real())
-}
-
 /// Testable implementation of `--status` using an injected [`InspectEnv`].
 pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> CliOutcome {
     let state = match ScanState::load_from_checked(&env.scan_state_path) {
@@ -231,29 +226,14 @@ pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> CliOutcome 
         .map(|previous| previous.diff_against(&current_snapshot));
 
     let report = build_status_report(state, reboot, scan_diff);
-    match render_report_outcome(
-        exit_code::OK,
+    finish_inspect_report(
         &report,
+        "status report",
+        None,
         options,
         &env.identity,
-        false,
         render_status_text,
-    ) {
-        Ok(outcome) => outcome,
-        Err(err) => error_outcome(
-            exit_code::INTERNAL_ERROR,
-            "serialization_error",
-            format!("Failed to serialize status report: {err}"),
-            None,
-            options,
-            &env.identity,
-        ),
-    }
-}
-
-/// Run `--show <issue_id>` against the live machine's saved scan state.
-pub fn run_show(issue_id: &str, options: InspectOptions) -> CliOutcome {
-    run_show_with(issue_id, options, &InspectEnv::real())
+    )
 }
 
 /// Testable implementation of `--show <issue_id>` using an injected [`InspectEnv`].
@@ -307,29 +287,14 @@ pub fn run_show_with(issue_id: &str, options: InspectOptions, env: &InspectEnv) 
     };
 
     let report = build_show_issue_report(issue, &state.timestamp, archived);
-    match render_report_outcome(
-        exit_code::OK,
+    finish_inspect_report(
         &report,
+        "issue report",
+        Some(validated_id.to_string()),
         options,
         &env.identity,
-        false,
         render_show_text,
-    ) {
-        Ok(outcome) => outcome,
-        Err(err) => error_outcome(
-            exit_code::INTERNAL_ERROR,
-            "serialization_error",
-            format!("Failed to serialize issue report: {err}"),
-            Some(validated_id.to_string()),
-            options,
-            &env.identity,
-        ),
-    }
-}
-
-/// Run `--list-modules` against all registered diagnostic modules.
-pub fn run_list_modules(options: InspectOptions) -> CliOutcome {
-    run_list_modules_with(options, &InspectEnv::real())
+    )
 }
 
 /// Testable implementation of `--list-modules` using an injected [`InspectEnv`].
@@ -340,29 +305,14 @@ pub fn run_list_modules_with(options: InspectOptions, env: &InspectEnv) -> CliOu
         modules,
     };
 
-    match render_report_outcome(
-        exit_code::OK,
+    finish_inspect_report(
         &report,
+        "module list",
+        None,
         options,
         &env.identity,
-        false,
         render_modules_text,
-    ) {
-        Ok(outcome) => outcome,
-        Err(err) => error_outcome(
-            exit_code::INTERNAL_ERROR,
-            "serialization_error",
-            format!("Failed to serialize module list: {err}"),
-            None,
-            options,
-            &env.identity,
-        ),
-    }
-}
-
-/// Run `--history [--last N]` against the live machine's `history.jsonl`.
-pub fn run_history(last: Option<usize>, options: InspectOptions) -> CliOutcome {
-    run_history_with(last, options, &InspectEnv::real())
+    )
 }
 
 /// Testable implementation of `--history [--last N]` using an injected [`InspectEnv`].
@@ -380,27 +330,27 @@ pub fn run_history_with(
     let limit = last.unwrap_or(DEFAULT_HISTORY_LIMIT);
     let read = match AuditLogger::read_tail_from(&env.history_path, limit) {
         Ok(read) => read,
-        Err(HistoryReadError::UnsafeOrDenied(detail)) => {
+        Err(err) => {
+            let (error_code, message) = match err {
+                HistoryReadError::UnsafeOrDenied(detail) => (
+                    "history_unsafe_or_denied",
+                    format!(
+                        "Refusing to read history at '{}': {detail}",
+                        env.history_path.display()
+                    ),
+                ),
+                HistoryReadError::Io(detail) => (
+                    "history_io_error",
+                    format!(
+                        "Failed to read history at '{}': {detail}",
+                        env.history_path.display()
+                    ),
+                ),
+            };
             return error_outcome(
                 exit_code::INTERNAL_ERROR,
-                "history_unsafe_or_denied",
-                format!(
-                    "Refusing to read history at '{}': {detail}",
-                    env.history_path.display()
-                ),
-                None,
-                options,
-                &env.identity,
-            );
-        }
-        Err(HistoryReadError::Io(detail)) => {
-            return error_outcome(
-                exit_code::INTERNAL_ERROR,
-                "history_io_error",
-                format!(
-                    "Failed to read history at '{}': {detail}",
-                    env.history_path.display()
-                ),
+                error_code,
+                message,
                 None,
                 options,
                 &env.identity,
@@ -416,22 +366,33 @@ pub fn run_history_with(
         entries: read.entries,
     };
 
-    match render_report_outcome(
-        exit_code::OK,
+    finish_inspect_report(
         &report,
+        "history report",
+        None,
         options,
         &env.identity,
-        false,
         render_history_text,
-    ) {
+    )
+}
+
+fn finish_inspect_report<T: Serialize>(
+    report: &T,
+    label: &str,
+    issue_id: Option<String>,
+    options: InspectOptions,
+    identity: &Identity,
+    render_text: impl FnOnce(&T) -> String,
+) -> CliOutcome {
+    match render_report_outcome(exit_code::OK, report, options, identity, false, render_text) {
         Ok(outcome) => outcome,
         Err(err) => error_outcome(
             exit_code::INTERNAL_ERROR,
             "serialization_error",
-            format!("Failed to serialize history report: {err}"),
-            None,
+            format!("Failed to serialize {label}: {err}"),
+            issue_id,
             options,
-            &env.identity,
+            identity,
         ),
     }
 }
@@ -894,30 +855,15 @@ fn render_history_text(report: &HistoryReport) -> String {
             .duration_ms
             .map(|ms| format!(" ({ms}ms)"))
             .unwrap_or_default();
-        if entry.details.is_empty() {
-            let _ = writeln!(
-                out,
-                "[{}] [{}] [{}] {} -> {}{}",
-                entry.timestamp,
-                entry.action_type,
-                entry.module_id,
-                entry.title,
-                entry.status,
-                took
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "[{}] [{}] [{}] {} -> {}{} | {}",
-                entry.timestamp,
-                entry.action_type,
-                entry.module_id,
-                entry.title,
-                entry.status,
-                took,
-                entry.details
-            );
+        let _ = write!(
+            out,
+            "[{}] [{}] [{}] {} -> {}{}",
+            entry.timestamp, entry.action_type, entry.module_id, entry.title, entry.status, took
+        );
+        if !entry.details.is_empty() {
+            let _ = write!(out, " | {}", entry.details);
         }
+        out.push('\n');
     }
     out.trim_end().to_string()
 }
