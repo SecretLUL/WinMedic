@@ -199,24 +199,14 @@ pub(crate) fn remove_verified_file(canonical_dir: &Path, name: &OsStr) -> std::i
     crate::utils::acl::remove_verified_file_in_dir(canonical_dir, name)
 }
 
-/// Atomically rename an already-open file handle (opened with `DELETE` access)
-/// to `target` using `SetFileInformationByHandle(FileRenameInfoEx /
-/// FileRenameInfo)`, replacing an existing regular file without closing the
-/// handle first.
+/// Build a `u64`-aligned `FILE_RENAME_INFO` UTF-16 buffer for `target`.
 #[cfg(windows)]
-fn rename_open_handle(file: &File, target: &Path) -> std::io::Result<()> {
+fn build_file_rename_info(
+    target: &Path,
+    anonymous: windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO_0,
+) -> std::io::Result<(Vec<u64>, u32)> {
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{
-        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, FileRenameInfoEx,
-        SetFileInformationByHandle,
-    };
-
-    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
-    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
 
     let wide_name: Vec<u16> = target.as_os_str().encode_wide().collect();
     if wide_name.is_empty() {
@@ -238,26 +228,57 @@ fn rename_open_handle(file: &File, target: &Path) -> std::io::Result<()> {
 
     let header_len = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let total_bytes = header_len + (wide_name.len() + 1) * std::mem::size_of::<u16>();
+    let total_bytes_u32 = u32::try_from(total_bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rename target path is too long",
+        )
+    })?;
     let total_u64s = total_bytes.div_ceil(std::mem::size_of::<u64>());
     let mut buf = vec![0u64; total_u64s];
     let info_ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     unsafe {
-        (*info_ptr).Anonymous = FILE_RENAME_INFO_0 {
-            Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
-        };
+        (*info_ptr).Anonymous = anonymous;
         (*info_ptr).RootDirectory = std::ptr::null_mut();
         (*info_ptr).FileNameLength = name_bytes;
         let dst = std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>();
         std::ptr::copy_nonoverlapping(wide_name.as_ptr(), dst, wide_name.len());
         *dst.add(wide_name.len()) = 0;
     }
+    Ok((buf, total_bytes_u32))
+}
+
+/// Atomically rename an already-open file handle (opened with `DELETE` access)
+/// to `target` using `SetFileInformationByHandle(FileRenameInfoEx /
+/// FileRenameInfo)`, replacing an existing regular file without closing the
+/// handle first.
+#[cfg(windows)]
+fn rename_open_handle(file: &File, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, FileRenameInfoEx,
+        SetFileInformationByHandle,
+    };
+
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+
+    let (mut buf, total_bytes) = build_file_rename_info(
+        target,
+        FILE_RENAME_INFO_0 {
+            Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+        },
+    )?;
 
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileRenameInfoEx,
             buf.as_ptr().cast(),
-            total_bytes as u32,
+            total_bytes,
         )
     };
     if ok != 0 {
@@ -273,14 +294,15 @@ fn rename_open_handle(file: &File, target: &Path) -> std::io::Result<()> {
     }
 
     unsafe {
-        (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: 1 };
+        (*buf.as_mut_ptr().cast::<FILE_RENAME_INFO>()).Anonymous =
+            FILE_RENAME_INFO_0 { ReplaceIfExists: 1 };
     }
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileRenameInfo,
             buf.as_ptr().cast(),
-            total_bytes as u32,
+            total_bytes,
         )
     };
     if ok != 0 {
@@ -296,50 +318,20 @@ fn rename_open_handle(file: &File, target: &Path) -> std::io::Result<()> {
 /// already exists.
 #[cfg(windows)]
 pub(crate) fn rename_open_handle_no_replace(file: &File, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, SetFileInformationByHandle,
+        FILE_RENAME_INFO_0, FileRenameInfo, SetFileInformationByHandle,
     };
 
-    let wide_name: Vec<u16> = target.as_os_str().encode_wide().collect();
-    if wide_name.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "rename target path is empty",
-        ));
-    }
-    let name_bytes = wide_name
-        .len()
-        .checked_mul(std::mem::size_of::<u16>())
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "rename target path is too long",
-            )
-        })?;
-
-    let header_len = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let total_bytes = header_len + (wide_name.len() + 1) * std::mem::size_of::<u16>();
-    let total_u64s = total_bytes.div_ceil(std::mem::size_of::<u64>());
-    let mut buf = vec![0u64; total_u64s];
-    let info_ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    unsafe {
-        (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: 0 };
-        (*info_ptr).RootDirectory = std::ptr::null_mut();
-        (*info_ptr).FileNameLength = name_bytes;
-        let dst = std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>();
-        std::ptr::copy_nonoverlapping(wide_name.as_ptr(), dst, wide_name.len());
-        *dst.add(wide_name.len()) = 0;
-    }
+    let (buf, total_bytes) =
+        build_file_rename_info(target, FILE_RENAME_INFO_0 { ReplaceIfExists: 0 })?;
 
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileRenameInfo,
             buf.as_ptr().cast(),
-            total_bytes as u32,
+            total_bytes,
         )
     };
     if ok != 0 {

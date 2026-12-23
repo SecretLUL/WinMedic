@@ -190,65 +190,6 @@ fn task_owned_by_user(xml: &str, current_sid: &str, current_account: Option<&str
     current_account.is_some_and(|account| user_id.eq_ignore_ascii_case(account))
 }
 
-/// Resolve the current process token's `DOMAIN\User` account name directly
-/// from Windows (never from mutable environment variables).
-#[cfg(windows)]
-fn current_user_account_from_token() -> Option<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = core::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == FALSE {
-            return None;
-        }
-        let mut needed = 0u32;
-        GetTokenInformation(token, TokenUser, core::ptr::null_mut(), 0, &mut needed);
-        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        );
-        CloseHandle(token);
-        if ok == FALSE {
-            return None;
-        }
-        let user = &*(buffer.as_ptr() as *const TOKEN_USER);
-        let mut name = [0u16; 256];
-        let mut domain = [0u16; 256];
-        let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
-        let mut kind: SID_NAME_USE = 0;
-        if LookupAccountSidW(
-            core::ptr::null(),
-            user.User.Sid,
-            name.as_mut_ptr(),
-            &mut name_len,
-            domain.as_mut_ptr(),
-            &mut domain_len,
-            &mut kind,
-        ) == FALSE
-        {
-            return None;
-        }
-        let name = String::from_utf16_lossy(&name[..name_len as usize]);
-        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
-        if name.is_empty() {
-            return None;
-        }
-        if domain.is_empty() {
-            Some(name)
-        } else {
-            Some(format!(r"{domain}\{name}"))
-        }
-    }
-}
-
 /// Whether `xml` describes a task owned by the signed-in token user. Fails
 /// closed if the token SID cannot be read.
 #[cfg(windows)]
@@ -256,7 +197,13 @@ fn task_owned_by_current_user(xml: &str) -> bool {
     let Some(sid) = crate::utils::admin::current_user_sid() else {
         return false;
     };
-    let account = current_user_account_from_token();
+    let account = crate::utils::admin::current_user_account().map(|(domain, name)| {
+        if domain.is_empty() {
+            name
+        } else {
+            format!(r"{domain}\{name}")
+        }
+    });
     task_owned_by_user(xml, &sid, account.as_deref())
 }
 

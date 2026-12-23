@@ -1157,7 +1157,7 @@ fn who_else_can_change_object(
     object: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE,
     part: Part,
 ) -> Result<Option<String>, String> {
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -1181,9 +1181,9 @@ fn who_else_can_change_object(
     if status != ERROR_SUCCESS {
         return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
     }
-    let read = unsafe { read_descriptor(owner, dacl) };
-    unsafe { LocalFree(descriptor) };
-    let (owner, grants) = read.ok_or("the permission list is not readable")?;
+    let _descriptor = SecurityDescriptor(descriptor);
+    let (owner, grants) =
+        unsafe { read_descriptor(owner, dacl) }.ok_or("the permission list is not readable")?;
     Ok(who_else_can_change(part, &owner, grants.as_deref()))
 }
 
@@ -1217,33 +1217,54 @@ enum ComponentInspection {
     Security(Account, Option<Vec<Grant>>),
 }
 
-/// Inspect `path` without following reparse points on its final component:
-/// read the owner and DACL from the non-following handle itself and record
-/// whether the component is a reparse point (junction, symlink, mount point).
 #[cfg(windows)]
-fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    };
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct SecurityDescriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+#[cfg(windows)]
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct SecuritySnapshot {
+    file_attributes: u32,
+    owner: windows_sys::Win32::Security::PSID,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+    descriptor: SecurityDescriptor,
+}
+
+/// Open `path` without following reparse points and capture its file
+/// attributes together with its owner + DACL security descriptor.
+#[cfg(windows)]
+fn open_security_snapshot(path: &Path) -> std::io::Result<SecuritySnapshot> {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-        OPEN_EXISTING, READ_CONTROL,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
     };
-
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
 
     let name = wide(path.as_os_str());
     let handle = unsafe {
@@ -1258,15 +1279,14 @@ fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error());
     }
     let handle = OwnedHandle(handle);
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error());
     }
-    let is_reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
 
     let mut owner: PSID = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -1284,12 +1304,28 @@ fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
         )
     };
     if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+        return Err(std::io::Error::from_raw_os_error(status as i32));
     }
-    let result = unsafe { read_descriptor(owner, dacl) };
-    unsafe { LocalFree(descriptor) };
-    let (owner, grants) =
-        result.ok_or_else(|| "the permission list is not readable".to_string())?;
+
+    Ok(SecuritySnapshot {
+        file_attributes: info.dwFileAttributes,
+        owner,
+        dacl,
+        descriptor: SecurityDescriptor(descriptor),
+    })
+}
+
+/// Inspect `path` without following reparse points on its final component:
+/// read the owner and DACL from the non-following handle itself and record
+/// whether the component is a reparse point (junction, symlink, mount point).
+#[cfg(windows)]
+fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let snap = open_security_snapshot(path).map_err(|e| e.to_string())?;
+    let is_reparse = snap.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let (owner, grants) = unsafe { read_descriptor(snap.owner, snap.dacl) }
+        .ok_or_else(|| "the permission list is not readable".to_string())?;
     if is_reparse {
         Ok(ComponentInspection::ReparsePoint(owner, grants))
     } else {
@@ -1305,88 +1341,35 @@ fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
 /// (such as `Program Files (x86)`) from permission-read failures.
 #[cfg(windows)]
 pub(crate) fn inspect_dir_security(path: &Path) -> Result<DirSecurity, String> {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-        SE_FILE_OBJECT,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
     };
-    use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    };
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
 
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-
-    let name = wide(path.as_os_str());
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        let err = std::io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error().map(|c| c as u32),
-            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
-        ) {
+    let snap = match open_security_snapshot(path) {
+        Ok(snap) => snap,
+        Err(err)
+            if matches!(
+                err.raw_os_error().map(|c| c as u32),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+            ) =>
+        {
             return Ok(DirSecurity::missing());
         }
-        return Err(err.to_string());
-    }
-    let handle = OwnedHandle(handle);
-
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-    let is_reparse_point = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-
-    let mut owner: PSID = std::ptr::null_mut();
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let info_flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-    let status = unsafe {
-        GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
-            info_flags,
-            &mut owner,
-            std::ptr::null_mut(),
-            &mut dacl,
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
+        Err(err) => return Err(err.to_string()),
     };
-    if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
-    }
+    let is_dir = snap.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let is_reparse_point = snap.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
 
+    let info_flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
     let sddl = if unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
+            snap.descriptor.0,
             SDDL_REVISION_1,
             info_flags,
             &mut sddl_ptr,
@@ -1405,10 +1388,8 @@ pub(crate) fn inspect_dir_security(path: &Path) -> Result<DirSecurity, String> {
         None
     };
 
-    let result = unsafe { read_descriptor_with_flags(owner, dacl) };
-    unsafe { LocalFree(descriptor) };
-    let (owner, grants) =
-        result.ok_or_else(|| "the permission list is not readable".to_string())?;
+    let (owner, grants) = unsafe { read_descriptor_with_flags(snap.owner, snap.dacl) }
+        .ok_or_else(|| "the permission list is not readable".to_string())?;
     Ok(DirSecurity {
         exists: true,
         is_dir,
@@ -1545,7 +1526,6 @@ fn with_attributes<T>(
     sddl: &str,
     create: impl FnOnce(&windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
@@ -1564,13 +1544,12 @@ fn with_attributes<T>(
     {
         return Err(std::io::Error::last_os_error());
     }
-    let result = create(&SECURITY_ATTRIBUTES {
+    let descriptor = SecurityDescriptor(descriptor);
+    create(&SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
+        lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
-    });
-    unsafe { LocalFree(descriptor) };
-    result
+    })
 }
 
 /// Create one folder owned by Administrators with the protected DACL for
