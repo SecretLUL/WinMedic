@@ -886,39 +886,47 @@ fn read_default_value_state_win32(
     }
 }
 
+/// Collect the values of `key` and, when `recursive`, of every key below it.
+///
+/// A value or subkey that cannot be read fails the whole query: a tree with
+/// parts silently left out would let a check report a clean result it never
+/// established. Only a subkey deleted since it was listed is skipped.
 fn collect_key_win32(
     key: &winreg::RegKey,
     full_path: String,
     view_flags: u32,
     recursive: bool,
     out: &mut Vec<RegKeyValues>,
-) {
+) -> Result<(), String> {
     use winreg::enums::KEY_READ;
 
     let mut values = Vec::new();
-    for (name, raw) in key.enum_values().flatten() {
-        if let Ok(decoded) = decode_winreg_value(name, &raw) {
-            values.push(decoded);
-        }
+    for entry in key.enum_values() {
+        let (name, raw) =
+            entry.map_err(|e| format!("a value of {full_path} could not be read: {e}"))?;
+        values.push(
+            decode_winreg_value(name, &raw)
+                .map_err(|e| format!("a value of {full_path} could not be read: {e}"))?,
+        );
     }
     out.push(RegKeyValues {
         key: full_path.clone(),
         values,
     });
     if !recursive {
-        return;
+        return Ok(());
     }
-    for subname in key.enum_keys().flatten() {
-        if let Ok(subkey) = key.open_subkey_with_flags(&subname, KEY_READ | view_flags) {
-            collect_key_win32(
-                &subkey,
-                format!(r"{full_path}\{subname}"),
-                view_flags,
-                true,
-                out,
-            );
+    for subname in key.enum_keys() {
+        let subname =
+            subname.map_err(|e| format!("the subkeys of {full_path} could not be listed: {e}"))?;
+        let sub_path = format!(r"{full_path}\{subname}");
+        match key.open_subkey_with_flags(&subname, KEY_READ | view_flags) {
+            Ok(subkey) => collect_key_win32(&subkey, sub_path, view_flags, true, out)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{sub_path} could not be read: {e}")),
         }
     }
+    Ok(())
 }
 
 fn query_key_win32(
@@ -943,7 +951,7 @@ fn query_key_win32(
         view_flags,
         recursive,
         &mut out,
-    );
+    )?;
     Ok(Some(out))
 }
 
@@ -2680,6 +2688,31 @@ mod tests {
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::decode_output;
     use crate::utils::test_tmp::TempDir;
+
+    /// An application hive refuses permissions of its own, so a value that
+    /// cannot be read stands in for a subkey that denies reading.
+    #[test]
+    fn a_tree_that_cannot_be_read_whole_is_an_error_not_a_smaller_tree() {
+        use winreg::enums::RegType::REG_DWORD;
+
+        let dir = TempDir::new("registry_unreadable");
+        let root = winreg::RegKey::load_app_key(dir.join("run.dat"), false).unwrap();
+        let (below, _) = root.create_subkey(r"Tree\Below").unwrap();
+        let tree = root.open_subkey("Tree").unwrap();
+        let read = |recursive| {
+            let mut out = Vec::new();
+            collect_key_win32(&tree, "Tree".into(), 0, recursive, &mut out).map(|()| out.len())
+        };
+        assert_eq!(read(true), Ok(2));
+
+        let three_bytes = winreg::RegValue {
+            bytes: vec![1, 0, 0].into(),
+            vtype: REG_DWORD,
+        };
+        below.set_raw_value("Broken", &three_bytes).unwrap();
+        assert!(read(true).is_err());
+        assert_eq!(read(false), Ok(1));
+    }
 
     // Captured on a German Windows 11; see tests/fixtures/README.md.
     const WU_POLICY: &[u8] = include_bytes!("../../tests/fixtures/console/reg_query_wu_policy.bin");
