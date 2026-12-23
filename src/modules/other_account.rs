@@ -85,11 +85,12 @@ struct MachineOnly {
 }
 
 impl MachineOnly {
-    fn refuses(&self, issue_id: &str) -> bool {
-        self.per_user
-            .findings
-            .iter()
-            .any(|id| issue_id.starts_with(id))
+    fn repairable(&self, issue_id: &str) -> Result<(), String> {
+        let findings = self.per_user.findings;
+        if findings.iter().any(|id| issue_id.starts_with(id)) {
+            return Err(REFUSED.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -136,9 +137,7 @@ impl DiagnosticModule for MachineOnly {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
-        if self.refuses(issue_id) {
-            return Err(REFUSED.to_string());
-        }
+        self.repairable(issue_id)?;
         self.inner.fix(issue_id, progress_tx).await
     }
 
@@ -147,9 +146,7 @@ impl DiagnosticModule for MachineOnly {
         issue_id: &str,
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<Repaired, String> {
-        if self.refuses(issue_id) {
-            return Err(REFUSED.to_string());
-        }
+        self.repairable(issue_id)?;
         self.inner.repair(issue_id, progress_tx).await
     }
 
@@ -159,8 +156,8 @@ impl DiagnosticModule for MachineOnly {
         progress_tx: Option<Sender<FixProgress>>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Option<Result<Repaired, String>> {
-        if self.refuses(issue_id) {
-            return Some(Err(REFUSED.to_string()));
+        if let Err(refused) = self.repairable(issue_id) {
+            return Some(Err(refused));
         }
         self.inner
             .repair_cancellable(issue_id, progress_tx, cancel)
