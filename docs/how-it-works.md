@@ -454,6 +454,17 @@ line.
 
 The Recycle Bin is classified `RiskScore::High` and is **deselected by default**, so `--auto-fix` never empties it unattended. Every Page File & Memory finding is `RiskScore::High` for the same reason — each one needs a restart before it takes effect — and is likewise deselected. A scheduled task that merely *fails*, rather than pointing at a deleted program, is deselected too: switching it off is a judgement call, so it is left for you to tick. So is the overdue restart: turning Fast Startup off trades boot speed for a clean start, which is yours to decide. And a device without a driver: Windows already looked for one when the device arrived, and it is often an extra function nobody uses. The Winsock reset, the memory test, the service grouping threshold, the OpenGL entries of a graphics card and the icon cache rebuild start unticked as well: the first four need a restart, the last restarts Explorer. The installer package cache is deliberately left alone: Microsoft advises against emptying it, and repairing or uninstalling the products installed from it needs those installers.
 
+### Running as another account
+
+When a standard user starts WinMedic and types an administrator's password,
+WinMedic runs as that administrator, and `HKCU` and the profile folders are the
+administrator's. WinMedic compares the account it runs as with the one signed in
+to the session. When they differ, the per-user parts of a scan are left out and
+listed as not checked: the user's proxy, `Run` entries, shell folders, policies
+and file associations, browser and other caches, Recycle Bin, temp folder and
+icon cache. Repairs of them are refused. Everything about the PC itself is
+checked as usual. When Windows does not name both accounts, nothing is left out.
+
 ### A repaired finding stays repaired
 
 A scan must not re-raise what a repair has already dealt with, and must not raise anything a repair could never clear. Three rules enforce that:

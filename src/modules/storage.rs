@@ -391,6 +391,15 @@ impl StorageModule {
             .with_system_drive(&system_drive())
     }
 
+    /// Only the folders of the PC: WinMedic runs as another account than the
+    /// one signed in, and that account's temp folder and icon cache are not
+    /// those of the person at the PC.
+    pub(crate) fn without_the_account(mut self) -> Self {
+        self.temp_dirs = vec![crate::utils::cmd::windows_root().join("Temp")];
+        self.explorer_dir = None;
+        self
+    }
+
     /// Build a module that measures and deletes under explicit folders: a
     /// test that cleans `%TEMP%` would empty the temp folder of whoever runs
     /// it.
