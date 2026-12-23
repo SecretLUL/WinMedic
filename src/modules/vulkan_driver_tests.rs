@@ -1,12 +1,17 @@
 use super::*;
 use crate::modules::opengl_driver::test_support as ogl;
+use crate::safety::reg_backup::RegBackupManager;
 use crate::safety::reg_backup::test_support::text_of;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
+use crate::utils::registry::{InMemoryRegistryStore, RegData};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashSet;
+
+fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
+    SafeRegistry::via_runner(Arc::new(mock.clone()))
+}
 
 const MISSING_DE: &[u8] =
     include_bytes!("../../tests/fixtures/console/reg_query_missing_key_de.bin");
@@ -276,7 +281,7 @@ async fn active_gpu_broken_vulkan_emits_advice_while_orphaned_icd_is_repairable(
     );
     ogl::answer_for_the_key(&mock, &[]);
 
-    let issues = findings(&mock, &env, &[ogl::card()], "devices", true)
+    let issues = findings(&reg_for(&mock), &env, &[ogl::card()], "devices", true)
         .await
         .unwrap();
     assert_eq!(issues.len(), 3, "{issues:?}");
@@ -344,7 +349,7 @@ async fn active_gpu_matched_via_driver_store_package_folder_without_vulkan_drive
     );
     ogl::answer_for_the_key(&mock, &[]);
 
-    let issues = findings(&mock, &env, &[ogl::card()], "devices", true)
+    let issues = findings(&reg_for(&mock), &env, &[ogl::card()], "devices", true)
         .await
         .unwrap();
     assert_eq!(issues.len(), 1);
@@ -361,7 +366,7 @@ async fn missing_khronos_keys_are_healthy_but_access_denied_returns_err() {
     let empty_mock = MockCommandRunner::new();
     empty_mock.add_response("reg.exe query", missing_key_output());
     assert!(
-        findings(&empty_mock, &env, &[], "devices", true)
+        findings(&reg_for(&empty_mock), &env, &[], "devices", true)
             .await
             .unwrap()
             .is_empty()
@@ -374,7 +379,7 @@ async fn missing_khronos_keys_are_healthy_but_access_denied_returns_err() {
         CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert"),
     );
     assert!(
-        findings(&denied_vk, &env, &[], "devices", true)
+        findings(&reg_for(&denied_vk), &env, &[], "devices", true)
             .await
             .is_err()
     );
@@ -397,7 +402,7 @@ async fn missing_khronos_keys_are_healthy_but_access_denied_returns_err() {
         CmdOutput::with_output(1, "", "ERROR: Access is denied."),
     );
     assert!(
-        findings(&denied_gpu, &env, &[ogl::card()], "devices", true)
+        findings(&reg_for(&denied_gpu), &env, &[ogl::card()], "devices", true)
             .await
             .is_err()
     );
@@ -433,7 +438,7 @@ async fn repair_backs_up_deletes_and_reads_back_orphaned_icd() {
     let mock = repairable_orphan_mock(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64);
     let id = orphan_issue_id(VulkanArch::X64, OLD_NV_VK64);
 
-    let res = repair_status(&mock, &env, &id, Some(&backups))
+    let res = repair_status(&mock, &reg_for(&mock), &env, &id, Some(&backups))
         .await
         .unwrap();
     assert!(
@@ -472,7 +477,9 @@ async fn repair_skips_backup_when_disabled_and_aborts_on_backup_failure() {
 
     // auto_backup_registry = false -> no backup created, deletion succeeds.
     let mock = repairable_orphan_mock(VULKAN_DRIVERS_KEY_X86, OLD_NV_VK32);
-    let msg = repair(&mock, &env, &id, None).await.unwrap();
+    let msg = repair(&mock, &reg_for(&mock), &env, &id, None)
+        .await
+        .unwrap();
     assert!(!msg.contains("backups"), "{msg}");
     assert!(
         mock.executed()
@@ -496,7 +503,7 @@ async fn repair_skips_backup_when_disabled_and_aborts_on_backup_failure() {
         )),
     );
     let backups = tmp.path().join("backups_fail");
-    let err = repair(&fail_mock, &env, &id, Some(&backups))
+    let err = repair(&fail_mock, &reg_for(&fail_mock), &env, &id, Some(&backups))
         .await
         .unwrap_err();
     assert!(
@@ -530,6 +537,7 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     stuck.add_response("reg.exe delete", CmdOutput::ok(""));
     let err = repair(
         &stuck,
+        &reg_for(&stuck),
         &env,
         &orphan_issue_id(VulkanArch::X64, OLD_NV_VK64),
         None,
@@ -542,6 +550,7 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     let active_mock = repairable_orphan_mock(VULKAN_DRIVERS_KEY_X64, AMD_VK64);
     let err = repair(
         &active_mock,
+        &reg_for(&active_mock),
         &env,
         &orphan_issue_id(VulkanArch::X64, AMD_VK64),
         None,
@@ -567,6 +576,7 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     );
     let res = repair_status(
         &gone_mock,
+        &reg_for(&gone_mock),
         &env,
         &orphan_issue_id(VulkanArch::X64, OLD_NV_VK64),
         None,
@@ -698,52 +708,6 @@ fn active_gpu_ownership_matches_wow64_equivalent_system32_and_syswow64_paths() {
     );
 }
 
-struct InMemoryVulkanReg {
-    values: Mutex<HashMap<String, Vec<RegValue>>>,
-}
-
-impl InMemoryVulkanReg {
-    fn new(key: &str, entries: Vec<RegValue>) -> Self {
-        let mut map = HashMap::new();
-        map.insert(key.to_ascii_lowercase(), entries);
-        Self {
-            values: Mutex::new(map),
-        }
-    }
-
-    fn remove(&self, key: &str, value_name: &str) {
-        if let Some(list) = self
-            .values
-            .lock()
-            .unwrap()
-            .get_mut(&key.to_ascii_lowercase())
-        {
-            list.retain(|v| v.name != value_name);
-        }
-    }
-}
-
-impl VulkanRegistry for InMemoryVulkanReg {
-    fn read_dword_values(&self, key_path: &str) -> Result<Vec<RegValue>, String> {
-        Ok(self
-            .values
-            .lock()
-            .unwrap()
-            .get(&key_path.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    fn value_exists(&self, key_path: &str, value_name: &str) -> Result<bool, String> {
-        Ok(self
-            .values
-            .lock()
-            .unwrap()
-            .get(&key_path.to_ascii_lowercase())
-            .is_some_and(|list| list.iter().any(|v| v.name == value_name)))
-    }
-}
-
 #[cfg(windows)]
 #[test]
 fn winreg_helpers_preserve_non_oem_unicode_paths_in_isolated_temp_hive() {
@@ -760,7 +724,7 @@ fn winreg_helpers_preserve_non_oem_unicode_paths_in_isolated_temp_hive() {
             .expect("write unicode DWORD");
     }
 
-    let read = read_dword_values_in_key(&drivers_key);
+    let read = registry::read_all_values_from_regkey(&drivers_key);
     let active = active_icd_paths(&read);
     for path in UNICODE_ICD_PATHS {
         assert!(
@@ -768,86 +732,51 @@ fn winreg_helpers_preserve_non_oem_unicode_paths_in_isolated_temp_hive() {
             "UTF-16 winreg read must preserve {path:?}; got {active:?}"
         );
         assert!(
-            value_exists_in_key(&drivers_key, VULKAN_DRIVERS_KEY_X64, path).unwrap(),
-            "value_exists_in_key must find {path:?}"
+            registry::read_value_from_regkey(&drivers_key, path)
+                .unwrap()
+                .is_some(),
+            "read_value_from_regkey must find {path:?}"
         );
     }
 
-    // Delete each Unicode value and verify exact UTF-16 read-back reports false.
+    // Delete each Unicode value and verify exact UTF-16 read-back reports None.
     for path in UNICODE_ICD_PATHS {
         drivers_key
             .delete_value(path)
             .expect("delete unicode value");
         assert!(
-            !value_exists_in_key(&drivers_key, VULKAN_DRIVERS_KEY_X64, path).unwrap(),
-            "value_exists_in_key must return false after deleting {path:?}"
+            registry::read_value_from_regkey(&drivers_key, path)
+                .unwrap()
+                .is_none(),
+            "read_value_from_regkey must return None after deleting {path:?}"
         );
     }
 }
 
 #[tokio::test]
 async fn repair_uses_utf16_registry_readback_for_non_oem_unicode_paths() {
-    struct RemovingRunner {
-        inner: MockCommandRunner,
-        reg: Arc<InMemoryVulkanReg>,
-        key: String,
-        value_name: String,
-    }
-
-    #[async_trait::async_trait]
-    impl CommandRunner for RemovingRunner {
-        async fn run(
-            &self,
-            program: &str,
-            args: &[&str],
-            timeout: Duration,
-        ) -> Result<CmdOutput, String> {
-            if program == "reg.exe" && args.first() == Some(&"delete") {
-                self.reg.remove(&self.key, &self.value_name);
-            }
-            self.inner.run(program, args, timeout).await
-        }
-
-        async fn run_streaming(
-            &self,
-            program: &str,
-            args: &[&str],
-            log_tx: Option<tokio::sync::mpsc::Sender<String>>,
-            timeout: Duration,
-        ) -> Result<CmdOutput, String> {
-            self.inner
-                .run_streaming(program, args, log_tx, timeout)
-                .await
-        }
-
-        async fn connected_devices(&self) -> Result<Vec<PnpDevice>, String> {
-            self.inner.connected_devices().await
-        }
-    }
-
     let tmp = TempDir::new("vulkan_unicode_repair");
 
     for unicode_path in UNICODE_ICD_PATHS {
+        let id = orphan_issue_id(VulkanArch::X64, unicode_path);
+
         // 1. Delete succeeds, but value actually REMAINS in the UTF-16
-        //    registry while a hypothetical `reg.exe query` would have
-        //    mangled the name and returned None. repair_status MUST catch
-        //    that the entry is still present and MUST NOT call reg.exe query.
-        let reg = Arc::new(InMemoryVulkanReg::new(
+        //    registry store. repair_status MUST catch that the entry is still
+        //    present and MUST NOT fall back to reg.exe query.
+        let sticky_store = Arc::new(InMemoryRegistryStore::new());
+        sticky_store.insert_dword(VULKAN_DRIVERS_KEY_X64, unicode_path, 0);
+        sticky_store.make_delete_sticky(
             VULKAN_DRIVERS_KEY_X64,
-            vec![RegValue {
-                name: unicode_path.to_string(),
-                kind: "REG_DWORD".to_string(),
-                data: "0x0".to_string(),
-            }],
-        ));
-        let env = make_env(TempVulkanFs::new(tmp.path().to_path_buf())).with_registry(reg.clone());
+            Some(unicode_path),
+            RegView::Default,
+        );
+        let env = make_env(TempVulkanFs::new(tmp.path().to_path_buf()))
+            .with_registry(sticky_store.clone());
         let mock = MockCommandRunner::new();
         mock.set_devices(vec![ogl::card()]);
         ogl::answer_for_the_key(&mock, &[]);
-        mock.add_response("reg.exe delete", CmdOutput::ok(""));
 
-        let id = orphan_issue_id(VulkanArch::X64, unicode_path);
-        let err = repair_status(&mock, &env, &id, None)
+        let err = repair_status(&mock, &reg_for(&mock), &env, &id, None)
             .await
             .expect_err("must detect undeleted Unicode value via UTF-16 read-back");
         assert!(err.contains("still present"), "{err}");
@@ -856,26 +785,26 @@ async fn repair_uses_utf16_registry_readback_for_non_oem_unicode_paths() {
                 .executed()
                 .iter()
                 .any(|c| c.starts_with(&format!("reg.exe query {VULKAN_DRIVERS_KEY_X64}"))),
-            "must not fall back to OEM-mangling reg.exe query when UTF-16 registry is active: {:?}",
+            "must not fall back to OEM-mangling reg.exe query when UTF-16 store is active: {:?}",
             mock.executed()
         );
 
-        // 2. Now actually remove the value from the UTF-16 registry when
-        //    reg delete runs -> repair succeeds cleanly.
-        let inner = MockCommandRunner::new();
-        inner.set_devices(vec![ogl::card()]);
-        ogl::answer_for_the_key(&inner, &[]);
-        inner.add_response("reg.exe delete", CmdOutput::ok(""));
-        let runner = RemovingRunner {
-            inner,
-            reg,
-            key: VULKAN_DRIVERS_KEY_X64.to_string(),
-            value_name: unicode_path.to_string(),
-        };
-
-        let res = repair_status(&runner, &env, &id, None)
+        // 2. Real in-memory delete removes the exact UTF-16 value -> repair succeeds cleanly.
+        let store = Arc::new(InMemoryRegistryStore::new());
+        store.insert_dword(VULKAN_DRIVERS_KEY_X64, unicode_path, 0);
+        let env_ok =
+            make_env(TempVulkanFs::new(tmp.path().to_path_buf())).with_registry(store.clone());
+        let res = repair_status(&mock, &reg_for(&mock), &env_ok, &id, None)
             .await
             .expect("Unicode orphan repair should succeed");
         assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
+        assert_eq!(
+            store.get_value_sync(VULKAN_DRIVERS_KEY_X64, unicode_path, RegView::Default),
+            None
+        );
+        assert_eq!(
+            sticky_store.get_value_sync(VULKAN_DRIVERS_KEY_X64, unicode_path, RegView::Default),
+            Some(RegData::Dword(0))
+        );
     }
 }

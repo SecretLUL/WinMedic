@@ -97,7 +97,10 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::pnp::{PnpDevice, Remedy, meaning, remedy};
-use crate::utils::registry;
+use crate::utils::registry::{
+    BackupSpec, DeleteValueOp, RegData, RegValue, RegView, RegistryError, RegistryStore,
+    SafeRegistry, SetValueOp, WindowsRegistryStore,
+};
 use crate::utils::service::{
     self, EnableError, EnableStartOutcome, SERVICE_DISABLED, StartAfterEnable,
 };
@@ -124,19 +127,18 @@ pub struct TweaksModule {
     windows_root: PathBuf,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
-    /// Optional direct Win32 registry seam bypassing `reg.exe` for reading and
-    /// removing `DisableRegistryTools` (which causes `reg.exe` to refuse every
-    /// subcommand). Enabled automatically for the production runner and kept
-    /// `None` in `with_paths` unless a test installs a mock backend.
-    direct_reg: Option<Arc<dyn registry::DirectRegistry>>,
+    /// Shared transactional registry backend (live Win32+`reg.exe` in
+    /// production, runner-backed in `with_runner`, or `InMemoryRegistryStore`
+    /// in unit tests).
+    registry: Arc<dyn RegistryStore>,
     /// Optional Win32 directory ACL inspector for critical system folders
     /// (`C:\`, `Windows`, `System32`, `Program Files`, `ProgramData`). Enabled
-    /// automatically for the production runner and kept `None` in `with_paths`
+    /// automatically in production wiring and kept `None` in `with_paths`
     /// unless a test injects a mock inspector.
     acl_inspector: Option<Arc<dyn system_acls::AclInspector>>,
     /// Injectable seams for UAC (`EnableLUA`), local Group Policy
     /// (`Registry.pol`), and orphaned third-party AV checks. Enabled
-    /// automatically for the production runner and kept inert in `with_paths`.
+    /// automatically in production wiring and kept inert in `with_paths`.
     uac_pol_seams: uac_pol::UacPolSeams,
 }
 
@@ -173,28 +175,31 @@ const HOSTS_NOT_CHECKED: &str = "The hosts file was not checked: it could not be
 
 impl TweaksModule {
     pub fn new(config: ModuleConfig) -> Self {
-        Self::with_runner(config, Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(config, runner).with_live_os_seams(registry)
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
         let root = crate::utils::cmd::windows_root();
-        let has_real_registry = runner.registry_string_values("").is_some();
-        let module = Self::with_paths(
+        Self::with_paths(
             config,
             runner,
             root.join(r"System32\drivers\etc\hosts"),
             root.join(r"System32\GroupPolicy\Machine\Registry.pol"),
             RegBackupManager::new().backup_dir().to_path_buf(),
         )
-        .with_user_policy_path(root.join(r"System32\GroupPolicy\User\Registry.pol"));
-        if has_real_registry {
-            module
-                .with_direct_registry(Arc::new(registry::Win32DirectRegistry))
-                .with_acl_inspector(Arc::new(system_acls::Win32AclInspector))
-                .with_uac_pol_seams(uac_pol::UacPolSeams::production())
-        } else {
-            module
-        }
+        .with_user_policy_path(root.join(r"System32\GroupPolicy\User\Registry.pol"))
+    }
+
+    /// Production wiring enabling live Win32 registry, ACL inspector, and
+    /// UAC/Group Policy OS seams (called only by [`Self::new`] and
+    /// [`crate::modules::get_all_modules`]).
+    pub(crate) fn with_live_os_seams(self, registry: Arc<dyn RegistryStore>) -> Self {
+        let uac_reg = Arc::clone(&registry);
+        self.with_registry(registry)
+            .with_acl_inspector(Arc::new(system_acls::Win32AclInspector))
+            .with_uac_pol_seams(uac_pol::UacPolSeams::production(uac_reg))
     }
 
     /// For tests: a hosts file, a local policy file and a backup directory
@@ -207,6 +212,8 @@ impl TweaksModule {
         backup_dir: PathBuf,
     ) -> Self {
         let user_policy_path = local_policy_path.with_file_name("UserRegistry.pol");
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             config,
             runner,
@@ -220,17 +227,22 @@ impl TweaksModule {
             cpu_count: real_cpu_count(),
             windows_root: crate::utils::cmd::windows_root(),
             not_checked: Default::default(),
-            direct_reg: None,
+            registry,
             acl_inspector: None,
             uac_pol_seams: uac_pol::UacPolSeams::inert(),
         }
     }
 
-    /// For tests (and production wiring): direct Win32 registry backend used
-    /// for `DisableRegistryTools` so checks and repairs bypass `reg.exe`.
-    pub fn with_direct_registry(mut self, direct_reg: Arc<dyn registry::DirectRegistry>) -> Self {
-        self.direct_reg = Some(direct_reg);
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
         self
+    }
+
+    fn safe_registry(&self) -> SafeRegistry {
+        SafeRegistry::new(Arc::clone(&self.registry))
+            .with_backup_dir(self.backup_dir.clone())
+            .with_auto_backup(self.config.auto_backup_registry)
     }
 
     /// For tests (and production wiring): directory ACL inspector for critical
@@ -366,64 +378,83 @@ impl TweaksModule {
         parse_entra_joined(&out.stdout)
     }
 
-    /// Read active `DisableRegistryTools` values directly via Win32 (`winreg`),
-    /// bypassing `reg.exe`. Returns `None` when no direct registry backend is
-    /// configured (i.e. `MockCommandRunner` tests without `with_direct_registry`).
+    /// Read active `DisableRegistryTools` values directly via [`SafeRegistry`]
+    /// when backed by a direct-API store (live Win32 or `InMemoryRegistryStore`),
+    /// bypassing `reg.exe`. Returns `None` on runner-only mock stores.
     async fn read_disable_regedit_direct(
         &self,
     ) -> Option<Result<Vec<(&'static str, u32)>, String>> {
-        let reg = self.direct_reg.clone()?;
-        let res = tokio::task::spawn_blocking(move || {
-            let mut active = Vec::new();
-            for key in [HKCU_SYSTEM_POLICY_KEY, HKLM_SYSTEM_POLICY_KEY] {
-                if let Some(val) = reg.read_dword(key, "DisableRegistryTools")?
-                    && val != 0
-                {
-                    active.push((key, val));
-                }
+        if !self.registry.supports_direct_api() {
+            return None;
+        }
+        let safe = self.safe_registry();
+        let mut active = Vec::new();
+        for key in [HKCU_SYSTEM_POLICY_KEY, HKLM_SYSTEM_POLICY_KEY] {
+            match safe
+                .read_dword(key, "DisableRegistryTools", RegView::Default)
+                .await
+            {
+                Ok(Some(val)) if val != 0 => active.push((key, val)),
+                Ok(_) => {}
+                Err(e) => return Some(Err(e.to_string())),
             }
-            Ok(active)
-        })
-        .await
-        .map_err(|e| format!("Direct registry read task failed: {e}"))
-        .and_then(|inner| inner);
-        Some(res)
+        }
+        Some(Ok(active))
     }
 
     async fn query_reg_policy_hits(&self) -> Result<Vec<PolicyHit>, String> {
-        let wu = registry::query(&*self.runner, WU_POLICY_KEY, true)
-            .await?
+        let safe = self.safe_registry();
+        let wu = safe
+            .query_key(WU_POLICY_KEY, RegView::Default, true)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let store = registry::query(&*self.runner, STORE_POLICY_KEY, false)
-            .await?
+        let store = safe
+            .query_key(STORE_POLICY_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let defender = registry::query(&*self.runner, DEFENDER_POLICY_KEY, true)
-            .await?
+        let defender = safe
+            .query_key(DEFENDER_POLICY_KEY, RegView::Default, true)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let hkcu_sys = registry::query(&*self.runner, HKCU_SYSTEM_POLICY_KEY, false)
-            .await?
+        let hkcu_sys = safe
+            .query_key(HKCU_SYSTEM_POLICY_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let hklm_sys = registry::query(&*self.runner, HKLM_SYSTEM_POLICY_KEY, false)
-            .await?
+        let hklm_sys = safe
+            .query_key(HKLM_SYSTEM_POLICY_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let hkcu_win_sys = registry::query(&*self.runner, HKCU_WINDOWS_SYSTEM_POLICY_KEY, false)
-            .await?
+        let hkcu_win_sys = safe
+            .query_key(HKCU_WINDOWS_SYSTEM_POLICY_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let hklm_win_sys = registry::query(&*self.runner, HKLM_WINDOWS_SYSTEM_POLICY_KEY, false)
-            .await?
+        let hklm_win_sys = safe
+            .query_key(HKLM_WINDOWS_SYSTEM_POLICY_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let app_privacy = registry::query(&*self.runner, APP_PRIVACY_POLICY_KEY, false)
-            .await?
+        let app_privacy = safe
+            .query_key(APP_PRIVACY_POLICY_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        let auth_root = registry::query(&*self.runner, AUTH_ROOT_POLICY_KEY, false)
-            .await?
+        let auth_root = safe
+            .query_key(AUTH_ROOT_POLICY_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
         // Only asked when there is a Store policy to judge. Not read, it is
         // `None`, which judges none.
         let edition = if store.is_empty() {
             None
         } else {
-            registry::query_value(&*self.runner, CURRENT_VERSION_KEY, "EditionID")
+            safe.read_value(CURRENT_VERSION_KEY, "EditionID", RegView::Default)
                 .await
                 .ok()
                 .flatten()
@@ -533,13 +564,10 @@ impl TweaksModule {
         None
     }
 
-    /// Unlock `DisableRegistryTools` directly via Win32 (`winreg`), bypassing
-    /// `reg.exe` (which refuses both `reg export` and `reg delete` while
+    /// Unlock `DisableRegistryTools` directly via [`SafeRegistry`] (bypassing
+    /// `reg.exe`, which refuses both `reg export` and `reg delete` while
     /// `DisableRegistryTools` is active).
-    async fn fix_disable_regedit_direct(
-        &self,
-        reg: Arc<dyn registry::DirectRegistry>,
-    ) -> Result<String, String> {
+    async fn fix_disable_regedit_direct(&self) -> Result<String, String> {
         let active = self
             .read_disable_regedit_direct()
             .await
@@ -559,53 +587,32 @@ impl TweaksModule {
             ));
         }
 
-        if self.config.auto_backup_registry {
-            let backup_dir = self.backup_dir.clone();
-            let to_backup = active.clone();
-            tokio::task::spawn_blocking(move || {
-                let backup = RegBackupManager::with_dir(backup_dir);
-                for (key, val) in to_backup {
-                    backup
-                        .backup_dword_value(
-                            key,
-                            "DisableRegistryTools",
-                            val,
-                            "Before removing the policy behind 'Registry Editor is disabled by policy'",
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
-                            )
-                        })?;
-                }
-                Ok::<(), String>(())
+        let backups: Vec<BackupSpec> = active
+            .iter()
+            .map(|&(key, _)| {
+                BackupSpec::value(
+                    key,
+                    "DisableRegistryTools",
+                    RegView::Default,
+                    "Before removing the policy behind 'Registry Editor is disabled by policy'",
+                )
             })
-            .await
-            .map_err(|e| format!("Aborted: registry backup task failed ({e}). Nothing was changed."))??;
-        }
+            .collect();
+        let ops: Vec<DeleteValueOp> = active
+            .iter()
+            .map(|&(key, _)| DeleteValueOp::new(key, "DisableRegistryTools", RegView::Default))
+            .collect();
 
-        let keys_to_delete: Vec<&'static str> = active.iter().map(|&(key, _)| key).collect();
-        tokio::task::spawn_blocking(move || {
-            for key in keys_to_delete {
-                reg.delete_value(key, "DisableRegistryTools")
-                    .map_err(|e| format!("Could not delete {key}\\DisableRegistryTools: {e}"))?;
-            }
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|e| format!("Registry delete task failed: {e}"))??;
-
-        let remaining = self
-            .read_disable_regedit_direct()
+        self.safe_registry()
+            .delete_values_verified(&ops, &backups)
             .await
-            .transpose()?
-            .unwrap_or_default();
-        if !remaining.is_empty() {
-            return Err(
-                "The values were deleted but the policy is still in effect - something re-applies it."
-                    .to_string(),
-            );
-        }
+            .map_err(|e| match e {
+                RegistryError::StillPresent { .. } => {
+                    "The values were deleted but the policy is still in effect - something re-applies it."
+                        .to_string()
+                }
+                other => other.to_string(),
+            })?;
 
         Ok(format!(
             "Removed {} policy value(s): {}.{}",
@@ -624,10 +631,8 @@ impl TweaksModule {
     }
 
     async fn fix_policy(&self, issue_id: &str) -> Result<String, String> {
-        if issue_id == POLICY_DISABLE_REGEDIT_ID
-            && let Some(reg) = self.direct_reg.clone()
-        {
-            return self.fix_disable_regedit_direct(reg).await;
+        if issue_id == POLICY_DISABLE_REGEDIT_ID && self.registry.supports_direct_api() {
+            return self.fix_disable_regedit_direct().await;
         }
 
         let hit = self
@@ -643,43 +648,36 @@ impl TweaksModule {
             ));
         }
 
-        if self.config.auto_backup_registry {
-            let backup = RegBackupManager::with_dir(self.backup_dir.clone());
-            let mut keys: Vec<&str> = hit.values.iter().map(|(key, _)| *key).collect();
-            keys.sort_unstable();
-            keys.dedup();
-            for key in keys {
-                backup
-                    .export_key_with(
-                        &*self.runner,
-                        key,
-                        &format!("Before removing the policy behind '{}'", hit.title),
-                    )
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "Aborted: the registry backup of '{key}' failed ({e}). Nothing was changed."
-                        )
-                    })?;
-            }
-        }
-
-        for (key, name) in &hit.values {
-            let out = self
-                .runner
-                .run(
-                    "reg.exe",
-                    &["delete", key, "/v", name, "/f"],
-                    Duration::from_secs(10),
+        let mut keys: Vec<&str> = hit.values.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let backups: Vec<BackupSpec> = keys
+            .into_iter()
+            .map(|key| {
+                BackupSpec::key(
+                    key,
+                    RegView::Default,
+                    format!("Before removing the policy behind '{}'", hit.title),
                 )
-                .await?;
-            if !out.success {
-                return Err(format!(
-                    "Could not delete {key}\\{name}: {}",
-                    out.stderr.trim()
-                ));
-            }
-        }
+            })
+            .collect();
+
+        let ops: Vec<DeleteValueOp> = hit
+            .values
+            .iter()
+            .map(|(key, name)| DeleteValueOp::new(*key, *name, RegView::Default))
+            .collect();
+
+        let safe = self.safe_registry();
+        safe.delete_values_verified(&ops, &backups)
+            .await
+            .map_err(|e| match e {
+                RegistryError::StillPresent { .. } => {
+                    "The values were deleted but the policy is still in effect - something re-applies it."
+                        .to_string()
+                }
+                other => other.to_string(),
+            })?;
 
         if self
             .query_reg_policy_hits()
@@ -766,12 +764,12 @@ impl TweaksModule {
     /// The service's `Start` in the registry, or `None` when it is not there
     /// as a number.
     async fn registry_start(&self, svc: &CoreService) -> Result<Option<u64>, String> {
-        Ok(
-            registry::query_value(&*self.runner, &service_key(svc), "Start")
-                .await?
-                .filter(|value| value.kind == "REG_DWORD")
-                .and_then(|value| value.number()),
-        )
+        Ok(self
+            .safe_registry()
+            .read_dword(&service_key(svc), "Start", RegView::Default)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(u64::from))
     }
 
     /// Back up `Start` of a service `sc config` may not change, write the
@@ -799,64 +797,33 @@ impl TweaksModule {
                 ));
             }
         }
-        if self.config.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_value_with(
-                    &*self.runner,
+        self.safe_registry()
+            .set_value_verified(
+                &key,
+                "Start",
+                &RegData::Dword(wanted as u32),
+                RegView::Default,
+                Some(BackupSpec::value(
                     &key,
                     "Start",
-                    &format!(
+                    RegView::Default,
+                    format!(
                         "Before setting '{}' back to {label}; restoring it disables the service again at the next restart",
                         svc.display
                     ),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of {key}\\Start failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    &key,
-                    "/v",
-                    "Start",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    &wanted.to_string(),
-                    "/f",
-                ],
-                Duration::from_secs(10),
+                )),
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not set {key}\\Start (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
-        match self.registry_start(svc).await? {
-            Some(start) if start == wanted => Ok(format!(
-                "'{}' is set to start {label} again in the registry. Windows applies it when it restarts: restart Windows.{}",
-                svc.display,
-                if self.config.auto_backup_registry {
-                    " Its old setting is in the registry backups."
-                } else {
-                    ""
-                }
-            )),
-            other => Err(format!(
-                "{key}\\Start was set to {wanted} but reads {}.",
-                other.map_or("nothing".to_string(), |start| start.to_string())
-            )),
-        }
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(format!(
+            "'{}' is set to start {label} again in the registry. Windows applies it when it restarts: restart Windows.{}",
+            svc.display,
+            if self.config.auto_backup_registry {
+                " Its old setting is in the registry backups."
+            } else {
+                ""
+            }
+        ))
     }
 
     /// The finding for the disabled service `svc`.
@@ -1214,31 +1181,27 @@ impl TweaksModule {
         };
 
         let key = format!("{ENUM_KEY}\\{}", device.instance_id);
-        if self.config.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_value_with(
-                    &*self.runner,
-                    &key,
-                    "ConfigFlags",
-                    &format!(
-                        "Before enabling '{name}'; restoring it disables the device again at the next restart"
-                    ),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of {key} failed ({e}). Nothing was changed."
+        let backups = [BackupSpec::value(
+            &key,
+            "ConfigFlags",
+            RegView::Default,
+            format!(
+                "Before enabling '{name}'; restoring it disables the device again at the next restart"
+            ),
+        )];
+        let (_, out) = self
+            .safe_registry()
+            .run_with_backups(&backups, || async {
+                Ok(self
+                    .runner
+                    .run_powershell(
+                        &enable_device_script(&device.instance_id),
+                        Duration::from_secs(60),
                     )
-                })?;
-        }
-
-        let out = self
-            .runner
-            .run_powershell(
-                &enable_device_script(&device.instance_id),
-                Duration::from_secs(60),
-            )
-            .await;
+                    .await)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         let refusal = match &out {
             Ok(out) if !out.success => format!(" Enable-PnpDevice: {}", out.stderr.trim()),
             Err(e) => format!(" Enable-PnpDevice: {e}"),
@@ -1279,12 +1242,12 @@ impl TweaksModule {
     /// `SvcHostSplitThresholdInKB` in KB, or `None` when it is not set and
     /// Windows uses its own.
     async fn split_threshold(&self) -> Result<Option<u64>, String> {
-        Ok(
-            registry::query_value(&*self.runner, CONTROL_KEY, SPLIT_THRESHOLD)
-                .await?
-                .filter(|value| value.kind == "REG_DWORD")
-                .and_then(|value| value.number()),
-        )
+        Ok(self
+            .safe_registry()
+            .read_dword(CONTROL_KEY, SPLIT_THRESHOLD, RegView::Default)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(u64::from))
     }
 
     fn split_threshold_issue(&self, threshold_kb: u64, ram_bytes: u64) -> Issue {
@@ -1336,53 +1299,24 @@ impl TweaksModule {
                 ));
             }
         }
-        if self.config.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_value_with(
-                    &*self.runner,
+        self.safe_registry()
+            .set_value_verified(
+                CONTROL_KEY,
+                SPLIT_THRESHOLD,
+                &RegData::Dword(DEFAULT_SPLIT_THRESHOLD_KB as u32),
+                RegView::Default,
+                Some(BackupSpec::value(
                     CONTROL_KEY,
                     SPLIT_THRESHOLD,
-                    &format!("Before setting {SPLIT_THRESHOLD} back to 3.5 GB"),
-                )
-                .await
-                .map_err(|e| {
-                    format!("Aborted: the registry backup failed ({e}). Nothing was changed.")
-                })?;
-        }
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    CONTROL_KEY,
-                    "/v",
-                    SPLIT_THRESHOLD,
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    &DEFAULT_SPLIT_THRESHOLD_KB.to_string(),
-                    "/f",
-                ],
-                Duration::from_secs(10),
+                    RegView::Default,
+                    format!("Before setting {SPLIT_THRESHOLD} back to 3.5 GB"),
+                )),
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not set {SPLIT_THRESHOLD} (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
-        match self.split_threshold().await? {
-            Some(DEFAULT_SPLIT_THRESHOLD_KB) => Ok(format!(
-                "{SPLIT_THRESHOLD} is back at 3.5 GB. Restart Windows so that services run in processes of their own again."
-            )),
-            other => Err(format!(
-                "{SPLIT_THRESHOLD} was set to {DEFAULT_SPLIT_THRESHOLD_KB} but reads {}.",
-                other.map_or("nothing".to_string(), |kb| kb.to_string())
-            )),
-        }
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{SPLIT_THRESHOLD} is back at 3.5 GB. Restart Windows so that services run in processes of their own again."
+        ))
     }
 
     /// Read `{current}` BCD settings language-independently via WMI
@@ -1629,20 +1563,12 @@ impl TweaksModule {
         .with_advice_only()
     }
 
-    /// Read one string value with full Unicode fidelity on Windows (falling
-    /// back to `reg query` under `MockCommandRunner`).
-    async fn read_string_value(
-        &self,
-        key: &str,
-        name: &str,
-    ) -> Result<Option<registry::RegValue>, String> {
-        if let Some(res) = self.runner.registry_string_values(key) {
-            let values = res?;
-            return Ok(values
-                .into_iter()
-                .find(|v| v.name.eq_ignore_ascii_case(name)));
-        }
-        registry::query_value(&*self.runner, key, name).await
+    /// Read one string value with full Unicode fidelity through [`SafeRegistry`].
+    async fn read_string_value(&self, key: &str, name: &str) -> Result<Option<RegValue>, String> {
+        self.safe_registry()
+            .read_value(key, name, RegView::Default)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn ifeo_issue(&self, tool: &str, raw_value: &str, missing_path: &std::path::Path) -> Issue {
@@ -1693,42 +1619,20 @@ impl TweaksModule {
             ));
         }
 
-        if self.config.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_value_with(
-                    &*self.runner,
+        self.safe_registry()
+            .delete_value_verified(
+                &key,
+                "Debugger",
+                RegView::Default,
+                Some(BackupSpec::value(
                     &key,
                     "Debugger",
-                    &format!("Before removing orphaned IFEO Debugger for '{tool}'"),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of {key}\\Debugger failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &["delete", &key, "/v", "Debugger", "/f"],
-                Duration::from_secs(10),
+                    RegView::Default,
+                    format!("Before removing orphaned IFEO Debugger for '{tool}'"),
+                )),
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not delete {key}\\Debugger: {}",
-                out.stderr.trim()
-            ));
-        }
-
-        if self.read_string_value(&key, "Debugger").await?.is_some() {
-            return Err(format!(
-                "{key}\\Debugger was deleted but is still present - something re-applies it."
-            ));
-        }
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(format!(
             "Removed orphaned IFEO Debugger value for '{tool}'.{}",
             if self.config.auto_backup_registry {
@@ -1799,64 +1703,30 @@ impl TweaksModule {
             );
         }
 
-        if self.config.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_value_with(
-                    &*self.runner,
+        self.safe_registry()
+            .set_value_verified(
+                WINLOGON_KEY,
+                "Shell",
+                &RegData::Sz("explorer.exe".to_string()),
+                RegView::Default,
+                Some(BackupSpec::value(
                     WINLOGON_KEY,
                     "Shell",
+                    RegView::Default,
                     "Before restoring Winlogon\\Shell to explorer.exe",
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of {WINLOGON_KEY}\\Shell failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-
-        let out = self
-            .runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    WINLOGON_KEY,
-                    "/v",
-                    "Shell",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    "explorer.exe",
-                    "/f",
-                ],
-                Duration::from_secs(10),
+                )),
             )
-            .await?;
-        if !out.success {
-            return Err(format!(
-                "Could not restore {WINLOGON_KEY}\\Shell (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
+            .await
+            .map_err(|e| e.to_string())?;
 
-        match self.read_string_value(WINLOGON_KEY, "Shell").await? {
-            Some(after) if is_default_winlogon_shell(&after.data, &self.windows_root) => {
-                Ok(format!(
-                    "Restored Winlogon\\Shell to explorer.exe. Restart Windows for the change to take effect.{}",
-                    if self.config.auto_backup_registry {
-                        " Its old value is in the registry backups."
-                    } else {
-                        ""
-                    }
-                ))
+        Ok(format!(
+            "Restored Winlogon\\Shell to explorer.exe. Restart Windows for the change to take effect.{}",
+            if self.config.auto_backup_registry {
+                " Its old value is in the registry backups."
+            } else {
+                ""
             }
-            other => Err(format!(
-                "{WINLOGON_KEY}\\Shell was set to explorer.exe but reads {}.",
-                other.map_or("nothing".to_string(), |v| format!("'{}'", v.data))
-            )),
-        }
+        ))
     }
 
     fn tls12_disabled_issue(&self, state: &Tls12DisabledState) -> Issue {
@@ -1898,92 +1768,43 @@ impl TweaksModule {
     }
 
     async fn fix_tls12_client(&self) -> Result<String, String> {
-        let before_keys = registry::query(&*self.runner, TLS12_CLIENT_KEY, false)
-            .await?
+        let safe = self.safe_registry();
+        let before_keys = safe
+            .query_key(TLS12_CLIENT_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
             .unwrap_or_default();
         let state = tls12_client_state(&before_keys);
         if !state.is_disabled() {
             return Ok("TLS 1.2 client is already enabled - nothing to change.".to_string());
         }
 
-        if self.config.auto_backup_registry {
-            RegBackupManager::with_dir(self.backup_dir.clone())
-                .export_key_with(
-                    &*self.runner,
-                    TLS12_CLIENT_KEY,
-                    "Before re-enabling SCHANNEL TLS 1.2 Client",
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of '{TLS12_CLIENT_KEY}' failed ({e}). Nothing was changed."
-                    )
-                })?;
-        }
-
+        let mut ops = Vec::new();
         if state.enabled_zero {
-            let out = self
-                .runner
-                .run(
-                    "reg.exe",
-                    &[
-                        "add",
-                        TLS12_CLIENT_KEY,
-                        "/v",
-                        "Enabled",
-                        "/t",
-                        "REG_DWORD",
-                        "/d",
-                        "1",
-                        "/f",
-                    ],
-                    Duration::from_secs(10),
-                )
-                .await?;
-            if !out.success {
-                return Err(format!(
-                    "Could not set {TLS12_CLIENT_KEY}\\Enabled to 1: {}",
-                    out.stderr.trim()
-                ));
-            }
-        }
-        if state.disabled_by_default {
-            let out = self
-                .runner
-                .run(
-                    "reg.exe",
-                    &[
-                        "add",
-                        TLS12_CLIENT_KEY,
-                        "/v",
-                        "DisabledByDefault",
-                        "/t",
-                        "REG_DWORD",
-                        "/d",
-                        "0",
-                        "/f",
-                    ],
-                    Duration::from_secs(10),
-                )
-                .await?;
-            if !out.success {
-                return Err(format!(
-                    "Could not set {TLS12_CLIENT_KEY}\\DisabledByDefault to 0: {}",
-                    out.stderr.trim()
-                ));
-            }
-        }
-
-        let after_keys = registry::query(&*self.runner, TLS12_CLIENT_KEY, false)
-            .await?
-            .unwrap_or_default();
-        let after = tls12_client_state(&after_keys);
-        if after.is_disabled() {
-            return Err(format!(
-                "TLS 1.2 client settings were updated but are still disabled: {}",
-                after.evidence_lines().join(", ")
+            ops.push(SetValueOp::named(
+                TLS12_CLIENT_KEY,
+                "Enabled",
+                RegData::Dword(1),
+                RegView::Default,
             ));
         }
+        if state.disabled_by_default {
+            ops.push(SetValueOp::named(
+                TLS12_CLIENT_KEY,
+                "DisabledByDefault",
+                RegData::Dword(0),
+                RegView::Default,
+            ));
+        }
+        let backups = [BackupSpec::key(
+            TLS12_CLIENT_KEY,
+            RegView::Default,
+            "Before re-enabling SCHANNEL TLS 1.2 Client",
+        )];
+
+        safe.set_values_verified(&ops, &backups)
+            .await
+            .map_err(|e| e.to_string())?;
 
         Ok(format!(
             "Re-enabled TLS 1.2 client in SCHANNEL. Restart Windows for the change to take effect.{}",
@@ -2691,12 +2512,14 @@ impl DiagnosticModule for TweaksModule {
                 .extensions
                 .extend(mp.extensions.iter().cloned());
         }
-        if let Ok(Some(pol_excl)) = registry::query(
-            &*self.runner,
-            r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
-            true,
-        )
-        .await
+        let safe_reg = self.safe_registry();
+        if let Ok(Some(pol_excl)) = safe_reg
+            .query_key(
+                r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
+                RegView::Default,
+                true,
+            )
+            .await
         {
             let pol = policy_defender_exclusions(&pol_excl);
             combined_exclusions.paths.extend(pol.paths);
@@ -2746,7 +2569,10 @@ impl DiagnosticModule for TweaksModule {
             Some("Checking for temporary profiles or .bak profile keys"),
         )
         .await;
-        match registry::query(&*self.runner, PROFILE_LIST_KEY, true).await {
+        match safe_reg
+            .query_key(PROFILE_LIST_KEY, RegView::Default, true)
+            .await
+        {
             Ok(Some(keys)) => {
                 if let Some(finding) = find_temp_profile(&keys) {
                     issues.push(self.temp_profile_issue(&finding));
@@ -2760,7 +2586,7 @@ impl DiagnosticModule for TweaksModule {
                     self.id(),
                     83,
                     "User profiles not checked",
-                    Some(&e),
+                    Some(&e.to_string()),
                 )
                 .await;
             }
@@ -2816,7 +2642,10 @@ impl DiagnosticModule for TweaksModule {
             Some("Reading SCHANNEL\\Protocols\\TLS 1.2\\Client"),
         )
         .await;
-        match registry::query(&*self.runner, TLS12_CLIENT_KEY, false).await {
+        match safe_reg
+            .query_key(TLS12_CLIENT_KEY, RegView::Default, false)
+            .await
+        {
             Ok(Some(keys)) => {
                 let state = tls12_client_state(&keys);
                 if state.is_disabled() {
@@ -2831,7 +2660,7 @@ impl DiagnosticModule for TweaksModule {
                     self.id(),
                     91,
                     "TLS 1.2 settings not checked",
-                    Some(&e),
+                    Some(&e.to_string()),
                 )
                 .await;
             }
@@ -2846,10 +2675,12 @@ impl DiagnosticModule for TweaksModule {
             Some("Checking Installer\\InProgress, System Path, .lnk/exefile/Userinit/AppInit_DLLs, and hypervisorlaunchtype"),
         )
         .await;
-        issues.extend(installer_lock::scan(&*self.runner, &self.config, &self.not_checked).await);
+        issues.extend(
+            installer_lock::scan(&*self.runner, &safe_reg, &self.config, &self.not_checked).await,
+        );
         issues.extend(
             path_env::scan(
-                &*self.runner,
+                &safe_reg,
                 &self.config,
                 &self.windows_root,
                 &self.not_checked,
@@ -2858,7 +2689,7 @@ impl DiagnosticModule for TweaksModule {
         );
         issues.extend(
             file_assoc_logon::scan(
-                &*self.runner,
+                &safe_reg,
                 &self.config,
                 &self.windows_root,
                 &*self.drive_type,
@@ -2885,8 +2716,10 @@ impl DiagnosticModule for TweaksModule {
             Some("Checking Defender Firewall profiles, Secure Boot CA rollover, CodeIntegrity HVCI driver blocks, and critical folder ACLs"),
         )
         .await;
-        issues.extend(firewall::scan(&*self.runner, &self.config, &self.not_checked).await);
-        issues.extend(secure_boot_ca::scan(&*self.runner, &self.not_checked).await);
+        issues.extend(
+            firewall::scan(&*self.runner, &safe_reg, &self.config, &self.not_checked).await,
+        );
+        issues.extend(secure_boot_ca::scan(&*self.runner, &safe_reg, &self.not_checked).await);
         issues.extend(hvci_blockers::scan(&*self.runner, &self.not_checked).await);
         if let Some(inspector) = &self.acl_inspector {
             issues
@@ -3008,23 +2841,19 @@ impl DiagnosticModule for TweaksModule {
             return Ok(message);
         }
         if installer_lock::handles_issue(issue_id) {
-            return installer_lock::fix(&*self.runner, &self.config, &self.backup_dir).await;
+            let safe_reg = self.safe_registry();
+            return installer_lock::fix(&*self.runner, &safe_reg, &self.config).await;
         }
         if path_env::handles_issue(issue_id) {
-            return path_env::fix(
-                &*self.runner,
-                &self.config,
-                &self.backup_dir,
-                &self.windows_root,
-            )
-            .await;
+            let safe_reg = self.safe_registry();
+            return path_env::fix(&safe_reg, &self.config, &self.windows_root).await;
         }
         if file_assoc_logon::handles_issue(issue_id) {
+            let safe_reg = self.safe_registry();
             return file_assoc_logon::fix(
                 issue_id,
-                &*self.runner,
+                &safe_reg,
                 &self.config,
-                &self.backup_dir,
                 &self.windows_root,
                 &*self.drive_type,
             )
@@ -3040,7 +2869,8 @@ impl DiagnosticModule for TweaksModule {
             .await;
         }
         if firewall::is_firewall_issue(issue_id) {
-            return firewall::fix(&*self.runner, &self.config, &self.backup_dir, issue_id).await;
+            let safe_reg = self.safe_registry();
+            return firewall::fix(&*self.runner, &safe_reg, &self.config, issue_id).await;
         }
         if system_acls::handles_issue(issue_id) {
             let Some(inspector) = &self.acl_inspector else {

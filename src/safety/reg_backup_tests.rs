@@ -1042,7 +1042,7 @@ fn winreg_reads_and_exports_non_oem_unicode_value_names_losslessly() {
     let unicode_name = "C:\\Users\\\u{0141}ukasz\\\u{041a}\u{0438}\u{0440}\u{0438}\u{043b}\u{043b}\u{0438}\u{0446}\u{0430}\\\u{65e5}\u{672c}\u{8a9e}\\icd.json";
     key.set_value(unicode_name, &0u32).unwrap();
 
-    let read = read_value_from_regkey(&key, unicode_name)
+    let read = registry::read_value_from_regkey(&key, unicode_name)
         .unwrap()
         .expect("Unicode value must be read losslessly");
     assert_eq!(read.name, unicode_name);
@@ -1064,7 +1064,10 @@ fn winreg_reads_and_exports_non_oem_unicode_value_names_losslessly() {
     assert_eq!(reg_export_text(&cut).unwrap(), exported);
 
     // Missing value returns Ok(None).
-    assert_eq!(read_value_from_regkey(&key, "NoSuchValue").unwrap(), None);
+    assert_eq!(
+        registry::read_value_from_regkey(&key, "NoSuchValue").unwrap(),
+        None
+    );
 
     // Unicode case-folding that changes UTF-8 byte length (`İ` -> `i\u{307}`).
     let turkish_export = reg_export_bytes(
@@ -1151,12 +1154,12 @@ async fn undoing_a_block_deletes_the_values_winmedic_added_since() {
     const HAD: &str = "{11111111-0000-0000-0000-000000000000}";
     const ADDED: &str = "{2222222A-0000-0000-0000-000000000000}";
     const FOREIGN: &str = "{33333333-0000-0000-0000-000000000000}";
-    let long_key = BLOCKED_KEY.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
+    let long_key = SHELL_EXTENSIONS_BLOCKED_KEY.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
     let export = reg_export_bytes(&format!(
-        "{REG_EXPORT_SIGNATURE}\r\n\r\n[{long_key}]\r\n\"{HAD}\"=\"{BLOCKED_BY_WINMEDIC}OLD.DLL\"\r\n\r\n"
+        "{REG_EXPORT_SIGNATURE}\r\n\r\n[{long_key}]\r\n\"{HAD}\"=\"{SHELL_EXTENSIONS_BLOCKED_PREFIX}OLD.DLL\"\r\n\r\n"
     ));
     let now = format!(
-        "\r\n{long_key}\r\n    {HAD}    REG_SZ    {BLOCKED_BY_WINMEDIC}OLD.DLL\r\n    {ADDED}    REG_SZ    {BLOCKED_BY_WINMEDIC}NEW.DLL\r\n    {FOREIGN}    REG_SZ    \r\n\r\n"
+        "\r\n{long_key}\r\n    {HAD}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}OLD.DLL\r\n    {ADDED}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}NEW.DLL\r\n    {FOREIGN}    REG_SZ    \r\n\r\n"
     );
 
     for (case, deleted) in [("deleted", true), ("access denied", false)] {
@@ -1173,7 +1176,11 @@ async fn undoing_a_block_deletes_the_values_winmedic_added_since() {
             },
         );
         let record = mgr
-            .export_key_with(&runner, BLOCKED_KEY, "Before blocking NEW.DLL")
+            .export_key_with(
+                &runner,
+                SHELL_EXTENSIONS_BLOCKED_KEY,
+                "Before blocking NEW.DLL",
+            )
             .await
             .unwrap();
 
@@ -1186,7 +1193,9 @@ async fn undoing_a_block_deletes_the_values_winmedic_added_since() {
             .collect();
         assert_eq!(
             deletes,
-            [format!("reg.exe delete {BLOCKED_KEY} /v {ADDED} /f")],
+            [format!(
+                "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {ADDED} /f"
+            )],
             "{case}"
         );
     }

@@ -19,7 +19,7 @@ use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progress};
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
 use crate::utils::fs_stats::format_bytes;
-use crate::utils::registry;
+use crate::utils::registry::{self, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -124,6 +124,7 @@ struct VolumeSpace {
 
 pub struct PageFileModule {
     runner: Arc<dyn CommandRunner>,
+    registry: Arc<dyn RegistryStore>,
     ram: RamSource,
     /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
@@ -149,15 +150,26 @@ impl Default for PageFileModule {
 
 impl PageFileModule {
     pub fn new() -> Self {
-        Self::with_runner(Arc::new(SystemCommandRunner::new()))
+        let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner::new());
+        let registry: Arc<dyn RegistryStore> = Arc::new(WindowsRegistryStore::live(runner.clone()));
+        Self::with_runner(runner).with_registry(registry)
     }
 
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+        let registry: Arc<dyn RegistryStore> =
+            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
         Self {
             runner,
+            registry,
             ram: real_ram(),
             not_checked: Default::default(),
         }
+    }
+
+    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
+    pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
+        self.registry = registry;
+        self
     }
 
     /// For tests: a RAM size other than the machine's own.
@@ -193,7 +205,11 @@ impl PageFileModule {
     /// The page files Windows is set up to create, or `None` when the key or
     /// the value is missing and nothing can be said.
     async fn configured_page_files(&self) -> Result<Option<Vec<String>>, String> {
-        let Some(keys) = registry::query(&*self.runner, MEMORY_MANAGEMENT_KEY, false).await? else {
+        let Some(keys) = SafeRegistry::new(Arc::clone(&self.registry))
+            .query_key(MEMORY_MANAGEMENT_KEY, RegView::Default, false)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(None);
         };
         Ok(registry::find(&keys, MEMORY_MANAGEMENT_KEY, "PagingFiles")

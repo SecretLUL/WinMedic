@@ -2571,7 +2571,7 @@ async fn nrpt_repair_outcomes() {
                 assert!(
                     res.is_err()
                         && export_pos.unwrap() < delete_pos.unwrap()
-                        && flush_pos.is_some()
+                        && flush_pos.is_none()
                 );
                 assert_eq!(backup_count(&backups), 1);
             }

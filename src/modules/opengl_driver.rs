@@ -32,12 +32,13 @@
 
 use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPace, RiskScore, Severity};
 use crate::modules::Repaired;
-use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, windows_root};
 use crate::utils::pnp::{PnpDevice, slug};
-use crate::utils::registry::{self, RegKeyValues, RegValue};
+use crate::utils::registry::{
+    self, BackupSpec, RegData, RegKeyValues, RegValue, RegView, RegistryError, SafeRegistry,
+    SetValueOp,
+};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// The findings' id prefix; the card's instance ID follows.
 pub const ID_PREFIX: &str = "dev_opengl_";
@@ -159,10 +160,11 @@ struct Broken {
 }
 
 /// The values of `key` itself, or why they could not be read.
-async fn read_key(runner: &dyn CommandRunner, key: &str) -> Result<RegKeyValues, String> {
+async fn read_key(reg: &SafeRegistry, key: &str) -> Result<RegKeyValues, String> {
     let wanted = registry::expand_hive(key);
-    registry::query(runner, key, false)
-        .await?
+    reg.query_key(key, RegView::Default, false)
+        .await
+        .map_err(|e| e.to_string())?
         .and_then(|keys| {
             keys.into_iter()
                 .find(|found| found.key.eq_ignore_ascii_case(&wanted))
@@ -243,14 +245,14 @@ fn provider(values: &RegKeyValues) -> String {
 /// The finding about `card` when one of its OpenGL entries names a file that
 /// is not there, or why its driver key could not be read.
 pub async fn finding(
-    runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     store: &DriverStore,
     card: &PnpDevice,
     module_id: &str,
     backing_up: bool,
 ) -> Result<Option<Issue>, String> {
     let key = driver_key(card);
-    let values = read_key(runner, &key).await?;
+    let values = read_key(reg, &key).await?;
     let broken = broken_entries(store, &values);
     if broken.is_empty() {
         return Ok(None);
@@ -362,11 +364,12 @@ pub async fn finding(
 /// name files that are there by now, is left as it is.
 pub async fn repair(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     store: &DriverStore,
     issue_id: &str,
     backups: Option<&Path>,
 ) -> Result<String, String> {
-    repair_status(runner, store, issue_id, backups)
+    repair_status(runner, reg, store, issue_id, backups)
         .await
         .map(|repaired| match repaired {
             Repaired::Changed(msg) | Repaired::NothingToRemove(msg) => msg,
@@ -377,6 +380,7 @@ pub async fn repair(
 /// order or gone so a reboot-pending flag is never set when nothing changed.
 pub async fn repair_status(
     runner: &dyn CommandRunner,
+    reg: &SafeRegistry,
     store: &DriverStore,
     issue_id: &str,
     backups: Option<&Path>,
@@ -390,7 +394,7 @@ pub async fn repair_status(
     };
     let label = card.label();
     let key = driver_key(card);
-    let values = read_key(runner, &key)
+    let values = read_key(reg, &key)
         .await
         .map_err(|e| format!("{e}. Nothing was changed."))?;
     let broken = broken_entries(store, &values);
@@ -415,99 +419,67 @@ pub async fn repair_status(
         changes.push((entry, replacement));
     }
 
-    if let Some(dir) = backups {
-        let backup = RegBackupManager::with_dir(dir.to_path_buf());
-        for (entry, _) in &changes {
-            backup
-                .export_value_with(
-                    runner,
-                    &key,
-                    entry.name,
-                    &format!(
-                        "Before pointing {} of {label} at its own driver files",
-                        entry.name
-                    ),
-                )
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Aborted: the registry backup of {key}\\{} failed ({e}). Nothing was changed.",
-                        entry.name
-                    )
-                })?;
-        }
-    }
-
-    let mut set: Vec<&str> = Vec::new();
-    for (entry, replacement) in &changes {
-        let added = runner
-            .run(
-                "reg.exe",
-                &[
-                    "add",
-                    &key,
-                    "/v",
-                    entry.name,
-                    "/t",
-                    &entry.kind,
-                    "/d",
-                    replacement,
-                    "/f",
-                ],
-                Duration::from_secs(10),
-            )
-            .await;
-        let failed = match added {
-            Ok(out) if out.success => None,
-            Ok(out) => Some(format!(
-                "exit code {:?}: {}",
-                out.exit_code,
-                out.stderr.trim()
-            )),
-            Err(e) => Some(e),
-        };
-        if let Some(why) = failed {
-            return Err(format!(
-                "Could not set {key}\\{} ({why}). {}",
+    let safe = match backups {
+        Some(dir) => reg
+            .clone()
+            .with_backup_dir(dir.to_path_buf())
+            .with_auto_backup(true),
+        None => reg.clone().with_auto_backup(false),
+    };
+    let backup_specs: Vec<BackupSpec> = changes
+        .iter()
+        .map(|(entry, _)| {
+            BackupSpec::value(
+                &key,
                 entry.name,
-                if set.is_empty() {
-                    "Nothing was changed.".to_string()
+                RegView::Default,
+                format!(
+                    "Before pointing {} of {label} at its own driver files",
+                    entry.name
+                ),
+            )
+        })
+        .collect();
+    let ops: Vec<SetValueOp> = changes
+        .iter()
+        .map(|(entry, replacement)| {
+            let data = if entry.kind.eq_ignore_ascii_case("REG_MULTI_SZ") {
+                RegData::MultiSz(vec![(*replacement).to_string()])
+            } else {
+                RegData::Sz((*replacement).to_string())
+            };
+            SetValueOp::named(&key, entry.name, data, RegView::Default)
+        })
+        .collect();
+
+    safe.set_values_verified(&ops, &backup_specs)
+        .await
+        .map_err(|e| match e {
+            RegistryError::WriteFailed { key, value, reason } => {
+                let failed_name = value.as_deref().unwrap_or("");
+                let already: Vec<&str> = changes
+                    .iter()
+                    .take_while(|(entry, _)| !entry.name.eq_ignore_ascii_case(failed_name))
+                    .map(|(entry, _)| entry.name)
+                    .collect();
+                if already.is_empty() {
+                    format!("Could not set {key}\\{failed_name}: {reason}")
                 } else {
-                    format!("{} is set already.", set.join(" and "))
+                    format!(
+                        "Could not set {key}\\{failed_name}: {reason}. {} is set already.",
+                        already.join(", ")
+                    )
                 }
-            ));
-        }
-        set.push(entry.name);
-    }
+            }
+            other => other.to_string(),
+        })?;
 
     for (entry, replacement) in &changes {
-        let now = registry::query_value(runner, &key, entry.name)
-            .await
-            .map_err(|e| {
-                format!(
-                    "{key}\\{} was set but could not be read back: {e}",
-                    entry.name
-                )
-            })?;
-        match now {
-            Some(value) if value.kind == entry.kind && value.data == *replacement => {
-                if !store.is_file(replacement) {
-                    return Err(format!(
-                        "{key}\\{} names {replacement} now, but that file is gone.",
-                        entry.name
-                    ));
-                }
-            }
-            other => {
-                return Err(format!(
-                    "{key}\\{} was set to {replacement} but reads {}.",
-                    entry.name,
-                    other.map_or("nothing".to_string(), |value| format!(
-                        "{} {}",
-                        value.kind, value.data
-                    ))
-                ));
-            }
+        if !store.is_file(replacement) {
+            return Err(format!(
+                "{key}\\{} names {replacement} now, but that file is gone.",
+                entry.name
+            ));
         }
     }
 

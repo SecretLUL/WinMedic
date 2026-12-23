@@ -14,10 +14,12 @@
 //! anyone: they decide whether a backup is still there, not whether it is
 //! genuine.
 
-use crate::modules::shell_extensions::{BLOCKED_BY_WINMEDIC, BLOCKED_KEY};
 use crate::utils::acl;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
-use crate::utils::registry::{self, RegValue};
+use crate::utils::registry::{
+    self, RegValue, RegView, RegistryStore, SHELL_EXTENSIONS_BLOCKED_KEY,
+    SHELL_EXTENSIONS_BLOCKED_PREFIX, ValueTarget,
+};
 use chrono::{DateTime, Local};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -236,6 +238,31 @@ impl RegBackupManager {
         self.keep(&real, name, key_path, description, now)
     }
 
+    /// Export `key_path` through a [`RegistryStore`] (live `reg.exe` or
+    /// in-memory test store) into an anchored `.reg` backup file.
+    pub async fn export_key_with_store(
+        &self,
+        store: &dyn RegistryStore,
+        key_path: &str,
+        view: RegView,
+        description: &str,
+    ) -> Result<BackupRecord, String> {
+        let backup_key = registry::canonical_key_for_view(key_path, view);
+        let now = Local::now();
+        let safe_key = sanitize_filename_part(&backup_key, 120);
+        // Held until the file is anchored, so the folder stays where it is.
+        let (_folder, real) = self.open_folder_to_write()?;
+        let name = free_name(
+            &real,
+            &format!("reg_{}_{safe_key}", now.format("%Y%m%d_%H%M%S")),
+            "reg",
+        );
+        let file = real.join(&name);
+
+        store.export_key_to_file(&backup_key, &file, view).await?;
+        self.keep(&real, name, &backup_key, description, now)
+    }
+
     /// Back up one value of `key_path` - a `REG_DWORD`, or text: `REG_SZ`,
     /// `REG_EXPAND_SZ`, `REG_MULTI_SZ` - into a `.reg` file that holds that
     /// value alone.
@@ -250,7 +277,7 @@ impl RegBackupManager {
     /// key, the value - so a rollback imports it like any other backup, and
     /// it sets this value and nothing else.
     ///
-    /// A number is taken from `reg query`. Text is not: `reg query` prints
+    /// A number is taken from the value read. Text is not: `reg query` prints
     /// in the console's code page, which turns what it cannot show into `?`
     /// or into a look-alike (`Ł` into `L`, a full-width `Ｃ` into `C`), and a
     /// backup of what it printed could put back a path that was never there.
@@ -264,35 +291,9 @@ impl RegBackupManager {
         value_name: &str,
         description: &str,
     ) -> Result<BackupRecord, String> {
-        // On a live Windows runner, read the value directly through UTF-16
-        // `winreg` (`RegQueryValueExW`) so non-OEM Unicode value names (such as
-        // Vulkan ICD manifest paths containing `Ł`, Cyrillic, or CJK) are never
-        // mangled by `reg.exe query`'s console code page. Mock runners have no
-        // real registry and continue through `registry::query_value`.
-        let value = {
-            #[cfg(windows)]
-            let live = runner.registry_string_values(key_path).is_some();
-            #[cfg(not(windows))]
-            let live = false;
-
-            if live {
-                #[cfg(windows)]
-                {
-                    let owned_key = key_path.to_string();
-                    let owned_name = value_name.to_string();
-                    tokio::task::spawn_blocking(move || read_value_winreg(&owned_key, &owned_name))
-                        .await
-                        .map_err(|e| format!("Registry value read failed: {e}"))??
-                }
-                #[cfg(not(windows))]
-                {
-                    unreachable!()
-                }
-            } else {
-                registry::query_value(runner, key_path, value_name).await?
-            }
-        }
-        .ok_or_else(|| format!("{key_path}\\{value_name} does not exist"))?;
+        let value = registry::query_value(runner, key_path, value_name)
+            .await?
+            .ok_or_else(|| format!("{key_path}\\{value_name} does not exist"))?;
         let number = match value.kind.as_str() {
             "REG_DWORD" => Some(dword_export(key_path, &value)?),
             "REG_SZ" | "REG_EXPAND_SZ" | "REG_MULTI_SZ" => None,
@@ -330,6 +331,61 @@ impl RegBackupManager {
             return Err(format!("{} could not be written: {e}", file.display()));
         }
         self.keep(&real, name, key_path, description, now)
+    }
+
+    /// Back up one value of `key_path` through a [`RegistryStore`] (preserving
+    /// UTF-16 fidelity on Win32, supporting WOW64 views, and never invoking
+    /// `reg.exe` for `REG_DWORD` values or in-memory test stores).
+    pub async fn export_value_with_store(
+        &self,
+        store: &dyn RegistryStore,
+        key_path: &str,
+        value_name: &str,
+        view: RegView,
+        description: &str,
+    ) -> Result<BackupRecord, String> {
+        let backup_key = registry::canonical_key_for_view(key_path, view);
+        let value = store
+            .read_value(key_path, ValueTarget::Named(value_name), view)
+            .await?
+            .ok_or_else(|| format!("{backup_key}\\{value_name} does not exist"))?;
+        let number = match value.kind.as_str() {
+            "REG_DWORD" => Some(dword_export(&backup_key, &value)?),
+            "REG_SZ" | "REG_EXPAND_SZ" | "REG_MULTI_SZ" => None,
+            other => {
+                return Err(format!(
+                    "{} is {other} {}, which is not backed up on its own",
+                    value.name, value.data
+                ));
+            }
+        };
+
+        let now = Local::now();
+        let safe_key = sanitize_filename_part(&backup_key, 100);
+        let safe_value = sanitize_filename_part(value_name, 40);
+        let (_folder, real) = self.open_folder_to_write()?;
+        let name = free_name(
+            &real,
+            &format!(
+                "reg_{}_{safe_key}_{safe_value}",
+                now.format("%Y%m%d_%H%M%S")
+            ),
+            "reg",
+        );
+        let export = match number {
+            Some(export) => export,
+            None => self
+                .text_from_store_export(store, &real, &backup_key, &value.name, view)
+                .await
+                .map_err(|e| {
+                    format!("{backup_key}\\{value_name} could not be cut from reg export: {e}")
+                })?,
+        };
+        let file = real.join(&name);
+        if let Err(e) = write_new(&file, &export) {
+            return Err(format!("{} could not be written: {e}", file.display()));
+        }
+        self.keep(&real, name, &backup_key, description, now)
     }
 
     /// Back up one already-read `REG_DWORD` value directly into an anchored
@@ -392,6 +448,28 @@ impl RegBackupManager {
                 out.exit_code,
                 [out.stderr.trim(), out.stdout.trim()].join(" ").trim()
             )),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&temp);
+        cut_value(&read?, key_path, value_name)
+    }
+
+    async fn text_from_store_export(
+        &self,
+        store: &dyn RegistryStore,
+        folder: &Path,
+        key_path: &str,
+        value_name: &str,
+        view: RegView,
+    ) -> Result<Vec<u8>, String> {
+        let temp = folder.join(format!(
+            "export_{}_{}.tmp",
+            std::process::id(),
+            Local::now().format("%Y%m%d_%H%M%S_%f")
+        ));
+        let exported = store.export_key_to_file(key_path, &temp, view).await;
+        let read = match exported {
+            Ok(()) => self.read_written(&temp),
             Err(e) => Err(e),
         };
         let _ = std::fs::remove_file(&temp);
@@ -596,7 +674,7 @@ impl RegBackupManager {
                 output.stderr, output.stdout
             ));
         }
-        if key_name(&anchor.record.key_path) == key_name(BLOCKED_KEY) {
+        if key_name(&anchor.record.key_path) == key_name(SHELL_EXTENSIONS_BLOCKED_KEY) {
             unblock_added_since(runner, &bytes).await.map_err(|e| {
                 format!("{file_path} was imported, but the Explorer add-ons WinMedic blocked since are still blocked: {e}")
             })?;
@@ -657,86 +735,6 @@ impl RegBackupManager {
             .map_err(|e| format!("{} could not be written ({e})", path.display()))?;
         Ok(self.backup_dir.join(name))
     }
-}
-
-/// Read one named registry value directly via UTF-16 `winreg` (`RegQueryValueExW`),
-/// preserving value names outside the OEM console code page.
-#[cfg(windows)]
-fn read_value_winreg(key_path: &str, value_name: &str) -> Result<Option<RegValue>, String> {
-    use winreg::enums::{
-        HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
-        KEY_READ, KEY_WOW64_64KEY,
-    };
-
-    let (hive, subkey) = key_path
-        .trim_end_matches('\\')
-        .split_once('\\')
-        .ok_or_else(|| format!("Invalid registry key path: {key_path}"))?;
-    let root = match hive.to_ascii_uppercase().as_str() {
-        "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
-        "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
-        "HKCR" | "HKEY_CLASSES_ROOT" => HKEY_CLASSES_ROOT,
-        "HKU" | "HKEY_USERS" => HKEY_USERS,
-        "HKCC" | "HKEY_CURRENT_CONFIG" => HKEY_CURRENT_CONFIG,
-        _ => return Err(format!("Unsupported registry hive in {key_path}")),
-    };
-    let key = match RegKey::predef(root).open_subkey_with_flags(subkey, KEY_READ | KEY_WOW64_64KEY)
-    {
-        Ok(key) => key,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{key_path} could not be read: {e}")),
-    };
-    read_value_from_regkey(&key, value_name)
-}
-
-/// Read `value_name` from an open [`RegKey`] with lossless UTF-16 fidelity.
-#[cfg(windows)]
-fn read_value_from_regkey(key: &RegKey, value_name: &str) -> Result<Option<RegValue>, String> {
-    use winreg::enums::RegType::{
-        REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
-    };
-    use winreg::types::FromRegValue;
-
-    let raw = match key.get_raw_value(value_name) {
-        Ok(val) => val,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{value_name} could not be read: {e}")),
-    };
-    let (kind, data) = match raw.vtype {
-        REG_DWORD => {
-            let num = u32::from_reg_value(&raw)
-                .map_err(|e| format!("{value_name} is not a valid REG_DWORD: {e}"))?;
-            ("REG_DWORD".to_string(), format!("0x{num:x}"))
-        }
-        REG_SZ => (
-            "REG_SZ".to_string(),
-            String::from_reg_value(&raw).unwrap_or_default(),
-        ),
-        REG_EXPAND_SZ => (
-            "REG_EXPAND_SZ".to_string(),
-            String::from_reg_value(&raw).unwrap_or_default(),
-        ),
-        REG_MULTI_SZ => (
-            "REG_MULTI_SZ".to_string(),
-            Vec::<String>::from_reg_value(&raw)
-                .map(|parts| parts.join(r"\0"))
-                .unwrap_or_default(),
-        ),
-        REG_QWORD => {
-            let num = u64::from_reg_value(&raw).unwrap_or(0);
-            ("REG_QWORD".to_string(), format!("0x{num:x}"))
-        }
-        REG_BINARY => {
-            let hex: String = raw.bytes.iter().map(|b| format!("{b:02x}")).collect();
-            ("REG_BINARY".to_string(), hex)
-        }
-        other => (format!("{other:?}"), String::new()),
-    };
-    Ok(Some(RegValue {
-        name: value_name.to_string(),
-        kind,
-        data,
-    }))
 }
 
 /// Sanitize a registry key or value name for use inside a `.reg` filename.
@@ -1035,21 +1033,21 @@ fn reg_quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
 }
 
-/// Delete the values WinMedic added to [`BLOCKED_KEY`] after `backup`, an
-/// export of that key, was made. Values without WinMedic's mark are left
-/// alone: another program put them there.
+/// Delete the values WinMedic added to [`SHELL_EXTENSIONS_BLOCKED_KEY`] after
+/// `backup`, an export of that key, was made. Values without WinMedic's mark
+/// are left alone: another program put them there.
 async fn unblock_added_since(runner: &dyn CommandRunner, backup: &[u8]) -> Result<(), String> {
     let saved = reg_export_text(backup)
         .ok_or("the backup is not the UTF-16 text `reg export` writes")?
         .to_ascii_lowercase();
-    let current = registry::query(runner, BLOCKED_KEY, false)
+    let current = registry::query(runner, SHELL_EXTENSIONS_BLOCKED_KEY, false)
         .await?
         .unwrap_or_default();
     let added = current
         .iter()
-        .filter(|key| key_name(&key.key) == key_name(BLOCKED_KEY))
+        .filter(|key| key_name(&key.key) == key_name(SHELL_EXTENSIONS_BLOCKED_KEY))
         .flat_map(|key| &key.values)
-        .filter(|value| value.data.starts_with(BLOCKED_BY_WINMEDIC))
+        .filter(|value| value.data.starts_with(SHELL_EXTENSIONS_BLOCKED_PREFIX))
         .filter(|value| {
             !saved.contains(&format!("{}=", reg_quoted(&value.name)).to_ascii_lowercase())
         });
@@ -1057,7 +1055,13 @@ async fn unblock_added_since(runner: &dyn CommandRunner, backup: &[u8]) -> Resul
         let out = runner
             .run(
                 "reg.exe",
-                &["delete", BLOCKED_KEY, "/v", &value.name, "/f"],
+                &[
+                    "delete",
+                    SHELL_EXTENSIONS_BLOCKED_KEY,
+                    "/v",
+                    &value.name,
+                    "/f",
+                ],
                 Duration::from_secs(10),
             )
             .await?;

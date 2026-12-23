@@ -366,7 +366,10 @@ async fn fix_restart_uses_runner_for_registry_backup_and_fails_closed() {
     )
     .with_backup_dir(dir_fail.path().to_path_buf());
     let err = m_fail.fix(RESTART_OVERDUE, None).await.unwrap_err();
-    assert!(err.contains("registry backup failed"), "{err}");
+    assert!(
+        err.starts_with("Aborted:") && err.contains("Nothing was changed"),
+        "{err}"
+    );
     assert!(
         !mock_fail
             .executed()
@@ -383,7 +386,10 @@ async fn a_value_that_does_not_change_is_a_failure() {
         .fix("restart_overdue", None)
         .await
         .unwrap_err();
-    assert!(err.contains("still reads as on"), "{err}");
+    assert!(
+        err.contains("HiberbootEnabled") && err.contains("0x1"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

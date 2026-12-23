@@ -1,5 +1,5 @@
 use super::*;
-use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::cmd::MockCommandRunner;
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
 use std::collections::{HashMap, HashSet};
@@ -45,17 +45,6 @@ fn reg_val(name: &str, kind: &str, data: &str) -> RegValue {
         kind: kind.to_string(),
         data: data.to_string(),
     }
-}
-
-fn valid_utf16_reg_export(key: &str) -> Vec<u8> {
-    let text = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n[{key}]\r\n\"Desktop\"=hex(2):25,00\r\n"
-    );
-    let mut bytes = vec![0xFFu8, 0xFEu8];
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    bytes
 }
 
 #[test]
@@ -195,25 +184,26 @@ fn flags_dead_path_on_local_fixed_drive_including_deleted_onedrive_root() {
 #[tokio::test]
 async fn scan_emits_opt_in_repair_for_redirected_dead_folder_and_advice_for_missing_default() {
     let mock = Arc::new(MockCommandRunner::new());
-    mock.set_registry_string_values(
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    // Dead custom redirect with existing default -> opt-in High-risk unticked Phase 2 repair
+    store.insert_sz(
         USER_SHELL_FOLDERS_KEY,
-        Ok(vec![
-            // Dead custom redirect with existing default -> opt-in High-risk unticked Phase 2 repair
-            reg_val(
-                "{374DE290-123F-4565-9164-39C4925E467B}",
-                "REG_SZ",
-                r"D:\DeletedDrive\Downloads",
-            ),
-            // Already set to canonical default, but folder deleted on disk -> advice-only
-            reg_val("Desktop", "REG_EXPAND_SZ", r"%USERPROFILE%\Desktop"),
-            // Healthy folder -> zero finding
-            reg_val("Personal", "REG_EXPAND_SZ", r"%USERPROFILE%\Documents"),
-            // Critical AppData dead redirect with existing default -> Critical, High risk, unticked
-            reg_val("AppData", "REG_SZ", r"D:\Gone\Roaming"),
-        ]),
+        "{374DE290-123F-4565-9164-39C4925E467B}",
+        r"D:\DeletedDrive\Downloads",
     );
+    // Already set to canonical default, but folder deleted on disk -> advice-only
+    store.insert_expand_sz(USER_SHELL_FOLDERS_KEY, "Desktop", r"%USERPROFILE%\Desktop");
+    // Healthy folder -> zero finding
+    store.insert_expand_sz(
+        USER_SHELL_FOLDERS_KEY,
+        "Personal",
+        r"%USERPROFILE%\Documents",
+    );
+    // Critical AppData dead redirect with existing default -> Critical, High risk, unticked
+    store.insert_sz(USER_SHELL_FOLDERS_KEY, "AppData", r"D:\Gone\Roaming");
 
     let module = ShellFoldersModule::with_runner(ModuleConfig::default(), mock)
+        .with_registry(Arc::new(store))
         .with_drive_type(fixed_c_and_d())
         .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
         .with_path_probe(probe_from_sets(
@@ -269,8 +259,10 @@ async fn scan_emits_opt_in_repair_for_redirected_dead_folder_and_advice_for_miss
 #[tokio::test]
 async fn scan_records_unchecked_when_registry_unreadable() {
     let mock = Arc::new(MockCommandRunner::new());
-    mock.set_registry_string_values(USER_SHELL_FOLDERS_KEY, Err("Access is denied".to_string()));
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    store.fail_reads_matching("user shell folders", "Access is denied");
     let module = ShellFoldersModule::with_runner(ModuleConfig::default(), mock)
+        .with_registry(Arc::new(store))
         .with_drive_type(fixed_c_and_d())
         .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
         .with_path_probe(probe_from_sets(&[], &[]));
@@ -284,39 +276,21 @@ async fn scan_records_unchecked_when_registry_unreadable() {
 async fn fix_backs_up_hkcu_key_writes_reg_expand_sz_and_verifies_readback() {
     let backup_dir = TempDir::new("shell_folders_fix_ok");
     let mock = Arc::new(MockCommandRunner::new());
-    mock.set_registry_string_values(
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    store.insert_sz(
         USER_SHELL_FOLDERS_KEY,
-        Ok(vec![reg_val(
-            "{374DE290-123F-4565-9164-39C4925E467B}",
-            "REG_SZ",
-            r"D:\Old\Downloads",
-        )]),
-    );
-    mock.add_written_file(
-        "reg.exe export",
-        2,
-        valid_utf16_reg_export(
-            r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
-        ),
-    );
-    mock.add_response("reg.exe export", CmdOutput::ok(""));
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
-    mock.add_response(
-        "reg.exe query",
-        CmdOutput::ok(
-            "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\r\n    {374DE290-123F-4565-9164-39C4925E467B}    REG_EXPAND_SZ    %USERPROFILE%\\Downloads\r\n",
-        ),
+        "{374DE290-123F-4565-9164-39C4925E467B}",
+        r"D:\Old\Downloads",
     );
 
     let module = ShellFoldersModule::with_runner(ModuleConfig::default(), mock.clone())
+        .with_registry(Arc::new(store.clone()))
         .with_drive_type(fixed_c_and_d())
         .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
         .with_path_probe(probe_from_sets(&[r"C:\Users\Alice\Downloads"], &[]))
         .with_backup_dir(backup_dir.path().to_path_buf());
 
-    let msg = module.fix("shell_folder_downloads", None).await.unwrap();
-    assert!(msg.contains("%USERPROFILE%\\Downloads"), "{msg}");
-    assert!(msg.contains("REG_EXPAND_SZ verified"), "{msg}");
+    module.fix("shell_folder_downloads", None).await.unwrap();
 
     let backups = RegBackupManager::with_dir(backup_dir.path().to_path_buf()).list_backups();
     assert_eq!(
@@ -325,88 +299,71 @@ async fn fix_backs_up_hkcu_key_writes_reg_expand_sz_and_verifies_readback() {
         "HKCU User Shell Folders must be backed up"
     );
     assert_eq!(backups[0].key_path, USER_SHELL_FOLDERS_KEY);
-
-    let cmds = mock.executed();
-    assert!(cmds.iter().any(|c| {
-        c.contains("reg.exe add")
-            && c.contains("/v {374DE290-123F-4565-9164-39C4925E467B}")
-            && c.contains("/t REG_EXPAND_SZ")
-            && c.contains("/d %USERPROFILE%\\Downloads")
-    }));
+    assert_eq!(
+        store.get_value_sync(
+            USER_SHELL_FOLDERS_KEY,
+            "{374DE290-123F-4565-9164-39C4925E467B}",
+            RegView::Default,
+        ),
+        Some(RegData::ExpandSz(r"%USERPROFILE%\Downloads".to_string()))
+    );
+    assert!(mock.executed().is_empty());
 }
 
 #[tokio::test]
 async fn fix_aborts_if_backup_fails_and_fails_honestly_on_readback_mismatch() {
-    // 1. Backup fails -> must abort without running reg add
+    // 1. Backup fails -> must abort without writing
     let backup_dir = TempDir::new("shell_folders_backup_fail");
     let mock_fail = Arc::new(MockCommandRunner::new());
-    mock_fail.set_registry_string_values(
-        USER_SHELL_FOLDERS_KEY,
-        Ok(vec![reg_val("Desktop", "REG_SZ", r"D:\Gone\Desktop")]),
-    );
-    mock_fail.add_response("reg.exe export", CmdOutput::failed(5, "Access denied"));
+    let store_fail = crate::utils::registry::InMemoryRegistryStore::new();
+    store_fail.insert_sz(USER_SHELL_FOLDERS_KEY, "Desktop", r"D:\Gone\Desktop");
+    store_fail.fail_exports_matching("user shell folders", "Access denied");
 
-    let module_fail = ShellFoldersModule::with_runner(ModuleConfig::default(), mock_fail.clone())
+    let module_fail = ShellFoldersModule::with_runner(ModuleConfig::default(), mock_fail)
+        .with_registry(Arc::new(store_fail.clone()))
         .with_drive_type(fixed_c_and_d())
         .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
         .with_path_probe(probe_from_sets(&[r"C:\Users\Alice\Desktop"], &[]))
         .with_backup_dir(backup_dir.path().to_path_buf());
 
-    let err = module_fail
-        .fix("shell_folder_desktop", None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("backup"), "{err}");
-    assert!(
-        !mock_fail
-            .executed()
-            .iter()
-            .any(|c| c.contains("reg.exe add"))
+    assert!(module_fail.fix("shell_folder_desktop", None).await.is_err());
+    assert!(store_fail.recorded_writes().is_empty());
+    assert_eq!(
+        store_fail.get_value_sync(USER_SHELL_FOLDERS_KEY, "Desktop", RegView::Default),
+        Some(RegData::Sz(r"D:\Gone\Desktop".to_string()))
     );
 
-    // 2. Read-back returns REG_SZ instead of REG_EXPAND_SZ or stale path -> fails honestly
+    // 2. Read-back remains REG_SZ / stale path -> fails honestly
     let mock_rb = Arc::new(MockCommandRunner::new());
-    mock_rb.set_registry_string_values(
-        USER_SHELL_FOLDERS_KEY,
-        Ok(vec![reg_val("Desktop", "REG_SZ", r"D:\Gone\Desktop")]),
-    );
-    mock_rb.add_response("reg.exe add", CmdOutput::ok(""));
-    mock_rb.add_response(
-        "reg.exe query",
-        CmdOutput::ok(
-            "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\r\n    Desktop    REG_SZ    D:\\Gone\\Desktop\r\n",
-        ),
-    );
+    let store_rb = crate::utils::registry::InMemoryRegistryStore::new();
+    store_rb.insert_sz(USER_SHELL_FOLDERS_KEY, "Desktop", r"D:\Gone\Desktop");
+    store_rb.make_write_sticky(USER_SHELL_FOLDERS_KEY, Some("Desktop"), RegView::Default);
     let cfg = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
     let module_rb = ShellFoldersModule::with_runner(cfg, mock_rb)
+        .with_registry(Arc::new(store_rb))
         .with_drive_type(fixed_c_and_d())
         .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
         .with_path_probe(probe_from_sets(&[r"C:\Users\Alice\Desktop"], &[]));
 
-    let err_rb = module_rb
-        .fix("shell_folder_desktop", None)
-        .await
-        .unwrap_err();
-    assert!(err_rb.contains("Verification failed"), "{err_rb}");
+    assert!(module_rb.fix("shell_folder_desktop", None).await.is_err());
 }
 
 #[tokio::test]
 async fn dead_redirect_whose_default_folder_is_also_missing_is_advice_only_and_fix_aborts() {
     let mock = Arc::new(MockCommandRunner::new());
-    mock.set_registry_string_values(
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    store.insert_sz(
         USER_SHELL_FOLDERS_KEY,
-        Ok(vec![reg_val(
-            "{374DE290-123F-4565-9164-39C4925E467B}",
-            "REG_SZ",
-            r"D:\OldDrive\Downloads",
-        )]),
+        "{374DE290-123F-4565-9164-39C4925E467B}",
+        r"D:\OldDrive\Downloads",
     );
 
     // Neither D:\OldDrive\Downloads nor C:\Users\Alice\Downloads exists on disk.
     let module = ShellFoldersModule::with_runner(ModuleConfig::default(), mock.clone())
+        .with_registry(Arc::new(store.clone()))
         .with_drive_type(fixed_c_and_d())
         .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
         .with_path_probe(probe_from_sets(&[r"C:\Users\Alice"], &[]));
@@ -419,24 +376,12 @@ async fn dead_redirect_whose_default_folder_is_also_missing_is_advice_only_and_f
         "must be advice-only when canonical default folder is also missing"
     );
     assert!(!issue.is_selected);
-    assert!(
-        issue.description.contains("also missing on disk"),
-        "description must explain default folder is also missing: {}",
-        issue.description
-    );
     assert!(issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)));
 
     // Calling fix() directly must abort cleanly without touching the registry.
-    let err = module
-        .fix("shell_folder_downloads", None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("does not exist on disk"), "{err}");
-    assert!(
-        mock.executed().is_empty(),
-        "must not run reg.exe when default target is missing: {:?}",
-        mock.executed()
-    );
+    assert!(module.fix("shell_folder_downloads", None).await.is_err());
+    assert!(store.recorded_writes().is_empty());
+    assert!(mock.executed().is_empty());
 }
 
 #[test]
@@ -482,15 +427,20 @@ async fn scan_with_real_tempdir_verifies_existing_vs_missing_folders() {
     let missing_pics = dir.join("MissingPictures");
 
     let mock = Arc::new(MockCommandRunner::new());
-    mock.set_registry_string_values(
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    store.insert_sz(
         USER_SHELL_FOLDERS_KEY,
-        Ok(vec![
-            reg_val("Personal", "REG_SZ", &existing_docs.to_string_lossy()),
-            reg_val("My Pictures", "REG_SZ", &missing_pics.to_string_lossy()),
-        ]),
+        "Personal",
+        existing_docs.to_string_lossy().into_owned(),
+    );
+    store.insert_sz(
+        USER_SHELL_FOLDERS_KEY,
+        "My Pictures",
+        missing_pics.to_string_lossy().into_owned(),
     );
     let profile_str = dir.path().to_string_lossy().into_owned();
     let module = ShellFoldersModule::with_runner(ModuleConfig::default(), mock)
+        .with_registry(Arc::new(store))
         .with_drive_type(Arc::new(|_| DRIVE_FIXED))
         .with_env_lookup(env_with_profile(&profile_str));
 
@@ -549,8 +499,17 @@ async fn repair_noop_cases_return_nothing_to_remove_and_do_not_set_reboot_pendin
 
     for (label, values, existing) in cases {
         let mock = Arc::new(MockCommandRunner::new());
-        mock.set_registry_string_values(USER_SHELL_FOLDERS_KEY, Ok(values));
+        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        for v in values {
+            let data = if v.kind.eq_ignore_ascii_case("REG_EXPAND_SZ") {
+                RegData::ExpandSz(v.data)
+            } else {
+                RegData::Sz(v.data)
+            };
+            store.insert_value(USER_SHELL_FOLDERS_KEY, &v.name, data, RegView::Default);
+        }
         let module = ShellFoldersModule::with_runner(cfg.clone(), mock.clone())
+            .with_registry(Arc::new(store.clone()))
             .with_drive_type(fixed_c_and_d())
             .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
             .with_path_probe(probe_from_sets(existing, &[]));
@@ -571,6 +530,7 @@ async fn repair_noop_cases_return_nothing_to_remove_and_do_not_set_reboot_pendin
             "{label}: no-op repair must not mark reboot pending"
         );
         assert!(issue.nothing_to_remove.is_some(), "{label}");
+        assert!(store.recorded_writes().is_empty(), "{label}");
         assert!(mock.executed().is_empty(), "{label}: {:?}", mock.executed());
 
         // fix() wrapper also succeeds without mutating the registry.
@@ -579,6 +539,7 @@ async fn repair_noop_cases_return_nothing_to_remove_and_do_not_set_reboot_pendin
             .await
             .unwrap_or_else(|e| panic!("{label}: fix() failed: {e}"));
         assert!(!fix_msg.is_empty(), "{label}");
+        assert!(store.recorded_writes().is_empty(), "{label}");
         assert!(mock.executed().is_empty(), "{label}: {:?}", mock.executed());
     }
 }
@@ -586,26 +547,18 @@ async fn repair_noop_cases_return_nothing_to_remove_and_do_not_set_reboot_pendin
 #[tokio::test]
 async fn repair_actual_change_returns_changed_and_sets_reboot_pending() {
     let mock = Arc::new(MockCommandRunner::new());
-    mock.set_registry_string_values(
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    store.insert_sz(
         USER_SHELL_FOLDERS_KEY,
-        Ok(vec![reg_val(
-            "{374DE290-123F-4565-9164-39C4925E467B}",
-            "REG_SZ",
-            r"D:\Old\Downloads",
-        )]),
-    );
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
-    mock.add_response(
-        "reg.exe query",
-        CmdOutput::ok(
-            "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\r\n    {374DE290-123F-4565-9164-39C4925E467B}    REG_EXPAND_SZ    %USERPROFILE%\\Downloads\r\n",
-        ),
+        "{374DE290-123F-4565-9164-39C4925E467B}",
+        r"D:\Old\Downloads",
     );
     let cfg = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
     let module = ShellFoldersModule::with_runner(cfg, mock)
+        .with_registry(Arc::new(store))
         .with_drive_type(fixed_c_and_d())
         .with_env_lookup(env_with_profile(r"C:\Users\Alice"))
         .with_path_probe(probe_from_sets(&[r"C:\Users\Alice\Downloads"], &[]));

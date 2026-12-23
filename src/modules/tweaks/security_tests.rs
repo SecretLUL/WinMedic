@@ -1,12 +1,12 @@
 use super::tests::{add_healthy_extra_checks, build_preg, reg_output};
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::registry;
 use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn sandbox(name: &str) -> TempDir {
     TempDir::new(&format!("tweaks_sec_{name}"))
@@ -1348,7 +1348,7 @@ async fn ifeo_and_winlogon_abort_on_backup_error_and_fail_on_readback_mismatch()
         .fix(WINLOGON_SHELL_ID, None)
         .await
         .unwrap_err();
-    assert!(err.contains("reads 'cmd.exe'"), "{err}");
+    assert!(err.contains("Shell") && err.contains("cmd.exe"), "{err}");
 }
 
 #[tokio::test]
@@ -1416,67 +1416,9 @@ async fn defender_policy_broad_exclusions_and_unprivileged_not_checked() {
 }
 
 // =============================================================================
-// DirectRegistry DisableRegistryTools recovery (when reg.exe itself is blocked)
+// SafeRegistry / InMemoryRegistryStore DisableRegistryTools recovery
+// (when reg.exe itself is blocked by policy)
 // =============================================================================
-
-/// In-memory [`registry::DirectRegistry`] test double (zero host registry access).
-struct MockDirectRegistry {
-    dwords: Mutex<HashMap<(String, String), u32>>,
-    deleted: Mutex<Vec<(String, String)>>,
-    reapply_on_delete: bool,
-}
-
-impl MockDirectRegistry {
-    fn new(entries: &[(&str, &str, u32)]) -> Self {
-        let mut map = HashMap::new();
-        for &(k, n, v) in entries {
-            map.insert((k.to_ascii_lowercase(), n.to_ascii_lowercase()), v);
-        }
-        Self {
-            dwords: Mutex::new(map),
-            deleted: Mutex::new(Vec::new()),
-            reapply_on_delete: false,
-        }
-    }
-
-    fn reapplying(entries: &[(&str, &str, u32)]) -> Self {
-        Self {
-            reapply_on_delete: true,
-            ..Self::new(entries)
-        }
-    }
-
-    fn deleted(&self) -> Vec<(String, String)> {
-        self.deleted.lock().unwrap().clone()
-    }
-}
-
-impl registry::DirectRegistry for MockDirectRegistry {
-    fn read_dword(&self, key: &str, name: &str) -> Result<Option<u32>, String> {
-        Ok(self
-            .dwords
-            .lock()
-            .unwrap()
-            .get(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()))
-            .copied())
-    }
-
-    fn delete_value(&self, key: &str, name: &str) -> Result<bool, String> {
-        self.deleted
-            .lock()
-            .unwrap()
-            .push((key.to_string(), name.to_string()));
-        if self.reapply_on_delete {
-            return Ok(true);
-        }
-        Ok(self
-            .dwords
-            .lock()
-            .unwrap()
-            .remove(&(key.to_ascii_lowercase(), name.to_ascii_lowercase()))
-            .is_some())
-    }
-}
 
 #[tokio::test]
 async fn scan_detects_disable_regedit_and_marks_blocked_checks_unchecked_when_reg_exe_disabled() {
@@ -1502,28 +1444,29 @@ async fn scan_detects_disable_regedit_and_marks_blocked_checks_unchecked_when_re
         mock.add_response("Get-NetFirewallProfile", CmdOutput::ok("[]"));
         mock.add_response("wevtutil.exe", CmdOutput::ok(""));
 
-        let direct = Arc::new(MockDirectRegistry::new(&[(
-            HKCU_SYSTEM_POLICY_KEY,
-            "DisableRegistryTools",
-            2,
-        )]));
+        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        store.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2);
+        // Simulate other policy/file-association reads failing while direct
+        // DisableRegistryTools lookup still succeeds.
+        store.fail_reads_matching("windowsupdate", blocked_err);
+        store.fail_reads_matching("exefile", blocked_err);
 
-        let module = build_module(mock, dir.path(), true).with_direct_registry(direct);
+        let module = build_module(mock, dir.path(), true).with_registry(Arc::new(store));
 
         let issues = module.scan(None).await.unwrap();
         let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
         assert!(
             ids.contains(&POLICY_DISABLE_REGEDIT_ID),
-            "must detect DisableRegistryTools via Win32 even while reg.exe is blocked ({blocked_err}): {ids:?}"
+            "must detect DisableRegistryTools via SafeRegistry even while reg.exe is blocked ({blocked_err}): {ids:?}"
         );
         assert!(
             !ids.contains(&file_assoc_logon::EXEFILE_OPEN_ID),
-            "must NOT emit false-positive Critical exefile finding when reg.exe is blocked ({blocked_err}): {ids:?}"
+            "must NOT emit false-positive Critical exefile finding when reads fail ({blocked_err}): {ids:?}"
         );
         let notes = module.not_checked();
         assert!(
             notes.iter().any(|n| n == POLICIES_NOT_CHECKED),
-            "other reg.exe policies must be marked unchecked: {notes:?}"
+            "other blocked policies must be marked unchecked: {notes:?}"
         );
         assert!(
             notes
@@ -1550,14 +1493,13 @@ async fn fix_disable_regedit_backs_up_and_deletes_via_direct_registry_without_re
         ),
     );
 
-    let direct = Arc::new(MockDirectRegistry::new(&[
-        (HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1),
-        (HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2),
-    ]));
+    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    store.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
+    store.insert_dword(HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2);
 
     let module = build_module(mock.clone(), dir.path(), true)
         .with_user_policy_path(dir.path().join("User.pol"))
-        .with_direct_registry(direct.clone());
+        .with_registry(Arc::new(store.clone()));
 
     module.fix(POLICY_DISABLE_REGEDIT_ID, None).await.unwrap();
     // Must NEVER invoke reg.exe at all.
@@ -1566,19 +1508,15 @@ async fn fix_disable_regedit_backs_up_and_deletes_via_direct_registry_without_re
         "direct DisableRegistryTools repair must not invoke reg.exe: {:?}",
         mock.executed()
     );
-    // Both HKCU and HKLM values deleted via DirectRegistry.
-    let deleted = direct.deleted();
+    // Both HKCU and HKLM values deleted via RegistryStore.
+    let deleted = store.recorded_deletes();
     assert_eq!(deleted.len(), 2, "{deleted:?}");
-    assert!(
-        deleted
-            .iter()
-            .any(|(k, v)| k == HKCU_SYSTEM_POLICY_KEY && v == "DisableRegistryTools")
-    );
-    assert!(
-        deleted
-            .iter()
-            .any(|(k, v)| k == HKLM_SYSTEM_POLICY_KEY && v == "DisableRegistryTools")
-    );
+    assert!(deleted.iter().any(|d| {
+        d.key == HKCU_SYSTEM_POLICY_KEY && d.value.as_deref() == Some("DisableRegistryTools")
+    }));
+    assert!(deleted.iter().any(|d| {
+        d.key == HKLM_SYSTEM_POLICY_KEY && d.value.as_deref() == Some("DisableRegistryTools")
+    }));
     // Two UTF-16LE .reg backup files written safely into backup_dir without reg.exe export,
     // anchored so they appear in `list_backups()` and pass `restore_key_with()`.
     let reg_files: Vec<_> = std::fs::read_dir(&backup_dir)
@@ -1634,38 +1572,37 @@ async fn fix_disable_regedit_direct_respects_local_gpo_and_fails_on_reapply() {
         )]),
     )
     .unwrap();
-    let direct_gpo = Arc::new(MockDirectRegistry::new(&[(
-        HKCU_SYSTEM_POLICY_KEY,
-        "DisableRegistryTools",
-        1,
-    )]));
+    let store_gpo = crate::utils::registry::InMemoryRegistryStore::new();
+    store_gpo.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
     let mod_gpo = build_module(MockCommandRunner::new(), dir.path(), true)
         .with_user_policy_path(user_pol)
-        .with_direct_registry(direct_gpo.clone());
+        .with_registry(Arc::new(store_gpo.clone()));
     let err = mod_gpo
         .fix(POLICY_DISABLE_REGEDIT_ID, None)
         .await
         .unwrap_err();
     assert!(err.contains("local Group Policy"), "{err}");
     assert!(
-        direct_gpo.deleted().is_empty(),
+        store_gpo.recorded_deletes().is_empty(),
         "must not delete when managed by User\\Registry.pol"
     );
 
     // 2. Something re-applies DisableRegistryTools immediately -> honest Err.
-    let direct_sticky = Arc::new(MockDirectRegistry::reapplying(&[(
+    let store_sticky = crate::utils::registry::InMemoryRegistryStore::new();
+    store_sticky.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
+    store_sticky.make_delete_sticky(
         HKCU_SYSTEM_POLICY_KEY,
-        "DisableRegistryTools",
-        1,
-    )]));
+        Some("DisableRegistryTools"),
+        crate::utils::registry::RegView::Default,
+    );
     let mod_sticky = build_module(MockCommandRunner::new(), dir.path(), false)
         .with_user_policy_path(dir.path().join("User2.pol"))
-        .with_direct_registry(direct_sticky.clone());
+        .with_registry(Arc::new(store_sticky.clone()));
     let err2 = mod_sticky
         .fix(POLICY_DISABLE_REGEDIT_ID, None)
         .await
         .unwrap_err();
-    assert!(!direct_sticky.deleted().is_empty());
+    assert!(!store_sticky.recorded_deletes().is_empty());
     assert!(err2.contains("still in effect"), "{err2}");
 }
 
