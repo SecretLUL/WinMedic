@@ -2713,8 +2713,7 @@ mod tests {
         assert!(made.status.success());
 
         let err = ensure_admin_staging_dir_at(&fake_program_data)
-            .err()
-            .expect("junction at WinMedic must be rejected");
+            .expect_err("junction at WinMedic must be rejected");
         assert!(
             err.reason().contains("link or junction"),
             "{}",

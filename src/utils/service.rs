@@ -638,8 +638,8 @@ pub const START_AGAIN_LIMIT: Duration = Duration::from_secs(120);
 /// was cancelled have been started again.
 ///
 /// A cancelled repair can only hand that work to the runtime in `Drop`. When
-/// the program ends right after - Ctrl+C in a headless run, the window closing
-/// - the runtime is gone within milliseconds, the task is dropped with it and
+/// the program ends right after — Ctrl+C in a headless run, the window closing
+/// — the runtime is gone within milliseconds, the task is dropped with it and
 /// its `net.exe` ended: the update services or the print queue stayed stopped
 /// until Windows restarted. Whoever ends the program waits here first.
 pub async fn started_again(limit: Duration) {
@@ -1749,11 +1749,12 @@ mod tests {
         assert!(manager.executed().is_empty());
 
         // 2. Table-driven pre-check rejections before stopping anything.
-        let precheck_cases: [(
-            &str,
+        type PrecheckCase = (
+            &'static str,
             test_support::ServiceManager,
             fn(&ScopedStopError<()>) -> bool,
-        ); 3] = [
+        );
+        let precheck_cases: [PrecheckCase; 3] = [
             (
                 "not_installed",
                 test_support::ServiceManager::empty().not_installed("WSearch"),
@@ -2101,7 +2102,12 @@ mod tests {
         assert_eq!(out.start, EnableStartOutcome::NotRunning(None));
 
         // Table-driven failure paths: net start MUST NEVER run.
-        let err_cases: [(&str, test_support::ServiceManager, fn(&EnableError) -> bool); 4] = [
+        type EnableErrCase = (
+            &'static str,
+            test_support::ServiceManager,
+            fn(&EnableError) -> bool,
+        );
+        let err_cases: [EnableErrCase; 4] = [
             (
                 "config_failed",
                 test_support::ServiceManager::empty().fail_config("vss", 5),
