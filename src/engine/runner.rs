@@ -221,7 +221,9 @@ pub struct IssueRepairOutcome {
     pub is_reboot_pending: bool,
     /// Final `is_selected` value applied to the issue.
     pub is_selected: bool,
-    /// Final `fix_error` value applied to the issue (including `RestorePointMissing` notes).
+    /// Final `fix_error` value of the engine's own copy of the issue. For
+    /// [`IssueRepairDisposition::SkippedVssMissing`] it is a note, not a failed
+    /// repair, and [`RepairRunOutcome::apply_to_issues`] leaves it out.
     pub fix_error: Option<String>,
     /// Final `nothing_to_remove` note applied to the issue.
     pub nothing_to_remove: Option<String>,
@@ -311,7 +313,9 @@ impl RepairRunOutcome {
 
     /// Apply the authoritative final per-issue repair state to `target`.
     ///
-    /// Dry-run outcomes leave `target` completely untouched.
+    /// Dry-run outcomes leave `target` completely untouched. A repair that was
+    /// never started for want of a restore point has not failed, so it keeps
+    /// the `fix_error` it had.
     pub fn apply_to_issues(&self, target: &mut [Issue]) {
         if self.dry_run {
             return;
@@ -321,7 +325,12 @@ impl RepairRunOutcome {
                 issue.is_fixed = outcome.is_fixed;
                 issue.is_reboot_pending = outcome.is_reboot_pending;
                 issue.is_selected = outcome.is_selected;
-                issue.fix_error = outcome.fix_error.clone();
+                if !matches!(
+                    outcome.disposition,
+                    IssueRepairDisposition::SkippedVssMissing { .. }
+                ) {
+                    issue.fix_error = outcome.fix_error.clone();
+                }
                 issue.nothing_to_remove = outcome.nothing_to_remove.clone();
             }
         }
@@ -3876,7 +3885,8 @@ mod tests {
         outcome.apply_to_issues(&mut mirror);
         assert_eq!(mirror, issues);
 
-        // 2. RestorePointMissing preserves `fix_error` on unstarted issues via `apply_to_issues`.
+        // 2. RestorePointMissing leaves unstarted issues as they were: a repair that never
+        //    ran has not failed.
         let vss_engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("fixed ok")))])
             .with_restore_points(RestorePointService::declined());
         let vss_original = vec![answered_issue()];
@@ -3907,8 +3917,7 @@ mod tests {
             IssueRepairDisposition::SkippedVssMissing { .. }
         ));
         vss_outcome.apply_to_issues(&mut vss_mirror);
-        assert_eq!(vss_mirror, vss_issues);
-        assert!(vss_mirror[0].fix_error.is_some());
+        assert_eq!(vss_mirror, vss_original);
 
         // 3. Dry-run outcome leaves target issues untouched when applied.
         let mut dry_issues = vss_original.clone();

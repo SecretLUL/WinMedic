@@ -708,8 +708,8 @@ fn dry_run_preserves_real_repair_counts_and_scan_diff_rules() {
 
 #[tokio::test]
 async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
-    // 1. Missing restore point halts repair (0-fixed leaves last_repair None), preserves
-    //    `fix_error` on unstarted issues, opens confirm gate, and confirming starts repair.
+    // 1. Missing restore point halts repair (0-fixed leaves last_repair None), never marks
+    //    unstarted issues as failed, opens confirm gate, and confirming starts repair.
     let (mut app, _tx, outcome_tx) = repairing_app(1);
     app.issues = vec![sample_issue(
         "sys_dism_corrupt",
@@ -735,7 +735,7 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
         ),
     );
     assert!(!app.repair.is_fixing && !app.issues[0].is_fixed && app.repair.vss_failed);
-    assert_eq!(app.issues[0].fix_error.as_deref(), Some(blocked_note));
+    assert_eq!(app.issues[0].fix_error, None);
     assert_eq!(app.repair.last_repair, None);
     assert!(matches!(
         app.pending_confirm(),
@@ -746,7 +746,7 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
     assert!(app.pending_confirm().is_none() && app.repair.is_fixing);
 
     // 2. Partial VSS prerequisite repair before RestorePointMissing updates derived health,
-    //    `last_repair`, and unstarted `fix_error` (Bug #36).
+    //    `last_repair`, and leaves the unstarted issue open but not failed (Bug #36).
     let (mut app, _tx, outcome_tx) = repairing_app(2);
     app.issues = vec![
         sample_issue("sys_vss_disabled", "system_integrity", Severity::Critical),
@@ -783,7 +783,7 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
     let expected_health = DiagnosticEngine::calculate_health_score(&app.issues);
     assert!(expected_health > initial_health && app.health_score() == expected_health);
     assert!(app.issues[0].is_fixed && app.issues[0].fix_error.is_none());
-    assert!(!app.issues[1].is_fixed && app.issues[1].fix_error.is_some());
+    assert!(!app.issues[1].is_fixed && app.issues[1].fix_error.is_none());
     assert_eq!(app.repair.last_repair, Some((1, 0)));
     assert!(!app.repair.is_fixing && app.repair.vss_failed);
 
@@ -1487,9 +1487,9 @@ async fn poll_repair_until_idle(app: &mut App) {
 }
 
 #[tokio::test]
-async fn gui_start_repairs_preserves_vss_fix_error_and_runs_cleanup_on_finish_and_cancel() {
-    // 1. RestorePointMissing preserves `fix_error` on App.issues (previously lost when
-    //    `issues_clone` was discarded) AND runs post-repair cleanup via engine seam.
+async fn gui_start_repairs_runs_cleanup_on_missing_restore_point_finish_and_cancel() {
+    // 1. RestorePointMissing leaves App.issues open but not failed AND runs post-repair
+    //    cleanup via engine seam.
     let cleanup_count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&cleanup_count);
     let mut app = App::new();
@@ -1516,13 +1516,12 @@ async fn gui_start_repairs_preserves_vss_fix_error_and_runs_cleanup_on_finish_an
     assert!(app.repair.is_fixing);
     poll_repair_until_idle(&mut app).await;
     assert!(!app.issues[0].is_fixed);
-    assert!(app.issues[0].fix_error.is_some());
+    assert!(app.issues[0].fix_error.is_none());
     assert_eq!(cleanup_count.load(Ordering::SeqCst), 1);
 
     // 2. Normal completion updates App.issues, updates derived health_score, and runs cleanup.
     app.config.create_vss_before_repair = false;
     app.dismiss_confirm();
-    app.issues[0].fix_error = None;
     assert_eq!(app.health_score(), 90);
     app.start_repairs();
     poll_repair_until_idle(&mut app).await;
