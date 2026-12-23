@@ -364,7 +364,7 @@ fn downgrade_pcie_issue_to_advice(
 }
 
 impl WheaLoggerModule {
-    /// 1. CPU / Cache Hierarchy / MCA Errors (Events 18, 19 & 20).
+    /// CPU / Cache Hierarchy / MCA Errors (Events 18, 19 & 20).
     fn build_cpu_cache_issue(
         &self,
         parsed_events: &[WheaEventRecord],
@@ -496,7 +496,7 @@ impl WheaLoggerModule {
         ))
     }
 
-    /// 2. Corrected PCIe Root Port / Bus Errors (Event 17, or other
+    /// Corrected PCIe Root Port / Bus Errors (Event 17, or other
     /// non-fatal/corrected events with PCIe Bus:Device:Function such as
     /// Event 41). Fatal PCIe errors (Event 16, Event 40, or any Level 1/2
     /// Critical/Error event) must NEVER be downgraded into corrected PCIe
@@ -616,7 +616,7 @@ impl WheaLoggerModule {
         Some(issue)
     }
 
-    /// 3. Memory Integrity Errors (Event 46 fatal/uncorrectable, Event 47 corrected).
+    /// Memory Integrity Errors (Event 46 fatal/uncorrectable, Event 47 corrected).
     fn build_memory_issue(
         &self,
         parsed_events: &[WheaEventRecord],
@@ -674,7 +674,7 @@ impl WheaLoggerModule {
         ))
     }
 
-    /// 4. Fatal hardware errors (Event 1 generic fatal, Event 16 fatal PCIe
+    /// Fatal hardware errors (Event 1 generic fatal, Event 16 fatal PCIe
     /// Root Port error, Event 40 fatal PCI/PCIe device error, plus any other
     /// unclassified Level 1/2 WHEA event — even when `Bus`/`Device`/`Function`
     /// is populated). The specific non-fatal/CPU/memory events (17 for

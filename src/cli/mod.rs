@@ -1016,7 +1016,7 @@ async fn run_scan_command(
         scan_diff: scan_diff.as_ref(),
         scan_cancelled,
     };
-    let report_missing = write_scan_outputs(&scan, &artifacts, &this_run, &env, &ctx);
+    let report_missing = write_scan_outputs(&scan, &artifacts, this_run, &env, &ctx);
 
     let code = compute_headless_exit_code(
         &issues,

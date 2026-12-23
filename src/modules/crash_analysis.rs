@@ -679,7 +679,7 @@ impl CrashAnalysisModule {
         )
     }
 
-    /// 1. GPU / TDR crashes.
+    /// GPU / TDR crashes.
     fn build_video_tdr_issue(&self, video_crashes: &[&CrashInstance]) -> Issue {
         let count = video_crashes.len();
         let stop_lines = format_stop_codes(video_crashes);
@@ -709,7 +709,7 @@ impl CrashAnalysisModule {
         .with_advice_only()
     }
 
-    /// 2. Memory-class stop codes.
+    /// Memory-class stop codes.
     async fn build_memory_bugcheck_issue(&self, memory_crashes: &[&CrashInstance]) -> Issue {
         let count = memory_crashes.len();
         let stop_lines = format_stop_codes(memory_crashes);
@@ -743,7 +743,7 @@ impl CrashAnalysisModule {
         )
     }
 
-    /// 3. Every other stop code.
+    /// Every other stop code.
     fn build_bugcheck_history_issue(&self, generic_crashes: &[&CrashInstance]) -> Issue {
         let count = generic_crashes.len();
         let severity = if count >= 3 {
@@ -801,7 +801,7 @@ impl CrashAnalysisModule {
         .with_advice_only()
     }
 
-    /// 4. Kernel-Power 41 events that say there was no bugcheck. A bugcheck
+    /// Kernel-Power 41 events that say there was no bugcheck. A bugcheck
     /// puts its stop code into the event, 0 means none. Subtracting the dumps
     /// instead let a blue screen days ago, outside the event window, "explain"
     /// a power loss today.
