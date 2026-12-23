@@ -989,8 +989,34 @@ fn delete_value_win32(path: &str, target: ValueTarget<'_>, view: RegView) -> Res
         .map_err(|e| format!("{path}\\{name} could not be deleted: {e}"))
 }
 
+/// Delete `parent\leaf` and every key below it, deepest first.
+///
+/// `RegDeleteKeyExW` needs no more than DELETE on each key, as `reg delete`
+/// does. `RegDeleteTreeW` (`RegKey::delete_subkey_all`) also empties the key
+/// first, which fails on a key that denies KEY_SET_VALUE, such as an
+/// Explorer `UserChoice`.
+fn delete_key_tree(parent: &winreg::RegKey, leaf: &str, view_flags: u32) -> std::io::Result<()> {
+    use winreg::enums::{KEY_READ, REG_OPTION_OPEN_LINK};
+
+    // The link itself, not the key it leads to, whose subkeys must stay.
+    match parent.open_subkey_with_options_flags(leaf, REG_OPTION_OPEN_LINK, KEY_READ | view_flags) {
+        Ok(key) => {
+            for name in key.enum_keys().collect::<std::io::Result<Vec<_>>>()? {
+                match delete_key_tree(&key, &name, view_flags) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+        // Not readable is not undeletable; with keys below it, Windows refuses.
+        Err(_) => {}
+    }
+    parent.delete_subkey_with_flags(leaf, view_flags)
+}
+
 fn delete_key_win32(path: &str, view: RegView) -> Result<bool, String> {
-    use winreg::enums::{DELETE, KEY_READ, KEY_WRITE};
+    use winreg::enums::KEY_READ;
 
     let (root, subkey) = parse_hive_and_subkey(path)?;
     if subkey.is_empty() {
@@ -1002,16 +1028,16 @@ fn delete_key_win32(path: &str, view: RegView) -> Result<bool, String> {
         None => (None, subkey),
     };
     let parent = match parent_subkey {
-        Some(p) => match winreg::RegKey::predef(root)
-            .open_subkey_with_flags(p, KEY_READ | KEY_WRITE | DELETE | view_flags)
-        {
-            Ok(k) => k,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("{path} parent could not be opened: {e}")),
-        },
+        Some(p) => {
+            match winreg::RegKey::predef(root).open_subkey_with_flags(p, KEY_READ | view_flags) {
+                Ok(k) => k,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(format!("{path} parent could not be opened: {e}")),
+            }
+        }
         None => winreg::RegKey::predef(root),
     };
-    match parent.delete_subkey_all(leaf) {
+    match delete_key_tree(&parent, leaf, view_flags) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!("{path} could not be deleted: {e}")),
@@ -2688,6 +2714,26 @@ mod tests {
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::decode_output;
     use crate::utils::test_tmp::TempDir;
+
+    #[test]
+    fn a_key_is_deleted_with_every_key_below_it_and_nothing_beside_it() {
+        let dir = TempDir::new("registry_delete_tree");
+        let root = winreg::RegKey::load_app_key(dir.join("run.dat"), false).unwrap();
+        let (key, _) = root.create_subkey("UserChoice").unwrap();
+        key.set_value("ProgId", &"broken").unwrap();
+        key.create_subkey(r"Below\Deeper").unwrap();
+        key.create_subkey("Second").unwrap();
+        root.create_subkey("Beside").unwrap();
+        drop(key);
+
+        delete_key_tree(&root, "UserChoice", 0).unwrap();
+        assert!(root.open_subkey("UserChoice").is_err());
+        assert!(root.open_subkey("Beside").is_ok());
+        assert_eq!(
+            delete_key_tree(&root, "UserChoice", 0).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 
     /// An application hive refuses permissions of its own, so a value that
     /// cannot be read stands in for a subkey that denies reading.
