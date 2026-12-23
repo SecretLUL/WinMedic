@@ -22,8 +22,7 @@ pub const MAX_SCAN_STATE_BYTES: u64 = 16 * 1024 * 1024;
 /// and a repair run failed on it.
 const FORMAT: u32 = 1;
 
-/// Structured failure returned by [`ScanState::load_checked`] and
-/// [`ScanState::load_from_checked`].
+/// Structured failure returned by [`ScanState::load_from_checked`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanStateLoadError {
     /// No saved scan state exists at `path`.
@@ -186,12 +185,6 @@ impl ScanState {
 
     pub fn load_from(path: &Path) -> Option<Self> {
         Self::load_from_checked(path).ok()
-    }
-
-    /// Load the default `last_scan.json` in a single bounded, no-follow read
-    /// with typed error reporting.
-    pub fn load_checked() -> Result<Self, ScanStateLoadError> {
-        Self::load_from_checked(&Self::file_path())
     }
 
     /// Load a saved scan state from `path` in a single bounded, no-follow read

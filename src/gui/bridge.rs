@@ -376,22 +376,19 @@ pub(crate) fn app_contains_cjk(app: &App) -> bool {
 /// Resolve the effective UI and monospace font families for the current app state.
 pub(crate) fn effective_ui_fonts(app: &App) -> (&'static str, &'static str) {
     let base = motion::preferred_ui_font();
-    let has_cjk = app_contains_cjk(app);
-    let ui_font = if base == "Segoe UI" && has_cjk {
-        "Microsoft YaHei UI"
-    } else {
-        base
-    };
-    let mono_font = if has_cjk || base != "Segoe UI" {
-        if base == "Microsoft JhengHei UI" {
+    if base != "Segoe UI" {
+        let mono = if base == "Microsoft JhengHei UI" {
             "Microsoft JhengHei UI"
         } else {
             "Microsoft YaHei UI"
-        }
+        };
+        return (base, mono);
+    }
+    if app_contains_cjk(app) {
+        ("Microsoft YaHei UI", "Microsoft YaHei UI")
     } else {
-        "Consolas"
-    };
-    (ui_font, mono_font)
+        ("Segoe UI", "Consolas")
+    }
 }
 
 /// Derive a truthful status-bar string that reflects active scan/repair/update
@@ -591,170 +588,187 @@ pub fn sync_to_window(
     }
 }
 
+macro_rules! on {
+    ($w:expr, $r:expr, $m:ident, |$rt:ident, $win:ident| $body:block) => {{
+        let weak = $w.as_weak();
+        let rt = Rc::clone($r);
+        $w.$m(move || {
+            let mut $rt = rt.borrow_mut();
+            if let Some($win) = weak.upgrade() {
+                $body
+                $rt.sync_all(&$win);
+            }
+        });
+    }};
+    ($w:expr, $r:expr, $m:ident, |$rt:ident, $win:ident, $($arg:ident),+| $body:block) => {{
+        let weak = $w.as_weak();
+        let rt = Rc::clone($r);
+        $w.$m(move |$($arg),+| {
+            let mut $rt = rt.borrow_mut();
+            if let Some($win) = weak.upgrade() {
+                $body
+                $rt.sync_all(&$win);
+            }
+        });
+    }};
+}
+
+// Background/non-modal callbacks are ignored while any modal dialog is open
+// as defense-in-depth alongside Slint's `!Theme.modal-open` FocusScope gate.
+macro_rules! on_bg {
+    ($w:expr, $r:expr, $m:ident, |$rt:ident, $win:ident| $body:block) => {{
+        on!($w, $r, $m, |$rt, $win| {
+            if $rt.app.dialog_open() {
+                return;
+            }
+            $body
+        });
+    }};
+    ($w:expr, $r:expr, $m:ident, |$rt:ident, $win:ident, $($arg:ident),+| $body:block) => {{
+        on!($w, $r, $m, |$rt, $win, $($arg),+| {
+            if $rt.app.dialog_open() {
+                return;
+            }
+            $body
+        });
+    }};
+}
+
 /// Wire every Slint callback on [`MainWindow`] to [`WinMedicRuntime`].
 pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>) {
-    macro_rules! on {
-        ($method:ident, |$rt:ident, $win:ident| $body:block) => {{
-            let weak = window.as_weak();
-            let rt = Rc::clone(&runtime);
-            window.$method(move || {
-                let mut $rt = rt.borrow_mut();
-                if let Some($win) = weak.upgrade() {
-                    $body
-                    $rt.sync_all(&$win);
-                }
-            });
-        }};
-        ($method:ident, |$rt:ident, $win:ident, $($arg:ident),+| $body:block) => {{
-            let weak = window.as_weak();
-            let rt = Rc::clone(&runtime);
-            window.$method(move |$($arg),+| {
-                let mut $rt = rt.borrow_mut();
-                if let Some($win) = weak.upgrade() {
-                    $body
-                    $rt.sync_all(&$win);
-                }
-            });
-        }};
-    }
+    bind_keyboard_callbacks(window, &runtime);
+    bind_navigation_and_shell_callbacks(window, &runtime);
+    bind_scan_and_findings_callbacks(window, &runtime);
+    bind_settings_callbacks(window, &runtime);
+    bind_modal_callbacks(window, &runtime);
+}
 
-    // Background/non-modal callbacks are ignored while any modal dialog is open
-    // as defense-in-depth alongside Slint's `!Theme.modal-open` FocusScope gate.
-    macro_rules! on_bg {
-        ($method:ident, |$rt:ident, $win:ident| $body:block) => {{
-            on!($method, |$rt, $win| {
-                if $rt.app.dialog_open() {
-                    return;
-                }
-                $body
-            });
-        }};
-        ($method:ident, |$rt:ident, $win:ident, $($arg:ident),+| $body:block) => {{
-            on!($method, |$rt, $win, $($arg),+| {
-                if $rt.app.dialog_open() {
-                    return;
-                }
-                $body
-            });
-        }};
-    }
+fn bind_keyboard_callbacks(window: &MainWindow, runtime: &Rc<RefCell<WinMedicRuntime>>) {
+    let weak = window.as_weak();
+    let rt = Rc::clone(runtime);
+    window.on_key_pressed(move |event| {
+        let Some(win) = weak.upgrade() else {
+            return slint::private_unstable_api::re_exports::EventResult::Reject;
+        };
+        let mut rt = rt.borrow_mut();
+        let typing = win.get_text_input_focused();
+        let dialog_open = rt.app.dialog_open();
+        let Some(key) = keys::translate_with_modifiers(
+            event.text.as_str(),
+            event.modifiers.control,
+            event.modifiers.alt,
+            event.modifiers.meta,
+            event.modifiers.shift,
+            event.repeat,
+            typing,
+            dialog_open,
+        ) else {
+            return slint::private_unstable_api::re_exports::EventResult::Reject;
+        };
+        // `[L]` / `[l]` toggles the collapsible Advanced log panel on Home
+        // without ever switching tabs.
+        if matches!(key, Key::Char('l' | 'L'))
+            && !typing
+            && !dialog_open
+            && rt.app.config.advanced_mode
+            && rt.app.active_tab == TAB_HOME
+        {
+            rt.ui.log_open = !rt.ui.log_open;
+        } else {
+            handle_key(&mut rt.app, key);
+        }
+        rt.sync_all(&win);
+        slint::private_unstable_api::re_exports::EventResult::Accept
+    });
+}
 
-    // Keyboard shortcut dispatch
-    {
-        let weak = window.as_weak();
-        let rt = Rc::clone(&runtime);
-        window.on_key_pressed(move |event| {
-            let Some(win) = weak.upgrade() else {
-                return slint::private_unstable_api::re_exports::EventResult::Reject;
-            };
-            let mut rt = rt.borrow_mut();
-            let typing = win.get_text_input_focused();
-            let dialog_open = rt.app.dialog_open();
-            let Some(key) = keys::translate_with_modifiers(
-                event.text.as_str(),
-                event.modifiers.control,
-                event.modifiers.alt,
-                event.modifiers.meta,
-                event.modifiers.shift,
-                event.repeat,
-                typing,
-                dialog_open,
-            ) else {
-                return slint::private_unstable_api::re_exports::EventResult::Reject;
-            };
-            // `[L]` / `[l]` toggles the collapsible Advanced log panel on Home
-            // without ever switching tabs.
-            if matches!(key, Key::Char('l' | 'L'))
-                && !typing
-                && !dialog_open
-                && rt.app.config.advanced_mode
-                && rt.app.active_tab == TAB_HOME
-            {
-                rt.ui.log_open = !rt.ui.log_open;
-            } else {
-                handle_key(&mut rt.app, key);
-            }
-            rt.sync_all(&win);
-            slint::private_unstable_api::re_exports::EventResult::Accept
-        });
-    }
-
-    // Navigation & Shell
-    on_bg!(on_select_tab, |rt, _win, tab| {
+fn bind_navigation_and_shell_callbacks(
+    window: &MainWindow,
+    runtime: &Rc<RefCell<WinMedicRuntime>>,
+) {
+    on_bg!(window, runtime, on_select_tab, |rt, _win, tab| {
         if let Ok(index) = usize::try_from(tab) {
             rt.app.goto_tab(index);
         }
     });
-    on_bg!(on_toggle_advanced_mode, |rt, _win| {
+    on_bg!(window, runtime, on_toggle_advanced_mode, |rt, _win| {
         rt.app.toggle_advanced_mode();
     });
-    on_bg!(on_export_report, |rt, _win| {
+    on_bg!(window, runtime, on_export_report, |rt, _win| {
         rt.app.export_report_with_notice();
     });
-    on_bg!(on_open_report_folder, |rt, _win| {
+    on_bg!(window, runtime, on_open_report_folder, |rt, _win| {
         views::settings::open_report_folder(&mut rt.app);
     });
-    on_bg!(on_copy_for_ai, |rt, _win| {
+    on_bg!(window, runtime, on_copy_for_ai, |rt, _win| {
         let _ = rt.app.copy_for_ai();
     });
-    on_bg!(on_open_help, |rt, _win| {
+    on_bg!(window, runtime, on_open_help, |rt, _win| {
         rt.app.open_help();
     });
-    on_bg!(on_restart_now, |rt, _win| {
+    on_bg!(window, runtime, on_restart_now, |rt, _win| {
         rt.app.show_reboot_notice();
     });
-    on_bg!(on_toggle_not_checked_details, |rt, _win| {
-        rt.ui.not_checked_expanded = !rt.ui.not_checked_expanded;
-    });
-    on_bg!(on_update_now, |rt, _win| {
+    on_bg!(
+        window,
+        runtime,
+        on_toggle_not_checked_details,
+        |rt, _win| {
+            rt.ui.not_checked_expanded = !rt.ui.not_checked_expanded;
+        }
+    );
+    on_bg!(window, runtime, on_update_now, |rt, _win| {
         rt.app.show_update_notice();
     });
-    on_bg!(on_open_crash_report, |rt, _win| {
+    on_bg!(window, runtime, on_open_crash_report, |rt, _win| {
         rt.app.open_crash_report();
     });
-    on_bg!(on_dismiss_crash_offer, |rt, _win| {
+    on_bg!(window, runtime, on_dismiss_crash_offer, |rt, _win| {
         rt.app.dismiss_crash_offer();
     });
-    on_bg!(on_minimize_restart_toast, |rt, _win| {
+    on_bg!(window, runtime, on_minimize_restart_toast, |rt, _win| {
         rt.ui.restart_minimized = true;
     });
-    on_bg!(on_minimize_not_checked_toast, |rt, _win| {
-        rt.ui.not_checked_minimized = true;
-    });
-    on_bg!(on_minimize_crash_toast, |rt, _win| {
+    on_bg!(
+        window,
+        runtime,
+        on_minimize_not_checked_toast,
+        |rt, _win| {
+            rt.ui.not_checked_minimized = true;
+        }
+    );
+    on_bg!(window, runtime, on_minimize_crash_toast, |rt, _win| {
         rt.ui.crash_minimized = true;
     });
-    on_bg!(on_toggle_notifications, |rt, _win| {
-        let page_asks = rt.app.active_tab != TAB_SETTINGS && views::easy::asks_for_restart(&rt.app);
-        let has_restart = rt.app.restart_pending() && !page_asks;
-        let has_not_checked = !rt.app.scan.is_scanning && !rt.app.scan.not_checked.is_empty();
-        let has_crash = rt.app.overlays.crash_offer.is_some();
-
-        let any_open = (has_restart && !rt.ui.restart_minimized)
-            || (has_not_checked && !rt.ui.not_checked_minimized)
-            || (has_crash && !rt.ui.crash_minimized);
-        rt.ui.restart_minimized = has_restart && any_open;
-        rt.ui.not_checked_minimized = has_not_checked && any_open;
-        rt.ui.crash_minimized = has_crash && any_open;
+    on_bg!(window, runtime, on_toggle_notifications, |rt, _win| {
+        let toasts = active_toasts(&rt.app);
+        let any_open = (toasts.restart && !rt.ui.restart_minimized)
+            || (toasts.not_checked && !rt.ui.not_checked_minimized)
+            || (toasts.crash && !rt.ui.crash_minimized);
+        rt.ui.restart_minimized = toasts.restart && any_open;
+        rt.ui.not_checked_minimized = toasts.not_checked && any_open;
+        rt.ui.crash_minimized = toasts.crash && any_open;
     });
+}
 
+fn bind_scan_and_findings_callbacks(window: &MainWindow, runtime: &Rc<RefCell<WinMedicRuntime>>) {
     // Scan / Repair / Log
-    on_bg!(on_start_scan, |rt, _win| {
+    on_bg!(window, runtime, on_start_scan, |rt, _win| {
         rt.app.start_scan();
     });
-    on_bg!(on_start_repairs, |rt, _win| {
+    on_bg!(window, runtime, on_start_repairs, |rt, _win| {
         rt.app.start_repairs();
     });
-    on_bg!(on_cancel_operation, |rt, _win| {
+    on_bg!(window, runtime, on_cancel_operation, |rt, _win| {
         rt.app.cancel_current_operation();
     });
-    on_bg!(on_toggle_dry_run, |rt, _win| {
+    on_bg!(window, runtime, on_toggle_dry_run, |rt, _win| {
         rt.app.toggle_dry_run();
     });
-    on_bg!(on_toggle_log_open, |rt, _win| {
+    on_bg!(window, runtime, on_toggle_log_open, |rt, _win| {
         rt.ui.log_open = !rt.ui.log_open;
     });
-    on_bg!(on_select_log_kind, |rt, _win, kind| {
+    on_bg!(window, runtime, on_select_log_kind, |rt, _win, kind| {
         rt.ui.log_kind = Some(if kind == 1 {
             LogKind::Repair
         } else {
@@ -763,69 +777,86 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
     });
 
     // Findings
-    on_bg!(on_search_changed, |rt, _win, query| {
+    on_bg!(window, runtime, on_search_changed, |rt, _win, query| {
         rt.app.set_search_query(query.as_str());
     });
-    on_bg!(on_toggle_severity_filter, |rt, _win, sev| {
-        let severity = match sev {
-            2 => Severity::Critical,
-            1 => Severity::Warning,
-            _ => Severity::Info,
-        };
-        rt.app.toggle_severity_filter(severity);
-    });
-    on_bg!(on_select_module_filter, |rt, _win, idx| {
+    on_bg!(
+        window,
+        runtime,
+        on_toggle_severity_filter,
+        |rt, _win, sev| {
+            let severity = match sev {
+                2 => Severity::Critical,
+                1 => Severity::Warning,
+                _ => Severity::Info,
+            };
+            rt.app.toggle_severity_filter(severity);
+        }
+    );
+    on_bg!(window, runtime, on_select_module_filter, |rt, _win, idx| {
         if !rt.ui.sync_pending
             && let Ok(i) = usize::try_from(idx)
         {
             rt.app.select_module_filter_index(i);
         }
     });
-    on_bg!(on_clear_filters, |rt, _win| {
+    on_bg!(window, runtime, on_clear_filters, |rt, _win| {
         rt.app.clear_filters();
     });
-    on_bg!(on_select_all, |rt, _win| {
+    on_bg!(window, runtime, on_select_all, |rt, _win| {
         rt.app.select_all_issues();
     });
-    on_bg!(on_select_none, |rt, _win| {
+    on_bg!(window, runtime, on_select_none, |rt, _win| {
         rt.app.deselect_all_issues();
     });
-    on_bg!(on_select_row, |rt, _win, pos| {
+    on_bg!(window, runtime, on_select_row, |rt, _win, pos| {
         if !rt.ui.sync_pending
             && let Ok(position) = usize::try_from(pos)
         {
             rt.app.select_filtered_row(position);
         }
     });
-    on_bg!(on_toggle_issue, |rt, _win, pos, issue_index| {
-        if !rt.ui.sync_pending
-            && let (Ok(position), Ok(idx)) = (usize::try_from(pos), usize::try_from(issue_index))
-        {
-            rt.app.toggle_issue(position, idx);
+    on_bg!(
+        window,
+        runtime,
+        on_toggle_issue,
+        |rt, _win, pos, issue_index| {
+            if !rt.ui.sync_pending
+                && let (Ok(position), Ok(idx)) =
+                    (usize::try_from(pos), usize::try_from(issue_index))
+            {
+                rt.app.toggle_issue(position, idx);
+            }
         }
-    });
-    on_bg!(on_archive_issue, |rt, _win, issue_index| {
-        if !rt.ui.sync_pending
-            && let Ok(idx) = usize::try_from(issue_index)
-        {
-            rt.app.archive_issue(idx);
+    );
+    on_bg!(
+        window,
+        runtime,
+        on_archive_issue,
+        |rt, _win, issue_index| {
+            if !rt.ui.sync_pending
+                && let Ok(idx) = usize::try_from(issue_index)
+            {
+                rt.app.archive_issue(idx);
+            }
         }
-    });
+    );
+}
 
-    // Settings
-    on_bg!(on_select_settings_page, |rt, _win, idx| {
+fn bind_settings_callbacks(window: &MainWindow, runtime: &Rc<RefCell<WinMedicRuntime>>) {
+    on_bg!(window, runtime, on_select_settings_page, |rt, _win, idx| {
         if let Some(page) = views::settings::page_from_index(idx) {
             rt.app.open_settings_page(page);
         }
     });
-    on_bg!(on_set_theme, |rt, _win, idx| {
+    on_bg!(window, runtime, on_set_theme, |rt, _win, idx| {
         if let Ok(i) = usize::try_from(idx)
             && let Some(pref) = ThemePreference::from_index(i)
         {
             rt.app.set_theme_preference(pref);
         }
     });
-    on_bg!(on_toggle_setting, |rt, _win, id_index| {
+    on_bg!(window, runtime, on_toggle_setting, |rt, _win, id_index| {
         if let Ok(idx) = usize::try_from(id_index)
             && let Some(id) = SettingId::from_index(idx)
         {
@@ -834,7 +865,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             rt.app.toggle_current_setting();
         }
     });
-    on_bg!(on_edit_setting, |rt, _win, id_index| {
+    on_bg!(window, runtime, on_edit_setting, |rt, _win, id_index| {
         if let Ok(idx) = usize::try_from(id_index)
             && let Some(id) = SettingId::from_index(idx)
         {
@@ -843,10 +874,10 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             rt.app.open_setting_input();
         }
     });
-    on_bg!(on_check_for_updates, |rt, _win| {
+    on_bg!(window, runtime, on_check_for_updates, |rt, _win| {
         rt.app.check_for_updates_now();
     });
-    on!(on_open_usage_preview, |rt, _win| {
+    on!(window, runtime, on_open_usage_preview, |rt, _win| {
         if !matches!(
             rt.app.active_modal_kind(),
             None | Some(ActiveModalKind::UsageConsent)
@@ -855,7 +886,7 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
         }
         rt.app.open_usage_preview();
     });
-    on_bg!(on_select_backup, |rt, _win, pos| {
+    on_bg!(window, runtime, on_select_backup, |rt, _win, pos| {
         if !rt.ui.sync_pending
             && let Ok(position) = usize::try_from(pos)
         {
@@ -863,43 +894,44 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             rt.app.safety.selected_backup_index = position;
         }
     });
-    on_bg!(on_restore_backup, |rt, _win| {
+    on_bg!(window, runtime, on_restore_backup, |rt, _win| {
         if !rt.ui.sync_pending {
             rt.app.request_rollback();
         }
     });
-    on_bg!(on_refresh_restore_points, |rt, _win| {
+    on_bg!(window, runtime, on_refresh_restore_points, |rt, _win| {
         rt.app.refresh_restore_points();
     });
-    on_bg!(on_show_archived_again, |rt, _win, id| {
+    on_bg!(window, runtime, on_show_archived_again, |rt, _win, id| {
         rt.app.show_archived_again(id.as_str());
     });
-    on_bg!(on_request_remove, |rt, _win| {
+    on_bg!(window, runtime, on_request_remove, |rt, _win| {
         rt.app.request_remove();
     });
-    on_bg!(on_open_log_folder, |rt, _win| {
+    on_bg!(window, runtime, on_open_log_folder, |rt, _win| {
         views::settings::open_log_folder(&mut rt.app);
     });
+}
 
-    // Modals
-    on!(on_confirm_accept, |rt, _win| {
+fn bind_modal_callbacks(window: &MainWindow, runtime: &Rc<RefCell<WinMedicRuntime>>) {
+    on!(window, runtime, on_confirm_accept, |rt, _win| {
         rt.app.confirm_pending_action();
     });
-    on!(on_confirm_dismiss, |rt, _win| {
+    on!(window, runtime, on_confirm_dismiss, |rt, _win| {
         rt.app.dismiss_confirm();
     });
-    on!(on_crash_send, |rt, _win| {
+    on!(window, runtime, on_crash_send, |rt, _win| {
         if let Some(text) = rt.app.send_crash_report() {
             let _ = rt.app.host.copy_to_clipboard(&text);
         }
     });
-    on!(on_crash_save, |rt, _win| {
+    on!(window, runtime, on_crash_save, |rt, _win| {
         rt.app.save_crash_report();
     });
-    on!(on_crash_close, |rt, _win| {
+    on!(window, runtime, on_crash_close, |rt, _win| {
         rt.app.close_crash_report();
     });
-    on!(on_crash_copy, |rt, _win| {
+    on!(window, runtime, on_crash_copy, |rt, _win| {
         if let Some(preview) = rt.app.crash_report().map(|r| r.preview()) {
             modals::copy_to_clipboard_for_app(
                 &mut rt.app,
@@ -908,10 +940,10 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             );
         }
     });
-    on!(on_usage_preview_close, |rt, _win| {
+    on!(window, runtime, on_usage_preview_close, |rt, _win| {
         rt.app.close_usage_preview();
     });
-    on!(on_usage_preview_copy, |rt, _win| {
+    on!(window, runtime, on_usage_preview_copy, |rt, _win| {
         if let Some(text) = rt.app.usage_preview().map(str::to_owned) {
             modals::copy_to_clipboard_for_app(
                 &mut rt.app,
@@ -920,25 +952,40 @@ pub fn bind_callbacks(window: &MainWindow, runtime: Rc<RefCell<WinMedicRuntime>>
             );
         }
     });
-    on!(on_first_start_updates_toggled, |rt, _win, checked| {
-        rt.app.set_first_start_updates_checked(checked);
-    });
-    on!(on_usage_consent_toggled, |rt, _win, checked| {
-        rt.app.set_usage_consent_checked(checked);
-    });
-    on!(on_usage_consent_continue, |rt, _win| {
+    on!(
+        window,
+        runtime,
+        on_first_start_updates_toggled,
+        |rt, _win, checked| {
+            rt.app.set_first_start_updates_checked(checked);
+        }
+    );
+    on!(
+        window,
+        runtime,
+        on_usage_consent_toggled,
+        |rt, _win, checked| {
+            rt.app.set_usage_consent_checked(checked);
+        }
+    );
+    on!(window, runtime, on_usage_consent_continue, |rt, _win| {
         rt.app.confirm_usage_question();
     });
-    on!(on_setting_input_changed, |rt, _win, value| {
-        rt.app.set_setting_input_buffer(value.as_str());
-    });
-    on!(on_setting_input_submit, |rt, _win| {
+    on!(
+        window,
+        runtime,
+        on_setting_input_changed,
+        |rt, _win, value| {
+            rt.app.set_setting_input_buffer(value.as_str());
+        }
+    );
+    on!(window, runtime, on_setting_input_submit, |rt, _win| {
         rt.app.submit_setting_input();
     });
-    on!(on_setting_input_cancel, |rt, _win| {
+    on!(window, runtime, on_setting_input_cancel, |rt, _win| {
         rt.app.cancel_setting_input();
     });
-    on!(on_help_close, |rt, _win| {
+    on!(window, runtime, on_help_close, |rt, _win| {
         rt.app.close_help();
     });
 }
@@ -996,9 +1043,26 @@ fn update_line(app: &App, update: &UpdateInfo) -> String {
     }
 }
 
-fn build_banners(app: &App, ui: &UiState) -> BannerState {
+/// Which top-level notification toasts are currently eligible to display.
+#[derive(Clone, Copy)]
+struct ActiveToasts {
+    crash: bool,
+    restart: bool,
+    not_checked: bool,
+}
+
+fn active_toasts(app: &App) -> ActiveToasts {
     let page_asks = app.active_tab != TAB_SETTINGS && views::easy::asks_for_restart(app);
-    let show_restart = app.restart_pending() && !page_asks;
+    ActiveToasts {
+        crash: app.overlays.crash_offer.is_some(),
+        restart: app.restart_pending() && !page_asks,
+        not_checked: !app.scan.is_scanning && !app.scan.not_checked.is_empty(),
+    }
+}
+
+fn build_banners(app: &App, ui: &UiState) -> BannerState {
+    let toasts = active_toasts(app);
+    let show_restart = toasts.restart;
     let repairs = app.repairs_waiting_for_restart();
     let restart_text = if repairs > 0 {
         format!(
@@ -1009,7 +1073,7 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
         "Windows is waiting for a restart to finish its updates.".to_string()
     };
 
-    let show_not_checked = !app.scan.is_scanning && !app.scan.not_checked.is_empty();
+    let show_not_checked = toasts.not_checked;
     let (not_checked_summary, not_checked_single, not_checked_groups) = if show_not_checked {
         if let [only] = app.scan.not_checked.as_slice() {
             (only.note.clone(), true, Vec::new())
@@ -1062,7 +1126,7 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
             None => (false, "", String::new(), String::new()),
         };
     let update_fraction_opt = app.update_download_fraction();
-    let show_crash = app.overlays.crash_offer.is_some();
+    let show_crash = toasts.crash;
 
     // One toast at a time covers little of the page. The others wait behind
     // the bell, and closing one brings up the next.

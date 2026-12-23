@@ -10,10 +10,9 @@
 //! In Slint's winit backend, the native Win32 HWND is only guaranteed to exist
 //! **after `window.show()`** and the event loop begins. [`Taskbar`] therefore
 //! starts inert via [`Taskbar::inert`] and attaches once the HWND is available
-//! via [`Taskbar::attach`] or [`Taskbar::attach_hwnd`].
+//! via [`Taskbar::attach_hwnd`].
 
 use crate::app::App;
-use raw_window_handle::HasWindowHandle;
 
 /// What the taskbar button shows (`TBPFLAG` + percentage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +34,10 @@ impl Progress {
     /// Convert a fractional progress (`0.0..=1.0`) into [`Self::Indeterminate`]
     /// at `0%` or [`Self::Normal`] for `1..=100%`.
     pub fn from_fraction(fraction: f32) -> Self {
-        let percent = Self::fraction_to_percent(fraction);
+        Self::normal_or_indeterminate(Self::fraction_to_percent(fraction))
+    }
+
+    const fn normal_or_indeterminate(percent: u8) -> Self {
         if percent == 0 {
             Self::Indeterminate
         } else {
@@ -58,11 +60,7 @@ impl Progress {
             if app.pending_confirm().is_some() {
                 return Self::Paused(percent.max(1));
             }
-            return if percent == 0 {
-                Self::Indeterminate
-            } else {
-                Self::Normal(percent)
-            };
+            return Self::normal_or_indeterminate(percent);
         }
 
         if app.repair.is_fixing {
@@ -73,11 +71,7 @@ impl Progress {
             if app.repair.failed_count > 0 {
                 return Self::Error(percent.max(1));
             }
-            return if percent == 0 {
-                Self::Indeterminate
-            } else {
-                Self::Normal(percent)
-            };
+            return Self::normal_or_indeterminate(percent);
         }
 
         if app.safety.is_restoring {
@@ -113,31 +107,6 @@ impl Taskbar {
         Self {
             button: None,
             shown: Progress::None,
-        }
-    }
-
-    /// The button of `window`. Without one to talk to — a window handle that
-    /// is not Win32, a window not yet shown, or a shell with no taskbar — it
-    /// stays inert.
-    pub fn of(window: &impl HasWindowHandle) -> Self {
-        let mut taskbar = Self::inert();
-        taskbar.attach(window);
-        taskbar
-    }
-
-    /// Attach `ITaskbarList3` to `window` once its Win32 HWND exists (after
-    /// `window.show()`). Returns `true` when attached (including if already
-    /// attached).
-    pub fn attach(&mut self, window: &impl HasWindowHandle) -> bool {
-        if self.button.is_some() {
-            return true;
-        }
-        match window.window_handle().map(|handle| handle.as_raw()) {
-            #[cfg(windows)]
-            Ok(raw_window_handle::RawWindowHandle::Win32(handle)) => {
-                self.attach_hwnd(handle.hwnd.get())
-            }
-            _ => false,
         }
     }
 
