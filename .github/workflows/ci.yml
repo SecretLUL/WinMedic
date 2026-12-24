@@ -322,6 +322,9 @@ jobs:
               const uint TOKEN_ADJUST_DEFAULT = 0x0080;
               const uint DISABLE_MAX_PRIVILEGE = 0x1;
               const uint SE_GROUP_INTEGRITY = 0x00000020;
+              const int TokenUser = 1;
+              const int TokenOwner = 4;
+              const int TokenDefaultDacl = 6;
               const int TokenIntegrityLevel = 25;
               const int SecurityImpersonation = 2;
               const uint HANDLE_FLAG_INHERIT = 0x00000001;
@@ -329,6 +332,23 @@ jobs:
               const uint CREATE_NO_WINDOW = 0x08000000;
               const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
               const uint WAIT_TIMEOUT = 0x00000102;
+              const int SE_WINDOW_OBJECT = 7;
+              const uint DACL_SECURITY_INFORMATION = 0x00000004;
+              const uint LABEL_SECURITY_INFORMATION = 0x00000010;
+              const uint READ_CONTROL = 0x00020000;
+              const uint WRITE_DAC = 0x00040000;
+              const uint WRITE_OWNER = 0x00080000;
+              const uint GENERIC_ALL = 0x10000000;
+              const uint WINSTA_ACCESS = 0x0012037F;
+              const uint DESKTOP_ACCESS = 0x001201FF;
+              const int GRANT_ACCESS = 1;
+              const uint NO_INHERITANCE = 0;
+              const int TRUSTEE_IS_SID = 0;
+              const int TRUSTEE_IS_USER = 1;
+              const int UOI_NAME = 2;
+              const uint SDDL_REVISION_1 = 1;
+              const uint SECURITY_MANDATORY_MEDIUM_RID = 0x00002000;
+              const byte SYSTEM_MANDATORY_LABEL_ACE_TYPE = 0x11;
 
               [StructLayout(LayoutKind.Sequential)]
               struct SID_AND_ATTRIBUTES {
@@ -337,8 +357,51 @@ jobs:
               }
 
               [StructLayout(LayoutKind.Sequential)]
+              struct TOKEN_OWNER {
+                  public IntPtr Owner;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              struct TOKEN_DEFAULT_DACL {
+                  public IntPtr DefaultDacl;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
               struct TOKEN_MANDATORY_LABEL {
                   public SID_AND_ATTRIBUTES Label;
+              }
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              struct TRUSTEE {
+                  public IntPtr pMultipleTrustee;
+                  public int MultipleTrusteeOperation;
+                  public int TrusteeForm;
+                  public int TrusteeType;
+                  public IntPtr ptstrName;
+              }
+
+              [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+              struct EXPLICIT_ACCESS {
+                  public uint grfAccessPermissions;
+                  public int grfAccessMode;
+                  public uint grfInheritance;
+                  public TRUSTEE Trustee;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              struct ACL_HEADER {
+                  public byte AclRevision;
+                  public byte Sbz1;
+                  public ushort AclSize;
+                  public ushort AceCount;
+                  public ushort Sbz2;
+              }
+
+              [StructLayout(LayoutKind.Sequential)]
+              struct ACE_HEADER {
+                  public byte AceType;
+                  public byte AceFlags;
+                  public ushort AceSize;
               }
 
               [StructLayout(LayoutKind.Sequential)]
@@ -369,11 +432,27 @@ jobs:
               [DllImport("kernel32.dll", SetLastError = true)]
               static extern IntPtr GetCurrentProcess();
 
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern uint GetCurrentThreadId();
+
               [DllImport("advapi32.dll", SetLastError = true)]
               static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
 
               [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
               static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
+
+              [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool ConvertSidToStringSidW(IntPtr Sid, out IntPtr StringSid);
+
+              [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                  string StringSecurityDescriptor, uint StringSDRevision,
+                  out IntPtr SecurityDescriptor, out uint SecurityDescriptorSize);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern bool GetSecurityDescriptorSacl(
+                  IntPtr pSecurityDescriptor, out bool lpbSaclPresent,
+                  out IntPtr pSacl, out bool lpbSaclDefaulted);
 
               [DllImport("advapi32.dll", SetLastError = true)]
               static extern bool CreateRestrictedToken(
@@ -384,16 +463,77 @@ jobs:
                   out IntPtr NewTokenHandle);
 
               [DllImport("advapi32.dll", SetLastError = true)]
+              static extern bool GetTokenInformation(
+                  IntPtr TokenHandle, int TokenInformationClass,
+                  IntPtr TokenInformation, uint TokenInformationLength, out uint ReturnLength);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
               static extern bool SetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, uint TokenInformationLength);
 
               [DllImport("advapi32.dll", SetLastError = true)]
               static extern uint GetLengthSid(IntPtr pSid);
 
               [DllImport("advapi32.dll", SetLastError = true)]
+              static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
               static extern bool DuplicateToken(IntPtr ExistingTokenHandle, int ImpersonationLevel, out IntPtr DuplicateTokenHandle);
 
               [DllImport("advapi32.dll", SetLastError = true)]
               static extern bool CheckTokenMembership(IntPtr TokenHandle, IntPtr SidToCheck, out bool IsMember);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern uint GetSecurityInfo(
+                  IntPtr handle, int ObjectType, uint SecurityInfo,
+                  out IntPtr ppsidOwner, out IntPtr ppsidGroup,
+                  out IntPtr ppDacl, out IntPtr ppSacl, out IntPtr ppSecurityDescriptor);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern uint SetSecurityInfo(
+                  IntPtr handle, int ObjectType, uint SecurityInfo,
+                  IntPtr psidOwner, IntPtr psidGroup, IntPtr pDacl, IntPtr pSacl);
+
+              [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern uint SetEntriesInAclW(
+                  uint cCountOfExplicitEntries, ref EXPLICIT_ACCESS pListOfExplicitEntries,
+                  IntPtr OldAcl, out IntPtr NewAcl);
+
+              [DllImport("advapi32.dll", SetLastError = true)]
+              static extern bool GetAce(IntPtr pAcl, uint dwAceIndex, out IntPtr pAce);
+
+              [DllImport("user32.dll", SetLastError = true)]
+              static extern IntPtr GetProcessWindowStation();
+
+              [DllImport("user32.dll", SetLastError = true)]
+              static extern bool SetProcessWindowStation(IntPtr hWinSta);
+
+              [DllImport("user32.dll", SetLastError = true)]
+              static extern IntPtr GetThreadDesktop(uint dwThreadId);
+
+              [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr OpenWindowStationW(string lpszWinSta, bool fInherit, uint dwDesiredAccess);
+
+              [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr CreateWindowStationW(string lpwinsta, uint dwFlags, uint dwDesiredAccess, ref SECURITY_ATTRIBUTES lpsa);
+
+              [DllImport("user32.dll", SetLastError = true)]
+              static extern bool CloseWindowStation(IntPtr hWinSta);
+
+              [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr OpenDesktopW(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+              [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr CreateDesktopW(string lpszDesktop, string lpszDevice, IntPtr pDevmode, uint dwFlags, uint dwDesiredAccess, ref SECURITY_ATTRIBUTES lpsa);
+
+              [DllImport("user32.dll", SetLastError = true)]
+              static extern bool CloseDesktop(IntPtr hDesktop);
+
+              [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern bool GetUserObjectInformationW(
+                  IntPtr hObj, int nIndex, IntPtr pvInfo, uint nLength, out uint lpnLengthNeeded);
 
               [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
               static extern bool CreateProcessAsUserW(
@@ -428,11 +568,123 @@ jobs:
                   public string Stdout;
                   public string Stderr;
                   public bool TokenIsAdmin;
+                  public string Diag;
+              }
+
+              static IntPtr QueryTokenInfo(IntPtr hToken, int infoClass) {
+                  uint needed = 0;
+                  GetTokenInformation(hToken, infoClass, IntPtr.Zero, 0, out needed);
+                  if (needed == 0)
+                      throw new InvalidOperationException("GetTokenInformation(" + infoClass + ") size query failed: " + Marshal.GetLastWin32Error());
+                  IntPtr buf = Marshal.AllocHGlobal((int)needed);
+                  if (!GetTokenInformation(hToken, infoClass, buf, needed, out needed)) {
+                      int err = Marshal.GetLastWin32Error();
+                      Marshal.FreeHGlobal(buf);
+                      throw new InvalidOperationException("GetTokenInformation(" + infoClass + ") failed: " + err);
+                  }
+                  return buf;
+              }
+
+              static EXPLICIT_ACCESS BuildSidGrant(IntPtr pSid, uint accessMask) {
+                  return new EXPLICIT_ACCESS {
+                      grfAccessPermissions = accessMask,
+                      grfAccessMode = GRANT_ACCESS,
+                      grfInheritance = NO_INHERITANCE,
+                      Trustee = new TRUSTEE {
+                          pMultipleTrustee = IntPtr.Zero,
+                          MultipleTrusteeOperation = 0,
+                          TrusteeForm = TRUSTEE_IS_SID,
+                          TrusteeType = TRUSTEE_IS_USER,
+                          ptstrName = pSid
+                      }
+                  };
+              }
+
+              static string GetUserObjectName(IntPtr hObj) {
+                  if (hObj == IntPtr.Zero) return null;
+                  uint needed = 0;
+                  GetUserObjectInformationW(hObj, UOI_NAME, IntPtr.Zero, 0, out needed);
+                  if (needed == 0) return null;
+                  IntPtr buf = Marshal.AllocHGlobal((int)needed);
+                  try {
+                      if (!GetUserObjectInformationW(hObj, UOI_NAME, buf, needed, out needed))
+                          return null;
+                      return Marshal.PtrToStringUni(buf);
+                  } finally {
+                      Marshal.FreeHGlobal(buf);
+                  }
+              }
+
+              static uint TryGrantWindowObjectAccess(IntPtr hObj, IntPtr pSid, uint accessMask) {
+                  if (hObj == IntPtr.Zero) return 6;
+                  IntPtr pOwner, pGroup, pOldDacl, pSacl, pSd = IntPtr.Zero, pNewDacl = IntPtr.Zero;
+                  try {
+                      uint rc = GetSecurityInfo(hObj, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION,
+                          out pOwner, out pGroup, out pOldDacl, out pSacl, out pSd);
+                      if (rc != 0) return rc;
+                      var ea = BuildSidGrant(pSid, accessMask);
+                      rc = SetEntriesInAclW(1, ref ea, pOldDacl, out pNewDacl);
+                      if (rc != 0) return rc;
+                      return SetSecurityInfo(hObj, SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION,
+                          IntPtr.Zero, IntPtr.Zero, pNewDacl, IntPtr.Zero);
+                  } finally {
+                      if (pNewDacl != IntPtr.Zero) LocalFree(pNewDacl);
+                      if (pSd != IntPtr.Zero) LocalFree(pSd);
+                  }
+              }
+
+              static string TryLowerHighMandatoryLabel(IntPtr hObj) {
+                  if (hObj == IntPtr.Zero) return "no-handle";
+                  IntPtr pOwner, pGroup, pDacl, pSacl, pSd = IntPtr.Zero, pMedSd = IntPtr.Zero;
+                  try {
+                      uint rc = GetSecurityInfo(hObj, SE_WINDOW_OBJECT, LABEL_SECURITY_INFORMATION,
+                          out pOwner, out pGroup, out pDacl, out pSacl, out pSd);
+                      if (rc != 0) return "read-err=" + rc;
+                      if (pSacl == IntPtr.Zero) return "none";
+                      var aclHdr = (ACL_HEADER)Marshal.PtrToStructure(pSacl, typeof(ACL_HEADER));
+                      uint highestRid = 0;
+                      for (uint i = 0; i < aclHdr.AceCount; i++) {
+                          IntPtr pAce;
+                          if (!GetAce(pSacl, i, out pAce)) continue;
+                          var aceHdr = (ACE_HEADER)Marshal.PtrToStructure(pAce, typeof(ACE_HEADER));
+                          if (aceHdr.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+                          // SYSTEM_MANDATORY_LABEL_ACE: 4-byte ACE_HEADER + 4-byte Mask + SidStart
+                          IntPtr pLabelSid = IntPtr.Add(pAce, 8);
+                          IntPtr pCount = GetSidSubAuthorityCount(pLabelSid);
+                          if (pCount == IntPtr.Zero) continue;
+                          byte subCount = Marshal.ReadByte(pCount);
+                          if (subCount == 0) continue;
+                          IntPtr pRid = GetSidSubAuthority(pLabelSid, (uint)(subCount - 1));
+                          if (pRid == IntPtr.Zero) continue;
+                          uint rid = unchecked((uint)Marshal.ReadInt32(pRid));
+                          if (rid > highestRid) highestRid = rid;
+                      }
+                      if (highestRid <= SECURITY_MANDATORY_MEDIUM_RID)
+                          return "ok(0x" + highestRid.ToString("X") + ")";
+                      uint sdLen;
+                      if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("S:(ML;;NW;;;ME)", SDDL_REVISION_1, out pMedSd, out sdLen))
+                          return "sddl-err=" + Marshal.GetLastWin32Error();
+                      bool saclPresent, saclDefaulted;
+                      IntPtr pMedSacl;
+                      if (!GetSecurityDescriptorSacl(pMedSd, out saclPresent, out pMedSacl, out saclDefaulted) || !saclPresent)
+                          return "sacl-missing";
+                      uint setRc = SetSecurityInfo(hObj, SE_WINDOW_OBJECT, LABEL_SECURITY_INFORMATION,
+                          IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, pMedSacl);
+                      return setRc == 0
+                          ? "lowered(0x" + highestRid.ToString("X") + "->0x2000)"
+                          : "set-err=" + setRc;
+                  } finally {
+                      if (pMedSd != IntPtr.Zero) LocalFree(pMedSd);
+                      if (pSd != IntPtr.Zero) LocalFree(pSd);
+                  }
               }
 
               public static RunResult RunUnelevated(string exePath, string arguments, string workDir, int timeoutMs) {
-                  IntPtr hProcToken = IntPtr.Zero, hRestricted = IntPtr.Zero, hImp = IntPtr.Zero;
+                  IntPtr hProcToken = IntPtr.Zero, hParentImp = IntPtr.Zero, hRestricted = IntPtr.Zero, hImp = IntPtr.Zero;
                   IntPtr pAdminSid = IntPtr.Zero, pLocalAdminSid = IntPtr.Zero, pMediumSid = IntPtr.Zero;
+                  IntPtr pTokenUserBuf = IntPtr.Zero, pOwnerBuf = IntPtr.Zero, pTokenDaclBuf = IntPtr.Zero;
+                  IntPtr pNewDefaultDacl = IntPtr.Zero, pNewTddBuf = IntPtr.Zero, pUserSidStr = IntPtr.Zero;
+                  IntPtr hTempWinSta = IntPtr.Zero, hTempDesk = IntPtr.Zero, pTempSd = IntPtr.Zero;
                   IntPtr hOutRead = IntPtr.Zero, hOutWrite = IntPtr.Zero, hErrRead = IntPtr.Zero, hErrWrite = IntPtr.Zero;
                   IntPtr pEnv = IntPtr.Zero, pTml = IntPtr.Zero;
                   PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
@@ -445,12 +697,45 @@ jobs:
                       if (!ConvertStringSidToSidW("S-1-5-114", out pLocalAdminSid))
                           throw new InvalidOperationException("ConvertStringSidToSidW(LocalAdmin) failed: " + Marshal.GetLastWin32Error());
 
+                      bool parentIsAdmin = false;
+                      if (DuplicateToken(hProcToken, SecurityImpersonation, out hParentImp)) {
+                          CheckTokenMembership(hParentImp, pAdminSid, out parentIsAdmin);
+                      }
+
                       var disable = new[] {
                           new SID_AND_ATTRIBUTES { Sid = pAdminSid, Attributes = 0 },
                           new SID_AND_ATTRIBUTES { Sid = pLocalAdminSid, Attributes = 0 },
                       };
                       if (!CreateRestrictedToken(hProcToken, DISABLE_MAX_PRIVILEGE, (uint)disable.Length, disable, 0, IntPtr.Zero, 0, IntPtr.Zero, out hRestricted))
                           throw new InvalidOperationException("CreateRestrictedToken failed: " + Marshal.GetLastWin32Error());
+
+                      // Query the non-admin user SID (`TokenUser`) so we can:
+                      // (1) switch `TokenOwner` from disabled `BUILTIN\Administrators` to `TokenUser`,
+                      // (2) add `TokenUser` to `TokenDefaultDacl` (elevated tokens often list only Administrators + SYSTEM),
+                      // (3) grant `TokenUser` access on the current Window Station + Desktop so `user32.dll`
+                      //     does not fail `DllMain` with `0xC0000142` (`STATUS_DLL_INIT_FAILED`) on headless CI runners.
+                      pTokenUserBuf = QueryTokenInfo(hRestricted, TokenUser);
+                      IntPtr pUserSid = Marshal.ReadIntPtr(pTokenUserBuf);
+
+                      var tokOwner = new TOKEN_OWNER { Owner = pUserSid };
+                      pOwnerBuf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TOKEN_OWNER)));
+                      Marshal.StructureToPtr(tokOwner, pOwnerBuf, false);
+                      if (!SetTokenInformation(hRestricted, TokenOwner, pOwnerBuf, (uint)Marshal.SizeOf(typeof(TOKEN_OWNER))))
+                          throw new InvalidOperationException("SetTokenInformation(TokenOwner) failed: " + Marshal.GetLastWin32Error());
+
+                      pTokenDaclBuf = QueryTokenInfo(hRestricted, TokenDefaultDacl);
+                      IntPtr pOldDefaultDacl = Marshal.ReadIntPtr(pTokenDaclBuf);
+                      if (pOldDefaultDacl != IntPtr.Zero) {
+                          var daclEa = BuildSidGrant(pUserSid, GENERIC_ALL);
+                          uint daclRc = SetEntriesInAclW(1, ref daclEa, pOldDefaultDacl, out pNewDefaultDacl);
+                          if (daclRc != 0)
+                              throw new InvalidOperationException("SetEntriesInAclW(TokenDefaultDacl) failed: " + daclRc);
+                          var tdd = new TOKEN_DEFAULT_DACL { DefaultDacl = pNewDefaultDacl };
+                          pNewTddBuf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TOKEN_DEFAULT_DACL)));
+                          Marshal.StructureToPtr(tdd, pNewTddBuf, false);
+                          if (!SetTokenInformation(hRestricted, TokenDefaultDacl, pNewTddBuf, (uint)Marshal.SizeOf(typeof(TOKEN_DEFAULT_DACL))))
+                              throw new InvalidOperationException("SetTokenInformation(TokenDefaultDacl) failed: " + Marshal.GetLastWin32Error());
+                      }
 
                       if (!ConvertStringSidToSidW("S-1-16-8192", out pMediumSid))
                           throw new InvalidOperationException("ConvertStringSidToSidW(Medium) failed: " + Marshal.GetLastWin32Error());
@@ -470,6 +755,94 @@ jobs:
                       bool isAdmin;
                       if (!CheckTokenMembership(hImp, pAdminSid, out isAdmin))
                           throw new InvalidOperationException("CheckTokenMembership failed: " + Marshal.GetLastWin32Error());
+
+                      // Grant `TokenUser` (never Administrators) access on the current Window Station
+                      // and Desktop, lower any High Mandatory Label (> Medium) on them, and pass
+                      // `si.lpDesktop` explicitly. If the runner runs on a SYSTEM-owned Window Station
+                      // that denies `WRITE_DAC` even to Administrators, fall back to a temporary
+                      // non-interactive Window Station + Desktop granting `TokenUser` full access.
+                      IntPtr hCurrWinSta = GetProcessWindowStation();
+                      IntPtr hCurrDesk = GetThreadDesktop(GetCurrentThreadId());
+                      string winstaName = GetUserObjectName(hCurrWinSta);
+                      string deskName = GetUserObjectName(hCurrDesk);
+                      string desktopPath = (!string.IsNullOrEmpty(winstaName) && !string.IsNullOrEmpty(deskName))
+                          ? (winstaName + "\\" + deskName)
+                          : null;
+
+                      uint wsRc = 0, deskRc = 0;
+                      string wsLabel = "skip", deskLabel = "skip", fallbackNote = "none";
+                      if (parentIsAdmin) {
+                          IntPtr hWsDac = !string.IsNullOrEmpty(winstaName)
+                              ? OpenWindowStationW(winstaName, false, READ_CONTROL | WRITE_DAC)
+                              : IntPtr.Zero;
+                          if (hWsDac != IntPtr.Zero) {
+                              wsRc = TryGrantWindowObjectAccess(hWsDac, pUserSid, WINSTA_ACCESS);
+                              CloseWindowStation(hWsDac);
+                          } else {
+                              wsRc = TryGrantWindowObjectAccess(hCurrWinSta, pUserSid, WINSTA_ACCESS);
+                          }
+
+                          IntPtr hDeskDac = !string.IsNullOrEmpty(deskName)
+                              ? OpenDesktopW(deskName, 0, false, READ_CONTROL | WRITE_DAC)
+                              : IntPtr.Zero;
+                          if (hDeskDac != IntPtr.Zero) {
+                              deskRc = TryGrantWindowObjectAccess(hDeskDac, pUserSid, DESKTOP_ACCESS);
+                              CloseDesktop(hDeskDac);
+                          } else {
+                              deskRc = TryGrantWindowObjectAccess(hCurrDesk, pUserSid, DESKTOP_ACCESS);
+                          }
+
+                          IntPtr hWsLbl = !string.IsNullOrEmpty(winstaName)
+                              ? OpenWindowStationW(winstaName, false, READ_CONTROL | WRITE_OWNER)
+                              : IntPtr.Zero;
+                          if (hWsLbl != IntPtr.Zero) {
+                              wsLabel = TryLowerHighMandatoryLabel(hWsLbl);
+                              CloseWindowStation(hWsLbl);
+                          }
+                          IntPtr hDeskLbl = !string.IsNullOrEmpty(deskName)
+                              ? OpenDesktopW(deskName, 0, false, READ_CONTROL | WRITE_OWNER)
+                              : IntPtr.Zero;
+                          if (hDeskLbl != IntPtr.Zero) {
+                              deskLabel = TryLowerHighMandatoryLabel(hDeskLbl);
+                              CloseDesktop(hDeskLbl);
+                          }
+
+                          if ((wsRc != 0 || deskRc != 0) && ConvertSidToStringSidW(pUserSid, out pUserSidStr)) {
+                              string userSidStr = Marshal.PtrToStringUni(pUserSidStr);
+                              string tempSddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + userSidStr + ")S:(ML;;NW;;;ME)";
+                              uint tempSdLen;
+                              if (ConvertStringSecurityDescriptorToSecurityDescriptorW(tempSddl, SDDL_REVISION_1, out pTempSd, out tempSdLen)) {
+                                  var wsSa = new SECURITY_ATTRIBUTES {
+                                      nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+                                      lpSecurityDescriptor = pTempSd,
+                                      bInheritHandle = false
+                                  };
+                                  hTempWinSta = CreateWindowStationW(null, 0, WINSTA_ACCESS | WRITE_DAC | WRITE_OWNER, ref wsSa);
+                                  if (hTempWinSta != IntPtr.Zero) {
+                                      string tempWsName = GetUserObjectName(hTempWinSta);
+                                      if (SetProcessWindowStation(hTempWinSta)) {
+                                          try {
+                                              hTempDesk = CreateDesktopW("WinMedicCiDesk", null, IntPtr.Zero, 0, DESKTOP_ACCESS | WRITE_DAC | WRITE_OWNER, ref wsSa);
+                                          } finally {
+                                              SetProcessWindowStation(hCurrWinSta);
+                                          }
+                                      }
+                                      if (hTempDesk != IntPtr.Zero && !string.IsNullOrEmpty(tempWsName)) {
+                                          desktopPath = tempWsName + "\\WinMedicCiDesk";
+                                          fallbackNote = "temp:" + desktopPath;
+                                      } else {
+                                          fallbackNote = "temp-desk-err=" + Marshal.GetLastWin32Error();
+                                      }
+                                  } else {
+                                      fallbackNote = "temp-ws-err=" + Marshal.GetLastWin32Error();
+                                  }
+                              }
+                          }
+                      }
+
+                      string diag = string.Format(
+                          "parentAdmin={0} lpDesktop={1} wsDacRc={2} deskDacRc={3} wsLbl={4} deskLbl={5} fallback={6}",
+                          parentIsAdmin, desktopPath ?? "<null>", wsRc, deskRc, wsLabel, deskLabel, fallbackNote);
 
                       var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = true };
                       if (!CreatePipe(out hOutRead, out hOutWrite, ref sa, 0) || !CreatePipe(out hErrRead, out hErrWrite, ref sa, 0))
@@ -498,6 +871,7 @@ jobs:
 
                       var si = new STARTUPINFO {
                           cb = Marshal.SizeOf(typeof(STARTUPINFO)),
+                          lpDesktop = desktopPath,
                           dwFlags = STARTF_USESTDHANDLES,
                           hStdInput = IntPtr.Zero,
                           hStdOutput = hOutWrite,
@@ -506,7 +880,7 @@ jobs:
                       var cmdLine = new StringBuilder("\"" + exePath + "\"" + (string.IsNullOrEmpty(arguments) ? "" : " " + arguments));
                       if (!CreateProcessAsUserW(hRestricted, exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, true,
                               CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, pEnv, workDir, ref si, out pi))
-                          throw new InvalidOperationException("CreateProcessAsUserW failed: " + Marshal.GetLastWin32Error());
+                          throw new InvalidOperationException("CreateProcessAsUserW failed: " + Marshal.GetLastWin32Error() + " (" + diag + ")");
 
                       CloseHandle(hOutWrite); hOutWrite = IntPtr.Zero;
                       CloseHandle(hErrWrite); hErrWrite = IntPtr.Zero;
@@ -525,7 +899,7 @@ jobs:
                       uint wait = WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
                       if (wait == WAIT_TIMEOUT) {
                           TerminateProcess(pi.hProcess, 124);
-                          throw new TimeoutException("Process timed out after " + timeoutMs + " ms");
+                          throw new TimeoutException("Process timed out after " + timeoutMs + " ms (" + diag + ")");
                       }
                       uint exitCode;
                       if (!GetExitCodeProcess(pi.hProcess, out exitCode))
@@ -536,19 +910,30 @@ jobs:
                           ExitCode = unchecked((int)exitCode),
                           Stdout = outTask.Result,
                           Stderr = errTask.Result,
-                          TokenIsAdmin = isAdmin
+                          TokenIsAdmin = isAdmin,
+                          Diag = diag
                       };
                   } finally {
                       if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
                       if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+                      if (hTempDesk != IntPtr.Zero) CloseDesktop(hTempDesk);
+                      if (hTempWinSta != IntPtr.Zero) CloseWindowStation(hTempWinSta);
+                      if (pTempSd != IntPtr.Zero) LocalFree(pTempSd);
+                      if (pUserSidStr != IntPtr.Zero) LocalFree(pUserSidStr);
                       if (pEnv != IntPtr.Zero) Marshal.FreeHGlobal(pEnv);
                       if (pTml != IntPtr.Zero) Marshal.FreeHGlobal(pTml);
+                      if (pNewTddBuf != IntPtr.Zero) Marshal.FreeHGlobal(pNewTddBuf);
+                      if (pNewDefaultDacl != IntPtr.Zero) LocalFree(pNewDefaultDacl);
+                      if (pTokenDaclBuf != IntPtr.Zero) Marshal.FreeHGlobal(pTokenDaclBuf);
+                      if (pOwnerBuf != IntPtr.Zero) Marshal.FreeHGlobal(pOwnerBuf);
+                      if (pTokenUserBuf != IntPtr.Zero) Marshal.FreeHGlobal(pTokenUserBuf);
                       if (hOutRead != IntPtr.Zero) CloseHandle(hOutRead);
                       if (hOutWrite != IntPtr.Zero) CloseHandle(hOutWrite);
                       if (hErrRead != IntPtr.Zero) CloseHandle(hErrRead);
                       if (hErrWrite != IntPtr.Zero) CloseHandle(hErrWrite);
                       if (hImp != IntPtr.Zero) CloseHandle(hImp);
                       if (hRestricted != IntPtr.Zero) CloseHandle(hRestricted);
+                      if (hParentImp != IntPtr.Zero) CloseHandle(hParentImp);
                       if (hProcToken != IntPtr.Zero) CloseHandle(hProcToken);
                       if (pAdminSid != IntPtr.Zero) LocalFree(pAdminSid);
                       if (pLocalAdminSid != IntPtr.Zero) LocalFree(pLocalAdminSid);
@@ -569,9 +954,9 @@ jobs:
             throw 'De-elevation helper failed: restricted token still holds Administrators membership'
           }
           if ($gate.ExitCode -ne 4) {
-            throw "Expected unelevated '--scan' to exit 4 (NEEDS_ADMIN), got $($gate.ExitCode). stderr=$($gate.Stderr)"
+            throw "Expected unelevated '--scan' to exit 4 (NEEDS_ADMIN), got $($gate.ExitCode) (0x$(([uint32]($gate.ExitCode -band 0xFFFFFFFFL)).ToString('X8'))). diag=$($gate.Diag) stderr=$($gate.Stderr)"
           }
-          Write-Host "[OK] De-elevation verified (TokenIsAdmin=False, unelevated --scan exited 4)."
+          Write-Host "[OK] De-elevation verified (TokenIsAdmin=False, unelevated --scan exited 4; $($gate.Diag))."
 
           # 2. Unelevated `--history --json` must read `%ProgramData%\WinMedic\logs\history.jsonl`
           #    created by the elevated `--scan` above without hitting access-denied.
@@ -636,24 +1021,31 @@ jobs:
           if ($rebuildIds.Count -eq 0) {
             throw 'WSEARCH_REBUILD_EVENT_IDS parsed as empty'
           }
-          $provider = Get-WinEvent -ListProvider 'Microsoft-Windows-Search' -ErrorAction Stop
-          foreach ($id in $rebuildIds) {
-            $matched = @($provider.Events | Where-Object {
-              ($_.Id -eq $id) -or (([uint32]($_.Id -band 0xFFFFFFFFL)) -band 0xFFFF) -eq $id
-            })
-            if ($matched.Count -eq 0) {
-              throw "WSEARCH_REBUILD_EVENT_IDS contains ID $id which is absent from Microsoft-Windows-Search provider"
+          $provider = Get-WinEvent -ListProvider 'Microsoft-Windows-Search' -ErrorAction SilentlyContinue
+          if ($null -eq $provider) {
+            if ($rebuildIds -contains 1009) {
+              throw 'WSEARCH_REBUILD_EVENT_IDS must not contain Error event ID 1009'
             }
-            foreach ($ev in $matched) {
-              $raw = [uint32]($ev.Id -band 0xFFFFFFFFL)
-              $win32Sev = ($raw -shr 30) -band 0x3
-              $etwLevel = if ($null -ne $ev.Level) { [int]$ev.Level.Value } else { 0 }
-              if ($etwLevel -in @(1, 2) -or $win32Sev -eq 3) {
-                throw ("WSEARCH_REBUILD_EVENT_IDS contains Error/Critical event ID {0} (raw=0x{1:X8}, etwLevel={2}, win32Sev={3}): {4}" -f $id, $raw, $etwLevel, $win32Sev, $ev.Description)
+            Write-Host "[SKIP] Microsoft-Windows-Search provider is not installed on this Windows edition; static rebuild IDs verified: $($rebuildIds -join ', ')"
+          } else {
+            foreach ($id in $rebuildIds) {
+              $matched = @($provider.Events | Where-Object {
+                ($_.Id -eq $id) -or (([uint32]($_.Id -band 0xFFFFFFFFL)) -band 0xFFFF) -eq $id
+              })
+              if ($matched.Count -eq 0) {
+                throw "WSEARCH_REBUILD_EVENT_IDS contains ID $id which is absent from Microsoft-Windows-Search provider"
+              }
+              foreach ($ev in $matched) {
+                $raw = [uint32]($ev.Id -band 0xFFFFFFFFL)
+                $win32Sev = ($raw -shr 30) -band 0x3
+                $etwLevel = if ($null -ne $ev.Level) { [int]$ev.Level.Value } else { 0 }
+                if ($etwLevel -in @(1, 2) -or $win32Sev -eq 3) {
+                  throw ("WSEARCH_REBUILD_EVENT_IDS contains Error/Critical event ID {0} (raw=0x{1:X8}, etwLevel={2}, win32Sev={3}): {4}" -f $id, $raw, $etwLevel, $win32Sev, $ev.Description)
+                }
               }
             }
+            Write-Host "[OK] Search rebuild event IDs verified non-error: $($rebuildIds -join ', ')"
           }
-          Write-Host "[OK] Search rebuild event IDs verified non-error: $($rebuildIds -join ', ')"
 
           # 2. Verify `sc.exe qc cryptsvc` service account matches a `-sid`
           #    value handled by production code in `src/modules/network/capi2.rs`.
