@@ -453,8 +453,8 @@ pub fn build_state(app: &App, models: &UiModels) -> EasyState {
         can_repair: false,
         repair_label: SharedString::new(),
         scan_is_primary: true,
-        is_busy: app.is_busy(),
-        can_restart: !app.is_busy() && !app.is_updating,
+        is_busy: !app.can_start_operation(),
+        can_restart: app.can_start_operation(),
         dry_run: app.dry_run,
         safety_note: "Read-only scan — nothing is changed or deleted until you choose to repair."
             .into(),
@@ -687,5 +687,42 @@ mod tests {
         assert_eq!(ntr_state.stage, 3);
         assert_eq!(ntr_state.headline, healthy_state.headline);
         assert_ne!(ntr_state.headline, repaired_state.headline);
+    }
+
+    #[test]
+    fn easy_action_enablement_tracks_central_operation_gate() {
+        type Case = (&'static str, fn(&mut App), bool);
+        let cases: [Case; 8] = [
+            ("idle", |_| {}, false),
+            ("scanning", |a| a.scan.is_scanning = true, true),
+            ("fixing", |a| a.repair.is_fixing = true, true),
+            ("restoring", |a| a.safety.is_restoring = true, true),
+            ("updating", |a| a.is_updating = true, true),
+            (
+                "pending_update_restart",
+                |a| a.update.restart_into = Some(std::path::PathBuf::from(r"C:\tmp\winmedic.exe")),
+                true,
+            ),
+            (
+                "quit_when_repairs_end",
+                |a| {
+                    a.is_updating = true;
+                    a.request_quit();
+                    a.is_updating = false;
+                },
+                true,
+            ),
+            ("should_quit", |a| a.should_quit = true, true),
+        ];
+
+        for (label, configure, expected_disabled) in cases {
+            let mut app = App::new();
+            configure(&mut app);
+            let state = build(&app);
+            assert_eq!(state.is_busy, expected_disabled, "{label}");
+            assert_eq!(state.is_busy, !app.can_start_operation(), "{label}");
+            assert_eq!(state.can_restart, !expected_disabled, "{label}");
+            assert_eq!(state.can_restart, app.can_start_operation(), "{label}");
+        }
     }
 }
