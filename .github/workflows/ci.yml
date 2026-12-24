@@ -698,8 +698,29 @@ jobs:
           }
           Write-Host "[OK] cryptsvc account '$acct' (-sid $expectedSid) is handled by capi2.rs ($($handledSids -join ', '))"
 
-          # 3. Verify WinGet execution contract if WinGet is installed on the runner.
+          # 3. Verify WinGet staged AppExecLink contract and live runner runtime.
+          $srSrc = (Get-Content -Raw 'src/utils/self_remove.rs') -split '#\[cfg\(test\)\]\s*mod\s+tests', 2 | Select-Object -First 1
+          if ($srSrc -match '\bis_admin_windows_apps_target\b') {
+            throw 'src/utils/self_remove.rs regressed to legacy direct WindowsApps execution (is_admin_windows_apps_target)'
+          }
+          $pfnMatch = [regex]::Match($srSrc, '\bconst\s+WINGET_PACKAGE_FAMILY_NAME\s*:\s*&str\s*=\s*"([^"]+)"')
+          $aumidMatch = [regex]::Match($srSrc, '\bconst\s+WINGET_APP_USER_MODEL_ID\s*:\s*&str\s*=\s*"([^"]+)"')
+          if (-not $pfnMatch.Success -or -not $aumidMatch.Success) {
+            throw 'Could not parse WINGET_PACKAGE_FAMILY_NAME / WINGET_APP_USER_MODEL_ID from src/utils/self_remove.rs'
+          }
+          $expectedPfn = $pfnMatch.Groups[1].Value
+          $expectedAumid = $aumidMatch.Groups[1].Value
+          if ($srSrc -notmatch '(?s)is_trusted_winget_windows_apps_target\(&winget\.winget_exe\).*?stage_admin_winget_alias\(&winget\.winget_exe\)') {
+            throw 'src/utils/self_remove.rs must route WindowsApps WinGet targets through stage_admin_winget_alias (never direct WindowsApps execution)'
+          }
+          if ($srSrc -notmatch '\bWingetInvocation::Staged\b' -or $srSrc -notmatch '\bWingetInvocation::Skip\b') {
+            throw 'src/utils/self_remove.rs is missing WingetInvocation::Staged / Skip handling'
+          }
+          Write-Host "[OK] self_remove.rs WinGet staged AppExecLink contract verified ($expectedPfn)."
+
           $wingetCmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+          $localAlias = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe' } else { $null }
+          $hasLocalAlias = $localAlias -and (Test-Path -LiteralPath $localAlias)
           $pkgRoots = [System.Collections.Generic.List[string]]::new()
           $regPkgs = Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages' -ErrorAction SilentlyContinue |
             Where-Object { $_.PSChildName -like 'Microsoft.DesktopAppInstaller_*' }
@@ -712,25 +733,94 @@ jobs:
               $pkgRoots.Add($d.FullName)
             }
           }
-          if (-not $wingetCmd -and $pkgRoots.Count -eq 0) {
+          if (-not $wingetCmd -and -not $hasLocalAlias -and $pkgRoots.Count -eq 0) {
             Write-Host '[SKIP] WinGet is not installed on this runner.'
           } else {
-            if ($wingetCmd) {
-              $verOut = (& $wingetCmd.Source --version 2>&1 | Out-String).Trim()
+            $execPath = if ($wingetCmd) { $wingetCmd.Source } elseif ($hasLocalAlias) { $localAlias } else { $null }
+            if ($execPath) {
+              $verOut = (& $execPath --version 2>&1 | Out-String).Trim()
               if ($LASTEXITCODE -ne 0 -or $verOut -notmatch '^v?\d+\.\d+') {
-                throw "WinGet command '$($wingetCmd.Source) --version' failed (exit $LASTEXITCODE): $verOut"
+                throw "WinGet command '$execPath --version' failed (exit $LASTEXITCODE): $verOut"
               }
-              Write-Host "[OK] WinGet alias '$($wingetCmd.Source)' executable ($verOut)."
+              Write-Host "[OK] WinGet alias '$execPath' executable ($verOut)."
             }
-            $srSrc = (Get-Content -Raw 'src/utils/self_remove.rs') -split '#\[cfg\(test\)\]\s*mod\s+tests', 2 | Select-Object -First 1
-            if ($srSrc -match '\bis_admin_windows_apps_target\b') {
-              $directExe = $pkgRoots | ForEach-Object { Join-Path $_ 'winget.exe' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-              if ($directExe) {
-                $directOut = (& $directExe --version 2>&1 | Out-String).Trim()
-                if ($LASTEXITCODE -ne 0 -or $directOut -notmatch '^v?\d+\.\d+') {
-                  throw "Direct WindowsApps WinGet '$directExe --version' failed (exit $LASTEXITCODE): $directOut"
+            $aliasPath = if ($hasLocalAlias) { $localAlias } elseif ($wingetCmd) { $wingetCmd.Source } else { $null }
+            if ($aliasPath) {
+              $attrs = [System.IO.File]::GetAttributes($aliasPath)
+              if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $readerCode = @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          public static class WinMedicAppExecLinkReader {
+              const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4;
+              const uint OPEN_EXISTING = 3;
+              const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+              const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+              const uint FSCTL_GET_REPARSE_POINT = 0x000900A8;
+              const uint IO_REPARSE_TAG_APPEXECLINK = 0x8000001B;
+
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+                  IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize,
+                  byte[] lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
+
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern bool CloseHandle(IntPtr hObject);
+
+              public sealed class Info {
+                  public string PackageFamilyName;
+                  public string AppUserModelId;
+                  public string TargetPath;
+              }
+
+              public static Info Read(string path) {
+                  IntPtr h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+                  if (h == new IntPtr(-1))
+                      throw new InvalidOperationException("CreateFileW failed: " + Marshal.GetLastWin32Error());
+                  try {
+                      byte[] buf = new byte[16384];
+                      uint ret;
+                      if (!DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, IntPtr.Zero, 0, buf, (uint)buf.Length, out ret, IntPtr.Zero))
+                          throw new InvalidOperationException("DeviceIoControl failed: " + Marshal.GetLastWin32Error());
+                      if (ret < 12)
+                          throw new InvalidOperationException("Reparse buffer too short: " + ret);
+                      uint tag = BitConverter.ToUInt32(buf, 0);
+                      ushort dataLen = BitConverter.ToUInt16(buf, 4);
+                      uint ver = BitConverter.ToUInt32(buf, 8);
+                      if (tag != IO_REPARSE_TAG_APPEXECLINK || ver != 3)
+                          throw new InvalidOperationException(string.Format("Unexpected tag=0x{0:X8} ver={1}", tag, ver));
+                      int strBytes = Math.Min((int)ret - 12, Math.Max(0, dataLen - 4));
+                      string[] parts = Encoding.Unicode.GetString(buf, 12, strBytes).Split('\0');
+                      return new Info {
+                          PackageFamilyName = parts.Length > 0 ? parts[0] : "",
+                          AppUserModelId = parts.Length > 1 ? parts[1] : "",
+                          TargetPath = parts.Length > 2 ? parts[2] : ""
+                      };
+                  } finally {
+                      CloseHandle(h);
+                  }
+              }
+          }
+          '@
+                Add-Type -TypeDefinition $readerCode -Language CSharp
+                $link = [WinMedicAppExecLinkReader]::Read($aliasPath)
+                if ($link.PackageFamilyName -ine $expectedPfn) {
+                  throw "WinGet AppExecLink PackageFamilyName '$($link.PackageFamilyName)' != expected '$expectedPfn'"
                 }
-                Write-Host "[OK] Direct WindowsApps WinGet '$directExe' executable ($directOut)."
+                if ($link.AppUserModelId -ine $expectedAumid) {
+                  throw "WinGet AppExecLink AppUserModelId '$($link.AppUserModelId)' != expected '$expectedAumid'"
+                }
+                $plainTarget = $link.TargetPath -replace '^\\\\\?\\', ''
+                if ($plainTarget -notmatch '^[A-Za-z]:\\Program Files(?: \(x86\))?\\WindowsApps\\Microsoft\.DesktopAppInstaller_[^\\]+__8wekyb3d8bbwe\\winget\.exe$') {
+                  throw "WinGet AppExecLink TargetPath '$($link.TargetPath)' does not match is_trusted_winget_windows_apps_target contract"
+                }
+                Write-Host "[OK] WinGet AppExecLink '$aliasPath' resolves to trusted target '$plainTarget'."
               }
             }
           }
