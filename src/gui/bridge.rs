@@ -188,7 +188,14 @@ impl FocusSnapshot {
         modals: &ModalState,
         models: &UiModels,
     ) -> Self {
-        let show_not_checked = banners.show_not_checked && !banners.not_checked_minimized;
+        // Easy mode renders crash/restart notices inline regardless of toast
+        // minimization (see `notices-inline` in `ui/app.slint` and `EasyView`);
+        // Advanced/Settings render them as floating toasts in `ToastStack`.
+        let notices_inline = active_tab == TAB_HOME as i32 && !advanced_mode;
+        let show_crash = banners.show_crash && (notices_inline || !banners.crash_minimized);
+        let show_restart = banners.show_restart && (notices_inline || !banners.restart_minimized);
+        let show_not_checked =
+            !notices_inline && banners.show_not_checked && !banners.not_checked_minimized;
         Self {
             active_tab,
             advanced_mode,
@@ -208,8 +215,8 @@ impl FocusSnapshot {
             easy_can_repair: easy.can_repair,
             easy_show_copy_for_ai: easy.show_copy_for_ai,
             archived_count: models.archived.row_count(),
-            show_crash: banners.show_crash && !banners.crash_minimized,
-            show_restart: banners.show_restart && !banners.restart_minimized,
+            show_crash,
+            show_restart,
             show_not_checked,
             not_checked_has_button: show_not_checked && !banners.not_checked_single,
             show_update: banners.show_update,
@@ -1187,6 +1194,142 @@ mod tests {
             assert!(
                 !quote.ends_with('.'),
                 "update banner headline should not end with a period: {quote}"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_snapshot_tracks_inline_easy_notices_and_toast_minimization() {
+        struct BannerCase {
+            label: &'static str,
+            tab: i32,
+            advanced: bool,
+            before: fn(&mut BannerState),
+            after: fn(&mut BannerState),
+            expected: FocusAction,
+        }
+
+        let app = App::new();
+        let ui = UiState::default();
+        let easy = views::easy::build_state(&app, &ui.models);
+        let home = views::home::build_state(&app, false, LogKind::Scan, &ui.models);
+        let findings = views::findings::build_state(&app, &ui.models);
+        let settings = views::settings::build_state(&app, &ui.models);
+        let modals = modals::build_state(&app, &ui.models);
+
+        let snap = |active_tab: i32, advanced_mode: bool, configure: fn(&mut BannerState)| {
+            let mut banners = build_banners(&app, &ui);
+            configure(&mut banners);
+            FocusSnapshot::capture(
+                active_tab,
+                advanced_mode,
+                false,
+                false,
+                &banners,
+                &easy,
+                &home,
+                &findings,
+                &settings,
+                &modals,
+                &ui.models,
+            )
+        };
+
+        let cases = [
+            BannerCase {
+                label: "easy inline crash dismissed after prior minimization recovers focus",
+                tab: TAB_HOME as i32,
+                advanced: false,
+                before: |b| {
+                    b.show_crash = true;
+                    b.crash_minimized = true;
+                },
+                after: |b| {
+                    b.show_crash = false;
+                    b.crash_minimized = true;
+                },
+                expected: FocusAction::FocusRoot,
+            },
+            BannerCase {
+                label: "easy inline restart hidden while minimized recovers focus",
+                tab: TAB_HOME as i32,
+                advanced: false,
+                before: |b| {
+                    b.show_restart = true;
+                    b.restart_minimized = true;
+                },
+                after: |b| {
+                    b.show_restart = false;
+                    b.restart_minimized = true;
+                },
+                expected: FocusAction::FocusRoot,
+            },
+            BannerCase {
+                label: "easy inline not-checked hidden without buttons does not steal focus",
+                tab: TAB_HOME as i32,
+                advanced: false,
+                before: |b| {
+                    b.show_not_checked = true;
+                    b.not_checked_minimized = false;
+                },
+                after: |b| {
+                    b.show_not_checked = false;
+                    b.not_checked_minimized = false;
+                },
+                expected: FocusAction::None,
+            },
+            BannerCase {
+                label: "advanced minimized crash cleared does not steal focus",
+                tab: TAB_HOME as i32,
+                advanced: true,
+                before: |b| {
+                    b.show_crash = true;
+                    b.crash_minimized = true;
+                },
+                after: |b| {
+                    b.show_crash = false;
+                    b.crash_minimized = true;
+                },
+                expected: FocusAction::None,
+            },
+            BannerCase {
+                label: "settings minimized restart cleared does not steal focus",
+                tab: TAB_SETTINGS as i32,
+                advanced: false,
+                before: |b| {
+                    b.show_restart = true;
+                    b.restart_minimized = true;
+                },
+                after: |b| {
+                    b.show_restart = false;
+                    b.restart_minimized = true;
+                },
+                expected: FocusAction::None,
+            },
+            BannerCase {
+                label: "advanced visible crash toast minimized recovers focus",
+                tab: TAB_HOME as i32,
+                advanced: true,
+                before: |b| {
+                    b.show_crash = true;
+                    b.crash_minimized = false;
+                },
+                after: |b| {
+                    b.show_crash = true;
+                    b.crash_minimized = true;
+                },
+                expected: FocusAction::FocusRoot,
+            },
+        ];
+
+        for case in cases {
+            let prev = snap(case.tab, case.advanced, case.before);
+            let next = snap(case.tab, case.advanced, case.after);
+            assert_eq!(
+                decide_focus_action(Some(&prev), &next, false, false),
+                case.expected,
+                "{}",
+                case.label
             );
         }
     }

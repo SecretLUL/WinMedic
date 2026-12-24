@@ -1130,9 +1130,12 @@ export component FindingsView inherits Rectangle {
                         vertical-stretch: 1;
                         clip: true;
 
-                        // Another finding is read from its top.
-                        private property <int> shown-issue: root.state.detail.issue-index;
-                        changed shown-issue => { detail-flick.content-y = 0px; }
+                        // Another finding is read from its top; watch both index and stable ID
+                        // so archiving index k (shifting k+1 into index k) still resets scroll.
+                        private property <int> shown-issue-index: root.state.detail.issue-index;
+                        private property <string> shown-issue-id: root.state.detail.issue-id;
+                        changed shown-issue-index => { detail-flick.content-y = 0px; }
+                        changed shown-issue-id => { detail-flick.content-y = 0px; }
 
                         detail-flick := Flickable {
                             x: 0px;
