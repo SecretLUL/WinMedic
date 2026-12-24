@@ -1037,6 +1037,18 @@ fn view_stage_page_and_conditional_control_teardown_preserve_shortcuts() {
     assert!(h_crash.app().overlays.crash_offer.is_none());
     assert_help_shortcut_alive(&h_crash, "dismissing crash toast");
 
+    let h_easy_crash = GuiHarness::sized(crashed(easy_fresh_app()), MIN_WIDTH, MIN_HEIGHT);
+    h_easy_crash.window.invoke_select_tab(TAB_SETTINGS as i32);
+    h_easy_crash.window.invoke_minimize_crash_toast();
+    h_easy_crash.window.invoke_select_tab(TAB_HOME as i32);
+    h_easy_crash.render();
+    // In Easy mode notices render inline regardless of toast minimization, so
+    // Shift+Tab reaches the inline crash NoticeRow's Dismiss button directly.
+    h_easy_crash.dispatch_shift_tab();
+    h_easy_crash.dispatch_key(SlintKey::Return);
+    assert!(h_easy_crash.app().overlays.crash_offer.is_none());
+    assert_help_shortcut_alive(&h_easy_crash, "dismissing minimized inline crash notice");
+
     // 3. Settings page transitions (General -> Logs -> Undo) and "Show again" archived teardown.
     let mut set_app = fresh_app();
     set_app.active_tab = TAB_SETTINGS;

@@ -720,3 +720,186 @@ fn spaced_normal_short_user_sleeps_do_not_corrupt_wake_loop_summary() {
         issue_c.technical_details
     );
 }
+
+#[test]
+fn rapid_burst_merged_with_spaced_sessions_preserves_counts_and_dominant_cause() {
+    struct Case {
+        name: &'static str,
+        standby_xml: String,
+        wakes_xml: String,
+        expected_incident_count: usize,
+        expected_standby_len: usize,
+        expected_wake_len: usize,
+        expected_primary_cause: &'static str,
+        expected_network_wake: bool,
+        expected_exit_reasons: Vec<(&'static str, usize)>,
+        expected_wake_sources: Vec<(&'static str, usize)>,
+    }
+
+    let spaced_pdc_xml = format!(
+        "{}{}{}",
+        kp_standby_pair_xml("2026-10-12T01:00:00Z", "2026-10-12T01:01:30Z", 27),
+        kp_standby_pair_xml("2026-10-12T03:00:00Z", "2026-10-12T03:01:30Z", 27),
+        kp_standby_pair_xml("2026-10-12T05:00:00Z", "2026-10-12T05:01:30Z", 27),
+    );
+    let rapid_user_present_5 = format!(
+        "{}{}{}{}{}",
+        kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:02:00Z", "2026-10-14T01:02:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:04:00Z", "2026-10-14T01:04:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:06:00Z", "2026-10-14T01:06:20Z", 37),
+        kp_standby_pair_xml("2026-10-14T01:08:00Z", "2026-10-14T01:08:20Z", 37),
+    );
+    // 2 spaced PDC Signal (90s) + 1 rapid PDC Signal (20s) overlapping a 5-event rapid burst with 4 Lid (20s).
+    let overlapping_standby_xml = format!(
+        "{}{}{}{}{}{}{}",
+        kp_standby_pair_xml("2026-10-12T01:00:00Z", "2026-10-12T01:01:30Z", 27),
+        kp_standby_pair_xml("2026-10-12T03:00:00Z", "2026-10-12T03:01:30Z", 27),
+        kp_standby_pair_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:20Z", 27),
+        kp_standby_pair_xml("2026-10-14T01:02:00Z", "2026-10-14T01:02:20Z", 15),
+        kp_standby_pair_xml("2026-10-14T01:04:00Z", "2026-10-14T01:04:20Z", 15),
+        kp_standby_pair_xml("2026-10-14T01:06:00Z", "2026-10-14T01:06:20Z", 15),
+        kp_standby_pair_xml("2026-10-14T01:08:00Z", "2026-10-14T01:08:20Z", 15),
+    );
+    let spaced_remote_xml = format!(
+        "{}{}{}",
+        kp_standby_pair_xml("2026-10-12T01:00:00Z", "2026-10-12T01:01:30Z", 2),
+        kp_standby_pair_xml("2026-10-12T03:00:00Z", "2026-10-12T03:01:30Z", 2),
+        kp_standby_pair_xml("2026-10-12T05:00:00Z", "2026-10-12T05:01:30Z", 2),
+    );
+    let spaced_timer_plus_rapid_btn_xml = format!(
+        "{}{}{}{}{}{}{}{}",
+        power_troubleshooter_xml("2026-10-12T01:00:00Z", "2026-10-12T01:01:30Z", 6, "", None),
+        power_troubleshooter_xml("2026-10-12T03:00:00Z", "2026-10-12T03:01:30Z", 6, "", None),
+        power_troubleshooter_xml("2026-10-12T05:00:00Z", "2026-10-12T05:01:30Z", 6, "", None),
+        power_troubleshooter_xml("2026-10-14T01:00:00Z", "2026-10-14T01:00:20Z", 1, "", None),
+        power_troubleshooter_xml("2026-10-14T01:02:00Z", "2026-10-14T01:02:20Z", 1, "", None),
+        power_troubleshooter_xml("2026-10-14T01:04:00Z", "2026-10-14T01:04:20Z", 1, "", None),
+        power_troubleshooter_xml("2026-10-14T01:06:00Z", "2026-10-14T01:06:20Z", 1, "", None),
+        power_troubleshooter_xml("2026-10-14T01:08:00Z", "2026-10-14T01:08:20Z", 1, "", None),
+    );
+
+    let cases = [
+        Case {
+            name: "standby spaced non-user sessions plus larger rapid burst",
+            standby_xml: format!("{spaced_pdc_xml}{rapid_user_present_5}"),
+            wakes_xml: String::new(),
+            expected_incident_count: 8,
+            expected_standby_len: 8,
+            expected_wake_len: 0,
+            expected_primary_cause: "Input User Present (37)",
+            expected_network_wake: false,
+            expected_exit_reasons: vec![("Input User Present (37)", 5), ("PDC Signal (27)", 3)],
+            expected_wake_sources: vec![],
+        },
+        Case {
+            name: "standby overlapping non-user session inside rapid burst deduplicated",
+            standby_xml: overlapping_standby_xml,
+            wakes_xml: String::new(),
+            expected_incident_count: 7,
+            expected_standby_len: 7,
+            expected_wake_len: 0,
+            expected_primary_cause: "Lid (15)",
+            expected_network_wake: false,
+            expected_exit_reasons: vec![("Lid (15)", 4), ("PDC Signal (27)", 3)],
+            expected_wake_sources: vec![],
+        },
+        Case {
+            name: "standby spaced remote connection superseded by larger non-network rapid burst",
+            standby_xml: format!("{spaced_remote_xml}{rapid_user_present_5}"),
+            wakes_xml: String::new(),
+            expected_incident_count: 8,
+            expected_standby_len: 8,
+            expected_wake_len: 0,
+            expected_primary_cause: "Input User Present (37)",
+            expected_network_wake: false,
+            expected_exit_reasons: vec![
+                ("Input User Present (37)", 5),
+                ("Remote Connection (2)", 3),
+            ],
+            expected_wake_sources: vec![],
+        },
+        Case {
+            name: "power-troubleshooter spaced short wakes plus larger rapid button burst",
+            standby_xml: String::new(),
+            wakes_xml: spaced_timer_plus_rapid_btn_xml,
+            expected_incident_count: 8,
+            expected_standby_len: 0,
+            expected_wake_len: 8,
+            expected_primary_cause: "Power Button (type 1)",
+            expected_network_wake: false,
+            expected_exit_reasons: vec![],
+            expected_wake_sources: vec![("Power Button (type 1)", 5), ("Wake Timer (type 6)", 3)],
+        },
+    ];
+
+    for case in cases {
+        let sessions =
+            pair_modern_standby_sessions(&crate::utils::event_xml::parse_events(&case.standby_xml));
+        let wakes = parse_power_troubleshooter_events(&crate::utils::event_xml::parse_events(
+            &case.wakes_xml,
+        ));
+
+        let summary = summarize_wake_loops(&sessions, &wakes)
+            .unwrap_or_else(|| panic!("{}: expected WakeLoopSummary", case.name));
+        assert_eq!(
+            summary.incident_count, case.expected_incident_count,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            summary.standby_sessions.len(),
+            case.expected_standby_len,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            summary.wake_records.len(),
+            case.expected_wake_len,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            summary.primary_cause, case.expected_primary_cause,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            summary.network_wake, case.expected_network_wake,
+            "{}",
+            case.name
+        );
+        let expected_exit_map: BTreeMap<String, usize> = case
+            .expected_exit_reasons
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v))
+            .collect();
+        assert_eq!(
+            summary.exit_reason_counts, expected_exit_map,
+            "{}",
+            case.name
+        );
+        let expected_wake_map: BTreeMap<String, usize> = case
+            .expected_wake_sources
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v))
+            .collect();
+        assert_eq!(
+            summary.wake_source_counts, expected_wake_map,
+            "{}",
+            case.name
+        );
+
+        let issue = modern_standby_wake_loop_finding("power_battery", &sessions, &wakes)
+            .unwrap_or_else(|| panic!("{}: expected Issue", case.name));
+        assert_eq!(issue.id, MODERN_STANDBY_WAKE_LOOP_ID, "{}", case.name);
+        assert_eq!(issue.severity, Severity::Warning, "{}", case.name);
+        assert!(issue.advice_only && !issue.is_selected, "{}", case.name);
+        assert_eq!(
+            issue.fix_steps.len(),
+            if case.expected_network_wake { 4 } else { 3 },
+            "{}",
+            case.name
+        );
+    }
+}

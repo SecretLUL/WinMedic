@@ -663,3 +663,184 @@ async fn test_fix_unknown_id_returns_error() {
     assert!(res.is_err());
     assert!(res.unwrap_err().contains("Unknown WHEA issue id"));
 }
+
+fn whea_raw_event(id: u32, level: u8, data_xml: &str) -> String {
+    format!(
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-WHEA-Logger' Guid='{{c26c4f3c-3f66-4e99-8f8a-39405cfed220}}'/><EventID>{id}</EventID><Level>{level}</Level><TimeCreated SystemTime='2026-08-20T10:15:30.0000000Z'/></System><EventData>{data_xml}</EventData></Event>"
+    )
+}
+
+#[test]
+fn test_empty_xml_data_tags_fall_back_and_return_none() {
+    let cases = [
+        (
+            "self-closing PrimaryDeviceName falls back to VendorID/DeviceID",
+            whea_raw_event(
+                17,
+                3,
+                "<Data Name='Bus'>0x2</Data><Data Name='Device'>0x0</Data><Data Name='Function'>0x0</Data><Data Name='VendorID'>0x10ec</Data><Data Name='DeviceID'>0x8168</Data><Data Name='PrimaryDeviceName'/>",
+            ),
+            Some("0x2:0x0:0x0"),
+            Some(r"PCI\VEN_10EC&DEV_8168"),
+            None,
+        ),
+        (
+            "empty PrimaryDeviceName tag falls back to VendorID/DeviceID",
+            whea_raw_event(
+                17,
+                3,
+                "<Data Name='Bus'>0x0</Data><Data Name='Device'>0x1c</Data><Data Name='Function'>0x5</Data><Data Name='VendorID'>0x8086</Data><Data Name='DeviceID'>0xa33d</Data><Data Name='PrimaryDeviceName'></Data>",
+            ),
+            Some("0x0:0x1c:0x5"),
+            Some(r"PCI\VEN_8086&DEV_A33D"),
+            None,
+        ),
+        (
+            "whitespace-only PrimaryDeviceName falls back to VendorID/DeviceID",
+            whea_raw_event(
+                16,
+                2,
+                "<Data Name='Bus'> 0x0 </Data><Data Name='Device'>0x1</Data><Data Name='Function'>0x0</Data><Data Name='VendorID'>0x10de</Data><Data Name='DeviceID'>0x2684</Data><Data Name='PrimaryDeviceName'>   </Data>",
+            ),
+            Some("0x0:0x1:0x0"),
+            Some(r"PCI\VEN_10DE&DEV_2684"),
+            None,
+        ),
+        (
+            "empty PrimaryDeviceName without VendorID/DeviceID yields None",
+            whea_raw_event(
+                17,
+                3,
+                "<Data Name='Bus'>0x0</Data><Data Name='Device'>0x1c</Data><Data Name='Function'>0x5</Data><Data Name='PrimaryDeviceName'/>",
+            ),
+            Some("0x0:0x1c:0x5"),
+            None,
+            None,
+        ),
+        (
+            "empty MciAddr falls back to PhysicalAddress",
+            whea_raw_event(
+                47,
+                3,
+                "<Data Name='MciAddr'/><Data Name='PhysicalAddress'>0x1f4c8000</Data>",
+            ),
+            None,
+            None,
+            Some("0x1f4c8000"),
+        ),
+        (
+            "whitespace-only MciAddr falls back to PhysicalAddress",
+            whea_raw_event(
+                46,
+                2,
+                "<Data Name='MciAddr'>  </Data><Data Name='PhysicalAddress'>0x2a000000</Data>",
+            ),
+            None,
+            None,
+            Some("0x2a000000"),
+        ),
+        (
+            "empty Bus/Device/Function part yields None BDF",
+            whea_raw_event(
+                17,
+                3,
+                "<Data Name='Bus'/><Data Name='Device'>0x1</Data><Data Name='Function'>0x0</Data><Data Name='ErrorSource'/><Data Name='MciStat'>  </Data>",
+            ),
+            None,
+            None,
+            None,
+        ),
+    ];
+
+    for (label, xml, expected_bdf, expected_device, expected_addr) in cases {
+        let events = parse_whea_output(&xml);
+        assert_eq!(events.len(), 1, "{label}");
+        let record = &events[0];
+        assert_eq!(record.bus_dev_func.as_deref(), expected_bdf, "{label}");
+        assert_eq!(
+            record.primary_device_name.as_deref(),
+            expected_device,
+            "{label}"
+        );
+        assert_eq!(record.mci_addr.as_deref(), expected_addr, "{label}");
+        assert_ne!(record.error_source.as_deref(), Some(""), "{label}");
+        assert_ne!(record.mci_stat.as_deref(), Some(""), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn test_scan_with_empty_xml_data_tags_preserves_fallbacks() {
+    // Event 17 with self-closing PrimaryDeviceName and VendorID/DeviceID -> PCI\VEN_...&DEV_...
+    let with_ids = scan_with(whea_raw_event(
+        17,
+        3,
+        "<Data Name='Bus'>0x2</Data><Data Name='Device'>0x0</Data><Data Name='Function'>0x0</Data><Data Name='VendorID'>0x10ec</Data><Data Name='DeviceID'>0x8168</Data><Data Name='PrimaryDeviceName'/>",
+    ))
+    .await;
+    assert_eq!(with_ids.len(), 1);
+    assert_eq!(with_ids[0].id, "whea_pcie_bus_error");
+    assert!(
+        with_ids[0]
+            .technical_details
+            .lines()
+            .any(|line| line == r"Device ID: PCI\VEN_10EC&DEV_8168"),
+        "{}",
+        with_ids[0].technical_details
+    );
+
+    // Event 17 with self-closing PrimaryDeviceName and no VendorID/DeviceID -> generic fallback
+    let without_ids = scan_with(whea_raw_event(
+        17,
+        3,
+        "<Data Name='Bus'>0x0</Data><Data Name='Device'>0x1c</Data><Data Name='Function'>0x5</Data><Data Name='PrimaryDeviceName'/>",
+    ))
+    .await;
+    assert_eq!(without_ids.len(), 1);
+    assert_eq!(without_ids[0].id, "whea_pcie_bus_error");
+    assert!(
+        without_ids[0]
+            .technical_details
+            .lines()
+            .any(|line| line == "Device ID: Generic PCI Express Device"),
+        "{}",
+        without_ids[0].technical_details
+    );
+
+    // Fatal Event 16 with self-closing PrimaryDeviceName and no VendorID/DeviceID -> omits blank Device ID line
+    let fatal_without_ids = scan_with(whea_raw_event(
+        16,
+        2,
+        "<Data Name='Bus'>0x0</Data><Data Name='Device'>0x1</Data><Data Name='Function'>0x0</Data><Data Name='PrimaryDeviceName'/>",
+    ))
+    .await;
+    assert_eq!(fatal_without_ids.len(), 1);
+    assert_eq!(fatal_without_ids[0].id, "whea_storage_platform_error");
+    assert_eq!(fatal_without_ids[0].severity, Severity::Critical);
+    assert!(
+        !fatal_without_ids[0]
+            .technical_details
+            .lines()
+            .any(|line| line.starts_with("Device ID:")),
+        "{}",
+        fatal_without_ids[0].technical_details
+    );
+
+    // Memory Event 47 with self-closing MciAddr and populated PhysicalAddress
+    let mem_issues = scan_with(whea_raw_event(
+        47,
+        3,
+        "<Data Name='MciAddr'/><Data Name='PhysicalAddress'>0x1f4c8000</Data>",
+    ))
+    .await;
+    assert_eq!(mem_issues.len(), 1);
+    assert_eq!(mem_issues[0].id, "whea_memory_error");
+    assert_eq!(mem_issues[0].severity, Severity::Critical);
+    assert!(
+        mem_issues[0]
+            .technical_details
+            .lines()
+            .any(|line| line == "Addresses: 0x1f4c8000"),
+        "{}",
+        mem_issues[0].technical_details
+    );
+}

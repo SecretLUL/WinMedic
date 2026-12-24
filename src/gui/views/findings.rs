@@ -215,6 +215,7 @@ pub fn build_state(app: &App, models: &UiModels) -> FindingsState {
         FindingDetail {
             has_selection: true,
             issue_index: issue_index as i32,
+            issue_id: issue.id.clone().into(),
             title: issue.title.clone().into(),
             category_line: format_category_line(&issue.category, module_name).into(),
             severity: severity_int(issue.severity),
@@ -240,6 +241,7 @@ pub fn build_state(app: &App, models: &UiModels) -> FindingsState {
         FindingDetail {
             has_selection: false,
             issue_index: -1,
+            issue_id: SharedString::new(),
             title: SharedString::new(),
             category_line: SharedString::new(),
             severity: 0,
@@ -407,5 +409,45 @@ mod tests {
         assert_eq!(row.status_badge_tone, 3);
         assert!(!row.is_selected && state1.detail.risk_tone == 2);
         assert!(state1.detail.fix_warnings.row_count() >= 1);
+    }
+
+    #[test]
+    fn detail_issue_id_changes_when_archiving_shifts_successor_into_same_index() {
+        let mut app = App::new();
+        app.issues = vec![
+            make_issue(
+                "first",
+                "network",
+                Severity::Critical,
+                RiskScore::Low,
+                false,
+            ),
+            make_issue(
+                "second",
+                "network",
+                Severity::Warning,
+                RiskScore::Low,
+                false,
+            ),
+        ];
+
+        let before = build(&app);
+        assert!(before.detail.has_selection);
+        assert_eq!(before.detail.issue_index, 0);
+        assert_eq!(before.detail.issue_id.as_str(), "first");
+
+        app.archive_issue(0);
+
+        let after = build(&app);
+        assert!(after.detail.has_selection);
+        assert_eq!(after.detail.issue_index, 0);
+        assert_eq!(after.detail.issue_id.as_str(), "second");
+        assert_ne!(after.detail.issue_id, before.detail.issue_id);
+
+        app.archive_issue(0);
+        let empty = build(&app);
+        assert!(!empty.detail.has_selection);
+        assert_eq!(empty.detail.issue_index, -1);
+        assert!(empty.detail.issue_id.is_empty());
     }
 }

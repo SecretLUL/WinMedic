@@ -2336,7 +2336,7 @@ impl SafeRegistry {
                     .store
                     .query_key(key, *view, false)
                     .await
-                    .map_err(&map_err)?
+                    .map_err(map_err)?
                     .is_some();
                 if !exists {
                     return Ok(None);
@@ -2366,7 +2366,7 @@ impl SafeRegistry {
                     .store
                     .read_value(key, ValueTarget::Named(name), *view)
                     .await
-                    .map_err(&map_err)?
+                    .map_err(map_err)?
                     .is_some();
                 if val_exists {
                     mgr.export_value_with_store(&*self.store, key, name, *view, description)

@@ -1,7 +1,7 @@
 //! Self-contained HTML diagnostic report renderer.
 
 use crate::engine::issue::{Issue, Severity};
-use crate::engine::reporter::{Status, archived_note, report_hostname, status_counts};
+use crate::engine::reporter::{ReportInput, Status, archived_note, status_counts};
 use crate::engine::scan_diff::{ScanDiff, SnapshotIssue};
 use crate::safety::audit::AuditEntry;
 
@@ -489,19 +489,11 @@ fn render_audit_section(audit_entries: &[AuditEntry]) -> String {
     )
 }
 
-pub(super) fn render(
-    issues: &[Issue],
-    health_score: u8,
-    audit_entries: &[AuditEntry],
-    archived: usize,
-    not_checked: &[String],
-    scan_diff: Option<&ScanDiff>,
-) -> String {
+pub(super) fn render(input: &ReportInput<'_>, hostname: &str) -> String {
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let hostname = report_hostname();
 
-    let (crit_count, warn_count, _) = Severity::counts(issues);
-    let (fixed_count, restart_count, open_count) = status_counts(issues);
+    let (crit_count, warn_count, _) = Severity::counts(input.issues);
+    let (fixed_count, restart_count, open_count) = status_counts(input.issues);
     // A third number only when a repair waits for the restart, so a
     // report of a scan reads as it always did.
     let (counts_label, waiting) = if restart_count > 0 {
@@ -513,17 +505,17 @@ pub(super) fn render(
         ("Fixed / open", String::new())
     };
 
-    let health_color = if health_score >= 80 {
+    let health_color = if input.health_score >= 80 {
         "#10b981" // Emerald
-    } else if health_score >= 50 {
+    } else if input.health_score >= 50 {
         "#f59e0b" // Amber
     } else {
         "#ef4444" // Coral Red
     };
 
-    let issues_html = render_issues_section(issues);
-    let diff_html = render_diff_section(scan_diff);
-    let audit_html = render_audit_section(audit_entries);
+    let issues_html = render_issues_section(input.issues);
+    let diff_html = render_diff_section(input.scan_diff);
+    let audit_html = render_audit_section(input.audit_entries);
 
     format!(
         r#"<!DOCTYPE html>
@@ -594,21 +586,22 @@ pub(super) fn render(
 "#,
         css = REPORT_CSS,
         logo = LOGO_SVG,
-        hostname = escape_html(&hostname),
+        hostname = escape_html(hostname),
         timestamp = timestamp,
         health_color = health_color,
-        health_score = health_score,
-        total_issues = issues.len(),
+        health_score = input.health_score,
+        total_issues = input.issues.len(),
         crit_count = crit_count,
         warn_count = warn_count,
         counts_label = counts_label,
         fixed_count = fixed_count,
         waiting = waiting,
         open_count = open_count,
-        archived_html = archived_note(archived)
+        archived_html = archived_note(input.archived)
             .map(|note| format!("<p class=\"meta-text\">{note}</p>"))
             .unwrap_or_default(),
-        not_checked_html = not_checked
+        not_checked_html = input
+            .not_checked
             .iter()
             .map(|note| format!(
                 "<p class=\"meta-text\" style=\"color: var(--amber); margin-bottom: 12px;\"><strong>{}</strong></p>",

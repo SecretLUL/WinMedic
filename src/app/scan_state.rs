@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::engine::issue::{Issue, Severity};
+use crate::engine::scan_diff::ScanDiff;
 use crate::modules::clock_restart::RESTART_OVERDUE;
 use crate::modules::windows_updates::REBOOT_PENDING;
 use crate::modules::{ModuleStatus, NotChecked};
@@ -97,6 +98,10 @@ pub struct ScanState {
     /// Windows' boot counter when the scan was saved, see [`current_boot_id`].
     #[serde(default)]
     pub boot_id: Option<u32>,
+    /// Before/after diff computed when this scan completed, if a previous
+    /// completed scan baseline existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_diff: Option<ScanDiff>,
 }
 
 /// Windows' boot counter, one more on every start: `BootId` under
@@ -160,6 +165,7 @@ impl ScanState {
             scan_duration_secs,
             boot_time_secs: current_boot_time(),
             boot_id: current_boot_id(),
+            scan_diff: None,
         }
     }
 
@@ -172,6 +178,12 @@ impl ScanState {
     /// The findings of the same scan that the user archived.
     pub fn with_archived(mut self, archived_issues: Vec<Issue>) -> Self {
         self.archived_issues = archived_issues;
+        self
+    }
+
+    /// The before/after diff computed when this scan completed.
+    pub fn with_scan_diff(mut self, scan_diff: Option<ScanDiff>) -> Self {
+        self.scan_diff = scan_diff;
         self
     }
 
@@ -291,7 +303,7 @@ mod tests {
         let dir = TempDir::new("scan_state_rt");
         let tmp = dir.join("scan.json");
 
-        // 1. Round-trip with archived issues, module statuses, duration, and not_checked.
+        // 1. Round-trip with archived issues, module statuses, duration, not_checked, and scan_diff.
         let issue = finding("test_iss", Severity::Critical);
         let mut archived = issue.clone();
         archived.id = "archived_iss".to_string();
@@ -301,9 +313,21 @@ mod tests {
             "[DSK]".to_string(),
             ModuleStatus::Critical(1),
         )];
+        let prev_snap = crate::engine::scan_diff::ScanSnapshot::from_issues_at(
+            &[finding("old_iss", Severity::Warning)],
+            90,
+            "2026-12-19 08:00:00",
+        );
+        let curr_snap = crate::engine::scan_diff::ScanSnapshot::from_issues_at(
+            std::slice::from_ref(&issue),
+            75,
+            "2026-12-19 09:00:00",
+        );
+        let expected_diff = prev_snap.diff_against(&curr_snap);
         let state = ScanState::new(75, vec![issue], statuses, Some(12))
             .with_archived(vec![archived])
-            .with_not_checked(NotChecked::of("storage", &["Not checked.".to_string()]));
+            .with_not_checked(NotChecked::of("storage", &["Not checked.".to_string()]))
+            .with_scan_diff(Some(expected_diff.clone()));
         state.save_to(&tmp).unwrap();
 
         let loaded = ScanState::load_from(&tmp).expect("loads saved state");
@@ -313,13 +337,17 @@ mod tests {
         assert_eq!(loaded.module_statuses.len(), 1);
         assert_eq!(loaded.scan_duration_secs, Some(12));
         assert_eq!(loaded.not_checked[0].module_id, "storage");
+        assert_eq!(loaded.scan_diff, Some(expected_diff));
 
-        // Older file lacking not_checked loads cleanly; file lacking format is rejected.
+        // Older file lacking not_checked and scan_diff loads cleanly; file lacking format is rejected.
         let mut older = serde_json::to_value(&state).unwrap();
         assert_eq!(older["format"], FORMAT);
         older.as_object_mut().unwrap().remove("not_checked");
+        older.as_object_mut().unwrap().remove("scan_diff");
         std::fs::write(&tmp, older.to_string()).unwrap();
-        assert!(ScanState::load_from(&tmp).unwrap().not_checked.is_empty());
+        let older_loaded = ScanState::load_from(&tmp).unwrap();
+        assert!(older_loaded.not_checked.is_empty());
+        assert_eq!(older_loaded.scan_diff, None);
 
         older.as_object_mut().unwrap().remove("format");
         std::fs::write(&tmp, older.to_string()).unwrap();

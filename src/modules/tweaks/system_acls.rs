@@ -8,9 +8,12 @@
 //! Detection reads each folder's security descriptor directly via Win32 SIDs
 //! and access masks ([`crate::utils::acl`]) without spawning subprocesses or
 //! parsing localized `icacls` text. Repair is strictly non-recursive (never
-//! passes `/T`), backs up the current SDDL before changing anything, targets
-//! only the offending non-admin SIDs using language-independent `*S-1-...`
-//! syntax, transfers ownership last, and re-inspects the folder to verify.
+//! passes `/T`), backs up the current SDDL before changing anything,
+//! temporarily takes ownership as `BUILTIN\Administrators` when editing DACLs
+//! on folders owned by `TrustedInstaller`, `SYSTEM`, or an untrusted account,
+//! targets only the offending non-admin SIDs using language-independent
+//! `*S-1-...` syntax, always restores ownership afterward (even if a mid-way
+//! DACL edit fails), and re-inspects the folder to verify.
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::{ModuleConfig, Unchecked};
@@ -187,6 +190,7 @@ pub struct OffendingAccount {
 /// Evaluated permission finding on a single critical Windows directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemAclFinding {
+    pub current_owner: Account,
     pub untrusted_owner: Option<Account>,
     pub null_dacl: bool,
     pub offending_accounts: Vec<OffendingAccount>,
@@ -287,6 +291,7 @@ pub fn evaluate_dir_security(
     };
 
     let finding = SystemAclFinding {
+        current_owner: owner.clone(),
         untrusted_owner,
         null_dacl,
         offending_accounts,
@@ -321,18 +326,60 @@ pub struct IcaclsCommand {
     pub summary: String,
 }
 
+/// Structured, strictly non-recursive `icacls.exe` repair plan for a single
+/// system directory.
+///
+/// Separating temporary ownership handover (`take_owner`) and final owner
+/// restoration (`restore_owner`) from `dacl_commands` lets [`fix`] guarantee
+/// that `restore_owner` runs even if a mid-way DACL command fails, while
+/// [`Self::commands`] flattens the exact execution order for dry-run summaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairPlan {
+    pub take_owner: Option<IcaclsCommand>,
+    pub dacl_commands: Vec<IcaclsCommand>,
+    pub restore_owner: Option<IcaclsCommand>,
+    pub expected_owner_sid: Option<String>,
+    pub expected_owner_name: Option<String>,
+}
+
+impl RepairPlan {
+    pub fn is_empty(&self) -> bool {
+        self.take_owner.is_none() && self.dacl_commands.is_empty() && self.restore_owner.is_none()
+    }
+
+    pub fn commands(&self) -> Vec<IcaclsCommand> {
+        let mut out = Vec::with_capacity(
+            usize::from(self.take_owner.is_some())
+                + self.dacl_commands.len()
+                + usize::from(self.restore_owner.is_some()),
+        );
+        if let Some(cmd) = &self.take_owner {
+            out.push(cmd.clone());
+        }
+        out.extend(self.dacl_commands.iter().cloned());
+        if let Some(cmd) = &self.restore_owner {
+            out.push(cmd.clone());
+        }
+        out
+    }
+}
+
 fn sid_arg(sid: &str) -> String {
     format!("*{sid}")
 }
 
-fn push_cmd(out: &mut Vec<IcaclsCommand>, path: &str, args: &[&str], summary: impl Into<String>) {
+fn make_cmd(path: &str, args: &[&str], summary: impl Into<String>) -> IcaclsCommand {
     let mut full = Vec::with_capacity(args.len() + 1);
     full.push(path.to_string());
     full.extend(args.iter().map(|s| (*s).to_string()));
-    out.push(IcaclsCommand {
+    IcaclsCommand {
         args: full,
         summary: summary.into(),
-    });
+    }
+}
+
+fn push_cmd(out: &mut Vec<IcaclsCommand>, path: &str, args: &[&str], summary: impl Into<String>) {
+    out.push(make_cmd(path, args, summary));
 }
 
 fn push_dacl_arg(args: &mut Vec<String>, flag: &str, value: impl Into<String>) {
@@ -422,10 +469,37 @@ fn push_default_grants_for_null_dacl(
     steps.push(step);
 }
 
-/// Build the ordered, strictly non-recursive `icacls.exe` repair plan for
+fn restore_owner_target<'a>(
+    target: &'a SystemDirTarget,
+    finding: &'a SystemAclFinding,
+) -> (&'a str, &'a str) {
+    if finding.untrusted_owner.is_none()
+        && matches!(
+            finding.current_owner.sid.as_str(),
+            TRUSTED_INSTALLER_SID | SYSTEM_SID
+        )
+    {
+        let display = if finding.current_owner.name.trim().is_empty() {
+            finding.current_owner.sid.as_str()
+        } else {
+            finding.current_owner.name.as_str()
+        };
+        (finding.current_owner.sid.as_str(), display)
+    } else {
+        (target.default_owner_sid, target.default_owner_name)
+    }
+}
+
+/// Build the structured, strictly non-recursive `icacls.exe` repair plan for
 /// `target` given `finding`.
 ///
 /// Key invariants:
+/// - When DACL edits are needed and the folder is not already owned by
+///   `BUILTIN\Administrators` (e.g. `TrustedInstaller`-owned protected folders
+///   where `Administrators` holds only `(M)` without `WRITE_DAC`, or folders
+///   owned by `SYSTEM` or an untrusted account), ownership is temporarily taken
+///   as `*S-1-5-32-544` before any DACL command and restored afterward (both on
+///   success and on mid-way DACL failure).
 /// - Every offending SID that gets downgraded is stripped with `/remove:g`
 ///   *before* `/grant` re-adds its Windows-standard ACEs: `icacls /grant:r`
 ///   only replaces explicit ACEs with identical inheritance flags and would
@@ -433,20 +507,20 @@ fn push_default_grants_for_null_dacl(
 /// - All `/remove:g` and `/grant` edits are batched into a single `icacls.exe`
 ///   invocation so Windows (`SetNamedSecurityInfoW`) only runs NTFS inheritance
 ///   propagation once instead of repeating it per ACE.
-/// - Ownership is always transferred last so elevated DACL edits never lose
-///   owner-based `WRITE_DAC` mid-way.
-pub fn build_repair_commands(
+/// - Final ownership restoration is always the last command so elevated DACL
+///   edits never lose owner-based `WRITE_DAC` mid-way.
+pub fn build_repair_plan(
     target: &SystemDirTarget,
     finding: &SystemAclFinding,
-) -> Result<Vec<IcaclsCommand>, String> {
+) -> Result<RepairPlan, String> {
     let path = target.path.to_string_lossy().into_owned();
-    let mut cmds = Vec::new();
+    let mut dacl_commands = Vec::new();
 
     if target.allow_inheritance_disable()
         && (finding.needs_inheritance_disable() || finding.null_dacl)
     {
         push_cmd(
-            &mut cmds,
+            &mut dacl_commands,
             &path,
             &["/inheritance:d"],
             format!("Disable ACL inheritance on {path} (non-recursive)"),
@@ -542,22 +616,58 @@ pub fn build_repair_commands(
         let mut full = Vec::with_capacity(dacl_args.len() + 1);
         full.push(path.clone());
         full.extend(dacl_args);
-        cmds.push(IcaclsCommand {
+        dacl_commands.push(IcaclsCommand {
             args: full,
             summary: format!("Update DACL on {path}: {}", dacl_steps.join("; ")),
         });
     }
 
-    if finding.untrusted_owner.is_some() {
-        push_cmd(
-            &mut cmds,
-            &path,
-            &["/setowner", &sid_arg(target.default_owner_sid)],
-            format!("Restore owner of {path} to {}", target.default_owner_name),
-        );
-    }
+    let has_dacl_edits = !dacl_commands.is_empty();
+    let needs_temp_admin_owner = has_dacl_edits && finding.current_owner.sid != ADMINISTRATORS_SID;
 
-    Ok(cmds)
+    let take_owner = needs_temp_admin_owner.then(|| {
+        make_cmd(
+            &path,
+            &["/setowner", &sid_arg(ADMINISTRATORS_SID)],
+            format!(
+                "Temporarily take ownership of {path} as Administrators for DACL repair (non-recursive)"
+            ),
+        )
+    });
+
+    let (restore_owner, expected_owner_sid, expected_owner_name) =
+        if needs_temp_admin_owner || finding.untrusted_owner.is_some() {
+            let (owner_sid, owner_name) = restore_owner_target(target, finding);
+            let cmd = make_cmd(
+                &path,
+                &["/setowner", &sid_arg(owner_sid)],
+                format!("Restore owner of {path} to {owner_name}"),
+            );
+            (
+                Some(cmd),
+                Some(owner_sid.to_string()),
+                Some(owner_name.to_string()),
+            )
+        } else {
+            (None, None, None)
+        };
+
+    Ok(RepairPlan {
+        take_owner,
+        dacl_commands,
+        restore_owner,
+        expected_owner_sid,
+        expected_owner_name,
+    })
+}
+
+/// Build the ordered, strictly non-recursive `icacls.exe` repair command list
+/// for `target` given `finding`.
+pub fn build_repair_commands(
+    target: &SystemDirTarget,
+    finding: &SystemAclFinding,
+) -> Result<Vec<IcaclsCommand>, String> {
+    Ok(build_repair_plan(target, finding)?.commands())
 }
 
 fn format_backup_snapshot(target: &SystemDirTarget, finding: &SystemAclFinding) -> String {
@@ -565,10 +675,11 @@ fn format_backup_snapshot(target: &SystemDirTarget, finding: &SystemAclFinding) 
         "# WinMedic ACL backup before non-recursive repair".to_string(),
         format!("# Timestamp: {}", chrono::Local::now().to_rfc3339()),
         format!("# Path: {}", target.path.display()),
+        format!(
+            "# Previous owner: {} ({})",
+            finding.current_owner.name, finding.current_owner.sid
+        ),
     ];
-    if let Some(owner) = &finding.untrusted_owner {
-        lines.push(format!("# Previous owner: {} ({})", owner.name, owner.sid));
-    }
     if finding.null_dacl {
         lines.push("# Previous DACL: NULL (everyone full control)".to_string());
     } else if !finding.offending_accounts.is_empty() {
@@ -718,8 +829,33 @@ pub(crate) async fn scan(
     issues
 }
 
+async fn run_icacls_command(runner: &dyn CommandRunner, cmd: &IcaclsCommand) -> Result<(), String> {
+    let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+    let out = runner
+        .run("icacls.exe", &arg_refs, ICACLS_TIMEOUT)
+        .await
+        .map_err(|e| format!("icacls.exe failed while trying to {} ({e})", cmd.summary))?;
+    if !out.success {
+        let detail = if out.stderr.trim().is_empty() {
+            out.stdout.trim()
+        } else {
+            out.stderr.trim()
+        };
+        let code = out
+            .exit_code
+            .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+        return Err(format!(
+            "icacls.exe exited {code} while trying to {} ({detail})",
+            cmd.summary
+        ));
+    }
+    Ok(())
+}
+
 /// Back up the current ACL snapshot, apply strictly non-recursive `icacls.exe`
-/// repairs, and re-inspect the directory to verify the fix succeeded.
+/// repairs (with temporary Administrators ownership and guaranteed restoration
+/// when editing DACLs on non-Admin-owned folders), and re-inspect the directory
+/// to verify the fix succeeded.
 pub(crate) async fn fix(
     issue_id: &str,
     runner: &dyn CommandRunner,
@@ -753,8 +889,8 @@ pub(crate) async fn fix(
         }
     };
 
-    let commands = build_repair_commands(&target, &finding)?;
-    if commands.is_empty() {
+    let plan = build_repair_plan(&target, &finding)?;
+    if plan.is_empty() {
         return Ok(format!(
             "{} requires no permission changes.",
             target.path.display()
@@ -791,33 +927,43 @@ pub(crate) async fn fix(
     })?;
     let backup_path = PathBuf::from(&backup_record.file_path);
 
-    for cmd in &commands {
-        let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-        let out = runner
-            .run("icacls.exe", &arg_refs, ICACLS_TIMEOUT)
+    let mut took_temp_ownership = false;
+    if let Some(take_cmd) = &plan.take_owner {
+        run_icacls_command(runner, take_cmd)
             .await
-            .map_err(|e| {
-                format!(
-                    "icacls.exe failed while trying to {} ({e}). Backup saved at {}.",
-                    cmd.summary,
-                    backup_path.display()
-                )
-            })?;
-        if !out.success {
-            let detail = if out.stderr.trim().is_empty() {
-                out.stdout.trim()
-            } else {
-                out.stderr.trim()
-            };
-            let code = out
-                .exit_code
-                .map_or_else(|| "unknown".to_string(), |c| c.to_string());
-            return Err(format!(
-                "icacls.exe exited {code} while trying to {} ({detail}). Backup saved at {}.",
-                cmd.summary,
-                backup_path.display()
-            ));
+            .map_err(|e| format!("{e}. Backup saved at {}.", backup_path.display()))?;
+        took_temp_ownership = true;
+    }
+
+    let mut dacl_error: Option<String> = None;
+    for cmd in &plan.dacl_commands {
+        if let Err(err) = run_icacls_command(runner, cmd).await {
+            dacl_error = Some(err);
+            break;
         }
+    }
+
+    if let Some(err) = dacl_error {
+        if took_temp_ownership && let Some(restore_cmd) = &plan.restore_owner {
+            return match run_icacls_command(runner, restore_cmd).await {
+                Ok(()) => Err(format!(
+                    "{err}. Ownership was restored ({}). Backup saved at {}.",
+                    restore_cmd.summary,
+                    backup_path.display()
+                )),
+                Err(restore_err) => Err(format!(
+                    "{err}. Also failed to restore ownership: {restore_err}. Backup saved at {}.",
+                    backup_path.display()
+                )),
+            };
+        }
+        return Err(format!("{err}. Backup saved at {}.", backup_path.display()));
+    }
+
+    if let Some(restore_cmd) = &plan.restore_owner {
+        run_icacls_command(runner, restore_cmd)
+            .await
+            .map_err(|e| format!("{e}. Backup saved at {}.", backup_path.display()))?;
     }
 
     let after = inspect_async(Arc::clone(inspector), target.path.clone())
@@ -850,6 +996,27 @@ pub(crate) async fn fix(
             backup_path.display()
         ));
     }
+    if let Some(expected_sid) = &plan.expected_owner_sid {
+        let actual_owner = after.owner.as_ref();
+        let owner_matches = actual_owner.is_some_and(|o| o.sid.eq_ignore_ascii_case(expected_sid));
+        if !owner_matches {
+            let actual_desc = actual_owner.map_or_else(
+                || "unknown".to_string(),
+                |o| format!("{} ({})", o.name, o.sid),
+            );
+            let expected_desc = plan
+                .expected_owner_name
+                .as_deref()
+                .unwrap_or(expected_sid.as_str());
+            return Err(format!(
+                "Ownership of {} was not restored to {} (current owner: {}). Backup saved at {}.",
+                target.path.display(),
+                expected_desc,
+                actual_desc,
+                backup_path.display()
+            ));
+        }
+    }
 
     Ok(format!(
         "Restored standard non-recursive permissions on {} (backup: {}).",
@@ -862,7 +1029,7 @@ pub(crate) async fn fix(
 mod tests {
     use super::*;
     use crate::utils::acl::{DirGrant, Grant};
-    use crate::utils::cmd::MockCommandRunner;
+    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::test_tmp::TempDir;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1211,13 +1378,17 @@ mod tests {
             );
             assert_eq!(cmd.args[0], r"C:\");
         }
-        // All DACL edits are batched into one icacls call, followed by /setowner.
+        // Temporary Administrators ownership, one batched DACL call, then final /setowner.
         assert_eq!(
             cmds.len(),
-            2,
-            "expected 1 DACL call + 1 /setowner call: {cmds:?}"
+            3,
+            "expected temp /setowner + 1 DACL call + final /setowner: {cmds:?}"
         );
-        let dacl = &cmds[0].args;
+        assert_eq!(
+            cmds[0].args,
+            vec![r"C:\", "/setowner", &format!("*{ADMINISTRATORS_SID}")]
+        );
+        let dacl = &cmds[1].args;
         // Every downgraded SID must be stripped with /remove:g before /grant
         // so explicit ACEs with different inheritance flags (like (OI)(CI)(F))
         // are removed cleanly.
@@ -1242,7 +1413,7 @@ mod tests {
                 "/remove:g must precede /grant for {sid}: {dacl:?}"
             );
         }
-        // Ownership transfer MUST be the final command.
+        // Ownership restoration MUST be the final command.
         let last = cmds.last().unwrap();
         assert_eq!(
             last.args,
@@ -1268,8 +1439,17 @@ mod tests {
         assert!(finding.needs_inheritance_disable());
 
         let cmds = build_repair_commands(&target, &finding).unwrap();
-        assert_eq!(cmds[0].args, vec![r"C:\Program Files", "/inheritance:d"]);
-        let dacl = &cmds[1].args;
+        assert_eq!(cmds.len(), 4, "unexpected plan: {cmds:?}");
+        assert_eq!(
+            cmds[0].args,
+            vec![
+                r"C:\Program Files",
+                "/setowner",
+                &format!("*{ADMINISTRATORS_SID}")
+            ]
+        );
+        assert_eq!(cmds[1].args, vec![r"C:\Program Files", "/inheritance:d"]);
+        let dacl = &cmds[2].args;
         assert!(
             dacl.windows(2)
                 .any(|w| w[0] == "/remove:g" && w[1] == format!("*{USERS_SID}"))
@@ -1277,6 +1457,14 @@ mod tests {
         assert!(
             dacl.windows(2)
                 .any(|w| w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(RX)"))
+        );
+        assert_eq!(
+            cmds[3].args,
+            vec![
+                r"C:\Program Files",
+                "/setowner",
+                &format!("*{TRUSTED_INSTALLER_SID}")
+            ]
         );
     }
 
@@ -1298,8 +1486,17 @@ mod tests {
 
         let finding = evaluate_dir_security(&target, &sec).unwrap().unwrap();
         let cmds = build_repair_commands(&target, &finding).unwrap();
+        assert_eq!(cmds.len(), 3, "unexpected plan: {cmds:?}");
+        assert_eq!(
+            cmds[0].args,
+            vec![
+                r"C:\ProgramData",
+                "/setowner",
+                &format!("*{ADMINISTRATORS_SID}")
+            ]
+        );
         assert!(
-            cmds[0].args.windows(2).any(|w| {
+            cmds[1].args.windows(2).any(|w| {
                 w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)")
             })
         );
@@ -1457,8 +1654,17 @@ mod tests {
         let finding = evaluate_dir_security(&target, &sec).unwrap().unwrap();
         assert!(finding.null_dacl);
         let cmds = build_repair_commands(&target, &finding).unwrap();
-        assert_eq!(cmds[0].args, vec![r"C:\Windows", "/inheritance:d"]);
-        let dacl = &cmds[1].args;
+        assert_eq!(cmds.len(), 4, "unexpected plan: {cmds:?}");
+        assert_eq!(
+            cmds[0].args,
+            vec![
+                r"C:\Windows",
+                "/setowner",
+                &format!("*{ADMINISTRATORS_SID}")
+            ]
+        );
+        assert_eq!(cmds[1].args, vec![r"C:\Windows", "/inheritance:d"]);
+        let dacl = &cmds[2].args;
         assert!(
             dacl.windows(2)
                 .any(|w| { w[0] == "/grant" && w[1] == format!("*{TRUSTED_INSTALLER_SID}:(F)") })
@@ -1466,6 +1672,14 @@ mod tests {
         assert!(
             dacl.windows(2)
                 .any(|w| w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(RX)"))
+        );
+        assert_eq!(
+            cmds[3].args,
+            vec![
+                r"C:\Windows",
+                "/setowner",
+                &format!("*{TRUSTED_INSTALLER_SID}")
+            ]
         );
     }
 
@@ -1577,6 +1791,426 @@ mod tests {
             RegBackupManager::with_dir(backup_dir)
                 .list_backups()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn repair_plan_ownership_handover_matrix() {
+        let targets = system_dir_targets(Path::new(r"C:\Windows"));
+        let target_for = |id: &str| {
+            targets
+                .iter()
+                .find(|t| t.issue_id == id)
+                .cloned()
+                .expect("target id must exist")
+        };
+
+        let mut ti_explicit_bad = healthy_protected_system_dir();
+        ti_explicit_bad.grants.as_mut().unwrap().push(dg(
+            USERS_SID,
+            r"BUILTIN\Users",
+            FULL_CONTROL,
+            false,
+            false,
+        ));
+
+        let mut ti_missing_admins = ti_explicit_bad.clone();
+        ti_missing_admins
+            .grants
+            .as_mut()
+            .unwrap()
+            .retain(|entry| entry.grant.account.sid != ADMINISTRATORS_SID);
+
+        let mut system_owned_protected = ti_explicit_bad.clone();
+        system_owned_protected.owner = Some(acct(SYSTEM_SID, r"NT AUTHORITY\SYSTEM"));
+
+        let mut system_program_data_bad = healthy_program_data();
+        system_program_data_bad.grants.as_mut().unwrap().push(dg(
+            USERS_SID,
+            r"BUILTIN\Users",
+            FULL_CONTROL,
+            false,
+            false,
+        ));
+
+        let mut admin_owned_protected = ti_explicit_bad.clone();
+        admin_owned_protected.owner = Some(acct(ADMINISTRATORS_SID, r"BUILTIN\Administrators"));
+
+        let mut untrusted_owner_only = healthy_root();
+        untrusted_owner_only.owner = Some(acct("S-1-5-21-1-2-3-1001", r"PC\User"));
+
+        let mut untrusted_missing_admins = healthy_program_data();
+        untrusted_missing_admins.owner = Some(acct("S-1-5-21-1-2-3-1001", r"PC\User"));
+        untrusted_missing_admins
+            .grants
+            .as_mut()
+            .unwrap()
+            .retain(|entry| entry.grant.account.sid != ADMINISTRATORS_SID);
+
+        struct OwnershipHandoverCase<'a> {
+            case: &'a str,
+            issue_id: &'a str,
+            sec: DirSecurity,
+            expect_take_owner: bool,
+            expect_dacl_cmds: usize,
+            expect_restore_sid: Option<&'a str>,
+        }
+
+        let cases = [
+            OwnershipHandoverCase {
+                case: "trusted_installer_protected_dir_explicit_bad_ace",
+                issue_id: SYSTEM_ACL_WINDOWS_ID,
+                sec: ti_explicit_bad,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
+            },
+            OwnershipHandoverCase {
+                case: "trusted_installer_protected_dir_missing_admins",
+                issue_id: SYSTEM_ACL_PROGRAM_FILES_ID,
+                sec: ti_missing_admins,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
+            },
+            OwnershipHandoverCase {
+                case: "system_owned_protected_dir_preserves_original_trusted_owner",
+                issue_id: SYSTEM_ACL_WINDOWS_ID,
+                sec: system_owned_protected,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(SYSTEM_SID),
+            },
+            OwnershipHandoverCase {
+                case: "system_owned_program_data_bad_users_ace",
+                issue_id: SYSTEM_ACL_PROGRAM_DATA_ID,
+                sec: system_program_data_bad,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(SYSTEM_SID),
+            },
+            OwnershipHandoverCase {
+                case: "admin_owned_protected_dir_skips_temp_ownership",
+                issue_id: SYSTEM_ACL_WINDOWS_ID,
+                sec: admin_owned_protected,
+                expect_take_owner: false,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: None,
+            },
+            OwnershipHandoverCase {
+                case: "untrusted_owner_only_skips_temp_ownership",
+                issue_id: SYSTEM_ACL_ROOT_ID,
+                sec: untrusted_owner_only,
+                expect_take_owner: false,
+                expect_dacl_cmds: 0,
+                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
+            },
+            OwnershipHandoverCase {
+                case: "untrusted_owner_with_missing_admins_takes_temp_ownership",
+                issue_id: SYSTEM_ACL_PROGRAM_DATA_ID,
+                sec: untrusted_missing_admins,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(SYSTEM_SID),
+            },
+        ];
+
+        for OwnershipHandoverCase {
+            case,
+            issue_id,
+            sec,
+            expect_take_owner,
+            expect_dacl_cmds,
+            expect_restore_sid,
+        } in cases
+        {
+            let target = target_for(issue_id);
+            let path = target.path.to_string_lossy().into_owned();
+            let finding = evaluate_dir_security(&target, &sec)
+                .unwrap_or_else(|e| panic!("{case}: unexpected evaluation error: {e}"))
+                .unwrap_or_else(|| panic!("{case}: expected finding"));
+            let plan = build_repair_plan(&target, &finding)
+                .unwrap_or_else(|e| panic!("{case}: unexpected plan error: {e}"));
+
+            if expect_take_owner {
+                let take = plan
+                    .take_owner
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{case}: expected take_owner command"));
+                assert_eq!(
+                    take.args,
+                    vec![
+                        path.clone(),
+                        "/setowner".to_string(),
+                        format!("*{ADMINISTRATORS_SID}"),
+                    ],
+                    "{case}: unexpected take_owner args"
+                );
+            } else {
+                assert!(
+                    plan.take_owner.is_none(),
+                    "{case}: did not expect take_owner: {:?}",
+                    plan.take_owner
+                );
+            }
+
+            assert_eq!(
+                plan.dacl_commands.len(),
+                expect_dacl_cmds,
+                "{case}: unexpected DACL command count: {:?}",
+                plan.dacl_commands
+            );
+
+            match expect_restore_sid {
+                Some(expected_sid) => {
+                    let restore = plan
+                        .restore_owner
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{case}: expected restore_owner command"));
+                    assert_eq!(
+                        restore.args,
+                        vec![
+                            path.clone(),
+                            "/setowner".to_string(),
+                            format!("*{expected_sid}"),
+                        ],
+                        "{case}: unexpected restore_owner args"
+                    );
+                    assert_eq!(
+                        plan.expected_owner_sid.as_deref(),
+                        Some(expected_sid),
+                        "{case}: expected_owner_sid mismatch"
+                    );
+                }
+                None => {
+                    assert!(
+                        plan.restore_owner.is_none(),
+                        "{case}: did not expect restore_owner: {:?}",
+                        plan.restore_owner
+                    );
+                    assert!(plan.expected_owner_sid.is_none(), "{case}");
+                }
+            }
+
+            let flattened = plan.commands();
+            for cmd in &flattened {
+                assert!(
+                    !cmd.args.iter().any(|a| a.eq_ignore_ascii_case("/T")),
+                    "{case}: must never pass /T: {:?}",
+                    cmd.args
+                );
+            }
+
+            // Dry-run issue steps must match: backup + every planned icacls command + verification.
+            let issue = build_issue(&target, &finding);
+            assert_eq!(
+                issue.fix_steps.len(),
+                flattened.len() + 2,
+                "{case}: dry-run fix_steps out of sync with planned commands"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_restores_owner_when_midway_dacl_command_fails() {
+        let take_owner_cmd = format!(
+            "icacls.exe {} /setowner *{ADMINISTRATORS_SID}",
+            r"C:\Program Files"
+        );
+        let inherit_cmd = format!("icacls.exe {} /inheritance:d", r"C:\Program Files");
+        let restore_owner_cmd = format!(
+            "icacls.exe {} /setowner *{TRUSTED_INSTALLER_SID}",
+            r"C:\Program Files"
+        );
+
+        let mut broken_pf = healthy_protected_system_dir();
+        broken_pf.sddl = Some(format!(
+            "O:{TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ));
+        broken_pf.grants.as_mut().unwrap().push(dg(
+            USERS_SID,
+            r"BUILTIN\Users",
+            FULL_CONTROL,
+            false,
+            true,
+        ));
+
+        #[derive(Clone, Copy)]
+        enum FailureMode {
+            TakeOwnerExit5,
+            InheritanceExit5,
+            DaclUpdateExit5,
+            DaclUpdateSpawnErr,
+            InheritanceAndRestoreExit5,
+        }
+
+        let cases = [
+            (
+                "take_owner_fails_skips_dacl_and_restore",
+                FailureMode::TakeOwnerExit5,
+                1usize,
+                false,
+            ),
+            (
+                "inheritance_disable_access_denied",
+                FailureMode::InheritanceExit5,
+                3usize,
+                true,
+            ),
+            (
+                "dacl_update_access_denied",
+                FailureMode::DaclUpdateExit5,
+                4usize,
+                true,
+            ),
+            (
+                "dacl_update_spawn_error",
+                FailureMode::DaclUpdateSpawnErr,
+                4usize,
+                true,
+            ),
+            (
+                "dacl_fails_and_restore_owner_also_fails",
+                FailureMode::InheritanceAndRestoreExit5,
+                3usize,
+                true,
+            ),
+        ];
+
+        for (case, mode, expected_call_count, expect_restore_last) in cases {
+            let tmp = TempDir::new(case);
+            let backup_dir = tmp.path().join("backups");
+            let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![(
+                r"C:\Program Files",
+                vec![Ok(broken_pf.clone())],
+            )]));
+
+            let runner = MockCommandRunner::with_default_success();
+            match mode {
+                FailureMode::TakeOwnerExit5 => {
+                    runner.add_response(
+                        format!("/setowner *{ADMINISTRATORS_SID}"),
+                        CmdOutput::failed(5, "Access is denied."),
+                    );
+                }
+                FailureMode::InheritanceExit5 => {
+                    runner
+                        .add_response("/inheritance:d", CmdOutput::failed(5, "Access is denied."));
+                }
+                FailureMode::DaclUpdateExit5 => {
+                    runner.add_response("/remove:g", CmdOutput::failed(5, "Access is denied."));
+                }
+                FailureMode::DaclUpdateSpawnErr => {
+                    runner.add_error("/remove:g", "spawn failed");
+                }
+                FailureMode::InheritanceAndRestoreExit5 => {
+                    runner
+                        .add_response("/inheritance:d", CmdOutput::failed(5, "Access is denied."));
+                    runner.add_response(
+                        format!("/setowner *{TRUSTED_INSTALLER_SID}"),
+                        CmdOutput::failed(5, "Access is denied."),
+                    );
+                }
+            }
+
+            let res = fix(
+                SYSTEM_ACL_PROGRAM_FILES_ID,
+                &runner,
+                &ModuleConfig::default(),
+                &backup_dir,
+                Path::new(r"C:\Windows"),
+                &inspector,
+            )
+            .await;
+            assert!(res.is_err(), "{case}: expected fix() to fail");
+
+            let executed = runner.executed();
+            assert_eq!(
+                executed.len(),
+                expected_call_count,
+                "{case}: unexpected executed sequence: {executed:?}"
+            );
+            assert_eq!(executed[0], take_owner_cmd, "{case}");
+            if expected_call_count >= 2 {
+                assert_eq!(executed[1], inherit_cmd, "{case}");
+            }
+            if expect_restore_last {
+                assert_eq!(
+                    executed.last().map(String::as_str),
+                    Some(restore_owner_cmd.as_str()),
+                    "{case}: ownership must be restored after mid-way DACL failure: {executed:?}"
+                );
+            } else {
+                assert!(
+                    !executed.contains(&restore_owner_cmd),
+                    "{case}: must not restore ownership when take_owner never succeeded: {executed:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_fails_if_post_verification_sees_unrestored_admin_owner() {
+        let tmp = TempDir::new("system_acl_unrestored_owner");
+        let backup_dir = tmp.path().join("backups");
+
+        let mut broken_win = healthy_protected_system_dir();
+        broken_win.sddl = Some(format!(
+            "O:{TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ));
+        broken_win.grants.as_mut().unwrap().push(dg(
+            USERS_SID,
+            r"BUILTIN\Users",
+            FULL_CONTROL,
+            false,
+            false,
+        ));
+
+        let mut still_admin_owned = healthy_protected_system_dir();
+        still_admin_owned.owner = Some(acct(ADMINISTRATORS_SID, r"BUILTIN\Administrators"));
+        still_admin_owned.sddl = Some(format!(
+            "O:{ADMINISTRATORS_SID}D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ));
+
+        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![(
+            r"C:\Windows",
+            vec![Ok(broken_win), Ok(still_admin_owned)],
+        )]));
+
+        let runner = MockCommandRunner::with_default_success();
+        let res = fix(
+            SYSTEM_ACL_WINDOWS_ID,
+            &runner,
+            &ModuleConfig::default(),
+            &backup_dir,
+            Path::new(r"C:\Windows"),
+            &inspector,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "fix() must fail if post-verification sees Administrators instead of TrustedInstaller"
+        );
+
+        let executed = runner.executed();
+        assert_eq!(
+            executed.len(),
+            3,
+            "expected temp owner + DACL update + restore owner before post-verification: {executed:?}"
+        );
+        assert_eq!(
+            executed[0],
+            format!(
+                "icacls.exe {} /setowner *{ADMINISTRATORS_SID}",
+                r"C:\Windows"
+            )
+        );
+        assert_eq!(
+            executed[2],
+            format!(
+                "icacls.exe {} /setowner *{TRUSTED_INSTALLER_SID}",
+                r"C:\Windows"
+            )
         );
     }
 }

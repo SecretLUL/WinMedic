@@ -27,7 +27,7 @@ use crate::config::{AppConfig, ConfigStatus};
 use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
 use crate::engine::exit_code;
 use crate::engine::issue::Issue;
-use crate::engine::reporter::DiagnosticReporter;
+use crate::engine::reporter::{DiagnosticReporter, REDACTED_HOSTNAME, ReportInput};
 use crate::engine::runner::{
     DiagnosticEngine, PostRepairCleanup, RepairEvent, RepairOptions, ScanEvent,
 };
@@ -403,6 +403,29 @@ impl ScanRenderCtx<'_> {
         redact_str(text, self.output.redact, self.identity)
     }
 
+    fn scrub_path(&self, path: &Path) -> String {
+        let display = path.display().to_string();
+        self.scrub(&display).into_owned()
+    }
+
+    fn format_scan_start_line(&self, prepared: &PreparedScan<'_>) -> String {
+        if let Some(dir) = prepared.offline_dir {
+            format!(
+                "Starting offline WinMedic diagnostics for {}...",
+                self.scrub_path(dir)
+            )
+        } else if let Some(ref selected) = prepared.selected_modules {
+            let ids = selected
+                .iter()
+                .map(|m| m.id())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Starting filtered WinMedic diagnostic engine ({ids})...")
+        } else {
+            "Starting the WinMedic diagnostic engine...".to_string()
+        }
+    }
+
     fn emit_scan_json(
         &self,
         issues: &[Issue],
@@ -412,13 +435,15 @@ impl ScanRenderCtx<'_> {
         scan_diff: Option<&ScanDiff>,
         emit_json: &mut impl FnMut(&str),
     ) {
-        let raw = DiagnosticReporter::to_json_with_diff(
+        let raw = DiagnosticReporter::render_json(&ReportInput {
             issues,
             health_score,
             audit_entries,
-            notes,
+            archived: 0,
+            not_checked: notes,
             scan_diff,
-        );
+            hostname: self.output.redact.then_some(REDACTED_HOSTNAME),
+        });
         if self.output.redact {
             emit_json(&redact_json_str(&raw, self.identity));
         } else {
@@ -434,8 +459,7 @@ impl ScanRenderCtx<'_> {
         scan_cancelled: bool,
         write: impl FnOnce(&Path) -> Result<(), E>,
     ) -> bool {
-        let display = path.display().to_string();
-        let safe_path = self.scrub(&display);
+        let safe_path = self.scrub_path(path);
         if scan_cancelled {
             eprintln!(
                 "The {lower_label} was not written to '{safe_path}': the scan was cancelled."
@@ -507,15 +531,18 @@ struct RepairPhaseOutcome {
 fn prepare_scan_target<'a>(
     target: &'a ScanTarget,
     env: &HeadlessEnv,
+    ctx: &ScanRenderCtx<'_>,
 ) -> Result<PreparedScan<'a>, u8> {
     match target {
         ScanTarget::Offline { windows_dir } => {
             let target = match OfflineTarget::from_windows_dir(windows_dir) {
                 Ok(target) => target,
                 Err(err) => {
-                    return Err(
-                        CliOutcome::stderr(exit_code::USAGE, format!("WinMedic: {err}")).emit(),
-                    );
+                    return Err(CliOutcome::stderr(
+                        exit_code::USAGE,
+                        format!("WinMedic: {}", ctx.scrub(&err)),
+                    )
+                    .emit());
                 }
             };
             let offline_mod = if env.offline_live {
@@ -541,7 +568,7 @@ fn prepare_scan_target<'a>(
                     Err(err) => {
                         return Err(CliOutcome::stderr(
                             exit_code::USAGE,
-                            format!("WinMedic: {err}"),
+                            format!("WinMedic: {}", ctx.scrub(&err.to_string())),
                         )
                         .emit());
                     }
@@ -579,21 +606,7 @@ async fn execute_scan_phase(
 
     if !ctx.quiet() {
         DiagnosticReporter::print_banner();
-        if let Some(dir) = prepared.offline_dir {
-            println!(
-                "Starting offline WinMedic diagnostics for {}...\n",
-                dir.display()
-            );
-        } else if let Some(ref selected) = prepared.selected_modules {
-            let ids = selected
-                .iter()
-                .map(|m| m.id())
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("Starting filtered WinMedic diagnostic engine ({ids})...\n");
-        } else {
-            println!("Starting the WinMedic diagnostic engine...\n");
-        }
+        println!("{}\n", ctx.format_scan_start_line(prepared));
         if dry_run {
             println!("[!] SIMULATION MODE: nothing will be changed.\n");
         }
@@ -685,26 +698,22 @@ async fn execute_scan_phase(
 fn compute_scan_diff(
     issues: &[Issue],
     health_score: u8,
-    failed_modules: &HashMap<String, String>,
-    is_offline: bool,
-    is_filtered: bool,
-    scan_cancelled: bool,
+    save_baseline: bool,
     snapshot_store: &ScanSnapshotStore,
+    ctx: &ScanRenderCtx<'_>,
 ) -> Option<ScanDiff> {
-    // Before/after scan diff against the previous completed full online scan.
-    // Offline, filtered (--only/--skip), cancelled, or failed-module runs
-    // never compute a misleading partial diff or overwrite the baseline.
-    if is_offline || is_filtered || scan_cancelled {
-        return None;
-    }
     let current_snapshot = ScanSnapshot::from_issues(issues, health_score);
     let diff = snapshot_store
         .load()
         .map(|previous| ScanDiff::compute(&previous, &current_snapshot));
-    if failed_modules.is_empty()
-        && let Err(err) = snapshot_store.save(&current_snapshot)
-    {
-        eprintln!("WinMedic: could not save scan snapshot: {err}");
+    if save_baseline {
+        let snapshot_to_save = current_snapshot.with_previous_diff(diff.clone());
+        if let Err(err) = snapshot_store.save(&snapshot_to_save) {
+            eprintln!(
+                "WinMedic: could not save scan snapshot: {}",
+                ctx.scrub(&err)
+            );
+        }
     }
     diff
 }
@@ -849,14 +858,17 @@ fn write_scan_outputs(
                 } else {
                     Cow::Borrowed(&entries)
                 };
-                DiagnosticReporter::save_report_with_diff(
+                DiagnosticReporter::save_report(
                     path,
-                    &payload.issues,
-                    health,
-                    &audit,
-                    artifacts.archived_count,
-                    &payload.notes,
-                    payload.scan_diff.as_deref(),
+                    &ReportInput {
+                        issues: &payload.issues,
+                        health_score: health,
+                        audit_entries: &audit,
+                        archived: artifacts.archived_count,
+                        not_checked: &payload.notes,
+                        scan_diff: payload.scan_diff.as_deref(),
+                        hostname: ctx.redact().then_some(REDACTED_HOSTNAME),
+                    },
                 )
             },
         );
@@ -903,7 +915,7 @@ async fn run_scan_command(
     let dry_run = scan.is_dry_run();
     let no_vss = scan.no_vss();
 
-    let prepared = match prepare_scan_target(&scan.target, &env) {
+    let prepared = match prepare_scan_target(&scan.target, &env, &ctx) {
         Ok(prepared) => prepared,
         Err(code) => return Ok(code),
     };
@@ -928,15 +940,20 @@ async fn run_scan_command(
     };
 
     let health_score = DiagnosticEngine::calculate_health_score(&issues);
-    let mut scan_diff = compute_scan_diff(
-        &issues,
-        health_score,
-        &failed_modules,
-        is_offline,
-        is_filtered,
-        scan_cancelled,
-        &env.snapshot_store,
-    );
+    // Before/after scan diff against the previous completed full online scan.
+    // Offline, filtered (--only/--skip), cancelled, or failed-module runs
+    // never compute a misleading partial diff or overwrite the baseline.
+    let mut scan_diff = if is_offline || is_filtered || scan_cancelled {
+        None
+    } else {
+        compute_scan_diff(
+            &issues,
+            health_score,
+            failed_modules.is_empty(),
+            &env.snapshot_store,
+            &ctx,
+        )
+    };
 
     // With repairs to follow, the JSON document is emitted at the very end so it
     // reflects the post-repair state instead of a snapshot that is already stale.
@@ -1711,12 +1728,23 @@ mod tests {
         );
         mock.add_response("reg.exe load ", CmdOutput::ok(""));
         mock.add_response("reg.exe unload ", CmdOutput::ok(""));
-        mock.add_response(
-            "Winlogon /v Shell",
-            CmdOutput::ok(
-                "HKEY_LOCAL_MACHINE\\WinMedicOffline_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    explorer.exe\r\n",
-            ),
-        );
+        mock.on_command(|program, args| {
+            if program == "reg.exe" && args.first() == Some(&"query") && args.get(2) == Some(&"/v")
+            {
+                let key = args.get(1)?.replacen("HKLM\\", "HKEY_LOCAL_MACHINE\\", 1);
+                match args.get(3).copied() {
+                    Some("Shell") => Some(Ok(CmdOutput::ok(format!(
+                        "{key}\r\n    Shell    REG_SZ    explorer.exe\r\n"
+                    )))),
+                    Some("Userinit") => Some(Ok(CmdOutput::ok(format!(
+                        "{key}\r\n    Userinit    REG_SZ    C:\\Windows\\system32\\userinit.exe,\r\n"
+                    )))),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
         mock.add_response(
             "reg.exe query ",
             CmdOutput::with_output(
@@ -2913,5 +2941,165 @@ mod tests {
         assert_eq!(safe_issue.risk_score, RiskScore::Low);
         assert!(!safe_issue.title.contains("Info"));
         assert!(!safe_issue.title.contains("Low"));
+    }
+
+    #[tokio::test]
+    async fn headless_output_reports_redact_hostname_across_json_md_and_html() {
+        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
+        use tokio::sync::mpsc::Sender;
+
+        struct LeakyModule;
+
+        #[async_trait::async_trait]
+        impl DiagnosticModule for LeakyModule {
+            fn id(&self) -> &'static str {
+                "leaky_mod"
+            }
+            fn name(&self) -> &'static str {
+                "Leaky Module"
+            }
+            fn description(&self) -> &'static str {
+                "Test module"
+            }
+            fn icon(&self) -> &'static str {
+                "*"
+            }
+            async fn scan(
+                &self,
+                _progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                Ok(vec![Issue::new(
+                    "leaky_issue_1",
+                    "leaky_mod",
+                    r"Fault on TEST-PC for C:\Users\TestUser\net.log",
+                    "Network",
+                    Severity::Warning,
+                    RiskScore::Low,
+                    "desc for TestUser on TEST-PC",
+                    r"C:\Users\TestUser\trace.log on TEST-PC",
+                    "fix on TEST-PC",
+                    vec![r"Clean C:\Users\TestUser\trace.log".to_string()],
+                )])
+            }
+            async fn fix(
+                &self,
+                _issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        let dir = TempDir::new("cli_output_redact_hostname");
+        let real_host = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("Windows PC"));
+
+        for filename in ["report.json", "report.md", "report.html"] {
+            let out_path = dir.join(filename);
+            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+            let engine = Arc::new(
+                DiagnosticEngine::with_modules(vec![Arc::new(LeakyModule)])
+                    .with_audit_log(audit_logger.clone()),
+            );
+            let mut env = test_headless_env_with_mock(
+                &dir,
+                AppConfig::default(),
+                CancellationToken::new(),
+                Arc::new(MockCommandRunner::with_default_success()),
+                ScanSnapshotStore::inert(),
+            );
+            env.audit_logger = audit_logger;
+            env.engine = engine;
+
+            let mut stdout_json = Vec::new();
+            let args = parse(&[
+                "--scan",
+                "--json",
+                "--redact",
+                "--output",
+                out_path.to_str().unwrap(),
+            ])
+            .unwrap();
+            let code = run_headless_impl(args, env, |j| stdout_json.push(j.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(code, exit_code::WARNINGS, "{filename}");
+            assert_eq!(stdout_json.len(), 1, "{filename}");
+            let stdout_doc: serde_json::Value = serde_json::from_str(&stdout_json[0]).unwrap();
+            assert_eq!(stdout_doc["hostname"], REDACTED_HOSTNAME, "{filename}");
+
+            let raw = std::fs::read_to_string(&out_path).unwrap();
+            let lower = raw.to_lowercase();
+            assert!(
+                !lower.contains("test-pc"),
+                "{filename} leaked synthetic computer name"
+            );
+            assert!(
+                !lower.contains("testuser"),
+                "{filename} leaked synthetic user name"
+            );
+            if let Some(ref host) = real_host {
+                assert!(
+                    !lower.contains(&host.to_lowercase()),
+                    "{filename} leaked host machine name"
+                );
+            }
+
+            if filename.ends_with(".json") {
+                let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(doc["hostname"], REDACTED_HOSTNAME);
+                assert_eq!(doc["issues"][0]["id"], "leaky_issue_1");
+            } else if filename.ends_with(".md") {
+                assert!(raw.contains(r"\<computer\>"));
+            } else {
+                assert!(raw.contains("&lt;computer&gt;"));
+                assert!(!raw.contains("<computer>"));
+            }
+        }
+    }
+
+    #[test]
+    fn scan_start_line_redacts_offline_dir_under_redact() {
+        let identity = Identity {
+            profile: r"C:\Users\TestUser".to_string(),
+            user: "TestUser".to_string(),
+            computer: "TEST-PC".to_string(),
+            domain: "CORP".to_string(),
+        };
+        let engine = Arc::new(DiagnosticEngine::with_modules(Vec::new()));
+        let offline_path = Path::new(r"C:\Users\TestUser\Mounts\TEST-PC\Windows");
+        let prepared = PreparedScan {
+            engine,
+            selected_modules: None,
+            offline_dir: Some(offline_path),
+        };
+
+        for (redact, expect_leaked) in [(true, false), (false, true)] {
+            let ctx = ScanRenderCtx {
+                output: OutputOptions {
+                    json: false,
+                    redact,
+                },
+                identity: &identity,
+            };
+            let line = ctx.format_scan_start_line(&prepared);
+            let lower = line.to_lowercase();
+            assert_eq!(
+                lower.contains("testuser"),
+                expect_leaked,
+                "redact={redact}: {line}"
+            );
+            assert_eq!(
+                lower.contains("test-pc"),
+                expect_leaked,
+                "redact={redact}: {line}"
+            );
+            if redact {
+                assert!(line.contains("%USERPROFILE%"), "{line}");
+                assert!(line.contains("<computer>"), "{line}");
+            }
+        }
     }
 }
