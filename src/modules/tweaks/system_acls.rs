@@ -761,16 +761,25 @@ pub(crate) async fn fix(
         ));
     }
 
-    // Always back up the current SDDL snapshot before touching a system ACL.
-    let backup_name = format!(
-        "acl_{}_{}.sddl.txt",
-        target.slug,
-        chrono::Local::now().format("%Y%m%d_%H%M%S")
-    );
+    // Always back up and anchor the current SDDL snapshot before touching a system ACL.
+    if finding.sddl.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(format!(
+            "Aborted: could not read the current SDDL permissions of {}. Nothing was changed.",
+            target.path.display()
+        ));
+    }
     let snapshot = format_backup_snapshot(&target, &finding);
     let backup_dir_owned = backup_dir.to_path_buf();
-    let backup_path = tokio::task::spawn_blocking(move || {
-        RegBackupManager::with_dir(backup_dir_owned).save_copy(&backup_name, snapshot.as_bytes())
+    let target_path = target.path.clone();
+    let slug = target.slug;
+    let description = format!("Before repairing {} permissions", target.label);
+    let backup_record = tokio::task::spawn_blocking(move || {
+        RegBackupManager::with_dir(backup_dir_owned).save_folder_permissions_backup(
+            &target_path,
+            slug,
+            &description,
+            &snapshot,
+        )
     })
     .await
     .map_err(|e| format!("ACL backup task failed: {e}"))?
@@ -780,6 +789,7 @@ pub(crate) async fn fix(
             target.path.display()
         )
     })?;
+    let backup_path = PathBuf::from(&backup_record.file_path);
 
     for cmd in &commands {
         let arg_refs: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
@@ -1057,7 +1067,10 @@ mod tests {
                 dg(WIN11_CAP_SID, WIN11_CAP_SID, FULL_CONTROL, false, false),
                 dg(WIN11_CAP_SID, WIN11_CAP_SID, CAPABILITY_READ, false, false),
             ]),
-            sddl: Some("O:S-1-5-21-USER D:(A;OICI;FA;;;AU)(A;OICI;FA;;;BU)".to_string()),
+            sddl: Some(
+                "O:S-1-5-21-2091588756-853301966-1173766114-1001D:(A;OICI;FA;;;AU)(A;OICI;FA;;;BU)"
+                    .to_string(),
+            ),
         }
     }
 
@@ -1326,7 +1339,22 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         let content = std::fs::read_to_string(backups[0].path()).unwrap();
-        assert!(content.contains("SDDL=O:S-1-5-21-USER"));
+        assert!(content.contains("SDDL=O:S-1-5-21-2091588756-853301966-1173766114-1001"));
+
+        let mgr = RegBackupManager::with_dir(backup_dir.clone());
+        let records = mgr.list_backups();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].kind,
+            crate::safety::reg_backup::BackupKind::FolderPermissions
+        );
+        assert_eq!(records[0].key_path, r"C:\");
+        let inspected = mgr.inspect_backups().unwrap();
+        assert_eq!(inspected.len(), 1);
+        assert_eq!(
+            inspected[0].integrity_status,
+            crate::safety::reg_backup::BackupIntegrityStatus::Verified
+        );
 
         let calls = runner.executed();
         assert!(!calls.is_empty());
@@ -1520,6 +1548,35 @@ mod tests {
             runner.executed().is_empty(),
             "icacls.exe must not run when backup fails: {:?}",
             runner.executed()
+        );
+    }
+
+    #[tokio::test]
+    async fn fix_aborts_before_icacls_when_sddl_is_missing() {
+        let tmp = TempDir::new("system_acl_missing_sddl");
+        let backup_dir = tmp.path().join("backups");
+        let mut sec = broken_root_like_desktop();
+        sec.sddl = None;
+
+        let inspector: Arc<dyn AclInspector> =
+            Arc::new(SequenceInspector::new(vec![(r"C:\", vec![Ok(sec)])]));
+        let runner = MockCommandRunner::with_default_success();
+        let err = fix(
+            SYSTEM_ACL_ROOT_ID,
+            &runner,
+            &ModuleConfig::default(),
+            &backup_dir,
+            Path::new(r"C:\Windows"),
+            &inspector,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(runner.executed().is_empty());
+        assert!(
+            RegBackupManager::with_dir(backup_dir)
+                .list_backups()
+                .is_empty()
         );
     }
 }

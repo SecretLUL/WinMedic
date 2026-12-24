@@ -214,6 +214,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
         description: "b1".to_string(),
         key_path: r"HKCU\Test".to_string(),
         file_path: r"C:\b1.reg".to_string(),
+        kind: crate::safety::reg_backup::BackupKind::Registry,
     });
     app.confirm_pending_action();
     assert!(!app.scan.is_scanning && !app.repair.is_fixing && !app.safety.is_restoring);
