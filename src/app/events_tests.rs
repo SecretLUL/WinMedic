@@ -1261,15 +1261,44 @@ async fn scan_diff_and_snapshot_persistence_rules() {
     let store = ScanSnapshotStore::at_path(dir.join(SCAN_SNAPSHOT_FILE_NAME));
     let pf = |id| sample_issue(id, "page_file", Severity::Warning);
 
-    // Scan 1: baseline saved, no diff yet.
+    // Scan 1: baseline saved, no diff yet; --status must NOT self-diff.
+    let state_path = dir.join(crate::app::scan_state::SCAN_STATE_FILE_NAME);
+    let inspect_env = crate::cli_inspect::InspectEnv {
+        scan_state_path: state_path.clone(),
+        snapshot_store: store.clone(),
+        history_path: dir.join("history.jsonl"),
+        identity: crate::utils::crash_report::Identity::default(),
+        check_reboot_pending: Box::new(crate::cli_inspect::RebootPendingStatus::default),
+        list_modules: Box::new(Vec::new),
+    };
+    let status_opts = crate::cli_inspect::InspectOptions {
+        json: true,
+        redact: false,
+    };
+
     let mut app = App::new();
     app.scan.snapshot_store = store.clone();
     let (mut app, tx1) = scanning_again(app);
     finish_scan(&mut app, &tx1, vec![("page_file", vec![pf("a"), pf("b")])]);
     assert_eq!(app.scan.last_diff, None);
-    assert_eq!(store.load().expect("baseline").issues.len(), 2);
+    let snap1 = store.load().expect("baseline");
+    assert_eq!(snap1.issues.len(), 2);
+    assert_eq!(snap1.previous_diff, None);
+    app.scan_state_with_diff()
+        .expect("scan 1 state")
+        .save_to(&state_path)
+        .unwrap();
+    let status1: crate::cli_inspect::StatusReport = serde_json::from_str(
+        crate::cli_inspect::run_status_with(status_opts, &inspect_env)
+            .stdout
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status1.scan_diff, None);
 
-    // Scan 2: computes resolved/persisting/new diff and updates baseline.
+    // Scan 2: computes resolved/persisting/new diff, updates baseline with
+    // previous_diff, and --status reports the exact forward diff (Flow A).
     let (mut app, tx2) = scanning_again(app);
     finish_scan(&mut app, &tx2, vec![("page_file", vec![pf("b"), pf("c")])]);
     let diff2 = app.scan.last_diff.clone().expect("diff computed");
@@ -1291,11 +1320,24 @@ async fn scan_diff_and_snapshot_persistence_rules() {
     );
     let snap2 = store.load().expect("updated baseline");
     assert_eq!(snap2.issues[1].id, "c");
+    assert_eq!(snap2.previous_diff, Some(diff2.clone()));
+    app.scan_state_with_diff()
+        .expect("scan 2 state")
+        .save_to(&state_path)
+        .unwrap();
+    let status2: crate::cli_inspect::StatusReport = serde_json::from_str(
+        crate::cli_inspect::run_status_with(status_opts, &inspect_env)
+            .stdout
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status2.scan_diff, Some(diff2.clone()));
 
     // Scan 3 (cancelled): restores previous diff and preserves baseline.
     let (mut app, tx3) = scanning_again(app);
     drain(&mut app, &tx3, [scan_cancelled(0, 1)]);
-    assert_eq!(app.scan.last_diff, Some(diff2));
+    assert_eq!(app.scan.last_diff, Some(diff2.clone()));
     assert_eq!(store.load(), Some(snap2.clone()));
 
     // Scan 4 (failed module): does not overwrite persisted baseline.
@@ -1306,6 +1348,22 @@ async fn scan_diff_and_snapshot_persistence_rules() {
         [mod_failed("network", "timeout"), scan_done(0, 100)],
     );
     assert_eq!(store.load(), Some(snap2));
+
+    // Flow B: a subsequent headless --scan moves last_scan_snapshot.json ahead
+    // without touching last_scan.json; --status keeps the GUI scan's forward
+    // diff and never computes an inverted backwards-in-time diff.
+    let headless_later = ScanSnapshot::from_issues_at(&[pf("c")], 90, "2099-12-31 23:59:59");
+    let (headless_diff, saved) = store.diff_and_save(&headless_later);
+    assert_eq!(saved, Ok(()));
+    assert!(headless_diff.is_some());
+    let status_after_headless: crate::cli_inspect::StatusReport = serde_json::from_str(
+        crate::cli_inspect::run_status_with(status_opts, &inspect_env)
+            .stdout
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_after_headless.scan_diff, Some(diff2));
 }
 
 #[tokio::test]

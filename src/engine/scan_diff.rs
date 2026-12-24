@@ -68,6 +68,10 @@ pub struct ScanSnapshot {
     pub health_score: u8,
     /// Open (unfixed) findings from the scan, deduplicated by `id` in stable order.
     pub issues: Vec<SnapshotIssue>,
+    /// Forward before/after diff that led into this snapshot, if an earlier
+    /// baseline existed when it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_diff: Option<ScanDiff>,
 }
 
 impl ScanSnapshot {
@@ -103,7 +107,22 @@ impl ScanSnapshot {
             timestamp: timestamp.into(),
             health_score,
             issues: compact,
+            previous_diff: None,
         }
+    }
+
+    /// Attach the forward diff that led into this snapshot.
+    pub fn with_previous_diff(mut self, diff: Option<ScanDiff>) -> Self {
+        self.previous_diff = diff;
+        self
+    }
+
+    /// Whether `self` and `other` capture the exact same scan state (timestamp,
+    /// health score, and open finding list), ignoring `previous_diff` metadata.
+    pub fn same_scan_state(&self, other: &Self) -> bool {
+        self.timestamp == other.timestamp
+            && self.health_score == other.health_score
+            && self.issues == other.issues
     }
 
     /// Compute the [`ScanDiff`] from `self` (the previous scan) to `current`.
@@ -266,7 +285,8 @@ impl ScanSnapshotStore {
         let diff = self
             .load()
             .map(|previous| ScanDiff::compute(&previous, current));
-        let saved = self.save(current);
+        let to_save = current.clone().with_previous_diff(diff.clone());
+        let saved = self.save(&to_save);
         (diff, saved)
     }
 }
@@ -450,8 +470,18 @@ mod tests {
             diff2.summary_line(),
             "Compared to 2026-12-12 08:00:00: 1 resolved, 1 persisting, 0 new (health 65 -> 90, +25)"
         );
+        let stored_second = store.load().expect("second snapshot persisted");
+        assert_eq!(stored_second.previous_diff, Some(diff2));
+        assert!(stored_second.same_scan_state(&second));
+        assert!(
+            !stored_second.same_scan_state(&ScanSnapshot::from_issues_at(
+                &[],
+                100,
+                "2026-12-12 09:30:00"
+            ))
+        );
 
-        // UTF-8 BOM is tolerated on load.
+        // UTF-8 BOM and legacy JSON without previous_diff are tolerated on load.
         let mut with_bom = vec![0xEF, 0xBB, 0xBF];
         with_bom.extend(serde_json::to_vec(&second).unwrap());
         std::fs::write(&path, with_bom).unwrap();
