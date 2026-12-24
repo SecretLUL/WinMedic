@@ -129,6 +129,7 @@ const PROTECTED_JSON_STRING_KEYS: &[&str] = &[
     "status",
     "action",
     "action_type",
+    "kind",
     "integrity_status",
     "error_code",
     // SHA-256 digests (`cli_safety` / `reg_backup`)
@@ -208,31 +209,64 @@ pub fn render_json<T: Serialize>(
     serde_json::to_string_pretty(&json).map_err(|e| e.to_string())
 }
 
-fn redact_value_into<S: Serialize + ?Sized, D: DeserializeOwned>(
+/// Failure returned when JSON round-trip redaction cannot serialize or
+/// deserialize a typed value.
+///
+/// Callers must treat this error as fail-closed and never emit unredacted data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedactionError {
+    Serialize(String),
+    Deserialize(String),
+}
+
+impl std::fmt::Display for RedactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Serialize(err) => write!(f, "redaction serialization failed: {err}"),
+            Self::Deserialize(err) => write!(f, "redaction deserialization failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for RedactionError {}
+
+/// Serialize `value` to a [`serde_json::Value`], scrub free-text strings with
+/// enum-safe [`redact_json_value`], and deserialize back into `D`.
+///
+/// Fails closed with [`RedactionError`] if serialization or deserialization
+/// fails so unredacted values are never returned on error.
+pub fn redact_value_into<S: Serialize + ?Sized, D: DeserializeOwned>(
     value: &S,
     identity: &Identity,
-) -> Option<D> {
-    let mut json = serde_json::to_value(value).ok()?;
+) -> Result<D, RedactionError> {
+    let mut json =
+        serde_json::to_value(value).map_err(|e| RedactionError::Serialize(e.to_string()))?;
     redact_json_value(&mut json, identity);
-    serde_json::from_value(json).ok()
+    serde_json::from_value(json).map_err(|e| RedactionError::Deserialize(e.to_string()))
 }
 
 /// Redact a typed value by round-tripping through `serde_json::Value` with
 /// enum-safe [`redact_json_value`].
-pub fn redact_via_json<T: Serialize + DeserializeOwned + Clone>(
+///
+/// Fails closed with [`RedactionError`] rather than returning an unredacted
+/// clone if serialization or deserialization fails.
+pub fn redact_via_json<T: Serialize + DeserializeOwned>(
     value: &T,
     identity: &Identity,
-) -> T {
-    redact_value_into(value, identity).unwrap_or_else(|| value.clone())
+) -> Result<T, RedactionError> {
+    redact_value_into(value, identity)
 }
 
 /// Redact a slice of typed values by round-tripping through
 /// `serde_json::Value` with enum-safe [`redact_json_value`].
-pub fn redact_slice_via_json<T: Serialize + DeserializeOwned + Clone>(
+///
+/// Fails closed with [`RedactionError`] rather than returning unredacted items
+/// if serialization or deserialization fails.
+pub fn redact_slice_via_json<T: Serialize + DeserializeOwned>(
     items: &[T],
     identity: &Identity,
-) -> Vec<T> {
-    redact_value_into(items, identity).unwrap_or_else(|| items.to_vec())
+) -> Result<Vec<T>, RedactionError> {
+    redact_value_into(items, identity)
 }
 
 /// Render a structured report as either pretty JSON (always on `stdout`) or
@@ -320,7 +354,8 @@ mod tests {
             .with_pace(RepairPace::Quick)
             .with_repair_phase(RepairPhase::NetworkAndTime);
 
-            let redacted_issue = redact_via_json(&issue, &identity);
+            let redacted_issue = redact_via_json(&issue, &identity)
+                .unwrap_or_else(|e| panic!("{case}: redact_via_json failed: {e}"));
             assert_eq!(redacted_issue.severity, Severity::Critical, "{case}");
             assert_eq!(redacted_issue.risk_score, RiskScore::Low, "{case}");
             assert_eq!(
@@ -702,6 +737,1301 @@ mod tests {
             assert_eq!(outcome.is_error(), expected_is_err, "{case}");
             assert_eq!(String::from_utf8(out).unwrap(), expected_out, "{case}");
             assert_eq!(String::from_utf8(err).unwrap(), expected_err, "{case}");
+        }
+    }
+
+    #[test]
+    fn redact_via_json_fails_closed_on_serialize_and_deserialize_errors() {
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum UnprotectedTag {
+            AlphaVariant,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct UnprotectedReport {
+            unprotected_tag: UnprotectedTag,
+            secret: String,
+        }
+
+        let colliding = Identity {
+            profile: r"C:\Users\alpha_variant".to_string(),
+            user: "alpha_variant".to_string(),
+            computer: "SECRET-HOST".to_string(),
+            domain: "SECRET-DOM".to_string(),
+        };
+        let report = UnprotectedReport {
+            unprotected_tag: UnprotectedTag::AlphaVariant,
+            secret: r"C:\Users\alpha_variant on SECRET-HOST".to_string(),
+        };
+
+        assert!(matches!(
+            redact_via_json(&report, &colliding),
+            Err(RedactionError::Deserialize(_))
+        ));
+        assert!(matches!(
+            redact_slice_via_json(std::slice::from_ref(&report), &colliding),
+            Err(RedactionError::Deserialize(_))
+        ));
+
+        struct FailingSerialize;
+        impl Serialize for FailingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("intentional serialization error"))
+            }
+        }
+        impl<'de> Deserialize<'de> for FailingSerialize {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                _deserializer: D,
+            ) -> Result<Self, D::Error> {
+                Ok(Self)
+            }
+        }
+
+        assert!(matches!(
+            redact_via_json(&FailingSerialize, &colliding),
+            Err(RedactionError::Serialize(_))
+        ));
+        assert!(matches!(
+            redact_slice_via_json(&[FailingSerialize], &colliding),
+            Err(RedactionError::Serialize(_))
+        ));
+    }
+
+    #[test]
+    fn redaction_contract_zero_canary_leaks_across_all_cli_reports_and_formats() {
+        use crate::cli::command::IssueIdError;
+        use crate::cli_fix::{DryRunPlanItem, ModuleFailure};
+        use crate::cli_inspect::{HistoryReport, ListModulesReport, ModuleInfo};
+        use crate::cli_safety::RestorePointEntry;
+        use crate::config::ArchivedFinding;
+        use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
+        use crate::engine::reporter::{DiagnosticReporter, REDACTED_HOSTNAME, ReportInput};
+        use crate::engine::scan_diff::{ScanDiff, SnapshotIssue};
+        use crate::modules::NotChecked;
+        use crate::safety::reg_backup::BackupKind;
+
+        const CANARY_HOST: &str = "CANARYHOST";
+        const CANARY_USER: &str = "CANARYUSER";
+        const CANARY_PATH: &str = "CANARYPATH";
+        const CANARY_DOM: &str = "CANARYDOM";
+        const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let identity = Identity {
+            profile: format!(r"C:\Users\{CANARY_PATH}"),
+            user: CANARY_USER.to_string(),
+            computer: CANARY_HOST.to_string(),
+            domain: CANARY_DOM.to_string(),
+        };
+
+        let canary = |field: &str| {
+            format!(
+                r"{field} {CANARY_HOST} {CANARY_DOM}\{CANARY_USER} C:\Users\{CANARY_PATH}\leak.log"
+            )
+        };
+
+        let assert_no_canary_leaks = |surface: &str, text: &str| {
+            let lower = text.to_lowercase();
+            for token in [CANARY_HOST, CANARY_USER, CANARY_PATH, CANARY_DOM] {
+                assert!(
+                    !lower.contains(&token.to_lowercase()),
+                    "{surface} leaked canary token '{token}':\n{text}"
+                );
+            }
+        };
+
+        // Sanity check: unredacted canary string contains every token.
+        let sample_canary = canary("probe");
+        for token in [CANARY_HOST, CANARY_USER, CANARY_PATH, CANARY_DOM] {
+            assert!(sample_canary.contains(token), "missing {token}");
+        }
+
+        // 1. Scan reports (JSON, Markdown, HTML, AI prompt)
+        let mut issue = Issue::new(
+            canary("issue_id"),
+            canary("module_id"),
+            canary("title"),
+            canary("category"),
+            Severity::Critical,
+            RiskScore::High,
+            canary("description"),
+            canary("technical_details"),
+            canary("recommended_fix"),
+            vec![canary("fix_step_1"), canary("fix_step_2")],
+        )
+        .with_benefit(RepairBenefit::Internet)
+        .with_pace(RepairPace::Long)
+        .with_repair_phase(RepairPhase::NetworkAndTime);
+        issue.fix_error = Some(canary("fix_error"));
+        issue.nothing_to_remove = Some(canary("nothing_to_remove"));
+        issue.timestamp = canary("timestamp");
+
+        let issues = vec![issue];
+        let snap_issue = |tag: &str, sev: Severity| SnapshotIssue {
+            id: canary(&format!("{tag}_id")),
+            module_id: canary(&format!("{tag}_mod")),
+            title: canary(&format!("{tag}_title")),
+            severity: sev,
+        };
+        let scan_diff = ScanDiff {
+            previous_timestamp: canary("prev_ts"),
+            previous_health_score: 60,
+            current_timestamp: canary("curr_ts"),
+            current_health_score: 80,
+            resolved: vec![snap_issue("resolved", Severity::Critical)],
+            persisting: vec![snap_issue("persisting", Severity::Warning)],
+            new: vec![snap_issue("new", Severity::Info)],
+        };
+        let audit_entries = vec![AuditEntry {
+            timestamp: canary("audit_ts"),
+            action_type: "FIX".to_string(),
+            module_id: canary("audit_mod"),
+            title: canary("audit_title"),
+            status: "SUCCESS".to_string(),
+            details: canary("audit_details"),
+            duration_ms: Some(42),
+        }];
+        let not_checked = vec![canary("not_checked_note")];
+
+        let raw_scan_json = DiagnosticReporter::render_json(&ReportInput {
+            issues: &issues,
+            health_score: 80,
+            audit_entries: &audit_entries,
+            archived: 1,
+            not_checked: &not_checked,
+            scan_diff: Some(&scan_diff),
+            hostname: Some(REDACTED_HOSTNAME),
+        });
+        let redacted_scan_json = redact_json_str(&raw_scan_json, &identity);
+        assert!(serde_json::from_str::<serde_json::Value>(&redacted_scan_json).is_ok());
+        assert_no_canary_leaks("scan_json", &redacted_scan_json);
+
+        let redacted_issues = redact_slice_via_json(&issues, &identity).unwrap();
+        let redacted_audit = redact_slice_via_json(&audit_entries, &identity).unwrap();
+        let redacted_diff = redact_via_json(&scan_diff, &identity).unwrap();
+        let redacted_notes: Vec<String> = not_checked
+            .iter()
+            .map(|n| redact_text(n, &identity))
+            .collect();
+        let redacted_input = ReportInput {
+            issues: &redacted_issues,
+            health_score: 80,
+            audit_entries: &redacted_audit,
+            archived: 1,
+            not_checked: &redacted_notes,
+            scan_diff: Some(&redacted_diff),
+            hostname: Some(REDACTED_HOSTNAME),
+        };
+        assert_no_canary_leaks(
+            "scan_markdown",
+            &DiagnosticReporter::render_markdown(&redacted_input),
+        );
+        assert_no_canary_leaks(
+            "scan_html",
+            &DiagnosticReporter::render_html(&redacted_input),
+        );
+
+        let ai_prompt = build_ai_prompt(
+            &AiPromptInput {
+                issues: &issues,
+                health_score: 80,
+                scan_diff: Some(&scan_diff),
+                not_checked: &not_checked,
+                archived_count: 1,
+            },
+            &AiPromptContext {
+                winmedic_version: "1.1.0".to_string(),
+                windows_build: "Windows 11 Pro".to_string(),
+                architecture: "x64".to_string(),
+                identity: identity.clone(),
+            },
+        );
+        assert_no_canary_leaks("scan_ai_prompt", &ai_prompt);
+
+        // 2. Helper asserting zero leaks in render_json, redact_via_json, and text outcome.
+        let check_report =
+            |label: &str, json_str: String, roundtripped_json: String, text_outcome: CliOutcome| {
+                assert_no_canary_leaks(&format!("{label}_render_json"), &json_str);
+                assert_no_canary_leaks(&format!("{label}_redact_via_json"), &roundtripped_json);
+                if let Some(ref out) = text_outcome.stdout {
+                    assert_no_canary_leaks(&format!("{label}_text_stdout"), out);
+                }
+                if let Some(ref err) = text_outcome.stderr {
+                    assert_no_canary_leaks(&format!("{label}_text_stderr"), err);
+                }
+            };
+
+        let text_opts = OutputOptions {
+            json: false,
+            redact: true,
+        };
+
+        // 3. `cli_inspect` reports
+        let status_report = StatusReport {
+            timestamp: canary("status_ts"),
+            health_score: 65,
+            scan_duration_secs: Some(9),
+            reboot_pending: true,
+            reboot_reason: Some(canary("reboot_reason")),
+            pending_restart_issue_ids: vec![canary("pending_id")],
+            counts: StatusCounts {
+                total: 1,
+                open: 1,
+                open_critical: 1,
+                open_warning: 0,
+                open_info: 0,
+                advice_only: 0,
+                fixed: 0,
+                reboot_pending: 1,
+                failed: 1,
+                archived: 0,
+            },
+            issues: vec![StatusIssueSummary {
+                id: canary("sum_id"),
+                module: canary("sum_mod"),
+                title: canary("sum_title"),
+                severity: Severity::Critical,
+                risk_score: RiskScore::Medium,
+                status: "FAILED".to_string(),
+                advice_only: false,
+                requires_reboot: true,
+                is_reboot_pending: true,
+                is_fixed: false,
+                fix_error: Some(canary("sum_fix_err")),
+            }],
+            module_statuses: vec![ModuleStatusEntry {
+                id: canary("ms_id"),
+                name: canary("ms_name"),
+                icon: canary("ms_icon"),
+                status: ModuleStatus::Failed(canary("ms_failed_msg")),
+            }],
+            not_checked: vec![NotChecked {
+                module_id: canary("nc_mod"),
+                note: canary("nc_note"),
+            }],
+            scan_diff: Some(scan_diff.clone()),
+        };
+        check_report(
+            "StatusReport",
+            render_json(&status_report, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&status_report, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::OK,
+                &status_report,
+                text_opts,
+                &identity,
+                false,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        let show_report = ShowIssueReport {
+            scan_timestamp: canary("show_scan_ts"),
+            id: canary("show_id"),
+            module: canary("show_mod"),
+            title: canary("show_title"),
+            category: canary("show_cat"),
+            severity: Severity::Warning,
+            risk_score: RiskScore::Low,
+            repair_phase: RepairPhase::StorageAndCleanup,
+            repair_phase_label: canary("show_phase_label"),
+            status: "OPEN".to_string(),
+            description: canary("show_desc"),
+            technical_details: canary("show_tech"),
+            recommended_fix: canary("show_rec"),
+            fix_steps: vec![canary("show_step")],
+            default_selected: true,
+            is_fixed: false,
+            requires_reboot: false,
+            is_reboot_pending: false,
+            advice_only: false,
+            is_repairable: true,
+            archived: false,
+            fix_error: Some(canary("show_err")),
+            nothing_to_remove: Some(canary("show_ntr")),
+            reclaimable_bytes: Some(1024),
+            benefit: Some(RepairBenefit::Disk),
+            pace: Some(RepairPace::Minutes),
+            frees_unmeasured: false,
+            deletes_files: true,
+            deselect_on_failure: false,
+            timestamp: canary("show_ts"),
+        };
+        check_report(
+            "ShowIssueReport",
+            render_json(&show_report, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&show_report, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::OK,
+                &show_report,
+                text_opts,
+                &identity,
+                false,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        let list_modules_report = ListModulesReport {
+            count: 1,
+            modules: vec![ModuleInfo {
+                id: canary("mod_id"),
+                name: canary("mod_name"),
+                description: canary("mod_desc"),
+            }],
+        };
+        check_report(
+            "ListModulesReport",
+            render_json(&list_modules_report, true, &identity).unwrap(),
+            serde_json::to_string_pretty(
+                &redact_via_json(&list_modules_report, &identity).unwrap(),
+            )
+            .unwrap(),
+            render_report_outcome(
+                exit_code::OK,
+                &list_modules_report,
+                text_opts,
+                &identity,
+                false,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        let history_report = HistoryReport {
+            limit: 20,
+            returned: 1,
+            truncated: false,
+            history_found: true,
+            entries: audit_entries.clone(),
+        };
+        check_report(
+            "HistoryReport",
+            render_json(&history_report, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&history_report, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::OK,
+                &history_report,
+                text_opts,
+                &identity,
+                false,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        let inspect_error = InspectError {
+            error_code: "scan_state_corrupt".to_string(),
+            error: canary("inspect_err"),
+            issue_id: Some(canary("inspect_issue_id")),
+        };
+        check_report(
+            "InspectError",
+            render_json(&inspect_error, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&inspect_error, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::INTERNAL_ERROR,
+                &inspect_error,
+                text_opts,
+                &identity,
+                true,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        // 4. `cli_fix` report
+        let fix_report = CliFixReport {
+            mode: CliFixMode::Repair,
+            requested_ids: vec![canary("req_id")],
+            dry_run: false,
+            verify_requested: true,
+            verified_modules: vec![canary("ver_mod")],
+            vss: VssStatus {
+                requested: true,
+                success: Some(false),
+                missing_aborted: true,
+                message: Some(canary("vss_msg")),
+            },
+            plan: vec![DryRunPlanItem {
+                issue_id: canary("plan_id"),
+                module_id: canary("plan_mod"),
+                title: canary("plan_title"),
+                risk_score: RiskScore::High,
+                repair_phase: RepairPhase::ComponentStore,
+                repair_phase_label: canary("plan_phase_label"),
+                requires_reboot: true,
+                requires_allow_high_risk: true,
+                deletes_files: true,
+                recommended_fix: canary("plan_rec"),
+                fix_steps: vec![canary("plan_step")],
+                registry_keys: vec![canary("plan_reg_key")],
+                backup_targets: vec![canary("plan_backup_target")],
+            }],
+            results: vec![FixIssueResult {
+                issue_id: canary("res_id"),
+                module_id: canary("res_mod"),
+                title: canary("res_title"),
+                risk_score: RiskScore::Medium,
+                repair_phase: RepairPhase::SystemFiles,
+                repair_status: RepairStatus::Failed,
+                message: canary("res_msg"),
+                reboot_required: true,
+                verified_resolved: Some(false),
+            }],
+            refusals: vec![RefusalEntry {
+                issue_id: canary("ref_id"),
+                code: RefusalCode::HighRiskRequiresApproval,
+                reason: canary("ref_reason"),
+                risk_score: Some(RiskScore::High),
+                advice_only: Some(false),
+            }],
+            failed_modules: vec![ModuleFailure {
+                module_id: canary("fail_mod"),
+                error: canary("fail_err"),
+            }],
+            redacted: true,
+            exit_code: exit_code::FIX_FAILED,
+        };
+        check_report(
+            "CliFixReport",
+            render_json(&fix_report, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&fix_report, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::FIX_FAILED,
+                &fix_report,
+                text_opts,
+                &identity,
+                false,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        // 5. `cli_safety` reports
+        let backup_list = BackupListReport {
+            status: "ok".to_string(),
+            exit_code: exit_code::OK,
+            backup_dir: canary("backup_dir"),
+            backups: vec![BackupInspection {
+                id: canary("backup_id"),
+                timestamp: canary("backup_ts"),
+                description: canary("backup_desc"),
+                key_path: canary("backup_key"),
+                file_path: canary("backup_file"),
+                kind: BackupKind::FolderPermissions,
+                expected_sha256: SHA.to_string(),
+                actual_sha256: Some(SHA.to_string()),
+                integrity_status: BackupIntegrityStatus::Verified,
+                error: Some(canary("backup_err")),
+            }],
+            backups_error: Some(canary("backups_err")),
+            restore_points_queried: true,
+            restore_points: vec![RestorePointEntry {
+                sequence: 7,
+                description: canary("rp_desc"),
+                created: canary("rp_created"),
+            }],
+            restore_points_error: Some(canary("rp_err")),
+        };
+        check_report(
+            "BackupListReport",
+            render_json(&backup_list, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&backup_list, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::OK,
+                &backup_list,
+                text_opts,
+                &identity,
+                false,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        let rollback_report = RollbackReport {
+            status: "error".to_string(),
+            exit_code: exit_code::FIX_FAILED,
+            dry_run: true,
+            backup_id: canary("rb_id"),
+            would_import: false,
+            imported: false,
+            timestamp: Some(canary("rb_ts")),
+            description: Some(canary("rb_desc")),
+            key_path: Some(canary("rb_key")),
+            file_path: Some(canary("rb_file")),
+            expected_sha256: Some(SHA.to_string()),
+            actual_sha256: Some(SHA.to_string()),
+            integrity_status: Some(BackupIntegrityStatus::Sha256Mismatch),
+            error_code: Some("integrity_mismatch".to_string()),
+            message: Some(canary("rb_msg")),
+        };
+        check_report(
+            "RollbackReport",
+            render_json(&rollback_report, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&rollback_report, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::FIX_FAILED,
+                &rollback_report,
+                text_opts,
+                &identity,
+                true,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        let archive_report = ArchiveReport {
+            status: "ok".to_string(),
+            exit_code: exit_code::OK,
+            action: ArchiveAction::Archive,
+            issue_id: canary("arch_issue_id"),
+            changed: true,
+            archived_count: 1,
+            entry: Some(ArchivedFinding {
+                id: canary("arch_entry_id"),
+                title: canary("arch_entry_title"),
+                archived_at: canary("arch_entry_at"),
+            }),
+            error_code: None,
+            message: Some(canary("arch_msg")),
+        };
+        check_report(
+            "ArchiveReport",
+            render_json(&archive_report, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_via_json(&archive_report, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::OK,
+                &archive_report,
+                text_opts,
+                &identity,
+                false,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+
+        // 6. `IssueIdError`
+        let id_errors = vec![
+            IssueIdError::EmptySegment {
+                raw: canary("empty_seg_raw"),
+            },
+            IssueIdError::Invalid {
+                id: canary("invalid_id"),
+                reason: canary("invalid_reason"),
+            },
+        ];
+        check_report(
+            "IssueIdError",
+            render_json(&id_errors, true, &identity).unwrap(),
+            serde_json::to_string_pretty(&redact_slice_via_json(&id_errors, &identity).unwrap())
+                .unwrap(),
+            render_report_outcome(
+                exit_code::USAGE,
+                &id_errors,
+                text_opts,
+                &identity,
+                true,
+                |r| format!("{r:?}"),
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn redaction_contract_every_cli_enum_variant_roundtrips_under_identity_collisions() {
+        use crate::cli::command::IssueIdError;
+        use crate::cli_fix::DryRunPlanItem;
+        use crate::cli_inspect::{HistoryReport, ListModulesReport, ModuleInfo};
+        use crate::engine::scan_diff::{ScanDiff, SnapshotIssue};
+        use crate::safety::reg_backup::BackupKind;
+        use std::collections::BTreeSet;
+
+        // Exhaustive variant inventories for every serialized enum in CLI reports.
+        // The exhaustive `match` checks ensure adding a new variant anywhere
+        // forces this contract test to cover it.
+        let all_severities = [Severity::Critical, Severity::Warning, Severity::Info];
+        for v in all_severities {
+            match v {
+                Severity::Critical | Severity::Warning | Severity::Info => {}
+            }
+        }
+
+        let all_risk_scores = [RiskScore::Low, RiskScore::Medium, RiskScore::High];
+        for v in all_risk_scores {
+            match v {
+                RiskScore::Low | RiskScore::Medium | RiskScore::High => {}
+            }
+        }
+
+        let all_benefits = [
+            RepairBenefit::Updates,
+            RepairBenefit::SystemFiles,
+            RepairBenefit::Internet,
+            RepairBenefit::Devices,
+            RepairBenefit::OpenGl,
+            RepairBenefit::WindowsParts,
+            RepairBenefit::Recovery,
+            RepairBenefit::Disk,
+            RepairBenefit::Clock,
+            RepairBenefit::Leftovers,
+            RepairBenefit::Memory,
+            RepairBenefit::FreshStart,
+        ];
+        for v in all_benefits {
+            match v {
+                RepairBenefit::Updates
+                | RepairBenefit::SystemFiles
+                | RepairBenefit::Internet
+                | RepairBenefit::Devices
+                | RepairBenefit::OpenGl
+                | RepairBenefit::WindowsParts
+                | RepairBenefit::Recovery
+                | RepairBenefit::Disk
+                | RepairBenefit::Clock
+                | RepairBenefit::Leftovers
+                | RepairBenefit::Memory
+                | RepairBenefit::FreshStart => {}
+            }
+        }
+
+        let all_paces = [RepairPace::Quick, RepairPace::Minutes, RepairPace::Long];
+        for v in all_paces {
+            match v {
+                RepairPace::Quick | RepairPace::Minutes | RepairPace::Long => {}
+            }
+        }
+
+        let all_phases = [
+            RepairPhase::NetworkAndTime,
+            RepairPhase::PoliciesAndServices,
+            RepairPhase::StorageAndCleanup,
+            RepairPhase::ComponentStore,
+            RepairPhase::SystemFiles,
+            RepairPhase::RebootAndRemaining,
+        ];
+        for v in all_phases {
+            match v {
+                RepairPhase::NetworkAndTime
+                | RepairPhase::PoliciesAndServices
+                | RepairPhase::StorageAndCleanup
+                | RepairPhase::ComponentStore
+                | RepairPhase::SystemFiles
+                | RepairPhase::RebootAndRemaining => {}
+            }
+        }
+
+        let all_module_statuses = [
+            ModuleStatus::Idle,
+            ModuleStatus::Scanning,
+            ModuleStatus::Passed,
+            ModuleStatus::Warning(1),
+            ModuleStatus::Critical(2),
+            ModuleStatus::Failed("err".to_string()),
+        ];
+        for v in &all_module_statuses {
+            match v {
+                ModuleStatus::Idle
+                | ModuleStatus::Scanning
+                | ModuleStatus::Passed
+                | ModuleStatus::Warning(_)
+                | ModuleStatus::Critical(_)
+                | ModuleStatus::Failed(_) => {}
+            }
+        }
+
+        let all_fix_modes = [CliFixMode::DryRun, CliFixMode::Repair, CliFixMode::Refused];
+        for v in all_fix_modes {
+            match v {
+                CliFixMode::DryRun | CliFixMode::Repair | CliFixMode::Refused => {}
+            }
+        }
+
+        let all_refusal_codes = [
+            RefusalCode::InvalidFixId,
+            RefusalCode::UnknownIssue,
+            RefusalCode::AdviceOnly,
+            RefusalCode::HighRiskRequiresApproval,
+            RefusalCode::AlreadyFixed,
+            RefusalCode::RebootPending,
+            RefusalCode::Cancelled,
+        ];
+        for v in all_refusal_codes {
+            match v {
+                RefusalCode::InvalidFixId
+                | RefusalCode::UnknownIssue
+                | RefusalCode::AdviceOnly
+                | RefusalCode::HighRiskRequiresApproval
+                | RefusalCode::AlreadyFixed
+                | RefusalCode::RebootPending
+                | RefusalCode::Cancelled => {}
+            }
+        }
+
+        let all_repair_statuses = [
+            RepairStatus::Fixed,
+            RepairStatus::NothingToRemove,
+            RepairStatus::RebootPending,
+            RepairStatus::Failed,
+            RepairStatus::SkippedVssMissing,
+            RepairStatus::Cancelled,
+        ];
+        for v in all_repair_statuses {
+            match v {
+                RepairStatus::Fixed
+                | RepairStatus::NothingToRemove
+                | RepairStatus::RebootPending
+                | RepairStatus::Failed
+                | RepairStatus::SkippedVssMissing
+                | RepairStatus::Cancelled => {}
+            }
+        }
+
+        let all_backup_kinds = [
+            BackupKind::Registry,
+            BackupKind::FolderPermissions,
+            BackupKind::AbsentRegistryKey,
+        ];
+        for v in all_backup_kinds {
+            match v {
+                BackupKind::Registry
+                | BackupKind::FolderPermissions
+                | BackupKind::AbsentRegistryKey => {}
+            }
+        }
+
+        let all_integrity_statuses = [
+            BackupIntegrityStatus::Verified,
+            BackupIntegrityStatus::Sha256Mismatch,
+            BackupIntegrityStatus::FileMissing,
+            BackupIntegrityStatus::ContentInvalid,
+            BackupIntegrityStatus::Unreadable,
+        ];
+        for v in all_integrity_statuses {
+            match v {
+                BackupIntegrityStatus::Verified
+                | BackupIntegrityStatus::Sha256Mismatch
+                | BackupIntegrityStatus::FileMissing
+                | BackupIntegrityStatus::ContentInvalid
+                | BackupIntegrityStatus::Unreadable => {}
+            }
+        }
+
+        let all_archive_actions = [ArchiveAction::Archive, ArchiveAction::Unarchive];
+        for v in all_archive_actions {
+            match v {
+                ArchiveAction::Archive | ArchiveAction::Unarchive => {}
+            }
+        }
+
+        let all_issue_id_errors = [
+            IssueIdError::Empty,
+            IssueIdError::EmptySegment {
+                raw: "a,,b".to_string(),
+            },
+            IssueIdError::Invalid {
+                id: "bad".to_string(),
+                reason: "invalid".to_string(),
+            },
+        ];
+        for v in &all_issue_id_errors {
+            match v {
+                IssueIdError::Empty
+                | IssueIdError::EmptySegment { .. }
+                | IssueIdError::Invalid { .. } => {}
+            }
+        }
+
+        // Extract every serialized enum string/tag token directly from serde JSON.
+        fn extract_enum_tokens<T: Serialize>(items: &[T], out: &mut BTreeSet<String>) {
+            for item in items {
+                match serde_json::to_value(item).unwrap() {
+                    serde_json::Value::String(s) => {
+                        out.insert(s);
+                    }
+                    serde_json::Value::Object(map) => {
+                        if let Some(serde_json::Value::String(code)) = map.get("code") {
+                            out.insert(code.clone());
+                        } else {
+                            for key in map.keys() {
+                                out.insert(key.clone());
+                            }
+                        }
+                    }
+                    other => panic!("unexpected enum JSON shape: {other}"),
+                }
+            }
+        }
+
+        let mut tokens = BTreeSet::new();
+        extract_enum_tokens(&all_severities, &mut tokens);
+        extract_enum_tokens(&all_risk_scores, &mut tokens);
+        extract_enum_tokens(&all_benefits, &mut tokens);
+        extract_enum_tokens(&all_paces, &mut tokens);
+        extract_enum_tokens(&all_phases, &mut tokens);
+        extract_enum_tokens(&all_module_statuses, &mut tokens);
+        extract_enum_tokens(&all_fix_modes, &mut tokens);
+        extract_enum_tokens(&all_refusal_codes, &mut tokens);
+        extract_enum_tokens(&all_repair_statuses, &mut tokens);
+        extract_enum_tokens(&all_backup_kinds, &mut tokens);
+        extract_enum_tokens(&all_integrity_statuses, &mut tokens);
+        extract_enum_tokens(&all_archive_actions, &mut tokens);
+        extract_enum_tokens(&all_issue_id_errors, &mut tokens);
+
+        // Sanity-check key enum tokens across every CLI domain were extracted.
+        for sentinel in [
+            "Critical",
+            "NetworkAndTime",
+            "Passed",
+            "Failed",
+            "high_risk_requires_approval",
+            "nothing_to_remove",
+            "registry",
+            "folder_permissions",
+            "absent_registry_key",
+            "sha256_mismatch",
+            "unarchive",
+            "empty_segment",
+        ] {
+            assert!(tokens.contains(sentinel), "missing enum token '{sentinel}'");
+        }
+
+        const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        fn assert_roundtrips<T: Serialize + DeserializeOwned>(
+            label: &str,
+            token: &str,
+            role: &str,
+            report: &T,
+            identity: &Identity,
+        ) -> (T, T) {
+            let via_value: T = redact_value_into(report, identity).unwrap_or_else(|e| {
+                panic!("{label} failed redact_value_into for {role}='{token}': {e}")
+            });
+            let json = render_json(report, true, identity)
+                .unwrap_or_else(|e| panic!("{label} failed render_json for {role}='{token}': {e}"));
+            let from_json: T = serde_json::from_str(&json).unwrap_or_else(|e| {
+                panic!("{label} failed JSON deserialize for {role}='{token}': {e}\n{json}")
+            });
+            (via_value, from_json)
+        }
+
+        for token in &tokens {
+            let role_identities = [
+                (
+                    "user",
+                    Identity {
+                        profile: format!(r"C:\Users\{token}"),
+                        user: token.clone(),
+                        computer: "OTHERHOST".to_string(),
+                        domain: "OTHERDOM".to_string(),
+                    },
+                ),
+                (
+                    "computer",
+                    Identity {
+                        profile: r"C:\Users\OtherUser".to_string(),
+                        user: "OtherUser".to_string(),
+                        computer: token.clone(),
+                        domain: "OTHERDOM".to_string(),
+                    },
+                ),
+                (
+                    "domain",
+                    Identity {
+                        profile: r"C:\Users\OtherUser".to_string(),
+                        user: "OtherUser".to_string(),
+                        computer: "OTHERHOST".to_string(),
+                        domain: token.clone(),
+                    },
+                ),
+            ];
+
+            for (role, identity) in &role_identities {
+                let probe = format!("Detail mentioning {token} token");
+
+                // 1. `Issue` covering all Severity, RiskScore, RepairBenefit, RepairPace, RepairPhase.
+                let issues: Vec<Issue> = all_benefits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &benefit)| {
+                        Issue::new(
+                            format!("iss_{i}"),
+                            "network",
+                            probe.clone(),
+                            "Network",
+                            all_severities[i % all_severities.len()],
+                            all_risk_scores[i % all_risk_scores.len()],
+                            probe.clone(),
+                            probe.clone(),
+                            probe.clone(),
+                            vec![probe.clone()],
+                        )
+                        .with_benefit(benefit)
+                        .with_pace(all_paces[i % all_paces.len()])
+                        .with_repair_phase(all_phases[i % all_phases.len()])
+                    })
+                    .collect();
+                let (red_issues, json_issues) =
+                    assert_roundtrips("Vec<Issue>", token, role, &issues, identity);
+                for ((orig, r1), r2) in issues.iter().zip(&red_issues).zip(&json_issues) {
+                    assert_eq!(r1.severity, orig.severity, "{role}={token}");
+                    assert_eq!(r2.severity, orig.severity, "{role}={token}");
+                    assert_eq!(r1.risk_score, orig.risk_score, "{role}={token}");
+                    assert_eq!(r1.benefit, orig.benefit, "{role}={token}");
+                    assert_eq!(r1.pace, orig.pace, "{role}={token}");
+                    assert_eq!(r1.repair_phase, orig.repair_phase, "{role}={token}");
+                    assert_ne!(r1.title, probe, "{role}={token} must scrub free text");
+                }
+
+                // 2. `ScanDiff` covering all Severity variants.
+                let scan_diff = ScanDiff {
+                    previous_timestamp: "2026-12-23 10:00:00".to_string(),
+                    previous_health_score: 70,
+                    current_timestamp: "2026-12-23 12:00:00".to_string(),
+                    current_health_score: 85,
+                    resolved: vec![SnapshotIssue {
+                        id: "r1".to_string(),
+                        module_id: "net".to_string(),
+                        title: probe.clone(),
+                        severity: Severity::Critical,
+                    }],
+                    persisting: vec![SnapshotIssue {
+                        id: "p1".to_string(),
+                        module_id: "net".to_string(),
+                        title: probe.clone(),
+                        severity: Severity::Warning,
+                    }],
+                    new: vec![SnapshotIssue {
+                        id: "n1".to_string(),
+                        module_id: "net".to_string(),
+                        title: probe.clone(),
+                        severity: Severity::Info,
+                    }],
+                };
+                let (r_diff, j_diff) =
+                    assert_roundtrips("ScanDiff", token, role, &scan_diff, identity);
+                assert_eq!(r_diff.resolved[0].severity, Severity::Critical);
+                assert_eq!(j_diff.persisting[0].severity, Severity::Warning);
+                assert_eq!(j_diff.new[0].severity, Severity::Info);
+
+                // 3. `StatusReport` covering all ModuleStatus, Severity, RiskScore variants.
+                let status_report = StatusReport {
+                    timestamp: "2026-12-23 12:00:00".to_string(),
+                    health_score: 70,
+                    scan_duration_secs: Some(4),
+                    reboot_pending: false,
+                    reboot_reason: Some(probe.clone()),
+                    pending_restart_issue_ids: Vec::new(),
+                    counts: StatusCounts {
+                        total: 3,
+                        open: 3,
+                        open_critical: 1,
+                        open_warning: 1,
+                        open_info: 1,
+                        advice_only: 0,
+                        fixed: 0,
+                        reboot_pending: 0,
+                        failed: 0,
+                        archived: 0,
+                    },
+                    issues: all_severities
+                        .iter()
+                        .zip(all_risk_scores)
+                        .enumerate()
+                        .map(|(i, (&sev, risk))| StatusIssueSummary {
+                            id: format!("st_{i}"),
+                            module: "network".to_string(),
+                            title: probe.clone(),
+                            severity: sev,
+                            risk_score: risk,
+                            status: "OPEN".to_string(),
+                            advice_only: false,
+                            requires_reboot: false,
+                            is_reboot_pending: false,
+                            is_fixed: false,
+                            fix_error: None,
+                        })
+                        .collect(),
+                    module_statuses: all_module_statuses
+                        .iter()
+                        .enumerate()
+                        .map(|(i, st)| ModuleStatusEntry {
+                            id: format!("m_{i}"),
+                            name: "Module".to_string(),
+                            icon: "*".to_string(),
+                            status: match st {
+                                ModuleStatus::Failed(_) => ModuleStatus::Failed(probe.clone()),
+                                other => other.clone(),
+                            },
+                        })
+                        .collect(),
+                    not_checked: Vec::new(),
+                    scan_diff: Some(scan_diff.clone()),
+                };
+                let (r_status, j_status) =
+                    assert_roundtrips("StatusReport", token, role, &status_report, identity);
+                assert_eq!(
+                    r_status.module_statuses.len(),
+                    all_module_statuses.len(),
+                    "{role}={token}"
+                );
+                assert_eq!(
+                    j_status.module_statuses[2].status,
+                    ModuleStatus::Passed,
+                    "{role}={token}"
+                );
+
+                // 4. `ShowIssueReport`, `ListModulesReport`, `HistoryReport`, `InspectError`.
+                let show_reports: Vec<ShowIssueReport> = all_phases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &phase)| ShowIssueReport {
+                        scan_timestamp: "2026-12-23 12:00:00".to_string(),
+                        id: format!("sh_{i}"),
+                        module: "network".to_string(),
+                        title: probe.clone(),
+                        category: "Network".to_string(),
+                        severity: all_severities[i % all_severities.len()],
+                        risk_score: all_risk_scores[i % all_risk_scores.len()],
+                        repair_phase: phase,
+                        repair_phase_label: phase.label().to_string(),
+                        status: "OPEN".to_string(),
+                        description: probe.clone(),
+                        technical_details: probe.clone(),
+                        recommended_fix: probe.clone(),
+                        fix_steps: Vec::new(),
+                        default_selected: true,
+                        is_fixed: false,
+                        requires_reboot: false,
+                        is_reboot_pending: false,
+                        advice_only: false,
+                        is_repairable: true,
+                        archived: false,
+                        fix_error: None,
+                        nothing_to_remove: None,
+                        reclaimable_bytes: None,
+                        benefit: Some(all_benefits[i % all_benefits.len()]),
+                        pace: Some(all_paces[i % all_paces.len()]),
+                        frees_unmeasured: false,
+                        deletes_files: false,
+                        deselect_on_failure: false,
+                        timestamp: "2026-12-23 12:00:00".to_string(),
+                    })
+                    .collect();
+                assert_roundtrips("Vec<ShowIssueReport>", token, role, &show_reports, identity);
+
+                let list_modules = ListModulesReport {
+                    count: 1,
+                    modules: vec![ModuleInfo {
+                        id: "network".to_string(),
+                        name: "Network".to_string(),
+                        description: probe.clone(),
+                    }],
+                };
+                assert_roundtrips("ListModulesReport", token, role, &list_modules, identity);
+
+                let history = HistoryReport {
+                    limit: 20,
+                    returned: 1,
+                    truncated: false,
+                    history_found: true,
+                    entries: vec![AuditEntry {
+                        timestamp: "2026-12-23 12:00:00".to_string(),
+                        action_type: "FIX".to_string(),
+                        module_id: "network".to_string(),
+                        title: probe.clone(),
+                        status: "SUCCESS".to_string(),
+                        details: probe.clone(),
+                        duration_ms: Some(10),
+                    }],
+                };
+                assert_roundtrips("HistoryReport", token, role, &history, identity);
+
+                let inspect_err = InspectError {
+                    error_code: "scan_state_missing".to_string(),
+                    error: probe.clone(),
+                    issue_id: None,
+                };
+                assert_roundtrips("InspectError", token, role, &inspect_err, identity);
+
+                // 5. `CliFixReport` covering all CliFixMode, RepairStatus, RefusalCode, RiskScore, RepairPhase.
+                let fix_reports: Vec<CliFixReport> = all_fix_modes
+                    .iter()
+                    .map(|&mode| CliFixReport {
+                        mode,
+                        requested_ids: vec!["net_dns".to_string()],
+                        dry_run: mode == CliFixMode::DryRun,
+                        verify_requested: false,
+                        verified_modules: Vec::new(),
+                        vss: VssStatus {
+                            requested: false,
+                            success: None,
+                            missing_aborted: false,
+                            message: Some(probe.clone()),
+                        },
+                        plan: all_phases
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &phase)| DryRunPlanItem {
+                                issue_id: format!("p_{i}"),
+                                module_id: "network".to_string(),
+                                title: probe.clone(),
+                                risk_score: all_risk_scores[i % all_risk_scores.len()],
+                                repair_phase: phase,
+                                repair_phase_label: phase.label().to_string(),
+                                requires_reboot: false,
+                                requires_allow_high_risk: false,
+                                deletes_files: false,
+                                recommended_fix: probe.clone(),
+                                fix_steps: Vec::new(),
+                                registry_keys: Vec::new(),
+                                backup_targets: Vec::new(),
+                            })
+                            .collect(),
+                        results: all_repair_statuses
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &st)| FixIssueResult {
+                                issue_id: format!("r_{i}"),
+                                module_id: "network".to_string(),
+                                title: probe.clone(),
+                                risk_score: all_risk_scores[i % all_risk_scores.len()],
+                                repair_phase: all_phases[i % all_phases.len()],
+                                repair_status: st,
+                                message: probe.clone(),
+                                reboot_required: false,
+                                verified_resolved: Some(true),
+                            })
+                            .collect(),
+                        refusals: all_refusal_codes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &code)| RefusalEntry {
+                                issue_id: format!("ref_{i}"),
+                                code,
+                                reason: probe.clone(),
+                                risk_score: Some(all_risk_scores[i % all_risk_scores.len()]),
+                                advice_only: Some(false),
+                            })
+                            .collect(),
+                        failed_modules: Vec::new(),
+                        redacted: true,
+                        exit_code: exit_code::OK,
+                    })
+                    .collect();
+                let (r_fix, j_fix) =
+                    assert_roundtrips("Vec<CliFixReport>", token, role, &fix_reports, identity);
+                for ((orig, rf), jf) in fix_reports.iter().zip(&r_fix).zip(&j_fix) {
+                    assert_eq!(rf.mode, orig.mode, "{role}={token}");
+                    assert_eq!(jf.mode, orig.mode, "{role}={token}");
+                }
+
+                // 6. `BackupListReport` covering all BackupKind and BackupIntegrityStatus variants.
+                let backup_list = BackupListReport {
+                    status: "ok".to_string(),
+                    exit_code: exit_code::OK,
+                    backup_dir: r"C:\ProgramData\WinMedic\backups".to_string(),
+                    backups: all_integrity_statuses
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &integrity)| BackupInspection {
+                            id: format!("b_{i}.reg"),
+                            timestamp: "2026-12-23 12:00:00".to_string(),
+                            description: probe.clone(),
+                            key_path: r"HKLM\SOFTWARE\WinMedic".to_string(),
+                            file_path: format!(r"C:\ProgramData\WinMedic\backups\b_{i}.reg"),
+                            kind: all_backup_kinds[i % all_backup_kinds.len()],
+                            expected_sha256: SHA.to_string(),
+                            actual_sha256: Some(SHA.to_string()),
+                            integrity_status: integrity,
+                            error: None,
+                        })
+                        .collect(),
+                    backups_error: None,
+                    restore_points_queried: false,
+                    restore_points: Vec::new(),
+                    restore_points_error: None,
+                };
+                let (r_bl, j_bl) =
+                    assert_roundtrips("BackupListReport", token, role, &backup_list, identity);
+                for ((orig, rb), jb) in backup_list
+                    .backups
+                    .iter()
+                    .zip(&r_bl.backups)
+                    .zip(&j_bl.backups)
+                {
+                    assert_eq!(rb.kind, orig.kind, "{role}={token}");
+                    assert_eq!(jb.kind, orig.kind, "{role}={token}");
+                    assert_eq!(rb.integrity_status, orig.integrity_status, "{role}={token}");
+                }
+
+                // 7. `RollbackReport` covering all BackupIntegrityStatus variants.
+                let rollbacks: Vec<RollbackReport> = all_integrity_statuses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &integrity)| RollbackReport {
+                        status: "ok".to_string(),
+                        exit_code: exit_code::OK,
+                        dry_run: true,
+                        backup_id: format!("b_{i}.reg"),
+                        would_import: true,
+                        imported: false,
+                        timestamp: Some("2026-12-23 12:00:00".to_string()),
+                        description: Some(probe.clone()),
+                        key_path: None,
+                        file_path: None,
+                        expected_sha256: Some(SHA.to_string()),
+                        actual_sha256: Some(SHA.to_string()),
+                        integrity_status: Some(integrity),
+                        error_code: None,
+                        message: Some(probe.clone()),
+                    })
+                    .collect();
+                assert_roundtrips("Vec<RollbackReport>", token, role, &rollbacks, identity);
+
+                // 8. `ArchiveReport` covering all ArchiveAction variants.
+                let archives: Vec<ArchiveReport> = all_archive_actions
+                    .iter()
+                    .map(|&action| ArchiveReport {
+                        status: "ok".to_string(),
+                        exit_code: exit_code::OK,
+                        action,
+                        issue_id: "net_dns".to_string(),
+                        changed: true,
+                        archived_count: 1,
+                        entry: None,
+                        error_code: None,
+                        message: Some(probe.clone()),
+                    })
+                    .collect();
+                let (r_arch, j_arch) =
+                    assert_roundtrips("Vec<ArchiveReport>", token, role, &archives, identity);
+                for ((orig, ra), ja) in archives.iter().zip(&r_arch).zip(&j_arch) {
+                    assert_eq!(ra.action, orig.action, "{role}={token}");
+                    assert_eq!(ja.action, orig.action, "{role}={token}");
+                }
+
+                // 9. `IssueIdError` covering all variants.
+                assert_roundtrips(
+                    "Vec<IssueIdError>",
+                    token,
+                    role,
+                    &all_issue_id_errors,
+                    identity,
+                );
+            }
         }
     }
 }

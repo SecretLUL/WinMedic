@@ -351,7 +351,26 @@ pub fn read_to_string_bounded_no_follow(path: &Path, max_bytes: u64) -> std::io:
 
     let mut opts = OpenOptions::new();
     opts.read(true);
-    let file = open_no_follow(path, &mut opts)?;
+    let file = match open_no_follow(path, &mut opts) {
+        Ok(file) => file,
+        Err(err) if crate::utils::acl::is_os_access_denied(&err) && reached_without_link(path) => {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => return Err(err),
+            };
+            let require_admin_acl = match crate::utils::known_folders::classify_app_dir(parent) {
+                crate::utils::known_folders::AppDirMatch::Root(_)
+                | crate::utils::known_folders::AppDirMatch::Subdir { .. } => true,
+                crate::utils::known_folders::AppDirMatch::NestedDisallowed => return Err(err),
+                crate::utils::known_folders::AppDirMatch::Outside => false,
+            };
+            crate::utils::acl::open_read_only_file_beneath_restricted_parent(
+                path,
+                require_admin_acl,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
     if file.metadata()?.len() > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1040,5 +1059,59 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_a_no_follow_reads_succeed_beneath_deny_read_parent_and_reject_junctions() {
+        let dir = crate::utils::test_tmp::TempDir::new("fs_stats_deny_read_parent");
+        let restricted_parent = dir.create_dir("WinMedic");
+        let logs = dir.create_dir(r"WinMedic\logs");
+        let victim = dir.create_dir("victim");
+        let file_path = logs.join("entry.json");
+        std::fs::write(&file_path, r#"{"ok":true}"#).unwrap();
+        let direct_file = restricted_parent.join("last_scan.json");
+        std::fs::write(&direct_file, r#"{"direct":true}"#).unwrap();
+        std::fs::write(victim.join("secret.json"), r#"{"secret":true}"#).unwrap();
+
+        let child_junc = logs.join("link.json");
+        junction(&child_junc, &victim);
+        let root_junc = dir.join("junc_root");
+        junction(&root_junc, &victim);
+
+        let _guard =
+            crate::utils::acl::DenyReadDirGuard::apply(&restricted_parent, &[&logs, &direct_file]);
+
+        // Reading a verified file inside a readable child OR a readable direct
+        // file beneath a deny-read parent must succeed (including 8.3
+        // short-name expansion via `long_path_no_follow` ancestor fallback).
+        assert_eq!(
+            read_to_string_bounded_no_follow(&file_path, 64).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            read_to_string_bounded_no_follow(&direct_file, 64).unwrap(),
+            r#"{"direct":true}"#
+        );
+
+        // Pinning `logs` also pins `restricted_parent` against rename.
+        {
+            let (_pinned, canonical) = open_pinned_dir(&logs, false).unwrap();
+            assert!(crate::utils::acl::same_final_path(&logs, &canonical));
+            assert!(std::fs::rename(&restricted_parent, dir.join("WinMedic_moved")).is_err());
+        }
+
+        // Reparse points at file or ancestor level remain strictly rejected.
+        for (case, target) in [
+            ("leaf_junction", child_junc.clone()),
+            ("ancestor_junction", root_junc.join("secret.json")),
+        ] {
+            let err = read_to_string_bounded_no_follow(&target, 64).expect_err(case);
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{case}");
+        }
+
+        drop(_guard);
+        let _ = std::fs::remove_dir(&child_junc);
+        let _ = std::fs::remove_dir(&root_junc);
     }
 }

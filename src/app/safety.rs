@@ -97,9 +97,11 @@ impl App {
 
     /// Ask for confirmation before importing the selected `.reg` backup.
     pub fn request_rollback(&mut self) {
-        if self.is_busy() || self.safety.is_restoring {
-            self.status_message =
-                Some("A rollback cannot start while another operation is running.".to_string());
+        if !self.can_start_operation() {
+            self.status_message = Some(
+                "A rollback cannot start while another operation is running or WinMedic is closing."
+                    .to_string(),
+            );
             return;
         }
 
@@ -174,11 +176,27 @@ mod tests {
         app.request_rollback();
         assert!(app.pending_confirm().is_none() && app.status_message.is_some());
 
-        // Active scan blocks rollback.
-        app.safety.backup_records = vec![record("a"), record("b"), record("c")];
-        app.scan.is_scanning = true;
-        app.request_rollback();
-        assert!(app.pending_confirm().is_none());
+        // Every state rejected by the centralized action gate blocks rollback.
+        type BlockCase = (&'static str, fn(&mut App));
+        let blocked: [BlockCase; 6] = [
+            ("scanning", |a| a.scan.is_scanning = true),
+            ("fixing", |a| a.repair.is_fixing = true),
+            ("restoring", |a| a.safety.is_restoring = true),
+            ("updating", |a| a.is_updating = true),
+            ("quit_when_repairs_end", |a| a.quit_when_repairs_end = true),
+            ("should_quit", |a| a.should_quit = true),
+        ];
+        for (label, set_blocked) in blocked {
+            let mut gated = App::new();
+            gated.safety.backup_records = vec![record("a"), record("b"), record("c")];
+            set_blocked(&mut gated);
+            assert!(!gated.can_start_operation(), "{label}");
+            gated.request_rollback();
+            assert!(
+                gated.pending_confirm().is_none() && gated.status_message.is_some(),
+                "{label}: rollback must stay blocked"
+            );
+        }
 
         // Idle rollback targets index 0 of newest-first display ("c") and preserves BackupKind.
         let mut acl_rec = record("acl");
@@ -186,7 +204,6 @@ mod tests {
         let mut absent_rec = record("absent");
         absent_rec.kind = crate::safety::reg_backup::BackupKind::AbsentRegistryKey;
         app.safety.backup_records = vec![record("a"), acl_rec, absent_rec];
-        app.scan.is_scanning = false;
 
         for (index, expected_kind, expected_suffix) in [
             (

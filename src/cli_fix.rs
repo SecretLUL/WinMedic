@@ -903,7 +903,37 @@ fn finalize_outcome(
     identity: &Identity,
 ) -> (CliFixReport, CliOutcome) {
     let report = if options.redact {
-        redact_via_json(&report, identity)
+        match redact_via_json(&report, identity) {
+            Ok(redacted) => redacted,
+            Err(err) => {
+                let safe_err = format!(
+                    "Failed to redact targeted fix report safely: {}",
+                    redact_str(&err.to_string(), true, identity)
+                );
+                let failed = CliFixReport {
+                    mode: CliFixMode::Refused,
+                    requested_ids: Vec::new(),
+                    dry_run: options.dry_run,
+                    verify_requested: options.verify,
+                    verified_modules: Vec::new(),
+                    vss: VssStatus::default(),
+                    plan: Vec::new(),
+                    results: Vec::new(),
+                    refusals: Vec::new(),
+                    failed_modules: Vec::new(),
+                    redacted: true,
+                    exit_code: exit_code::INTERNAL_ERROR,
+                };
+                let outcome = if options.json {
+                    let json =
+                        serde_json::to_string_pretty(&failed).unwrap_or_else(|_| "{}".to_string());
+                    CliOutcome::stdout(exit_code::INTERNAL_ERROR, json)
+                } else {
+                    CliOutcome::stderr(exit_code::INTERNAL_ERROR, safe_err)
+                };
+                return (failed, outcome);
+            }
+        }
     } else {
         report
     };

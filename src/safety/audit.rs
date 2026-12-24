@@ -1644,4 +1644,51 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_a_audit_reads_succeed_beneath_deny_read_parent_and_reject_junctions() {
+        let dir = crate::utils::test_tmp::TempDir::new("audit_deny_read_parent");
+        let restricted_root = dir.create_dir("WinMedic");
+        let logs = dir.create_dir(r"WinMedic\logs");
+        let victim = dir.create_dir("victim");
+        std::fs::write(victim.join(HISTORY_FILE_NAME), b"{}\n").unwrap();
+
+        let logger = AuditLogger::with_dir_and_size(logs.clone(), MAX_LOG_FILE_BYTES);
+        logger.log("SCAN", "network", "DNS Check", "SUCCESS", "ok");
+
+        let junc_logs = restricted_root.join("junc_logs");
+        make_junction(&junc_logs, &victim);
+
+        let _guard = acl::DenyReadDirGuard::apply(&restricted_root, &[&logs]);
+
+        // Unelevated read-only inspection (`read_tail`, `get_history`,
+        // `get_raw_log`) succeeds even though the parent root denies read.
+        let tail = logger
+            .read_tail(10)
+            .expect("read_tail must succeed beneath deny-read parent");
+        assert!(tail.file_present);
+        assert_eq!(tail.entries.len(), 1);
+        assert_eq!(tail.entries[0].module_id, "network");
+        assert_eq!(tail.entries[0].status, "SUCCESS");
+
+        let all = logger.get_history();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].module_id, "network");
+        assert!(!logger.get_raw_log().is_empty());
+
+        // Missing file inside a readable child returns file_present = false.
+        let missing = AuditLogger::read_tail_from(&logs.join("absent.jsonl"), 10).unwrap();
+        assert!(!missing.file_present);
+        assert!(missing.entries.is_empty());
+
+        // Junction child under the deny-read parent still fails closed.
+        let junc_err = AuditLogger::with_dir_and_size(junc_logs.clone(), MAX_LOG_FILE_BYTES)
+            .read_tail(10)
+            .expect_err("junction logs dir must fail closed");
+        assert!(matches!(junc_err, HistoryReadError::UnsafeOrDenied(_)));
+
+        drop(_guard);
+        let _ = std::fs::remove_dir(&junc_logs);
+    }
 }
