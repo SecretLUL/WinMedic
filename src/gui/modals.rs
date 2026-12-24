@@ -48,13 +48,9 @@ pub const SHORTCUTS: &[(&str, &str, Option<bool>)] = &[
     ("1 / 2", "Go to Scan & Repair or Settings", None),
     ("E", "Export an HTML report", None),
     ("P", "Copy a redacted diagnostic summary for AI", None),
-    ("U", "Settings: restore the selected registry backup", None),
+    ("U", "Settings: restore the selected backup", None),
     ("PgUp / PgDn", "Settings: previous or next page", None),
-    (
-        "B",
-        "Settings: choose a registry backup with the arrow keys",
-        None,
-    ),
+    ("B", "Settings: choose a backup with the arrow keys", None),
     ("Esc", "Cancel a running scan or repair", Some(false)),
     (
         "Esc",

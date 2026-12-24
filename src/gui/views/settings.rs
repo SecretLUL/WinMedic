@@ -210,6 +210,7 @@ mod tests {
                 description: "Older".into(),
                 key_path: r"HKLM\Software\Old".into(),
                 file_path: r"C:\tmp\old.reg".into(),
+                kind: crate::safety::reg_backup::BackupKind::Registry,
             },
             BackupRecord {
                 id: "new".into(),
@@ -217,6 +218,7 @@ mod tests {
                 description: "Newer".into(),
                 key_path: r"HKLM\Software\New".into(),
                 file_path: r"C:\tmp\new.reg".into(),
+                kind: crate::safety::reg_backup::BackupKind::Registry,
             },
         ];
         app.config.archived_findings.push(ArchivedFinding {

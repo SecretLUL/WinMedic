@@ -567,6 +567,7 @@ mod tests {
                     description: format!("Backup by {user} on {computer}"),
                     key_path: r"HKLM\SYSTEM\CurrentControlSet\Control\Power".to_string(),
                     file_path: format!(r"C:\Users\{user}\backups\reg_20261223_120000_power.reg"),
+                    kind: crate::safety::reg_backup::BackupKind::Registry,
                     expected_sha256: sha.to_string(),
                     actual_sha256: Some(sha.to_string()),
                     integrity_status: BackupIntegrityStatus::Verified,

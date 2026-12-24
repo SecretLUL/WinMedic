@@ -106,7 +106,8 @@ impl App {
         let ordered = self.backups_newest_first();
         let Some(record) = ordered.get(self.safety.selected_backup_index) else {
             self.status_message = Some(
-                "No registry backup available. Backups are created by registry fixes.".to_string(),
+                "No backup available. Backups are created before registry and folder permission fixes."
+                    .to_string(),
             );
             return;
         };
@@ -115,6 +116,7 @@ impl App {
             description: record.description.clone(),
             key_path: record.key_path.clone(),
             file_path: record.file_path.clone(),
+            kind: record.kind,
         };
         self.open_confirm(request);
     }
@@ -131,6 +133,7 @@ mod tests {
             description: format!("backup {id}"),
             key_path: format!(r"HKCU\Test\{id}"),
             file_path: format!(r"C:\backups\{id}.reg"),
+            kind: crate::safety::reg_backup::BackupKind::Registry,
         }
     }
 
@@ -177,13 +180,35 @@ mod tests {
         app.request_rollback();
         assert!(app.pending_confirm().is_none());
 
-        // Idle rollback targets index 0 of newest-first display ("c").
+        // Idle rollback targets index 0 of newest-first display ("c") and preserves BackupKind.
+        let mut acl_rec = record("acl");
+        acl_rec.kind = crate::safety::reg_backup::BackupKind::FolderPermissions;
+        let mut absent_rec = record("absent");
+        absent_rec.kind = crate::safety::reg_backup::BackupKind::AbsentRegistryKey;
+        app.safety.backup_records = vec![record("a"), acl_rec, absent_rec];
         app.scan.is_scanning = false;
-        app.safety.selected_backup_index = 0;
-        app.request_rollback();
-        assert!(matches!(
-            app.pending_confirm(),
-            Some(ConfirmRequest::Rollback { key_path, .. }) if key_path.ends_with('c')
-        ));
+
+        for (index, expected_kind, expected_suffix) in [
+            (
+                0,
+                crate::safety::reg_backup::BackupKind::AbsentRegistryKey,
+                "absent",
+            ),
+            (
+                1,
+                crate::safety::reg_backup::BackupKind::FolderPermissions,
+                "acl",
+            ),
+            (2, crate::safety::reg_backup::BackupKind::Registry, "a"),
+        ] {
+            app.safety.selected_backup_index = index;
+            app.request_rollback();
+            assert!(matches!(
+                app.pending_confirm(),
+                Some(ConfirmRequest::Rollback { key_path, kind, .. })
+                    if *kind == expected_kind && key_path.ends_with(expected_suffix)
+            ));
+            app.dismiss_confirm();
+        }
     }
 }

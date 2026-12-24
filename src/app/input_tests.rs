@@ -11,6 +11,7 @@ fn backup(id: &str) -> BackupRecord {
         description: format!("backup {id}"),
         key_path: format!(r"HKCU\Test\{id}"),
         file_path: format!(r"C:\backups\{id}.reg"),
+        kind: crate::safety::reg_backup::BackupKind::Registry,
     }
 }
 

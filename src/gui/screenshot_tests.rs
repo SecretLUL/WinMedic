@@ -222,6 +222,7 @@ fn rich_settings_undo_app(theme: ThemePreference) -> App {
         description: "Re-enabled Windows Update service (wuauserv)".into(),
         key_path: r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv".into(),
         file_path: r"C:\backups\b2.reg".into(),
+        kind: crate::safety::reg_backup::BackupKind::Registry,
     });
     app.config.archived_findings.push(ArchivedFinding {
         id: "hw_bios_outdated".into(),
