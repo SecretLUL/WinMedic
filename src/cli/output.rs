@@ -129,6 +129,7 @@ const PROTECTED_JSON_STRING_KEYS: &[&str] = &[
     "status",
     "action",
     "action_type",
+    "kind",
     "integrity_status",
     "error_code",
     // SHA-256 digests (`cli_safety` / `reg_backup`)
@@ -208,31 +209,64 @@ pub fn render_json<T: Serialize>(
     serde_json::to_string_pretty(&json).map_err(|e| e.to_string())
 }
 
-fn redact_value_into<S: Serialize + ?Sized, D: DeserializeOwned>(
+/// Failure returned when JSON round-trip redaction cannot serialize or
+/// deserialize a typed value.
+///
+/// Callers must treat this error as fail-closed and never emit unredacted data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedactionError {
+    Serialize(String),
+    Deserialize(String),
+}
+
+impl std::fmt::Display for RedactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Serialize(err) => write!(f, "redaction serialization failed: {err}"),
+            Self::Deserialize(err) => write!(f, "redaction deserialization failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for RedactionError {}
+
+/// Serialize `value` to a [`serde_json::Value`], scrub free-text strings with
+/// enum-safe [`redact_json_value`], and deserialize back into `D`.
+///
+/// Fails closed with [`RedactionError`] if serialization or deserialization
+/// fails so unredacted values are never returned on error.
+pub fn redact_value_into<S: Serialize + ?Sized, D: DeserializeOwned>(
     value: &S,
     identity: &Identity,
-) -> Option<D> {
-    let mut json = serde_json::to_value(value).ok()?;
+) -> Result<D, RedactionError> {
+    let mut json =
+        serde_json::to_value(value).map_err(|e| RedactionError::Serialize(e.to_string()))?;
     redact_json_value(&mut json, identity);
-    serde_json::from_value(json).ok()
+    serde_json::from_value(json).map_err(|e| RedactionError::Deserialize(e.to_string()))
 }
 
 /// Redact a typed value by round-tripping through `serde_json::Value` with
 /// enum-safe [`redact_json_value`].
-pub fn redact_via_json<T: Serialize + DeserializeOwned + Clone>(
+///
+/// Fails closed with [`RedactionError`] rather than returning an unredacted
+/// clone if serialization or deserialization fails.
+pub fn redact_via_json<T: Serialize + DeserializeOwned>(
     value: &T,
     identity: &Identity,
-) -> T {
-    redact_value_into(value, identity).unwrap_or_else(|| value.clone())
+) -> Result<T, RedactionError> {
+    redact_value_into(value, identity)
 }
 
 /// Redact a slice of typed values by round-tripping through
 /// `serde_json::Value` with enum-safe [`redact_json_value`].
-pub fn redact_slice_via_json<T: Serialize + DeserializeOwned + Clone>(
+///
+/// Fails closed with [`RedactionError`] rather than returning unredacted items
+/// if serialization or deserialization fails.
+pub fn redact_slice_via_json<T: Serialize + DeserializeOwned>(
     items: &[T],
     identity: &Identity,
-) -> Vec<T> {
-    redact_value_into(items, identity).unwrap_or_else(|| items.to_vec())
+) -> Result<Vec<T>, RedactionError> {
+    redact_value_into(items, identity)
 }
 
 /// Render a structured report as either pretty JSON (always on `stdout`) or
@@ -320,7 +354,8 @@ mod tests {
             .with_pace(RepairPace::Quick)
             .with_repair_phase(RepairPhase::NetworkAndTime);
 
-            let redacted_issue = redact_via_json(&issue, &identity);
+            let redacted_issue = redact_via_json(&issue, &identity)
+                .unwrap_or_else(|e| panic!("{case}: redact_via_json failed: {e}"));
             assert_eq!(redacted_issue.severity, Severity::Critical, "{case}");
             assert_eq!(redacted_issue.risk_score, RiskScore::Low, "{case}");
             assert_eq!(
@@ -703,5 +738,65 @@ mod tests {
             assert_eq!(String::from_utf8(out).unwrap(), expected_out, "{case}");
             assert_eq!(String::from_utf8(err).unwrap(), expected_err, "{case}");
         }
+    }
+
+    #[test]
+    fn redact_via_json_fails_closed_on_serialize_and_deserialize_errors() {
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum UnprotectedTag {
+            AlphaVariant,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct UnprotectedReport {
+            unprotected_tag: UnprotectedTag,
+            secret: String,
+        }
+
+        let colliding = Identity {
+            profile: r"C:\Users\alpha_variant".to_string(),
+            user: "alpha_variant".to_string(),
+            computer: "SECRET-HOST".to_string(),
+            domain: "SECRET-DOM".to_string(),
+        };
+        let report = UnprotectedReport {
+            unprotected_tag: UnprotectedTag::AlphaVariant,
+            secret: r"C:\Users\alpha_variant on SECRET-HOST".to_string(),
+        };
+
+        assert!(matches!(
+            redact_via_json(&report, &colliding),
+            Err(RedactionError::Deserialize(_))
+        ));
+        assert!(matches!(
+            redact_slice_via_json(std::slice::from_ref(&report), &colliding),
+            Err(RedactionError::Deserialize(_))
+        ));
+
+        struct FailingSerialize;
+        impl Serialize for FailingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("intentional serialization error"))
+            }
+        }
+        impl<'de> Deserialize<'de> for FailingSerialize {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                _deserializer: D,
+            ) -> Result<Self, D::Error> {
+                Ok(Self)
+            }
+        }
+
+        assert!(matches!(
+            redact_via_json(&FailingSerialize, &colliding),
+            Err(RedactionError::Serialize(_))
+        ));
+        assert!(matches!(
+            redact_slice_via_json(&[FailingSerialize], &colliding),
+            Err(RedactionError::Serialize(_))
+        ));
     }
 }
