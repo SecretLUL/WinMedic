@@ -2007,115 +2007,108 @@ async fn zone_a_absent_key_backup_anchoring_tamper_malformed_and_restore_table()
     let admin_overwritten =
         format!("\r\n{long_key}\r\n    {CLSID_A}    REG_SZ    Blocked by IT policy\r\n\r\n");
 
-    let scenarios: Vec<(
-        &str,
-        CmdOutput,
-        Option<CmdOutput>,
-        bool,
-        bool,
-        bool,
-        Vec<String>,
-    )> = vec![
-        (
-            "empty_after_delete_removes_key",
-            CmdOutput::ok(only_ours.clone()),
-            Some(CmdOutput::ok(empty_key.clone())),
-            true,
-            true,
-            true,
-            vec![
+    struct AbsentRestoreCase<'a> {
+        name: &'a str,
+        initial_query: CmdOutput,
+        after_delete_query: Option<CmdOutput>,
+        val_delete_ok: bool,
+        key_delete_ok: bool,
+        expect_ok: bool,
+        expected_deletes: Vec<String>,
+    }
+
+    let scenarios = [
+        AbsentRestoreCase {
+            name: "empty_after_delete_removes_key",
+            initial_query: CmdOutput::ok(only_ours.clone()),
+            after_delete_query: Some(CmdOutput::ok(empty_key.clone())),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![
                 format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"),
                 format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_B} /f"),
                 format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /f"),
             ],
-        ),
-        (
-            "unrelated_value_preserved_and_key_kept",
-            CmdOutput::ok(with_foreign_before),
-            Some(CmdOutput::ok(with_foreign_after)),
-            true,
-            true,
-            true,
-            vec![format!(
+        },
+        AbsentRestoreCase {
+            name: "unrelated_value_preserved_and_key_kept",
+            initial_query: CmdOutput::ok(with_foreign_before),
+            after_delete_query: Some(CmdOutput::ok(with_foreign_after)),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![format!(
                 "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"
             )],
-        ),
-        (
-            "subkey_preserved_and_key_kept",
-            CmdOutput::ok(with_subkey_before),
-            Some(CmdOutput::ok(with_subkey_after)),
-            true,
-            true,
-            true,
-            vec![format!(
+        },
+        AbsentRestoreCase {
+            name: "subkey_preserved_and_key_kept",
+            initial_query: CmdOutput::ok(with_subkey_before),
+            after_delete_query: Some(CmdOutput::ok(with_subkey_after)),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![format!(
                 "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"
             )],
-        ),
-        (
-            "admin_overwritten_value_preserved_and_key_kept",
-            CmdOutput::ok(admin_overwritten.clone()),
-            Some(CmdOutput::ok(admin_overwritten)),
-            true,
-            true,
-            true,
-            vec![],
-        ),
-        (
-            "already_absent_key_is_noop",
-            CmdOutput::failed(
+        },
+        AbsentRestoreCase {
+            name: "admin_overwritten_value_preserved_and_key_kept",
+            initial_query: CmdOutput::ok(admin_overwritten.clone()),
+            after_delete_query: Some(CmdOutput::ok(admin_overwritten)),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![],
+        },
+        AbsentRestoreCase {
+            name: "already_absent_key_is_noop",
+            initial_query: CmdOutput::failed(
                 1,
                 "ERROR: The system was unable to find the specified registry key.",
             ),
-            None,
-            true,
-            true,
-            true,
-            vec![],
-        ),
-        (
-            "delete_value_failure_aborts_before_key_delete",
-            CmdOutput::ok(only_ours.clone()),
-            Some(CmdOutput::ok(empty_key.clone())),
-            false,
-            true,
-            false,
-            vec![format!(
+            after_delete_query: None,
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![],
+        },
+        AbsentRestoreCase {
+            name: "delete_value_failure_aborts_before_key_delete",
+            initial_query: CmdOutput::ok(only_ours.clone()),
+            after_delete_query: Some(CmdOutput::ok(empty_key.clone())),
+            val_delete_ok: false,
+            key_delete_ok: true,
+            expect_ok: false,
+            expected_deletes: vec![format!(
                 "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"
             )],
-        ),
-        (
-            "delete_key_failure_reports_error",
-            CmdOutput::ok(only_ours),
-            Some(CmdOutput::ok(empty_key)),
-            true,
-            false,
-            false,
-            vec![
+        },
+        AbsentRestoreCase {
+            name: "delete_key_failure_reports_error",
+            initial_query: CmdOutput::ok(only_ours),
+            after_delete_query: Some(CmdOutput::ok(empty_key)),
+            val_delete_ok: true,
+            key_delete_ok: false,
+            expect_ok: false,
+            expected_deletes: vec![
                 format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"),
                 format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_B} /f"),
                 format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /f"),
             ],
-        ),
+        },
     ];
 
-    for (
-        case,
-        initial_query,
-        after_delete_query,
-        val_delete_ok,
-        key_delete_ok,
-        expect_ok,
-        expected_deletes,
-    ) in scenarios
-    {
+    for case in scenarios {
         let runner = MockCommandRunner::new();
-        runner.add_response("reg.exe query", initial_query);
-        if let Some(after) = after_delete_query {
+        runner.add_response("reg.exe query", case.initial_query);
+        if let Some(after) = case.after_delete_query {
             runner.add_response_after("reg.exe delete", "reg.exe query", after);
         }
         runner.add_response(
             "/v",
-            if val_delete_ok {
+            if case.val_delete_ok {
                 CmdOutput::ok("")
             } else {
                 CmdOutput::failed(1, "ERROR: Access is denied.")
@@ -2123,7 +2116,7 @@ async fn zone_a_absent_key_backup_anchoring_tamper_malformed_and_restore_table()
         );
         runner.add_response(
             "reg.exe delete",
-            if key_delete_ok {
+            if case.key_delete_ok {
                 CmdOutput::ok("")
             } else {
                 CmdOutput::failed(1, "ERROR: Access is denied.")
@@ -2131,13 +2124,18 @@ async fn zone_a_absent_key_backup_anchoring_tamper_malformed_and_restore_table()
         );
 
         let result = mgr.restore_backup_with(&runner, &record.id).await;
-        assert_eq!(result.is_ok(), expect_ok, "case '{case}': {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            case.expect_ok,
+            "case '{}': {result:?}",
+            case.name
+        );
         let deletes: Vec<String> = runner
             .executed()
             .into_iter()
             .filter(|cmd| cmd.starts_with("reg.exe delete"))
             .collect();
-        assert_eq!(deletes, expected_deletes, "case '{case}'");
+        assert_eq!(deletes, case.expected_deletes, "case '{}'", case.name);
     }
 }
 
