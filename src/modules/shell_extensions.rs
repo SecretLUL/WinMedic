@@ -10,6 +10,7 @@
 //! the CLSID keys an extension is registered under.
 
 use crate::engine::issue::{BY_HAND, Issue, RepairPace, RiskScore, Severity};
+use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, ps_single_quoted, windows_root};
 use crate::utils::event_xml::{EventRecord, event_query, read_events};
 use crate::utils::registry::{
@@ -554,17 +555,27 @@ async fn registered_clsids(reg: &SafeRegistry, module_path: &str) -> Result<Vec<
     Ok(clsids_from_pairs(&pairs, module_path))
 }
 
-async fn not_blocked(reg: &SafeRegistry, clsids: &[String]) -> Result<Vec<String>, String> {
-    let blocked = reg
+async fn not_blocked_with_key_state(
+    reg: &SafeRegistry,
+    clsids: &[String],
+) -> Result<(bool, Vec<String>), String> {
+    let query = reg
         .query_key(BLOCKED_KEY, RegView::Default, false)
         .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    Ok(clsids
+        .map_err(|e| e.to_string())?;
+    let key_existed = query.is_some();
+    let blocked = query.unwrap_or_default();
+    let to_block = clsids
         .iter()
         .filter(|clsid| registry::find(&blocked, BLOCKED_KEY, clsid).is_none())
         .cloned()
-        .collect())
+        .collect();
+    Ok((key_existed, to_block))
+}
+
+async fn not_blocked(reg: &SafeRegistry, clsids: &[String]) -> Result<Vec<String>, String> {
+    let (_, to_block) = not_blocked_with_key_state(reg, clsids).await?;
+    Ok(to_block)
 }
 
 /// What blocking `module_path` would still change: the CLSIDs it is registered
@@ -613,25 +624,13 @@ pub async fn block(
             "{dll} is not registered as an Explorer add-on under any CLSID, so there is nothing to block. Update or uninstall the program it belongs to."
         ));
     }
-    let to_block = not_blocked(reg, &clsids).await?;
+    let (blocked_key_existed, to_block) = not_blocked_with_key_state(reg, &clsids).await?;
     if to_block.is_empty() {
         return Err(format!(
             "{dll} is blocked already - nothing was changed. Sign out or restart for Explorer to leave it out."
         ));
     }
 
-    let safe = match backup_dir {
-        Some(dir) => reg
-            .clone()
-            .with_backup_dir(dir.to_path_buf())
-            .with_auto_backup(true),
-        None => reg.clone().with_auto_backup(false),
-    };
-    let backups = [BackupSpec::key_if_exists(
-        BLOCKED_KEY,
-        RegView::Default,
-        format!("Before blocking {dll}"),
-    )];
     let ops: Vec<SetValueOp> = to_block
         .iter()
         .map(|clsid| {
@@ -644,9 +643,57 @@ pub async fn block(
         })
         .collect();
 
-    safe.set_values_verified(&ops, &backups)
-        .await
-        .map_err(|e| e.to_string())?;
+    match backup_dir {
+        Some(dir) if blocked_key_existed => {
+            let safe = reg
+                .clone()
+                .with_backup_dir(dir.to_path_buf())
+                .with_auto_backup(true);
+            let backups = [BackupSpec::key(
+                BLOCKED_KEY,
+                RegView::Default,
+                format!("Before blocking {dll}"),
+            )];
+            safe.set_values_verified(&ops, &backups)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Some(dir) => {
+            // The Blocked key does not exist yet so `reg export` has nothing to
+            // export. Anchor a structured absent-key record BEFORE creating the
+            // key so Undo changes can remove these values and clean up the key
+            // if empty.
+            let dir_owned = dir.to_path_buf();
+            let added_values = to_block.clone();
+            let description = format!("Before blocking {dll}");
+            tokio::task::spawn_blocking(move || {
+                RegBackupManager::with_dir(dir_owned).record_absent_key_backup(
+                    BLOCKED_KEY,
+                    &added_values,
+                    Some(BLOCKED_BY_WINMEDIC),
+                    &description,
+                )
+            })
+            .await
+            .map_err(|e| format!("Absent-key backup task failed: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "Aborted: the registry backup of '{BLOCKED_KEY}' failed ({e}). Nothing was changed."
+                )
+            })?;
+
+            let safe = reg.clone().with_auto_backup(false);
+            safe.set_values_verified(&ops, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        None => {
+            let safe = reg.clone().with_auto_backup(false);
+            safe.set_values_verified(&ops, &[])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
 
     Ok(format!(
         "Blocked {} Explorer add-on(s) of {dll}: {}. Sign out or restart for Explorer to leave it out. To undo, delete these values under {BLOCKED_KEY}.",

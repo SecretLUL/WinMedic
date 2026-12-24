@@ -852,3 +852,178 @@ async fn the_version_script_parses() {
     let script = version_info_script(r"C:\A'B\x.dll");
     assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
 }
+
+#[tokio::test]
+async fn first_blocked_addon_when_blocked_key_is_absent_anchors_record_and_restores() {
+    use crate::safety::reg_backup::{BackupIntegrityStatus, BackupKind, RegBackupManager};
+
+    let backups = TempDir::new("shellext_absent_key_block");
+    let long_key = BLOCKED_KEY.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
+    let after_add = format!(
+        "\r\n{long_key}\r\n    {}    REG_SZ    {BLOCKED_BY_WINMEDIC}VISSHE.DLL\r\n    {}    REG_SZ    {BLOCKED_BY_WINMEDIC}VISSHE.DLL\r\n    {}    REG_SZ    {BLOCKED_BY_WINMEDIC}VISSHE.DLL\r\n\r\n",
+        ALL_VISSHE[0], ALL_VISSHE[1], ALL_VISSHE[2]
+    );
+
+    let mock = MockCommandRunner::new();
+    mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
+    mock.add_response(
+        r"query HKLM\SOFTWARE\Classes\CLSID",
+        CmdOutput::ok(decode_output(CLSID_SEARCH)),
+    );
+    mock.add_response(
+        r"query HKCU\Software\Classes\CLSID",
+        CmdOutput::with_output(
+            1,
+            "",
+            "ERROR: The system was unable to find the specified registry key.",
+        ),
+    );
+    mock.add_response(
+        "reg.exe query HKLM\\SOFTWARE\\Microsoft",
+        CmdOutput::failed(
+            1,
+            "ERROR: The system was unable to find the specified registry key or value.",
+        ),
+    );
+    mock.add_response_after("reg.exe add", "Blocked", CmdOutput::ok(after_add.clone()));
+    mock.add_response("reg.exe add", CmdOutput::ok(""));
+    mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
+
+    let res = block(
+        &mock,
+        &reg_for(&mock),
+        &visshe_issue_id(),
+        r"C:\Windows",
+        Some(backups.path()),
+    )
+    .await;
+    assert!(res.is_ok(), "{res:?}");
+    let executed = mock.executed();
+    assert!(
+        !executed.iter().any(|c| c.starts_with("reg.exe export")),
+        "absent Blocked key should not invoke reg export: {executed:?}"
+    );
+    assert_eq!(
+        executed
+            .iter()
+            .filter(|c| c.starts_with("reg.exe add"))
+            .count(),
+        3
+    );
+
+    let mgr = RegBackupManager::with_dir(backups.path().to_path_buf());
+    let listed = mgr.list_backups();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, BackupKind::AbsentRegistryKey);
+    assert_eq!(listed[0].key_path, BLOCKED_KEY);
+    let inspected = mgr.inspect_backups().unwrap();
+    assert_eq!(inspected.len(), 1);
+    assert_eq!(
+        inspected[0].integrity_status,
+        BackupIntegrityStatus::Verified
+    );
+
+    // 1. Restore when only WinMedic's 3 CLSIDs remain -> deletes all 3 values + empty Blocked key.
+    let empty_runner = MockCommandRunner::new();
+    empty_runner.add_response("reg.exe query", CmdOutput::ok(after_add.clone()));
+    empty_runner.add_response_after(
+        "reg.exe delete",
+        "reg.exe query",
+        CmdOutput::ok(format!("\r\n{long_key}\r\n\r\n")),
+    );
+    empty_runner.add_response("reg.exe delete", CmdOutput::ok(""));
+    mgr.restore_backup_with(&empty_runner, &listed[0].id)
+        .await
+        .unwrap();
+    let empty_deletes: Vec<String> = empty_runner
+        .executed()
+        .into_iter()
+        .filter(|c| c.starts_with("reg.exe delete"))
+        .collect();
+    assert_eq!(
+        empty_deletes,
+        vec![
+            format!("reg.exe delete {BLOCKED_KEY} /v {} /f", ALL_VISSHE[0]),
+            format!("reg.exe delete {BLOCKED_KEY} /v {} /f", ALL_VISSHE[1]),
+            format!("reg.exe delete {BLOCKED_KEY} /v {} /f", ALL_VISSHE[2]),
+            format!("reg.exe delete {BLOCKED_KEY} /f"),
+        ]
+    );
+
+    // 2. Restore when an unrelated admin CLSID was added afterwards -> keeps key & admin value.
+    let with_foreign = format!(
+        "{}    {{9421DD08-935F-4701-A9CA-22DF90AC4EA6}}    REG_SZ    \r\n\r\n",
+        after_add.trim_end()
+    );
+    let foreign_only = format!(
+        "\r\n{long_key}\r\n    {{9421DD08-935F-4701-A9CA-22DF90AC4EA6}}    REG_SZ    \r\n\r\n"
+    );
+    let foreign_runner = MockCommandRunner::new();
+    foreign_runner.add_response("reg.exe query", CmdOutput::ok(with_foreign));
+    foreign_runner.add_response_after(
+        "reg.exe delete",
+        "reg.exe query",
+        CmdOutput::ok(foreign_only),
+    );
+    foreign_runner.add_response("reg.exe delete", CmdOutput::ok(""));
+    mgr.restore_backup_with(&foreign_runner, &listed[0].id)
+        .await
+        .unwrap();
+    let foreign_deletes: Vec<String> = foreign_runner
+        .executed()
+        .into_iter()
+        .filter(|c| c.starts_with("reg.exe delete"))
+        .collect();
+    assert_eq!(
+        foreign_deletes,
+        vec![
+            format!("reg.exe delete {BLOCKED_KEY} /v {} /f", ALL_VISSHE[0]),
+            format!("reg.exe delete {BLOCKED_KEY} /v {} /f", ALL_VISSHE[1]),
+            format!("reg.exe delete {BLOCKED_KEY} /v {} /f", ALL_VISSHE[2]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn first_blocked_addon_aborts_before_reg_add_when_absent_key_backup_fails() {
+    let tmp = TempDir::new("shellext_absent_backup_fail");
+    let bad_backup_dir = tmp.path().join("not_a_dir");
+    std::fs::write(&bad_backup_dir, b"blocker").unwrap();
+
+    let mock = MockCommandRunner::new();
+    mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
+    mock.add_response(
+        r"query HKLM\SOFTWARE\Classes\CLSID",
+        CmdOutput::ok(decode_output(CLSID_SEARCH)),
+    );
+    mock.add_response(
+        r"query HKCU\Software\Classes\CLSID",
+        CmdOutput::failed(
+            1,
+            "ERROR: The system was unable to find the specified registry key.",
+        ),
+    );
+    mock.add_response(
+        "reg.exe query HKLM\\SOFTWARE\\Microsoft",
+        CmdOutput::failed(
+            1,
+            "ERROR: The system was unable to find the specified registry key.",
+        ),
+    );
+    mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
+
+    let err = block(
+        &mock,
+        &reg_for(&mock),
+        &visshe_issue_id(),
+        r"C:\Windows",
+        Some(&bad_backup_dir),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.is_empty());
+    assert!(
+        !mock.executed().iter().any(|c| c.starts_with("reg.exe add")),
+        "reg.exe add must not run when absent-key backup fails"
+    );
+}

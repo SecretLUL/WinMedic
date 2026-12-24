@@ -528,6 +528,7 @@ fn backups_are_listed_oldest_first() {
         description: format!("backup {id}"),
         key_path: POWER_KEY.to_string(),
         file_path: dir.path.join(id).to_string_lossy().into_owned(),
+        kind: BackupKind::Registry,
     };
     let records = [
         record("reg_b.reg", "2026-10-09 08:00:00"),
@@ -1528,4 +1529,775 @@ async fn zone_a_inspect_and_verify_reject_junctioned_backup_dir_and_hive() {
         )))
     ));
     let _ = std::fs::remove_dir(&planted_hive);
+}
+
+const VALID_TEST_SDDL: &str =
+    "O:S-1-5-21-2091588756-853301966-1173766114-1001D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+fn acl_snapshot(path: &str, sddl: &str) -> String {
+    format!("# WinMedic ACL backup before non-recursive repair\n# Path: {path}\n\nSDDL={sddl}\n")
+}
+
+#[derive(Default)]
+struct RecordingAclRestorer {
+    calls: Mutex<Vec<(PathBuf, String)>>,
+    fail_with: Mutex<Option<String>>,
+}
+
+impl RecordingAclRestorer {
+    fn shared() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn calls(&self) -> Vec<(PathBuf, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn set_error(&self, err: Option<&str>) {
+        *self.fail_with.lock().unwrap() = err.map(ToOwned::to_owned);
+    }
+}
+
+impl FolderAclRestorer for RecordingAclRestorer {
+    fn restore_sddl(&self, target_dir: &Path, sddl: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((target_dir.to_path_buf(), sddl.to_string()));
+        if let Some(err) = self.fail_with.lock().unwrap().clone() {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn zone_a_validate_backup_id_table_covers_all_kinds_and_rejects_unsafe_names() {
+    let cases = [
+        (
+            "reg_lower",
+            "reg_20261224_120000_power.reg",
+            Some(BackupKind::Registry),
+        ),
+        ("reg_upper", "reg_1.REG", Some(BackupKind::Registry)),
+        (
+            "sddl_lower",
+            "acl_system_root_20261224_120000.sddl.txt",
+            Some(BackupKind::FolderPermissions),
+        ),
+        (
+            "sddl_upper",
+            "acl_windows_1.SDDL.TXT",
+            Some(BackupKind::FolderPermissions),
+        ),
+        (
+            "absent_lower",
+            "reg_20261224_120000_blocked.absent.json",
+            Some(BackupKind::AbsentRegistryKey),
+        ),
+        (
+            "absent_upper",
+            "reg_1.ABSENT.JSON",
+            Some(BackupKind::AbsentRegistryKey),
+        ),
+        ("plain_txt_rejected", "a.txt", None),
+        ("plain_json_rejected", "config.json", None),
+        ("bare_reg_rejected", ".reg", None),
+        ("bare_sddl_rejected", ".sddl.txt", None),
+        ("bare_absent_rejected", ".absent.json", None),
+        ("traversal_sddl", "../acl.sddl.txt", None),
+        ("traversal_absent", r"..\a.absent.json", None),
+        ("ads_sddl", "acl.sddl.txt:stream", None),
+        ("ads_absent", "a.absent.json:stream", None),
+        ("drive_prefix", r"C:\acl.sddl.txt", None),
+        ("nul_byte", "acl\0.sddl.txt", None),
+    ];
+    for (case, id, expected_kind) in cases {
+        let valid = validate_backup_id(id);
+        assert_eq!(valid.is_ok(), expected_kind.is_some(), "case '{case}'");
+        if valid.is_ok() {
+            assert_eq!(
+                BackupKind::infer_from_id(id),
+                expected_kind,
+                "case '{case}'"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn zone_a_folder_permissions_backup_anchoring_tamper_malformed_and_restore() {
+    let dir = TempDir::new("zone_a_acl_backup");
+    let backup_dir = dir.path.join("backups");
+    let restorer = RecordingAclRestorer::shared();
+    let mgr = RegBackupManager::with_dir(backup_dir.clone()).with_acl_restorer(restorer.clone());
+
+    // 1. Table-driven invalid inputs must fail BEFORE writing any file or anchor.
+    let invalid_saves = [
+        (
+            "relative_path",
+            "Windows",
+            acl_snapshot(r"C:\Windows", VALID_TEST_SDDL),
+        ),
+        (
+            "traversal_path",
+            r"C:\Windows\..\Temp",
+            acl_snapshot(r"C:\Windows\..\Temp", VALID_TEST_SDDL),
+        ),
+        (
+            "unc_path",
+            r"\\server\share",
+            acl_snapshot(r"\\server\share", VALID_TEST_SDDL),
+        ),
+        (
+            "verbatim_path",
+            r"\\?\C:\Windows",
+            acl_snapshot(r"\\?\C:\Windows", VALID_TEST_SDDL),
+        ),
+        (
+            "ads_colon",
+            r"C:\Windows:ads",
+            acl_snapshot(r"C:\Windows:ads", VALID_TEST_SDDL),
+        ),
+        (
+            "missing_path_header",
+            r"C:\Windows",
+            format!("SDDL={VALID_TEST_SDDL}\n"),
+        ),
+        (
+            "mismatched_path_header",
+            r"C:\Windows",
+            acl_snapshot(r"C:\Program Files", VALID_TEST_SDDL),
+        ),
+        (
+            "missing_sddl",
+            r"C:\Windows",
+            "# Path: C:\\Windows\n".to_string(),
+        ),
+        (
+            "duplicate_sddl",
+            r"C:\Windows",
+            format!("# Path: C:\\Windows\nSDDL={VALID_TEST_SDDL}\nSDDL={VALID_TEST_SDDL}\n"),
+        ),
+        (
+            "malformed_sddl",
+            r"C:\Windows",
+            acl_snapshot(r"C:\Windows", "NOT-VALID-SDDL"),
+        ),
+        (
+            "sacl_rejected",
+            r"C:\Windows",
+            acl_snapshot(r"C:\Windows", "O:BAD:(A;;FA;;;BA)S:(AU;FA;FA;;;WD)"),
+        ),
+    ];
+    for (case, target, snapshot) in invalid_saves {
+        assert!(
+            mgr.save_folder_permissions_backup(Path::new(target), "win", "bad", &snapshot)
+                .is_err(),
+            "case '{case}' must be rejected"
+        );
+    }
+    assert!(mgr.list_backups().is_empty());
+
+    // 2. Valid snapshot is anchored, listed, verified, and restored via seam.
+    let valid = mgr
+        .save_folder_permissions_backup(
+            Path::new(r"C:\Windows"),
+            "windows",
+            "Before repairing Windows folder permissions",
+            &acl_snapshot(r"C:\Windows", VALID_TEST_SDDL),
+        )
+        .unwrap();
+    assert_eq!(valid.kind, BackupKind::FolderPermissions);
+    assert_eq!(valid.key_path, r"C:\Windows");
+    assert_eq!(mgr.list_backups(), vec![valid.clone()]);
+
+    let inspected = mgr.inspect_backups().unwrap();
+    assert_eq!(inspected.len(), 1);
+    assert_eq!(inspected[0].kind, BackupKind::FolderPermissions);
+    assert_eq!(
+        inspected[0].integrity_status,
+        BackupIntegrityStatus::Verified
+    );
+
+    // Default sandbox manager (without mock restorer) is inert and refuses mutation.
+    let runner = MockCommandRunner::new();
+    let inert_mgr = RegBackupManager::with_dir(backup_dir.clone());
+    assert!(matches!(
+        inert_mgr.restore_backup_with(&runner, &valid.id).await,
+        Err(RestoreError::ImportFailed { .. })
+    ));
+
+    // Injected restorer applies exact target and SDDL without touching reg.exe.
+    let outcome = mgr.restore_backup_with(&runner, &valid.id).await.unwrap();
+    assert_eq!(outcome.inspection.kind, BackupKind::FolderPermissions);
+    assert_eq!(
+        outcome.inspection.integrity_status,
+        BackupIntegrityStatus::Verified
+    );
+    assert_eq!(
+        restorer.calls(),
+        vec![(PathBuf::from(r"C:\Windows"), VALID_TEST_SDDL.to_string())]
+    );
+    assert!(runner.executed().is_empty());
+
+    // Restorer error surfaces as ImportFailed.
+    restorer.set_error(Some("access denied"));
+    assert!(matches!(
+        mgr.restore_backup_with(&runner, &valid.id).await,
+        Err(RestoreError::ImportFailed { .. })
+    ));
+    restorer.set_error(None);
+
+    // 3. Tamper, unanchored stray file, missing file, kind/ext mismatch, untrusted anchor.
+    let tampered = mgr
+        .save_folder_permissions_backup(
+            Path::new(r"C:\"),
+            "system_root",
+            "tampered acl",
+            &acl_snapshot(r"C:\", VALID_TEST_SDDL),
+        )
+        .unwrap();
+    std::fs::write(
+        &tampered.file_path,
+        acl_snapshot(r"C:\", "O:BAD:(A;OICI;FA;;;WD)"),
+    )
+    .unwrap();
+
+    let missing = mgr
+        .save_folder_permissions_backup(
+            Path::new(r"C:\ProgramData"),
+            "program_data",
+            "missing acl",
+            &acl_snapshot(r"C:\ProgramData", VALID_TEST_SDDL),
+        )
+        .unwrap();
+    std::fs::remove_file(&missing.file_path).unwrap();
+
+    let stray_id = "acl_stray_20261224_000000.sddl.txt";
+    std::fs::write(
+        backup_dir.join(stray_id),
+        acl_snapshot(r"C:\Windows", VALID_TEST_SDDL),
+    )
+    .unwrap();
+
+    // Anchor whose Kind disagrees with its filename extension (.reg vs FolderPermissions).
+    let mismatch_id = "acl_mismatch.reg";
+    let mismatch_bytes = acl_snapshot(r"C:\Windows", VALID_TEST_SDDL);
+    std::fs::write(backup_dir.join(mismatch_id), &mismatch_bytes).unwrap();
+    mgr.anchor(
+        &BackupRecord {
+            id: mismatch_id.to_string(),
+            timestamp: "2026-12-24 12:00:00".to_string(),
+            description: "mismatch".to_string(),
+            key_path: r"C:\Windows".to_string(),
+            file_path: backup_dir.join(mismatch_id).to_string_lossy().into_owned(),
+            kind: BackupKind::FolderPermissions,
+        },
+        &sha256(mismatch_bytes.as_bytes()),
+    )
+    .unwrap();
+
+    let before_calls = restorer.calls().len();
+    type ErrCheck = fn(&RestoreError) -> bool;
+    let rejection_cases: &[(&str, &str, ErrCheck)] = &[
+        ("tampered_sha256", &tampered.id, |e| {
+            matches!(
+                e,
+                RestoreError::Verification {
+                    failure: BackupVerificationFailure::Sha256Mismatch,
+                    ..
+                }
+            )
+        }),
+        ("missing_file", &missing.id, |e| {
+            matches!(
+                e,
+                RestoreError::Verification {
+                    failure: BackupVerificationFailure::FileMissing,
+                    ..
+                }
+            )
+        }),
+        ("unanchored_stray", stray_id, |e| {
+            matches!(
+                e,
+                RestoreError::Lookup(BackupLookupError::NotFound {
+                    stray_file_present: true
+                })
+            )
+        }),
+        ("kind_ext_mismatch", mismatch_id, |e| {
+            matches!(
+                e,
+                RestoreError::Verification {
+                    failure: BackupVerificationFailure::ContentInvalid,
+                    ..
+                }
+            )
+        }),
+    ];
+    for (case, id, check) in rejection_cases {
+        let err = mgr.restore_backup_with(&runner, id).await.unwrap_err();
+        assert!(check(&err), "case '{case}': unexpected {err:?}");
+    }
+    assert_eq!(
+        restorer.calls().len(),
+        before_calls,
+        "rejected backups must never invoke ACL restorer"
+    );
+
+    // Checked anchor & file ACL enforcement reject untrusted sandbox files.
+    let checked = RegBackupManager::checked_at(backup_dir.clone());
+    assert!(matches!(
+        checked.verify_backup(&valid.id),
+        Err(RestoreError::Verification {
+            failure: BackupVerificationFailure::UntrustedAnchor,
+            ..
+        })
+    ));
+    let checked_file = RegBackupManager::checked_file_at(backup_dir);
+    assert!(matches!(
+        checked_file.verify_backup(&valid.id),
+        Err(RestoreError::Verification {
+            failure: BackupVerificationFailure::UnsafeOrUnreadable,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn zone_a_absent_key_backup_anchoring_tamper_malformed_and_restore_table() {
+    const CLSID_A: &str = "{11111111-0000-0000-0000-000000000000}";
+    const CLSID_B: &str = "{22222222-0000-0000-0000-000000000000}";
+    const FOREIGN: &str = "{99999999-0000-0000-0000-000000000000}";
+    let long_key = SHELL_EXTENSIONS_BLOCKED_KEY.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1);
+
+    let dir = TempDir::new("zone_a_absent_key");
+    let backup_dir = dir.path.join("backups");
+    let mgr = RegBackupManager::with_dir(backup_dir.clone());
+
+    // 1. Table-driven invalid inputs rejected before writing.
+    let invalid_cases: Vec<(&str, &str, Vec<String>, Option<&str>)> = vec![
+        ("root_only_key", "HKLM", vec![CLSID_A.into()], None),
+        ("unknown_hive", r"HKXX\Sub", vec![CLSID_A.into()], None),
+        ("empty_subkey", r"HKLM\", vec![CLSID_A.into()], None),
+        ("no_values", SHELL_EXTENSIONS_BLOCKED_KEY, vec![], None),
+        (
+            "empty_value_name",
+            SHELL_EXTENSIONS_BLOCKED_KEY,
+            vec!["".into()],
+            None,
+        ),
+        (
+            "duplicate_values_ci",
+            SHELL_EXTENSIONS_BLOCKED_KEY,
+            vec!["{aaaa}".into(), "{AAAA}".into()],
+            None,
+        ),
+        (
+            "empty_prefix",
+            SHELL_EXTENSIONS_BLOCKED_KEY,
+            vec![CLSID_A.into()],
+            Some(""),
+        ),
+    ];
+    for (case, key, vals, prefix) in invalid_cases {
+        assert!(
+            mgr.record_absent_key_backup(key, &vals, prefix, "bad")
+                .is_err(),
+            "case '{case}' must be rejected"
+        );
+    }
+    assert!(mgr.list_backups().is_empty());
+
+    // 2. Valid record is anchored, listed, and verified.
+    let record = mgr
+        .record_absent_key_backup(
+            SHELL_EXTENSIONS_BLOCKED_KEY,
+            &[CLSID_A.to_string(), CLSID_B.to_string()],
+            Some(SHELL_EXTENSIONS_BLOCKED_PREFIX),
+            "Before blocking VISSHE.DLL",
+        )
+        .unwrap();
+    assert_eq!(record.kind, BackupKind::AbsentRegistryKey);
+    assert_eq!(record.key_path, SHELL_EXTENSIONS_BLOCKED_KEY);
+    let inspected = mgr.inspect_backups().unwrap();
+    assert_eq!(inspected.len(), 1);
+    assert_eq!(inspected[0].kind, BackupKind::AbsentRegistryKey);
+    assert_eq!(
+        inspected[0].integrity_status,
+        BackupIntegrityStatus::Verified
+    );
+
+    // 3. Tamper, malformed anchored JSON, and unanchored stray file rejection.
+    let tampered = mgr
+        .record_absent_key_backup(
+            SHELL_EXTENSIONS_BLOCKED_KEY,
+            &[CLSID_A.to_string()],
+            Some(SHELL_EXTENSIONS_BLOCKED_PREFIX),
+            "tampered",
+        )
+        .unwrap();
+    std::fs::write(&tampered.file_path, b"{\"version\":1}").unwrap();
+
+    let bad_json_id = "reg_20261224_bad.absent.json";
+    let bad_json = format!(
+        "{{\"version\":99,\"key_path\":\"{}\",\"added_values\":[\"{CLSID_A}\"]}}",
+        SHELL_EXTENSIONS_BLOCKED_KEY.replace('\\', r"\\")
+    );
+    std::fs::write(backup_dir.join(bad_json_id), &bad_json).unwrap();
+    mgr.anchor(
+        &BackupRecord {
+            id: bad_json_id.to_string(),
+            timestamp: "2026-12-24 12:00:00".to_string(),
+            description: "bad schema".to_string(),
+            key_path: SHELL_EXTENSIONS_BLOCKED_KEY.to_string(),
+            file_path: backup_dir.join(bad_json_id).to_string_lossy().into_owned(),
+            kind: BackupKind::AbsentRegistryKey,
+        },
+        &sha256(bad_json.as_bytes()),
+    )
+    .unwrap();
+
+    let stray_id = "reg_stray.absent.json";
+    std::fs::write(
+        backup_dir.join(stray_id),
+        std::fs::read(&record.file_path).unwrap(),
+    )
+    .unwrap();
+
+    let noop_runner = MockCommandRunner::new();
+    assert!(matches!(
+        mgr.restore_backup_with(&noop_runner, &tampered.id).await,
+        Err(RestoreError::Verification {
+            failure: BackupVerificationFailure::Sha256Mismatch,
+            ..
+        })
+    ));
+    assert!(matches!(
+        mgr.restore_backup_with(&noop_runner, bad_json_id).await,
+        Err(RestoreError::Verification {
+            failure: BackupVerificationFailure::ContentInvalid,
+            ..
+        })
+    ));
+    assert!(matches!(
+        mgr.restore_backup_with(&noop_runner, stray_id).await,
+        Err(RestoreError::Lookup(BackupLookupError::NotFound {
+            stray_file_present: true
+        }))
+    ));
+    assert!(noop_runner.executed().is_empty());
+
+    // 4. Table-driven restore scenarios for AbsentRegistryKey.
+    let only_ours = format!(
+        "\r\n{long_key}\r\n    {CLSID_A}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}VISSHE.DLL\r\n    {CLSID_B}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}VISSHE.DLL\r\n\r\n"
+    );
+    let empty_key = format!("\r\n{long_key}\r\n\r\n");
+    let with_foreign_before = format!(
+        "\r\n{long_key}\r\n    {CLSID_A}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}VISSHE.DLL\r\n    {FOREIGN}    REG_SZ    Added by admin\r\n\r\n"
+    );
+    let with_foreign_after =
+        format!("\r\n{long_key}\r\n    {FOREIGN}    REG_SZ    Added by admin\r\n\r\n");
+    let with_subkey_before = format!(
+        "\r\n{long_key}\r\n    {CLSID_A}    REG_SZ    {SHELL_EXTENSIONS_BLOCKED_PREFIX}VISSHE.DLL\r\n\r\n{long_key}\\CustomSub\r\n"
+    );
+    let with_subkey_after = format!("\r\n{long_key}\r\n\r\n{long_key}\\CustomSub\r\n");
+    let admin_overwritten =
+        format!("\r\n{long_key}\r\n    {CLSID_A}    REG_SZ    Blocked by IT policy\r\n\r\n");
+
+    struct AbsentRestoreCase<'a> {
+        name: &'a str,
+        initial_query: CmdOutput,
+        after_delete_query: Option<CmdOutput>,
+        val_delete_ok: bool,
+        key_delete_ok: bool,
+        expect_ok: bool,
+        expected_deletes: Vec<String>,
+    }
+
+    let scenarios = [
+        AbsentRestoreCase {
+            name: "empty_after_delete_removes_key",
+            initial_query: CmdOutput::ok(only_ours.clone()),
+            after_delete_query: Some(CmdOutput::ok(empty_key.clone())),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![
+                format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"),
+                format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_B} /f"),
+                format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /f"),
+            ],
+        },
+        AbsentRestoreCase {
+            name: "unrelated_value_preserved_and_key_kept",
+            initial_query: CmdOutput::ok(with_foreign_before),
+            after_delete_query: Some(CmdOutput::ok(with_foreign_after)),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![format!(
+                "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"
+            )],
+        },
+        AbsentRestoreCase {
+            name: "subkey_preserved_and_key_kept",
+            initial_query: CmdOutput::ok(with_subkey_before),
+            after_delete_query: Some(CmdOutput::ok(with_subkey_after)),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![format!(
+                "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"
+            )],
+        },
+        AbsentRestoreCase {
+            name: "admin_overwritten_value_preserved_and_key_kept",
+            initial_query: CmdOutput::ok(admin_overwritten.clone()),
+            after_delete_query: Some(CmdOutput::ok(admin_overwritten)),
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![],
+        },
+        AbsentRestoreCase {
+            name: "already_absent_key_is_noop",
+            initial_query: CmdOutput::failed(
+                1,
+                "ERROR: The system was unable to find the specified registry key.",
+            ),
+            after_delete_query: None,
+            val_delete_ok: true,
+            key_delete_ok: true,
+            expect_ok: true,
+            expected_deletes: vec![],
+        },
+        AbsentRestoreCase {
+            name: "delete_value_failure_aborts_before_key_delete",
+            initial_query: CmdOutput::ok(only_ours.clone()),
+            after_delete_query: Some(CmdOutput::ok(empty_key.clone())),
+            val_delete_ok: false,
+            key_delete_ok: true,
+            expect_ok: false,
+            expected_deletes: vec![format!(
+                "reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"
+            )],
+        },
+        AbsentRestoreCase {
+            name: "delete_key_failure_reports_error",
+            initial_query: CmdOutput::ok(only_ours),
+            after_delete_query: Some(CmdOutput::ok(empty_key)),
+            val_delete_ok: true,
+            key_delete_ok: false,
+            expect_ok: false,
+            expected_deletes: vec![
+                format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_A} /f"),
+                format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /v {CLSID_B} /f"),
+                format!("reg.exe delete {SHELL_EXTENSIONS_BLOCKED_KEY} /f"),
+            ],
+        },
+    ];
+
+    for case in scenarios {
+        let runner = MockCommandRunner::new();
+        runner.add_response("reg.exe query", case.initial_query);
+        if let Some(after) = case.after_delete_query {
+            runner.add_response_after("reg.exe delete", "reg.exe query", after);
+        }
+        runner.add_response(
+            "/v",
+            if case.val_delete_ok {
+                CmdOutput::ok("")
+            } else {
+                CmdOutput::failed(1, "ERROR: Access is denied.")
+            },
+        );
+        runner.add_response(
+            "reg.exe delete",
+            if case.key_delete_ok {
+                CmdOutput::ok("")
+            } else {
+                CmdOutput::failed(1, "ERROR: Access is denied.")
+            },
+        );
+
+        let result = mgr.restore_backup_with(&runner, &record.id).await;
+        assert_eq!(
+            result.is_ok(),
+            case.expect_ok,
+            "case '{}': {result:?}",
+            case.name
+        );
+        let deletes: Vec<String> = runner
+            .executed()
+            .into_iter()
+            .filter(|cmd| cmd.starts_with("reg.exe delete"))
+            .collect();
+        assert_eq!(deletes, case.expected_deletes, "case '{}'", case.name);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn zone_a_junction_rejection_and_temp_dir_win32_acl_restore() {
+    let dir = TempDir::new("zone_a_acl_junction");
+    let real_backups = dir.path.join("real_backups");
+    std::fs::create_dir(&real_backups).unwrap();
+    let link_backups = dir.path.join("link_backups");
+    create_junction(&link_backups, &real_backups);
+
+    // 1. Writing either new backup kind into a junctioned backup directory fails closed.
+    let link_mgr = RegBackupManager::with_dir(link_backups.clone());
+    assert!(
+        link_mgr
+            .save_folder_permissions_backup(
+                Path::new(r"C:\Windows"),
+                "win",
+                "desc",
+                &acl_snapshot(r"C:\Windows", VALID_TEST_SDDL),
+            )
+            .is_err()
+    );
+    assert!(
+        link_mgr
+            .record_absent_key_backup(
+                SHELL_EXTENSIONS_BLOCKED_KEY,
+                &["{11111111-0000-0000-0000-000000000000}".to_string()],
+                Some(SHELL_EXTENSIONS_BLOCKED_PREFIX),
+                "desc",
+            )
+            .is_err()
+    );
+    let _ = std::fs::remove_dir(&link_backups);
+
+    // 2. Win32FolderAclRestorer rejects a junction target directory, applies a
+    //    changed inheritable (OI)(CI) SDDL directly to target_dir in O(1)
+    //    WITHOUT mutating child.txt on disk, and restores the original SDDL.
+    let target_dir = dir.path.join("real_target");
+    std::fs::create_dir(&target_dir).unwrap();
+    let child_file = target_dir.join("child.txt");
+    std::fs::write(&child_file, b"keep-my-dacl").unwrap();
+    let target_link = dir.path.join("target_link");
+    create_junction(&target_link, &target_dir);
+
+    let inspected = acl::inspect_dir_security(&target_dir).unwrap();
+    let owner_sid = inspected
+        .owner
+        .as_ref()
+        .expect("temp dir should have owner")
+        .sid
+        .clone();
+    let current_sddl = inspected.sddl.expect("temp dir should have SDDL");
+    let child_raw_before = raw_kernel_sd_bytes(&child_file);
+    let win32 = Win32FolderAclRestorer;
+
+    assert!(
+        win32.restore_sddl(&target_link, &current_sddl).is_err(),
+        "Win32FolderAclRestorer must refuse a junction target"
+    );
+    let _ = std::fs::remove_dir(&target_link);
+
+    // Apply a protected inheritable (OI)(CI) DACL adding Everyone (WD) read
+    // onto target_dir; child.txt's raw kernel security descriptor must remain
+    // byte-for-byte identical.
+    let changed_sddl = format!(
+        "O:{owner_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{owner_sid})(A;OICI;FR;;;WD)"
+    );
+    win32
+        .restore_sddl(&target_dir, &changed_sddl)
+        .expect("Win32FolderAclRestorer should apply changed inheritable SDDL to temp dir");
+
+    let target_after_change = acl::inspect_dir_security(&target_dir).unwrap();
+    assert!(
+        target_after_change
+            .grants
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.grant.account.sid == "S-1-1-0"),
+        "target_dir DACL should reflect the applied Everyone read grant"
+    );
+    assert_eq!(
+        raw_kernel_sd_bytes(&child_file),
+        child_raw_before,
+        "non-recursive restore must not mutate child.txt's raw kernel security descriptor"
+    );
+    let child_after_change = acl::inspect_dir_security(&child_file).unwrap();
+    assert!(
+        !child_after_change
+            .grants
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.grant.account.sid == "S-1-1-0"),
+        "non-recursive restore must not propagate inheritable Everyone ACE to child.txt"
+    );
+
+    // Restore original SDDL cleanly and confirm child.txt is still byte-for-byte identical.
+    win32
+        .restore_sddl(&target_dir, &current_sddl)
+        .expect("Win32FolderAclRestorer should restore original SDDL cleanly");
+    let target_restored = acl::inspect_dir_security(&target_dir).unwrap();
+    assert!(
+        !target_restored
+            .grants
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|g| g.grant.account.sid == "S-1-1-0"),
+        "restoring original SDDL should remove the temporary Everyone grant"
+    );
+    assert_eq!(raw_kernel_sd_bytes(&child_file), child_raw_before);
+}
+
+#[cfg(windows)]
+fn raw_kernel_sd_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .expect("open path for raw kernel SD read");
+    let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut needed = 0u32;
+    unsafe {
+        GetKernelObjectSecurity(
+            file.as_raw_handle(),
+            info,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    assert!(needed > 0, "expected non-empty raw kernel SD length");
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetKernelObjectSecurity(
+            file.as_raw_handle(),
+            info,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    assert_ne!(
+        ok,
+        0,
+        "GetKernelObjectSecurity failed: {}",
+        std::io::Error::last_os_error()
+    );
+    buf.truncate(needed as usize);
+    buf
 }

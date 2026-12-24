@@ -6,6 +6,7 @@
 use super::state::{App, ConfirmModal};
 use super::{BackgroundEvent, DropGuard};
 use crate::config::AppConfig;
+use crate::safety::reg_backup::BackupKind;
 use crate::utils::self_remove;
 use crate::utils::self_update::{InstallPlan, InstallProgress, UpdateFailure};
 use crate::utils::updater::UpdateDownload;
@@ -25,6 +26,7 @@ pub enum ConfirmRequest {
         description: String,
         key_path: String,
         file_path: String,
+        kind: BackupKind,
     },
     UpdateAvailable {
         current_version: String,
@@ -53,7 +55,11 @@ pub enum ConfirmRequest {
 impl ConfirmRequest {
     pub fn title(&self) -> &'static str {
         match self {
-            ConfirmRequest::Rollback { .. } => "Restore this registry backup?",
+            ConfirmRequest::Rollback { kind, .. } => match kind {
+                BackupKind::Registry => "Restore this registry backup?",
+                BackupKind::FolderPermissions => "Restore these folder permissions?",
+                BackupKind::AbsentRegistryKey => "Undo this registry change?",
+            },
             ConfirmRequest::UpdateAvailable { .. } => "A WinMedic update is available",
             ConfirmRequest::RestartRequired { .. } => "Restart Windows now?",
             ConfirmRequest::Remove => "Remove WinMedic from this PC?",
@@ -92,15 +98,36 @@ impl ConfirmRequest {
                 description,
                 key_path,
                 file_path,
-            } => vec![
-                "WinMedic imports this backup into the registry. It overwrites the values \
-                 under this key."
-                    .to_string(),
-                String::new(),
-                format!("Backup: {description}"),
-                format!("Key: {key_path}"),
-                format!("File: {file_path}"),
-            ],
+                kind,
+            } => match kind {
+                BackupKind::Registry => vec![
+                    "WinMedic imports this backup into the registry. It overwrites the values \
+                     under this key."
+                        .to_string(),
+                    String::new(),
+                    format!("Backup: {description}"),
+                    format!("Key: {key_path}"),
+                    format!("File: {file_path}"),
+                ],
+                BackupKind::FolderPermissions => vec![
+                    "WinMedic restores the saved owner and permission list (SDDL) on this folder \
+                     without changing files inside it."
+                        .to_string(),
+                    String::new(),
+                    format!("Backup: {description}"),
+                    format!("Folder: {key_path}"),
+                    format!("File: {file_path}"),
+                ],
+                BackupKind::AbsentRegistryKey => vec![
+                    "This registry key did not exist before the repair. WinMedic removes the \
+                     values it added and deletes the key only if nothing else remains in it."
+                        .to_string(),
+                    String::new(),
+                    format!("Backup: {description}"),
+                    format!("Key: {key_path}"),
+                    format!("File: {file_path}"),
+                ],
+            },
             ConfirmRequest::UpdateAvailable {
                 current_version,
                 latest_version,

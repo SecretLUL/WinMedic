@@ -1059,6 +1059,7 @@ async fn quit_lifecycle_idle_scanning_repair_cancel_disconnect_and_rollback_pani
         description: "Test backup".into(),
         key_path: r"HKCU\Test".into(),
         file_path: r"C:\nonexistent.reg".into(),
+        kind: crate::safety::reg_backup::BackupKind::Registry,
     });
     app.confirm_pending_action();
     assert!(app.safety.is_restoring);

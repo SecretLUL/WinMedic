@@ -800,7 +800,7 @@ impl App {
                     self.safety.audit_logger.log(
                         "RESTORE",
                         "reg_backup",
-                        "Registry rollback",
+                        "Backup rollback",
                         if success { "SUCCESS" } else { "FAILED" },
                         &message,
                     );
