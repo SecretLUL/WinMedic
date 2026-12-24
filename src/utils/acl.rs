@@ -2298,6 +2298,60 @@ pub fn create_admin_only_key(path: &str) -> std::io::Result<winreg::RegKey> {
     })
 }
 
+/// Test-only RAII guard that applies an explicit `DENY Everyone:(RD,REA,RA,RC)`
+/// ACE onto `restricted_parent` (after decoupling inheritance on `readable_children`)
+/// so unelevated tests in `%TEMP%` can exercise real Windows `ERROR_ACCESS_DENIED`
+/// traversal through an `SDDL_ADMIN_ONLY`-like parent into a readable child dir.
+#[cfg(all(windows, test))]
+pub(crate) struct DenyReadDirGuard {
+    parent: PathBuf,
+}
+
+#[cfg(all(windows, test))]
+impl DenyReadDirGuard {
+    pub(crate) fn apply(restricted_parent: &Path, readable_children: &[&Path]) -> Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let icacls = crate::utils::cmd::system_program("icacls.exe").expect("icacls.exe");
+        for child in readable_children {
+            let out = std::process::Command::new(&icacls)
+                .arg(child)
+                .args(["/inheritance:d", "/Q"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .expect("icacls /inheritance:d");
+            assert!(out.status.success(), "{out:?}");
+        }
+        let deny = std::process::Command::new(&icacls)
+            .arg(restricted_parent)
+            .args(["/deny", "*S-1-1-0:(RD,REA,RA,RC)", "/Q"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("icacls /deny");
+        assert!(deny.status.success(), "{deny:?}");
+        Self {
+            parent: restricted_parent.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+impl Drop for DenyReadDirGuard {
+    fn drop(&mut self) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if let Ok(icacls) = crate::utils::cmd::system_program("icacls.exe") {
+            let _ = std::process::Command::new(icacls)
+                .arg(&self.parent)
+                .args(["/remove:d", "*S-1-1-0", "/Q"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3530,59 +3584,5 @@ mod tests {
         assert!(made.status.success());
         assert!(admin_only_windows_apps_problem(&junction.join("cmd.exe")).is_some());
         let _ = std::fs::remove_dir(&junction);
-    }
-}
-
-/// Test-only RAII guard that applies an explicit `DENY Everyone:(RD,REA,RA,RC)`
-/// ACE onto `restricted_parent` (after decoupling inheritance on `readable_children`)
-/// so unelevated tests in `%TEMP%` can exercise real Windows `ERROR_ACCESS_DENIED`
-/// traversal through an `SDDL_ADMIN_ONLY`-like parent into a readable child dir.
-#[cfg(all(windows, test))]
-pub(crate) struct DenyReadDirGuard {
-    parent: PathBuf,
-}
-
-#[cfg(all(windows, test))]
-impl DenyReadDirGuard {
-    pub(crate) fn apply(restricted_parent: &Path, readable_children: &[&Path]) -> Self {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let icacls = crate::utils::cmd::system_program("icacls.exe").expect("icacls.exe");
-        for child in readable_children {
-            let out = std::process::Command::new(&icacls)
-                .arg(child)
-                .args(["/inheritance:d", "/Q"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .expect("icacls /inheritance:d");
-            assert!(out.status.success(), "{out:?}");
-        }
-        let deny = std::process::Command::new(&icacls)
-            .arg(restricted_parent)
-            .args(["/deny", "*S-1-1-0:(RD,REA,RA,RC)", "/Q"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .expect("icacls /deny");
-        assert!(deny.status.success(), "{deny:?}");
-        Self {
-            parent: restricted_parent.to_path_buf(),
-        }
-    }
-}
-
-#[cfg(all(windows, test))]
-impl Drop for DenyReadDirGuard {
-    fn drop(&mut self) {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        if let Ok(icacls) = crate::utils::cmd::system_program("icacls.exe") {
-            let _ = std::process::Command::new(icacls)
-                .arg(&self.parent)
-                .args(["/remove:d", "*S-1-1-0", "/Q"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
     }
 }
