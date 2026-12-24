@@ -15,8 +15,8 @@ pub use command::{
     validate_issue_id,
 };
 pub use output::{
-    CliOutcome, OutputOptions, redact_json_str, redact_json_value, redact_slice_via_json,
-    redact_str, redact_text, redact_via_json,
+    CliOutcome, OutputOptions, RedactionError, redact_json_str, redact_json_value,
+    redact_slice_via_json, redact_str, redact_text, redact_value_into, redact_via_json,
 };
 
 use crate::app;
@@ -497,19 +497,21 @@ impl<'a> ReportPayload<'a> {
         notes: &'a [String],
         scan_diff: Option<&'a ScanDiff>,
         ctx: &ScanRenderCtx<'_>,
-    ) -> Self {
+    ) -> Result<Self, RedactionError> {
         if ctx.redact() {
-            Self {
-                issues: Cow::Owned(redact_slice_via_json(issues, ctx.identity)),
+            Ok(Self {
+                issues: Cow::Owned(redact_slice_via_json(issues, ctx.identity)?),
                 notes: Cow::Owned(notes.iter().map(|n| redact_text(n, ctx.identity)).collect()),
-                scan_diff: scan_diff.map(|diff| Cow::Owned(redact_via_json(diff, ctx.identity))),
-            }
+                scan_diff: scan_diff
+                    .map(|diff| redact_via_json(diff, ctx.identity).map(Cow::Owned))
+                    .transpose()?,
+            })
         } else {
-            Self {
+            Ok(Self {
                 issues: Cow::Borrowed(issues),
                 notes: Cow::Borrowed(notes),
                 scan_diff: scan_diff.map(Cow::Borrowed),
-            }
+            })
         }
     }
 }
@@ -841,7 +843,7 @@ fn write_scan_outputs(
             "Report",
             "report",
             artifacts.scan_cancelled,
-            |path| {
+            |path| -> Result<(), String> {
                 let health = DiagnosticEngine::calculate_health_score(artifacts.issues);
                 let entries = audit_entries();
                 let payload = ReportPayload::prepare(
@@ -849,9 +851,12 @@ fn write_scan_outputs(
                     artifacts.notes,
                     artifacts.scan_diff,
                     ctx,
-                );
+                )
+                .map_err(|e| e.to_string())?;
                 let audit: Cow<'_, [crate::safety::audit::AuditEntry]> = if ctx.redact() {
-                    Cow::Owned(redact_slice_via_json(&entries, ctx.identity))
+                    Cow::Owned(
+                        redact_slice_via_json(&entries, ctx.identity).map_err(|e| e.to_string())?,
+                    )
                 } else {
                     Cow::Borrowed(&entries)
                 };
@@ -867,6 +872,7 @@ fn write_scan_outputs(
                         hostname: ctx.redact().then_some(REDACTED_HOSTNAME),
                     },
                 )
+                .map_err(|e| e.to_string())
             },
         );
     }
@@ -950,16 +956,27 @@ async fn run_scan_command(
     // With repairs to follow, the JSON document is emitted at the very end so it
     // reflects the post-repair state instead of a snapshot that is already stale.
     let defer_json = ctx.quiet() && runs_repairs && !scan_cancelled;
+    let mut redaction_failed = false;
     if !ctx.quiet() {
-        let payload = ReportPayload::prepare(&issues, &notes, scan_diff.as_ref(), &ctx);
-        DiagnosticReporter::print_cli_report(
-            &payload.issues,
-            health_score,
-            archived.len(),
-            &payload.notes,
-        );
-        if let Some(ref diff) = payload.scan_diff {
-            print_cli_scan_diff(diff);
+        match ReportPayload::prepare(&issues, &notes, scan_diff.as_ref(), &ctx) {
+            Ok(payload) => {
+                DiagnosticReporter::print_cli_report(
+                    &payload.issues,
+                    health_score,
+                    archived.len(),
+                    &payload.notes,
+                );
+                if let Some(ref diff) = payload.scan_diff {
+                    print_cli_scan_diff(diff);
+                }
+            }
+            Err(err) => {
+                redaction_failed = true;
+                eprintln!(
+                    "WinMedic: could not redact diagnostic report safely: {}",
+                    ctx.scrub(&err.to_string())
+                );
+            }
         }
     } else if !defer_json {
         ctx.emit_scan_json(
@@ -1020,7 +1037,8 @@ async fn run_scan_command(
         scan_diff: scan_diff.as_ref(),
         scan_cancelled,
     };
-    let report_missing = write_scan_outputs(&scan, &artifacts, this_run, &env, &ctx);
+    let report_missing =
+        redaction_failed || write_scan_outputs(&scan, &artifacts, this_run, &env, &ctx);
 
     let code = compute_headless_exit_code(
         &issues,
@@ -2928,7 +2946,7 @@ mod tests {
             "fix",
             vec![],
         );
-        let safe_issue = redact_via_json(&issue, &enum_collision);
+        let safe_issue = redact_via_json(&issue, &enum_collision).unwrap();
         assert_eq!(safe_issue.severity, Severity::Info);
         assert_eq!(safe_issue.risk_score, RiskScore::Low);
         assert!(!safe_issue.title.contains("Info"));
