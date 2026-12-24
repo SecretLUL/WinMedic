@@ -1847,66 +1847,82 @@ mod tests {
             .unwrap()
             .retain(|entry| entry.grant.account.sid != ADMINISTRATORS_SID);
 
-        let cases: [(&str, &str, DirSecurity, bool, usize, Option<&str>); 7] = [
-            (
-                "trusted_installer_protected_dir_explicit_bad_ace",
-                SYSTEM_ACL_WINDOWS_ID,
-                ti_explicit_bad,
-                true,
-                1,
-                Some(TRUSTED_INSTALLER_SID),
-            ),
-            (
-                "trusted_installer_protected_dir_missing_admins",
-                SYSTEM_ACL_PROGRAM_FILES_ID,
-                ti_missing_admins,
-                true,
-                1,
-                Some(TRUSTED_INSTALLER_SID),
-            ),
-            (
-                "system_owned_protected_dir_preserves_original_trusted_owner",
-                SYSTEM_ACL_WINDOWS_ID,
-                system_owned_protected,
-                true,
-                1,
-                Some(SYSTEM_SID),
-            ),
-            (
-                "system_owned_program_data_bad_users_ace",
-                SYSTEM_ACL_PROGRAM_DATA_ID,
-                system_program_data_bad,
-                true,
-                1,
-                Some(SYSTEM_SID),
-            ),
-            (
-                "admin_owned_protected_dir_skips_temp_ownership",
-                SYSTEM_ACL_WINDOWS_ID,
-                admin_owned_protected,
-                false,
-                1,
-                None,
-            ),
-            (
-                "untrusted_owner_only_skips_temp_ownership",
-                SYSTEM_ACL_ROOT_ID,
-                untrusted_owner_only,
-                false,
-                0,
-                Some(TRUSTED_INSTALLER_SID),
-            ),
-            (
-                "untrusted_owner_with_missing_admins_takes_temp_ownership",
-                SYSTEM_ACL_PROGRAM_DATA_ID,
-                untrusted_missing_admins,
-                true,
-                1,
-                Some(SYSTEM_SID),
-            ),
+        struct OwnershipHandoverCase<'a> {
+            case: &'a str,
+            issue_id: &'a str,
+            sec: DirSecurity,
+            expect_take_owner: bool,
+            expect_dacl_cmds: usize,
+            expect_restore_sid: Option<&'a str>,
+        }
+
+        let cases = [
+            OwnershipHandoverCase {
+                case: "trusted_installer_protected_dir_explicit_bad_ace",
+                issue_id: SYSTEM_ACL_WINDOWS_ID,
+                sec: ti_explicit_bad,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
+            },
+            OwnershipHandoverCase {
+                case: "trusted_installer_protected_dir_missing_admins",
+                issue_id: SYSTEM_ACL_PROGRAM_FILES_ID,
+                sec: ti_missing_admins,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
+            },
+            OwnershipHandoverCase {
+                case: "system_owned_protected_dir_preserves_original_trusted_owner",
+                issue_id: SYSTEM_ACL_WINDOWS_ID,
+                sec: system_owned_protected,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(SYSTEM_SID),
+            },
+            OwnershipHandoverCase {
+                case: "system_owned_program_data_bad_users_ace",
+                issue_id: SYSTEM_ACL_PROGRAM_DATA_ID,
+                sec: system_program_data_bad,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(SYSTEM_SID),
+            },
+            OwnershipHandoverCase {
+                case: "admin_owned_protected_dir_skips_temp_ownership",
+                issue_id: SYSTEM_ACL_WINDOWS_ID,
+                sec: admin_owned_protected,
+                expect_take_owner: false,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: None,
+            },
+            OwnershipHandoverCase {
+                case: "untrusted_owner_only_skips_temp_ownership",
+                issue_id: SYSTEM_ACL_ROOT_ID,
+                sec: untrusted_owner_only,
+                expect_take_owner: false,
+                expect_dacl_cmds: 0,
+                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
+            },
+            OwnershipHandoverCase {
+                case: "untrusted_owner_with_missing_admins_takes_temp_ownership",
+                issue_id: SYSTEM_ACL_PROGRAM_DATA_ID,
+                sec: untrusted_missing_admins,
+                expect_take_owner: true,
+                expect_dacl_cmds: 1,
+                expect_restore_sid: Some(SYSTEM_SID),
+            },
         ];
 
-        for (case, issue_id, sec, expect_take_owner, expect_dacl_cmds, expect_restore_sid) in cases
+        for OwnershipHandoverCase {
+            case,
+            issue_id,
+            sec,
+            expect_take_owner,
+            expect_dacl_cmds,
+            expect_restore_sid,
+        } in cases
         {
             let target = target_for(issue_id);
             let path = target.path.to_string_lossy().into_owned();
