@@ -784,7 +784,19 @@ pub(crate) fn open_verified_file_in_dir(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        // Never pass FILE_FLAG_DELETE_ON_CLOSE when opening a pre-existing
+        // reparse point, otherwise closing the rejected handle could delete
+        // the link itself.
+        if extra_flags & FILE_FLAG_DELETE_ON_CLOSE != 0 && is_reparse_path(&path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", path.display()),
+            ));
+        }
 
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | extra_flags);
         let file = opts.open(&path)?;
@@ -1313,6 +1325,75 @@ fn open_security_snapshot(path: &Path) -> std::io::Result<SecuritySnapshot> {
         dacl,
         descriptor: SecurityDescriptor(descriptor),
     })
+}
+
+/// Read the raw `REPARSE_DATA_BUFFER` bytes from `path` via
+/// `FSCTL_GET_REPARSE_POINT` on a non-following handle. Returns an I/O error
+/// if `path` is missing, is not a reparse point, or cannot be queried.
+#[cfg(windows)]
+pub(crate) fn read_reparse_data(path: &Path) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            hdevice: HANDLE,
+            dwiocontrolcode: u32,
+            lpinbuffer: *const core::ffi::c_void,
+            ninbuffersize: u32,
+            lpoutbuffer: *mut core::ffi::c_void,
+            noutbuffersize: u32,
+            lpbytesreturned: *mut u32,
+            lpoverlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    let name = wide(path.as_os_str());
+    // SAFETY: `name` is NUL-terminated UTF-16 and all optional pointers are null.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let handle = OwnedHandle(handle);
+
+    let mut buffer = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    let mut returned: u32 = 0;
+    // SAFETY: `handle.0` is a live kernel handle and `buffer` is valid for
+    // `buffer.len()` bytes for the duration of the synchronous ioctl call.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buffer.truncate(returned as usize);
+    Ok(buffer)
 }
 
 /// Inspect `path` without following reparse points on its final component:
@@ -2613,6 +2694,41 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         assert_eq!(std::fs::read(&victim_file).unwrap(), b"untouched");
+
+        // 6. FILE_FLAG_DELETE_ON_CLOSE refuses a pre-existing reparse point
+        //    without deleting the junction itself.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+            let pinned = pin_dir(&work, false, DirAccess::AdminOnly, false).unwrap();
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).share_mode(0);
+            let res = pinned.open_file(
+                OsStr::new("leaf_junc"),
+                &mut opts,
+                FILE_FLAG_DELETE_ON_CLOSE,
+                false,
+            );
+            assert_eq!(res.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert!(is_reparse_path(&leaf_junction));
+        }
+
+        // 7. read_reparse_data returns raw REPARSE_DATA_BUFFER for a real NTFS
+        //    junction (IO_REPARSE_TAG_MOUNT_POINT) and fails on regular/missing paths.
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const ERROR_NOT_A_REPARSE_POINT: i32 = 4390;
+
+        let raw_junc = read_reparse_data(&junction).expect("junction reparse buffer");
+        assert!(raw_junc.len() >= 8);
+        let tag = u32::from_le_bytes(raw_junc[0..4].try_into().unwrap());
+        assert_eq!(tag, IO_REPARSE_TAG_MOUNT_POINT);
+
+        let regular_err = read_reparse_data(&victim_file).unwrap_err();
+        assert_eq!(regular_err.raw_os_error(), Some(ERROR_NOT_A_REPARSE_POINT));
+
+        let missing_err = read_reparse_data(&work.join("does_not_exist")).unwrap_err();
+        assert_eq!(missing_err.kind(), ErrorKind::NotFound);
 
         let _ = std::fs::remove_dir(&leaf_junction);
         let _ = std::fs::remove_dir(&junction);
