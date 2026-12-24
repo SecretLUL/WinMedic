@@ -473,9 +473,8 @@ pub(crate) fn pin_dir(
     open_app_dir_at(dir, None, access, create, require_admin_acl)
 }
 
-/// Central gatekeeper for WinMedic's `%ProgramData%\WinMedic` tree (and its
-/// immediate subdirectories such as `tmp`, `logs`, `reports`, `backups`, and
-/// `staging`).
+/// Open (and optionally create) `root` (and optional immediate child `sub`)
+/// through WinMedic's central gatekeeper.
 ///
 /// - When `create` is `true` and `root` does not exist: creates `root` directly
 ///   with a protected admin-only DACL (`SYSTEM` + `Administrators` Full
@@ -494,6 +493,21 @@ pub(crate) fn pin_dir(
 ///   `root`, creates `root\name` (if `create` is `true`) with `access`, then
 ///   pins and verifies `root\name` with the same reparse-point and `Part::Store`
 ///   checks.
+/// - **Unelevated read-only traversal into `AdminWriteUsersRead` subdirs**
+///   (e.g. `--history` reading `%ProgramData%\WinMedic\logs`): when `create` is
+///   `false`, `sub` is `Some(name)`, and `access == DirAccess::AdminWriteUsersRead`,
+///   an unelevated caller cannot open the `SDDL_ADMIN_ONLY` parent `root`
+///   (`ERROR_ACCESS_DENIED`), even though Windows `SeChangeNotifyPrivilege`
+///   allows traversing straight into `root\name`. In that narrow case — ONLY
+///   after confirming via non-following `symlink_metadata()` that `root` and
+///   every ancestor are real non-reparse directories — we open and pin
+///   `root\name` directly with `FILE_FLAG_OPEN_REPARSE_POINT` and without
+///   `FILE_SHARE_DELETE` (which pins BOTH `root\name` and `root` against
+///   rename/delete in NTFS), verify `GetFinalPathNameByHandleW` matches
+///   `root\name` (ruling out any symlink/junction along `root` or its
+///   ancestors), and verify `Part::Store` admin ACL on `root\name` when
+///   `require_admin_acl` is `true` (a non-admin cannot forge an admin-owned
+///   child directory).
 ///
 /// Returns `ErrorKind::NotFound` when `create` is `false` and the target does
 /// not exist yet, and `ErrorKind::PermissionDenied` when a reparse point or
@@ -514,49 +528,189 @@ pub fn open_app_dir_at(
         ));
     }
 
-    let (root_handle, root_canonical) = if create {
+    let allow_traverse_child_only =
+        !create && sub.is_some() && access == DirAccess::AdminWriteUsersRead;
+
+    let root_pinned = if create {
         let root_access = if sub.is_some() {
             DirAccess::AdminOnly
         } else {
             access
         };
-        create_and_pin_dir_io(root, require_admin_acl.then_some(root_access))?
+        Some(create_and_pin_dir_io(
+            root,
+            require_admin_acl.then_some(root_access),
+        )?)
+    } else if allow_traverse_child_only {
+        // Confirm `root` and every ancestor exist as non-reparse directories
+        // BEFORE attempting to open `root`, so a junction or non-directory at
+        // `root` ALWAYS fails closed and never falls through to child-only
+        // traversal.
+        ensure_ancestors_no_reparse(root)?;
+        let meta = root.symlink_metadata()?;
+        if is_reparse_metadata(&meta) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a link or junction", root.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a directory", root.display()),
+            ));
+        }
+        match open_dir_no_follow_pinned_io(root) {
+            Ok(pair) => Some(pair),
+            Err(err) if is_os_access_denied(&err) => None,
+            Err(err) => return Err(err),
+        }
     } else {
-        open_dir_no_follow_pinned_io(root)?
+        Some(open_dir_no_follow_pinned_io(root)?)
     };
-    if require_admin_acl {
-        verify_store_acl(&root_handle, root)?;
-    }
 
-    let Some(sub_name) = sub else {
+    if let Some((root_handle, root_canonical)) = root_pinned {
+        if require_admin_acl {
+            verify_store_acl(&root_handle, root)?;
+        }
+
+        let Some(sub_name) = sub else {
+            return Ok(PinnedDir {
+                _root: root_handle,
+                _child: None,
+                path: root_canonical,
+            });
+        };
+
+        let child = root_canonical.join(sub_name);
+        if create {
+            if require_admin_acl {
+                create_single_dir_with_access(&child, access)?;
+            } else if let Err(err) = std::fs::create_dir(&child)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(err);
+            }
+        }
+
+        let (child_handle, child_canonical) = open_dir_no_follow_pinned_io(&child)?;
+        if require_admin_acl {
+            verify_store_acl(&child_handle, &child)?;
+        }
+
         return Ok(PinnedDir {
             _root: root_handle,
-            _child: None,
-            path: root_canonical,
+            _child: Some(child_handle),
+            path: child_canonical,
         });
-    };
-
-    let child = root_canonical.join(sub_name);
-    if create {
-        if require_admin_acl {
-            create_single_dir_with_access(&child, access)?;
-        } else if let Err(err) = std::fs::create_dir(&child)
-            && err.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(err);
-        }
     }
 
+    // Read-only traversal through an `SDDL_ADMIN_ONLY` parent `root` into an
+    // `AdminWriteUsersRead` child directory (`logs`, `reports`). Holding
+    // `child_handle` open without `FILE_SHARE_DELETE` pins BOTH `child` and
+    // `root` against rename/delete in NTFS, `same_final_path` proves no
+    // ancestor or leaf traversed a reparse point, and `verify_store_acl`
+    // verifies `child`'s own Owner + DACL when `require_admin_acl` is set.
+    let sub_name = sub.expect("allow_traverse_child_only requires sub.is_some()");
+    let child = root.join(sub_name);
     let (child_handle, child_canonical) = open_dir_no_follow_pinned_io(&child)?;
     if require_admin_acl {
         verify_store_acl(&child_handle, &child)?;
     }
 
     Ok(PinnedDir {
-        _root: root_handle,
-        _child: Some(child_handle),
+        _root: child_handle,
+        _child: None,
         path: child_canonical,
     })
+}
+
+/// Whether `err` is specifically an OS-level `ERROR_ACCESS_DENIED` (Win32
+/// code 5), distinguishing kernel DACL denials from synthetic
+/// `ErrorKind::PermissionDenied` errors raised by WinMedic's own reparse checks.
+pub(crate) fn is_os_access_denied(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Open a regular file at `path` for read-only inspection when its parent
+/// directory cannot be opened directly (`ERROR_ACCESS_DENIED`, e.g. an
+/// `SDDL_ADMIN_ONLY` root traversed by an unelevated caller into a readable
+/// file).
+///
+/// Preserves every anti-reparse and TOCTOU invariant:
+/// - Verifies `path` and every ancestor are non-reparse via `symlink_metadata`.
+/// - Opens `path` directly with `FILE_FLAG_OPEN_REPARSE_POINT` and without
+///   `FILE_SHARE_DELETE` (pinning both `path` and its ancestors in NTFS).
+/// - Verifies the open handle is a non-reparse regular file whose
+///   `GetFinalPathNameByHandleW` matches `path` (`same_final_path`).
+/// - When `require_admin_acl` is `true`, verifies via the open handle that
+///   only Administrators, SYSTEM, and TrustedInstaller can modify the file
+///   (`Part::File`).
+pub(crate) fn open_read_only_file_beneath_restricted_parent(
+    path: &Path,
+    require_admin_acl: bool,
+) -> std::io::Result<std::fs::File> {
+    ensure_ancestors_no_reparse(path)?;
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        ));
+    };
+    let parent_meta = parent.symlink_metadata()?;
+    if is_reparse_metadata(&parent_meta) || !parent_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a link or non-directory", parent.display()),
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if is_reparse_metadata(&meta) || meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a link or non-file", path.display()),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let actual = final_path_of_file(&file)?;
+        if !same_final_path(path, &actual) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} leads to {} through a link or junction",
+                    path.display(),
+                    actual.display()
+                ),
+            ));
+        }
+    }
+    if require_admin_acl {
+        verify_file_acl(&file, path)?;
+    }
+    Ok(file)
 }
 
 /// Open (and optionally create) `<app_root>\tmp` through the central
@@ -1089,10 +1243,42 @@ pub(crate) fn final_path_of_file(file: &std::fs::File) -> std::io::Result<PathBu
 
 /// Expand relative segments and 8.3 short component names (e.g. `RUNNER~1`) on
 /// `path` WITHOUT resolving symlinks or directory junctions.
+///
+/// If an intermediate directory denies `FILE_LIST_DIRECTORY` (such as an
+/// `SDDL_ADMIN_ONLY` parent like `%ProgramData%\WinMedic` traversed by an
+/// unelevated process into `logs\`), `GetLongPathNameW` fails on the full path
+/// with `ERROR_ACCESS_DENIED`. In that case we expand the longest accessible
+/// ancestor prefix and re-append the remaining leaf components verbatim so
+/// 8.3 short names above the restricted parent (e.g. `C:\Users\RUNNER~1\...`)
+/// still match `GetFinalPathNameByHandleW`.
 #[cfg(windows)]
 pub(crate) fn long_path_no_follow(path: &Path) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Storage::FileSystem::{GetFullPathNameW, GetLongPathNameW};
+
+    fn query_long_path(target: &Path) -> Option<PathBuf> {
+        let wide_in = wide(target.as_os_str());
+        let mut long_buf = vec![0u16; 512];
+        loop {
+            let len = unsafe {
+                GetLongPathNameW(
+                    wide_in.as_ptr(),
+                    long_buf.as_mut_ptr(),
+                    long_buf.len() as u32,
+                )
+            } as usize;
+            match len {
+                0 => return None,
+                len if len < long_buf.len() => {
+                    long_buf.truncate(len);
+                    return Some(plain(&PathBuf::from(std::ffi::OsString::from_wide(
+                        &long_buf,
+                    ))));
+                }
+                len => long_buf.resize(len + 1, 0),
+            }
+        }
+    }
 
     let wide_in = wide(path.as_os_str());
     let mut full_buf = vec![0u16; 512];
@@ -1115,25 +1301,26 @@ pub(crate) fn long_path_no_follow(path: &Path) -> PathBuf {
         }
     };
 
-    let wide_full = wide(full.as_os_str());
-    let mut long_buf = vec![0u16; 512];
-    loop {
-        let len = unsafe {
-            GetLongPathNameW(
-                wide_full.as_ptr(),
-                long_buf.as_mut_ptr(),
-                long_buf.len() as u32,
-            )
-        } as usize;
-        match len {
-            0 => return full,
-            len if len < long_buf.len() => {
-                long_buf.truncate(len);
-                return plain(&PathBuf::from(std::ffi::OsString::from_wide(&long_buf)));
-            }
-            len => long_buf.resize(len + 1, 0),
-        }
+    if let Some(expanded) = query_long_path(&full) {
+        return expanded;
     }
+
+    // Walk up until `GetLongPathNameW` succeeds on an accessible ancestor, then
+    // re-append the unexpanded trailing components without following links.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = full.as_path();
+    while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
+        tail.push(name.to_os_string());
+        if let Some(mut expanded) = query_long_path(parent) {
+            for component in tail.into_iter().rev() {
+                expanded.push(component);
+            }
+            return expanded;
+        }
+        cursor = parent;
+    }
+
+    full
 }
 
 /// Whether `actual_final` (from `GetFinalPathNameByHandleW`) points to the same
@@ -2753,5 +2940,222 @@ mod tests {
 
         let _ = std::fs::remove_dir(&leaf_junction);
         let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_a_unelevated_read_only_traversal_into_readable_child_preserves_pin_and_reparse_invariants()
+     {
+        use std::io::ErrorKind;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = crate::utils::test_tmp::TempDir::new("acl_traverse_admin_root");
+        let restricted_root = dir.create_dir("WinMedic");
+        let logs = dir.create_dir(r"WinMedic\logs");
+        let tmp_sub = dir.create_dir(r"WinMedic\tmp");
+        let victim = dir.create_dir("victim");
+        let victim_logs = dir.create_dir(r"victim\logs");
+        std::fs::write(logs.join("history.jsonl"), b"{}\n").unwrap();
+        std::fs::write(victim_logs.join("history.jsonl"), b"{}\n").unwrap();
+
+        let junction_sub = restricted_root.join("junc_logs");
+        let made_sub =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction_sub)
+                .arg(&victim_logs)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+        assert!(made_sub.status.success());
+
+        let junction_root = dir.join("WinMedic_junc");
+        let made_root =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction_root)
+                .arg(&victim)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+        assert!(made_root.status.success());
+
+        // Simulate an `SDDL_ADMIN_ONLY` parent root + `SDDL_ADMIN_WRITE_USERS_READ`
+        // child dir: copy inherited allow ACEs onto children and deny
+        // FILE_GENERIC_READ / READ_CONTROL on `restricted_root` itself.
+        let _guard = DenyReadDirGuard::apply(&restricted_root, &[&logs, &tmp_sub]);
+
+        // Confirm `restricted_root` really fails with OS ERROR_ACCESS_DENIED.
+        let direct_root_err = open_dir_no_follow_pinned_io(&restricted_root)
+            .expect_err("deny-read root must fail direct open");
+        assert!(is_os_access_denied(&direct_root_err));
+
+        // 1. Read-only open of `AdminWriteUsersRead` child (`logs`) succeeds,
+        //    returns canonical path, and pins BOTH `logs` AND `restricted_root`
+        //    against concurrent rename/junction swap.
+        {
+            let pinned = open_app_dir_at(
+                &restricted_root,
+                Some("logs"),
+                DirAccess::AdminWriteUsersRead,
+                false,
+                false,
+            )
+            .expect("read-only traversal into readable logs child must succeed");
+            assert!(same_final_path(&logs, pinned.path()));
+            assert!(
+                std::fs::rename(&logs, restricted_root.join("logs_swapped")).is_err(),
+                "pinned child must block rename"
+            );
+            assert!(
+                std::fs::rename(&restricted_root, dir.join("WinMedic_swapped")).is_err(),
+                "pinned child handle must also block renaming restricted parent"
+            );
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            let mut f = pinned
+                .open_file(std::ffi::OsStr::new("history.jsonl"), &mut opts, 0, false)
+                .expect("reading plain file inside pinned logs must succeed");
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut f, &mut text).unwrap();
+            assert_eq!(text, "{}\n");
+        }
+
+        // 2. Table-driven negative & security invariant cases.
+        struct TraverseCase<'a> {
+            name: &'static str,
+            root: &'a Path,
+            sub: Option<&'static str>,
+            access: DirAccess,
+            create: bool,
+            require_admin_acl: bool,
+            expected: ErrorKind,
+        }
+
+        for case in [
+            TraverseCase {
+                name: "admin_only_sub_still_denied",
+                root: &restricted_root,
+                sub: Some("tmp"),
+                access: DirAccess::AdminOnly,
+                create: false,
+                require_admin_acl: false,
+                expected: ErrorKind::PermissionDenied,
+            },
+            TraverseCase {
+                name: "create_true_never_bypasses_root_check",
+                root: &restricted_root,
+                sub: Some("logs"),
+                access: DirAccess::AdminWriteUsersRead,
+                create: true,
+                require_admin_acl: false,
+                expected: ErrorKind::PermissionDenied,
+            },
+            TraverseCase {
+                name: "missing_child_returns_not_found",
+                root: &restricted_root,
+                sub: Some("absent_logs"),
+                access: DirAccess::AdminWriteUsersRead,
+                create: false,
+                require_admin_acl: false,
+                expected: ErrorKind::NotFound,
+            },
+            TraverseCase {
+                name: "junction_child_under_restricted_root_denied",
+                root: &restricted_root,
+                sub: Some("junc_logs"),
+                access: DirAccess::AdminWriteUsersRead,
+                create: false,
+                require_admin_acl: false,
+                expected: ErrorKind::PermissionDenied,
+            },
+            TraverseCase {
+                name: "junction_root_denied_even_for_readable_child",
+                root: &junction_root,
+                sub: Some("logs"),
+                access: DirAccess::AdminWriteUsersRead,
+                create: false,
+                require_admin_acl: false,
+                expected: ErrorKind::PermissionDenied,
+            },
+            TraverseCase {
+                name: "user_owned_child_rejected_when_require_admin_acl",
+                root: &restricted_root,
+                sub: Some("logs"),
+                access: DirAccess::AdminWriteUsersRead,
+                create: false,
+                require_admin_acl: true,
+                expected: ErrorKind::PermissionDenied,
+            },
+        ] {
+            let err = open_app_dir_at(
+                case.root,
+                case.sub,
+                case.access,
+                case.create,
+                case.require_admin_acl,
+            )
+            .expect_err(case.name);
+            assert_eq!(err.kind(), case.expected, "case={}", case.name);
+        }
+
+        drop(_guard);
+        let _ = std::fs::remove_dir(&junction_sub);
+        let _ = std::fs::remove_dir(&junction_root);
+    }
+}
+
+/// Test-only RAII guard that applies an explicit `DENY Everyone:(RD,REA,RA,RC)`
+/// ACE onto `restricted_parent` (after decoupling inheritance on `readable_children`)
+/// so unelevated tests in `%TEMP%` can exercise real Windows `ERROR_ACCESS_DENIED`
+/// traversal through an `SDDL_ADMIN_ONLY`-like parent into a readable child dir.
+#[cfg(all(windows, test))]
+pub(crate) struct DenyReadDirGuard {
+    parent: PathBuf,
+}
+
+#[cfg(all(windows, test))]
+impl DenyReadDirGuard {
+    pub(crate) fn apply(restricted_parent: &Path, readable_children: &[&Path]) -> Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let icacls = crate::utils::cmd::system_program("icacls.exe").expect("icacls.exe");
+        for child in readable_children {
+            let out = std::process::Command::new(&icacls)
+                .arg(child)
+                .args(["/inheritance:d", "/Q"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .expect("icacls /inheritance:d");
+            assert!(out.status.success(), "{out:?}");
+        }
+        let deny = std::process::Command::new(&icacls)
+            .arg(restricted_parent)
+            .args(["/deny", "*S-1-1-0:(RD,REA,RA,RC)", "/Q"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("icacls /deny");
+        assert!(deny.status.success(), "{deny:?}");
+        Self {
+            parent: restricted_parent.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+impl Drop for DenyReadDirGuard {
+    fn drop(&mut self) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if let Ok(icacls) = crate::utils::cmd::system_program("icacls.exe") {
+            let _ = std::process::Command::new(icacls)
+                .arg(&self.parent)
+                .args(["/remove:d", "*S-1-1-0", "/Q"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
     }
 }
