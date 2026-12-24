@@ -25,8 +25,10 @@
 //!   pinned to [`RepairPhase::PoliciesAndServices`] so Phase 1 network/DNS/
 //!   proxy/clock repairs complete before fetching fresh AuthRoot data). It
 //!   stops `cryptsvc` (and running dependents via
-//!   [`crate::utils::service::with_stopped_services`]), clears the
-//!   Cryptnet URL cache (`certutil -urlcache * delete`), restarts `cryptsvc`
+//!   [`crate::utils::service::with_stopped_services`]), clears the elevated
+//!   user Cryptnet URL cache (`certutil -urlcache * delete`) and best-effort
+//!   service account caches (`-sid 24` NetworkService used by `cryptsvc`,
+//!   `-sid 22` LocalSystem, and `-sid 23` LocalService), restarts `cryptsvc`
 //!   and verifies its running state via `sc query`, and verifies a fresh
 //!   AuthRoot CTL download via `certutil -generateSSTFromWU` into a temporary
 //!   file that is removed immediately afterward.
@@ -80,6 +82,17 @@ const MAX_EVENTS: usize = 200;
 
 /// Windows service owning the cryptographic catalog and certificate caches.
 const CRYPTSVC: &str = "cryptsvc";
+
+/// Well-known Windows service account `WELL_KNOWN_SID_TYPE` values passed to
+/// `certutil -sid <id> -urlcache * delete`:
+/// - `24`: `NetworkService` (`NT AUTHORITY\NetworkService`, the service account of `cryptsvc`)
+/// - `22`: `LocalSystem` (`NT AUTHORITY\SYSTEM`)
+/// - `23`: `LocalService` (`NT AUTHORITY\LocalService`)
+pub const SERVICE_CACHE_SIDS: [(&str, &str); 3] = [
+    ("24", "NetworkService"),
+    ("22", "LocalSystem"),
+    ("23", "LocalService"),
+];
 
 /// Build the language-neutral `wevtutil` arguments querying `Application` for
 /// `Microsoft-Windows-CAPI2` failure Event `4107` and success Events `4098` /
@@ -196,7 +209,7 @@ fn build_capi2_issue(summary: &Capi2Summary, auto_restart_services: bool) -> Iss
             "Unresolved occurrences since last successful AuthRoot update (4098/4111) in last {LOOKBACK_DAYS} days: {}",
             summary.count
         ),
-        "Cache scope note: certutil -urlcache * delete clears the elevated user CryptnetUrlCache; WinMedic also attempts certutil -sid 22 -urlcache * delete for the LocalSystem cache used by cryptsvc."
+        "Cache scope note: certutil -urlcache * delete clears the elevated user CryptnetUrlCache; WinMedic also clears the NetworkService (-sid 24, used by cryptsvc), LocalSystem (-sid 22), and LocalService (-sid 23) service caches on a best-effort basis."
             .to_string(),
     ];
     if !summary.cab_urls.is_empty() {
@@ -238,7 +251,7 @@ fn build_capi2_issue(summary: &Capi2Summary, auto_restart_services: bool) -> Iss
                     "{BY_HAND}Either turn on 'Restart services automatically' in WinMedic Settings and rescan, or run these steps in an elevated terminal:"
                 ),
                 format!(
-                    "{BY_HAND}Stop cryptsvc (net stop cryptsvc), clear the URL cache (certutil -urlcache * delete), and start cryptsvc again (net start cryptsvc)"
+                    "{BY_HAND}Stop cryptsvc (net stop cryptsvc), clear the URL caches (certutil -urlcache * delete and certutil -sid 24 -urlcache * delete), and start cryptsvc again (net start cryptsvc)"
                 ),
                 format!(
                     "{BY_HAND}Verify AuthRoot downloads cleanly (certutil -generateSSTFromWU %TEMP%\\roots.sst) and confirm no firewall or proxy blocks Windows Update"
@@ -268,7 +281,8 @@ fn build_capi2_issue(summary: &Capi2Summary, auto_restart_services: bool) -> Iss
         vec![
             "Verify Cryptographic Services (cryptsvc) is not disabled".to_string(),
             "Stop cryptsvc (after any running dependent services)".to_string(),
-            "Clear the Cryptnet URL cache (certutil -urlcache * delete)".to_string(),
+            "Clear the Cryptnet URL cache for the elevated user and service accounts (NetworkService -sid 24, LocalSystem -sid 22, LocalService -sid 23)"
+                .to_string(),
             "Start cryptsvc (and any stopped dependent services) and verify running state"
                 .to_string(),
             "Verify a fresh AuthRoot certificate list download from Windows Update (certutil -generateSSTFromWU)"
@@ -363,24 +377,32 @@ async fn fix_capi2_cache_with_temp_dir(
                 }
             }
 
-            // Best-effort LocalSystem CryptnetUrlCache cleanup (SID 22) used by
-            // cryptsvc for machine-wide AuthRoot retrieval.
-            let system_cache_cleared = runner_work
-                .run(
-                    "certutil.exe",
-                    &["-sid", "22", "-urlcache", "*", "delete"],
-                    Duration::from_secs(30),
-                )
-                .await
-                .is_ok_and(|out| out.success);
+            // Best-effort service account CryptnetUrlCache cleanup:
+            // - `-sid 24`: NetworkService (actual service account of `cryptsvc`)
+            // - `-sid 22`: LocalSystem (machine-wide system services)
+            // - `-sid 23`: LocalService
+            let mut cleared_service_caches = Vec::new();
+            for (sid, account_name) in SERVICE_CACHE_SIDS {
+                let cleared = runner_work
+                    .run(
+                        "certutil.exe",
+                        &["-sid", sid, "-urlcache", "*", "delete"],
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .is_ok_and(|out| out.success);
+                if cleared {
+                    cleared_service_caches.push(format!("{account_name} (-sid {sid})"));
+                }
+            }
 
-            Ok(system_cache_cleared)
+            Ok(cleared_service_caches)
         },
     )
     .await;
 
     let ScopedStopOutput {
-        value: system_cache_cleared,
+        value: cleared_service_caches,
         restart,
     } = match outcome {
         Ok(out) => out,
@@ -455,10 +477,13 @@ async fn fix_capi2_cache_with_temp_dir(
 
     match refresh_res {
         Ok(out) if out.success => {
-            let scope_note = if system_cache_cleared {
-                "Cleared both the elevated user and LocalSystem (-sid 22) Cryptnet URL caches"
+            let scope_note = if cleared_service_caches.is_empty() {
+                "Cleared the elevated user Cryptnet URL cache (service account -sid 24/-sid 22/-sid 23 cache cleanup was not available on this host)".to_string()
             } else {
-                "Cleared the elevated user Cryptnet URL cache (LocalSystem -sid 22 cache cleanup was not available on this host)"
+                format!(
+                    "Cleared the elevated user Cryptnet URL cache and service caches ({})",
+                    cleared_service_caches.join(", ")
+                )
             };
             Ok(format!(
                 "{scope_note}, restarted Cryptographic Services (cryptsvc), and verified a fresh AuthRoot certificate list download from Windows Update. Once Windows records a successful AuthRoot update (Event 4098/4111), older Event 4107 entries are ignored on subsequent scans."
@@ -704,8 +729,32 @@ mod tests {
     struct Capi2TestRunner {
         services: ServiceManager,
         certutil_clear: CmdOutput,
+        service_cache_overrides: std::collections::BTreeMap<&'static str, CmdOutput>,
         certutil_refresh: CmdOutput,
         executed: std::sync::Mutex<Vec<String>>,
+        invocations: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl Capi2TestRunner {
+        fn new(
+            services: ServiceManager,
+            certutil_clear: CmdOutput,
+            certutil_refresh: CmdOutput,
+        ) -> Self {
+            Self {
+                services,
+                certutil_clear,
+                service_cache_overrides: std::collections::BTreeMap::new(),
+                certutil_refresh,
+                executed: std::sync::Mutex::new(Vec::new()),
+                invocations: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_sid_output(mut self, sid: &'static str, output: CmdOutput) -> Self {
+            self.service_cache_overrides.insert(sid, output);
+            self
+        }
     }
 
     #[async_trait::async_trait]
@@ -718,12 +767,27 @@ mod tests {
         ) -> Result<CmdOutput, String> {
             let cmd = format!("{program} {}", args.join(" "));
             self.executed.lock().unwrap().push(cmd);
+            self.invocations.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|a| (*a).to_string()).collect(),
+            ));
             match (program, args) {
                 ("sc.exe", ["qc", "cryptsvc"]) => Ok(CmdOutput::ok(sc_qc_output("cryptsvc", 2))),
                 ("certutil.exe", ["-urlcache", "*", "delete"]) => Ok(self.certutil_clear.clone()),
-                ("certutil.exe", ["-sid", "22", "-urlcache", "*", "delete"]) => {
-                    Ok(self.certutil_clear.clone())
-                }
+                (
+                    "certutil.exe",
+                    [
+                        "-sid",
+                        sid @ ("22" | "23" | "24"),
+                        "-urlcache",
+                        "*",
+                        "delete",
+                    ],
+                ) => Ok(self
+                    .service_cache_overrides
+                    .get(sid)
+                    .cloned()
+                    .unwrap_or_else(|| self.certutil_clear.clone())),
                 ("certutil.exe", ["-generateSSTFromWU", _]) => Ok(self.certutil_refresh.clone()),
                 _ => self.services.run(program, args, timeout).await,
             }
@@ -750,14 +814,11 @@ mod tests {
                 )
                 .enumdepend("cryptsvc", enumdepend_cryptsvc_running());
 
-        let runner = Arc::new(Capi2TestRunner {
+        let runner = Arc::new(Capi2TestRunner::new(
             services,
-            certutil_clear: CmdOutput::ok("CertUtil: -URLCache command completed successfully."),
-            certutil_refresh: CmdOutput::ok(
-                "CertUtil: -generateSSTFromWU command completed successfully.",
-            ),
-            executed: std::sync::Mutex::new(Vec::new()),
-        });
+            CmdOutput::ok("CertUtil: -URLCache command completed successfully."),
+            CmdOutput::ok("CertUtil: -generateSSTFromWU command completed successfully."),
+        ));
         let tmp = TempDir::new("capi2_ok");
 
         let msg = fix_capi2_cache_with_temp_dir(runner.clone(), true, tmp.path())
@@ -788,12 +849,11 @@ mod tests {
         let services =
             ServiceManager::running(&["cryptsvc"]).enumdepend("cryptsvc", enumdepend_cryptsvc());
 
-        let runner = Arc::new(Capi2TestRunner {
+        let runner = Arc::new(Capi2TestRunner::new(
             services,
-            certutil_clear: CmdOutput::failed(5, "Access is denied."),
-            certutil_refresh: CmdOutput::ok(""),
-            executed: std::sync::Mutex::new(Vec::new()),
-        });
+            CmdOutput::failed(5, "Access is denied."),
+            CmdOutput::ok(""),
+        ));
         let tmp = TempDir::new("capi2_clear_fail");
 
         let err = fix_capi2_cache_with_temp_dir(runner.clone(), true, tmp.path())
@@ -811,15 +871,14 @@ mod tests {
         let services =
             ServiceManager::running(&["cryptsvc"]).enumdepend("cryptsvc", enumdepend_cryptsvc());
 
-        let runner = Arc::new(Capi2TestRunner {
+        let runner = Arc::new(Capi2TestRunner::new(
             services,
-            certutil_clear: CmdOutput::ok("Ok"),
-            certutil_refresh: CmdOutput::failed(
+            CmdOutput::ok("Ok"),
+            CmdOutput::failed(
                 -2147012889,
                 "The server name or address could not be resolved",
             ),
-            executed: std::sync::Mutex::new(Vec::new()),
-        });
+        ));
         let tmp = TempDir::new("capi2_wu_fail");
 
         let err = fix_capi2_cache_with_temp_dir(runner.clone(), true, tmp.path())
@@ -897,12 +956,11 @@ mod tests {
         // 3. Valid checked root passes a path inside `<root>\tmp` to certutil (not %TEMP%).
         let services =
             ServiceManager::running(&["cryptsvc"]).enumdepend("cryptsvc", enumdepend_cryptsvc());
-        let runner = Arc::new(Capi2TestRunner {
+        let runner = Arc::new(Capi2TestRunner::new(
             services,
-            certutil_clear: CmdOutput::ok("Ok"),
-            certutil_refresh: CmdOutput::ok("Ok"),
-            executed: std::sync::Mutex::new(Vec::new()),
-        });
+            CmdOutput::ok("Ok"),
+            CmdOutput::ok("Ok"),
+        ));
         let sandbox_root = base.join("WinMedic_ok");
         let msg = fix_capi2_cache_with_checked_root(runner.clone(), true, &sandbox_root, false)
             .await
@@ -922,5 +980,79 @@ mod tests {
                 || sst_cmd.to_ascii_lowercase().contains(r"\winmedic_ok\tmp\"),
             "SST path must live inside WinMedic\\tmp, got: {sst_cmd}"
         );
+    }
+
+    #[tokio::test]
+    async fn fix_invokes_expected_certutil_cache_clears_for_user_and_service_sids() {
+        let cases: [(&str, &[&str]); 3] = [
+            ("all_service_sids_succeed", &[]),
+            ("only_network_service_succeeds", &["22", "23"]),
+            ("all_service_sids_unavailable", &["24", "22", "23"]),
+        ];
+
+        for (case, failing_sids) in cases {
+            let services = ServiceManager::running(&["cryptsvc"])
+                .enumdepend("cryptsvc", enumdepend_cryptsvc());
+            let mut test_runner =
+                Capi2TestRunner::new(services, CmdOutput::ok("Ok"), CmdOutput::ok("Ok"));
+            for sid in failing_sids {
+                test_runner = test_runner.with_sid_output(sid, CmdOutput::failed(2, ""));
+            }
+            let runner = Arc::new(test_runner);
+            let tmp = TempDir::new(&format!("capi2_sids_{case}"));
+
+            let res = fix_capi2_cache_with_temp_dir(runner.clone(), true, tmp.path()).await;
+            assert!(res.is_ok(), "{case}: {res:?}");
+            assert!(runner.services.runs("cryptsvc"), "{case}");
+
+            let invocations = runner.invocations.lock().unwrap().clone();
+            let stop_idx = invocations
+                .iter()
+                .position(|(prog, args)| prog == "net.exe" && args == &["stop", "cryptsvc"])
+                .expect("cryptsvc stopped");
+            let start_idx = invocations
+                .iter()
+                .position(|(prog, args)| prog == "net.exe" && args == &["start", "cryptsvc"])
+                .expect("cryptsvc started");
+
+            let certutil_calls: Vec<(usize, Vec<String>)> = invocations
+                .iter()
+                .enumerate()
+                .filter(|(_, (prog, _))| prog == "certutil.exe")
+                .map(|(idx, (_, args))| (idx, args.clone()))
+                .collect();
+
+            assert_eq!(certutil_calls.len(), 5, "{case}: {certutil_calls:?}");
+
+            let expected_clears: [Vec<&str>; 4] = [
+                vec!["-urlcache", "*", "delete"],
+                vec!["-sid", "24", "-urlcache", "*", "delete"],
+                vec!["-sid", "22", "-urlcache", "*", "delete"],
+                vec!["-sid", "23", "-urlcache", "*", "delete"],
+            ];
+            for (slot, expected_args) in expected_clears.iter().enumerate() {
+                let (idx, ref actual_args) = certutil_calls[slot];
+                assert_eq!(actual_args, expected_args, "{case} slot {slot}");
+                assert!(
+                    stop_idx < idx && idx < start_idx,
+                    "{case}: cache clear {slot} must run while cryptsvc is stopped"
+                );
+            }
+
+            let (refresh_idx, ref refresh_args) = certutil_calls[4];
+            assert!(
+                refresh_idx > start_idx,
+                "{case}: AuthRoot refresh must run after cryptsvc restarts"
+            );
+            assert_eq!(refresh_args.len(), 2, "{case}: {refresh_args:?}");
+            assert_eq!(refresh_args[0], "-generateSSTFromWU", "{case}");
+            let sst_path = std::path::Path::new(&refresh_args[1]);
+            assert_eq!(sst_path.parent(), Some(tmp.path()), "{case}");
+            assert_eq!(
+                sst_path.extension().and_then(|e| e.to_str()),
+                Some("sst"),
+                "{case}"
+            );
+        }
     }
 }
