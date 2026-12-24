@@ -316,6 +316,191 @@ pub fn admin_only_problem(path: &Path) -> Option<String> {
     None
 }
 
+/// What keeps a `Program Files\WindowsApps\<pkg>\<exe>` executable from being
+/// changeable by administrators only, tolerating `ERROR_ACCESS_DENIED` on
+/// `READ_CONTROL` for the `WindowsApps` container directory itself ONLY when:
+///
+/// 1. `path` resolves on a fixed drive with no reparse points on the canonical
+///    path.
+/// 2. `<drive>:\` (`Part::Root`) and `<drive>:\Program Files` (or `(x86)`)
+///    (`Part::Store` — proving no non-admin can add, rename, or replace
+///    `WindowsApps` inside `Program Files`) both have readable, strictly
+///    admin-only security descriptors.
+/// 3. `<drive>:\Program Files\WindowsApps` itself is confirmed via non-following
+///    `symlink_metadata()` to be a real non-reparse directory (and if its DACL
+///    IS readable, it also passes `Part::Folder`).
+/// 4. The package folder (`<pkg>`, `Part::Store`) and executable file (`<exe>`,
+///    `Part::File`) both have readable, non-reparse, strictly admin-only
+///    security descriptors (Owner = SYSTEM / Administrators / TrustedInstaller,
+///    zero non-admin write/delete/DACL/owner rights).
+pub(crate) fn admin_only_windows_apps_problem(path: &Path) -> Option<String> {
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => plain(&resolved),
+        Err(e) => {
+            return Some(format!("{} could not be resolved ({e})", path.display()));
+        }
+    };
+    let raw = plain(path);
+    let mut ways: Vec<(PathBuf, bool)> = Vec::with_capacity(2);
+    if !raw
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&resolved.to_string_lossy())
+    {
+        ways.push((raw, false));
+    }
+    ways.push((resolved, true));
+
+    for (way, is_canonical) in &ways {
+        let chain = path_chain(way);
+        // Expected chain (reversed from drive root to file):
+        // [0] <drive>:\                 (Part::Root)
+        // [1] <drive>:\Program Files... (upgraded to Part::Store)
+        // [2] ...\WindowsApps           (Part::Folder; READ_CONTROL may be denied)
+        // [3] ...\<pkg>                 (Part::Store)
+        // [4] ...\<pkg>\<exe>           (Part::File)
+        if chain.len() != 5 {
+            return Some(format!(
+                "{} does not match <drive>:\\Program Files\\WindowsApps\\<pkg>\\<exe>",
+                way.display()
+            ));
+        }
+        if let Some((root, _)) = chain.last()
+            && !on_fixed_drive(root)
+        {
+            return Some(format!(
+                "{} is not on a fixed drive of this PC",
+                way.display()
+            ));
+        }
+
+        let ordered: Vec<&(PathBuf, Part)> = chain.iter().rev().collect();
+        let pf_ok = ordered[1]
+            .0
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("Program Files")
+                    || n.eq_ignore_ascii_case("Program Files (x86)")
+            });
+        let wa_ok = ordered[2]
+            .0
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps"));
+        if !pf_ok || !wa_ok {
+            return Some(format!(
+                "{} does not lie under Program Files\\WindowsApps",
+                way.display()
+            ));
+        }
+        for (depth, (item, default_part)) in ordered.iter().enumerate() {
+            let effective_part = if depth == 1 {
+                // Verify `Program Files` with `Part::Store` so no non-admin can
+                // create or swap `WindowsApps` beneath it.
+                Part::Store
+            } else {
+                *default_part
+            };
+
+            if depth == 2 {
+                // `<drive>:\Program Files\WindowsApps`: verify non-reparse dir
+                // first, then inspect ACL if readable or tolerate OS
+                // ERROR_ACCESS_DENIED because `Program Files` already passed
+                // `Part::Store` above.
+                let meta = match item.symlink_metadata() {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        return Some(format!(
+                            "the metadata of {} could not be read ({e})",
+                            item.display()
+                        ));
+                    }
+                };
+                if is_reparse_metadata(&meta) {
+                    return Some(format!("{} is a link or junction", item.display()));
+                }
+                if !meta.is_dir() {
+                    return Some(format!("{} is not a directory", item.display()));
+                }
+                match inspect_component_io(item) {
+                    Ok(ComponentInspection::ReparsePoint(owner, grants)) => {
+                        if let Some(problem) = check_component_security(
+                            item,
+                            effective_part,
+                            true,
+                            *is_canonical,
+                            &owner,
+                            grants.as_deref(),
+                        ) {
+                            return Some(problem);
+                        }
+                    }
+                    Ok(ComponentInspection::Security(owner, grants)) => {
+                        if let Some(problem) = check_component_security(
+                            item,
+                            effective_part,
+                            false,
+                            *is_canonical,
+                            &owner,
+                            grants.as_deref(),
+                        ) {
+                            return Some(problem);
+                        }
+                    }
+                    Err(e) if is_os_access_denied(&e) => {
+                        // TrustedInstaller-locked `Program Files\WindowsApps`
+                        // routinely denies READ_CONTROL to Users and even
+                        // Administrators; `Program Files` above was already
+                        // verified `Part::Store` admin-only and `WindowsApps`
+                        // was verified to be a non-reparse directory.
+                    }
+                    Err(e) => {
+                        return Some(format!(
+                            "the permissions of {} could not be read ({e})",
+                            item.display()
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            match inspect_component(item) {
+                Ok(ComponentInspection::ReparsePoint(owner, grants)) => {
+                    if let Some(problem) = check_component_security(
+                        item,
+                        effective_part,
+                        true,
+                        *is_canonical,
+                        &owner,
+                        grants.as_deref(),
+                    ) {
+                        return Some(problem);
+                    }
+                }
+                Ok(ComponentInspection::Security(owner, grants)) => {
+                    if let Some(problem) = check_component_security(
+                        item,
+                        effective_part,
+                        false,
+                        *is_canonical,
+                        &owner,
+                        grants.as_deref(),
+                    ) {
+                        return Some(problem);
+                    }
+                }
+                Err(e) => {
+                    return Some(format!(
+                        "the permissions of {} could not be read ({e})",
+                        item.display()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Whether the directory at `dir` is changeable only by Administrators,
 /// SYSTEM, and TrustedInstaller (failing closed on reparse points or
 /// unreadable permissions).
@@ -1604,22 +1789,226 @@ pub(crate) fn read_reparse_data(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
-/// Inspect `path` without following reparse points on its final component:
-/// read the owner and DACL from the non-following handle itself and record
-/// whether the component is a reparse point (junction, symlink, mount point).
+/// Inspect `path` without following reparse points on its final component,
+/// returning raw `std::io::Error` so callers can distinguish OS
+/// `ERROR_ACCESS_DENIED` from other failures.
 #[cfg(windows)]
-fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
+fn inspect_component_io(path: &Path) -> std::io::Result<ComponentInspection> {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let snap = open_security_snapshot(path).map_err(|e| e.to_string())?;
+    let snap = open_security_snapshot(path)?;
     let is_reparse = snap.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let (owner, grants) = unsafe { read_descriptor(snap.owner, snap.dacl) }
-        .ok_or_else(|| "the permission list is not readable".to_string())?;
+    let (owner, grants) = unsafe { read_descriptor(snap.owner, snap.dacl) }.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the permission list is not readable",
+        )
+    })?;
     if is_reparse {
         Ok(ComponentInspection::ReparsePoint(owner, grants))
     } else {
         Ok(ComponentInspection::Security(owner, grants))
     }
+}
+
+/// Inspect `path` without following reparse points on its final component:
+/// read the owner and DACL from the non-following handle itself and record
+/// whether the component is a reparse point (junction, symlink, mount point).
+#[cfg(windows)]
+fn inspect_component(path: &Path) -> Result<ComponentInspection, String> {
+    inspect_component_io(path).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn inspect_component_io(_path: &Path) -> std::io::Result<ComponentInspection> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "permissions are only read on Windows",
+    ))
+}
+
+/// Create a brand-new file at `path` (`CREATE_NEW`, failing if anything
+/// already exists) with `FILE_FLAG_OPEN_REPARSE_POINT` (and `SDDL_ADMIN_ONLY`
+/// when `admin_only` is `true`), then attach `reparse_data` via
+/// `FSCTL_SET_REPARSE_POINT` on that exact open handle.
+///
+/// If setting the reparse point fails, marks the open handle for deletion on
+/// close so no empty file is leaked.
+#[cfg(windows)]
+pub(crate) fn write_reparse_data_new_file(
+    path: &Path,
+    reparse_data: &[u8],
+    admin_only: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+        FILE_WRITE_ATTRIBUTES,
+    };
+
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            hdevice: HANDLE,
+            dwiocontrolcode: u32,
+            lpinbuffer: *const core::ffi::c_void,
+            ninbuffersize: u32,
+            lpoutbuffer: *mut core::ffi::c_void,
+            noutbuffersize: u32,
+            lpbytesreturned: *mut u32,
+            lpoverlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    let data_len = u32::try_from(reparse_data.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "reparse buffer exceeds u32 length",
+        )
+    })?;
+    let name = wide(path.as_os_str());
+    let create_with = |sa: *const SECURITY_ATTRIBUTES| -> std::io::Result<std::fs::File> {
+        // SAFETY: `name` is NUL-terminated UTF-16 and `sa` is either null or a
+        // valid SECURITY_ATTRIBUTES pointer for the duration of this call.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_WRITE | FILE_WRITE_ATTRIBUTES | DELETE,
+                0,
+                sa,
+                CREATE_NEW,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a freshly created valid Win32 file handle owned here.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    };
+
+    let file = if admin_only {
+        with_attributes(SDDL_ADMIN_ONLY, |sa| create_with(sa))?
+    } else {
+        create_with(std::ptr::null())?
+    };
+
+    use std::os::windows::io::AsRawHandle;
+    let mut returned: u32 = 0;
+    // SAFETY: `file` holds a live kernel handle and `reparse_data` is valid for
+    // `data_len` bytes across this synchronous ioctl.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            reparse_data.as_ptr().cast(),
+            data_len,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = mark_handle_delete_on_close(&file);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Create a fresh, uniquely named directory directly inside `base_dir`
+/// (failing/retrying on `AlreadyExists` — never reusing a pre-created folder),
+/// applying `SDDL_ADMIN_ONLY` when `require_admin_acl` is `true` and verifying
+/// non-reparse, `same_final_path`, and `Part::Store` ACL on the new directory.
+#[cfg(windows)]
+pub(crate) fn create_unique_admin_temp_dir(
+    base_dir: &Path,
+    prefix: &str,
+    require_admin_acl: bool,
+) -> std::io::Result<PathBuf> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let (base_handle, base_canonical) = open_dir_no_follow_pinned_io(base_dir)?;
+    if require_admin_acl {
+        match who_else_can_change_file(&base_handle, Part::Folder) {
+            Ok(None) => {}
+            Ok(Some(who)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{who} can change {}", base_dir.display()),
+                ));
+            }
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "the permissions of {} could not be read ({e})",
+                        base_dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u64(seq);
+        if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.write_u128(dur.as_nanos());
+        }
+        let name = format!("{prefix}-{}-{:016x}", std::process::id(), hasher.finish());
+        let candidate = base_canonical.join(&name);
+
+        let created = if require_admin_acl {
+            with_attributes(SDDL_ADMIN_ONLY, |attributes| {
+                if unsafe { CreateDirectoryW(wide(candidate.as_os_str()).as_ptr(), attributes) }
+                    != 0
+                {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+        } else {
+            std::fs::create_dir(&candidate)
+        };
+
+        match created {
+            Ok(()) => {
+                let pinned = open_app_dir_at(
+                    &candidate,
+                    None,
+                    DirAccess::AdminOnly,
+                    false,
+                    require_admin_acl,
+                )?;
+                return Ok(pinned.path().to_path_buf());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "could not create unique temp directory under {}",
+            base_dir.display()
+        ),
+    ))
 }
 
 /// Inspect a single directory's owner, DACL (including `INHERITED_ACE` flags),
@@ -3103,6 +3492,44 @@ mod tests {
         drop(_guard);
         let _ = std::fs::remove_dir(&junction_sub);
         let _ = std::fs::remove_dir(&junction_root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_a_admin_only_windows_apps_problem_rejects_untrusted_trees_and_junctions() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = crate::utils::test_tmp::TempDir::new("acl_windows_apps_check");
+        let fake_exe = dir.write_file(
+            r"Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe\winget.exe",
+            b"MZ",
+        );
+        // User-writable tree under temp must fail closed (wrong depth & untrusted ACL).
+        assert!(admin_only_windows_apps_problem(&fake_exe).is_some());
+
+        // Missing path under real Program Files\WindowsApps must fail closed.
+        assert!(
+            admin_only_windows_apps_problem(Path::new(
+                r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_0.0_x64__8wekyb3d8bbwe\winget.exe"
+            ))
+            .is_some()
+        );
+
+        // Junction pointing into System32 must fail closed.
+        let junction = dir.join("sys_junc");
+        let target = crate::utils::cmd::system_dir().unwrap_or(Path::new(r"C:\Windows\System32"));
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(target)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+        assert!(made.status.success());
+        assert!(admin_only_windows_apps_problem(&junction.join("cmd.exe")).is_some());
+        let _ = std::fs::remove_dir(&junction);
     }
 }
 
