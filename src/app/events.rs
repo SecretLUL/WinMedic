@@ -298,7 +298,8 @@ impl App {
                     .iter()
                     .any(|(.., status)| matches!(status, ModuleStatus::Failed(_)));
                 if !any_failed {
-                    let _ = self.scan.snapshot_store.save(&snapshot);
+                    let snapshot_to_save = snapshot.with_previous_diff(self.scan.last_diff.clone());
+                    let _ = self.scan.snapshot_store.save(&snapshot_to_save);
                 }
             }
             self.scan.started_at = None;
@@ -307,11 +308,28 @@ impl App {
             self.cancel_token = None;
             self.safety.audit_entries = self.safety.audit_logger.recent_history();
             if end == ScanEnd::Completed {
-                self.save_scan_state();
+                self.save_scan_state_with_diff();
                 let report = self.scan_usage_report();
                 self.report_usage(report);
             }
             self.catch_up_on_settings();
+        }
+    }
+
+    /// Build the [`ScanState`] snapshot persisted after a scan or repair,
+    /// carrying `self.scan.last_diff` so `--status` reports the exact
+    /// forward-in-time delta without diffing `last_scan.json` against itself.
+    pub(super) fn scan_state_with_diff(&self) -> Option<super::ScanState> {
+        self.scan_to_save()
+            .map(|state| state.with_scan_diff(self.scan.last_diff.clone()))
+    }
+
+    fn save_scan_state_with_diff(&self) {
+        if !self.host.persistence_enabled() || self.scan.is_scanning {
+            return;
+        }
+        if let Some(state) = self.scan_state_with_diff() {
+            let _ = self.host.save_scan_state(&state);
         }
     }
 
@@ -657,7 +675,7 @@ impl App {
         self.safety.audit_entries = self.safety.audit_logger.recent_history();
         self.safety.backup_records = self.host.list_backups();
         self.clamp_backup_selection();
-        self.save_scan_state();
+        self.save_scan_state_with_diff();
         if let Some(report) = self.repair_usage_report() {
             self.report_usage(report);
         }

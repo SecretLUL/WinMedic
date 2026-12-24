@@ -214,12 +214,7 @@ pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> CliOutcome 
     };
 
     let reboot = (env.check_reboot_pending)();
-    let current_snapshot =
-        ScanSnapshot::from_issues_at(&state.issues, state.health_score, &state.timestamp);
-    let scan_diff = env
-        .snapshot_store
-        .load()
-        .map(|previous| previous.diff_against(&current_snapshot));
+    let scan_diff = resolve_status_scan_diff(&state, &env.snapshot_store);
 
     let report = build_status_report(state, reboot, scan_diff);
     finish_inspect_report(
@@ -230,6 +225,57 @@ pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> CliOutcome 
         &env.identity,
         render_status_text,
     )
+}
+
+fn parse_scan_timestamp(ts: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").ok()
+}
+
+fn compare_scan_timestamps(lhs: &str, rhs: &str) -> std::cmp::Ordering {
+    match (parse_scan_timestamp(lhs), parse_scan_timestamp(rhs)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => lhs.cmp(rhs),
+    }
+}
+
+/// Resolve the before/after [`ScanDiff`] for `--status` without ever producing
+/// an empty self-diff against the same scan or an inverted backwards-in-time
+/// diff when a headless `--scan` has moved `last_scan_snapshot.json` ahead of
+/// `last_scan.json`.
+fn resolve_status_scan_diff(
+    state: &ScanState,
+    snapshot_store: &ScanSnapshotStore,
+) -> Option<ScanDiff> {
+    // 1. Prefer the forward diff persisted alongside `last_scan.json` itself
+    //    (captured when the GUI scan completed and cleared after repairs).
+    if let Some(ref diff) = state.scan_diff
+        && compare_scan_timestamps(&diff.previous_timestamp, &diff.current_timestamp).is_le()
+    {
+        return Some(diff.clone());
+    }
+
+    // 2. Fall back to `last_scan_snapshot.json` for legacy `last_scan.json`
+    //    files without `scan_diff`, triage re-saves that omit `scan_diff`, or
+    //    failed-module GUI scans whose baseline snapshot stayed at the prior scan.
+    let stored = snapshot_store.load()?;
+    let current = ScanSnapshot::from_issues_at(&state.issues, state.health_score, &state.timestamp);
+    match compare_scan_timestamps(&stored.timestamp, &current.timestamp) {
+        std::cmp::Ordering::Less => Some(stored.diff_against(&current)),
+        std::cmp::Ordering::Equal => {
+            if stored.same_scan_state(&current) {
+                stored.previous_diff.filter(|diff| {
+                    compare_scan_timestamps(&diff.previous_timestamp, &diff.current_timestamp)
+                        .is_le()
+                })
+            } else {
+                None
+            }
+        }
+        // `last_scan_snapshot.json` is newer than `last_scan.json` (e.g. a
+        // headless `--scan` ran after the last GUI scan): never diff backwards
+        // in time.
+        std::cmp::Ordering::Greater => None,
+    }
 }
 
 /// Testable implementation of `--show <issue_id>` using an injected [`InspectEnv`].
@@ -1622,5 +1668,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir(&link);
+    }
+
+    #[test]
+    fn status_scan_diff_handles_gui_and_headless_flows_without_self_or_inverted_diff() {
+        let dir = TempDir::new("cli_inspect_status_diff_flows");
+        let env = test_env(&dir, RebootPendingStatus::default());
+        let opts = InspectOptions {
+            json: true,
+            redact: false,
+        };
+
+        let issue_a = sample_issue("issue_a", "network", Severity::Critical, RiskScore::Low);
+        let issue_b = sample_issue("issue_b", "storage", Severity::Warning, RiskScore::Low);
+        let issue_c = sample_issue("issue_c", "tweaks", Severity::Warning, RiskScore::Low);
+        let mut issue_b_fixed = issue_b.clone();
+        issue_b_fixed.is_fixed = true;
+
+        let t0 = "2026-12-20 08:00:00";
+        let t1 = "2026-12-20 09:00:00";
+        let t2 = "2026-12-20 10:00:00";
+
+        let snap_t0 = ScanSnapshot::from_issues_at(
+            &[issue_a.clone(), issue_b.clone(), issue_c.clone()],
+            50,
+            t0,
+        );
+        let snap_t1 = ScanSnapshot::from_issues_at(&[issue_a.clone(), issue_b.clone()], 60, t1);
+        let snap_t2 = ScanSnapshot::from_issues_at(&[issue_b.clone(), issue_c.clone()], 80, t2);
+        let snap_t2_headless = ScanSnapshot::from_issues_at(std::slice::from_ref(&issue_b), 90, t2);
+
+        let diff_t0_t1 = snap_t0.diff_against(&snap_t1);
+        let diff_t1_t2 = snap_t1.diff_against(&snap_t2);
+        let diff_t1_t2_headless = snap_t1.diff_against(&snap_t2_headless);
+
+        let make_state =
+            |ts: &str, score: u8, issues: Vec<Issue>, scan_diff: Option<ScanDiff>| -> ScanState {
+                let mut state =
+                    ScanState::new(score, issues, Vec::new(), Some(5)).with_scan_diff(scan_diff);
+                state.timestamp = ts.to_string();
+                state
+            };
+
+        let cases: &[(&str, ScanState, ScanSnapshot, Option<ScanDiff>)] = &[
+            (
+                "flow_a_first_gui_scan_no_self_diff",
+                make_state(t1, 60, vec![issue_a.clone(), issue_b.clone()], None),
+                snap_t1.clone(),
+                None,
+            ),
+            (
+                "flow_a_second_gui_scan_forward_diff",
+                make_state(
+                    t2,
+                    80,
+                    vec![issue_b.clone(), issue_c.clone()],
+                    Some(diff_t1_t2.clone()),
+                ),
+                snap_t2.clone().with_previous_diff(Some(diff_t1_t2.clone())),
+                Some(diff_t1_t2.clone()),
+            ),
+            (
+                "flow_a_triage_resave_falls_back_to_snapshot_previous_diff",
+                make_state(t2, 80, vec![issue_b.clone(), issue_c.clone()], None),
+                snap_t2.clone().with_previous_diff(Some(diff_t1_t2.clone())),
+                Some(diff_t1_t2.clone()),
+            ),
+            (
+                "flow_a_post_repair_clears_stale_diff",
+                make_state(t2, 90, vec![issue_b_fixed, issue_c.clone()], None),
+                snap_t2.clone().with_previous_diff(Some(diff_t1_t2.clone())),
+                None,
+            ),
+            (
+                "flow_b_headless_after_first_gui_scan_never_inverts",
+                make_state(t1, 60, vec![issue_a.clone(), issue_b.clone()], None),
+                snap_t2_headless
+                    .clone()
+                    .with_previous_diff(Some(diff_t1_t2_headless.clone())),
+                None,
+            ),
+            (
+                "flow_b_headless_after_second_gui_scan_keeps_gui_forward_diff",
+                make_state(
+                    t1,
+                    60,
+                    vec![issue_a.clone(), issue_b.clone()],
+                    Some(diff_t0_t1.clone()),
+                ),
+                snap_t2_headless
+                    .clone()
+                    .with_previous_diff(Some(diff_t1_t2_headless)),
+                Some(diff_t0_t1),
+            ),
+            (
+                "legacy_state_with_older_baseline_snapshot_diffs_forward",
+                make_state(t2, 80, vec![issue_b, issue_c], None),
+                snap_t1,
+                Some(diff_t1_t2),
+            ),
+        ];
+
+        for (case, state, snapshot, expected_diff) in cases {
+            state.save_to(&env.scan_state_path).unwrap();
+            env.snapshot_store.save(snapshot).unwrap();
+
+            let outcome = run_status_with(opts, &env);
+            assert_eq!(outcome.exit_code, exit_code::OK, "case={case}");
+            let report: StatusReport =
+                serde_json::from_str(outcome.stdout.as_deref().unwrap()).unwrap();
+            assert_eq!(report.scan_diff, *expected_diff, "case={case}");
+        }
     }
 }

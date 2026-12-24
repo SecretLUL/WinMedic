@@ -45,11 +45,35 @@ fn max_backtick_run(content: &str) -> usize {
     longest
 }
 
+/// Hostname placeholder emitted in diagnostic reports when privacy redaction
+/// (`--redact`) is active.
+pub const REDACTED_HOSTNAME: &str = "<computer>";
+
+/// Input data for rendering or saving a diagnostic report.
+pub struct ReportInput<'a> {
+    pub issues: &'a [Issue],
+    pub health_score: u8,
+    pub audit_entries: &'a [AuditEntry],
+    pub archived: usize,
+    pub not_checked: &'a [String],
+    pub scan_diff: Option<&'a ScanDiff>,
+    /// Optional hostname override (e.g. `Some(REDACTED_HOSTNAME)` under
+    /// `--redact`). Uses [`report_hostname`] when `None`.
+    pub hostname: Option<&'a str>,
+}
+
 /// Machine hostname shown in diagnostic reports.
-pub(super) fn report_hostname() -> String {
+fn report_hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "Windows PC".to_string())
+}
+
+fn effective_hostname(override_host: Option<&str>) -> String {
+    match override_host {
+        Some(host) => host.to_string(),
+        None => report_hostname(),
+    }
 }
 
 /// Escape a value for Markdown text outside a code block: a heading, a list
@@ -278,6 +302,20 @@ impl DiagnosticReporter {
         not_checked: &[String],
         scan_diff: Option<&ScanDiff>,
     ) -> String {
+        Self::render_json(&ReportInput {
+            issues,
+            health_score,
+            audit_entries,
+            archived: 0,
+            not_checked,
+            scan_diff,
+            hostname: None,
+        })
+    }
+
+    /// Generate JSON representation from [`ReportInput`], honoring any explicit
+    /// hostname override (such as [`REDACTED_HOSTNAME`] under `--redact`).
+    pub fn render_json(input: &ReportInput<'_>) -> String {
         #[derive(serde::Serialize)]
         struct Report<'a> {
             version: &'static str,
@@ -295,13 +333,13 @@ impl DiagnosticReporter {
         let rep = Report {
             version: env!("CARGO_PKG_VERSION"),
             timestamp: chrono::Local::now().to_rfc3339(),
-            hostname: report_hostname(),
-            health_score,
-            issues_count: issues.len(),
-            issues,
-            not_checked,
-            scan_diff,
-            audit_entries,
+            hostname: effective_hostname(input.hostname),
+            health_score: input.health_score,
+            issues_count: input.issues.len(),
+            issues: input.issues,
+            not_checked: input.not_checked,
+            scan_diff: input.scan_diff,
+            audit_entries: input.audit_entries,
         };
 
         serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".to_string())
@@ -321,11 +359,25 @@ impl DiagnosticReporter {
         not_checked: &[String],
         scan_diff: Option<&ScanDiff>,
     ) -> String {
-        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let hostname = report_hostname();
+        Self::render_markdown(&ReportInput {
+            issues,
+            health_score,
+            audit_entries,
+            archived,
+            not_checked,
+            scan_diff,
+            hostname: None,
+        })
+    }
 
-        let (crit_count, warn_count, info_count) = Severity::counts(issues);
-        let (fixed_count, restart_count, open_count) = status_counts(issues);
+    /// Export report as Markdown from [`ReportInput`], honoring any explicit
+    /// hostname override (such as [`REDACTED_HOSTNAME`] under `--redact`).
+    pub fn render_markdown(input: &ReportInput<'_>) -> String {
+        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let hostname = effective_hostname(input.hostname);
+
+        let (crit_count, warn_count, info_count) = Severity::counts(input.issues);
+        let (fixed_count, restart_count, open_count) = status_counts(input.issues);
         let waiting = if restart_count > 0 {
             format!(", {restart_count} waiting for a restart")
         } else {
@@ -341,8 +393,8 @@ impl DiagnosticReporter {
             - **Status:** {} fixed{}, {} open\n\n",
             escape_md(&hostname),
             timestamp,
-            health_score,
-            issues.len(),
+            input.health_score,
+            input.issues.len(),
             crit_count,
             warn_count,
             info_count,
@@ -350,13 +402,13 @@ impl DiagnosticReporter {
             waiting,
             open_count
         );
-        if let Some(note) = archived_note(archived) {
+        if let Some(note) = archived_note(input.archived) {
             md.push_str(&format!("{note}\n\n"));
         }
-        for note in not_checked {
+        for note in input.not_checked {
             md.push_str(&format!("**{}**\n\n", escape_md(note)));
         }
-        if let Some(diff) = scan_diff {
+        if let Some(diff) = input.scan_diff {
             md.push_str("---\n\n## Changes Since Last Scan\n\n");
             md.push_str(&format!("{}\n\n", escape_md(&diff.summary_line())));
             append_md_diff_list(&mut md, "Resolved", &diff.resolved);
@@ -364,10 +416,10 @@ impl DiagnosticReporter {
         }
         md.push_str("---\n\n## Findings\n\n");
 
-        if issues.is_empty() {
+        if input.issues.is_empty() {
             md.push_str("**No issues found.** The system is in excellent shape.\n\n");
         } else {
-            for (idx, issue) in issues.iter().enumerate() {
+            for (idx, issue) in input.issues.iter().enumerate() {
                 let sev_str = issue.severity.badge();
                 let status_str = format!("[{}]", Status::of(issue).label());
 
@@ -407,11 +459,11 @@ impl DiagnosticReporter {
             }
         }
 
-        if !audit_entries.is_empty() {
+        if !input.audit_entries.is_empty() {
             md.push_str("---\n\n## Audit & Repair Log\n\n");
             md.push_str("| Time | Action | Module | Title | Status | Details |\n");
             md.push_str("| :--- | :--- | :--- | :--- | :--- | :--- |\n");
-            for entry in audit_entries {
+            for entry in input.audit_entries {
                 md.push_str(&format!(
                     "| {} | {} | {} | {} | {} | {} |\n",
                     escape_md(&entry.timestamp),
@@ -443,14 +495,22 @@ impl DiagnosticReporter {
         not_checked: &[String],
         scan_diff: Option<&ScanDiff>,
     ) -> String {
-        super::reporter_html::render(
+        Self::render_html(&ReportInput {
             issues,
             health_score,
             audit_entries,
             archived,
             not_checked,
             scan_diff,
-        )
+            hostname: None,
+        })
+    }
+
+    /// Export report as HTML from [`ReportInput`], honoring any explicit
+    /// hostname override (such as [`REDACTED_HOSTNAME`] under `--redact`).
+    pub fn render_html(input: &ReportInput<'_>) -> String {
+        let hostname = effective_hostname(input.hostname);
+        super::reporter_html::render(input, &hostname)
     }
 
     /// The audit entries logged at or after `since` (`%Y-%m-%d %H:%M:%S`, the
@@ -492,6 +552,24 @@ impl DiagnosticReporter {
         not_checked: &[String],
         scan_diff: Option<&ScanDiff>,
     ) -> std::io::Result<()> {
+        Self::save_report(
+            path,
+            &ReportInput {
+                issues,
+                health_score,
+                audit_entries,
+                archived,
+                not_checked,
+                scan_diff,
+                hostname: None,
+            },
+        )
+    }
+
+    /// Save report from [`ReportInput`] to `path`, detecting format by
+    /// extension (`.html`, `.md`, `.json`) and honoring any explicit hostname
+    /// override (such as [`REDACTED_HOSTNAME`] under `--redact`).
+    pub fn save_report(path: &Path, input: &ReportInput<'_>) -> std::io::Result<()> {
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -499,25 +577,9 @@ impl DiagnosticReporter {
             .to_lowercase();
 
         let content = match extension.as_str() {
-            "json" => {
-                Self::to_json_with_diff(issues, health_score, audit_entries, not_checked, scan_diff)
-            }
-            "md" | "markdown" => Self::to_markdown_with_diff(
-                issues,
-                health_score,
-                audit_entries,
-                archived,
-                not_checked,
-                scan_diff,
-            ),
-            _ => Self::to_html_with_diff(
-                issues,
-                health_score,
-                audit_entries,
-                archived,
-                not_checked,
-                scan_diff,
-            ),
+            "json" => Self::render_json(input),
+            "md" | "markdown" => Self::render_markdown(input),
+            _ => Self::render_html(input),
         };
 
         crate::utils::fs_stats::write_atomic_no_follow(path, content.as_bytes())
@@ -1163,5 +1225,55 @@ mod tests {
         assert!(md.contains("(`` `weird_id` ``)"), "{md}");
         assert!(!md.contains(r"sys\_sfc\_corrupt"), "{md}");
         assert!(!md.contains(r"net\_dns\_failure"), "{md}");
+    }
+
+    #[test]
+    fn save_report_redacts_and_escapes_hostname_override_across_all_formats() {
+        let dir = crate::utils::test_tmp::TempDir::new("reporter_hostname_redact");
+        let issues = sample_issues();
+        let host = report_hostname();
+        let input = ReportInput {
+            issues: &issues,
+            health_score: 80,
+            audit_entries: &[],
+            archived: 0,
+            not_checked: &[],
+            scan_diff: None,
+            hostname: Some(REDACTED_HOSTNAME),
+        };
+
+        let json_path = dir.join("report.json");
+        DiagnosticReporter::save_report(&json_path, &input).unwrap();
+        let json_raw = std::fs::read_to_string(&json_path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
+        assert_eq!(doc["hostname"], REDACTED_HOSTNAME);
+        if !host.is_empty() && !host.eq_ignore_ascii_case("Windows PC") {
+            assert!(!json_raw.contains(&host), "host leaked in JSON");
+        }
+
+        let md_path = dir.join("report.md");
+        DiagnosticReporter::save_report(&md_path, &input).unwrap();
+        let md_raw = std::fs::read_to_string(&md_path).unwrap();
+        let (outside, _) = outside_and_blocks(&md_raw);
+        for line in outside.lines() {
+            assert_eq!(
+                unescaped_count(line, '<'),
+                0,
+                "unescaped `<` in Markdown: {line}"
+            );
+        }
+        assert!(outside.contains(r"\<computer\>"));
+        if !host.is_empty() && !host.eq_ignore_ascii_case("Windows PC") {
+            assert!(!md_raw.contains(&host), "host leaked in Markdown");
+        }
+
+        let html_path = dir.join("report.html");
+        DiagnosticReporter::save_report(&html_path, &input).unwrap();
+        let html_raw = std::fs::read_to_string(&html_path).unwrap();
+        assert!(!html_raw.contains("<computer>"), "unescaped HTML tag");
+        assert!(html_raw.contains("&lt;computer&gt;"));
+        if !host.is_empty() && !host.eq_ignore_ascii_case("Windows PC") {
+            assert!(!html_raw.contains(&host), "host leaked in HTML");
+        }
     }
 }
