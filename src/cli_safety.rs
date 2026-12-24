@@ -7,7 +7,9 @@
 
 use crate::app::scan_state::ScanState;
 pub use crate::cli::output::{CliOutcome, OutputOptions as SafetyOutputOptions};
-use crate::cli::output::{redact_via_json, render_json, render_report_outcome};
+use crate::cli::output::{
+    redact_str, redact_text, redact_via_json, render_json, render_report_outcome,
+};
 pub use crate::cli::{MAX_ISSUE_ID_LEN, validate_issue_id};
 use crate::config::{AppConfig, ArchivedFinding};
 use crate::engine::exit_code;
@@ -203,12 +205,29 @@ pub async fn run_backups_with(opts: SafetyOutputOptions, env: &SafetyCliEnv) -> 
     };
 
     if opts.json {
-        let json =
-            render_json(&report, opts.redact, &env.identity).unwrap_or_else(|_| "{}".to_string());
-        CliOutcome::stdout(report.exit_code, json)
+        match render_json(&report, opts.redact, &env.identity) {
+            Ok(json) => CliOutcome::stdout(report.exit_code, json),
+            Err(err) => safety_json_error_outcome(
+                "serialization_error",
+                &format!("Failed to render backup report: {err}"),
+                opts.redact,
+                &env.identity,
+            ),
+        }
     } else {
         let report = if opts.redact {
-            redact_via_json(&report, &env.identity)
+            match redact_via_json(&report, &env.identity) {
+                Ok(redacted) => redacted,
+                Err(err) => {
+                    return CliOutcome::stderr(
+                        exit_code::INTERNAL_ERROR,
+                        format!(
+                            "Failed to redact backup report safely: {}",
+                            redact_text(&err.to_string(), &env.identity)
+                        ),
+                    );
+                }
+            }
         } else {
             report
         };
@@ -667,17 +686,51 @@ fn lookup_issue_title(scan_state_path: Option<&Path>, issue_id: &str) -> Option<
         .map(|issue| issue.title.clone())
 }
 
+fn safety_json_error_outcome(
+    error_code: &str,
+    message: &str,
+    redact: bool,
+    identity: &Identity,
+) -> CliOutcome {
+    let payload = serde_json::json!({
+        "status": "error",
+        "exit_code": exit_code::INTERNAL_ERROR,
+        "error_code": error_code,
+        "message": redact_str(message, redact, identity),
+    });
+    let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    CliOutcome::stdout(exit_code::INTERNAL_ERROR, json)
+}
+
 fn finish_rollback(
     report: RollbackReport,
     opts: SafetyOutputOptions,
     identity: &Identity,
 ) -> CliOutcome {
     if opts.json {
-        let json = render_json(&report, opts.redact, identity).unwrap_or_else(|_| "{}".to_string());
-        return CliOutcome::stdout(report.exit_code, json);
+        return match render_json(&report, opts.redact, identity) {
+            Ok(json) => CliOutcome::stdout(report.exit_code, json),
+            Err(err) => safety_json_error_outcome(
+                "serialization_error",
+                &format!("Failed to render rollback report: {err}"),
+                opts.redact,
+                identity,
+            ),
+        };
     }
     let report = if opts.redact {
-        redact_via_json(&report, identity)
+        match redact_via_json(&report, identity) {
+            Ok(redacted) => redacted,
+            Err(err) => {
+                return CliOutcome::stderr(
+                    exit_code::INTERNAL_ERROR,
+                    format!(
+                        "Failed to redact rollback report safely: {}",
+                        redact_text(&err.to_string(), identity)
+                    ),
+                );
+            }
+        }
     } else {
         report
     };
@@ -702,7 +755,17 @@ fn finish_archive(
         report.exit_code != exit_code::OK,
         |r| r.message.clone().unwrap_or_default(),
     )
-    .unwrap_or_else(|_| CliOutcome::stdout(report.exit_code, "{}"))
+    .unwrap_or_else(|err| {
+        let msg = format!("Failed to render archive report: {err}");
+        if opts.json {
+            safety_json_error_outcome("serialization_error", &msg, opts.redact, identity)
+        } else {
+            CliOutcome::stderr(
+                exit_code::INTERNAL_ERROR,
+                redact_str(&msg, opts.redact, identity).into_owned(),
+            )
+        }
+    })
 }
 
 fn format_backup_list_text(report: &BackupListReport) -> String {
@@ -1609,34 +1672,56 @@ mod tests {
         assert_clean("archive_json", archive_json.stdout.as_deref().unwrap());
 
         // Enum-collision test: identity tokens matching safety enum values
-        // ("verified", "archive", "ok") must never corrupt JSON enums.
-        let mut enum_env = sandbox_env(
-            dir.join("backups"),
-            dir.join("config_enum.json"),
-            Some(dir.join("last_scan.json")),
-            Arc::new(export_runner(POWER_EXPORT)),
-            AuditLogger::inert(),
-        );
-        enum_env.identity = Identity {
-            profile: r"C:\Users\verified".to_string(),
-            user: "verified".to_string(),
-            computer: "archive".to_string(),
-            domain: "ok".to_string(),
-        };
+        // ("verified", "registry", "archive", "ok") must never corrupt JSON
+        // enums or fail text-mode round-trip redaction.
+        let collision_cases = [
+            ("verified_archive_ok", "verified", "archive", "ok"),
+            ("registry_kind_collision", "registry", "verified", "archive"),
+        ];
+        for (case, user, computer, domain) in collision_cases {
+            let mut enum_env = sandbox_env(
+                dir.join("backups"),
+                dir.join(format!("config_enum_{case}.json")),
+                Some(dir.join("last_scan.json")),
+                Arc::new(export_runner(POWER_EXPORT)),
+                AuditLogger::inert(),
+            );
+            enum_env.identity = Identity {
+                profile: format!(r"C:\Users\{user}"),
+                user: user.to_string(),
+                computer: computer.to_string(),
+                domain: domain.to_string(),
+            };
 
-        let enum_backups = run_backups_with(redact_json, &enum_env).await;
-        let enum_list: BackupListReport =
-            serde_json::from_str(enum_backups.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(enum_list.status, "ok");
-        assert_eq!(
-            enum_list.backups[0].integrity_status,
-            BackupIntegrityStatus::Verified
-        );
+            let enum_backups = run_backups_with(redact_json, &enum_env).await;
+            assert_eq!(enum_backups.exit_code, exit_code::OK, "{case}");
+            let enum_list: BackupListReport =
+                serde_json::from_str(enum_backups.stdout.as_deref().unwrap())
+                    .unwrap_or_else(|e| panic!("{case}: backups JSON invalid: {e}"));
+            assert_eq!(enum_list.status, "ok", "{case}");
+            assert_eq!(
+                enum_list.backups[0].kind,
+                crate::safety::reg_backup::BackupKind::Registry,
+                "{case}"
+            );
+            assert_eq!(
+                enum_list.backups[0].integrity_status,
+                BackupIntegrityStatus::Verified,
+                "{case}"
+            );
 
-        let enum_archive = run_archive_with("tweak_profile_issue", redact_json, &enum_env);
-        let enum_arch_rep: ArchiveReport =
-            serde_json::from_str(enum_archive.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(enum_arch_rep.status, "ok");
-        assert_eq!(enum_arch_rep.action, ArchiveAction::Archive);
+            let enum_backups_text = run_backups_with(redact_text, &enum_env).await;
+            assert_eq!(enum_backups_text.exit_code, exit_code::OK, "{case}");
+            assert!(enum_backups_text.stdout.is_some(), "{case}");
+            assert!(enum_backups_text.stderr.is_none(), "{case}");
+
+            let enum_archive = run_archive_with("tweak_profile_issue", redact_json, &enum_env);
+            assert_eq!(enum_archive.exit_code, exit_code::OK, "{case}");
+            let enum_arch_rep: ArchiveReport =
+                serde_json::from_str(enum_archive.stdout.as_deref().unwrap())
+                    .unwrap_or_else(|e| panic!("{case}: archive JSON invalid: {e}"));
+            assert_eq!(enum_arch_rep.status, "ok", "{case}");
+            assert_eq!(enum_arch_rep.action, ArchiveAction::Archive, "{case}");
+        }
     }
 }

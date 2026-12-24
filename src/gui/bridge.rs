@@ -516,7 +516,7 @@ pub fn sync_to_window(
     let modal_state = modals::build_state(app, &ui.models);
 
     let active_tab = app.active_tab as i32;
-    let is_busy = app.is_busy();
+    let is_busy = !app.can_start_operation();
     let report_in_status = app.report_in_status().is_some();
     let next_focus = FocusSnapshot::capture(
         active_tab,
@@ -928,9 +928,7 @@ fn bind_modal_callbacks(window: &MainWindow, runtime: &Rc<RefCell<WinMedicRuntim
         rt.app.dismiss_confirm();
     });
     on!(window, runtime, on_crash_send, |rt, _win| {
-        if let Some(text) = rt.app.send_crash_report() {
-            let _ = rt.app.host.copy_to_clipboard(&text);
-        }
+        rt.app.send_crash_report();
     });
     on!(window, runtime, on_crash_save, |rt, _win| {
         rt.app.save_crash_report();
@@ -1157,7 +1155,7 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
         show_restart,
         restart_minimized: open != Some(1),
         restart_text: restart_text.into(),
-        can_restart: !app.is_busy() && !app.is_updating,
+        can_restart: app.can_start_operation(),
         show_not_checked,
         not_checked_minimized: open != Some(2),
         not_checked_summary: not_checked_summary.into(),

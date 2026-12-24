@@ -82,6 +82,10 @@ impl App {
     /// the scan and the archive are saved. Returns a sentence to append when
     /// the archive could not be saved.
     fn archive_changed(&mut self) -> String {
+        // Clear any before/after diff computed against the pre-mutation issue
+        // list (consistent with `finish_repair_session`) so banners, HTML
+        // reports, and AI summaries never display stale counts.
+        self.scan.last_diff = None;
         self.clear_ai_copied_feedback();
         self.recount_module_statuses();
         self.clamp_filtered_selection();
@@ -298,5 +302,94 @@ mod tests {
         assert_eq!(ids(&reopened.scan.archived_issues), ["crit"]);
         reopened.show_archived_again("crit");
         assert_eq!(ids(&reopened.issues), ["warn", "crit"]);
+    }
+
+    #[test]
+    fn issues_mutations_clear_stale_last_diff() {
+        use crate::engine::runner::{
+            IssueRepairDisposition, IssueRepairOutcome, RepairRunOutcome, RepairTermination,
+            VssRunOutcome,
+        };
+        use crate::engine::scan_diff::{ScanDiff, ScanSnapshot};
+        use tokio::sync::oneshot;
+
+        let sample_diff = || {
+            let prev = ScanSnapshot::from_issues_at(
+                &[finding("crit", Severity::Critical)],
+                60,
+                "2026-10-09 18:00:00".to_string(),
+            );
+            let curr = ScanSnapshot::from_issues_at(
+                &[
+                    finding("crit", Severity::Critical),
+                    finding("warn", Severity::Warning),
+                ],
+                50,
+                "2026-10-09 18:30:00".to_string(),
+            );
+            ScanDiff::compute(&prev, &curr)
+        };
+
+        type MutationCase = (&'static str, fn(&mut App));
+        let cases: [MutationCase; 3] = [
+            ("archive_issue", |app| app.archive_issue(0)),
+            ("show_archived_again", |app| {
+                app.archive_issue(0);
+                app.scan.last_diff = Some(ScanDiff::compute(
+                    &ScanSnapshot::from_issues_at(
+                        &[finding("warn", Severity::Warning)],
+                        85,
+                        "2026-10-09 18:00:00".to_string(),
+                    ),
+                    &ScanSnapshot::from_issues_at(
+                        &[finding("warn", Severity::Warning)],
+                        85,
+                        "2026-10-09 18:30:00".to_string(),
+                    ),
+                ));
+                app.show_archived_again("crit");
+            }),
+            ("repair_completion", |app| {
+                let (outcome_tx, outcome_rx) = oneshot::channel::<RepairRunOutcome>();
+                app.repair.is_fixing = true;
+                app.repair.total_to_fix = 1;
+                app.repair.outcome_rx = Some(outcome_rx);
+                outcome_tx
+                    .send(RepairRunOutcome {
+                        dry_run: false,
+                        termination: RepairTermination::Completed,
+                        fixed_count: 1,
+                        failed_count: 0,
+                        vss: VssRunOutcome::default(),
+                        issues: vec![IssueRepairOutcome {
+                            issue_id: "crit".to_string(),
+                            module_id: "network".to_string(),
+                            title: "Title crit".to_string(),
+                            disposition: IssueRepairDisposition::Fixed {
+                                message: "repaired".to_string(),
+                            },
+                            is_fixed: true,
+                            is_reboot_pending: false,
+                            is_selected: false,
+                            fix_error: None,
+                            nothing_to_remove: None,
+                            elapsed: None,
+                        }],
+                    })
+                    .unwrap();
+                app.process_background_events();
+                assert!(app.issues[0].is_fixed);
+            }),
+        ];
+
+        for (label, mutate) in cases {
+            let mut app = scanned();
+            app.scan.last_diff = Some(sample_diff());
+            mutate(&mut app);
+            assert!(
+                app.scan.last_diff.is_none(),
+                "{label} must clear stale scan.last_diff"
+            );
+        }
     }
 }

@@ -34,7 +34,7 @@ use crate::utils::service::{
 };
 use dism::{
     DISM_CHECK_HEALTH_ARGS, DISM_RESTORE_HEALTH_ARGS, Dismount, MEDIA_TIMEOUT,
-    STORE_REPORT_TAIL_BYTES, dism_code, dism_failure, holds_store_report, only_backups_missing,
+    STORE_REPORT_TAIL_BYTES, dism_code, dism_failure, only_backups_missing,
 };
 use feature_rollback::Rollback;
 use install_media::Media;
@@ -310,7 +310,9 @@ impl SystemIntegrityModule {
         .with_advice_only()
     }
 
-    /// DISM's last report when the end of CBS.log holds none.
+    /// DISM's last report when the 8 MB tail of CBS.log holds no complete
+    /// report (for example, when a report straddles the tail boundary or lives
+    /// in an archived `CbsPersist_*.log`).
     async fn archived_store_report(&self) -> Option<StoreReport> {
         let mut logs = feature_rollback::cbs_logs(&self.cbs_log);
         logs.reverse();
@@ -544,8 +546,8 @@ impl SystemIntegrityModule {
         let repairable = dism_check.as_ref().is_ok_and(|output| {
             ComponentStoreHealth::from_dism(output) == ComponentStoreHealth::Repairable
         });
-        let report = match cbs_end.filter(|end| holds_store_report(end)) {
-            Some(end) => last_store_report(end),
+        let report = match cbs_end.and_then(last_store_report) {
+            Some(report) => Some(report),
             None if repairable => self.archived_store_report().await,
             None => None,
         };
