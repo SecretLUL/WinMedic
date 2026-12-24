@@ -1,5 +1,8 @@
 mod common;
 
+#[path = "integration/contract_properties.rs"]
+mod contract_properties;
+
 #[path = "integration/tier3_combinations.rs"]
 mod tier3_combinations;
 
