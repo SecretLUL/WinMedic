@@ -210,7 +210,7 @@ fn extract_drive_token(text: &str) -> Option<String> {
 /// 3. `Used` space: `<size> <unit> (<pct>%)`
 /// 4. `Allocated` space: `<size> <unit> (<pct>%)`
 /// 5. `Maximum` space: `<size> <unit> (<pct>%)` or `UNBOUNDED` / `UNBEGRENZT`
-///    (or another locale's unbounded keyword with `(100%)` and no byte quantity)
+///    (or another locale's unbounded keyword with `>= 100%` and no byte quantity)
 pub fn parse_vssadmin_shadowstorage(stdout: &str) -> VssParseOutcome {
     let lines: Vec<&str> = stdout.lines().collect();
     let mut associations = Vec::new();
@@ -368,10 +368,36 @@ fn is_known_no_association_message(stdout: &str) -> bool {
     let lower = stdout.to_lowercase();
     lower.contains("no items found that satisfy the query")
         || lower.contains("keine elemente gefunden")
+        || lower.contains("keine ergebnisse für die abfrage gefunden")
 }
 
-/// Extract the trailing parenthesized percentage such as `(1%)` or `(100 %)`.
-fn split_trailing_percent(value: &str) -> (&str, Option<u8>) {
+/// Trailing parenthesized percentage stripped from a `vssadmin` metric value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrailingPercent {
+    /// Value in `0..=100`.
+    Within100(u8),
+    /// All-digit percentage strictly greater than `100` (e.g. `105%`, `3749%`,
+    /// or `3623414811%`, emitted by `vssadmin` for `UNBOUNDED` volumes or when
+    /// a bounded cap exceeds the shadowed volume's size).
+    Over100,
+}
+
+impl TrailingPercent {
+    fn as_u8(self) -> Option<u8> {
+        match self {
+            Self::Within100(pct) => Some(pct),
+            Self::Over100 => None,
+        }
+    }
+
+    fn is_at_least_100(self) -> bool {
+        matches!(self, Self::Within100(100) | Self::Over100)
+    }
+}
+
+/// Extract and strip a trailing parenthesized all-digit percentage such as
+/// `(1%)`, `(100 %)`, `(105%)`, or `(3623414811%)`.
+fn split_trailing_percent(value: &str) -> (&str, Option<TrailingPercent>) {
     let trimmed = value.trim();
     if let Some(open) = trimmed.rfind('(')
         && trimmed.ends_with(')')
@@ -379,11 +405,11 @@ fn split_trailing_percent(value: &str) -> (&str, Option<u8>) {
         let inner = trimmed[open + 1..trimmed.len() - 1].trim();
         if let Some(num_str) = inner.strip_suffix('%') {
             let digits = num_str.trim();
-            if !digits.is_empty()
-                && digits.chars().all(|c| c.is_ascii_digit())
-                && let Ok(pct) = digits.parse::<u8>()
-                && pct <= 100
-            {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let pct = match digits.parse::<u8>() {
+                    Ok(pct) if pct <= 100 => TrailingPercent::Within100(pct),
+                    _ => TrailingPercent::Over100,
+                };
                 return (trimmed[..open].trim(), Some(pct));
             }
         }
@@ -392,16 +418,18 @@ fn split_trailing_percent(value: &str) -> (&str, Option<u8>) {
 }
 
 /// Parse `<number> <unit>` + optional `(<pct>%)` into `(bytes, Option<pct>)`.
+/// Percentages above `100%` are stripped cleanly and reported as `None`.
 fn parse_space_bytes_and_percent(rhs: &str) -> Option<(u64, Option<u8>)> {
     let (amount_part, pct) = split_trailing_percent(rhs);
     let bytes = parse_byte_quantity(amount_part)?;
-    Some((bytes, pct))
+    Some((bytes, pct.and_then(TrailingPercent::as_u8)))
 }
 
 /// Parse the maximum shadow storage line value, handling both bounded sizes
-/// (`5.00 GB (1%)`, `512,50 MB (0%)`, `0 bytes (0%)`) and unbounded values
-/// (`UNBOUNDED`, `UNBOUNDED (100%)`, `UNBEGRENZT (100%)`, or any other
-/// locale's unbounded keyword paired with `(100%)` and no numeric size).
+/// (`5.00 GB (1%)`, `512,50 MB (0%)`, `0 bytes (0%)`, `47,6 GB (3749%)`) and
+/// unbounded values (`UNBOUNDED`, `UNBOUNDED (100%)`, `UNBOUNDED (3623414811%)`,
+/// `UNBEGRENZT (100%)`, or any other locale's unbounded keyword paired with
+/// `>= 100%` and no numeric size).
 fn parse_max_space(rhs: &str) -> Option<ShadowMaxSpace> {
     let (amount_part, pct) = split_trailing_percent(rhs);
     let upper = amount_part.trim().to_ascii_uppercase();
@@ -411,12 +439,14 @@ fn parse_max_space(rhs: &str) -> Option<ShadowMaxSpace> {
     if let Some(bytes) = parse_byte_quantity(amount_part) {
         return Some(ShadowMaxSpace::Bounded {
             bytes,
-            percent: pct,
+            percent: pct.and_then(TrailingPercent::as_u8),
         });
     }
     // Language-neutral fallback for non-EN/DE locales: a non-empty word with no
-    // ASCII digits paired with `(100%)` is `vssadmin`'s localized UNBOUNDED.
-    if pct == Some(100)
+    // ASCII digits paired with `>= 100%` is `vssadmin`'s localized UNBOUNDED
+    // (real Windows prints both `(100%)` and overflowed values like
+    // `(3623414811%)`).
+    if pct.is_some_and(TrailingPercent::is_at_least_100)
         && !amount_part.is_empty()
         && !amount_part.chars().any(|c| c.is_ascii_digit())
     {
@@ -1167,24 +1197,185 @@ Association de stockage de clichés instantanés
 
     #[test]
     fn parses_no_association_and_rejects_garbled_output() {
-        assert_eq!(
-            parse_vssadmin_shadowstorage("vssadmin 1.1\nNo items found that satisfy the query.\n"),
-            VssParseOutcome::NoAssociation
-        );
-        assert_eq!(
-            parse_vssadmin_shadowstorage(
-                "vssadmin 1.1\nEs wurden keine Elemente gefunden, die der Abfrage entsprechen.\n"
+        let cases = [
+            (
+                "en_no_items",
+                "vssadmin 1.1\nNo items found that satisfy the query.\n",
+                VssParseOutcome::NoAssociation,
             ),
-            VssParseOutcome::NoAssociation
-        );
+            (
+                "de_win10_11_real_message",
+                "vssadmin 1.1 - Verwaltungsbefehlszeilenprogramm des Volumeschattenkopie-Dienstes\n\
+                 (C) Copyright 2001-2013 Microsoft Corp.\n\n\
+                 Es wurde keine Ergebnisse für die Abfrage gefunden.\n",
+                VssParseOutcome::NoAssociation,
+            ),
+            (
+                "de_case_insensitive",
+                "vssadmin 1.1\nES WURDE KEINE ERGEBNISSE FÜR DIE ABFRAGE GEFUNDEN.\n",
+                VssParseOutcome::NoAssociation,
+            ),
+            (
+                "de_keine_elemente",
+                "vssadmin 1.1\nEs wurden keine Elemente gefunden, die der Abfrage entsprechen.\n",
+                VssParseOutcome::NoAssociation,
+            ),
+            (
+                "unexpected_localized_error",
+                "Error: unexpected localized garbage",
+                VssParseOutcome::Unparseable,
+            ),
+            ("empty_output", "", VssParseOutcome::Unparseable),
+        ];
+
+        for (case, input, expected) in cases {
+            assert_eq!(parse_vssadmin_shadowstorage(input), expected, "case={case}");
+        }
+    }
+
+    #[test]
+    fn parses_percentages_above_100_for_unbounded_and_bounded_shadowstorage() {
+        let make_block = |used: &str, allocated: &str, max: &str| {
+            format!(
+                "vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool\n\
+                 (C) Copyright 2001-2013 Microsoft Corp.\n\n\
+                 Shadow Copy Storage association\n\
+                    For volume: (C:)\\\\?\\Volume{{11111111-2222-3333-4444-555555555555}}\\\n\
+                    Shadow Copy Storage volume: (D:)\\\\?\\Volume{{66666666-7777-8888-9999-aaaaaaaaaaaa}}\\\n\
+                    Used Shadow Copy Storage space: {used}\n\
+                    Allocated Shadow Copy Storage space: {allocated}\n\
+                    Maximum Shadow Copy Storage space: {max}\n"
+            )
+        };
+
+        let expected_47_6_gib = (47.6 * GIB as f64).round() as u64;
+
+        let valid_cases = [
+            (
+                "en_unbounded_3623414811_pct",
+                "256.00 MB (0%)",
+                "320.00 MB (0%)",
+                "UNBOUNDED (3623414811%)",
+                Some(0),
+                Some(0),
+                ShadowMaxSpace::Unbounded,
+            ),
+            (
+                "en_unbounded_922107872_pct",
+                "0 bytes (0%)",
+                "0 bytes (0%)",
+                "UNBOUNDED (922107872%)",
+                Some(0),
+                Some(0),
+                ShadowMaxSpace::Unbounded,
+            ),
+            (
+                "de_unbounded_huge_pct",
+                "2,40 GB (0%)",
+                "3,00 GB (0%)",
+                "UNBEGRENZT (3623414811%)",
+                Some(0),
+                Some(0),
+                ShadowMaxSpace::Unbounded,
+            ),
+            (
+                "fr_localized_unbounded_huge_pct",
+                "1,20 Go (0 %)",
+                "1,50 Go (0 %)",
+                "ILLIMITÉ (3623414811 %)",
+                Some(0),
+                Some(0),
+                ShadowMaxSpace::Unbounded,
+            ),
+            (
+                "es_localized_unbounded_huge_pct",
+                "1.00 GB (0%)",
+                "2.00 GB (0%)",
+                "SIN LÍMITE (922107872%)",
+                Some(0),
+                Some(0),
+                ShadowMaxSpace::Unbounded,
+            ),
+            (
+                "de_bounded_3749_pct",
+                "1,00 GB (78%)",
+                "2,00 GB (157%)",
+                "47,6 GB (3749%)",
+                Some(78),
+                None,
+                ShadowMaxSpace::Bounded {
+                    bytes: expected_47_6_gib,
+                    percent: None,
+                },
+            ),
+            (
+                "en_bounded_105_pct_in_u8_range",
+                "120.00 GB (120%)",
+                "150.00 GB (150%)",
+                "200.00 GB (105%)",
+                None,
+                None,
+                ShadowMaxSpace::Bounded {
+                    bytes: 200 * GIB,
+                    percent: None,
+                },
+            ),
+        ];
+
+        for (case, used, alloc, max, expected_used_pct, expected_alloc_pct, expected_max) in
+            valid_cases
+        {
+            let stdout = make_block(used, alloc, max);
+            let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(&stdout) else {
+                panic!("expected Found for case={case}");
+            };
+            assert_eq!(list.len(), 1, "case={case}");
+            assert_eq!(list[0].used_percent, expected_used_pct, "case={case}");
+            assert_eq!(list[0].allocated_percent, expected_alloc_pct, "case={case}");
+            assert_eq!(list[0].max_space, expected_max, "case={case}");
+            assert!(
+                evaluate_vss_shadow_storage("storage", "C:", &list[0], None, &[]).is_none(),
+                "case={case} without volsnap Event 36 must be healthy"
+            );
+        }
+
+        // Bounded cap > 100% with volsnap Event 36 and unknown volume size must
+        // stay advice-only and never recommend a shrinking percentage target.
+        let VssParseOutcome::Found(bounded_list) = parse_vssadmin_shadowstorage(&make_block(
+            "1,00 GB (78%)",
+            "2,00 GB (157%)",
+            "47,6 GB (3749%)",
+        )) else {
+            panic!("expected Found for 47,6 GB (3749%)");
+        };
         assert_eq!(
-            parse_vssadmin_shadowstorage("Error: unexpected localized garbage"),
-            VssParseOutcome::Unparseable
+            recommended_resize_percent(bounded_list[0].max_space, None),
+            None
         );
-        assert_eq!(
-            parse_vssadmin_shadowstorage(""),
-            VssParseOutcome::Unparseable
-        );
+        let events = crate::utils::event_xml::parse_events(VOLSNAP_36_XML_C_CONSTRUCTED);
+        let issue = evaluate_vss_shadow_storage("storage", "C:", &bounded_list[0], None, &events)
+            .expect("volsnap Event 36 should surface an advice-only issue");
+        assert!(issue.advice_only);
+        assert_eq!(issue.id, ISSUE_ID);
+
+        // Localized non-numeric words with < 100% or malformed parenthesized
+        // suffixes must still fail safe as Unparseable.
+        let invalid_cases = [
+            ("localized_word_50_pct", "ILLIMITÉ (50%)"),
+            ("unknown_word_no_pct", "UNKNOWN"),
+            ("negative_pct", "5.00 GB (-5%)"),
+            ("empty_pct", "5.00 GB (%)"),
+            ("non_numeric_paren", "5.00 GB (approx)"),
+        ];
+
+        for (case, bad_max) in invalid_cases {
+            let stdout = make_block("100.00 MB (0%)", "200.00 MB (0%)", bad_max);
+            assert_eq!(
+                parse_vssadmin_shadowstorage(&stdout),
+                VssParseOutcome::Unparseable,
+                "case={case}"
+            );
+        }
     }
 
     #[test]
