@@ -191,7 +191,7 @@ impl OfflineModule {
             return issues;
         }
 
-        // 4. Winlogon\Userinit missing userinit.exe / corruption (repairable offline, shared rules)
+        // 4. Winlogon\Userinit missing, empty, or corrupted (repairable offline, shared rules)
         match registry::query_value(&*self.runner, &winlogon_key, "Userinit").await {
             Ok(Some(val)) if !is_valid_winlogon_userinit(&val.data) => {
                 issues.push(offline_winlogon_userinit_issue(
@@ -200,6 +200,16 @@ impl OfflineModule {
                     &val.data,
                     self.auto_backup_registry,
                 ));
+            }
+            Ok(None) => {
+                // Match online Winlogon\Userinit detection and offline repair
+                // (`repair_mounted_winlogon_value` skips `.reg` backup export
+                // when `current.is_none()`).
+                let mut issue =
+                    offline_winlogon_userinit_issue(self.id(), &self.target, "(missing)", false);
+                issue.technical_details =
+                    format!(r"HKLM\SOFTWARE\{WINLOGON_SUBKEY}\Userinit = (missing)");
+                issues.push(issue);
             }
             Ok(_) => {}
             Err(_) => {
