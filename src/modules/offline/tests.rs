@@ -1558,6 +1558,144 @@ async fn offline_winlogon_shell_and_userinit_repair_backup_readback_and_unload()
 }
 
 #[tokio::test]
+async fn offline_winlogon_userinit_scan_handles_missing_invalid_valid_and_error_cases() {
+    let fx = OfflineFixture::new("offline_winlogon_userinit_missing");
+    fx.with_bcd_store();
+    let winlogon_key = r"HKEY_LOCAL_MACHINE\WinMedicOffline_UI_SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+
+    struct UserinitScanCase {
+        name: &'static str,
+        response: CmdOutput,
+        expect_issue: bool,
+        expected_steps: usize,
+        expected_not_checked: usize,
+    }
+
+    for case in [
+        UserinitScanCase {
+            name: "missing",
+            response: CmdOutput::with_output(1, "", REG_NOT_FOUND_ERR),
+            expect_issue: true,
+            expected_steps: 3,
+            expected_not_checked: 0,
+        },
+        UserinitScanCase {
+            name: "empty",
+            response: reg_sz_out(winlogon_key, "Userinit", ""),
+            expect_issue: true,
+            expected_steps: 4,
+            expected_not_checked: 0,
+        },
+        UserinitScanCase {
+            name: "hijacked",
+            response: reg_sz_out(winlogon_key, "Userinit", r"C:\evil.exe,"),
+            expect_issue: true,
+            expected_steps: 4,
+            expected_not_checked: 0,
+        },
+        UserinitScanCase {
+            name: "valid_default",
+            response: reg_sz_out(winlogon_key, "Userinit", DEFAULT_WINLOGON_USERINIT),
+            expect_issue: false,
+            expected_steps: 0,
+            expected_not_checked: 0,
+        },
+        UserinitScanCase {
+            name: "query_error",
+            response: CmdOutput::with_output(1, "", "ERROR: Access is denied."),
+            expect_issue: false,
+            expected_steps: 0,
+            expected_not_checked: 1,
+        },
+    ] {
+        let mock = Arc::new(MockCommandRunner::new());
+        mock.add_response(
+            "Winlogon /v Shell",
+            reg_sz_out(winlogon_key, "Shell", DEFAULT_WINLOGON_SHELL),
+        );
+        mock.add_response("Winlogon /v Userinit", case.response);
+        add_clean_offline_defaults(&mock);
+
+        let module = fx
+            .module(mock.clone())
+            .with_mount_prefix("WinMedicOffline_UI")
+            .backing_up_registry(true);
+        let issues = module.scan(None).await.expect("offline scan succeeds");
+        let found = issues.iter().find(|i| i.id == OFFLINE_WINLOGON_USERINIT_ID);
+
+        assert_eq!(
+            found.is_some(),
+            case.expect_issue,
+            "case={}: unexpected issue presence in {issues:?}",
+            case.name
+        );
+        if let Some(issue) = found {
+            assert_eq!(issue.severity, Severity::Critical, "case={}", case.name);
+            assert_eq!(issue.risk_score, RiskScore::High, "case={}", case.name);
+            assert!(!issue.is_selected, "case={}", case.name);
+            assert!(!issue.advice_only, "case={}", case.name);
+            assert_eq!(
+                issue.effective_repair_phase(),
+                RepairPhase::PoliciesAndServices,
+                "case={}",
+                case.name
+            );
+            assert_eq!(
+                issue.fix_steps.len(),
+                case.expected_steps,
+                "case={}: {:?}",
+                case.name,
+                issue.fix_steps
+            );
+        }
+        assert_eq!(
+            module.not_checked().len(),
+            case.expected_not_checked,
+            "case={}: {:?}",
+            case.name,
+            module.not_checked()
+        );
+        assert_all_loads_unloaded(&mock.executed(), 2);
+    }
+
+    // Repairing a missing Userinit restores the default without attempting a `.reg` backup export.
+    let fix_mock = Arc::new(MockCommandRunner::new());
+    fix_mock.add_response("reg.exe load ", CmdOutput::ok(""));
+    fix_mock.add_response("reg.exe unload ", CmdOutput::ok(""));
+    fix_mock.add_response("reg.exe add ", CmdOutput::ok(""));
+    fix_mock.add_response(
+        "Winlogon /v Userinit",
+        CmdOutput::with_output(1, "", REG_NOT_FOUND_ERR),
+    );
+    fix_mock.add_response_after(
+        "reg.exe add ",
+        "Winlogon /v Userinit",
+        reg_sz_out(winlogon_key, "Userinit", DEFAULT_WINLOGON_USERINIT),
+    );
+
+    fx.module(fix_mock.clone())
+        .with_mount_prefix("WinMedicOffline_UI")
+        .with_backup_dir(fx.backup_dir())
+        .backing_up_registry(true)
+        .fix(OFFLINE_WINLOGON_USERINIT_ID, None)
+        .await
+        .expect("missing Userinit repair should succeed");
+
+    let executed = fix_mock.executed();
+    assert!(
+        !executed_has_prefix(&executed, "reg.exe export "),
+        "missing Userinit has no existing value to export: {executed:?}"
+    );
+    assert!(
+        executed
+            .iter()
+            .any(|c| c.starts_with("reg.exe add ") && cmd_has_arg(c, DEFAULT_WINLOGON_USERINIT)),
+        "expected reg add restoring DEFAULT_WINLOGON_USERINIT: {executed:?}"
+    );
+    assert_all_loads_unloaded(&executed, 1);
+}
+
+#[tokio::test]
 async fn offline_winlogon_repair_always_unloads_hive_on_every_error_path() {
     let fx = OfflineFixture::new("offline_winlogon_unload_err");
     let backup_dir = fx.backup_dir();
