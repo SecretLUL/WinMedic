@@ -2483,7 +2483,18 @@ mod tests {
 
         let staged = stage_winget_alias_in(&dir.path, &target, false)
             .expect("staging canonical WinGet AppExecLink in temp dir must succeed");
-        assert!(staged.dir.starts_with(&dir.path));
+        // `stage_winget_alias_in` returns the canonical long path from
+        // `GetFinalPathNameByHandleW`, while `std::env::temp_dir()` can carry
+        // an 8.3 short name (e.g. `C:\Users\RUNNER~1\...` on GitHub Actions).
+        // Compare via `acl::same_final_path` so both short and long temp paths
+        // pass while keeping the direct-child / no-reparse invariant strict.
+        let staged_parent = staged.dir.parent().expect("staged dir must have a parent");
+        assert!(
+            acl::same_final_path(&dir.path, staged_parent),
+            "staged dir {} must be directly under temp dir {}",
+            staged.dir.display(),
+            dir.path.display()
+        );
         assert!(staged.exe.starts_with(&staged.dir));
 
         let parsed = read_app_exec_link(&staged.exe).expect("staged file must be AppExecLink");
