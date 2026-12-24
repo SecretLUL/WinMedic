@@ -77,10 +77,18 @@ const SEARCH_EVENT_LIMIT: usize = 50;
 pub const SEARCH_SERVICE_ERROR_MIN_EVENTS: usize = 3;
 
 /// `Microsoft-Windows-Search` Application log Event IDs emitted when Windows
-/// Search creates or resets the search index:
-/// - `1008`: Windows Search service is creating the new search index
-/// - `1009`: Windows Search service has reset the index
-pub const WSEARCH_REBUILD_EVENT_IDS: [u32; 2] = [1008, 1009];
+/// Search removes, resets, or creates the search index (verified against the
+/// `Microsoft-Windows-Search` manifest / `tquery.dll` on Windows 11):
+/// - `1004` (`0x400003EC`, Info): creating the new search index
+/// - `1005` (`0x400003ED`, Info): successfully created the new search index
+/// - `1008` (`0x800003F0`, Warning): starting up and removing the old search index
+/// - `1010` (`0x400003F2`, Info): successfully removed the old search index
+/// - `3041` (`0x40000BE1`, Info): resetting the index
+///
+/// Event `1009` (`0xC00003F1`) is intentionally excluded: in the Windows
+/// Search manifest it is a Level-2 Error ("An exception occurred in %2"),
+/// not an index reset event.
+pub const WSEARCH_REBUILD_EVENT_IDS: [u32; 5] = [1004, 1005, 1008, 1010, 3041];
 
 /// Registry value under `HKLM\SOFTWARE\WinMedic` storing the UTC RFC 3339
 /// timestamp of the last WinMedic-triggered search index rebuild.
@@ -126,28 +134,34 @@ pub fn wsearch_errors_query() -> Vec<String> {
     )
 }
 
-/// `wevtutil` arguments for `Windows Search Service` index creation/reset
-/// events (`1008`, `1009`) in the Application log over the last
+/// `wevtutil` arguments for `Windows Search Service` index creation/removal/reset
+/// events ([`WSEARCH_REBUILD_EVENT_IDS`]) in the Application log over the last
 /// [`SEARCH_LOOKBACK_DAYS`] days, used to establish a post-rebuild cutoff.
 pub fn wsearch_rebuild_query() -> Vec<String> {
     let lookback_ms = SEARCH_LOOKBACK_DAYS * 86_400_000;
+    let id_filter = WSEARCH_REBUILD_EVENT_IDS
+        .iter()
+        .map(|id| format!("EventID={id}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
     event_query(
         "Application",
         &format!(
-            "Provider[@Name='{WSEARCH_EVENT_PROVIDER}'] and (EventID=1008 or EventID=1009) and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"
+            "Provider[@Name='{WSEARCH_EVENT_PROVIDER}'] and ({id_filter}) and TimeCreated[timediff(@SystemTime) <= {lookback_ms}]"
         ),
         10,
     )
 }
 
-/// Return the newest timestamp among `Microsoft-Windows-Search` index
-/// creation/reset events (`1008` / `1009`).
+/// Return the newest timestamp among non-error `Microsoft-Windows-Search` index
+/// creation/removal/reset events ([`WSEARCH_REBUILD_EVENT_IDS`]).
 pub fn latest_wsearch_rebuild_event(events: &[EventRecord]) -> Option<DateTime<Utc>> {
     events
         .iter()
         .filter(|e| {
             e.provider.eq_ignore_ascii_case(WSEARCH_EVENT_PROVIDER)
                 && WSEARCH_REBUILD_EVENT_IDS.contains(&e.event_id)
+                && !matches!(e.level, Some(1 | 2))
         })
         .filter_map(logged_at)
         .max()
