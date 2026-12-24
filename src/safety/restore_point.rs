@@ -307,121 +307,49 @@ impl DailyLimit {
 const LIMIT_LOCK_FILE_NAME: &str = ".restore_point_limit.lock";
 
 struct LimitLock {
-    #[cfg(windows)]
-    _dir: std::fs::File,
+    _dir: crate::utils::acl::PinnedDir,
     _file: std::fs::File,
 }
 
 impl LimitLock {
     /// Non-blocking attempt to acquire the restore-point limit lock in `dir`.
     /// Returns `None` if another WinMedic process currently holds the lock, or
-    /// if `dir` is a link/junction or fails the admin-only ACL check when
-    /// `require_admin_acl` is true.
+    /// if `dir` (or any ancestor) is a link/junction or fails the admin-only
+    /// ACL check when `require_admin_acl` is true.
     fn try_acquire_in(dir: &std::path::Path, require_admin_acl: bool) -> Option<Self> {
+        let pinned_dir = crate::utils::acl::pin_dir(
+            dir,
+            true,
+            crate::utils::acl::DirAccess::AdminOnly,
+            require_admin_acl,
+        )
+        .ok()?;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true);
         #[cfg(windows)]
-        {
-            use crate::utils::acl::{self, Part};
-            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-                FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-                FILE_SHARE_WRITE,
-            };
-
-            if require_admin_acl {
-                acl::create_admin_only_dir(dir).ok()?;
-            } else {
-                for ancestor in dir
-                    .ancestors()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                {
-                    match ancestor.symlink_metadata() {
-                        Ok(meta) => {
-                            if meta.file_type().is_symlink()
-                                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                                || !meta.is_dir()
-                            {
-                                return None;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            if let Err(err) = std::fs::create_dir(ancestor)
-                                && err.kind() != std::io::ErrorKind::AlreadyExists
-                            {
-                                return None;
-                            }
-                        }
-                        Err(_) => return None,
-                    }
-                }
-            }
-
-            let dir_handle = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-                .open(dir)
-                .ok()?;
-            let dir_meta = dir_handle.metadata().ok()?;
-            if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !dir_meta.is_dir()
-            {
-                return None;
-            }
-            let canonical_dir = acl::final_path_of_file(&dir_handle).ok()?;
-            if !acl::same_final_path(dir, &canonical_dir) {
-                return None;
-            }
-            if require_admin_acl
-                && acl::who_else_can_change_file(&dir_handle, Part::Store)
-                    .ok()?
-                    .is_some()
-            {
-                return None;
-            }
-
-            let lock_path = canonical_dir.join(LIMIT_LOCK_FILE_NAME);
-            if lock_path.symlink_metadata().is_ok_and(|meta| {
-                meta.file_type().is_symlink()
-                    || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            }) {
-                return None;
-            }
-
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
-                .open(&lock_path)
-                .ok()?;
-            let file_meta = file.metadata().ok()?;
-            if file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || file_meta.is_dir()
-            {
-                return None;
-            }
-            let actual = acl::final_path_of_file(&file).ok()?;
-            if !acl::same_final_path(&lock_path, &actual) {
-                return None;
-            }
-            Some(Self {
-                _dir: dir_handle,
-                _file: file,
-            })
-        }
+        let extra_flags = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+            opts.share_mode(0);
+            FILE_FLAG_DELETE_ON_CLOSE
+        };
         #[cfg(not(windows))]
-        {
-            let _ = require_admin_acl;
-            std::fs::create_dir_all(dir).ok()?;
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .open(dir.join(LIMIT_LOCK_FILE_NAME))
-                .ok()?;
-            Some(Self { _file: file })
-        }
+        let extra_flags = 0u32;
+
+        let file = pinned_dir
+            .open_file(
+                std::ffi::OsStr::new(LIMIT_LOCK_FILE_NAME),
+                &mut opts,
+                extra_flags,
+                false,
+            )
+            .ok()?;
+
+        Some(Self {
+            _dir: pinned_dir,
+            _file: file,
+        })
     }
 }
 
@@ -1255,5 +1183,61 @@ mod tests {
         assert_eq!(note(&recovered), None);
 
         let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn limit_lock_rejects_junctions_untrusted_dir_and_pins_against_rename() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = crate::utils::test_tmp::TempDir::new("rp_limit_lock_acl");
+        let victim = base.create_dir("victim");
+        let junction_dir = base.join("junction_dir");
+
+        let made =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction_dir)
+                .arg(&victim)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+        assert!(made.status.success());
+
+        // 1. Junction at lock dir or ancestor is refused without creating files in victim.
+        assert!(LimitLock::try_acquire_in(&junction_dir, false).is_none());
+        assert!(LimitLock::try_acquire_in(&junction_dir.join("sub"), false).is_none());
+        assert!(!victim.join(LIMIT_LOCK_FILE_NAME).exists());
+        assert!(!victim.join("sub").exists());
+
+        // 2. Junction planted at `.restore_point_limit.lock` is refused and left intact.
+        let planted_dir = base.create_dir("planted");
+        let planted_lock = planted_dir.join(LIMIT_LOCK_FILE_NAME);
+        let made_lock =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&planted_lock)
+                .arg(&victim)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+        assert!(made_lock.status.success());
+        assert!(LimitLock::try_acquire_in(&planted_dir, false).is_none());
+        assert!(crate::utils::acl::is_reparse_path(&planted_lock));
+
+        // 3. User-owned directory is rejected when require_admin_acl=true.
+        let user_dir = base.create_dir("user_owned");
+        assert!(LimitLock::try_acquire_in(&user_dir, true).is_none());
+        assert!(!user_dir.join(LIMIT_LOCK_FILE_NAME).exists());
+
+        // 4. Held lock pins the directory against rename and blocks second acquirer.
+        let held = LimitLock::try_acquire_in(&user_dir, false).expect("lock acquired");
+        assert!(LimitLock::try_acquire_in(&user_dir, false).is_none());
+        assert!(std::fs::rename(&user_dir, base.join("user_owned_moved")).is_err());
+        drop(held);
+
+        let _ = std::fs::remove_dir(&planted_lock);
+        let _ = std::fs::remove_dir(&junction_dir);
     }
 }

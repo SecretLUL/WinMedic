@@ -14,6 +14,10 @@
 //! anyone: they decide whether a backup is still there, not whether it is
 //! genuine.
 
+pub use crate::safety::acl_backup::{
+    FolderAclRestorer, InertFolderAclRestorer, ParsedAclBackup, Win32FolderAclRestorer,
+    parse_and_validate_sddl_backup, validate_folder_target_path, validate_sddl_string,
+};
 use crate::utils::acl;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{
@@ -23,13 +27,18 @@ use crate::utils::registry::{
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
+
+/// Schema version for anchored absent-key rollback records (`.absent.json`).
+pub const ABSENT_KEY_BACKUP_VERSION: u32 = 1;
 
 /// The first line of every file `reg export` writes.
 const REG_EXPORT_SIGNATURE: &str = "Windows Registry Editor Version 5.00";
@@ -70,6 +79,72 @@ pub(crate) fn program_data() -> PathBuf {
     crate::utils::known_folders::program_data().unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
+/// What kind of repair backup an anchored record represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    /// Standard `.reg` registry export restored via `reg import`.
+    #[default]
+    Registry,
+    /// Anchored folder permissions SDDL snapshot (`.sddl.txt`) restored
+    /// non-recursively to the anchored target folder.
+    FolderPermissions,
+    /// Structured `.absent.json` record capturing values WinMedic added to a
+    /// registry key that did not exist before the repair.
+    AbsentRegistryKey,
+}
+
+impl BackupKind {
+    pub fn as_anchor_value(self) -> &'static str {
+        match self {
+            Self::Registry => "registry",
+            Self::FolderPermissions => "folder_permissions",
+            Self::AbsentRegistryKey => "absent_registry_key",
+        }
+    }
+
+    pub fn from_anchor_value(raw: &str) -> Option<Self> {
+        match raw {
+            "registry" => Some(Self::Registry),
+            "folder_permissions" => Some(Self::FolderPermissions),
+            "absent_registry_key" => Some(Self::AbsentRegistryKey),
+            _ => None,
+        }
+    }
+
+    /// Infer backup kind from a validated backup filename's suffix.
+    ///
+    /// Requires a non-empty stem before the suffix so bare `.reg`, `.sddl.txt`,
+    /// or `.absent.json` names are rejected, and rejects unrelated `.txt` or
+    /// `.json` files.
+    pub fn infer_from_id(id: &str) -> Option<Self> {
+        let lower = id.to_ascii_lowercase();
+        if let Some(stem) = lower.strip_suffix(".sddl.txt") {
+            return (!stem.is_empty()).then_some(Self::FolderPermissions);
+        }
+        if let Some(stem) = lower.strip_suffix(".absent.json") {
+            return (!stem.is_empty()).then_some(Self::AbsentRegistryKey);
+        }
+        if let Some(stem) = lower.strip_suffix(".reg") {
+            return (!stem.is_empty()).then_some(Self::Registry);
+        }
+        None
+    }
+}
+
+/// Structured payload stored in an anchored `.absent.json` backup when a
+/// repair creates a registry key (such as `Shell Extensions\Blocked`) that did
+/// not exist before WinMedic ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbsentKeyBackup {
+    pub version: u32,
+    pub key_path: String,
+    pub added_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_data_prefix: Option<String>,
+}
+
 /// A backup, as its anchor records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRecord {
@@ -77,8 +152,11 @@ pub struct BackupRecord {
     pub id: String,
     pub timestamp: String,
     pub description: String,
+    /// Registry key path (for registry / absent-key backups) or target folder
+    /// path (for folder-permission backups).
     pub key_path: String,
     pub file_path: String,
+    pub kind: BackupKind,
 }
 
 /// Integrity verification result for an anchored `.reg` backup.
@@ -111,7 +189,7 @@ impl BackupIntegrityStatus {
     }
 }
 
-/// One anchored `.reg` backup enriched with SHA-256 and payload verification.
+/// One anchored backup enriched with SHA-256 and payload verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupInspection {
     pub id: String,
@@ -119,6 +197,8 @@ pub struct BackupInspection {
     pub description: String,
     pub key_path: String,
     pub file_path: String,
+    #[serde(default)]
+    pub kind: BackupKind,
     pub expected_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_sha256: Option<String>,
@@ -171,8 +251,9 @@ pub enum RestoreError {
     },
 }
 
-/// Validate a backup ID as a single safe `.reg` filename without path
-/// traversal, drive prefixes, separators, ADS colons, or control characters.
+/// Validate a backup ID as a single safe backup filename (`.reg`, `.sddl.txt`,
+/// or `.absent.json`) without path traversal, drive prefixes, separators, ADS
+/// colons, or control characters.
 pub fn validate_backup_id(id: &str) -> Result<&str, String> {
     if id.is_empty() || id.trim() != id {
         return Err("Backup ID must not be empty or have leading/trailing whitespace.".to_string());
@@ -199,11 +280,10 @@ pub fn validate_backup_id(id: &str) -> Result<&str, String> {
             );
         }
     }
-    if !Path::new(id)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("reg"))
-    {
-        return Err("Backup ID must refer to a .reg backup file.".to_string());
+    if BackupKind::infer_from_id(id).is_none() {
+        return Err(
+            "Backup ID must refer to a .reg, .sddl.txt, or .absent.json backup file.".to_string(),
+        );
     }
     Ok(id)
 }
@@ -224,6 +304,16 @@ impl Anchor {
         dir: &Path,
         untrusted_reason: Option<String>,
     ) -> std::io::Result<Self> {
+        let kind = match key.get_value::<String, _>("Kind") {
+            Ok(raw) => BackupKind::from_anchor_value(&raw).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown backup kind '{raw}'"),
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BackupKind::Registry,
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             sha256: key.get_value("Sha256")?,
             record: BackupRecord {
@@ -232,6 +322,7 @@ impl Anchor {
                 description: key.get_value("Description")?,
                 key_path: key.get_value("Key")?,
                 file_path: dir.join(id).to_string_lossy().into_owned(),
+                kind,
             },
             untrusted_reason,
         })
@@ -249,6 +340,7 @@ impl Anchor {
             description: self.record.description,
             key_path: self.record.key_path,
             file_path: self.record.file_path,
+            kind: self.record.kind,
             expected_sha256: self.sha256,
             actual_sha256,
             integrity_status,
@@ -257,13 +349,20 @@ impl Anchor {
     }
 }
 
+/// Verified payload of a locked backup file, ready to restore.
+enum VerifiedPayload {
+    Registry { bytes: Vec<u8> },
+    FolderPermissions(ParsedAclBackup),
+    AbsentRegistryKey(AbsentKeyBackup),
+}
+
 /// A verified backup held open against concurrent writes, renames, deletions,
-/// or directory swaps until `reg import` finishes.
+/// or directory swaps until restore finishes.
 struct VerifiedBackup {
     _pinned: acl::PinnedDir,
     _held: File,
     canonical_file: PathBuf,
-    bytes: Vec<u8>,
+    payload: VerifiedPayload,
     inspection: BackupInspection,
 }
 
@@ -277,13 +376,17 @@ pub struct RegBackupManager {
     /// nobody but Administrators and SYSTEM can change them. True for the
     /// real folder; a test's folder belongs to the account running it.
     checked: bool,
-    /// Whether `.reg` backup files read for inspection or restore must pass
-    /// the `Part::File` admin-only ACL check. Matches `checked` in production;
+    /// Whether backup files read for inspection or restore must pass the
+    /// `Part::File` admin-only ACL check. Matches `checked` in production;
     /// tests can enable it independently to exercise file ACL rejection on a
     /// sandboxed backup folder.
     check_file_acl: bool,
-    /// Maximum `.reg` backup size read into memory.
+    /// Maximum backup file size read into memory.
     max_backup_bytes: u64,
+    /// Seam for applying verified SDDL folder permissions back onto a folder.
+    /// Defaults to [`Win32FolderAclRestorer`] only for the real backup folder
+    /// outside tests, and [`InertFolderAclRestorer`] everywhere else.
+    acl_restorer: Arc<dyn FolderAclRestorer>,
 }
 
 impl Default for RegBackupManager {
@@ -309,13 +412,26 @@ impl RegBackupManager {
     /// test that built one created the real folder.
     pub fn with_dir(backup_dir: PathBuf) -> Self {
         let real = backup_dir == default_backup_dir();
+        let acl_restorer: Arc<dyn FolderAclRestorer> = if real && !cfg!(test) {
+            Arc::new(Win32FolderAclRestorer)
+        } else {
+            Arc::new(InertFolderAclRestorer)
+        };
         Self {
             hive: (!real).then(|| backup_dir.join(HIVE_FILE)),
             checked: real,
             check_file_acl: real,
             max_backup_bytes: MAX_REG_BACKUP_BYTES,
+            acl_restorer,
             backup_dir,
         }
+    }
+
+    /// Override the folder-permissions ACL restorer seam (used by tests to
+    /// inject a mock restorer with zero OS side effects).
+    pub fn with_acl_restorer(mut self, restorer: Arc<dyn FolderAclRestorer>) -> Self {
+        self.acl_restorer = restorer;
+        self
     }
 
     /// For tests: a folder whose permissions, and those of its anchors and
@@ -677,14 +793,106 @@ impl RegBackupManager {
         cut_value(&read?, key_path, value_name)
     }
 
-    /// Anchor the backup `name` that was just written into the folder `real`,
-    /// or remove it.
+    /// Persist and anchor an SDDL folder-permissions snapshot (`.sddl.txt`)
+    /// so Settings -> Undo changes and `--rollback` can verify and restore it.
+    pub fn save_folder_permissions_backup(
+        &self,
+        target_dir: &Path,
+        slug: &str,
+        description: &str,
+        snapshot: &str,
+    ) -> Result<BackupRecord, String> {
+        let target_raw = target_dir.to_string_lossy();
+        let target_path = validate_folder_target_path(&target_raw)?;
+        parse_and_validate_sddl_backup(snapshot.as_bytes(), &target_path)?;
+
+        let now = Local::now();
+        let safe_slug = sanitize_filename_part(slug, 60);
+        let (_folder, real) = self.open_folder_to_write()?;
+        let name = free_name(
+            &real,
+            &format!("acl_{safe_slug}_{}", now.format("%Y%m%d_%H%M%S")),
+            "sddl.txt",
+        );
+        let file = real.join(&name);
+        if let Err(e) = write_new(&file, snapshot.as_bytes()) {
+            return Err(format!("{} could not be written: {e}", file.display()));
+        }
+        self.keep_kind(
+            &real,
+            name,
+            &target_path,
+            description,
+            BackupKind::FolderPermissions,
+            now,
+        )
+    }
+
+    /// Persist and anchor a structured `.absent.json` record capturing the
+    /// exact value name(s) WinMedic is about to add to a registry key that did
+    /// not exist prior to the repair.
+    pub fn record_absent_key_backup(
+        &self,
+        key_path: &str,
+        added_values: &[String],
+        value_data_prefix: Option<&str>,
+        description: &str,
+    ) -> Result<BackupRecord, String> {
+        let trimmed_key = key_path.trim_end_matches('\\');
+        let payload = AbsentKeyBackup {
+            version: ABSENT_KEY_BACKUP_VERSION,
+            key_path: trimmed_key.to_string(),
+            added_values: added_values.to_vec(),
+            value_data_prefix: value_data_prefix.map(ToOwned::to_owned),
+        };
+        validate_absent_key_backup(&payload, trimmed_key)?;
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("Could not serialize absent-key backup record: {e}"))?;
+
+        let now = Local::now();
+        let safe_key = sanitize_filename_part(trimmed_key, 100);
+        let (_folder, real) = self.open_folder_to_write()?;
+        let name = free_name(
+            &real,
+            &format!("reg_{}_{safe_key}", now.format("%Y%m%d_%H%M%S")),
+            "absent.json",
+        );
+        let file = real.join(&name);
+        if let Err(e) = write_new(&file, &bytes) {
+            return Err(format!("{} could not be written: {e}", file.display()));
+        }
+        self.keep_kind(
+            &real,
+            name,
+            trimmed_key,
+            description,
+            BackupKind::AbsentRegistryKey,
+            now,
+        )
+    }
+
+    /// Anchor the `.reg` backup `name` that was just written into `real`, or
+    /// remove it.
     fn keep(
         &self,
         real: &Path,
         name: String,
         key_path: &str,
         description: &str,
+        now: DateTime<Local>,
+    ) -> Result<BackupRecord, String> {
+        self.keep_kind(real, name, key_path, description, BackupKind::Registry, now)
+    }
+
+    /// Anchor the backup `name` of `kind` that was just written into the folder
+    /// `real`, or remove it.
+    fn keep_kind(
+        &self,
+        real: &Path,
+        name: String,
+        key_path: &str,
+        description: &str,
+        kind: BackupKind,
         now: DateTime<Local>,
     ) -> Result<BackupRecord, String> {
         let file = real.join(&name);
@@ -695,6 +903,7 @@ impl RegBackupManager {
                 timestamp: now.format("%Y-%m-%d %H:%M:%S").to_string(),
                 description: description.to_string(),
                 key_path: key_path.to_string(),
+                kind,
             };
             self.anchor(&record, &sha256(&bytes)).map(|()| record)
         });
@@ -858,6 +1067,7 @@ impl RegBackupManager {
                 ("Sha256", sha256),
                 ("Time", record.timestamp.as_str()),
                 ("Description", record.description.as_str()),
+                ("Kind", record.kind.as_anchor_value()),
             ]
             .iter()
             .try_for_each(|(name, value)| key.set_value(name, value))
@@ -936,6 +1146,22 @@ impl RegBackupManager {
             ));
         }
 
+        if BackupKind::infer_from_id(&anchor.record.id) != Some(anchor.record.kind) {
+            return Err((
+                Box::new(
+                    anchor.into_inspection(
+                        None,
+                        BackupIntegrityStatus::ContentInvalid,
+                        Some(
+                            "backup filename extension does not match its anchored backup kind"
+                                .to_string(),
+                        ),
+                    ),
+                ),
+                BackupVerificationFailure::ContentInvalid,
+            ));
+        }
+
         let pinned = match self.open_folder_to_read() {
             Ok(pinned) => pinned,
             Err(e) => {
@@ -1000,16 +1226,51 @@ impl RegBackupManager {
             ));
         }
 
-        if let Err(why) = check_contents(&bytes, &anchor.record.key_path) {
-            return Err((
-                Box::new(anchor.into_inspection(
-                    Some(actual),
-                    BackupIntegrityStatus::ContentInvalid,
-                    Some(why),
-                )),
-                BackupVerificationFailure::ContentInvalid,
-            ));
-        }
+        let payload = match anchor.record.kind {
+            BackupKind::Registry => {
+                if let Err(why) = check_contents(&bytes, &anchor.record.key_path) {
+                    return Err((
+                        Box::new(anchor.into_inspection(
+                            Some(actual),
+                            BackupIntegrityStatus::ContentInvalid,
+                            Some(why),
+                        )),
+                        BackupVerificationFailure::ContentInvalid,
+                    ));
+                }
+                VerifiedPayload::Registry { bytes }
+            }
+            BackupKind::FolderPermissions => {
+                match parse_and_validate_sddl_backup(&bytes, &anchor.record.key_path) {
+                    Ok(parsed) => VerifiedPayload::FolderPermissions(parsed),
+                    Err(why) => {
+                        return Err((
+                            Box::new(anchor.into_inspection(
+                                Some(actual),
+                                BackupIntegrityStatus::ContentInvalid,
+                                Some(why),
+                            )),
+                            BackupVerificationFailure::ContentInvalid,
+                        ));
+                    }
+                }
+            }
+            BackupKind::AbsentRegistryKey => {
+                match check_absent_key_contents(&bytes, &anchor.record.key_path) {
+                    Ok(parsed) => VerifiedPayload::AbsentRegistryKey(parsed),
+                    Err(why) => {
+                        return Err((
+                            Box::new(anchor.into_inspection(
+                                Some(actual),
+                                BackupIntegrityStatus::ContentInvalid,
+                                Some(why),
+                            )),
+                            BackupVerificationFailure::ContentInvalid,
+                        ));
+                    }
+                }
+            }
+        };
 
         let inspection =
             anchor.into_inspection(Some(actual), BackupIntegrityStatus::Verified, None);
@@ -1017,7 +1278,7 @@ impl RegBackupManager {
             _pinned: pinned,
             _held: held,
             canonical_file,
-            bytes,
+            payload,
             inspection,
         })
     }
@@ -1071,7 +1332,7 @@ impl RegBackupManager {
             .map(|verified| verified.inspection)
     }
 
-    /// Verify and import an anchored backup by ID in a single handle-pinned
+    /// Verify and restore an anchored backup by ID in a single handle-pinned
     /// pass (no double-verification).
     pub async fn restore_backup_with(
         &self,
@@ -1080,49 +1341,82 @@ impl RegBackupManager {
     ) -> Result<RestoreOutcome, RestoreError> {
         let verified = self.verify_for_import(id)?;
 
-        let output = runner
-            .run(
-                "reg.exe",
-                &["import", &verified.canonical_file.to_string_lossy()],
-                Duration::from_secs(15),
-            )
-            .await
-            .map_err(|message| RestoreError::ImportFailed {
-                inspection: Box::new(verified.inspection.clone()),
-                message,
-            })?;
+        match verified.payload {
+            VerifiedPayload::Registry { bytes } => {
+                let output = runner
+                    .run(
+                        "reg.exe",
+                        &["import", &verified.canonical_file.to_string_lossy()],
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .map_err(|message| RestoreError::ImportFailed {
+                        inspection: Box::new(verified.inspection.clone()),
+                        message,
+                    })?;
 
-        if !output.success {
-            return Err(RestoreError::ImportFailed {
-                inspection: Box::new(verified.inspection),
-                message: format!(
-                    "Registry import failed: {} ({})",
-                    output.stderr, output.stdout
-                ),
-            });
-        }
-        if key_name(&verified.inspection.key_path) == key_name(SHELL_EXTENSIONS_BLOCKED_KEY)
-            && let Err(e) = unblock_added_since(runner, &verified.bytes).await
-        {
-            return Err(RestoreError::ImportFailed {
-                message: format!(
-                    "{} was imported, but the Explorer add-ons WinMedic blocked since are still blocked: {e}",
+                if !output.success {
+                    return Err(RestoreError::ImportFailed {
+                        inspection: Box::new(verified.inspection),
+                        message: format!(
+                            "Registry import failed: {} ({})",
+                            output.stderr, output.stdout
+                        ),
+                    });
+                }
+                if key_name(&verified.inspection.key_path) == key_name(SHELL_EXTENSIONS_BLOCKED_KEY)
+                    && let Err(e) = unblock_added_since(runner, &bytes).await
+                {
+                    return Err(RestoreError::ImportFailed {
+                        message: format!(
+                            "{} was imported, but the Explorer add-ons WinMedic blocked since are still blocked: {e}",
+                            verified.inspection.file_path
+                        ),
+                        inspection: Box::new(verified.inspection),
+                    });
+                }
+                let message = format!(
+                    "Successfully restored registry from {}",
                     verified.inspection.file_path
-                ),
-                inspection: Box::new(verified.inspection),
-            });
+                );
+                Ok(RestoreOutcome {
+                    inspection: verified.inspection,
+                    message,
+                })
+            }
+            VerifiedPayload::FolderPermissions(parsed) => {
+                self.acl_restorer
+                    .restore_sddl(Path::new(&parsed.target_path), &parsed.sddl)
+                    .map_err(|message| RestoreError::ImportFailed {
+                        inspection: Box::new(verified.inspection.clone()),
+                        message,
+                    })?;
+                let message = format!(
+                    "Successfully restored folder permissions for {}",
+                    parsed.target_path
+                );
+                Ok(RestoreOutcome {
+                    inspection: verified.inspection,
+                    message,
+                })
+            }
+            VerifiedPayload::AbsentRegistryKey(payload) => {
+                let message = restore_absent_key(runner, &payload)
+                    .await
+                    .map_err(|message| RestoreError::ImportFailed {
+                        inspection: Box::new(verified.inspection.clone()),
+                        message,
+                    })?;
+                Ok(RestoreOutcome {
+                    inspection: verified.inspection,
+                    message,
+                })
+            }
         }
-        let message = format!(
-            "Successfully restored registry from {}",
-            verified.inspection.file_path
-        );
-        Ok(RestoreOutcome {
-            inspection: verified.inspection,
-            message,
-        })
     }
 
-    /// Import / restore a .reg file from the backup folder.
+    /// Restore a verified backup file from the backup folder (`.reg`,
+    /// `.sddl.txt`, or `.absent.json`).
     pub async fn restore_key(&self, file_path: &str) -> Result<String, String> {
         self.restore_key_with(&SystemCommandRunner::new(), file_path)
             .await
@@ -1130,16 +1424,11 @@ impl RegBackupManager {
 
     /// [`Self::restore_key`] through `runner`.
     ///
-    /// `reg import` writes whatever the file says with WinMedic's
-    /// Administrator rights. So the file is imported only when it is in the
-    /// backup folder, its anchor is there and trusted, it passes ACL and size
-    /// checks, it hashes to what the anchor recorded, and it holds nothing but
-    /// the anchored key and the keys below it. It is held open until
-    /// `reg import` is done, so it cannot change after it was checked.
-    ///
-    /// `reg import` only writes the values the file has; one added since the
-    /// backup stays. That is all a block of an Explorer add-on does, so for
-    /// that key `unblock_added_since` takes the added values out again.
+    /// Restores only when the file is in the backup folder, its anchor is
+    /// present and trusted, it passes ACL and size checks, it hashes to what
+    /// the anchor recorded, and its payload passes kind-specific validation.
+    /// It is held open until restore completes, so it cannot change after
+    /// verification.
     pub async fn restore_key_with(
         &self,
         runner: &dyn CommandRunner,
@@ -1153,7 +1442,7 @@ impl RegBackupManager {
             .filter(|_| path.parent() == Some(self.backup_dir.as_path()))
             .ok_or_else(|| refused(format!("it is not in {}", self.backup_dir.display())))?;
         match self.restore_backup_with(runner, id).await {
-            Ok(_) => Ok(format!("Successfully restored registry from {file_path}")),
+            Ok(outcome) => Ok(outcome.message),
             Err(RestoreError::Lookup(BackupLookupError::InvalidId(why))) => Err(refused(why)),
             Err(RestoreError::Lookup(BackupLookupError::NotFound { .. })) => Err(refused(format!(
                 "it has no anchor in {}",
@@ -1619,6 +1908,204 @@ async fn unblock_added_since(runner: &dyn CommandRunner, backup: &[u8]) -> Resul
         }
     }
     Ok(())
+}
+
+/// Validate a registry key path for an absent-key backup record.
+fn validate_registry_key_path(key_path: &str) -> Result<(), String> {
+    if key_path.is_empty() || key_path.trim() != key_path {
+        return Err(
+            "Registry key path must not be empty or have leading/trailing whitespace.".to_string(),
+        );
+    }
+    if key_path.chars().any(char::is_control) {
+        return Err("Registry key path contains control characters.".to_string());
+    }
+    let Some((root, rest)) = key_path.split_once('\\') else {
+        return Err(format!("its record names a whole root key, {key_path}"));
+    };
+    let known_root = matches!(
+        root.to_ascii_uppercase().as_str(),
+        "HKLM"
+            | "HKEY_LOCAL_MACHINE"
+            | "HKCU"
+            | "HKEY_CURRENT_USER"
+            | "HKCR"
+            | "HKEY_CLASSES_ROOT"
+            | "HKU"
+            | "HKEY_USERS"
+            | "HKCC"
+            | "HKEY_CURRENT_CONFIG"
+    );
+    if !known_root {
+        return Err(format!(
+            "Registry key path '{key_path}' does not start with a recognized hive."
+        ));
+    }
+    if rest.is_empty() || rest.starts_with('\\') || rest.ends_with('\\') || rest.contains(r"\\") {
+        return Err(format!(
+            "Registry key path '{key_path}' contains an empty subkey segment."
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an [`AbsentKeyBackup`] record against its anchored key path.
+fn validate_absent_key_backup(
+    payload: &AbsentKeyBackup,
+    anchored_key_path: &str,
+) -> Result<(), String> {
+    if payload.version != ABSENT_KEY_BACKUP_VERSION {
+        return Err(format!(
+            "Unsupported absent-key backup schema version {}.",
+            payload.version
+        ));
+    }
+    validate_registry_key_path(&payload.key_path)?;
+    validate_registry_key_path(anchored_key_path)?;
+    if key_name(&payload.key_path) != key_name(anchored_key_path) {
+        return Err(format!(
+            "Absent-key backup targets '{}', which does not match anchored key '{}'.",
+            payload.key_path, anchored_key_path
+        ));
+    }
+    if payload.added_values.is_empty() {
+        return Err("Absent-key backup must list at least one added value name.".to_string());
+    }
+    let mut seen = HashSet::with_capacity(payload.added_values.len());
+    for name in &payload.added_values {
+        if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+            return Err("Absent-key backup contains an invalid value name.".to_string());
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!(
+                "Absent-key backup lists duplicate value name '{name}'."
+            ));
+        }
+    }
+    if let Some(prefix) = payload.value_data_prefix.as_deref()
+        && (prefix.is_empty() || prefix.chars().any(char::is_control))
+    {
+        return Err("Absent-key backup contains an invalid value_data_prefix.".to_string());
+    }
+    Ok(())
+}
+
+/// Parse and validate the raw JSON bytes of an anchored `.absent.json` backup.
+fn check_absent_key_contents(
+    bytes: &[u8],
+    anchored_key_path: &str,
+) -> Result<AbsentKeyBackup, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "Absent-key backup file is not valid UTF-8 text.".to_string())?;
+    if text.contains('\0') {
+        return Err("Absent-key backup file contains a NUL character.".to_string());
+    }
+    let payload: AbsentKeyBackup = serde_json::from_str(text)
+        .map_err(|e| format!("Absent-key backup file is not valid JSON ({e})."))?;
+    validate_absent_key_backup(&payload, anchored_key_path)?;
+    Ok(payload)
+}
+
+/// Undo an absent-key repair: delete the specific value(s) WinMedic added
+/// under `payload.key_path`, and delete the key itself ONLY if it now has zero
+/// remaining values and zero remaining subkeys.
+async fn restore_absent_key(
+    runner: &dyn CommandRunner,
+    payload: &AbsentKeyBackup,
+) -> Result<String, String> {
+    let target_key = key_name(&payload.key_path);
+    let Some(before) = registry::query(runner, &payload.key_path, false).await? else {
+        return Ok(format!(
+            "{} is already absent - nothing to undo.",
+            payload.key_path
+        ));
+    };
+
+    let current_values: Vec<&RegValue> = before
+        .iter()
+        .filter(|entry| key_name(&entry.key) == target_key)
+        .flat_map(|entry| &entry.values)
+        .collect();
+
+    let mut deleted_count = 0usize;
+    let mut skipped_modified = 0usize;
+    for added_name in &payload.added_values {
+        let Some(existing) = current_values
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(added_name))
+        else {
+            continue;
+        };
+        if let Some(prefix) = payload.value_data_prefix.as_deref()
+            && !existing.data.starts_with(prefix)
+        {
+            skipped_modified += 1;
+            continue;
+        }
+        let out = runner
+            .run(
+                "reg.exe",
+                &["delete", &payload.key_path, "/v", &existing.name, "/f"],
+                Duration::from_secs(10),
+            )
+            .await?;
+        if !out.success {
+            return Err(format!(
+                "{} could not be deleted (reg delete exit code {:?}): {}",
+                existing.name,
+                out.exit_code,
+                out.stderr.trim()
+            ));
+        }
+        deleted_count += 1;
+    }
+
+    // Re-query non-recursively to confirm no values or subkeys remain before
+    // deleting the key itself.
+    let key_deleted = match registry::query(runner, &payload.key_path, false).await? {
+        None => false,
+        Some(after) => {
+            let has_values = after.iter().any(|entry| !entry.values.is_empty());
+            let has_subkeys = after.iter().any(|entry| key_name(&entry.key) != target_key);
+            if !has_values && !has_subkeys {
+                let out = runner
+                    .run(
+                        "reg.exe",
+                        &["delete", &payload.key_path, "/f"],
+                        Duration::from_secs(10),
+                    )
+                    .await?;
+                if !out.success {
+                    return Err(format!(
+                        "Removed {deleted_count} value(s), but could not delete empty key {} (reg delete exit code {:?}): {}",
+                        payload.key_path,
+                        out.exit_code,
+                        out.stderr.trim()
+                    ));
+                }
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    if key_deleted {
+        Ok(format!(
+            "Successfully undid {} (removed {} value(s) and deleted the empty key).",
+            payload.key_path, deleted_count
+        ))
+    } else if skipped_modified > 0 {
+        Ok(format!(
+            "Successfully undid {} (removed {} value(s); kept key because other or modified entries remain).",
+            payload.key_path, deleted_count
+        ))
+    } else {
+        Ok(format!(
+            "Successfully undid {} (removed {} value(s); kept key because other entries remain).",
+            payload.key_path, deleted_count
+        ))
+    }
 }
 
 /// `path` with its root key spelt out, without a trailing backslash and in

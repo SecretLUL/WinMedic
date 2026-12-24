@@ -422,7 +422,7 @@ pub(crate) fn effective_status_message(app: &App) -> String {
         return "Repairing...".to_string();
     }
     if app.safety.is_restoring {
-        return "Restoring registry backup...".to_string();
+        return "Restoring backup...".to_string();
     }
     if app.is_updating {
         return app

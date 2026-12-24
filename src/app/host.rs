@@ -99,10 +99,11 @@ pub trait DesktopHost: Send + Sync {
     /// List Windows System Restore points asynchronously.
     fn list_restore_points(&self) -> RestorePointsFuture;
 
-    /// List recorded registry backups.
+    /// List recorded backups (registry, folder permissions, and absent-key records).
     fn list_backups(&self) -> Vec<BackupRecord>;
 
-    /// Import a registry backup (`reg import`) from a blocking thread.
+    /// Restore an anchored backup (`.reg`, `.sddl.txt`, or `.absent.json`) from
+    /// a blocking thread.
     fn restore_registry(&self, file_path: &str) -> Result<String, String>;
 
     /// Directory where exported HTML and crash reports are written.

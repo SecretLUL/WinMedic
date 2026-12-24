@@ -91,13 +91,28 @@ fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
             && browser_body.contains(RELEASE_URL)
     );
 
-    let rollback = ConfirmRequest::Rollback {
-        description: "Test Backup".into(),
-        key_path: r"HKCU\Test".into(),
-        file_path: r"C:\test.reg".into(),
-    };
-    assert!(!rollback.title().is_empty() && !rollback.body().is_empty());
-    assert_ne!(rollback.confirm_label(), rollback.dismiss_label());
+    for (kind, target, file) in [
+        (BackupKind::Registry, r"HKCU\Test", r"C:\test.reg"),
+        (
+            BackupKind::FolderPermissions,
+            r"C:\Windows",
+            r"C:\acl.sddl.txt",
+        ),
+        (
+            BackupKind::AbsentRegistryKey,
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked",
+            r"C:\blocked.absent.json",
+        ),
+    ] {
+        let rollback = ConfirmRequest::Rollback {
+            description: "Test Backup".into(),
+            key_path: target.into(),
+            file_path: file.into(),
+            kind,
+        };
+        assert!(!rollback.title().is_empty() && !rollback.body().is_empty());
+        assert_ne!(rollback.confirm_label(), rollback.dismiss_label());
+    }
 
     let restart = ConfirmRequest::RestartRequired {
         issues: vec!["Reboot pending".into(), "Page file disabled".into()],

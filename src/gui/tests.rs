@@ -318,6 +318,7 @@ fn fresh_app() -> App {
         description: "Startup entry removed".into(),
         key_path: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
         file_path: r"C:\backups\b1.reg".into(),
+        kind: crate::safety::reg_backup::BackupKind::Registry,
     }];
     app.safety.vss_restore_points = crate::safety::restore_point::settings_lines(
         "255 | WinMedic Auto-Restore Point (before repairs) | 20261009201051.313055-000",

@@ -23,7 +23,9 @@
 use crate::config::AppConfig;
 use crate::safety::reg_backup;
 use crate::utils::acl;
-use crate::utils::cmd::{powershell_module_path, ps_single_quoted, system_dir, system_program};
+use crate::utils::cmd::{
+    ChildTempPolicy, curated_child_env, ps_single_quoted, system_dir, system_program,
+};
 use crate::utils::legacy_registrations;
 use crate::utils::self_update::update_leftovers;
 
@@ -501,6 +503,8 @@ impl Removal {
 
         let powershell = system_program("powershell.exe")?;
         let mut cmd = std::process::Command::new(&powershell);
+        let child_env = curated_child_env(&powershell, ChildTempPolicy::NoCreateAppTmp);
+        child_env.apply_std(&mut cmd);
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -514,9 +518,6 @@ impl Removal {
         })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-        if let Some(modules) = powershell_module_path(&powershell) {
-            cmd.env("PSModulePath", modules);
-        }
         if let Some(dir) = system_dir() {
             cmd.current_dir(dir);
         }
@@ -574,43 +575,9 @@ impl Removal {
 /// (no reparse point on `dir` or any ancestor).
 #[cfg(windows)]
 fn pin_dir_no_delete(dir: &Path) -> Result<std::fs::File, String> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let handle = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-        .map_err(|e| format!("could not pin {}: {e}", dir.display()))?;
-    let meta = handle
-        .metadata()
-        .map_err(|e| format!("could not inspect {}: {e}", dir.display()))?;
-    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!(
-            "refusing to clean {}: it is a link or junction",
-            dir.display()
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(format!(
-            "refusing to clean {}: it is not a directory",
-            dir.display()
-        ));
-    }
-    let final_path = acl::final_path_of_file(&handle)
-        .map_err(|e| format!("could not resolve {}: {e}", dir.display()))?;
-    if !acl::same_final_path(dir, &final_path) {
-        return Err(format!(
-            "refusing to clean {}: it leads to {} through a link or junction",
-            dir.display(),
-            final_path.display()
-        ));
-    }
-    Ok(handle)
+    acl::pin_dir(dir, false, acl::DirAccess::AdminOnly, false)
+        .map(acl::PinnedDir::into_leaf_handle)
+        .map_err(|e| format!("could not pin {}: {e}", dir.display()))
 }
 
 /// Duplicate each handle in `handles` into `child`'s kernel handle table so
@@ -942,79 +909,13 @@ fn parse_app_exec_link_target(buf: &[u8]) -> Option<PathBuf> {
     Some(acl::plain(Path::new(&target)))
 }
 
-/// Read the `IO_REPARSE_TAG_APPEXECLINK` target path from `path` using
-/// `FSCTL_GET_REPARSE_POINT` on a non-following handle. Returns `None` if
-/// `path` is missing, is a regular file, or carries any other reparse tag.
+/// Read the `IO_REPARSE_TAG_APPEXECLINK` target path from `path` via the
+/// central non-following reparse reader in [`acl::read_reparse_data`]. Returns
+/// `None` if `path` is missing, is a regular file, or carries any other
+/// reparse tag.
 #[cfg(windows)]
 fn read_app_exec_link_target(path: &Path) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-
-    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
-    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn DeviceIoControl(
-            hdevice: HANDLE,
-            dwiocontrolcode: u32,
-            lpinbuffer: *const core::ffi::c_void,
-            ninbuffersize: u32,
-            lpoutbuffer: *mut core::ffi::c_void,
-            noutbuffersize: u32,
-            lpbytesreturned: *mut u32,
-            lpoverlapped: *mut core::ffi::c_void,
-        ) -> i32;
-    }
-
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let handle = OwnedHandle(handle);
-
-    let mut buffer = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
-    let mut returned: u32 = 0;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle.0,
-            FSCTL_GET_REPARSE_POINT,
-            std::ptr::null(),
-            0,
-            buffer.as_mut_ptr().cast(),
-            buffer.len() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    buffer.truncate(returned as usize);
+    let buffer = acl::read_reparse_data(path).ok()?;
     parse_app_exec_link_target(&buffer)
 }
 

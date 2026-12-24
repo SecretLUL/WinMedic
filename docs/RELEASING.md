@@ -10,9 +10,11 @@ Run `release.yml` via **Actions → Run workflow** or CLI (`bump`: `patch` | `mi
 gh workflow run release.yml --ref main -f bump=patch
 ```
 
-The workflow bumps all version sites, tags, builds (`--locked`), verifies `--version`, publishes the `.exe` + `.sha256` (keeping the PDB as a 90-day artifact), pushes the version bump to `main`, prunes older pre-releases, triggers `winget.yml`, scans on VirusTotal, and triggers `chocolatey.yml` if clean.
+The workflow bumps all version sites, builds (`--locked`) in a read-only `build` job, verifies `--version`, hands the bump commit to the `release` job as a git bundle to verify and tag, publishes the `.exe` + `.sha256` (keeping the PDB as a 90-day artifact), pushes the version bump to `main`, prunes older pre-releases, triggers `winget.yml`, scans on VirusTotal, and triggers `chocolatey.yml` if clean.
 
 - **CI gate:** Requires green CI on the target commit (or on the merged PR if only docs changed since; skipped on `dry_run`).
+- **Pinned Rust toolchain:** `release.yml` pins a fixed stable compiler (`1.100.1` in the `Setup Rust toolchain` step), while `ci.yml` tracks floating `stable` (plus the MSRV gate from `Cargo.toml`). Re-building a tag therefore uses the same compiler and never picks up a toolchain CI has not yet tested. To bump it, update `toolchain:` in `.github/workflows/release.yml` (keep it `>= rust-version` in `Cargo.toml`) after CI is green on the new stable release, and keep this version note in sync.
+- **Post-release check after workflow changes:** Neither tag pushing nor build-provenance attestation runs during `dry_run`. On the first real release after changing the tag push (moved to `release` in #424) or attestation steps (#420), verify that `release` pushed the tag cleanly and that `gh attestation verify .\winmedic-<tag>.exe --repo SecretLUL/WinMedic` succeeds.
 - **Versions:** Never edit versions by hand (`env!("CARGO_PKG_VERSION")` feeds UI, `--version`, reports, and updater). Use `./scripts/next-version.ps1 -Bump minor` to preview and `./scripts/set-version.ps1 <ver> -Check` to verify consistency. Hand-pushed `v*` tags also release if all version sites match.
 - **Expired `RELEASE_TOKEN`:** The release still publishes, but the bump fails and lands on `release/<tag>` (red run). Renew the secret and merge that branch via PR.
 

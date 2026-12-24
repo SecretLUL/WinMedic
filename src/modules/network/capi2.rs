@@ -292,12 +292,14 @@ pub(crate) async fn fix_capi2_cache(
                 .to_string(),
         );
     }
-    let pinned_tmp = crate::utils::known_folders::open_app_tmp_dir().map_err(|e| {
-        format!(
-            "Could not prepare secure temporary directory {}: {e}",
-            crate::utils::known_folders::app_tmp_dir().display()
-        )
-    })?;
+    let app_root = crate::utils::known_folders::app_data_dir();
+    let pinned_tmp =
+        crate::utils::acl::open_app_tmp_dir_at(&app_root, true, true).map_err(|e| {
+            format!(
+                "Could not prepare secure temporary directory {}: {e}",
+                app_root.join("tmp").display()
+            )
+        })?;
     fix_capi2_cache_with_temp_dir(runner, auto_restart_services, pinned_tmp.path()).await
 }
 
@@ -310,14 +312,8 @@ async fn fix_capi2_cache_with_checked_root(
     app_root: &Path,
     require_admin_acl: bool,
 ) -> Result<String, String> {
-    let pinned_tmp = crate::utils::acl::open_app_dir_at(
-        app_root,
-        Some("tmp"),
-        crate::utils::acl::DirAccess::AdminOnly,
-        true,
-        require_admin_acl,
-    )
-    .map_err(|e| format!("Could not prepare secure temporary directory: {e}"))?;
+    let pinned_tmp = crate::utils::acl::open_app_tmp_dir_at(app_root, true, require_admin_acl)
+        .map_err(|e| format!("Could not prepare secure temporary directory: {e}"))?;
     fix_capi2_cache_with_temp_dir(runner, auto_restart_services, pinned_tmp.path()).await
 }
 

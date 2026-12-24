@@ -118,126 +118,74 @@ impl PinnedIsos {
 }
 
 /// Open `folder` without following reparse points and without
-/// `FILE_SHARE_DELETE`, verifying that neither `folder` nor any ancestor is a
+/// `FILE_SHARE_DELETE` through the central [`crate::utils::acl::pin_dir`]
+/// gatekeeper, verifying that neither `folder` nor any ancestor is a
 /// symlink/junction and that its kernel-resolved final path resides on a local
 /// drive volume.
-fn pin_local_downloads_dir(folder: &Path) -> Option<(std::fs::File, PathBuf)> {
-    if !is_local_drive_dir(folder) {
+fn pin_local_downloads_dir(folder: &Path) -> Option<crate::utils::acl::PinnedDir> {
+    if !is_local_drive_dir(folder) || !is_local_volume_root(folder) {
         return None;
     }
-    if !crate::utils::fs_stats::reached_without_link(folder) {
+    let pinned = crate::utils::acl::pin_dir(
+        folder,
+        false,
+        crate::utils::acl::DirAccess::AdminOnly,
+        false,
+    )
+    .ok()?;
+    if !is_local_drive_dir(pinned.path()) || !is_local_volume_root(pinned.path()) {
         return None;
     }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(folder)
-            .ok()?;
-        let meta = handle.metadata().ok()?;
-        if !meta.is_dir()
-            || meta.file_type().is_symlink()
-            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            return None;
-        }
-        let final_dir = crate::utils::acl::final_path_of_file(&handle).ok()?;
-        if !is_local_drive_dir(&final_dir)
-            || !is_local_volume_root(&final_dir)
-            || !crate::utils::acl::same_final_path(folder, &final_dir)
-        {
-            return None;
-        }
-        Some((handle, final_dir))
-    }
-    #[cfg(not(windows))]
-    {
-        let meta = folder.symlink_metadata().ok()?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return None;
-        }
-        let canon = std::fs::canonicalize(folder).ok()?;
-        let canon_str = canon.to_string_lossy();
-        let plain_canon = PathBuf::from(canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str));
-        if !is_local_drive_dir(&plain_canon) {
-            return None;
-        }
-        let handle = std::fs::File::open(&plain_canon).ok()?;
-        Some((handle, plain_canon))
-    }
+    Some(pinned)
 }
 
-/// Open a direct `.iso` child inside the already-pinned `final_dir` without
+/// Open a direct `.iso` child inside the already-pinned `pinned_dir` without
 /// following reparse points and without `FILE_SHARE_DELETE`, resolving and
 /// validating its final local-volume path through the open handle.
 fn pin_local_iso_file(
-    final_dir: &Path,
+    pinned_dir: &crate::utils::acl::PinnedDir,
     entry_name: &std::ffi::OsStr,
 ) -> Option<(std::time::SystemTime, PathBuf, std::fs::File)> {
-    let mut comps = Path::new(entry_name).components();
-    if !matches!(
-        (comps.next(), comps.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    ) {
+    if !crate::utils::acl::is_single_normal_name(entry_name) {
         return None;
     }
 
-    let candidate = final_dir.join(entry_name);
+    let candidate = pinned_dir.path().join(entry_name);
     if !candidate.to_str().is_some_and(is_valid_iso_path) {
         return None;
     }
 
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(windows)]
     {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
-        };
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let handle = pinned_dir.open_file(entry_name, &mut opts, 0, false).ok()?;
+    let meta = handle.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
 
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&candidate)
-            .ok()?;
-        let meta = handle.metadata().ok()?;
-        if !meta.is_file()
-            || meta.file_type().is_symlink()
-            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            return None;
-        }
-        let final_iso = crate::utils::acl::final_path_of_file(&handle).ok()?;
-        if !final_iso.to_str().is_some_and(is_valid_iso_path)
-            || !is_local_volume_root(&final_iso)
-            || !crate::utils::acl::same_final_path(&candidate, &final_iso)
-            || !final_iso
-                .parent()
-                .is_some_and(|parent| crate::utils::acl::same_final_path(final_dir, parent))
-        {
-            return None;
-        }
-        Some((meta.modified().ok()?, final_iso, handle))
-    }
+    #[cfg(windows)]
+    let final_iso = crate::utils::acl::final_path_of_file(&handle).ok()?;
     #[cfg(not(windows))]
-    {
-        let meta = candidate.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return None;
-        }
-        let handle = std::fs::File::open(&candidate).ok()?;
-        Some((meta.modified().ok()?, candidate, handle))
+    let final_iso = candidate;
+
+    if !final_iso.to_str().is_some_and(is_valid_iso_path) || !is_local_volume_root(&final_iso) {
+        return None;
     }
+    #[cfg(windows)]
+    if !final_iso
+        .parent()
+        .is_some_and(|parent| crate::utils::acl::same_final_path(pinned_dir.path(), parent))
+    {
+        return None;
+    }
+
+    Some((meta.modified().ok()?, final_iso, handle))
 }
 
 /// Discover and pin the newest local `.iso` files directly in `folder`.
@@ -247,15 +195,15 @@ fn pin_local_iso_file(
 /// file, and holds non-`FILE_SHARE_DELETE` handles on both `folder` and every
 /// returned `.iso` until [`PinnedIsos`] is dropped.
 pub fn pin_isos_in(folder: &Path) -> PinnedIsos {
-    let Some((dir_handle, final_dir)) = pin_local_downloads_dir(folder) else {
+    let Some(pinned_dir) = pin_local_downloads_dir(folder) else {
         return PinnedIsos::default();
     };
-    let Ok(entries) = std::fs::read_dir(&final_dir) else {
+    let Ok(entries) = std::fs::read_dir(pinned_dir.path()) else {
         return PinnedIsos::default();
     };
     let mut isos: Vec<(std::time::SystemTime, PathBuf, std::fs::File)> = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| pin_local_iso_file(&final_dir, &entry.file_name()))
+        .filter_map(|entry| pin_local_iso_file(&pinned_dir, &entry.file_name()))
         .collect();
     isos.sort_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
     isos.truncate(MAX_ISOS);
@@ -264,7 +212,7 @@ pub fn pin_isos_in(folder: &Path) -> PinnedIsos {
     }
 
     let mut handles = Vec::with_capacity(1 + isos.len());
-    handles.push(dir_handle);
+    handles.push(pinned_dir.into_leaf_handle());
     let mut paths = Vec::with_capacity(isos.len());
     for (_, path, handle) in isos {
         paths.push(path);
@@ -900,6 +848,24 @@ mod tests {
             pin_isos_in(&junction_profile.join("Downloads")).is_empty(),
             "Downloads beneath a junction ancestor must be rejected"
         );
+
+        // 3. A junction named `*.iso` inside a real Downloads folder is skipped.
+        let real_with_junc_iso = dir.create_dir("real_with_junc_iso");
+        let junc_iso = real_with_junc_iso.join("planted.iso");
+        let status =
+            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                .args(["/c", "mklink", "/J"])
+                .arg(&junc_iso)
+                .arg(&real_downloads)
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("mklink /J");
+        assert!(status.status.success());
+        assert!(pin_isos_in(&real_with_junc_iso).is_empty());
+
+        let _ = std::fs::remove_dir(&junc_iso);
+        let _ = std::fs::remove_dir(&junction_profile);
+        let _ = std::fs::remove_dir(&junction_downloads);
     }
 
     #[cfg(windows)]
