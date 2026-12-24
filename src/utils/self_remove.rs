@@ -101,8 +101,8 @@ pub struct Removal {
     /// and the `%APPDATA%\WinMedic` a version before 1.1 left behind.
     pub folders: Vec<PathBuf>,
     /// The folder winmedic.exe is in, when it is one made for it, such as
-    /// `C:\Program Files\WinMedic`, or the package folder Chocolatey made. It goes once it is empty;
-    /// anything else in it keeps it.
+    /// `C:\Program Files\WinMedic`, or the package folder WinGet or Chocolatey
+    /// made. It goes once it is empty; anything else in it keeps it.
     pub program_folders: Vec<PathBuf>,
     pub winget: Option<WingetInstall>,
     pub chocolatey: Option<ChocolateyInstall>,
@@ -243,16 +243,39 @@ impl Removal {
         // WinGet install, the cleanup PowerShell runs elevated: never invoke a
         // user-writable `winget.exe` (including `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`,
         // which a medium-integrity process could swap during `Wait-Process`).
+        let mut winget_package_folder = None;
         let winget = winget_exe.and_then(|winget_exe| {
-            let product_code = winget_product_code(&target)?;
+            let (product_code, package_dir) = winget_package_info(&target)?;
             if !is_trusted_exe(&winget_exe) {
                 return None;
             }
+            winget_package_folder = Some(package_dir);
             Some(WingetInstall {
                 product_code,
                 winget_exe,
             })
         });
+        if let Some(package_dir) = winget_package_folder {
+            // WinGet removes its package folder itself. Should it leave the
+            // folder behind (e.g. because an update leftover sat beside
+            // `winmedic.exe`), remove the emptied subdirectories up to the
+            // package folder after `$files` deletion (innermost first).
+            let package_depth = package_dir.components().count();
+            let mut dir = target.parent();
+            while let Some(current) = dir {
+                if current.components().count() < package_depth {
+                    break;
+                }
+                push_once(&mut program_folders, current.to_path_buf());
+                if current
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&package_dir.to_string_lossy())
+                {
+                    break;
+                }
+                dir = current.parent();
+            }
+        }
 
         Ok(Self {
             pid,
@@ -291,16 +314,29 @@ impl Removal {
     /// directory junction, mount point, or symlink swap cannot hijack elevated
     /// deletion (#9). Errors are silent because nobody is left to read them.
     pub fn cleanup_script(&self) -> String {
-        self.cleanup_script_with_pins(false)
+        self.cleanup_script_with_pins(false, false)
     }
 
-    fn cleanup_script_with_pins(&self, release_pins_from_stdin: bool) -> String {
+    fn cleanup_script_with_pins(
+        &self,
+        release_before_pm: bool,
+        release_before_folders: bool,
+    ) -> String {
         let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'; ");
-        if release_pins_from_stdin {
+        if release_before_pm {
             // Read the comma-separated duplicated directory HANDLE values that
-            // belong to `program_folders` so we keep them pinned across
-            // `Wait-Process` and file deletion, then close only those handles
-            // right before `[System.IO.Directory]::Delete(..., $false)`.
+            // belong to a package-manager-owned folder (`WinGet\Packages\<code>`
+            // or Chocolatey package folder) so we keep them pinned across
+            // `Wait-Process`, then close only those handles right before
+            // invoking `winget` / `choco` uninstall (while keeping their
+            // user-writable parent such as `WinGet\Packages` permanently pinned).
+            script.push_str("$_pmh = [Console]::In.ReadLine(); ");
+        }
+        if release_before_folders {
+            // Read the comma-separated duplicated directory HANDLE values that
+            // belong to standalone `program_folders` so we keep them pinned
+            // across `Wait-Process` and file deletion, then close only those
+            // handles right before `[System.IO.Directory]::Delete(..., $false)`.
             script.push_str("$_rh = [Console]::In.ReadLine(); ");
         }
         let _ = write!(
@@ -336,6 +372,13 @@ impl Removal {
              try { [System.IO.File]::Delete($p) } catch { }; \
              try { $null = [System.IO.File]::GetAttributes($p); return $true } catch { return $false } }; ",
         );
+        if release_before_pm {
+            // `Wait-Process` has finished; close the duplicated non-`FILE_SHARE_DELETE`
+            // handle(s) on the package directory itself (keeping its parent such as
+            // `WinGet\Packages` and `WinGet\Links` permanently pinned) so `winget` /
+            // `choco` can remove the package folder without `ERROR_SHARING_VIOLATION`.
+            let _ = write!(script, "{}; ", ps_dispose_handles("$_pmh"));
+        }
         if let Some(winget) = &self.winget {
             // `--force`: an update WinMedic installed itself changed the
             // file WinGet remembers, and WinGet refuses to remove a
@@ -389,18 +432,13 @@ impl Removal {
              Start-Sleep -Milliseconds 500 }}",
             entries.join(", ")
         );
-        if release_pins_from_stdin {
-            // All files inside the pinned `program_folders` are now deleted;
-            // close the duplicated handles for those folders (while any
-            // non-program-folder ancestor pins remain held until exit) so
+        if release_before_folders {
+            // All files inside the pinned standalone `program_folders` are now
+            // deleted; close the duplicated handles for those folders (while
+            // any non-program-folder ancestor pins remain held until exit) so
             // non-recursive `[System.IO.Directory]::Delete` can remove the
             // emptied folder even when running elevated.
-            script.push_str(
-                "; if ($_rh) { foreach ($h in ($_rh -split ',')) { \
-                 if ($h -match '^\\d+$') { \
-                 try { (New-Object Microsoft.Win32.SafeHandles.SafeFileHandle ([IntPtr][Int64]$h, $true)).Dispose() } catch { } \
-                 } } }",
-            );
+            let _ = write!(script, "; {}", ps_dispose_handles("$_rh"));
         }
         // Not recursive: .NET refuses a folder that still holds something,
         // and whatever that is, it is not WinMedic's to delete.
@@ -414,56 +452,98 @@ impl Removal {
         script
     }
 
+    /// Package root directory that a configured package manager (`winget` or
+    /// `choco`) removes during its own `uninstall` step for `file`, if any.
+    #[cfg(any(windows, test))]
+    fn package_manager_root_dir(&self, file: &Path) -> Option<PathBuf> {
+        if let Some(winget) = &self.winget
+            && let Some((code, package_dir)) = winget_package_info(file)
+            && code.eq_ignore_ascii_case(&winget.product_code)
+        {
+            return Some(package_dir);
+        }
+        if let Some(chocolatey) = &self.chocolatey
+            && let Some(package_dir) = chocolatey.tools.parent()
+            && is_same_or_descendant_dir(file.parent()?, package_dir)
+        {
+            return Some(package_dir.to_path_buf());
+        }
+        None
+    }
+
     /// Directories whose handles are pinned without `FILE_SHARE_DELETE` and
     /// duplicated into the spawned PowerShell cleanup process so an
     /// unprivileged user cannot rename or swap a user-writable parent folder
     /// (Downloads, Desktop, per-user WinGet) into a junction/mount point while
     /// elevated cleanup waits for WinMedic to exit (#9).
     ///
-    /// Returns `(permanent, releasable)`:
-    /// - `permanent`: held in PowerShell until exit (non-`program_folders`
-    ///   parents and user-writable grandparents of `program_folders`).
-    /// - `releasable`: `program_folders` that are user-writable; kept pinned
-    ///   across `Wait-Process` and file deletion, then released via
-    ///   `SafeFileHandle::Dispose()` immediately before removing the emptied
-    ///   folder so deletion works identically both unelevated and elevated.
+    /// Returns a [`CleanupPinPlan`]:
+    /// - `permanent`: held in PowerShell until exit (non-removable parents such
+    ///   as `Downloads`, `WinGet\Links`, and `WinGet\Packages`, plus
+    ///   user-writable grandparents of standalone `program_folders`).
+    /// - `before_package_manager`: user-writable package folders (such as
+    ///   `WinGet\Packages\<code>`) that a trusted package manager (`winget` /
+    ///   `choco`) removes during uninstall; kept pinned across `Wait-Process`,
+    ///   then released immediately before invoking the package manager so it
+    ///   can remove its package directory without `ERROR_SHARING_VIOLATION`.
+    /// - `before_program_folders`: user-writable standalone `program_folders`
+    ///   (such as `<user>\WinMedic`); kept pinned across `Wait-Process` and
+    ///   file deletion, then released via `SafeFileHandle::Dispose()`
+    ///   immediately before removing the emptied folder.
     #[cfg(windows)]
-    fn dirs_to_pin_for_cleanup(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    fn dirs_to_pin_for_cleanup(&self) -> CleanupPinPlan {
+        self.dirs_to_pin_with(|dir| acl::admin_only_problem(dir).is_none())
+    }
+
+    #[cfg(any(windows, test))]
+    fn dirs_to_pin_with(&self, is_admin_only: impl Fn(&Path) -> bool) -> CleanupPinPlan {
         let is_program_folder = |dir: &Path| {
             self.program_folders.iter().any(|pf| {
                 pf.to_string_lossy()
                     .eq_ignore_ascii_case(&dir.to_string_lossy())
             })
         };
-        let mut permanent = Vec::new();
-        let mut releasable = Vec::new();
+        let mut plan = CleanupPinPlan::default();
         for file in &self.files {
             let Some(parent) = file.parent() else {
                 continue;
             };
-            // Admin-only parents (e.g. `C:\Program Files\WinMedic`) cannot be
-            // swapped by non-admins, and leaving them unpinned lets
-            // `[System.IO.Directory]::Delete` remove empty admin folders.
-            if acl::admin_only_problem(parent).is_none() {
+            // Admin-only parents (e.g. `C:\Program Files\WinMedic` or
+            // machine-scope `C:\Program Files\WinGet\Packages\...`) cannot be
+            // swapped by non-admins, and leaving them unpinned lets the package
+            // manager or `[System.IO.Directory]::Delete` remove empty admin
+            // folders.
+            if is_admin_only(parent) {
                 continue;
             }
-            if is_program_folder(parent) {
-                push_once(&mut releasable, parent.to_path_buf());
+            if let Some(package_root) = self.package_manager_root_dir(file) {
+                push_once(&mut plan.before_package_manager, parent.to_path_buf());
+                if !is_admin_only(&package_root) {
+                    push_once(&mut plan.before_package_manager, package_root.clone());
+                }
+                if let Some(packages_parent) = package_root.parent()
+                    && packages_parent.file_name().is_some()
+                    && !is_admin_only(packages_parent)
+                {
+                    push_once(&mut plan.permanent, packages_parent.to_path_buf());
+                }
+            } else if is_program_folder(parent) {
+                push_once(&mut plan.before_program_folders, parent.to_path_buf());
                 if let Some(grandparent) = parent.parent()
                     && grandparent.file_name().is_some()
-                    && acl::admin_only_problem(grandparent).is_some()
+                    && !is_admin_only(grandparent)
                 {
                     if is_program_folder(grandparent) {
-                        push_once(&mut releasable, grandparent.to_path_buf());
+                        push_once(&mut plan.before_program_folders, grandparent.to_path_buf());
                     } else {
-                        push_once(&mut permanent, grandparent.to_path_buf());
+                        push_once(&mut plan.permanent, grandparent.to_path_buf());
                     }
                 }
             } else {
-                push_once(&mut permanent, parent.to_path_buf());
+                push_once(&mut plan.permanent, parent.to_path_buf());
             }
         }
-        (permanent, releasable)
+        plan
     }
 
     /// Start the last step. It outlives this process: nothing waits for it,
@@ -481,25 +561,35 @@ impl Removal {
         use std::process::Stdio;
 
         #[cfg(windows)]
-        let (permanent_handles, releasable_handles): (
+        let (permanent_handles, pre_pm_handles, pre_folder_handles): (
+            Vec<std::fs::File>,
             Vec<std::fs::File>,
             Vec<std::fs::File>,
         ) = {
-            let (permanent_dirs, releasable_dirs) = self.dirs_to_pin_for_cleanup();
-            let permanent = permanent_dirs
+            let plan = self.dirs_to_pin_for_cleanup();
+            let permanent = plan
+                .permanent
                 .into_iter()
                 .map(|dir| pin_dir_no_delete(&dir))
                 .collect::<Result<Vec<_>, _>>()?;
-            let releasable = releasable_dirs
+            let pre_pm = plan
+                .before_package_manager
                 .into_iter()
                 .map(|dir| pin_dir_no_delete(&dir))
                 .collect::<Result<Vec<_>, _>>()?;
-            (permanent, releasable)
+            let pre_folder = plan
+                .before_program_folders
+                .into_iter()
+                .map(|dir| pin_dir_no_delete(&dir))
+                .collect::<Result<Vec<_>, _>>()?;
+            (permanent, pre_pm, pre_folder)
         };
         #[cfg(windows)]
-        let has_releasable = !releasable_handles.is_empty();
+        let (has_pre_pm, has_pre_folder) =
+            (!pre_pm_handles.is_empty(), !pre_folder_handles.is_empty());
         #[cfg(not(windows))]
-        let has_releasable = false;
+        let (has_pre_pm, has_pre_folder) = (false, false);
+        let needs_stdin = has_pre_pm || has_pre_folder;
 
         let powershell = system_program("powershell.exe")?;
         let mut cmd = std::process::Command::new(&powershell);
@@ -509,9 +599,9 @@ impl Removal {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &self.cleanup_script_with_pins(has_releasable),
+            &self.cleanup_script_with_pins(has_pre_pm, has_pre_folder),
         ])
-        .stdin(if has_releasable {
+        .stdin(if needs_stdin {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -535,23 +625,35 @@ impl Removal {
         {
             let transfer =
                 duplicate_handles_into_child(&child, &permanent_handles).and_then(|_| {
-                    let releasable_dups =
-                        duplicate_handles_into_child(&child, &releasable_handles)?;
-                    if has_releasable {
+                    let pre_pm_dups = duplicate_handles_into_child(&child, &pre_pm_handles)?;
+                    let pre_folder_dups =
+                        duplicate_handles_into_child(&child, &pre_folder_handles)?;
+                    if needs_stdin {
                         use std::io::Write as _;
                         let Some(mut stdin) = child.stdin.take() else {
                             return Err("cleanup process stdin was not piped".to_string());
                         };
-                        let line = releasable_dups
-                            .iter()
-                            .map(usize::to_string)
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        writeln!(stdin, "{line}")
-                            .and_then(|()| stdin.flush())
-                            .map_err(|e| {
+                        let format_handles = |dups: &[usize]| {
+                            dups.iter()
+                                .map(usize::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        };
+                        if has_pre_pm {
+                            writeln!(stdin, "{}", format_handles(&pre_pm_dups)).map_err(|e| {
                                 format!("could not send pinned handles to cleanup process: {e}")
                             })?;
+                        }
+                        if has_pre_folder {
+                            writeln!(stdin, "{}", format_handles(&pre_folder_dups)).map_err(
+                                |e| {
+                                    format!("could not send pinned handles to cleanup process: {e}")
+                                },
+                            )?;
+                        }
+                        stdin.flush().map_err(|e| {
+                            format!("could not send pinned handles to cleanup process: {e}")
+                        })?;
                     }
                     Ok(())
                 });
@@ -562,12 +664,54 @@ impl Removal {
             }
         }
 
-        // `permanent_handles` and `releasable_handles` are dropped here; the
-        // child process now owns live kernel references to every pinned
-        // directory (releasing only `program_folders` pins right before
-        // deleting those emptied folders).
+        // `permanent_handles`, `pre_pm_handles`, and `pre_folder_handles` are
+        // dropped here; the child process now owns live kernel references to
+        // every pinned directory (releasing package-folder pins right before
+        // `winget`/`choco` uninstall and standalone `program_folders` pins
+        // right before deleting those emptied folders).
         Ok(())
     }
+}
+
+/// Partition of user-writable directories pinned without `FILE_SHARE_DELETE`
+/// across the post-exit PowerShell cleanup lifecycle.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CleanupPinPlan {
+    permanent: Vec<PathBuf>,
+    before_package_manager: Vec<PathBuf>,
+    before_program_folders: Vec<PathBuf>,
+}
+
+/// Pure-.NET PowerShell snippet that closes every duplicated kernel `HANDLE`
+/// listed in the comma-separated variable `var_name`.
+fn ps_dispose_handles(var_name: &str) -> String {
+    format!(
+        "if ({var_name}) {{ foreach ($h in ({var_name} -split ',')) {{ \
+         if ($h -match '^\\d+$') {{ \
+         try {{ (New-Object Microsoft.Win32.SafeHandles.SafeFileHandle ([IntPtr][Int64]$h, $true)).Dispose() }} catch {{ }} \
+         }} }} }}"
+    )
+}
+
+/// Whether `path` equals `ancestor` or lies beneath it (case-insensitive
+/// component comparison matching Windows path semantics).
+#[cfg(any(windows, test))]
+fn is_same_or_descendant_dir(path: &Path, ancestor: &Path) -> bool {
+    let path_parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let ancestor_parts: Vec<String> = ancestor
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    !ancestor_parts.is_empty()
+        && path_parts.len() >= ancestor_parts.len()
+        && path_parts
+            .iter()
+            .zip(ancestor_parts.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 /// Open `dir` without following reparse points and without `FILE_SHARE_DELETE`,
@@ -722,6 +866,12 @@ pub fn is_own_folder(path: &Path) -> bool {
 /// `Uninstall` and what `winget uninstall --product-code` takes. `None` for
 /// a file anywhere else.
 pub fn winget_product_code(exe: &Path) -> Option<String> {
+    winget_package_info(exe).map(|(code, _)| code)
+}
+
+/// Returns `(product_code, package_dir)` when `exe` lives below
+/// `...\WinGet\Packages\<product_code>\...`.
+fn winget_package_info(exe: &Path) -> Option<(String, PathBuf)> {
     let parts: Vec<String> = exe
         .components()
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -738,7 +888,11 @@ pub fn winget_product_code(exe: &Path) -> Option<String> {
         && code
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
-    plain.then(|| code.clone())
+    if !plain {
+        return None;
+    }
+    let package_dir: PathBuf = exe.components().take(packages + 3).collect();
+    Some((code.clone(), package_dir))
 }
 
 /// `choco.exe` of the Chocolatey that installed `exe`: the one beside the
@@ -1908,5 +2062,404 @@ mod tests {
         } else {
             assert_eq!(prod.winget, None);
         }
+    }
+
+    #[test]
+    fn cleanup_pin_plan_and_script_release_winget_package_dir_before_uninstall() {
+        let abs = |parts: &[&str]| -> PathBuf {
+            #[cfg(windows)]
+            let mut path = PathBuf::from(r"C:\");
+            #[cfg(not(windows))]
+            let mut path = PathBuf::from("/");
+            for part in parts {
+                path.push(part);
+            }
+            path
+        };
+
+        let code = "SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe";
+        let packages = abs(&[
+            "Users",
+            "Alice",
+            "AppData",
+            "Local",
+            "Microsoft",
+            "WinGet",
+            "Packages",
+        ]);
+        let pkg_dir = packages.join(code);
+        let links_dir = abs(&[
+            "Users",
+            "Alice",
+            "AppData",
+            "Local",
+            "Microsoft",
+            "WinGet",
+            "Links",
+        ]);
+        let trusted_winget = abs(&[
+            "Program Files",
+            "WindowsApps",
+            "Microsoft.DesktopAppInstaller_1.24.0_x64__8wekyb3d8bbwe",
+            "winget.exe",
+        ]);
+        let winget_install = Some(WingetInstall {
+            winget_exe: trusted_winget.clone(),
+            product_code: code.to_string(),
+        });
+
+        let machine_pkg = abs(&["Program Files", "WinGet", "Packages", code]);
+        let apps_dir = abs(&["Users", "Alice", "Apps"]);
+        let apps_own = apps_dir.join("WinMedic");
+        let downloads_dir = abs(&["Users", "Alice", "Downloads"]);
+        let choco_lib = abs(&["Users", "Alice", "choco", "lib"]);
+        let choco_pkg = choco_lib.join("winmedic");
+        let choco_tools = choco_pkg.join("tools");
+        let choco_exe = abs(&["ProgramData", "chocolatey", "choco.exe"]);
+
+        struct PinCase {
+            name: &'static str,
+            removal: Removal,
+            admin_only: bool,
+            expected: CleanupPinPlan,
+        }
+
+        for case in [
+            PinCase {
+                name: "per_user_winget_direct",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![
+                        pkg_dir.join("winmedic.exe"),
+                        pkg_dir.join("winmedic.exe.old-v0.15.0"),
+                    ],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![pkg_dir.clone()],
+                    winget: winget_install.clone(),
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![packages.clone()],
+                    before_package_manager: vec![pkg_dir.clone()],
+                    before_program_folders: vec![],
+                },
+            },
+            PinCase {
+                name: "per_user_winget_via_symlink",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![links_dir.join("winmedic.exe"), pkg_dir.join("winmedic.exe")],
+                    link_files: vec![links_dir.join("winmedic.exe")],
+                    folders: vec![],
+                    program_folders: vec![pkg_dir.clone()],
+                    winget: winget_install.clone(),
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![links_dir.clone(), packages.clone()],
+                    before_package_manager: vec![pkg_dir.clone()],
+                    before_program_folders: vec![],
+                },
+            },
+            PinCase {
+                name: "per_user_winget_nested_archive",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![pkg_dir.join("bin").join("winmedic.exe")],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![pkg_dir.join("bin"), pkg_dir.clone()],
+                    winget: winget_install.clone(),
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![packages.clone()],
+                    before_package_manager: vec![pkg_dir.join("bin"), pkg_dir.clone()],
+                    before_program_folders: vec![],
+                },
+            },
+            PinCase {
+                name: "per_user_winget_nested_own_folder",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![pkg_dir.join("WinMedic").join("winmedic.exe")],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![pkg_dir.join("WinMedic"), pkg_dir.clone()],
+                    winget: winget_install.clone(),
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![packages.clone()],
+                    before_package_manager: vec![pkg_dir.join("WinMedic"), pkg_dir.clone()],
+                    before_program_folders: vec![],
+                },
+            },
+            PinCase {
+                name: "machine_scope_winget",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![machine_pkg.join("winmedic.exe")],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![machine_pkg],
+                    winget: winget_install.clone(),
+                    chocolatey: None,
+                },
+                admin_only: true,
+                expected: CleanupPinPlan::default(),
+            },
+            PinCase {
+                name: "per_user_winget_without_trusted_winget",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![links_dir.join("winmedic.exe"), pkg_dir.join("winmedic.exe")],
+                    link_files: vec![links_dir.join("winmedic.exe")],
+                    folders: vec![],
+                    program_folders: vec![],
+                    winget: None,
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![links_dir.clone(), pkg_dir.clone()],
+                    before_package_manager: vec![],
+                    before_program_folders: vec![],
+                },
+            },
+            PinCase {
+                name: "standalone_user_program_folder",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![apps_own.join("winmedic.exe")],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![apps_own.clone()],
+                    winget: None,
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![apps_dir],
+                    before_package_manager: vec![],
+                    before_program_folders: vec![apps_own],
+                },
+            },
+            PinCase {
+                name: "standalone_downloads",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![downloads_dir.join("winmedic.exe")],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![],
+                    winget: None,
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![downloads_dir],
+                    before_package_manager: vec![],
+                    before_program_folders: vec![],
+                },
+            },
+            PinCase {
+                name: "user_writable_chocolatey",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![choco_tools.join("winmedic.exe")],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![choco_tools.clone(), choco_pkg.clone()],
+                    winget: None,
+                    chocolatey: Some(ChocolateyInstall {
+                        choco_exe,
+                        tools: choco_tools.clone(),
+                    }),
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![choco_lib.clone()],
+                    before_package_manager: vec![choco_tools.clone(), choco_pkg.clone()],
+                    before_program_folders: vec![],
+                },
+            },
+        ] {
+            let plan = case.removal.dirs_to_pin_with(|_| case.admin_only);
+            assert_eq!(plan, case.expected, "case={}", case.name);
+        }
+
+        // `Removal::of_with_trust` records the WinGet package folder(s) in
+        // `program_folders` (innermost first) when `winget.exe` is trusted, and
+        // leaves `program_folders` empty when untrusted.
+        let dir = TempDir::new("winget_program_folders");
+        let direct_exe = dir.file(&format!("WinGet/Packages/{code}/winmedic.exe"));
+        let nested_exe = dir.file(&format!("WinGet/Packages/{code}/bin/winmedic.exe"));
+        let fake_winget = dir.file("winget.exe");
+        let expected_pkg_suffix = Path::new("WinGet").join("Packages").join(code);
+        let expected_bin_suffix = expected_pkg_suffix.join("bin");
+
+        let direct_trusted =
+            Removal::of_with_trust(&direct_exe, vec![], 1, Some(fake_winget.clone()), |_| true)
+                .unwrap();
+        assert_eq!(direct_trusted.program_folders.len(), 1);
+        assert!(
+            direct_trusted.program_folders[0].ends_with(&expected_pkg_suffix),
+            "{:?}",
+            direct_trusted.program_folders
+        );
+
+        let nested_trusted =
+            Removal::of_with_trust(&nested_exe, vec![], 1, Some(fake_winget.clone()), |_| true)
+                .unwrap();
+        assert_eq!(nested_trusted.program_folders.len(), 2);
+        assert!(nested_trusted.program_folders[0].ends_with(&expected_bin_suffix));
+        assert!(nested_trusted.program_folders[1].ends_with(&expected_pkg_suffix));
+
+        let direct_untrusted =
+            Removal::of_with_trust(&direct_exe, vec![], 1, Some(fake_winget), |_| false).unwrap();
+        assert!(direct_untrusted.program_folders.is_empty());
+
+        // Script ordering: pre-package-manager handle disposal runs after
+        // `Wait-Process` and BEFORE `winget.exe uninstall`; standalone folder
+        // handle disposal runs AFTER `$files` deletion and BEFORE
+        // `[System.IO.Directory]::Delete`.
+        let removal = Removal {
+            pid: 4242,
+            files: vec![pkg_dir.join("winmedic.exe")],
+            link_files: vec![],
+            folders: vec![],
+            program_folders: vec![pkg_dir.clone()],
+            winget: winget_install,
+            chocolatey: None,
+        };
+
+        let pm_only = removal.cleanup_script_with_pins(true, false);
+        assert!(
+            pm_only.contains("$_pmh = [Console]::In.ReadLine(); "),
+            "{pm_only}"
+        );
+        assert!(!pm_only.contains("$_rh"), "{pm_only}");
+        assert!(!pm_only.contains('"'), "{pm_only}");
+        assert!(!pm_only.contains("Remove-Item"), "{pm_only}");
+        let wait_pos = pm_only.find("Wait-Process -Id 4242").unwrap();
+        let dispose_pm_pos = pm_only.find("if ($_pmh)").unwrap();
+        let winget_pos = pm_only.find("uninstall --product-code").unwrap();
+        let files_pos = pm_only.find("$files = @(").unwrap();
+        assert!(
+            wait_pos < dispose_pm_pos && dispose_pm_pos < winget_pos && winget_pos < files_pos,
+            "{pm_only}"
+        );
+
+        let folder_only = removal.cleanup_script_with_pins(false, true);
+        assert!(!folder_only.contains("$_pmh"), "{folder_only}");
+        let read_rh_only = folder_only
+            .find("$_rh = [Console]::In.ReadLine(); ")
+            .unwrap();
+        let files_only = folder_only.find("$files = @(").unwrap();
+        let dispose_rh_only = folder_only.find("if ($_rh)").unwrap();
+        let delete_dir_only = folder_only.find("[System.IO.Directory]::Delete").unwrap();
+        assert!(
+            read_rh_only < files_only
+                && files_only < dispose_rh_only
+                && dispose_rh_only < delete_dir_only,
+            "{folder_only}"
+        );
+
+        let both = removal.cleanup_script_with_pins(true, true);
+        let read_pm = both.find("$_pmh = [Console]::In.ReadLine(); ").unwrap();
+        let read_rh = both.find("$_rh = [Console]::In.ReadLine(); ").unwrap();
+        let wait_both = both.find("Wait-Process -Id 4242").unwrap();
+        let dispose_pm = both.find("if ($_pmh)").unwrap();
+        let winget_both = both.find("uninstall --product-code").unwrap();
+        let files_both = both.find("$files = @(").unwrap();
+        let dispose_rh = both.find("if ($_rh)").unwrap();
+        let delete_dir = both.find("[System.IO.Directory]::Delete").unwrap();
+        assert!(
+            read_pm < read_rh
+                && read_rh < wait_both
+                && wait_both < dispose_pm
+                && dispose_pm < winget_both
+                && winget_both < files_both
+                && files_both < dispose_rh
+                && dispose_rh < delete_dir,
+            "{both}"
+        );
+        assert!(!both.contains('"'), "{both}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_cleanup_pins_winget_package_dir_during_wait_then_releases_before_uninstall() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("winget_pin_release");
+        let code = "SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe";
+        let exe = dir.file(&format!(r"WinGet\Packages\{code}\winmedic.exe"));
+        let retired = dir.file(&format!(r"WinGet\Packages\{code}\winmedic.exe.old-v0.15.0"));
+        let pkg_dir = exe.parent().unwrap().to_path_buf();
+        let packages_dir = pkg_dir.parent().unwrap().to_path_buf();
+
+        // Harmless system binary stand-in for `winget.exe` (exits immediately
+        // on unknown args, zero window, zero OS side effects).
+        let stand_in_winget = system_program("whoami.exe").expect("whoami.exe");
+
+        let mut waited_for = std::process::Command::new("ping.exe")
+            .args(["-n", "5", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("ping.exe did not start");
+
+        let removal =
+            Removal::of_with_trust(&exe, vec![], waited_for.id(), Some(stand_in_winget), |_| {
+                true
+            })
+            .unwrap();
+        let plan = removal.dirs_to_pin_for_cleanup();
+        assert_eq!(plan.before_package_manager.len(), 1, "{plan:?}");
+        assert_eq!(plan.permanent.len(), 1, "{plan:?}");
+        assert!(plan.before_program_folders.is_empty(), "{plan:?}");
+
+        removal.start_cleanup().unwrap();
+
+        // While WinMedic is still running, both the package folder and its
+        // `WinGet\Packages` parent must be pinned against rename/junction swap.
+        assert!(
+            std::fs::rename(&pkg_dir, dir.path.join("pkg_moved")).is_err(),
+            "WinGet package dir must remain pinned during Wait-Process"
+        );
+        assert!(
+            std::fs::rename(&packages_dir, dir.path.join("packages_moved")).is_err(),
+            "WinGet\\Packages parent must remain pinned during Wait-Process"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while (exe.exists() || retired.exists() || pkg_dir.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = waited_for.kill();
+        let _ = waited_for.wait();
+
+        assert!(!exe.exists(), "winmedic.exe must be deleted after exit");
+        assert!(!retired.exists(), "update leftover must be deleted");
+        assert!(
+            !pkg_dir.exists(),
+            "WinGet package dir pin must be released before uninstall/cleanup so the folder is not orphaned"
+        );
+        assert!(
+            packages_dir.exists(),
+            "WinGet\\Packages parent directory itself must remain intact"
+        );
     }
 }

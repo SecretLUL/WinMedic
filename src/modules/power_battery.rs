@@ -379,120 +379,149 @@ pub fn parse_power_troubleshooter_events(events: &[EventRecord]) -> Vec<WakeReco
         .collect()
 }
 
-/// Return `(max_burst_count, participating_events)` when `items` (paired with
-/// their timestamps) contain at least `min_count` events within a single
-/// sliding window of `window_secs`, or `None` when no rapid burst occurred.
-fn rapid_burst_events<'a, T>(
-    items: &[(&'a T, DateTime<Utc>)],
+/// Return original slice indices of events participating in at least one rapid
+/// burst of `min_count` or more events within `window_secs`, preserving
+/// original slice order, or `None` when no rapid burst occurred.
+fn rapid_burst_indices(
+    items: &[(usize, DateTime<Utc>)],
     window_secs: i64,
     min_count: usize,
-) -> Option<(usize, Vec<&'a T>)> {
-    if items.len() < min_count {
+) -> Option<Vec<usize>> {
+    if min_count == 0 || items.len() < min_count {
         return None;
     }
-    let mut indexed: Vec<(usize, &'a T, DateTime<Utc>)> = items
-        .iter()
-        .enumerate()
-        .map(|(i, &(item, ts))| (i, item, ts))
-        .collect();
-    indexed.sort_by_key(|&(_, _, ts)| ts);
+    let mut ordered = items.to_vec();
+    ordered.sort_by_key(|&(idx, ts)| (ts, idx));
 
     let window = TimeDelta::seconds(window_secs);
-    let mut in_burst = vec![false; indexed.len()];
-    let mut best = 0usize;
+    let mut in_burst = vec![false; ordered.len()];
+    let mut has_burst = false;
     let mut left = 0usize;
-    for right in 0..indexed.len() {
-        while indexed[right].2 - indexed[left].2 > window {
+    for right in 0..ordered.len() {
+        while ordered[right].1 - ordered[left].1 > window {
             left += 1;
         }
-        let count = right - left + 1;
-        if count >= min_count {
-            if count > best {
-                best = count;
-            }
-            for flag in &mut in_burst[left..=right] {
-                *flag = true;
-            }
+        if right - left + 1 >= min_count {
+            has_burst = true;
+            in_burst[left..=right].fill(true);
         }
     }
-    if best < min_count {
+    if !has_burst {
         return None;
     }
-    let mut selected: Vec<(usize, &'a T)> = indexed
+    let mut selected: Vec<usize> = ordered
         .into_iter()
         .zip(in_burst)
-        .filter_map(|((orig_idx, item, _), keep)| keep.then_some((orig_idx, item)))
+        .filter_map(|((orig_idx, _), keep)| keep.then_some(orig_idx))
         .collect();
-    selected.sort_by_key(|&(orig_idx, _)| orig_idx);
-    Some((best, selected.into_iter().map(|(_, item)| item).collect()))
+    selected.sort_unstable();
+    Some(selected)
 }
 
-/// Build an advice-only finding for recurring aborted Modern Standby sessions
-/// or wake loops, or `None` when sleep/wake history looks normal.
-pub fn modern_standby_wake_loop_finding(
-    module_id: &str,
-    sessions: &[ModernStandbySession],
-    wakes: &[WakeRecord],
-) -> Option<Issue> {
+/// Combine qualifying non-user events (when they meet `min_count`) with any
+/// rapid-burst events, deduplicating overlapping events while preserving
+/// original slice order.
+fn merge_qualifying_indices(
+    non_user_indices: &[usize],
+    burst_indices: Option<&[usize]>,
+    min_count: usize,
+) -> Vec<usize> {
+    let mut indices = Vec::new();
+    if non_user_indices.len() >= min_count {
+        indices.extend_from_slice(non_user_indices);
+    }
+    if let Some(burst) = burst_indices {
+        indices.extend_from_slice(burst);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakeLoopSummary<'a> {
+    standby_sessions: Vec<&'a ModernStandbySession>,
+    wake_records: Vec<&'a WakeRecord>,
+    exit_reason_counts: BTreeMap<String, usize>,
+    wake_source_counts: BTreeMap<String, usize>,
+    primary_cause: String,
+    incident_count: usize,
+    network_wake: bool,
+}
+
+fn summarize_wake_loops<'a>(
+    sessions: &'a [ModernStandbySession],
+    wakes: &'a [WakeRecord],
+) -> Option<WakeLoopSummary<'a>> {
     // 1. Aborted / short Modern Standby sessions with non-user exit reasons.
-    let aborted_standby: Vec<&ModernStandbySession> = sessions
+    let aborted_standby_indices: Vec<usize> = sessions
         .iter()
-        .filter(|s| {
-            s.duration_secs <= SHORT_SLEEP_MAX_SECS
+        .enumerate()
+        .filter_map(|(idx, s)| {
+            (s.duration_secs <= SHORT_SLEEP_MAX_SECS
                 && s.exit_reason
-                    .is_none_or(|r| !is_user_standby_exit_reason(r))
+                    .is_none_or(|r| !is_user_standby_exit_reason(r)))
+            .then_some(idx)
         })
         .collect();
 
     // 2. Rapid Modern Standby wake-loop bursts (<= 60s sleep, even if HID/lid).
-    let rapid_standby: Vec<(&ModernStandbySession, DateTime<Utc>)> = sessions
+    let rapid_standby: Vec<(usize, DateTime<Utc>)> = sessions
         .iter()
-        .filter(|s| s.duration_secs <= RAPID_BURST_SLEEP_MAX_SECS)
-        .map(|s| (s, s.exited_at))
+        .enumerate()
+        .filter_map(|(idx, s)| {
+            (s.duration_secs <= RAPID_BURST_SLEEP_MAX_SECS).then_some((idx, s.exited_at))
+        })
         .collect();
-    let standby_burst = rapid_burst_events(
+    let standby_burst = rapid_burst_indices(
         &rapid_standby,
         RAPID_BURST_WINDOW_SECS,
         MIN_WAKE_LOOP_EVENTS,
     );
 
     // 3. Unexpected short sleeps from Power-Troubleshooter Event 1.
-    let short_wakes: Vec<&WakeRecord> = wakes
+    let short_wake_indices: Vec<usize> = wakes
         .iter()
-        .filter(|w| {
-            w.duration_secs
+        .enumerate()
+        .filter_map(|(idx, w)| {
+            (w.duration_secs
                 .is_some_and(|secs| secs <= SHORT_SLEEP_MAX_SECS)
-                && !w.is_user_button()
+                && !w.is_user_button())
+            .then_some(idx)
         })
         .collect();
 
-    let rapid_wakes: Vec<(&WakeRecord, DateTime<Utc>)> = wakes
+    let rapid_wakes: Vec<(usize, DateTime<Utc>)> = wakes
         .iter()
-        .filter(|w| {
+        .enumerate()
+        .filter_map(|(idx, w)| {
             w.duration_secs
-                .is_some_and(|secs| secs <= RAPID_BURST_SLEEP_MAX_SECS)
+                .filter(|&secs| secs <= RAPID_BURST_SLEEP_MAX_SECS)
+                .and(w.wake_time)
+                .map(|t| (idx, t))
         })
-        .filter_map(|w| w.wake_time.map(|t| (w, t)))
         .collect();
     let wake_burst =
-        rapid_burst_events(&rapid_wakes, RAPID_BURST_WINDOW_SECS, MIN_WAKE_LOOP_EVENTS);
+        rapid_burst_indices(&rapid_wakes, RAPID_BURST_WINDOW_SECS, MIN_WAKE_LOOP_EVENTS);
 
-    let has_standby_loop = aborted_standby.len() >= MIN_WAKE_LOOP_EVENTS || standby_burst.is_some();
-    let has_wake_loop = short_wakes.len() >= MIN_WAKE_LOOP_EVENTS || wake_burst.is_some();
-    if !has_standby_loop && !has_wake_loop {
+    let standby_indices = merge_qualifying_indices(
+        &aborted_standby_indices,
+        standby_burst.as_deref(),
+        MIN_WAKE_LOOP_EVENTS,
+    );
+    let wake_indices = merge_qualifying_indices(
+        &short_wake_indices,
+        wake_burst.as_deref(),
+        MIN_WAKE_LOOP_EVENTS,
+    );
+    if standby_indices.is_empty() && wake_indices.is_empty() {
         return None;
     }
 
+    let standby_sessions: Vec<&ModernStandbySession> =
+        standby_indices.into_iter().map(|i| &sessions[i]).collect();
     let mut exit_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let standby_to_summarize: Vec<&ModernStandbySession> =
-        if aborted_standby.len() >= MIN_WAKE_LOOP_EVENTS {
-            aborted_standby.clone()
-        } else if let Some((_, ref burst)) = standby_burst {
-            burst.clone()
-        } else {
-            Vec::new()
-        };
-    for s in &standby_to_summarize {
+    for s in &standby_sessions {
         let label = s
             .exit_reason
             .map(modern_standby_exit_reason_label)
@@ -500,15 +529,9 @@ pub fn modern_standby_wake_loop_finding(
         *exit_reason_counts.entry(label).or_insert(0) += 1;
     }
 
+    let wake_records: Vec<&WakeRecord> = wake_indices.into_iter().map(|i| &wakes[i]).collect();
     let mut wake_source_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let wakes_to_summarize: Vec<&WakeRecord> = if short_wakes.len() >= MIN_WAKE_LOOP_EVENTS {
-        short_wakes.clone()
-    } else if let Some((_, ref burst)) = wake_burst {
-        burst.clone()
-    } else {
-        Vec::new()
-    };
-    for w in &wakes_to_summarize {
+    for w in &wake_records {
         *wake_source_counts.entry(w.source_label()).or_insert(0) += 1;
     }
 
@@ -528,22 +551,53 @@ pub fn modern_standby_wake_loop_finding(
         (None, None) => "repeated short sleep exits".to_string(),
     };
 
-    let incident_count = standby_to_summarize
-        .len()
-        .max(wakes_to_summarize.len())
-        .max(standby_burst.as_ref().map_or(0, |(c, _)| *c))
-        .max(wake_burst.as_ref().map_or(0, |(c, _)| *c));
+    let incident_count = standby_sessions.len().max(wake_records.len());
+
+    let network_wake = top_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("Remote Connection"))
+        || top_wake_source.as_deref().is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("network")
+                || lower.contains("ethernet")
+                || lower.contains("wi-fi")
+                || lower.contains("wifi")
+                || lower.contains("wireless")
+                || lower.contains("gbe")
+        });
+
+    Some(WakeLoopSummary {
+        standby_sessions,
+        wake_records,
+        exit_reason_counts,
+        wake_source_counts,
+        primary_cause,
+        incident_count,
+        network_wake,
+    })
+}
+
+/// Build an advice-only finding for recurring aborted Modern Standby sessions
+/// or wake loops, or `None` when sleep/wake history looks normal.
+pub fn modern_standby_wake_loop_finding(
+    module_id: &str,
+    sessions: &[ModernStandbySession],
+    wakes: &[WakeRecord],
+) -> Option<Issue> {
+    let summary = summarize_wake_loops(sessions, wakes)?;
+    let primary_cause = &summary.primary_cause;
+    let incident_count = summary.incident_count;
 
     let mut details = Vec::new();
-    if !standby_to_summarize.is_empty() {
+    if !summary.standby_sessions.is_empty() {
         details.push(format!(
             "Aborted/short Modern Standby sessions (Kernel-Power 506/507, last {POWER_LOOKBACK_DAYS} days): {}",
-            standby_to_summarize.len()
+            summary.standby_sessions.len()
         ));
-        for (reason, count) in &exit_reason_counts {
+        for (reason, count) in &summary.exit_reason_counts {
             details.push(format!("  Exit reason: {reason} x{count}"));
         }
-        for s in standby_to_summarize.iter().rev().take(5) {
+        for s in summary.standby_sessions.iter().rev().take(5) {
             let when = s.exited_at.with_timezone(&Local).format("%Y-%m-%d %H:%M");
             let reason = s
                 .exit_reason
@@ -555,12 +609,12 @@ pub fn modern_standby_wake_loop_finding(
             ));
         }
     }
-    if !wakes_to_summarize.is_empty() {
+    if !summary.wake_records.is_empty() {
         details.push(format!(
             "Short sleep/wake resumes (Power-Troubleshooter Event 1, last {POWER_LOOKBACK_DAYS} days): {}",
-            wakes_to_summarize.len()
+            summary.wake_records.len()
         ));
-        for (src, count) in &wake_source_counts {
+        for (src, count) in &summary.wake_source_counts {
             details.push(format!("  Wake source: {src} x{count}"));
         }
     }
@@ -576,19 +630,7 @@ pub fn modern_standby_wake_loop_finding(
             "{BY_HAND}Check scheduled wake timers with 'powercfg /waketimers' and review Windows Power Options -> Sleep -> Allow wake timers"
         ),
     ];
-    let network_wake = top_reason
-        .as_deref()
-        .is_some_and(|r| r.contains("Remote Connection"))
-        || top_wake_source.as_deref().is_some_and(|s| {
-            let lower = s.to_ascii_lowercase();
-            lower.contains("network")
-                || lower.contains("ethernet")
-                || lower.contains("wi-fi")
-                || lower.contains("wifi")
-                || lower.contains("wireless")
-                || lower.contains("gbe")
-        });
-    if network_wake {
+    if summary.network_wake {
         steps.push(format!(
             "{BY_HAND}Disable Wake-on-LAN / Wake on Pattern Match in your Wi-Fi or Ethernet adapter's Advanced properties in Device Manager"
         ));

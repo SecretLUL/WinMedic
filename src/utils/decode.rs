@@ -206,10 +206,12 @@ fn shown(text: &str) -> &str {
 }
 
 /// Streaming UTF-16LE classification: delays committing to `Some(false)`
-/// until enough evidence arrives (a byte-oriented line break, UTF-8 BOM, a
-/// NUL code unit, or 256 buffered bytes) so small initial chunks of non-Latin
-/// UTF-16LE text (Cyrillic, Greek, CJK) without ASCII bytes do not lock in as
-/// byte-encoded.
+/// until enough evidence arrives (UTF-8 BOM, a NUL code unit, an unambiguous
+/// byte-encoded line break, or 256 buffered bytes) so small initial chunks of
+/// non-Latin UTF-16LE text (Cyrillic, Greek, CJK, Czech, Gurmukhi, Malayalam)
+/// without ASCII bytes do not lock in as byte-encoded — even when individual
+/// UTF-16LE code units contain `0x0A` or `0x0D` (e.g. CJK `'上'`/`'不'`,
+/// Czech `'č'`, Gurmukhi `U+0Axx`, Malayalam `U+0Dxx`).
 fn detect_utf16le_streaming(bytes: &[u8]) -> Option<bool> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return Some(true);
@@ -220,8 +222,9 @@ fn detect_utf16le_streaming(bytes: &[u8]) -> Option<bool> {
     if bytes.len() < 2 {
         return None;
     }
+    let units = bytes.as_chunks::<2>().0;
     let mut ascii_range = false;
-    for unit in bytes.as_chunks::<2>().0.iter().take(128) {
+    for unit in units.iter().take(128) {
         if *unit == [0, 0] {
             return Some(false);
         }
@@ -232,16 +235,93 @@ fn detect_utf16le_streaming(bytes: &[u8]) -> Option<bool> {
     if ascii_range {
         return Some(true);
     }
-    // A `\n` or `\r` at an odd offset or followed by a non-zero byte cannot
-    // be UTF-16LE (where they are always `[0x0A, 0x00]` / `[0x0D, 0x00]`).
-    let has_byte_break = bytes.iter().enumerate().any(|(i, &b)| {
-        matches!(b, b'\n' | b'\r')
-            && (i % 2 == 1 || bytes.get(i + 1).is_some_and(|&next| next != 0))
-    });
-    if has_byte_break || bytes.len() >= 256 {
+    if bytes.len() >= 256 || looks_like_byte_stream_break(bytes, units) {
         return Some(false);
     }
     None
+}
+
+/// Whether a short (< 256-byte) buffer without any `[xx, 0x00]` UTF-16LE unit
+/// shows an unambiguous byte-encoded line break (`\r\n`, `\n`, or a `\r`
+/// progress redraw) rather than `0x0A`/`0x0D` bytes inside non-Latin UTF-16LE
+/// code units.
+fn looks_like_byte_stream_break(bytes: &[u8], units: &[[u8; 2]]) -> bool {
+    // Genuine byte-encoded console output does not contain NUL or C0/DEL
+    // control bytes outside `\t`, `\n`, `\r`, whereas non-Latin UTF-16LE
+    // frequently does (e.g. Czech `'č'` = `[0x0D, 0x01]`, Cyrillic `0x04`,
+    // CJK `'一'` = `[0x00, 0x4E]`, Gurmukhi/Malayalam `U+0A01..U+0A1F` /
+    // `U+0D01..U+0D1F`).
+    if bytes
+        .iter()
+        .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F)
+    {
+        return false;
+    }
+
+    // Pure Gurmukhi/Gujarati (`U+0Axx`, high byte `0x0A`) or Malayalam/Sinhala
+    // (`U+0Dxx`, high byte `0x0D`) puts `0x0A`/`0x0D` in every odd byte.
+    // (`U+0A0D` is unassigned in Unicode, so `[0x0D, 0x0A]` is CRLF, not U+0A0D.)
+    let all_hi_lf = !units.is_empty() && units.iter().all(|u| u[1] == b'\n' && u[0] != b'\r');
+    let all_hi_cr = !units.is_empty() && units.iter().all(|u| u[1] == b'\r');
+    if all_hi_lf || all_hi_cr {
+        return false;
+    }
+
+    // 1. `\r\n` (CRLF): `[0x0D, 0x0A]` at an even offset is unassigned `U+0A0D`,
+    //    and pure Malayalam (`all_hi_cr`) was excluded above.
+    if bytes.windows(2).any(|w| w == b"\r\n") {
+        return true;
+    }
+
+    // 2. LF-only line (`\n` without `\r\n`): require at least 2 bytes without
+    //    bare `\r` before `\n`. An odd-offset `\n` cannot be CJK `[0x0A, hi]`
+    //    and pure Gurmukhi (`all_hi_lf`) was excluded above; an even-offset
+    //    `\n` must look like genuine byte text (UTF-8 or predominantly ASCII
+    //    OEM/ANSI) and either terminate the buffer or close a long (>= 12 byte)
+    //    line so embedded CJK `[0x0A, 0x4E]` (`'上'`) does not lock byte mode.
+    let mut start = 0;
+    while let Some(rel) = bytes[start..].iter().position(|&b| b == b'\n') {
+        let lf = start + rel;
+        let line = &bytes[start..lf];
+        if line.len() >= 2 && !line.contains(&b'\r') {
+            if lf % 2 == 1 {
+                return true;
+            }
+            if looks_like_byte_line(line) && (lf + 1 == bytes.len() || line.len() >= 12) {
+                return true;
+            }
+        }
+        start = lf + 1;
+    }
+
+    // 3. Bare `\r` (without `\n`): `LineDecoder::push` never emits lines on
+    //    `\r`; only `progress()` uses it, and only when a percentage precedes
+    //    `\r`. Requiring a percentage before `\r` avoids locking on CJK `'不'`
+    //    (`[0x0D, 0x4E]`, e.g. `"不能"`, `"找不到"`) or Malayalam (`U+0Dxx`).
+    if let Some(last_cr) = bytes.iter().rposition(|&b| b == b'\r')
+        && last_cr >= 2
+        && percent(&String::from_utf8_lossy(&bytes[..last_cr])).is_some()
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Whether a single LF-delimited slice looks like genuine byte-encoded text
+/// (UTF-8 or single-byte OEM/ANSI) rather than raw UTF-16LE code units.
+fn looks_like_byte_line(line: &[u8]) -> bool {
+    if std::str::from_utf8(line).is_ok() {
+        return true;
+    }
+    // Single-byte OEM/ANSI lines (CP850/CP437/CP1252) are predominantly
+    // printable ASCII with occasional high bytes (umlauts, etc.), unlike raw
+    // CJK UTF-16LE which mixes high bytes densely.
+    let ascii_printable = line
+        .iter()
+        .filter(|&&b| (0x20..=0x7E).contains(&b) || b == b'\t')
+        .count();
+    line.len() >= 4 && ascii_printable * 4 >= line.len() * 3
 }
 
 /// Whether `bytes` are UTF-16LE text: a byte order mark, or, among the first
@@ -645,5 +725,171 @@ mod tests {
             decoder.progress().as_deref(),
             Some("Überprüfung 85% fertig")
         );
+    }
+
+    #[test]
+    fn non_latin_utf16le_with_lf_or_cr_bytes_streams_and_reports_progress() {
+        let line_cases = [
+            // CJK `'不'` (U+4E0D -> [0x0D, 0x4E]) and `'上'` (U+4E0A -> [0x0A, 0x4E])
+            ("cjk_bu_neng", "\u{4E0D}\u{80FD}\u{9A8C}\u{8BC1} 50%"),
+            (
+                "cjk_zhao_bu_dao",
+                "\u{627E}\u{4E0D}\u{5230}\u{8BF7}\u{6C42} 50%",
+            ),
+            ("cjk_bu_shang", "\u{4E0D}\u{4E0A} 50%"),
+            ("cjk_shang_chuan", "\u{4E0A}\u{4F20}\u{5B8C}\u{6210} 50%"),
+            ("cjk_shang_hai", "\u{4E0A}\u{6D77} 50%"),
+            ("cjk_wu_fa_shang", "\u{65E0}\u{6CD5}\u{4E0A}\u{4F20} 50%"),
+            // Czech `'č'` (U+010D -> [0x0D, 0x01])
+            ("czech_cekani", "\u{010D}ek\u{00E1}n\u{00ED} 50%"),
+            ("czech_crs", "\u{010D}\u{0159}\u{0161} 50%"),
+            // Gurmukhi (U+0Axx -> odd byte 0x0A)
+            (
+                "gurmukhi_system",
+                "\u{0A38}\u{0A3F}\u{0A38}\u{0A1F}\u{0A2E} 50%",
+            ),
+            (
+                "gurmukhi_punjabi",
+                "\u{0A2A}\u{0A70}\u{0A1C}\u{0A3E}\u{0A2C}\u{0A40} 50%",
+            ),
+            // Malayalam (U+0Dxx -> odd byte 0x0D, including U+0D0A creating 0x0D 0x0A across units)
+            (
+                "malayalam_system",
+                "\u{0D38}\u{0D3F}\u{0D38}\u{0D4D}\u{0D31}\u{0D4D}\u{0D31}\u{0D02} 50%",
+            ),
+            (
+                "malayalam_kerala",
+                "\u{0D15}\u{0D47}\u{0D30}\u{0D33}\u{0D02} 50%",
+            ),
+            ("malayalam_sa_uu", "\u{0D38}\u{0D0A} 50%"),
+        ];
+
+        for (case, expected_line) in line_cases {
+            let payload = utf16(&format!("{expected_line}\r\n"));
+            for chunk_size in [2, 4] {
+                let mut decoder = LineDecoder::new();
+                let mut lines = Vec::new();
+                for chunk in payload.chunks(chunk_size) {
+                    lines.extend(decoder.push(chunk));
+                }
+                lines.extend(decoder.finish());
+                assert_eq!(
+                    lines,
+                    vec![expected_line],
+                    "case={case} chunk_size={chunk_size}"
+                );
+            }
+        }
+
+        let progress_cases = [
+            (
+                "cjk_bu_progress",
+                "\u{4E0D}\u{80FD} 50%",
+                "\u{4E0D}\u{80FD} 60%",
+            ),
+            (
+                "cjk_shang_progress",
+                "\u{4E0A}\u{4F20} 50%",
+                "\u{4E0A}\u{4F20} 60%",
+            ),
+            ("czech_progress", "\u{010D}ek 50%", "\u{010D}ek 60%"),
+            (
+                "gurmukhi_progress",
+                "\u{0A38}\u{0A3F}\u{0A38}\u{0A1F}\u{0A2E} 50%",
+                "\u{0A38}\u{0A3F}\u{0A38}\u{0A1F}\u{0A2E} 60%",
+            ),
+            (
+                "malayalam_progress",
+                "\u{0D38}\u{0D3F}\u{0D38}\u{0D4D}\u{0D31}\u{0D4D}\u{0D31}\u{0D02} 50%",
+                "\u{0D38}\u{0D3F}\u{0D38}\u{0D4D}\u{0D31}\u{0D4D}\u{0D31}\u{0D02} 60%",
+            ),
+        ];
+
+        for (case, first, second) in progress_cases {
+            let payload = utf16(&format!("{first}\r{second}\r"));
+            let mut decoder = LineDecoder::new();
+            for chunk in payload.chunks(4) {
+                decoder.push(chunk);
+            }
+            assert_eq!(
+                decoder.progress().as_deref(),
+                Some(second),
+                "progress case={case}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_encoded_lines_detect_promptly_across_ascii_oem_ansi_and_utf8() {
+        let exact_line_cases: &[(&str, &[u8], &[&str])] = &[
+            ("ascii_crlf_partial", b"first\r\nsec", &["first"]),
+            ("ascii_crlf_ok", b"ok\r\n", &["ok"]),
+            ("ascii_lf_hello", b"hello world\n", &["hello world"]),
+            ("ascii_lf_ok", b"ok\n", &["ok"]),
+            ("ascii_lf_multi", b"first\nsecond\n", &["first", "second"]),
+            ("ascii_lf_odd_partial", b"first\nsec", &["first"]),
+            (
+                "utf8_crlf",
+                "Gr\u{00FC}\u{00DF}e \u{00C4}\r\n".as_bytes(),
+                &["Gr\u{00FC}\u{00DF}e \u{00C4}"],
+            ),
+            (
+                "utf8_lf",
+                "Gr\u{00FC}\u{00DF}e \u{00C4}\n".as_bytes(),
+                &["Gr\u{00FC}\u{00DF}e \u{00C4}"],
+            ),
+            (
+                "utf8_cjk_lf",
+                "\u{4E0D}\u{80FD} 50%\n".as_bytes(),
+                &["\u{4E0D}\u{80FD} 50%"],
+            ),
+        ];
+
+        for (case, input, expected) in exact_line_cases {
+            assert_eq!(detect_utf16le_streaming(input), Some(false), "case={case}");
+            let mut decoder = LineDecoder::new();
+            let lines = decoder.push(input);
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(lines, expected_vec, "case={case}");
+        }
+
+        // Single-byte OEM (CP850) and ANSI (CP1252) lines must commit immediately
+        // on a single push without mistaking high bytes for UTF-16LE.
+        let codepage_cases: &[(&str, CodePage, &[u8])] = &[
+            ("oem_cp850_crlf", CodePage::Oem, b"Ausf\x81hren\r\n"),
+            ("oem_cp850_lf", CodePage::Oem, b"Ausf\x81hren\n"),
+            ("oem_cp850_short_lf", CodePage::Oem, b"Gr\x81\xe1e\n"),
+            ("ansi_cp1252_crlf", CodePage::Ansi, b"Ger\xe4t bereit\r\n"),
+            ("ansi_cp1252_lf", CodePage::Ansi, b"Ger\xe4t bereit\n"),
+            ("ansi_cp1252_short_lf", CodePage::Ansi, b"f\xfcr\n"),
+        ];
+
+        for (case, page, input) in codepage_cases {
+            assert_eq!(detect_utf16le_streaming(input), Some(false), "case={case}");
+            let mut decoder = LineDecoder::with_code_page(*page);
+            let lines = decoder.push(input);
+            assert_eq!(lines.len(), 1, "case={case}");
+        }
+
+        // CR-only progress redraws without a prior `\r\n` still surface progress immediately.
+        let cr_progress_cases: &[(&str, &[u8], &str)] = &[
+            ("ascii_cr_bar", b"[=   10.0%   ]\r", "[=   10.0%   ]"),
+            (
+                "utf8_cr_progress",
+                "\u{00DC}berpr\u{00FC}fung 50%\r".as_bytes(),
+                "\u{00DC}berpr\u{00FC}fung 50%",
+            ),
+        ];
+
+        for (case, input, expected) in cr_progress_cases {
+            assert_eq!(detect_utf16le_streaming(input), Some(false), "case={case}");
+            let mut decoder = LineDecoder::new();
+            assert!(decoder.push(input).is_empty(), "case={case}");
+            assert_eq!(
+                decoder.progress().as_deref(),
+                Some(*expected),
+                "case={case}"
+            );
+        }
     }
 }
