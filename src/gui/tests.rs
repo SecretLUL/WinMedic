@@ -1812,3 +1812,65 @@ fn read_only_bridge_projection_uses_throttled_appearance_without_os_poll_bypass(
     assert_eq!(window.get_home().checks, checks_rc);
     assert_eq!(window.get_settings().settings, settings_rc);
 }
+
+#[test]
+fn crash_report_send_keeps_modal_open_on_clipboard_failure_and_closes_on_success() {
+    use crate::app::crash_offer::CrashOffer;
+    use crate::app::host::RecordingHost;
+    use crate::utils::crash_report::Crash;
+
+    let host = RecordingHost::shared();
+    host.set_clipboard_result(Err("clipboard busy".to_string()));
+
+    let mut app = App::with_host(host.clone());
+    app.overlays.crash_offer = Some(CrashOffer {
+        crash: Crash {
+            when: chrono::Utc::now(),
+            summary: "panic in worker".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            windows: Some("Windows 11".to_string()),
+            mode: Some("window".to_string()),
+            log: "frame 0x1000 winmedic.exe\n".repeat(120),
+        },
+        earlier: 0,
+    });
+    app.open_crash_report();
+    let expected_paste = app
+        .crash_report()
+        .expect("crash report open")
+        .draft()
+        .to_paste
+        .expect("overflow log uses clipboard");
+
+    let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_CRASH_REPORT
+    );
+    assert!(h.window.get_banners().show_crash);
+
+    // Clipboard failure keeps the modal and crash offer open and surfaces a non-default status.
+    h.window.invoke_crash_send();
+    assert_eq!(
+        h.window.get_modals().active_modal,
+        modals::MODAL_CRASH_REPORT
+    );
+    assert!(h.app().crash_report().is_some());
+    assert!(h.app().overlays.crash_offer.is_some());
+    assert!(h.window.get_banners().show_crash);
+    assert!(!h.window.get_status_message().is_empty());
+    assert_ne!(h.window.get_status_message().as_str(), "Ready");
+    assert_eq!(host.copied_texts(), vec![expected_paste.clone()]);
+
+    // Once clipboard succeeds, sending copies the overflow log and closes modal + offer.
+    host.set_clipboard_result(Ok(()));
+    h.window.invoke_crash_send();
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+    assert!(h.app().crash_report().is_none());
+    assert!(h.app().overlays.crash_offer.is_none());
+    assert!(!h.window.get_banners().show_crash);
+    assert_eq!(
+        host.copied_texts(),
+        vec![expected_paste.clone(), expected_paste]
+    );
+}

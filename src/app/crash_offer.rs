@@ -20,6 +20,21 @@ pub struct CrashOffer {
     pub earlier: usize,
 }
 
+/// Structured outcome of [`App::send_crash_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrashSendOutcome {
+    /// No crash report modal was open.
+    NoReport,
+    /// The bug report form opened in the browser with the full crash log in the URL.
+    Opened,
+    /// The overflow crash log was copied to the clipboard and the bug report form opened.
+    OpenedWithClipboard,
+    /// Copying the overflow crash log to the clipboard failed; modal and offer stay open.
+    ClipboardFailed(String),
+    /// Opening the bug report form in the browser failed; modal and offer stay open.
+    BrowserFailed(String),
+}
+
 /// How far back the first start of a version with these offers looks: the
 /// crashes of the version it replaced are worth offering once too.
 const FIRST_LOOK_BACK_DAYS: i64 = 7;
@@ -102,10 +117,26 @@ impl App {
         self.modals.crash_report = None;
     }
 
-    /// Open the filled-in form in the browser. Returns what has to go on the
-    /// clipboard, because the URL could not carry it.
-    pub fn send_crash_report(&mut self) -> Option<String> {
-        let draft = self.modals.crash_report.as_ref()?.draft();
+    /// Open the filled-in form in the browser, copying any overflow crash log
+    /// to the clipboard via [`crate::app::DesktopHost::copy_to_clipboard`]
+    /// first.
+    ///
+    /// Both `modals.crash_report` and `overlays.crash_offer` stay open on
+    /// clipboard or browser failure so the user can retry *Copy* or *Save to
+    /// file*.
+    pub fn send_crash_report(&mut self) -> CrashSendOutcome {
+        let Some(report) = self.modals.crash_report.as_ref() else {
+            return CrashSendOutcome::NoReport;
+        };
+        let draft = report.draft();
+        if let Some(text) = draft.to_paste.as_deref()
+            && let Err(e) = self.host.copy_to_clipboard(text)
+        {
+            self.status_message = Some(format!(
+                "Could not copy the crash log to the clipboard: {e}. Use Copy or Save to file."
+            ));
+            return CrashSendOutcome::ClipboardFailed(e);
+        }
         match self.host.open_issue_form(&draft.url) {
             Ok(()) => {
                 self.status_message = Some(if draft.to_paste.is_some() {
@@ -115,11 +146,15 @@ impl App {
                 });
                 self.modals.crash_report = None;
                 self.overlays.crash_offer = None;
-                draft.to_paste
+                if draft.to_paste.is_some() {
+                    CrashSendOutcome::OpenedWithClipboard
+                } else {
+                    CrashSendOutcome::Opened
+                }
             }
             Err(e) => {
-                self.status_message = Some(e);
-                None
+                self.status_message = Some(e.clone());
+                CrashSendOutcome::BrowserFailed(e)
             }
         }
     }
@@ -196,7 +231,7 @@ mod tests {
 
         // Report is sent only after preview was opened; inert send clears modals.
         let mut send_app = App::new();
-        assert_eq!(send_app.send_crash_report(), None);
+        assert_eq!(send_app.send_crash_report(), CrashSendOutcome::NoReport);
         send_app.offer_crashes(&[], &own_crash(), a_day_after_it());
         send_app.open_crash_report();
         assert!(
@@ -206,7 +241,7 @@ mod tests {
                 .preview()
                 .contains("winmedic.exe+0x1035")
         );
-        assert_eq!(send_app.send_crash_report(), None);
+        assert_eq!(send_app.send_crash_report(), CrashSendOutcome::Opened);
         assert!(send_app.crash_report().is_none() && send_app.overlays.crash_offer.is_none());
         assert!(send_app.status_message.is_some());
 
@@ -216,9 +251,75 @@ mod tests {
         let mut refused = App::with_host(host);
         refused.offer_crashes(&[], &own_crash(), a_day_after_it());
         refused.open_crash_report();
-        assert_eq!(refused.send_crash_report(), None);
+        assert_eq!(
+            refused.send_crash_report(),
+            CrashSendOutcome::BrowserFailed("URL rejected".to_string())
+        );
         assert!(refused.crash_report().is_some());
+        assert!(refused.overlays.crash_offer.is_some());
         assert_eq!(refused.status_message.as_deref(), Some("URL rejected"));
+    }
+
+    #[test]
+    fn send_crash_report_gates_modal_close_on_clipboard_result() {
+        let dir = TempDir::new("crash_offer_clipboard_gate");
+        let host = RecordingHost::shared();
+        host.set_reports_dir(dir.path().to_path_buf());
+        host.set_clipboard_result(Err("clipboard busy".to_string()));
+
+        let mut app = App::with_host(host.clone());
+        let oversized_log = "frame 0x1000 winmedic.exe\n".repeat(120);
+        app.overlays.crash_offer = Some(CrashOffer {
+            crash: Crash {
+                when: a_day_after_it(),
+                summary: "panic in diagnostic worker".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                windows: Some("Windows 11".to_string()),
+                mode: Some("window".to_string()),
+                log: oversized_log,
+            },
+            earlier: 0,
+        });
+        app.open_crash_report();
+        let expected_paste = app
+            .crash_report()
+            .expect("modal open")
+            .draft()
+            .to_paste
+            .expect("oversized log requires clipboard handoff");
+
+        // Clipboard failure keeps modal and offer open with an error status so Copy/Save still work.
+        assert_eq!(
+            app.send_crash_report(),
+            CrashSendOutcome::ClipboardFailed("clipboard busy".to_string())
+        );
+        assert_eq!(
+            app.active_modal_kind(),
+            Some(crate::app::ActiveModalKind::CrashReport)
+        );
+        assert!(app.crash_report().is_some());
+        assert!(app.overlays.crash_offer.is_some());
+        assert!(app.status_message.is_some());
+
+        // User can still Save to file while the modal stays open after clipboard failure.
+        app.save_crash_report();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(app.crash_report().is_some());
+
+        // Once clipboard succeeds, sending copies the overflow log and closes modal + offer.
+        host.set_clipboard_result(Ok(()));
+        assert_eq!(
+            app.send_crash_report(),
+            CrashSendOutcome::OpenedWithClipboard
+        );
+        assert_eq!(
+            host.copied_texts(),
+            vec![expected_paste.clone(), expected_paste]
+        );
+        assert_eq!(app.active_modal_kind(), None);
+        assert!(app.crash_report().is_none());
+        assert!(app.overlays.crash_offer.is_none());
+        assert!(app.status_message.is_some());
     }
 
     #[test]

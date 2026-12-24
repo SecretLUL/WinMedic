@@ -928,9 +928,7 @@ fn bind_modal_callbacks(window: &MainWindow, runtime: &Rc<RefCell<WinMedicRuntim
         rt.app.dismiss_confirm();
     });
     on!(window, runtime, on_crash_send, |rt, _win| {
-        if let Some(text) = rt.app.send_crash_report() {
-            let _ = rt.app.host.copy_to_clipboard(&text);
-        }
+        rt.app.send_crash_report();
     });
     on!(window, runtime, on_crash_save, |rt, _win| {
         rt.app.save_crash_report();
