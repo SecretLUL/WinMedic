@@ -868,6 +868,72 @@ async fn repairable_store_scan_respects_live_and_archived_cbs_reports() {
 }
 
 #[tokio::test]
+async fn straddling_dism_report_falls_back_to_full_cbs_log() {
+    let split_report = |raw: &str| -> Vec<u8> {
+        let summary_at = raw
+            .rfind("Total Detected Corruption:")
+            .expect("fixture has DISM summary");
+        let (head, summary_tail) = raw.split_at(summary_at);
+        let filler_line = cbs_line("Exec: verifying component payload");
+        let repeats = (STORE_REPORT_TAIL_BYTES as usize / filler_line.len()) + 2;
+
+        let mut log =
+            Vec::with_capacity(head.len() + filler_line.len() * repeats + summary_tail.len());
+        log.extend_from_slice(head.as_bytes());
+        for _ in 0..repeats {
+            log.extend_from_slice(filler_line.as_bytes());
+        }
+        log.extend_from_slice(summary_tail.as_bytes());
+        log
+    };
+
+    let backups_straddling = split_report(&text(CBS_REPAIR_BACKUPS_MISSING));
+    let real_damage_straddling = split_report(&with_real_damage(CBS_REPAIR_BACKUPS_MISSING));
+
+    let cases: [(&str, &[u8], &[&str]); 2] = [
+        ("straddling_backups_only", &backups_straddling, &[]),
+        (
+            "straddling_real_damage",
+            &real_damage_straddling,
+            &["sys_dism_corrupt", "sys_sfc_corrupt"],
+        ),
+    ];
+
+    for (label, live, expected_ids) in cases {
+        let folder = CbsFolder::new(label, &[]);
+        let cbs_path = folder.dir.write_file("CBS.log", live);
+
+        // Prove the report genuinely straddles the 8-MiB tail boundary: the
+        // tail holds DISM summary evidence (which would trigger sys_sfc_corrupt
+        // if missing_backups were None) but no complete report from REPORT_START.
+        let tail = super::sfc::read_tail(&cbs_path, STORE_REPORT_TAIL_BYTES).unwrap();
+        assert!(
+            super::sfc::dism_summary_evidence(&tail).is_some(),
+            "{label}: tail must hold DISM summary end"
+        );
+        assert_eq!(
+            last_store_report(&tail),
+            None,
+            "{label}: 8-MiB tail alone must not hold complete report"
+        );
+
+        let mock = MockCommandRunner::new();
+        mock.add_response("dism.exe", dism_says(REPAIRABLE));
+        healthy_vss(&mock);
+
+        let ids: Vec<String> = folder
+            .module(mock)
+            .scan(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|issue| issue.id)
+            .collect();
+        assert_eq!(ids, expected_ids, "{label}");
+    }
+}
+
+#[tokio::test]
 async fn dism_repair_leaving_only_missing_backups_succeeds() {
     struct BackupsCase(&'static str, Vec<(Vec<u8>, CmdOutput)>, bool);
 
