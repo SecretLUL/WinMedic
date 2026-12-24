@@ -57,8 +57,8 @@ jobs:
   # the previous tag, and earlier published GitHub releases as style examples
   # (scripts/release-notes.ps1).
   #
-  # Kept in a job of its own so the build below — with its write access and
-  # every dependency's build script — never sees GEMINI_API_KEY.
+  # Kept in a job of its own so the build below — with every dependency's
+  # build script — never sees GEMINI_API_KEY.
   #
   # Nothing here can stop a release: whatever fails is a warning, and the
   # release falls back to the commit list.
@@ -137,21 +137,28 @@ jobs:
   build:
     name: Build Windows Release
     runs-on: windows-latest
+    # Read-only by design: Cargo build scripts and proc-macros run here, so
+    # this job never receives repository write permissions. Tag creation and
+    # pushing happen in the separate `release` job after verifying the bump
+    # commit bundle.
     permissions:
-      contents: write
+      contents: read
       # To read whether CI passed on the commit being released.
       actions: read
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
+      release_commit: ${{ steps.bump.outputs.commit }}
+      has_bundle: ${{ steps.bump.outputs.has_bundle }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The bump commit has to sit on top of real history, and a shallow
-          # clone cannot push a branch update.
+          # The CI gate walks first-parent history, and the bump commit sits on
+          # top of real history so it can be bundled for the release job.
           fetch-depth: 0
           # The build runs the build scripts of every dependency, and they
-          # could read a token left in .git/config. Only the tag push gets it.
+          # could read a token left in .git/config. Tag creation and pushing
+          # happen in the separate release job instead.
           persist-credentials: false
 
       # Nothing else stops a release from a commit whose CI failed or never
@@ -287,8 +294,14 @@ jobs:
             Write-Host "CI passed on $env:SHA."
           }
 
+      # Releases build with a fixed stable compiler so re-building a tag uses
+      # the same rustc and a release is never compiled with a toolchain CI has
+      # not yet exercised (ci.yml stays on floating `stable`). Bump this version
+      # deliberately after CI is green on the new stable; see docs/RELEASING.md.
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.100.1'
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -351,14 +364,19 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
         run: ./scripts/set-version.ps1 $env:VERSION -Check
 
-      # Committed before the build so that the tag names a real, self-consistent
-      # tree: `cargo build --locked` below then proves the lockfile edit was
-      # right, because a mismatched Cargo.lock fails the build outright.
-      - name: Commit and tag the bump
+      # Committed before the build so that the release job can tag a real,
+      # self-consistent tree: `cargo build --locked` below proves the lockfile
+      # edit was right, because a mismatched Cargo.lock fails the build
+      # outright. The commit is handed over as a git bundle so this job needs
+      # no write access; the `release` job verifies the bundle before tagging
+      # and pushing.
+      - name: Commit and bundle the bump
+        id: bump
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           TAG: ${{ steps.v.outputs.tag }}
+          BASE_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           git config user.name  'github-actions[bot]'
@@ -367,13 +385,32 @@ jobs:
           # -u stages tracked files only. The Rust cache has already restored
           # target/ by this point, so `git add -A` would be one .gitignore slip
           # away from committing a build directory into the release tag.
-          if (git status --porcelain --untracked-files=no) {
+          $dirty = git status --porcelain --untracked-files=no
+          if ($LASTEXITCODE -ne 0) { throw 'git status failed.' }
+
+          if ($dirty) {
             git add --update
+            if ($LASTEXITCODE -ne 0) { throw 'git add --update failed.' }
             git commit -m "chore(release): $env:TAG"
+            if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
+
+            $commit = (git rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed.' }
+
+            git update-ref "refs/release/$($env:TAG)" $commit
+            if ($LASTEXITCODE -ne 0) { throw "git update-ref failed for refs/release/$($env:TAG)." }
+
+            New-Item -ItemType Directory -Force release-commit | Out-Null
+            git bundle create release-commit/release-commit.bundle "$($env:BASE_SHA)..refs/release/$($env:TAG)"
+            if ($LASTEXITCODE -ne 0) { throw 'git bundle create failed.' }
+
+            "commit=$commit"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "has_bundle=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
-            Write-Host "Every version site already stated $env:TAG; tagging HEAD unchanged."
+            Write-Host "Every version site already stated $env:TAG; keeping HEAD unchanged."
+            "commit=$env:BASE_SHA" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "has_bundle=false"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
-          git tag -a $env:TAG -m "WinMedic $env:TAG"
 
       # --locked forbids Cargo from silently resolving different dependency
       # versions than the ones committed in Cargo.lock, so the published binary
@@ -438,19 +475,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Pushed only once the binary has been built and vetted, so a failed build
-      # does not leave a tag behind that nothing was ever released under.
-      #
-      # This push authenticates as GITHUB_TOKEN, and tags pushed by GITHUB_TOKEN
-      # deliberately do not start another workflow run — which is what stops the
-      # `push: tags` trigger above from releasing this same version twice.
-      - name: Push the release tag
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
-        shell: pwsh
-        env:
-          TAG: ${{ steps.v.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: git push "https://x-access-token:$($env:GH_TOKEN)@github.com/$($env:GITHUB_REPOSITORY).git" "refs/tags/$($env:TAG)"
+      # Hand the version-bump commit bundle to the publish job, which verifies
+      # it against scripts/set-version.ps1 before tagging and pushing. Uploaded
+      # only once the binary has been built and vetted, so a failed build
+      # hands nothing forward.
+      - name: Hand the bump commit to the publish job
+        if: github.event_name == 'workflow_dispatch' && steps.bump.outputs.has_bundle == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-commit
+          path: release-commit/release-commit.bundle
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   # Runs on Ubuntu once the Windows build has finished (and after `notes`, which
   # runs in parallel with the build and usually finishes first). A failure in
@@ -491,6 +528,129 @@ jobs:
         with:
           name: release-notes
           path: generated-notes
+
+      - name: Fetch the version bump commit
+        if: github.event_name == 'workflow_dispatch' && needs.build.outputs.has_bundle == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-commit
+          path: release-commit
+
+      # Tagging and pushing happen here rather than in `build` so Cargo build
+      # scripts never run with `contents: write`. Treat the bundle from `build`
+      # as untrusted input: verify the version, parent commit, subject, and
+      # exact tree against trusted scripts/set-version.ps1 before tagging.
+      #
+      # Runs on dry_run too so rehearsals exercise the bundle handover and
+      # verification path; only the git push is skipped when dry_run is true.
+      - name: Verify and tag the release commit
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.build.outputs.release_commit }}
+          HAS_BUNDLE: ${{ needs.build.outputs.has_bundle }}
+          BASE_SHA: ${{ github.sha }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid version from build job: '$env:VERSION'"
+          }
+          if ($env:TAG -ne "v$env:VERSION") {
+            throw "Tag '$env:TAG' does not match version '$env:VERSION'."
+          }
+          if ($env:EXPECTED_COMMIT -notmatch '^[0-9a-f]{40}$') {
+            throw "Invalid release commit SHA from build job: '$env:EXPECTED_COMMIT'"
+          }
+
+          $expectedVersion = (./scripts/next-version.ps1 -Bump $env:INPUT_BUMP -PreRelease:($env:INPUT_PRERELEASE -eq 'true')).Trim()
+          if ($env:VERSION -ne $expectedVersion) {
+            throw "Build job produced version '$env:VERSION', but trusted next-version.ps1 expects '$expectedVersion'."
+          }
+
+          $existingTag = git ls-remote --tags origin "refs/tags/$($env:TAG)"
+          if ($LASTEXITCODE -ne 0) { throw "Could not query origin tags for $env:TAG." }
+          if ($existingTag) { throw "$env:TAG already exists on origin." }
+
+          if ($env:HAS_BUNDLE -eq 'true') {
+            $bundle = 'release-commit/release-commit.bundle'
+            if (-not (Test-Path -LiteralPath $bundle)) {
+              throw "Expected release commit bundle at '$bundle', but it is missing."
+            }
+
+            git bundle verify $bundle
+            if ($LASTEXITCODE -ne 0) { throw "Bundle verification failed for $bundle." }
+
+            git fetch --no-tags $bundle "refs/release/$($env:TAG):refs/release/$($env:TAG)"
+            if ($LASTEXITCODE -ne 0) { throw "Could not fetch refs/release/$($env:TAG) from $bundle." }
+
+            $commit = (git rev-parse "refs/release/$($env:TAG)^{commit}").Trim()
+            if ($LASTEXITCODE -ne 0 -or $commit -ne $env:EXPECTED_COMMIT) {
+              throw "Bundled commit '$commit' does not match expected commit '$env:EXPECTED_COMMIT'."
+            }
+
+            $parents = @((git rev-list --parents -n 1 $commit) -split ' ')
+            if ($LASTEXITCODE -ne 0 -or $parents.Count -ne 2 -or $parents[0] -ne $commit -or $parents[1] -ne $env:BASE_SHA) {
+              throw "Bundled commit $commit must be a single non-merge commit on top of $env:BASE_SHA (got: $($parents -join ' '))."
+            }
+
+            $subject = (git show -s --format=%s $commit).Trim()
+            if ($LASTEXITCODE -ne 0 -or $subject -ne "chore(release): $env:TAG") {
+              throw "Unexpected commit subject '$subject' (expected 'chore(release): $env:TAG')."
+            }
+
+            # Re-run the trusted set-version.ps1 on BASE_SHA and verify the
+            # bundled commit tree matches byte-for-byte. Even if a compromised
+            # build script tampered with the bundle, no unauthorized change can
+            # pass this check.
+            try {
+              pwsh -NoProfile -File ./scripts/set-version.ps1 $env:VERSION
+              if ($LASTEXITCODE -ne 0) { throw "scripts/set-version.ps1 $env:VERSION exited with $LASTEXITCODE." }
+              git add --update
+              if ($LASTEXITCODE -ne 0) { throw 'git add --update failed while verifying release commit.' }
+              $expectedTree = (git write-tree).Trim()
+              if ($LASTEXITCODE -ne 0) { throw 'git write-tree failed while verifying release commit.' }
+              $actualTree = (git rev-parse "${commit}^{tree}").Trim()
+              if ($LASTEXITCODE -ne 0) { throw "Could not resolve tree of $commit." }
+              if ($actualTree -ne $expectedTree) {
+                git diff --cached --stat $commit
+                throw "Bundled commit $commit tree ($actualTree) does not match expected version-bump tree ($expectedTree)."
+              }
+            } finally {
+              git reset --hard $env:BASE_SHA | Out-Null
+            }
+          } else {
+            if ($env:EXPECTED_COMMIT -ne $env:BASE_SHA) {
+              throw "No bundle was provided, so release commit '$env:EXPECTED_COMMIT' must equal base SHA '$env:BASE_SHA'."
+            }
+            pwsh -NoProfile -File ./scripts/set-version.ps1 $env:VERSION -Check
+            if ($LASTEXITCODE -ne 0) {
+              throw "No bundle was provided, but HEAD ($env:BASE_SHA) does not state version $env:VERSION."
+            }
+            $commit = $env:BASE_SHA
+          }
+
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a $env:TAG -m "WinMedic $env:TAG" $commit
+          if ($LASTEXITCODE -ne 0) { throw "Could not create annotated tag $env:TAG at $commit." }
+
+          if ($env:DRY_RUN -eq 'true') {
+            Write-Host "Dry run: verified commit $commit and created local tag $env:TAG (not pushing)."
+          } else {
+            # This push authenticates as GITHUB_TOKEN (configured by
+            # actions/checkout), and tags pushed by GITHUB_TOKEN deliberately
+            # do not start another workflow run — which is what stops the
+            # `push: tags` trigger above from releasing this same version twice.
+            git push origin "refs/tags/$($env:TAG)"
+            if ($LASTEXITCODE -ne 0) { throw "Could not push tag $env:TAG to origin." }
+            Write-Host "Pushed tag $env:TAG -> $commit"
+          }
 
       # Use the notes written by Gemini in the `notes` job; if unavailable or
       # mismatched, fall back to GitHub's auto-generated commit list. For a
@@ -647,10 +807,10 @@ jobs:
             $reasons += 'No RELEASE_TOKEN secret is set, so the direct push can only succeed while the branch is unprotected.'
           }
 
-          # The bump commit was created and tagged by the `build` job. Use
-          # actions/checkout's GITHUB_TOKEN (not RELEASE_TOKEN) for tag fetch,
-          # fallback branch push, and post-push verification so an expired
-          # RELEASE_TOKEN still falls back cleanly to `release/<tag>`.
+          # The bump commit was created by the `build` job and verified/tagged
+          # above. Use actions/checkout's GITHUB_TOKEN (not RELEASE_TOKEN) for
+          # tag fetch, fallback branch push, and post-push verification so an
+          # expired RELEASE_TOKEN still falls back cleanly to `release/<tag>`.
           git fetch $remote "+refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::error::Could not fetch tag $env:TAG to update $env:BRANCH."
