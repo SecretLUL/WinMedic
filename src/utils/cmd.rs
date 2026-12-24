@@ -1,6 +1,7 @@
 use crate::utils::decode::{CodePage, LineDecoder, decode_output_in};
 use crate::utils::job::Job;
 use crate::utils::pnp::PnpDevice;
+use std::ffi::OsString;
 use std::io::{PipeReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -416,6 +417,554 @@ pub fn is_scrubbed_env_var(name: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
 }
 
+/// Inherited environment variable names allowed through to child processes.
+///
+/// Only non-path host/processor/session identity variables are inherited from
+/// the parent process. Every filesystem path and execution-search variable
+/// (`SystemRoot`, `WINDIR`, `SystemDrive`, `ComSpec`, `PATH`, `PATHEXT`,
+/// `ProgramData`, `ALLUSERSPROFILE`, `ProgramFiles*`, `CommonProgramFiles*`,
+/// `PUBLIC`, `DriverData`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`,
+/// `LOCALAPPDATA`, `APPDATA`, `TEMP`, `TMP`, `PSModulePath`) is derived from
+/// Win32 APIs or pinned rather than trusting the caller environment.
+const ALLOWED_INHERITED_ENV_VARS: &[&str] = &[
+    "COMPUTERNAME",
+    "LOGONSERVER",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_ARCHITEW6432",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "SESSIONNAME",
+    "USERDOMAIN",
+    "USERDOMAIN_ROAMINGPROFILE",
+    "USERNAME",
+];
+
+/// Pinned `PATHEXT` for curated child processes so a caller cannot inject
+/// scripting extensions (such as `.VBS`, `.JS`, or custom handlers).
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// Whether `name` is on the allowlist of directly inherited environment
+/// variables for curated child processes (matched ASCII case-insensitively as
+/// Windows does).
+pub fn is_allowlisted_child_env_var(name: &str) -> bool {
+    ALLOWED_INHERITED_ENV_VARS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
+/// Policy controlling how a child process's `TEMP` and `TMP` directory is
+/// resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildTempPolicy {
+    /// Normal elevated operations: prefer (creating if needed) the verified
+    /// admin-only `%ProgramData%\WinMedic\tmp`, falling back to existing
+    /// verified admin-only `%SystemRoot%\SystemTemp` and then to inherited
+    /// `TEMP`/`TMP` when unelevated, in tests, or when admin-only directories
+    /// are unavailable.
+    Standard,
+    /// Post-exit uninstall cleanup (`self_remove`): never create
+    /// `%ProgramData%\WinMedic\tmp` (which `delete_folders` has just removed).
+    /// Prefer existing verified admin-only `%SystemRoot%\SystemTemp` (or an
+    /// already-existing verified `%ProgramData%\WinMedic\tmp`), falling back
+    /// to inherited `TEMP`/`TMP` when unelevated, in tests, or unavailable.
+    NoCreateAppTmp,
+}
+
+/// Curated environment block for a spawned child process, optionally holding a
+/// pinned handle to the verified admin-only `TEMP`/`TMP` directory so it
+/// cannot be renamed or junction-swapped while the child starts or runs.
+#[derive(Debug)]
+pub(crate) struct ChildEnv {
+    vars: Vec<(OsString, OsString)>,
+    pinned_tmp: Option<crate::utils::acl::PinnedDir>,
+}
+
+impl ChildEnv {
+    /// Clear the inherited environment of `cmd` and install only the curated
+    /// variables.
+    pub(crate) fn apply_std(&self, cmd: &mut std::process::Command) {
+        cmd.env_clear();
+        for (key, value) in &self.vars {
+            cmd.env(key, value);
+        }
+    }
+
+    /// Clear the inherited environment of `cmd` and install only the curated
+    /// variables.
+    pub(crate) fn apply_tokio(&self, cmd: &mut TokioCommand) {
+        cmd.env_clear();
+        for (key, value) in &self.vars {
+            cmd.env(key, value);
+        }
+    }
+
+    /// Extract the pinned `TEMP`/`TMP` directory handle so callers can keep it
+    /// alive for the lifetime of the child process.
+    pub(crate) fn into_pinned_tmp(self) -> Option<crate::utils::acl::PinnedDir> {
+        self.pinned_tmp
+    }
+}
+
+#[derive(Debug, Default)]
+struct SystemEnvContext {
+    windows_root: Option<PathBuf>,
+    system_dir: Option<PathBuf>,
+    program_data: Option<PathBuf>,
+    program_files: Option<PathBuf>,
+    program_files_x86: Option<PathBuf>,
+    program_w6432: Option<PathBuf>,
+    common_program_files: Option<PathBuf>,
+    common_program_files_x86: Option<PathBuf>,
+    common_program_w6432: Option<PathBuf>,
+    public_dir: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    roaming_app_data: Option<PathBuf>,
+    temp_dir: Option<PathBuf>,
+    ps_module_path: Option<OsString>,
+}
+
+#[derive(Debug)]
+struct ResolvedChildTemp {
+    path: PathBuf,
+    pinned: Option<crate::utils::acl::PinnedDir>,
+}
+
+#[cfg(windows)]
+fn known_folder_path(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut path: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `id` is a valid static GUID and `path` receives an allocated
+    // wide string freed unconditionally below with `CoTaskMemFree`.
+    let status = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) };
+    let found = (status >= 0 && !path.is_null()).then(|| {
+        let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
+        PathBuf::from(OsString::from_wide(unsafe {
+            std::slice::from_raw_parts(path, len)
+        }))
+    });
+    unsafe { CoTaskMemFree(path.cast()) };
+    found
+}
+
+fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        crate::utils::admin::is_admin()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn drive_prefix(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Split a rooted local drive path (`C:\Users\Alice`) into `("C:", "\Users\Alice")`
+/// for deriving `HOMEDRIVE` and `HOMEPATH` from Win32 `USERPROFILE`.
+fn split_home_drive_path(profile: &Path) -> Option<(String, String)> {
+    let text = profile.to_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        let drive = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+        let rest = text[2..].to_string();
+        Some((drive, rest))
+    } else {
+        None
+    }
+}
+
+/// Lexical local-drive pre-filter run before any filesystem call so spoofed
+/// UNC (`\\attacker\share`) or device (`\\.\...`) temp candidates never trigger
+/// outbound SMB/NTLM resolution during validation.
+fn is_local_drive_temp_candidate(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if text.chars().any(char::is_control) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Curated system-only `PATH` derived from Win32 system folders so elevated
+/// child processes never resolve bare executables from user-writable `PATH`
+/// entries.
+fn curated_system_path(windows_root: Option<&Path>, system_dir: Option<&Path>) -> Option<OsString> {
+    let mut entries: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(sys32) = system_dir {
+        entries.push(sys32.to_path_buf());
+    }
+    if let Some(win) = windows_root {
+        entries.push(win.to_path_buf());
+    }
+    if let Some(sys32) = system_dir {
+        entries.push(sys32.join("Wbem"));
+        entries.push(sys32.join(r"WindowsPowerShell\v1.0\"));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    std::env::join_paths(entries)
+        .ok()
+        .or_else(|| system_dir.map(|p| p.as_os_str().to_os_string()))
+}
+
+/// Choose a validated local fallback temp directory when an admin-only temp
+/// directory is not used (unelevated runs, tests, or Windows 10 `NoCreateAppTmp`
+/// fallback). Rejects UNC paths, junctions, and forbidden system/profile roots
+/// before falling back to Win32 `%LOCALAPPDATA%\Temp`, `validated_temp_dir()`,
+/// or `%SystemRoot%\Temp`.
+fn safe_fallback_temp_dir_with(
+    inherited: &[(OsString, OsString)],
+    local_app_data_temp: Option<&Path>,
+    windows_temp: Option<&Path>,
+    validate: impl Fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let try_candidate = |candidate: &Path| -> Option<PathBuf> {
+        if !is_local_drive_temp_candidate(candidate) {
+            return None;
+        }
+        validate(candidate)
+    };
+
+    for name in ["TEMP", "TMP"] {
+        if let Some((_, val)) = inherited
+            .iter()
+            .find(|(k, v)| !v.is_empty() && k.to_string_lossy().eq_ignore_ascii_case(name))
+            && let Some(valid) = try_candidate(Path::new(val))
+        {
+            return Some(valid);
+        }
+    }
+    if let Some(local_tmp) = local_app_data_temp
+        && let Some(valid) = try_candidate(local_tmp)
+    {
+        return Some(valid);
+    }
+    if let Some(win_tmp) = windows_temp
+        && let Some(valid) = try_candidate(win_tmp)
+    {
+        return Some(valid);
+    }
+    None
+}
+
+fn safe_fallback_temp_dir(inherited: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let local_tmp = crate::utils::known_folders::local_app_data().map(|p| p.join("Temp"));
+    let win_tmp = windows_dir().map(|w| w.join("Temp"));
+    safe_fallback_temp_dir_with(
+        inherited,
+        local_tmp.as_deref(),
+        win_tmp.as_deref(),
+        crate::utils::known_folders::validate_temp_dir,
+    )
+    .or_else(crate::utils::known_folders::validated_temp_dir)
+}
+
+fn set_env_var(vars: &mut Vec<(OsString, OsString)>, key: &str, value: OsString) {
+    if value.is_empty() {
+        return;
+    }
+    if let Some((_, existing)) = vars
+        .iter_mut()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+    {
+        *existing = value;
+    } else {
+        vars.push((OsString::from(key), value));
+    }
+}
+
+/// Resolve the `TEMP`/`TMP` directory for a child process using injectable
+/// directory paths and elevation/ACL flags so tests never touch real
+/// `%ProgramData%\WinMedic` or `%SystemRoot%\SystemTemp`.
+fn resolve_child_temp_dir_at(
+    app_root: Option<&Path>,
+    system_temp: Option<&Path>,
+    fallback: Option<PathBuf>,
+    policy: ChildTempPolicy,
+    elevated: bool,
+    require_admin_acl: bool,
+) -> Option<ResolvedChildTemp> {
+    if elevated {
+        match policy {
+            ChildTempPolicy::Standard => {
+                if let Some(root) = app_root
+                    && let Ok(pinned) =
+                        crate::utils::acl::open_app_tmp_dir_at(root, true, require_admin_acl)
+                {
+                    return Some(ResolvedChildTemp {
+                        path: pinned.path().to_path_buf(),
+                        pinned: Some(pinned),
+                    });
+                }
+                if let Some(sys_tmp) = system_temp
+                    && let Ok(pinned) = crate::utils::acl::pin_dir(
+                        sys_tmp,
+                        false,
+                        crate::utils::acl::DirAccess::AdminOnly,
+                        require_admin_acl,
+                    )
+                {
+                    return Some(ResolvedChildTemp {
+                        path: pinned.path().to_path_buf(),
+                        pinned: Some(pinned),
+                    });
+                }
+            }
+            ChildTempPolicy::NoCreateAppTmp => {
+                if let Some(sys_tmp) = system_temp
+                    && let Ok(pinned) = crate::utils::acl::pin_dir(
+                        sys_tmp,
+                        false,
+                        crate::utils::acl::DirAccess::AdminOnly,
+                        require_admin_acl,
+                    )
+                {
+                    return Some(ResolvedChildTemp {
+                        path: pinned.path().to_path_buf(),
+                        pinned: Some(pinned),
+                    });
+                }
+                if let Some(root) = app_root
+                    && let Ok(pinned) =
+                        crate::utils::acl::open_app_tmp_dir_at(root, false, require_admin_acl)
+                {
+                    return Some(ResolvedChildTemp {
+                        path: pinned.path().to_path_buf(),
+                        pinned: Some(pinned),
+                    });
+                }
+            }
+        }
+    }
+    fallback.map(|path| ResolvedChildTemp { path, pinned: None })
+}
+
+/// Pure assembly of a curated child-process environment from `inherited`
+/// variables and Win32-derived [`SystemEnvContext`] values.
+fn build_curated_env(
+    inherited: &[(OsString, OsString)],
+    ctx: &SystemEnvContext,
+) -> Vec<(OsString, OsString)> {
+    let mut vars: Vec<(OsString, OsString)> = Vec::with_capacity(ALLOWED_INHERITED_ENV_VARS.len());
+
+    for (key, value) in inherited {
+        if value.is_empty() {
+            continue;
+        }
+        let key_str = key.to_string_lossy();
+        if let Some(&canonical) = ALLOWED_INHERITED_ENV_VARS
+            .iter()
+            .find(|allowed| allowed.eq_ignore_ascii_case(&key_str))
+        {
+            set_env_var(&mut vars, canonical, value.clone());
+        }
+    }
+
+    if let Some(win) = &ctx.windows_root {
+        set_env_var(&mut vars, "SystemRoot", win.as_os_str().to_os_string());
+        set_env_var(&mut vars, "WINDIR", win.as_os_str().to_os_string());
+        if let Some(drive) = drive_prefix(win) {
+            set_env_var(&mut vars, "SystemDrive", OsString::from(drive));
+        }
+    }
+    if let Some(sys32) = &ctx.system_dir {
+        set_env_var(&mut vars, "ComSpec", sys32.join("cmd.exe").into_os_string());
+        set_env_var(
+            &mut vars,
+            "DriverData",
+            sys32.join(r"Drivers\DriverData").into_os_string(),
+        );
+    }
+    if let Some(path) = curated_system_path(ctx.windows_root.as_deref(), ctx.system_dir.as_deref())
+    {
+        set_env_var(&mut vars, "PATH", path);
+    }
+    // Always pin PATHEXT rather than inheriting caller-controlled extensions.
+    set_env_var(&mut vars, "PATHEXT", OsString::from(DEFAULT_PATHEXT));
+    if let Some(pd) = &ctx.program_data {
+        set_env_var(&mut vars, "ProgramData", pd.as_os_str().to_os_string());
+        set_env_var(&mut vars, "ALLUSERSPROFILE", pd.as_os_str().to_os_string());
+    }
+    if let Some(pf) = &ctx.program_files {
+        set_env_var(&mut vars, "ProgramFiles", pf.as_os_str().to_os_string());
+    }
+    if let Some(pf86) = &ctx.program_files_x86 {
+        set_env_var(
+            &mut vars,
+            "ProgramFiles(x86)",
+            pf86.as_os_str().to_os_string(),
+        );
+    }
+    if let Some(pw64) = &ctx.program_w6432 {
+        set_env_var(&mut vars, "ProgramW6432", pw64.as_os_str().to_os_string());
+    }
+    if let Some(cpf) = &ctx.common_program_files {
+        set_env_var(
+            &mut vars,
+            "CommonProgramFiles",
+            cpf.as_os_str().to_os_string(),
+        );
+    }
+    if let Some(cpf86) = &ctx.common_program_files_x86 {
+        set_env_var(
+            &mut vars,
+            "CommonProgramFiles(x86)",
+            cpf86.as_os_str().to_os_string(),
+        );
+    }
+    if let Some(cpw64) = &ctx.common_program_w6432 {
+        set_env_var(
+            &mut vars,
+            "CommonProgramW6432",
+            cpw64.as_os_str().to_os_string(),
+        );
+    }
+    if let Some(public) = &ctx.public_dir {
+        set_env_var(&mut vars, "PUBLIC", public.as_os_str().to_os_string());
+    }
+    if let Some(profile) = &ctx.user_profile {
+        set_env_var(&mut vars, "USERPROFILE", profile.as_os_str().to_os_string());
+        if let Some((home_drive, home_path)) = split_home_drive_path(profile) {
+            set_env_var(&mut vars, "HOMEDRIVE", OsString::from(home_drive));
+            set_env_var(&mut vars, "HOMEPATH", OsString::from(home_path));
+        }
+    }
+    if let Some(local) = &ctx.local_app_data {
+        set_env_var(&mut vars, "LOCALAPPDATA", local.as_os_str().to_os_string());
+    }
+    if let Some(roaming) = &ctx.roaming_app_data {
+        set_env_var(&mut vars, "APPDATA", roaming.as_os_str().to_os_string());
+    }
+    if let Some(temp) = &ctx.temp_dir {
+        set_env_var(&mut vars, "TEMP", temp.as_os_str().to_os_string());
+        set_env_var(&mut vars, "TMP", temp.as_os_str().to_os_string());
+    }
+    if let Some(modules) = &ctx.ps_module_path {
+        set_env_var(&mut vars, "PSModulePath", modules.clone());
+    }
+
+    vars
+}
+
+fn live_system_env_context(program: &Path, temp_dir: Option<PathBuf>) -> SystemEnvContext {
+    #[cfg(windows)]
+    let (
+        program_files,
+        program_files_x86,
+        program_w6432,
+        common_program_files,
+        common_program_files_x86,
+        common_program_w6432,
+        public_dir,
+    ) = {
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_ProgramFiles, FOLDERID_ProgramFilesCommon, FOLDERID_ProgramFilesCommonX64,
+            FOLDERID_ProgramFilesCommonX86, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+            FOLDERID_Public,
+        };
+        let pf = known_folder_path(&FOLDERID_ProgramFiles);
+        let pf86 = known_folder_path(&FOLDERID_ProgramFilesX86);
+        let pw64 = known_folder_path(&FOLDERID_ProgramFilesX64).or_else(|| {
+            cfg!(target_pointer_width = "64")
+                .then(|| pf.clone())
+                .flatten()
+        });
+        let cpf = known_folder_path(&FOLDERID_ProgramFilesCommon);
+        let cpf86 = known_folder_path(&FOLDERID_ProgramFilesCommonX86);
+        let cpw64 = known_folder_path(&FOLDERID_ProgramFilesCommonX64).or_else(|| {
+            cfg!(target_pointer_width = "64")
+                .then(|| cpf.clone())
+                .flatten()
+        });
+        let public = known_folder_path(&FOLDERID_Public);
+        (pf, pf86, pw64, cpf, cpf86, cpw64, public)
+    };
+    #[cfg(not(windows))]
+    let (
+        program_files,
+        program_files_x86,
+        program_w6432,
+        common_program_files,
+        common_program_files_x86,
+        common_program_w6432,
+        public_dir,
+    ) = (None, None, None, None, None, None, None);
+
+    SystemEnvContext {
+        windows_root: windows_dir().map(Path::to_path_buf),
+        system_dir: system_dir().map(Path::to_path_buf),
+        program_data: crate::utils::known_folders::program_data(),
+        program_files,
+        program_files_x86,
+        program_w6432,
+        common_program_files,
+        common_program_files_x86,
+        common_program_w6432,
+        public_dir,
+        user_profile: crate::utils::known_folders::user_profile(),
+        local_app_data: crate::utils::known_folders::local_app_data(),
+        roaming_app_data: crate::utils::known_folders::roaming_app_data(),
+        temp_dir,
+        ps_module_path: powershell_module_path(program),
+    }
+}
+
+/// Build the curated environment for spawning `program` under `policy`.
+///
+/// Clears all unallowlisted inherited variables, derives all system/program/
+/// user directory variables from Win32 APIs, pins `PATHEXT` and `PSModulePath`
+/// (for `powershell.exe` only), and routes `TEMP`/`TMP` to the verified
+/// admin-only `%ProgramData%\WinMedic\tmp` (or `%SystemRoot%\SystemTemp`
+/// fallback) when running elevated outside tests.
+pub(crate) fn curated_child_env(program: &Path, policy: ChildTempPolicy) -> ChildEnv {
+    let inherited: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+
+    // Unit tests run directly on the maintainer's desktop and MUST NEVER touch
+    // real `%ProgramData%\WinMedic` or `%SystemRoot%\SystemTemp`. Production
+    // runs only use the admin-only temp directory when actually elevated.
+    let elevated = !cfg!(test) && is_process_elevated();
+    let app_root = elevated.then(crate::utils::known_folders::app_data_dir);
+    let system_temp = elevated.then(|| windows_root().join("SystemTemp"));
+    let fallback_temp = safe_fallback_temp_dir(&inherited);
+    let resolved_tmp = resolve_child_temp_dir_at(
+        app_root.as_deref(),
+        system_temp.as_deref(),
+        fallback_temp,
+        policy,
+        elevated,
+        true,
+    );
+    let (temp_dir, pinned_tmp) = match resolved_tmp {
+        Some(resolved) => (Some(resolved.path), resolved.pinned),
+        None => (None, None),
+    };
+
+    let ctx = live_system_env_context(program, temp_dir);
+    let vars = build_curated_env(&inherited, &ctx);
+    ChildEnv { vars, pinned_tmp }
+}
+
 /// The Windows folder as Windows reports it, for every path WinMedic deletes,
 /// renames or writes under. `%SystemRoot%` is only what the environment calls
 /// it, and a program of the user can set that for the elevated WinMedic.
@@ -520,17 +1069,20 @@ struct Started {
     stderr: PipeReader,
     /// The job the command runs in, `None` when Windows gave it none.
     job: Option<Job>,
+    /// Pinned handle to the verified admin-only `TEMP`/`TMP` directory, held
+    /// across the child's lifetime when running elevated.
+    _pinned_tmp: Option<crate::utils::acl::PinnedDir>,
 }
 
 /// Start `program` without a window, its input empty and its output in two
-/// pipes of [`output_pipe`], in a [`Job`] of its own.
+/// pipes of [`output_pipe`], in a [`Job`] of its own with a curated
+/// child-process environment.
 fn start(program: &str, args: &[&str]) -> Result<Started, String> {
     let path = system_program(program)?;
     let mut cmd = TokioCommand::new(&path);
+    let child_env = curated_child_env(&path, ChildTempPolicy::Standard);
+    child_env.apply_tokio(&mut cmd);
     cmd.args(args);
-    if let Some(modules) = powershell_module_path(&path) {
-        cmd.env("PSModulePath", modules);
-    }
     // No command reads its input. Inherited, a command run from the command
     // line would read the terminal.
     cmd.stdin(Stdio::null());
@@ -581,6 +1133,7 @@ fn start(program: &str, args: &[&str]) -> Result<Started, String> {
         stdout,
         stderr,
         job,
+        _pinned_tmp: child_env.into_pinned_tmp(),
     })
 }
 
@@ -686,6 +1239,7 @@ pub async fn run_cmd(
         stdout,
         stderr,
         job,
+        _pinned_tmp,
     } = start(program, args)?;
 
     let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
@@ -745,6 +1299,7 @@ async fn run_cmd_streaming_with_drain_limit(
         stdout,
         stderr,
         job,
+        _pinned_tmp,
     } = start(program, args)?;
 
     let page = CodePage::of(program);
@@ -996,7 +1551,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod ps_parser {
-    use super::{Job, powershell_module_path, system_program};
+    use super::{ChildTempPolicy, Job, curated_child_env, system_program};
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::{Mutex, OnceLock};
@@ -1024,10 +1579,9 @@ mod ps_parser {
         fn spawn() -> Result<Self, String> {
             let path = system_program("powershell")?;
             let mut cmd = Command::new(&path);
+            let child_env = curated_child_env(&path, ChildTempPolicy::NoCreateAppTmp);
+            child_env.apply_std(&mut cmd);
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", WORKER_SCRIPT]);
-            if let Some(modules) = powershell_module_path(&path) {
-                cmd.env("PSModulePath", modules);
-            }
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
@@ -2162,5 +2716,661 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "bounded shutdown should return promptly even with a stuck blocking thread (took {elapsed:?})"
         );
+    }
+
+    #[test]
+    fn child_env_allowlist_and_sanitization_are_enforced() {
+        // 1. Table-driven direct-inheritance allowlist check (case-insensitive)
+        //    and disjointness with startup scrubbed prefixes. Every path /
+        //    execution-search variable is derived from Win32 APIs or pinned,
+        //    never directly inherited from the caller.
+        for (name, expected_allowed) in [
+            ("OS", true),
+            ("os", true),
+            ("PROCESSOR_ARCHITECTURE", true),
+            ("PROCESSOR_ARCHITEW6432", true),
+            ("NUMBER_OF_PROCESSORS", true),
+            ("COMPUTERNAME", true),
+            ("USERNAME", true),
+            ("USERDOMAIN", true),
+            ("USERDOMAIN_ROAMINGPROFILE", true),
+            ("LOGONSERVER", true),
+            ("SESSIONNAME", true),
+            // Path / search variables are derived or pinned, never inherited:
+            ("SystemRoot", false),
+            ("WINDIR", false),
+            ("ComSpec", false),
+            ("SystemDrive", false),
+            ("PATH", false),
+            ("PATHEXT", false),
+            ("ProgramData", false),
+            ("ALLUSERSPROFILE", false),
+            ("ProgramFiles", false),
+            ("ProgramFiles(x86)", false),
+            ("ProgramW6432", false),
+            ("CommonProgramFiles", false),
+            ("CommonProgramFiles(x86)", false),
+            ("CommonProgramW6432", false),
+            ("PUBLIC", false),
+            ("DriverData", false),
+            ("USERPROFILE", false),
+            ("HOMEDRIVE", false),
+            ("HOMEPATH", false),
+            ("LOCALAPPDATA", false),
+            ("APPDATA", false),
+            ("TEMP", false),
+            ("TMP", false),
+            ("PSModulePath", false),
+            // Explicitly blocked hijacking / secret variables:
+            ("PSExecutionPolicyPreference", false),
+            ("COR_ENABLE_PROFILING", false),
+            ("COR_PROFILER_PATH", false),
+            ("CORECLR_PROFILER", false),
+            ("COMPLUS_Version", false),
+            ("DOTNET_STARTUP_HOOKS", false),
+            ("SLINT_BACKEND", false),
+            ("WGPU_BACKEND", false),
+            ("CURL_HOME", false),
+            ("HTTP_PROXY", false),
+            ("HTTPS_PROXY", false),
+            ("OPENSSL_CONF", false),
+            ("__COMPAT_LAYER", false),
+            ("ChocolateyInstall", false),
+            ("CUSTOM_ATTACKER_VAR", false),
+        ] {
+            assert_eq!(
+                is_allowlisted_child_env_var(name),
+                expected_allowed,
+                "{name}"
+            );
+            if expected_allowed {
+                assert!(!is_scrubbed_env_var(name), "{name}");
+            }
+        }
+
+        // 2. Pure curation test: spoofed inherited system/program/user path
+        //    variables and PATHEXT are unconditionally overridden or dropped;
+        //    allowlisted identity variables survive without duplicate casings.
+        let inherited: Vec<(OsString, OsString)> = [
+            ("systemroot", r"C:\SpoofedWindows"),
+            ("windir", r"C:\SpoofedWindows"),
+            ("systemdrive", "Z:"),
+            ("comspec", r"C:\Users\Evil\cmd.exe"),
+            ("path", r"C:\Users\Evil\bin;C:\Windows\System32"),
+            ("pathext", ".VBS;.JS;.EVIL;.EXE"),
+            ("programdata", r"C:\Users\Evil\ProgramData"),
+            ("allusersprofile", r"C:\Users\Evil\ProgramData"),
+            ("ProgramFiles", r"C:\Users\Evil\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Users\Evil\Program Files (x86)"),
+            ("ProgramW6432", r"C:\Users\Evil\ProgramW6432"),
+            ("CommonProgramFiles", r"C:\Users\Evil\Common Files"),
+            ("CommonProgramFiles(x86)", r"C:\Users\Evil\Common Files86"),
+            ("CommonProgramW6432", r"C:\Users\Evil\CommonW6432"),
+            ("PUBLIC", r"C:\Users\Evil\Public"),
+            ("DriverData", r"C:\Users\Evil\DriverData"),
+            ("userprofile", r"C:\Users\Evil"),
+            ("HOMEDRIVE", "Z:"),
+            ("HOMEPATH", r"\Users\Evil"),
+            ("localappdata", r"C:\Users\Evil\Local"),
+            ("appdata", r"C:\Users\Evil\Roaming"),
+            ("TEMP", r"\\attacker\share\tmp"),
+            ("TMP", r"C:\Windows\System32"),
+            ("PSModulePath", r"C:\Users\Evil\Modules"),
+            ("PSExecutionPolicyPreference", "Bypass"),
+            ("COR_ENABLE_PROFILING", "1"),
+            ("COR_PROFILER_PATH", r"C:\Users\Evil\prof.dll"),
+            ("CORECLR_PROFILER_PATH_64", r"C:\Users\Evil\clr.dll"),
+            ("DOTNET_STARTUP_HOOKS", r"C:\Users\Evil\hook.dll"),
+            ("SLINT_FONT_PATH", r"C:\Users\Evil\font.ttf"),
+            ("CURL_HOME", r"C:\Users\Evil"),
+            ("HTTPS_PROXY", "http://127.0.0.1:8080"),
+            ("OPENSSL_CONF", r"C:\Users\Evil\openssl.cnf"),
+            ("__COMPAT_LAYER", "RunAsInvoker"),
+            ("ChocolateyInstall", r"C:\Users\Evil\choco"),
+            ("CUSTOM_SECRET", "token-123"),
+            ("os", "Windows_NT"),
+            ("PROCESSOR_ARCHITECTURE", "AMD64"),
+            ("NUMBER_OF_PROCESSORS", "8"),
+            ("COMPUTERNAME", "WORKSTATION"),
+            ("USERNAME", "Alice"),
+            ("USERDOMAIN", "WORKSTATION"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+
+        let base_ctx = |ps_modules: Option<OsString>| SystemEnvContext {
+            windows_root: Some(PathBuf::from(r"C:\Windows")),
+            system_dir: Some(PathBuf::from(r"C:\Windows\System32")),
+            program_data: Some(PathBuf::from(r"C:\ProgramData")),
+            program_files: Some(PathBuf::from(r"C:\Program Files")),
+            program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)")),
+            program_w6432: Some(PathBuf::from(r"C:\Program Files")),
+            common_program_files: Some(PathBuf::from(r"C:\Program Files\Common Files")),
+            common_program_files_x86: Some(PathBuf::from(r"C:\Program Files (x86)\Common Files")),
+            common_program_w6432: Some(PathBuf::from(r"C:\Program Files\Common Files")),
+            public_dir: Some(PathBuf::from(r"C:\Users\Public")),
+            user_profile: Some(PathBuf::from(r"C:\Users\Alice")),
+            local_app_data: Some(PathBuf::from(r"C:\Users\Alice\AppData\Local")),
+            roaming_app_data: Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming")),
+            temp_dir: Some(PathBuf::from(r"C:\ProgramData\WinMedic\tmp")),
+            ps_module_path: ps_modules,
+        };
+
+        let find_var = |vars: &[(OsString, OsString)], name: &str| -> Option<String> {
+            let matches: Vec<_> = vars
+                .iter()
+                .filter(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+                .collect();
+            assert!(
+                matches.len() <= 1,
+                "duplicate env var entries for {name}: {matches:?}"
+            );
+            matches
+                .first()
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+
+        let ps_vars = build_curated_env(
+            &inherited,
+            &base_ctx(Some(OsString::from(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules\",
+            ))),
+        );
+        let non_ps_vars = build_curated_env(&inherited, &base_ctx(None));
+
+        for (case, vars, expect_ps_modules) in [
+            ("powershell", &ps_vars, true),
+            ("dism_or_other", &non_ps_vars, false),
+        ] {
+            for (key, expected) in [
+                ("SystemRoot", r"C:\Windows"),
+                ("WINDIR", r"C:\Windows"),
+                ("SystemDrive", "C:"),
+                ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+                ("DriverData", r"C:\Windows\System32\Drivers\DriverData"),
+                (
+                    "PATH",
+                    r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\",
+                ),
+                ("PATHEXT", DEFAULT_PATHEXT),
+                ("ProgramData", r"C:\ProgramData"),
+                ("ALLUSERSPROFILE", r"C:\ProgramData"),
+                ("ProgramFiles", r"C:\Program Files"),
+                ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                ("ProgramW6432", r"C:\Program Files"),
+                ("CommonProgramFiles", r"C:\Program Files\Common Files"),
+                (
+                    "CommonProgramFiles(x86)",
+                    r"C:\Program Files (x86)\Common Files",
+                ),
+                ("CommonProgramW6432", r"C:\Program Files\Common Files"),
+                ("PUBLIC", r"C:\Users\Public"),
+                ("USERPROFILE", r"C:\Users\Alice"),
+                ("HOMEDRIVE", "C:"),
+                ("HOMEPATH", r"\Users\Alice"),
+                ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
+                ("APPDATA", r"C:\Users\Alice\AppData\Roaming"),
+                ("TEMP", r"C:\ProgramData\WinMedic\tmp"),
+                ("TMP", r"C:\ProgramData\WinMedic\tmp"),
+                ("OS", "Windows_NT"),
+                ("PROCESSOR_ARCHITECTURE", "AMD64"),
+            ] {
+                assert_eq!(
+                    find_var(vars, key).as_deref(),
+                    Some(expected),
+                    "{case}:{key}"
+                );
+            }
+
+            let expected_modules =
+                expect_ps_modules.then_some(r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules\");
+            assert_eq!(
+                find_var(vars, "PSModulePath").as_deref(),
+                expected_modules,
+                "{case}"
+            );
+
+            for blocked in [
+                "PSExecutionPolicyPreference",
+                "COR_ENABLE_PROFILING",
+                "COR_PROFILER_PATH",
+                "CORECLR_PROFILER_PATH_64",
+                "DOTNET_STARTUP_HOOKS",
+                "SLINT_FONT_PATH",
+                "CURL_HOME",
+                "HTTPS_PROXY",
+                "OPENSSL_CONF",
+                "__COMPAT_LAYER",
+                "ChocolateyInstall",
+                "CUSTOM_SECRET",
+            ] {
+                assert_eq!(find_var(vars, blocked), None, "{case} leaked {blocked}");
+            }
+        }
+
+        // 3. Omitting an optional Win32 folder (e.g. ProgramFiles(x86) on a
+        //    32-bit host) must NOT fall back to a spoofed caller value.
+        let mut minimal_ctx = base_ctx(None);
+        minimal_ctx.program_files_x86 = None;
+        minimal_ctx.common_program_files_x86 = None;
+        let minimal_vars = build_curated_env(&inherited, &minimal_ctx);
+        assert_eq!(find_var(&minimal_vars, "ProgramFiles(x86)"), None);
+        assert_eq!(find_var(&minimal_vars, "CommonProgramFiles(x86)"), None);
+
+        // 4. Real Win32 context resolves standard directories on this host.
+        #[cfg(windows)]
+        {
+            let live = live_system_env_context(&system_program("cmd.exe").unwrap(), None);
+            assert!(live.program_files.as_deref().is_some_and(Path::is_dir));
+            assert!(
+                live.common_program_files
+                    .as_deref()
+                    .is_some_and(Path::is_dir)
+            );
+            assert!(live.public_dir.as_deref().is_some_and(Path::is_dir));
+            assert!(live.user_profile.as_deref().is_some_and(Path::is_dir));
+            assert!(
+                live.user_profile
+                    .as_deref()
+                    .and_then(split_home_drive_path)
+                    .is_some()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fallback_temp_dir_rejects_hostile_unc_system_and_junction_candidates() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = crate::utils::test_tmp::TempDir::new("cmd_fallback_temp_validation");
+        let valid_local_tmp = base.create_dir("local_app_data_temp");
+        let valid_user_tmp = base.create_dir("valid_user_temp");
+        let victim = base.create_dir("victim");
+        let junction = base.join("junc_temp");
+        let made = std::process::Command::new(system_program("cmd.exe").unwrap())
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let expected_local =
+            crate::utils::acl::plain(&std::fs::canonicalize(&valid_local_tmp).unwrap());
+        let expected_user =
+            crate::utils::acl::plain(&std::fs::canonicalize(&valid_user_tmp).unwrap());
+
+        for (case, temp_val, tmp_val, expected) in [
+            (
+                "unc_share_rejected_without_touching_network",
+                r"\\attacker.invalid\share\tmp",
+                r"\\?\UNC\attacker.invalid\share\tmp",
+                expected_local.clone(),
+            ),
+            (
+                "system32_rejected",
+                r"C:\Windows\System32",
+                r"C:\Windows",
+                expected_local.clone(),
+            ),
+            (
+                "drive_root_and_relative_rejected",
+                r"C:\",
+                r"relative\tmp",
+                expected_local.clone(),
+            ),
+            (
+                "junction_temp_rejected",
+                junction.to_str().unwrap(),
+                r"C:\Program Files",
+                expected_local.clone(),
+            ),
+            (
+                "valid_temp_accepted",
+                valid_user_tmp.to_str().unwrap(),
+                r"\\attacker.invalid\share",
+                expected_user.clone(),
+            ),
+            (
+                "hostile_temp_falls_back_to_valid_tmp",
+                r"\\attacker.invalid\share",
+                valid_user_tmp.to_str().unwrap(),
+                expected_user,
+            ),
+        ] {
+            let inherited = vec![
+                (OsString::from("TEMP"), OsString::from(temp_val)),
+                (OsString::from("TMP"), OsString::from(tmp_val)),
+            ];
+            let chosen = safe_fallback_temp_dir_with(
+                &inherited,
+                Some(&valid_local_tmp),
+                None,
+                crate::utils::known_folders::validate_temp_dir,
+            )
+            .expect("validated fallback must resolve");
+            assert_eq!(chosen, expected, "case={case}");
+        }
+
+        let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_child_temp_dir_seam_respects_policy_elevation_acl_and_junctions() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base = crate::utils::test_tmp::TempDir::new("cmd_child_temp_seam");
+        let fallback = base.create_dir("fallback_tmp");
+        let sys_temp = base.create_dir("sim_system_temp");
+        let victim = base.create_dir("victim");
+
+        // 1. Standard + elevated + sandbox root creates and pins `<root>\tmp`.
+        let sandbox_root = base.join("WinMedic_standard");
+        {
+            let resolved = resolve_child_temp_dir_at(
+                Some(&sandbox_root),
+                Some(&sys_temp),
+                Some(fallback.clone()),
+                ChildTempPolicy::Standard,
+                true,
+                false,
+            )
+            .expect("standard sandbox temp resolves");
+            assert!(crate::utils::acl::same_final_path(
+                &sandbox_root.join("tmp"),
+                &resolved.path
+            ));
+            assert!(resolved.pinned.is_some());
+            assert!(
+                std::fs::rename(sandbox_root.join("tmp"), sandbox_root.join("tmp_moved")).is_err(),
+                "pinned temp dir must block rename while handle is held"
+            );
+        }
+
+        // 2. Standard + elevated + require_admin_acl=true rejects user-owned
+        //    sandbox dirs without creating `tmp` and falls back cleanly.
+        let user_root = base.create_dir("WinMedic_user_owned");
+        let rejected = resolve_child_temp_dir_at(
+            Some(&user_root),
+            Some(&sys_temp),
+            Some(fallback.clone()),
+            ChildTempPolicy::Standard,
+            true,
+            true,
+        )
+        .expect("falls back when user-owned root fails admin ACL check");
+        assert_eq!(rejected.path, fallback);
+        assert!(rejected.pinned.is_none());
+        assert!(
+            !user_root.join("tmp").exists(),
+            "must not create tmp inside untrusted user-owned root"
+        );
+
+        // 3. Standard + elevated + junction at app_root rejects junction
+        //    without creating `tmp` in victim and falls back to pinned sys_temp.
+        let junction_root = base.join("WinMedic_junc");
+        let made = std::process::Command::new(system_program("cmd.exe").unwrap())
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction_root)
+            .arg(&victim)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        let junc_res = resolve_child_temp_dir_at(
+            Some(&junction_root),
+            Some(&sys_temp),
+            Some(fallback.clone()),
+            ChildTempPolicy::Standard,
+            true,
+            false,
+        )
+        .expect("falls back to verified system_temp when app_root is a junction");
+        assert!(crate::utils::acl::same_final_path(
+            &sys_temp,
+            &junc_res.path
+        ));
+        assert!(junc_res.pinned.is_some());
+        assert!(
+            !victim.join("tmp").exists(),
+            "must never create tmp inside junction target"
+        );
+        drop(junc_res);
+        let _ = std::fs::remove_dir(&junction_root);
+
+        // 4. NoCreateAppTmp + elevated prefers existing sys_temp and never
+        //    creates a deleted/missing app_root.
+        let missing_root = base.join("WinMedic_deleted");
+        let no_create_res = resolve_child_temp_dir_at(
+            Some(&missing_root),
+            Some(&sys_temp),
+            Some(fallback.clone()),
+            ChildTempPolicy::NoCreateAppTmp,
+            true,
+            false,
+        )
+        .expect("NoCreateAppTmp resolves to existing system_temp");
+        assert!(crate::utils::acl::same_final_path(
+            &sys_temp,
+            &no_create_res.path
+        ));
+        assert!(!missing_root.exists());
+        drop(no_create_res);
+
+        // 5. NoCreateAppTmp + elevated + missing sys_temp reuses existing
+        //    `<root>\tmp` if present, without creating anything if absent.
+        let existing_only_res = resolve_child_temp_dir_at(
+            Some(&sandbox_root),
+            Some(&base.join("no_sys_temp")),
+            Some(fallback.clone()),
+            ChildTempPolicy::NoCreateAppTmp,
+            true,
+            false,
+        )
+        .expect("NoCreateAppTmp reuses existing app tmp");
+        assert!(crate::utils::acl::same_final_path(
+            &sandbox_root.join("tmp"),
+            &existing_only_res.path
+        ));
+        drop(existing_only_res);
+
+        // 6. Unelevated never touches app_root or sys_temp and returns fallback.
+        let unelevated_root = base.join("WinMedic_unelevated");
+        let unelevated = resolve_child_temp_dir_at(
+            Some(&unelevated_root),
+            Some(&sys_temp),
+            Some(fallback.clone()),
+            ChildTempPolicy::Standard,
+            false,
+            true,
+        )
+        .expect("unelevated returns fallback");
+        assert_eq!(unelevated.path, fallback);
+        assert!(unelevated.pinned.is_none());
+        assert!(!unelevated_root.exists());
+    }
+
+    const ENV_AUDIT_REPORT: &str = "WINMEDIC_ENV_AUDIT_REPORT";
+    const ENV_AUDIT_CANARY: &str = "WINMEDIC_UNTRUSTED_CANARY";
+
+    /// Spawns the test binary with hostile inherited variables and verifies
+    /// that real `cmd.exe` and `powershell.exe` children started through
+    /// `run_cmd` / `run_powershell` receive only the curated environment while
+    /// PowerShell CIM/WMI remains functional. Windowless, zero OS side effects.
+    #[cfg(windows)]
+    #[test]
+    fn spawned_children_receive_curated_env_and_drop_untrusted_vars() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = crate::utils::test_tmp::TempDir::new("cmd_curated_env_child");
+        let report = dir.join("env_audit.txt");
+        let mut hostile_path = OsString::from(r"C:\WinMedicFakeUserBin;");
+        if let Some(existing) = std::env::var_os("PATH") {
+            hostile_path.push(existing);
+        }
+
+        let (_, test_module) = module_path!().split_once("::").expect("a crate path");
+        let status = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                &format!("{test_module}::inspect_curated_child_env_helper"),
+                "--ignored",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(ENV_AUDIT_REPORT, &report)
+            .env(ENV_AUDIT_CANARY, "must-not-leak")
+            .env("COR_ENABLE_PROFILING", "1")
+            .env("PSExecutionPolicyPreference", "Bypass")
+            .env("PSModulePath", r"C:\WinMedicFakeUserModules")
+            .env("PATHEXT", ".VBS;.JS;.EVIL")
+            .env("ProgramFiles", r"C:\WinMedicSpoofedProgramFiles")
+            .env("TEMP", r"\\attacker.invalid\share\tmp")
+            .env("TMP", r"C:\Windows\System32")
+            .env("PATH", &hostile_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("the test binary starts");
+
+        assert!(status.success(), "child env audit helper failed");
+        let content = std::fs::read_to_string(&report).expect("audit report written");
+
+        let mut cmd_vars = std::collections::BTreeMap::<String, String>::new();
+        let mut ps_fields = std::collections::BTreeMap::<String, String>::new();
+        let mut section = "";
+        for line in content.lines() {
+            match line.trim() {
+                "[CMD]" => section = "cmd",
+                "[PS]" => section = "ps",
+                "" => {}
+                other => {
+                    if let Some((k, v)) = other.split_once('=') {
+                        match section {
+                            "cmd" => {
+                                cmd_vars.insert(k.to_ascii_uppercase(), v.to_string());
+                            }
+                            "ps" => {
+                                ps_fields.insert(k.to_string(), v.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify cmd.exe child dropped hostile vars and received curated system PATH.
+        assert!(!cmd_vars.contains_key(ENV_AUDIT_CANARY));
+        assert!(!cmd_vars.contains_key("COR_ENABLE_PROFILING"));
+        assert!(!cmd_vars.contains_key("PSEXECUTIONPOLICYPREFERENCE"));
+        assert!(!cmd_vars.contains_key("PSMODULEPATH"));
+        let cmd_path = cmd_vars.get("PATH").expect("cmd.exe PATH present");
+        assert!(
+            !cmd_path
+                .to_ascii_lowercase()
+                .contains("winmedicfakeuserbin"),
+            "cmd.exe PATH inherited untrusted entry: {cmd_path}"
+        );
+        assert!(cmd_vars.contains_key("SYSTEMROOT"));
+        assert!(cmd_vars.contains_key("COMSPEC"));
+        assert_eq!(
+            cmd_vars.get("PATHEXT").map(String::as_str),
+            Some(DEFAULT_PATHEXT)
+        );
+        let cmd_pf = cmd_vars
+            .get("PROGRAMFILES")
+            .expect("cmd.exe ProgramFiles present");
+        assert!(
+            !cmd_pf.eq_ignore_ascii_case(r"C:\WinMedicSpoofedProgramFiles"),
+            "cmd.exe ProgramFiles inherited spoofed value: {cmd_pf}"
+        );
+        let cmd_temp = cmd_vars.get("TEMP").expect("cmd.exe TEMP present");
+        assert!(
+            !cmd_temp.starts_with(r"\\") && !cmd_temp.eq_ignore_ascii_case(r"C:\Windows\System32"),
+            "cmd.exe TEMP inherited hostile fallback: {cmd_temp}"
+        );
+        assert_eq!(cmd_vars.get("TEMP"), cmd_vars.get("TMP"));
+
+        // Verify PowerShell child dropped hostile vars, pinned PSModulePath
+        // (PowerShell 5.1 itself prepends `Program Files\WindowsPowerShell\Modules`
+        // while keeping user paths out), and executed a real CIM/WMI query.
+        assert_eq!(ps_fields.get("CANARY").map(String::as_str), Some(""));
+        assert_eq!(ps_fields.get("COR").map(String::as_str), Some(""));
+        assert_eq!(ps_fields.get("POLICY").map(String::as_str), Some(""));
+        let expected_sys_modules = powershell_module_path(&system_program("powershell").unwrap())
+            .expect("PowerShell module path");
+        let ps_module_entries: Vec<PathBuf> = std::env::split_paths(
+            ps_fields
+                .get("PSMODULEPATH")
+                .expect("PowerShell PSModulePath reported"),
+        )
+        .collect();
+        assert!(
+            ps_module_entries.iter().any(|entry| entry
+                .as_os_str()
+                .eq_ignore_ascii_case(&expected_sys_modules)),
+            "pinned System32 Modules path missing: {ps_module_entries:?}"
+        );
+        assert!(
+            !ps_module_entries.iter().any(|entry| {
+                entry
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(r"C:\WinMedicFakeUserModules")
+            }),
+            "inherited PSModulePath leaked into PowerShell: {ps_module_entries:?}"
+        );
+        assert!(
+            !ps_fields
+                .get("CIM_CAPTION")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty(),
+            "PowerShell CIM query returned empty caption: {ps_fields:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by spawned_children_receive_curated_env_and_drop_untrusted_vars"]
+    fn inspect_curated_child_env_helper() {
+        let Some(report) = std::env::var_os(ENV_AUDIT_REPORT).map(PathBuf::from) else {
+            return;
+        };
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let (cmd_out, ps_out) = runtime.block_on(async {
+            let cmd_out = run_cmd("cmd.exe", &["/c", "set"], Duration::from_secs(30))
+                .await
+                .expect("cmd.exe runs");
+            let ps_script = format!(
+                concat!(
+                    "$os = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).Caption; ",
+                    "\"CANARY=$($env:{canary})\"; ",
+                    "\"COR=$($env:COR_ENABLE_PROFILING)\"; ",
+                    "\"POLICY=$($env:PSExecutionPolicyPreference)\"; ",
+                    "\"PSMODULEPATH=$($env:PSModulePath)\"; ",
+                    "\"CIM_CAPTION=$os\""
+                ),
+                canary = ENV_AUDIT_CANARY
+            );
+            let ps_out = run_powershell(&ps_script, Duration::from_secs(60))
+                .await
+                .expect("powershell runs");
+            (cmd_out, ps_out)
+        });
+        assert!(cmd_out.success, "cmd.exe failed: {}", cmd_out.stderr);
+        assert!(ps_out.success, "powershell failed: {}", ps_out.stderr);
+        let combined = format!("[CMD]\n{}\n[PS]\n{}\n", cmd_out.stdout, ps_out.stdout);
+        std::fs::write(report, combined).expect("report written");
     }
 }
