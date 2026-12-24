@@ -140,25 +140,56 @@ impl Removal {
     /// WinMedic's own.
     ///
     /// Package-manager executables (`winget.exe`, `choco.exe`) are included in
-    /// the elevated cleanup script ONLY when their full path chain is strictly
-    /// admin-only (`acl::admin_only_problem(path).is_none()`), eliminating
-    /// elevated TOCTOU code execution through user-writable directories such
-    /// as `%LOCALAPPDATA%\Microsoft\WindowsApps` or non-admin Chocolatey roots.
+    /// the elevated cleanup script ONLY when verified against Medium-to-High
+    /// LPE:
+    /// - `choco.exe` must pass strict `acl::admin_only_problem(path).is_none()`.
+    /// - `winget.exe` must pass [`is_trusted_winget_exe`] (either a standalone
+    ///   admin-only executable, or the verified `Program Files\WindowsApps\
+    ///   Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe\winget.exe` binary,
+    ///   which [`Self::start_cleanup`] activates via a fresh `SDDL_ADMIN_ONLY`
+    ///   staged `IO_REPARSE_TAG_APPEXECLINK` so neither `%LOCALAPPDATA%` LPE
+    ///   nor direct-execution `WIN://SYSAPPID` `ERROR_ACCESS_DENIED` can occur).
     pub fn of(
         exe: &Path,
         folders: Vec<PathBuf>,
         pid: u32,
         winget_exe: Option<PathBuf>,
     ) -> Result<Self, String> {
-        Self::of_with_trust(exe, folders, pid, winget_exe, is_admin_only_exe)
+        Self::of_with_trust_split(
+            exe,
+            folders,
+            pid,
+            winget_exe,
+            is_trusted_winget_exe,
+            is_admin_only_exe,
+        )
     }
 
+    #[cfg(test)]
     fn of_with_trust(
         exe: &Path,
         folders: Vec<PathBuf>,
         pid: u32,
         winget_exe: Option<PathBuf>,
         is_trusted_exe: impl Fn(&Path) -> bool,
+    ) -> Result<Self, String> {
+        Self::of_with_trust_split(
+            exe,
+            folders,
+            pid,
+            winget_exe,
+            &is_trusted_exe,
+            &is_trusted_exe,
+        )
+    }
+
+    fn of_with_trust_split(
+        exe: &Path,
+        folders: Vec<PathBuf>,
+        pid: u32,
+        winget_exe: Option<PathBuf>,
+        is_trusted_winget: impl Fn(&Path) -> bool,
+        is_trusted_choco: impl Fn(&Path) -> bool,
     ) -> Result<Self, String> {
         // Started through WinGet's link, the running file is the link; the
         // program is where it points, and both go.
@@ -226,7 +257,7 @@ impl Removal {
         // the folder it is in. Never execute a user-writable `choco.exe` from
         // the elevated cleanup PowerShell.
         let chocolatey = chocolatey_exe_candidate(&target)
-            .filter(|choco| is_trusted_exe(choco))
+            .filter(|choco| is_trusted_choco(choco))
             .zip(target.parent())
             .map(|(choco_exe, tools)| ChocolateyInstall {
                 choco_exe,
@@ -242,24 +273,31 @@ impl Removal {
         // Regardless of whether WinMedic itself is a per-user or machine-scope
         // WinGet install, the cleanup PowerShell runs elevated: never invoke a
         // user-writable `winget.exe` (including `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`,
-        // which a medium-integrity process could swap during `Wait-Process`).
-        let mut winget_package_folder = None;
+        // which a medium-integrity owner can retarget via `FILE_WRITE_ATTRIBUTES`
+        // + `FSCTL_SET_REPARSE_POINT` even while held open without write/delete
+        // sharing).
+        //
+        // Decouple recording the emptied WinGet package folder(s) from
+        // `winget_exe` availability/trust so leftover `WinGet\Packages\<code>`
+        // directories are never orphaned when `winget.exe` is unavailable or
+        // fails.
+        let winget_info = winget_package_info(&target);
         let winget = winget_exe.and_then(|winget_exe| {
-            let (product_code, package_dir) = winget_package_info(&target)?;
-            if !is_trusted_exe(&winget_exe) {
+            let (product_code, _) = winget_info.as_ref()?;
+            if !is_trusted_winget(&winget_exe) {
                 return None;
             }
-            winget_package_folder = Some(package_dir);
             Some(WingetInstall {
-                product_code,
+                product_code: product_code.clone(),
                 winget_exe,
             })
         });
-        if let Some(package_dir) = winget_package_folder {
-            // WinGet removes its package folder itself. Should it leave the
-            // folder behind (e.g. because an update leftover sat beside
-            // `winmedic.exe`), remove the emptied subdirectories up to the
-            // package folder after `$files` deletion (innermost first).
+        if let Some((_, package_dir)) = winget_info {
+            // WinGet removes its package folder itself when it runs. Should it
+            // leave the folder behind (e.g. because an update leftover sat
+            // beside `winmedic.exe`, or because `winget` was unavailable or
+            // failed), remove the emptied subdirectories up to the package
+            // folder after `$files` deletion (innermost first).
             let package_depth = package_dir.components().count();
             let mut dir = target.parent();
             while let Some(current) = dir {
@@ -313,14 +351,20 @@ impl Removal {
     /// explicit ancestor and target reparse-point checks so an unprivileged
     /// directory junction, mount point, or symlink swap cannot hijack elevated
     /// deletion (#9). Errors are silent because nobody is left to read them.
+    ///
+    /// In production, [`Self::start_cleanup`] stages an `SDDL_ADMIN_ONLY`
+    /// `IO_REPARSE_TAG_APPEXECLINK` for `Program Files\WindowsApps` WinGet
+    /// targets so Windows injects the `WIN://SYSAPPID` token claim without
+    /// ever executing a user-writable `%LOCALAPPDATA%` alias.
     pub fn cleanup_script(&self) -> String {
-        self.cleanup_script_with_pins(false, false)
+        self.cleanup_script_with_pins(false, false, WingetInvocation::Direct)
     }
 
     fn cleanup_script_with_pins(
         &self,
         release_before_pm: bool,
         release_before_folders: bool,
+        winget_invocation: WingetInvocation<'_>,
     ) -> String {
         let mut script = String::from("$ErrorActionPreference = 'SilentlyContinue'; ");
         if release_before_pm {
@@ -380,15 +424,35 @@ impl Removal {
             let _ = write!(script, "{}; ", ps_dispose_handles("$_pmh"));
         }
         if let Some(winget) = &self.winget {
-            // `--force`: an update WinMedic installed itself changed the
-            // file WinGet remembers, and WinGet refuses to remove a
-            // changed file without it.
-            let _ = write!(
-                script,
-                "& {} uninstall --product-code {} --force --silent --disable-interactivity | Out-Null; ",
-                ps_single_quoted(&winget.winget_exe.to_string_lossy()),
-                ps_single_quoted(&winget.product_code),
-            );
+            match winget_invocation {
+                WingetInvocation::Direct => {
+                    // `--force`: an update WinMedic installed itself changed the
+                    // file WinGet remembers, and WinGet refuses to remove a
+                    // changed file without it.
+                    let _ = write!(
+                        script,
+                        "& {} uninstall --product-code {} --force --silent --disable-interactivity | Out-Null; ",
+                        ps_single_quoted(&winget.winget_exe.to_string_lossy()),
+                        ps_single_quoted(&winget.product_code),
+                    );
+                }
+                WingetInvocation::Staged(staged) => {
+                    // Invoke the fresh `SDDL_ADMIN_ONLY` `IO_REPARSE_TAG_APPEXECLINK`
+                    // so Windows activates `Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget`
+                    // with the required `WIN://SYSAPPID` claim, then immediately
+                    // delete the staged alias file and its empty staging folder.
+                    let staged_exe = ps_single_quoted(&staged.exe.to_string_lossy());
+                    let staged_dir = ps_single_quoted(&staged.dir.to_string_lossy());
+                    let _ = write!(
+                        script,
+                        "& {staged_exe} uninstall --product-code {} --force --silent --disable-interactivity | Out-Null; \
+                         $null = _rm {staged_exe} $true; \
+                         try {{ if (_nr {staged_dir}) {{ [System.IO.Directory]::Delete({staged_dir}, $false) }} }} catch {{ }}; ",
+                        ps_single_quoted(&winget.product_code),
+                    );
+                }
+                WingetInvocation::Skip => {}
+            }
         }
         if let Some(chocolatey) = &self.chocolatey {
             // `-y`: nobody is there to answer a question.
@@ -528,15 +592,17 @@ impl Removal {
                     push_once(&mut plan.permanent, packages_parent.to_path_buf());
                 }
             } else if is_program_folder(parent) {
-                push_once(&mut plan.before_program_folders, parent.to_path_buf());
-                if let Some(grandparent) = parent.parent()
-                    && grandparent.file_name().is_some()
-                    && !is_admin_only(grandparent)
-                {
-                    if is_program_folder(grandparent) {
-                        push_once(&mut plan.before_program_folders, grandparent.to_path_buf());
+                let mut current = Some(parent);
+                while let Some(dir) = current {
+                    if dir.file_name().is_none() || is_admin_only(dir) {
+                        break;
+                    }
+                    if is_program_folder(dir) {
+                        push_once(&mut plan.before_program_folders, dir.to_path_buf());
+                        current = dir.parent();
                     } else {
-                        push_once(&mut plan.permanent, grandparent.to_path_buf());
+                        push_once(&mut plan.permanent, dir.to_path_buf());
+                        break;
                     }
                 }
             } else {
@@ -561,28 +627,59 @@ impl Removal {
         use std::process::Stdio;
 
         #[cfg(windows)]
+        let (staged_winget, skip_winget): (Option<StagedWingetAlias>, bool) = match &self.winget {
+            Some(winget) if is_trusted_winget_windows_apps_target(&winget.winget_exe) => {
+                // Never execute `C:\Program Files\WindowsApps\...\winget.exe`
+                // directly (hits conditional `WIN://SYSAPPID` ACCESS_DENIED)
+                // and never execute `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`
+                // (Medium-to-High LPE). Stage a fresh `SDDL_ADMIN_ONLY`
+                // `IO_REPARSE_TAG_APPEXECLINK` instead; if staging fails, skip
+                // `winget` gracefully so `winmedic.exe` and its emptied package
+                // folder are still removed cleanly.
+                match stage_admin_winget_alias(&winget.winget_exe) {
+                    Ok(staged) => (Some(staged), false),
+                    Err(_) => (None, true),
+                }
+            }
+            _ => (None, false),
+        };
+        #[cfg(not(windows))]
+        let (staged_winget, skip_winget): (Option<StagedWingetAlias>, bool) = (None, false);
+
+        #[cfg(windows)]
         let (permanent_handles, pre_pm_handles, pre_folder_handles): (
             Vec<std::fs::File>,
             Vec<std::fs::File>,
             Vec<std::fs::File>,
         ) = {
-            let plan = self.dirs_to_pin_for_cleanup();
-            let permanent = plan
-                .permanent
-                .into_iter()
-                .map(|dir| pin_dir_no_delete(&dir))
-                .collect::<Result<Vec<_>, _>>()?;
-            let pre_pm = plan
-                .before_package_manager
-                .into_iter()
-                .map(|dir| pin_dir_no_delete(&dir))
-                .collect::<Result<Vec<_>, _>>()?;
-            let pre_folder = plan
-                .before_program_folders
-                .into_iter()
-                .map(|dir| pin_dir_no_delete(&dir))
-                .collect::<Result<Vec<_>, _>>()?;
-            (permanent, pre_pm, pre_folder)
+            let mut plan = self.dirs_to_pin_for_cleanup();
+            if skip_winget && self.chocolatey.is_none() {
+                // No package manager will run before `$files` deletion: keep
+                // WinGet package directory pins held across `$files` deletion
+                // and release them right before `[System.IO.Directory]::Delete`.
+                for dir in std::mem::take(&mut plan.before_package_manager) {
+                    push_once(&mut plan.before_program_folders, dir);
+                }
+            }
+            let pin_all = |dirs: Vec<PathBuf>| -> Result<Vec<std::fs::File>, String> {
+                dirs.into_iter()
+                    .map(|dir| pin_dir_no_delete(&dir))
+                    .collect()
+            };
+            let pinned = pin_all(plan.permanent).and_then(|permanent| {
+                let pre_pm = pin_all(plan.before_package_manager)?;
+                let pre_folder = pin_all(plan.before_program_folders)?;
+                Ok((permanent, pre_pm, pre_folder))
+            });
+            match pinned {
+                Ok(handles) => handles,
+                Err(err) => {
+                    if let Some(staged) = staged_winget.as_ref() {
+                        staged.cleanup_now();
+                    }
+                    return Err(err);
+                }
+            }
         };
         #[cfg(windows)]
         let (has_pre_pm, has_pre_folder) =
@@ -590,8 +687,23 @@ impl Removal {
         #[cfg(not(windows))]
         let (has_pre_pm, has_pre_folder) = (false, false);
         let needs_stdin = has_pre_pm || has_pre_folder;
+        let winget_invocation = if let Some(staged) = staged_winget.as_ref() {
+            WingetInvocation::Staged(staged)
+        } else if skip_winget {
+            WingetInvocation::Skip
+        } else {
+            WingetInvocation::Direct
+        };
 
-        let powershell = system_program("powershell.exe")?;
+        let powershell = match system_program("powershell.exe") {
+            Ok(ps) => ps,
+            Err(err) => {
+                if let Some(staged) = staged_winget.as_ref() {
+                    staged.cleanup_now();
+                }
+                return Err(err);
+            }
+        };
         let mut cmd = std::process::Command::new(&powershell);
         let child_env = curated_child_env(&powershell, ChildTempPolicy::NoCreateAppTmp);
         child_env.apply_std(&mut cmd);
@@ -599,7 +711,7 @@ impl Removal {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            &self.cleanup_script_with_pins(has_pre_pm, has_pre_folder),
+            &self.cleanup_script_with_pins(has_pre_pm, has_pre_folder, winget_invocation),
         ])
         .stdin(if needs_stdin {
             Stdio::piped()
@@ -617,9 +729,17 @@ impl Removal {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("could not start the step that deletes winmedic.exe: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(staged) = staged_winget.as_ref() {
+                    staged.cleanup_now();
+                }
+                return Err(format!(
+                    "could not start the step that deletes winmedic.exe: {e}"
+                ));
+            }
+        };
 
         #[cfg(windows)]
         {
@@ -660,6 +780,9 @@ impl Removal {
             if let Err(err) = transfer {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(staged) = staged_winget.as_ref() {
+                    staged.cleanup_now();
+                }
                 return Err(err);
             }
         }
@@ -681,6 +804,37 @@ struct CleanupPinPlan {
     permanent: Vec<PathBuf>,
     before_package_manager: Vec<PathBuf>,
     before_program_folders: Vec<PathBuf>,
+}
+
+/// How [`Removal::cleanup_script_with_pins`] invokes WinGet when `self.winget`
+/// is configured.
+enum WingetInvocation<'a> {
+    /// Invoke `winget.winget_exe` directly (for standalone admin-only binaries
+    /// or test stand-ins).
+    Direct,
+    /// Invoke a freshly staged `SDDL_ADMIN_ONLY` `IO_REPARSE_TAG_APPEXECLINK`
+    /// and immediately delete the staged alias and staging folder afterward.
+    Staged(&'a StagedWingetAlias),
+    /// Skip invoking WinGet (e.g. when staging an admin-only alias failed);
+    /// `winmedic.exe` and its emptied package folder are still removed cleanly.
+    Skip,
+}
+
+/// Temporary `SDDL_ADMIN_ONLY` staging directory holding a freshly synthesized
+/// canonical `IO_REPARSE_TAG_APPEXECLINK` for `Microsoft.DesktopAppInstaller`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedWingetAlias {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl StagedWingetAlias {
+    /// Best-effort immediate cleanup used only when spawning the cleanup
+    /// PowerShell fails before handing ownership of the staged alias to it.
+    fn cleanup_now(&self) {
+        let _ = std::fs::remove_file(&self.exe);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
 }
 
 /// Pure-.NET PowerShell snippet that closes every duplicated kernel `HANDLE`
@@ -933,36 +1087,83 @@ fn chocolatey_root(exe: &Path) -> Option<PathBuf> {
     lib.parent().map(Path::to_path_buf)
 }
 
-/// `winget.exe` at an admin-only path that elevated PowerShell can execute
-/// without a TOCTOU swap window.
+/// Official Microsoft Desktop App Installer (`winget`) MSIX identity.
 ///
-/// Never returns the user-writable `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`
-/// alias directly: if that alias is an authentic `IO_REPARSE_TAG_APPEXECLINK`,
-/// resolves it to its target under `Program Files\WindowsApps` and returns that
-/// target ONLY if it passes [`is_admin_only_exe`]. Otherwise returns `None` so
-/// elevated self-removal skips invoking `winget.exe` rather than risking
-/// medium-to-high privilege escalation.
+/// The publisher hash `8wekyb3d8bbwe` is cryptographically bound by Windows
+/// AppX signature verification to Microsoft Corporation's signing certificate,
+/// so an unprivileged user cannot sideload an impostor package under this
+/// PackageFamilyName.
+const WINGET_PACKAGE_FAMILY_NAME: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe";
+const WINGET_APP_USER_MODEL_ID: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget";
+const WINGET_PACKAGE_PREFIX: &str = "Microsoft.DesktopAppInstaller_";
+const WINGET_PACKAGE_SUFFIX: &str = "__8wekyb3d8bbwe";
+const WINGET_EXE_NAME: &str = "winget.exe";
+
+/// Parsed version-3 `IO_REPARSE_TAG_APPEXECLINK` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppExecLink {
+    package_family_name: String,
+    app_user_model_id: String,
+    target_path: PathBuf,
+}
+
+/// Resolve WinGet's verified binary path under `Program Files\WindowsApps` (or
+/// an admin-only standalone binary) without ever returning the user-writable
+/// `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` alias.
+///
+/// ## Threat model (Windows 10 / 11 Medium-to-High LPE & `WIN://SYSAPPID`)
+/// 1. **Why `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` is never executed
+///    by elevated PowerShell:** The directory and alias file are owned by the
+///    interactive user with Full Control (`FA`). Even if elevated WinMedic
+///    validates the alias and holds it open with `FILE_SHARE_READ` (blocking
+///    `DELETE` and `FILE_WRITE_DATA`), the user can still open their own file
+///    with `FILE_WRITE_ATTRIBUTES` (which bypasses NTFS `IoCheckShareAccess`)
+///    and invoke `FSCTL_SET_REPARSE_POINT(IO_REPARSE_TAG_APPEXECLINK)` at
+///    Medium IL (no `SeCreateSymbolicLinkPrivilege` required!) during
+///    `Wait-Process` to redirect execution to an arbitrary attacker binary as
+///    Administrator.
+/// 2. **Why `C:\Program Files\WindowsApps\...\winget.exe` is not spawned
+///    directly:** First, `C:\Program Files\WindowsApps` is locked down to
+///    `TrustedInstaller`/`SYSTEM` and denies `READ_CONTROL`, causing naive
+///    `acl::admin_only_problem` to fail closed. Second, `winget.exe` inside
+///    `WindowsApps` grants `BUILTIN\Users` execute access (`0x1200a9`) ONLY
+///    conditionally when `(WIN://SYSAPPID Contains "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe")`
+///    (and grants `BUILTIN\Administrators` no file ACE at all), so direct
+///    `CreateProcess` without AppExecLink activation fails with
+///    `ERROR_ACCESS_DENIED` on Windows 10 and affected Windows 11 builds.
+/// 3. **Safe resolution + admin-only staged activation:** We read `%LOCALAPPDATA%`
+///    via `SHGetKnownFolderPath` (never `%LOCALAPPDATA%` env var), strictly
+///    validate all three fields (`PackageFamilyName`, `AppUserModelId`, and
+///    `TargetPath` under `Program Files\WindowsApps\Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe\winget.exe`),
+///    verify the `WindowsApps` ACL chain via [`acl::admin_only_windows_apps_problem`]
+///    (requiring `Program Files` as `Part::Store`, `WindowsApps` as non-reparse
+///    dir, package dir as `Part::Store`, and `winget.exe` as `Part::File`), and
+///    then in [`Removal::start_cleanup`] synthesize a fresh canonical
+///    `IO_REPARSE_TAG_APPEXECLINK` inside an `SDDL_ADMIN_ONLY` temp folder under
+///    `%SystemRoot%\Temp` that no Medium-IL process can open or retarget,
+///    removing both the staged alias and staging folder immediately after
+///    `winget` exits.
 fn winget_exe() -> Option<PathBuf> {
-    let exe = dirs::data_local_dir()?
+    let exe = crate::utils::known_folders::local_app_data()?
         .join("Microsoft")
         .join("WindowsApps")
-        .join("winget.exe");
+        .join(WINGET_EXE_NAME);
     resolve_trusted_winget_exe(&exe)
 }
 
-/// Resolve `candidate` to an admin-only `winget.exe` path, or `None` if no
-/// admin-only executable can be verified.
+/// Resolve `candidate` to a verified `winget.exe` path, or `None` if no
+/// trusted executable can be verified.
 fn resolve_trusted_winget_exe(candidate: &Path) -> Option<PathBuf> {
-    if is_admin_only_exe(candidate) {
+    if is_trusted_winget_exe(candidate) {
         return Some(candidate.to_path_buf());
     }
     #[cfg(windows)]
     {
-        if let Some(target) = read_app_exec_link_target(candidate)
-            && is_admin_windows_apps_target(&target)
-            && is_admin_only_exe(&target)
+        if let Some(link) = read_app_exec_link(candidate)
+            && is_official_winget_app_exec_link(&link)
+            && acl::admin_only_windows_apps_problem(&link.target_path).is_none()
         {
-            return Some(target);
+            return Some(link.target_path);
         }
     }
     None
@@ -975,14 +1176,36 @@ fn is_admin_only_exe(exe: &Path) -> bool {
     acl::admin_only_problem(exe).is_none()
 }
 
-/// Whether `target` (the resolved target path stored inside an AppExecLink
-/// reparse point) lives directly under `<drive>:\Program Files\WindowsApps\`
-/// (or `Program Files (x86)`) with no traversal components.
-fn is_admin_windows_apps_target(target: &Path) -> bool {
+/// Whether `exe` is a trusted WinGet executable: either strictly admin-only on
+/// every ancestor ([`is_admin_only_exe`]), or the official
+/// `Program Files\WindowsApps\Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe\winget.exe`
+/// target verified via [`acl::admin_only_windows_apps_problem`].
+fn is_trusted_winget_exe(exe: &Path) -> bool {
+    is_admin_only_exe(exe)
+        || (is_trusted_winget_windows_apps_target(exe)
+            && acl::admin_only_windows_apps_problem(exe).is_none())
+}
+
+/// Whether `link` carries the exact official Microsoft Desktop App Installer
+/// `PackageFamilyName`, `AppUserModelId`, and `Program Files\WindowsApps`
+/// `winget.exe` target path.
+fn is_official_winget_app_exec_link(link: &AppExecLink) -> bool {
+    link.package_family_name
+        .eq_ignore_ascii_case(WINGET_PACKAGE_FAMILY_NAME)
+        && link
+            .app_user_model_id
+            .eq_ignore_ascii_case(WINGET_APP_USER_MODEL_ID)
+        && is_trusted_winget_windows_apps_target(&link.target_path)
+}
+
+/// Whether `target` matches
+/// `<drive>:\Program Files[(x86)]\WindowsApps\Microsoft.DesktopAppInstaller_<ver>_<arch>__8wekyb3d8bbwe\winget.exe`
+/// with no traversal components or nested subdirectories.
+fn is_trusted_winget_windows_apps_target(target: &Path) -> bool {
     use std::path::{Component, Prefix};
 
     let components: Vec<Component<'_>> = target.components().collect();
-    if components.len() < 6 {
+    if components.len() != 6 {
         return false;
     }
     if components
@@ -998,15 +1221,21 @@ fn is_admin_windows_apps_target(target: &Path) -> bool {
     if !has_drive_prefix || !matches!(components[1], Component::RootDir) {
         return false;
     }
-    let (Component::Normal(program_files), Component::Normal(windows_apps)) =
-        (components[2], components[3])
+    let (
+        Component::Normal(program_files),
+        Component::Normal(windows_apps),
+        Component::Normal(package_dir),
+        Component::Normal(exe_name),
+    ) = (components[2], components[3], components[4], components[5])
     else {
         return false;
     };
-    let Some(program_files) = program_files.to_str() else {
-        return false;
-    };
-    let Some(windows_apps) = windows_apps.to_str() else {
+    let (Some(program_files), Some(windows_apps), Some(package_dir), Some(exe_name)) = (
+        program_files.to_str(),
+        windows_apps.to_str(),
+        package_dir.to_str(),
+        exe_name.to_str(),
+    ) else {
         return false;
     };
     let is_program_files = program_files.eq_ignore_ascii_case("Program Files")
@@ -1014,22 +1243,23 @@ fn is_admin_windows_apps_target(target: &Path) -> bool {
     if !is_program_files || !windows_apps.eq_ignore_ascii_case("WindowsApps") {
         return false;
     }
-    // Must be inside a package folder beneath WindowsApps and end with `.exe`.
-    components[4..]
-        .iter()
-        .all(|c| matches!(c, Component::Normal(_)))
-        && target
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    if !exe_name.eq_ignore_ascii_case(WINGET_EXE_NAME) {
+        return false;
+    }
+    let lower_pkg = package_dir.to_ascii_lowercase();
+    let lower_prefix = WINGET_PACKAGE_PREFIX.to_ascii_lowercase();
+    let lower_suffix = WINGET_PACKAGE_SUFFIX.to_ascii_lowercase();
+    lower_pkg.starts_with(&lower_prefix)
+        && lower_pkg.ends_with(&lower_suffix)
+        && lower_pkg.len() > lower_prefix.len() + lower_suffix.len()
 }
 
 /// Reparse tag for Windows App Execution Aliases (`IO_REPARSE_TAG_APPEXECLINK`).
 const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
 
-/// Parse the target executable path (3rd NUL-terminated UTF-16LE string in a
-/// version-3 `IO_REPARSE_TAG_APPEXECLINK` `REPARSE_DATA_BUFFER`).
-fn parse_app_exec_link_target(buf: &[u8]) -> Option<PathBuf> {
+/// Parse a version-3 `IO_REPARSE_TAG_APPEXECLINK` `REPARSE_DATA_BUFFER` into
+/// its `PackageFamilyName`, `AppUserModelId`, and `TargetPath` fields.
+fn parse_app_exec_link(buf: &[u8]) -> Option<AppExecLink> {
     // 8-byte REPARSE_DATA_BUFFER header + 4-byte Version field.
     if buf.len() < 12 {
         return None;
@@ -1054,23 +1284,100 @@ fn parse_app_exec_link_target(buf: &[u8]) -> Option<PathBuf> {
         .iter()
         .map(|&pair| u16::from_le_bytes(pair))
         .collect();
-    // Fields: [0] PackageId, [1] AppUserModelId, [2] TargetPath.
-    let target_units = units.split(|&u| u == 0).nth(2)?;
-    if target_units.is_empty() {
-        return None;
-    }
+    // Fields: [0] PackageFamilyName, [1] AppUserModelId, [2] TargetPath.
+    let mut fields = units.split(|&u| u == 0);
+    let pfn_units = fields.next().filter(|s| !s.is_empty())?;
+    let aumid_units = fields.next().filter(|s| !s.is_empty())?;
+    let target_units = fields.next().filter(|s| !s.is_empty())?;
+
+    let package_family_name = String::from_utf16(pfn_units).ok()?;
+    let app_user_model_id = String::from_utf16(aumid_units).ok()?;
     let target = String::from_utf16(target_units).ok()?;
-    Some(acl::plain(Path::new(&target)))
+    Some(AppExecLink {
+        package_family_name,
+        app_user_model_id,
+        target_path: acl::plain(Path::new(&target)),
+    })
 }
 
-/// Read the `IO_REPARSE_TAG_APPEXECLINK` target path from `path` via the
-/// central non-following reparse reader in [`acl::read_reparse_data`]. Returns
-/// `None` if `path` is missing, is a regular file, or carries any other
-/// reparse tag.
+/// Serialize a canonical version-3 `IO_REPARSE_TAG_APPEXECLINK`
+/// `REPARSE_DATA_BUFFER` for official WinGet targeting `target`.
+///
+/// Returns `None` if `target` fails [`is_trusted_winget_windows_apps_target`]
+/// or cannot be represented as UTF-8 / fits outside the u16 reparse data limit.
+fn build_winget_app_exec_link_buffer(target: &Path) -> Option<Vec<u8>> {
+    if !is_trusted_winget_windows_apps_target(target) {
+        return None;
+    }
+    let target_str = target.to_str()?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&3u32.to_le_bytes());
+    // Standard Windows version-3 AppExecLink fields:
+    // [0] PackageFamilyName, [1] AppUserModelId, [2] TargetPath, [3] AppType ("0" = desktop).
+    for field in [
+        WINGET_PACKAGE_FAMILY_NAME,
+        WINGET_APP_USER_MODEL_ID,
+        target_str,
+        "0",
+    ] {
+        for unit in field.encode_utf16() {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u16.to_le_bytes());
+    }
+    let data_len = u16::try_from(payload.len()).ok()?;
+    let mut buf = Vec::with_capacity(8 + payload.len());
+    buf.extend_from_slice(&IO_REPARSE_TAG_APPEXECLINK.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&payload);
+    Some(buf)
+}
+
+/// Read the `IO_REPARSE_TAG_APPEXECLINK` metadata from `path` via the central
+/// non-following reparse reader in [`acl::read_reparse_data`]. Returns `None`
+/// if `path` is missing, is a regular file, or carries any other reparse tag.
 #[cfg(windows)]
-fn read_app_exec_link_target(path: &Path) -> Option<PathBuf> {
+fn read_app_exec_link(path: &Path) -> Option<AppExecLink> {
     let buffer = acl::read_reparse_data(path).ok()?;
-    parse_app_exec_link_target(&buffer)
+    parse_app_exec_link(&buffer)
+}
+
+/// Stage a fresh canonical `IO_REPARSE_TAG_APPEXECLINK` for `target` inside a
+/// newly created unique subdirectory under `base_dir`. When `require_admin_acl`
+/// is `true`, both the staging directory and the alias file receive
+/// `SDDL_ADMIN_ONLY`, blocking all non-admin read/write/delete/reparse access.
+#[cfg(windows)]
+fn stage_winget_alias_in(
+    base_dir: &Path,
+    target: &Path,
+    require_admin_acl: bool,
+) -> Result<StagedWingetAlias, String> {
+    let reparse_buf = build_winget_app_exec_link_buffer(target).ok_or_else(|| {
+        format!(
+            "refusing to stage AppExecLink for untrusted WinGet target {}",
+            target.display()
+        )
+    })?;
+    let dir = acl::create_unique_admin_temp_dir(base_dir, "winmedic-winget", require_admin_acl)
+        .map_err(|e| format!("could not create WinGet staging dir: {e}"))?;
+    let exe = dir.join(WINGET_EXE_NAME);
+    if let Err(err) = acl::write_reparse_data_new_file(&exe, &reparse_buf, require_admin_acl) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(format!(
+            "could not create staged WinGet AppExecLink {}: {err}",
+            exe.display()
+        ));
+    }
+    Ok(StagedWingetAlias { dir, exe })
+}
+
+/// Stage an `SDDL_ADMIN_ONLY` `IO_REPARSE_TAG_APPEXECLINK` under
+/// `%SystemRoot%\Temp` for elevated WinGet uninstall.
+#[cfg(windows)]
+fn stage_admin_winget_alias(target: &Path) -> Result<StagedWingetAlias, String> {
+    let win_temp = crate::utils::cmd::windows_root().join("Temp");
+    stage_winget_alias_in(&win_temp, target, true)
 }
 
 /// Add `path` unless it is there already, compared the way Windows does.
@@ -1911,56 +2218,162 @@ mod tests {
 
     #[test]
     fn app_exec_link_target_parsing_and_validation() {
+        let valid_target = r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0_x64__8wekyb3d8bbwe\winget.exe";
         let valid = build_app_exec_link_buffer(
             IO_REPARSE_TAG_APPEXECLINK,
             3,
             &[
-                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
-                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget",
-                r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0_x64__8wekyb3d8bbwe\winget.exe",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                valid_target,
+                "0",
             ],
         );
-        let parsed = parse_app_exec_link_target(&valid).expect("valid AppExecLink");
-        assert!(
-            is_admin_windows_apps_target(&parsed),
-            "{}",
-            parsed.display()
+        let parsed = parse_app_exec_link(&valid).expect("valid AppExecLink");
+        assert!(is_official_winget_app_exec_link(&parsed), "{parsed:?}");
+
+        // Canonical re-serialization round-trips cleanly and rejects untrusted targets.
+        let canonical_buf =
+            build_winget_app_exec_link_buffer(Path::new(valid_target)).expect("canonical buffer");
+        assert_eq!(parse_app_exec_link(&canonical_buf), Some(parsed));
+        assert_eq!(
+            build_winget_app_exec_link_buffer(Path::new(
+                r"C:\Users\Bob\AppData\Local\Microsoft\WindowsApps\winget.exe"
+            )),
+            None
         );
 
-        // Wrong reparse tag (e.g. symlink) must be rejected.
-        let symlink_tag = build_app_exec_link_buffer(
-            0xA000_000C,
-            3,
-            &[
-                "pkg",
-                "aumid",
-                r"C:\Program Files\WindowsApps\pkg\winget.exe",
-            ],
-        );
-        assert_eq!(parse_app_exec_link_target(&symlink_tag), None);
+        // Table-driven negative AppExecLink parsing cases.
+        for (case, tag, version, fields) in [
+            (
+                "wrong_reparse_tag_symlink",
+                0xA000_000Cu32,
+                3u32,
+                vec![
+                    WINGET_PACKAGE_FAMILY_NAME,
+                    WINGET_APP_USER_MODEL_ID,
+                    valid_target,
+                ],
+            ),
+            (
+                "wrong_version",
+                IO_REPARSE_TAG_APPEXECLINK,
+                2,
+                vec![
+                    WINGET_PACKAGE_FAMILY_NAME,
+                    WINGET_APP_USER_MODEL_ID,
+                    valid_target,
+                ],
+            ),
+            (
+                "missing_target_field",
+                IO_REPARSE_TAG_APPEXECLINK,
+                3,
+                vec![WINGET_PACKAGE_FAMILY_NAME, WINGET_APP_USER_MODEL_ID],
+            ),
+        ] {
+            let buf = build_app_exec_link_buffer(tag, version, &fields);
+            assert_eq!(parse_app_exec_link(&buf), None, "case={case}");
+        }
 
-        // User-writable target or path traversal outside WindowsApps must be rejected.
-        assert!(!is_admin_windows_apps_target(Path::new(
-            r"C:\Users\Bob\AppData\Local\Microsoft\WindowsApps\winget.exe"
-        )));
-        assert!(!is_admin_windows_apps_target(Path::new(
-            r"C:\Users\Evil\Program Files\WindowsApps\winget.exe"
-        )));
-        assert!(!is_admin_windows_apps_target(Path::new(
-            r"C:\Users\Evil\Program Files\WindowsApps\Pkg\winget.exe"
-        )));
-        assert!(!is_admin_windows_apps_target(Path::new(
-            r"\\evil\share\Program Files\WindowsApps\Pkg\winget.exe"
-        )));
-        assert!(!is_admin_windows_apps_target(Path::new(
-            r"C:\Program Files\WindowsApps\..\Temp\evil.exe"
-        )));
-        assert!(!is_admin_windows_apps_target(Path::new(
-            r"C:\Program Files\WindowsApps\winget.exe"
-        )));
-        assert!(is_admin_windows_apps_target(Path::new(
-            r"C:\Program Files (x86)\WindowsApps\Pkg\winget.exe"
-        )));
+        // Table-driven official WinGet identity & target validation cases.
+        for (case, pfn, aumid, target, expected) in [
+            (
+                "official_x64",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                valid_target,
+                true,
+            ),
+            (
+                "official_x86_program_files",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Program Files (x86)\WindowsApps\Microsoft.DesktopAppInstaller_1.30.320.0_arm64__8wekyb3d8bbwe\winget.exe",
+                true,
+            ),
+            (
+                "forged_package_family_name",
+                "Attacker.FakeInstaller_1234567890abc",
+                WINGET_APP_USER_MODEL_ID,
+                valid_target,
+                false,
+            ),
+            (
+                "forged_aumid",
+                WINGET_PACKAGE_FAMILY_NAME,
+                "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!App",
+                valid_target,
+                false,
+            ),
+            (
+                "other_windows_apps_package",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Program Files\WindowsApps\Other.Package_1.0_x64__8wekyb3d8bbwe\winget.exe",
+                false,
+            ),
+            (
+                "wrong_publisher_suffix",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.0_x64__evilpub00000\winget.exe",
+                false,
+            ),
+            (
+                "non_winget_binary_in_package",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0_x64__8wekyb3d8bbwe\AppInstaller.exe",
+                false,
+            ),
+            (
+                "nested_subdir_in_package",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0_x64__8wekyb3d8bbwe\sub\winget.exe",
+                false,
+            ),
+            (
+                "user_local_windows_apps",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Users\Bob\AppData\Local\Microsoft\WindowsApps\winget.exe",
+                false,
+            ),
+            (
+                "unc_share",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"\\evil\share\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.0_x64__8wekyb3d8bbwe\winget.exe",
+                false,
+            ),
+            (
+                "traversal_outside_windows_apps",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Program Files\WindowsApps\..\Temp\winget.exe",
+                false,
+            ),
+            (
+                "direct_under_windows_apps",
+                WINGET_PACKAGE_FAMILY_NAME,
+                WINGET_APP_USER_MODEL_ID,
+                r"C:\Program Files\WindowsApps\winget.exe",
+                false,
+            ),
+        ] {
+            let link = AppExecLink {
+                package_family_name: pfn.to_string(),
+                app_user_model_id: aumid.to_string(),
+                target_path: PathBuf::from(target),
+            };
+            assert_eq!(
+                is_official_winget_app_exec_link(&link),
+                expected,
+                "case={case}"
+            );
+        }
     }
 
     #[test]
@@ -1974,6 +2387,7 @@ mod tests {
         ));
 
         assert!(!is_admin_only_exe(&fake_winget));
+        assert!(!is_trusted_winget_exe(&fake_winget));
         assert_eq!(resolve_trusted_winget_exe(&fake_winget), None);
 
         for target in [&per_user_exe, &machine_exe] {
@@ -1985,17 +2399,31 @@ mod tests {
                 target.display()
             );
             assert!(!removal.cleanup_script().contains("uninstall"));
+            // Decoupled cleanup: WinGet package folder is STILL scheduled for
+            // empty-folder cleanup even when winget.exe is untrusted.
+            assert!(
+                removal
+                    .program_folders
+                    .iter()
+                    .any(|p| p.ends_with(Path::new("WinGet").join("Packages").join(code))),
+                "package folder must be queued for cleanup for {}",
+                target.display()
+            );
         }
 
         // Even the real user-writable `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe`
         // AppExecLink (if present on the test machine) must NEVER be embedded
         // directly in the elevated cleanup script for either install scope.
-        if let Some(local_alias) = dirs::data_local_dir()
-            .map(|d| d.join("Microsoft").join("WindowsApps").join("winget.exe"))
+        if let Some(local_alias) = crate::utils::known_folders::local_app_data()
+            .map(|d| {
+                d.join("Microsoft")
+                    .join("WindowsApps")
+                    .join(WINGET_EXE_NAME)
+            })
             .filter(|p| p.symlink_metadata().is_ok())
         {
             assert!(
-                !is_admin_only_exe(&local_alias),
+                !is_trusted_winget_exe(&local_alias),
                 "WindowsApps alias is in a user-writable directory"
             );
             for target in [&per_user_exe, &machine_exe] {
@@ -2008,14 +2436,76 @@ mod tests {
                     target.display()
                 );
             }
-            // If `resolve_trusted_winget_exe` resolves it at all, it must point
-            // to the protected `Program Files\WindowsApps` target, never the alias.
+            // When `resolve_trusted_winget_exe` resolves the live WindowsApps
+            // alias, it must return the verified `Program Files\WindowsApps\
+            // Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe\winget.exe` target
+            // (even when `READ_CONTROL` on `C:\Program Files\WindowsApps` is
+            // denied), NEVER the user-writable alias itself.
             if let Some(resolved) = resolve_trusted_winget_exe(&local_alias) {
-                assert!(is_admin_windows_apps_target(&resolved));
-                assert!(is_admin_only_exe(&resolved));
+                assert!(is_trusted_winget_windows_apps_target(&resolved));
+                assert!(is_trusted_winget_exe(&resolved));
                 assert_ne!(resolved, local_alias);
+                let accepted = Removal::of(&per_user_exe, vec![], 1, Some(resolved.clone()))
+                    .expect("verified WindowsApps target must be accepted");
+                assert_eq!(
+                    accepted.winget,
+                    Some(WingetInstall {
+                        winget_exe: resolved,
+                        product_code: code.to_string(),
+                    })
+                );
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_a_staged_winget_app_exec_link_executes_and_cleans_up_in_temp_dir() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("staged_winget_alias");
+
+        // Rejects staging any untrusted non-WindowsApps target.
+        assert!(
+            stage_winget_alias_in(&dir.path, &dir.file("evil.exe"), false).is_err(),
+            "untrusted target must never be staged as an AppExecLink"
+        );
+
+        // When DesktopAppInstaller is installed on the host, stage a fresh
+        // canonical `IO_REPARSE_TAG_APPEXECLINK` in the temp dir and run
+        // read-only `--version` (zero OS side effects) to prove Windows
+        // activates WinGet cleanly without touching `%LOCALAPPDATA%`.
+        let Some(target) = winget_exe().filter(|p| is_trusted_winget_windows_apps_target(p)) else {
+            return;
+        };
+
+        let staged = stage_winget_alias_in(&dir.path, &target, false)
+            .expect("staging canonical WinGet AppExecLink in temp dir must succeed");
+        assert!(staged.dir.starts_with(&dir.path));
+        assert!(staged.exe.starts_with(&staged.dir));
+
+        let parsed = read_app_exec_link(&staged.exe).expect("staged file must be AppExecLink");
+        assert!(is_official_winget_app_exec_link(&parsed));
+        assert_eq!(parsed.target_path, target);
+
+        let output = std::process::Command::new(&staged.exe)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("staged AppExecLink must execute");
+        assert!(
+            output.status.success(),
+            "staged WinGet AppExecLink --version failed: {output:?}"
+        );
+
+        staged.cleanup_now();
+        assert!(!staged.exe.exists(), "staged alias file must be removed");
+        assert!(!staged.dir.exists(), "staged directory must be removed");
     }
 
     #[cfg(windows)]
@@ -2233,6 +2723,42 @@ mod tests {
                 },
             },
             PinCase {
+                name: "per_user_winget_decoupled_without_winget",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![links_dir.join("winmedic.exe"), pkg_dir.join("winmedic.exe")],
+                    link_files: vec![links_dir.join("winmedic.exe")],
+                    folders: vec![],
+                    program_folders: vec![pkg_dir.clone()],
+                    winget: None,
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![links_dir.clone(), packages.clone()],
+                    before_package_manager: vec![],
+                    before_program_folders: vec![pkg_dir.clone()],
+                },
+            },
+            PinCase {
+                name: "per_user_winget_nested_decoupled_without_winget",
+                removal: Removal {
+                    pid: 1,
+                    files: vec![pkg_dir.join("bin").join("winmedic.exe")],
+                    link_files: vec![],
+                    folders: vec![],
+                    program_folders: vec![pkg_dir.join("bin"), pkg_dir.clone()],
+                    winget: None,
+                    chocolatey: None,
+                },
+                admin_only: false,
+                expected: CleanupPinPlan {
+                    permanent: vec![packages.clone()],
+                    before_package_manager: vec![],
+                    before_program_folders: vec![pkg_dir.join("bin"), pkg_dir.clone()],
+                },
+            },
+            PinCase {
                 name: "standalone_user_program_folder",
                 removal: Removal {
                     pid: 1,
@@ -2294,9 +2820,10 @@ mod tests {
             assert_eq!(plan, case.expected, "case={}", case.name);
         }
 
-        // `Removal::of_with_trust` records the WinGet package folder(s) in
-        // `program_folders` (innermost first) when `winget.exe` is trusted, and
-        // leaves `program_folders` empty when untrusted.
+        // `Removal::of_with_trust` ALWAYS records the WinGet package folder(s)
+        // in `program_folders` (innermost first) regardless of whether
+        // `winget.exe` is trusted or available, so emptied package folders are
+        // never orphaned.
         let dir = TempDir::new("winget_program_folders");
         let direct_exe = dir.file(&format!("WinGet/Packages/{code}/winmedic.exe"));
         let nested_exe = dir.file(&format!("WinGet/Packages/{code}/bin/winmedic.exe"));
@@ -2323,7 +2850,15 @@ mod tests {
 
         let direct_untrusted =
             Removal::of_with_trust(&direct_exe, vec![], 1, Some(fake_winget), |_| false).unwrap();
-        assert!(direct_untrusted.program_folders.is_empty());
+        assert_eq!(direct_untrusted.winget, None);
+        assert_eq!(direct_untrusted.program_folders.len(), 1);
+        assert!(direct_untrusted.program_folders[0].ends_with(&expected_pkg_suffix));
+
+        let nested_no_winget = Removal::of(&nested_exe, vec![], 1, None).unwrap();
+        assert_eq!(nested_no_winget.winget, None);
+        assert_eq!(nested_no_winget.program_folders.len(), 2);
+        assert!(nested_no_winget.program_folders[0].ends_with(&expected_bin_suffix));
+        assert!(nested_no_winget.program_folders[1].ends_with(&expected_pkg_suffix));
 
         // Script ordering: pre-package-manager handle disposal runs after
         // `Wait-Process` and BEFORE `winget.exe uninstall`; standalone folder
@@ -2339,7 +2874,7 @@ mod tests {
             chocolatey: None,
         };
 
-        let pm_only = removal.cleanup_script_with_pins(true, false);
+        let pm_only = removal.cleanup_script_with_pins(true, false, WingetInvocation::Direct);
         assert!(
             pm_only.contains("$_pmh = [Console]::In.ReadLine(); "),
             "{pm_only}"
@@ -2356,7 +2891,50 @@ mod tests {
             "{pm_only}"
         );
 
-        let folder_only = removal.cleanup_script_with_pins(false, true);
+        // Staged AppExecLink invocation invokes the staged alias (never the
+        // raw `WindowsApps\...\winget.exe`), immediately removes the staged
+        // alias file (`_rm ... $true`) and staging dir, then removes `$files`.
+        let staged = StagedWingetAlias {
+            dir: abs(&["Windows", "Temp", "winmedic-winget-1-abcd"]),
+            exe: abs(&["Windows", "Temp", "winmedic-winget-1-abcd", "winget.exe"]),
+        };
+        let staged_script =
+            removal.cleanup_script_with_pins(true, false, WingetInvocation::Staged(&staged));
+        assert!(!staged_script.contains('"'), "{staged_script}");
+        assert!(!staged_script.contains("Remove-Item"), "{staged_script}");
+        assert!(!staged_script.contains("-Recurse"), "{staged_script}");
+        assert!(
+            !staged_script.contains("WindowsApps"),
+            "staged script must not directly invoke Program Files\\WindowsApps: {staged_script}"
+        );
+        let staged_invoke = staged_script
+            .find("winmedic-winget-1-abcd")
+            .expect("staged alias path");
+        let staged_rm_file = staged_script
+            .find("$null = _rm '")
+            .expect("staged alias file cleanup");
+        let staged_rm_dir = staged_script
+            .find("[System.IO.Directory]::Delete('")
+            .expect("staged dir cleanup");
+        let staged_files = staged_script.find("$files = @(").unwrap();
+        assert!(
+            staged_invoke < staged_rm_file
+                && staged_rm_file < staged_rm_dir
+                && staged_rm_dir < staged_files,
+            "{staged_script}"
+        );
+
+        // Skip invocation omits `uninstall` while preserving `$files` and
+        // `program_folders` cleanup.
+        let skipped_script = removal.cleanup_script_with_pins(false, true, WingetInvocation::Skip);
+        assert!(!skipped_script.contains("uninstall"), "{skipped_script}");
+        assert!(skipped_script.contains("$files = @("), "{skipped_script}");
+        assert!(
+            skipped_script.contains("[System.IO.Directory]::Delete"),
+            "{skipped_script}"
+        );
+
+        let folder_only = removal.cleanup_script_with_pins(false, true, WingetInvocation::Direct);
         assert!(!folder_only.contains("$_pmh"), "{folder_only}");
         let read_rh_only = folder_only
             .find("$_rh = [Console]::In.ReadLine(); ")
@@ -2371,7 +2949,7 @@ mod tests {
             "{folder_only}"
         );
 
-        let both = removal.cleanup_script_with_pins(true, true);
+        let both = removal.cleanup_script_with_pins(true, true, WingetInvocation::Direct);
         let read_pm = both.find("$_pmh = [Console]::In.ReadLine(); ").unwrap();
         let read_rh = both.find("$_rh = [Console]::In.ReadLine(); ").unwrap();
         let wait_both = both.find("Wait-Process -Id 4242").unwrap();
@@ -2460,6 +3038,76 @@ mod tests {
         assert!(
             packages_dir.exists(),
             "WinGet\\Packages parent directory itself must remain intact"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_a_decoupled_winget_package_folder_is_cleaned_up_when_winget_unavailable() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = TempDir::new("winget_decoupled_cleanup");
+        let code = "SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe";
+        let exe = dir.file(&format!(r"WinGet\Packages\{code}\bin\winmedic.exe"));
+        let retired = dir.file(&format!(
+            r"WinGet\Packages\{code}\bin\winmedic.exe.old-v0.15.0"
+        ));
+        let bin_dir = exe.parent().unwrap().to_path_buf();
+        let pkg_dir = bin_dir.parent().unwrap().to_path_buf();
+        let packages_dir = pkg_dir.parent().unwrap().to_path_buf();
+
+        let mut waited_for = std::process::Command::new("ping.exe")
+            .args(["-n", "5", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("ping.exe did not start");
+
+        // `winget_exe` is `None`: package folders must still be pinned during
+        // `Wait-Process` and removed once emptied after `winmedic.exe` is gone.
+        let removal = Removal::of(&exe, vec![], waited_for.id(), None).unwrap();
+        assert_eq!(removal.winget, None);
+        let plan = removal.dirs_to_pin_for_cleanup();
+        assert_eq!(plan.before_package_manager.len(), 0, "{plan:?}");
+        assert_eq!(plan.before_program_folders.len(), 2, "{plan:?}");
+        assert_eq!(plan.permanent.len(), 1, "{plan:?}");
+
+        removal.start_cleanup().unwrap();
+
+        assert!(
+            std::fs::rename(&pkg_dir, dir.path.join("pkg_moved")).is_err(),
+            "WinGet package dir must stay pinned during Wait-Process"
+        );
+        assert!(
+            std::fs::rename(&packages_dir, dir.path.join("packages_moved")).is_err(),
+            "WinGet\\Packages parent must stay pinned during Wait-Process"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while (exe.exists() || retired.exists() || pkg_dir.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = waited_for.kill();
+        let _ = waited_for.wait();
+
+        assert!(!exe.exists(), "winmedic.exe must be deleted");
+        assert!(!retired.exists(), "update leftover must be deleted");
+        assert!(
+            !bin_dir.exists(),
+            "nested WinGet bin subdir must be deleted"
+        );
+        assert!(
+            !pkg_dir.exists(),
+            "emptied WinGet package folder must not be orphaned when winget_exe is None"
+        );
+        assert!(
+            packages_dir.exists(),
+            "WinGet\\Packages parent itself must remain intact"
         );
     }
 }
