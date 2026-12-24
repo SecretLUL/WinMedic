@@ -194,7 +194,6 @@ impl DebugTrace {
         self.enabled
     }
 
-    /// Render and dispatch one line.
     async fn emit(&self, tag: DebugTag, message: impl AsRef<str>) {
         if !self.enabled {
             return;

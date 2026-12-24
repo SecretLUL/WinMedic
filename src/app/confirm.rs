@@ -40,8 +40,8 @@ pub enum ConfirmRequest {
     RestartRequired {
         issues: Vec<String>,
     },
-    /// Take WinMedic off this PC: the program, its scheduled task, and the
-    /// settings, logs, reports and registry backups it keeps.
+    /// Take WinMedic off this PC: the program, any legacy scheduled task, and
+    /// the settings, logs, reports, and registry backups it keeps.
     Remove,
     /// Windows created no restore point, so the repair run stopped before
     /// its first repair. Going on without one is the user's call.

@@ -235,7 +235,6 @@ pub fn expand_env_vars(raw: &str, env_lookup: &dyn Fn(&str) -> Option<String>) -
     Some(PathBuf::from(out))
 }
 
-/// Normalize a path string for case-insensitive equality comparisons.
 fn normalize_path_str(raw: &str) -> String {
     raw.trim()
         .replace('/', "\\")
@@ -368,7 +367,6 @@ pub fn evaluate_shell_folder(
     })
 }
 
-/// Build the [`Issue`] for a detected [`DeadShellFolder`].
 pub fn dead_shell_folder_issue(
     module_id: &str,
     dead: &DeadShellFolder,
@@ -546,8 +544,6 @@ pub fn dead_shell_folder_issue(
     .with_advice_only()
 }
 
-/// Diagnostic module inspecting `HKCU\...\Explorer\User Shell Folders` for dead
-/// local fixed-drive paths and offering opt-in restore-to-default repair.
 pub struct ShellFoldersModule {
     config: ModuleConfig,
     registry: Arc<dyn RegistryStore>,
@@ -577,7 +573,6 @@ impl ShellFoldersModule {
         }
     }
 
-    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = registry;
         self
@@ -613,8 +608,6 @@ impl ShellFoldersModule {
         self
     }
 
-    /// Read all string values under [`USER_SHELL_FOLDERS_KEY`] through
-    /// [`SafeRegistry`].
     async fn read_shell_folder_values(&self) -> Result<Vec<RegValue>, String> {
         self.safe_registry()
             .read_string_values(USER_SHELL_FOLDERS_KEY, RegView::Default)

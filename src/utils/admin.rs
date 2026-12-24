@@ -259,7 +259,6 @@ mod tests {
 
     #[test]
     fn test_is_admin_does_not_panic() {
-        // Must execute cleanly without error or panic
         let _ = is_admin();
     }
 

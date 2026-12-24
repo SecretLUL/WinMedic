@@ -448,10 +448,6 @@ async fn binary_info_script_parses_safely_with_quotes_and_metacharacters() {
     assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
 }
 
-// ---------------------------------------------------------------------------
-// Core Windows Audio Service Health tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn running_and_disabled_audio_services_produce_no_findings() {
     let mock = MockCommandRunner::new();

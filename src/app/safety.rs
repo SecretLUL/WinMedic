@@ -10,8 +10,8 @@ use std::sync::Arc;
 impl App {
     /// Refresh the audit log and backup list shown on the Settings tab.
     ///
-    /// Called whenever that tab is opened, from any direction — the direct `[5]`
-    /// jump, `[Tab]`, or the `←`/`→` arrows.
+    /// Called whenever Settings is opened (via `[2]`, `[Tab]`, or clicking the
+    /// tab).
     pub fn load_safety_data(&mut self) {
         self.safety.audit_entries = self.safety.audit_logger.recent_history();
         self.safety.backup_records = self.host.list_backups();
@@ -44,10 +44,9 @@ impl App {
         if self.safety.restore_points_loading {
             return;
         }
-        // Merging this tab into Settings means every `[Tab]` and `→` that lands
-        // on tab 5 now reaches this, including from the synchronous key-dispatch
-        // tests. `tokio::spawn` panics outside a runtime, so ask rather than
-        // assume — same reasoning as `App::start_update_check`.
+        // Entering Settings (`TAB_SETTINGS`) can happen inside synchronous
+        // key-dispatch tests where no Tokio runtime exists; bail out instead of
+        // panicking in `tokio::spawn` (same reasoning as `App::start_update_check`).
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -74,7 +73,7 @@ impl App {
         }
     }
 
-    /// Backup records newest first — the order the history tab renders them in.
+    /// Backup records newest first — the order shown in Settings > Undo changes.
     pub fn backups_newest_first(&self) -> Vec<&BackupRecord> {
         self.safety.backup_records.iter().rev().collect()
     }

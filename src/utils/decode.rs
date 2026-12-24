@@ -205,16 +205,6 @@ fn shown(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// Whether `bytes` are UTF-16LE text: a byte order mark, or, among the first
-/// code units, one whose high byte is zero and whose low byte is not, which
-/// is what a line end, a space or a digit looks like in it. Text in a byte
-/// encoding has no NUL bytes at all.
-///
-/// Most of the units had to look so once. That holds for Latin text only:
-/// in Russian, Greek, Chinese, Japanese or Korean just the spaces, digits
-/// and line ends do, SFC's output was read as bytes, and its repair log
-/// showed empty lines and no percentage for as long as it ran (#277). A
-/// unit that is all zero is no text in either encoding.
 /// Streaming UTF-16LE classification: delays committing to `Some(false)`
 /// until enough evidence arrives (a byte-oriented line break, UTF-8 BOM, a
 /// NUL code unit, or 256 buffered bytes) so small initial chunks of non-Latin
@@ -254,6 +244,16 @@ fn detect_utf16le_streaming(bytes: &[u8]) -> Option<bool> {
     None
 }
 
+/// Whether `bytes` are UTF-16LE text: a byte order mark, or, among the first
+/// code units, one whose high byte is zero and whose low byte is not, which
+/// is what a line end, a space or a digit looks like in it. Text in a byte
+/// encoding has no NUL bytes at all.
+///
+/// Most of the units had to look so once. That holds for Latin text only:
+/// in Russian, Greek, Chinese, Japanese or Korean just the spaces, digits
+/// and line ends do, SFC's output was read as bytes, and its repair log
+/// showed empty lines and no percentage for as long as it ran (#277). A
+/// unit that is all zero is no text in either encoding.
 fn looks_like_utf16le(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return true;

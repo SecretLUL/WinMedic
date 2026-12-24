@@ -190,12 +190,14 @@ pub enum RepairEvent {
 pub type CleanupFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Post-repair cleanup seam executed by [`DiagnosticEngine::run_repairs`] after
-/// every live repair run — both on normal completion and on cancellation.
+/// every live repair run — on normal completion, cancellation, and
+/// restore-point aborts.
 ///
 /// Inert on every engine constructor so unit tests never touch host Windows
 /// services or mounted ISOs. Only live entry points
-/// ([`crate::app::RealDesktopHost::build_engine`] and [`crate::cli::run_headless_with`])
-/// opt in via [`DiagnosticEngine::with_post_repair_cleanup`].
+/// ([`crate::app::RealDesktopHost`] via [`crate::app::DesktopHost::build_engine`]
+/// and [`crate::cli::run_headless_command`]) opt in via
+/// [`DiagnosticEngine::with_post_repair_cleanup`].
 #[derive(Clone)]
 pub struct PostRepairCleanup {
     action: Option<Arc<dyn Fn() -> CleanupFuture + Send + Sync>>,
@@ -754,7 +756,7 @@ impl DiagnosticEngine {
         Ok(selected)
     }
 
-    /// Calculate health score (0-100) based on detected issues
+    /// Calculate the 0..=100 health score from open (unfixed) issues.
     pub fn calculate_health_score(issues: &[Issue]) -> u8 {
         let mut score: i32 = 100;
         for issue in issues {
@@ -2910,7 +2912,6 @@ mod tests {
         use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 
         let mock = MockCommandRunner::new();
-        // Mock DISM corruption
         mock.add_response(
             "dism.exe",
             CmdOutput::ok(
@@ -2958,7 +2959,6 @@ mod tests {
         let issues = engine.run_scan(tx, CancellationToken::new()).await;
         let _ = drain.await;
 
-        // Should detect DISM corruption and disabled WU / VSS services
         assert!(issues.iter().any(|i| i.id == "sys_dism_corrupt"));
         assert!(issues.iter().any(|i| i.id == "wu_svc_disabled_wuauserv"));
         assert!(issues.iter().any(|i| i.id == "sys_vss_disabled"));

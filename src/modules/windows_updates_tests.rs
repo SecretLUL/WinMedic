@@ -165,11 +165,6 @@ async fn every_disabled_service_the_scan_reports_can_be_repaired() {
     }
 }
 
-/// The false positive this detection was rewritten for. Windows leaves the
-/// CBS `RebootPending` key behind after the very restart that emptied it,
-/// so testing for the key's existence reports a pending reboot that no
-/// reboot can ever clear: the user restarts, scans again, and WinMedic says
-/// the same thing.
 #[test]
 fn an_empty_cbs_reboot_pending_key_is_not_a_pending_reboot() {
     let signals = RebootSignals {
@@ -205,9 +200,6 @@ fn windows_update_alone_is_a_pending_reboot() {
     );
 }
 
-/// What the development PC had after a restart: two deletes the boot did
-/// not carry out, and neither update key. They came back after every
-/// restart, and so did the finding and the banner.
 #[test]
 fn file_renames_the_boot_left_behind_are_no_pending_reboot() {
     let signals = RebootSignals {
@@ -225,8 +217,6 @@ fn a_machine_with_nothing_queued_reports_nothing() {
     assert_eq!(pending_reboot_reason(&RebootSignals::default()), None);
 }
 
-/// Windows' own pending restart is advice: nothing to tick, no steps to
-/// run, only what to do.
 #[test]
 fn a_pending_restart_is_advice() {
     let issue = reboot_pending_finding("windows_updates", "evidence");
@@ -235,7 +225,6 @@ fn a_pending_restart_is_advice() {
     assert!(issue.recommended_fix.starts_with("Restart Windows"));
 }
 
-/// A repair run neither runs it nor counts it.
 #[tokio::test]
 async fn a_repair_run_does_not_count_the_pending_restart() {
     use crate::engine::runner::{DiagnosticEngine, RepairEvent, RepairOptions};
@@ -403,8 +392,6 @@ async fn services_that_depend_on_cryptsvc_are_stopped_first_and_started_again() 
     }
 }
 
-/// A service that depends on cryptsvc and does not stop: the cache is
-/// left alone, the error names it, and what was stopped is started again.
 #[tokio::test]
 async fn a_dependent_that_does_not_stop_leaves_the_cache_and_is_named() {
     let cache = make_cache("dependent_stays");
@@ -570,8 +557,6 @@ async fn notes_after(mock: MockCommandRunner) -> Vec<String> {
     module.not_checked()
 }
 
-/// #338: three services without a start type are one sentence, and the
-/// event log that could not be read is another.
 #[tokio::test]
 async fn services_and_an_event_log_that_did_not_answer_are_told_to_the_window() {
     let mock = MockCommandRunner::new();
@@ -583,8 +568,6 @@ async fn services_and_an_event_log_that_did_not_answer_are_told_to_the_window() 
     );
 }
 
-/// A check that got through everything leaves no note, and takes the
-/// last scan's back.
 #[tokio::test]
 async fn a_check_that_got_through_everything_leaves_no_note() {
     let mock = MockCommandRunner::new();

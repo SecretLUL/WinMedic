@@ -24,7 +24,7 @@ const LOOKBACK_DAYS: u64 = 30;
 
 /// WinMedic's crashes as Windows logged them, among every program's, newest
 /// first. `wevtutil` cannot filter on the start of a name, and the release is
-/// downloaded as `winmedic-v0.12.0.exe`: [`from_event`] picks them out.
+/// downloaded as `winmedic-v0.12.0.exe`: [`Crash::from_event`] picks them out.
 pub fn own_crashes_query() -> Vec<String> {
     event_query(
         "Application",
@@ -343,8 +343,8 @@ fn redact_user_segment(rest: &str) -> Option<(usize, Option<&str>)> {
 
 /// Replace remaining `<Drive>:\Users\<account>`, `<Drive>:/Users/<account>`,
 /// and escaped `<Drive>:\\Users\\<account>` path segments with `<user>`
-/// (preserving `.bak` / `.000` temp-profile suffixes so profile-corruption
-/// diagnostics stay actionable).
+/// (preserving `.bak` temp-profile suffixes so profile-corruption diagnostics
+/// stay actionable).
 pub fn scrub_generic_user_paths(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -366,7 +366,6 @@ pub fn scrub_generic_user_paths(text: &str) -> String {
             continue;
         }
 
-        // Advance one UTF-8 char.
         let ch = text[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();

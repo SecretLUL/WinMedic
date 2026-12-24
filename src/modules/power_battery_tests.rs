@@ -266,8 +266,7 @@ fn etw_exit_reason_and_wake_source_mappings_match_windows_manifest() {
         "Fingerprint (Windows Biometric Framework) (44)"
     );
 
-    // Non-user reasons that used to be wrongly swallowed as user wakes MUST now
-    // be detected as non-user wake loops.
+    // Non-user reasons must be detected as non-user wake loops.
     for code in [0, 2, 16, 17, 18, 19, 20, 27] {
         assert!(
             !is_user_standby_exit_reason(code),

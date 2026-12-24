@@ -4,10 +4,6 @@ use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner, powershell_script, timed_out};
 use crate::utils::test_tmp::TempDir;
 
-// ---------------------------------------------------------------------------
-// Constants, Real Command Fixtures & Mutation Helpers
-// ---------------------------------------------------------------------------
-
 /// Mock match patterns (specific patterns are registered before generic ones).
 const PROBE: &str = "Resolve-DnsName";
 const SERVER_PROBE: &str = "-Server '";
@@ -353,10 +349,6 @@ fn static_ip_adapter_fixture() -> (String, String) {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Reusable Scan Harness
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 enum Net {
     Online,
@@ -505,10 +497,6 @@ async fn assert_backup_step_delta(issue_id: &str, make_harness: impl Fn(bool) ->
     );
 }
 
-// ---------------------------------------------------------------------------
-// 1. DNS Probe Parsing, Resolver Scan/Repair & PowerShell Script Syntax
-// ---------------------------------------------------------------------------
-
 #[test]
 fn dns_probe_parsers_handle_real_fixtures_and_errors() {
     for (name, output, expected) in [
@@ -640,10 +628,6 @@ async fn powershell_scripts_parse_cleanly() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// 2. Winsock Catalog Parsing, Provider Checks, Scan & Repair
-// ---------------------------------------------------------------------------
 
 #[test]
 fn winsock_catalog_parser_reads_real_fixture_bitness_and_rejects_invalid() {
@@ -890,10 +874,6 @@ async fn winsock_repair_outcomes() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 3. Physical Adapters, DHCP (APIPA), Switched-Off & Colliding Names
-// ---------------------------------------------------------------------------
 
 #[test]
 fn adapter_parsers_read_real_fixture_and_dhcp_failure_rules() {
@@ -1227,10 +1207,6 @@ async fn adapter_and_offline_repairs_verify_readback() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Static DNS Servers (Detection, Static-IP Guard & Reset Repair)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn static_dns_parsers_and_server_timeout_classification() {
     let keys = |text: String| registry::parse_reg_query(&text);
@@ -1536,10 +1512,6 @@ async fn static_dns_repair_outcomes() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 5. WinHTTP Proxy, User Proxy & PAC (`AutoConfigURL`)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn winhttp_registry_parser_reads_fixture_flags_and_restore_commands() {
@@ -2145,10 +2117,6 @@ async fn proxy_and_pac_repair_outcomes() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 6. NRPT (VPN Killswitch Leftovers under DnsPolicyConfig)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn nrpt_rules_parse_and_classify_accurately() {
     let output = nrpt_query_output(&[
@@ -2592,10 +2560,6 @@ async fn nrpt_repair_outcomes() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 7. NCSI Active Probing (`EnableActiveProbing`)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn ncsi_scan_outcomes() {
     let expected_prefix = format!(r"{NCSI_INTERNET_KEY}\{NCSI_ACTIVE_PROBING_VALUE} = 0");
@@ -2764,10 +2728,6 @@ async fn ncsi_repair_outcomes() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// 8. `not_checked` Reporting & Progress Log Invariants (#338)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn not_checked_notes_cover_all_failures_and_clear_on_clean_scan() {

@@ -66,7 +66,6 @@ impl SemVer {
 
         // Build metadata never affects precedence, so it goes first.
         let without_build = s.split('+').next()?;
-        // Separate the core version from the pre-release tag ("0.2.0-rc1").
         let (core, pre) = match without_build.split_once('-') {
             Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_string())),
             _ => (without_build, None),
@@ -171,7 +170,7 @@ pub struct ReleaseAsset {
     pub size: u64,
 }
 
-/// JSON payload structure returned by GitHub's `/releases/latest` endpoint.
+/// JSON payload structure returned by GitHub's releases API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubRelease {
     pub tag_name: String,

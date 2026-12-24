@@ -31,7 +31,7 @@
 //!   AuthRoot CTL download via `certutil -generateSSTFromWU` into a temporary
 //!   file that is removed immediately afterward.
 //! - When `auto_restart_services` is `false`, the scan emits clear advice-only
-//!   ([`BY_HAND`]) remediation instructions, and calling [`fix_capi2_cache`]
+//!   ([`BY_HAND`]) remediation instructions, and calling `fix_capi2_cache`
 //!   refuses cleanly without stopping any service.
 
 use crate::engine::issue::{BY_HAND, Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
@@ -158,7 +158,7 @@ pub fn summarize_capi2_4107(events: &[EventRecord]) -> Option<Capi2Summary> {
     })
 }
 
-/// Scan entry point for `@integrator` inside `NetworkModule::scan`.
+/// Scan entry point called by `NetworkModule::scan`.
 ///
 /// Queries the Application event log for recurring CAPI2 Event 4107 failures
 /// over the last 30 days. When `auto_restart_services` is `false`, returns an
@@ -281,8 +281,7 @@ fn build_capi2_issue(summary: &Capi2Summary, auto_restart_services: bool) -> Iss
     issue
 }
 
-/// Repair entry point for `@integrator` inside `NetworkModule::fix` for
-/// [`ISSUE_ID`].
+/// Repair entry point called by `NetworkModule::fix` for [`ISSUE_ID`].
 pub(crate) async fn fix_capi2_cache(
     runner: Arc<dyn CommandRunner>,
     auto_restart_services: bool,

@@ -21,9 +21,7 @@ use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
 use crate::utils::test_tmp::TempDir;
 use std::path::Path;
 
-// ---------------------------------------------------------------------------
 // Real Windows captures (tests/fixtures/)
-// ---------------------------------------------------------------------------
 
 const HOSTS: &[u8] = include_bytes!("../../../tests/fixtures/files/hosts_blocking_update.bin");
 const WU_POLICY: &[u8] = include_bytes!("../../../tests/fixtures/console/reg_query_wu_policy.bin");
@@ -41,9 +39,7 @@ const PNPUTIL_REFUSED: &[u8] = include_bytes!(
     "../../../tests/fixtures/console/pnputil_enable_device_disabled_since_boot_de.bin"
 );
 
-// ---------------------------------------------------------------------------
 // Shared builders & helpers (keep pub(super) items stable for security_tests)
-// ---------------------------------------------------------------------------
 
 fn sandbox(name: &str) -> TempDir {
     TempDir::new(&format!("tweaks_{name}"))
@@ -254,9 +250,7 @@ fn backup_fail_mock(pattern: &str, initial: CmdOutput) -> MockCommandRunner {
     mock
 }
 
-// ---------------------------------------------------------------------------
 // Registry.pol (PReg) & hosts pure parsers
-// ---------------------------------------------------------------------------
 
 #[test]
 fn preg_parser_matches_case_insensitively_and_ignores_disabled_or_deleted_entries() {
@@ -386,9 +380,7 @@ fn unblock_hosts_preserves_bom_bytes_line_endings_and_other_names() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Healthy baseline & not_checked reporting
-// ---------------------------------------------------------------------------
 
 async fn notes_after(name: &str, mock: MockCommandRunner) -> Vec<String> {
     let dir = sandbox(name);
@@ -527,9 +519,7 @@ async fn silent_skips_in_services_defender_and_hosts_report_not_checked() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Core services: scan, sc config fix, readback & registry-repaired services
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn core_service_scan_sets_selection_benefit_and_restart_steps() {
@@ -907,9 +897,7 @@ async fn registry_service_fix_enforces_backup_write_readback_and_noop_contracts(
     .await;
 }
 
-// ---------------------------------------------------------------------------
 // Windows Update, Store, Domain/Entra & Local Group Policy
-// ---------------------------------------------------------------------------
 
 fn wu_policy_with(values: &[&str], au: &[&str]) -> String {
     let line = |name: &&str| format!("    {name}    REG_DWORD    0x1\r\n");
@@ -1591,9 +1579,7 @@ async fn policy_repair_verifies_delete_and_readback_outcomes() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Hosts file repair (BOM, raw bytes, backup, write-failure & read-only safety)
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn hosts_repair_backs_up_and_unblocks_preserving_bom_and_raw_bytes() {
@@ -1728,9 +1714,7 @@ fn set_read_only(path: &Path, read_only: bool) {
     std::fs::set_permissions(path, permissions).unwrap();
 }
 
-// ---------------------------------------------------------------------------
 // Microsoft Defender policy & status
-// ---------------------------------------------------------------------------
 
 fn defender_switched_off() -> String {
     format!(
@@ -1929,9 +1913,7 @@ async fn embedded_powershell_scripts_parse_without_errors() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Core Windows devices
-// ---------------------------------------------------------------------------
 
 const HPET: &str = r"ACPI\PNP0103\2&DABA3FF&0";
 const HVSERVICE: &str = r"ROOT\HVSERVICE\0000";
@@ -2223,9 +2205,7 @@ async fn device_repair_skips_resolved_or_missing_devices_and_never_calls_pnputil
     assert!(!has_command(&mock_pnp.executed(), "pnputil"));
 }
 
-// ---------------------------------------------------------------------------
 // SvcHostSplitThresholdInKB
-// ---------------------------------------------------------------------------
 
 const DEV_PC_RAM: u64 = 33_913_995_264;
 const TUNED_THRESHOLD: u64 = 33_554_432;
@@ -2431,9 +2411,7 @@ async fn split_threshold_repair_handles_noop_backup_abort_and_write_failures() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
 // Service chains & non-core device repairs
-// ---------------------------------------------------------------------------
 
 const CAMERA: &str = r"USB\VID_046D&PID_0943&MI_00\9&B24F85A&0&0000";
 

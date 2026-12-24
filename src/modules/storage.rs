@@ -28,12 +28,9 @@ pub struct StorageModule {
     icon_cache_retry_delay: Duration,
     /// The drive Windows is on, as `C:`.
     system_drive: String,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
-// What the window says after a scan that gave a part of this check up
-// (#338). Until then each was only a step text, gone when the check finished.
 const DIRTY_BIT_NOT_CHECKED: &str =
     "The file system dirty bit was not checked: Windows did not report it.";
 const SYSTEM_DRIVE_SPACE_NOT_CHECKED: &str =
@@ -142,7 +139,7 @@ const STORAGE_ERROR_DAYS: u64 = 30;
 /// How many events each query reads at most (`wevtutil /c`).
 const STORAGE_ERROR_LIMIT: usize = 20;
 
-/// The storage error events of the last [`STORAGE_ERROR_DAYS`], newest first.
+/// The storage error events of the last `STORAGE_ERROR_DAYS`, newest first.
 pub fn storage_errors_query() -> Vec<String> {
     system_log_query(
         STORAGE_ERRORS,
@@ -158,7 +155,7 @@ pub fn storage_errors_query() -> Vec<String> {
 /// still parses.
 const PHYSICAL_DISKS_SCRIPT: &str = "Get-PhysicalDisk -ErrorAction Stop | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.SerialNumber, $_.UniqueId, $_.HealthStatus, $_.OperationalStatus, $_.FriendlyName }";
 
-/// One line of [`PHYSICAL_DISKS_SCRIPT`]'s output.
+/// One line of `PHYSICAL_DISKS_SCRIPT`'s output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalDisk {
     pub serial: String,
@@ -168,7 +165,6 @@ pub struct PhysicalDisk {
     pub name: String,
 }
 
-/// The disks [`PHYSICAL_DISKS_SCRIPT`] printed.
 pub fn parse_physical_disks(output: &str) -> Vec<PhysicalDisk> {
     output
         .lines()
@@ -244,7 +240,7 @@ impl PhysicalDisk {
 
 /// The data-loss events among them, newest first. A disk or controller that
 /// keeps resetting logs bursts of 129 and 153, which fill the
-/// [`STORAGE_ERROR_LIMIT`] of the first query and push an older bad block out
+/// `STORAGE_ERROR_LIMIT` of the first query and push an older bad block out
 /// of it; asked for on their own, they still make the finding critical.
 pub fn data_loss_errors_query() -> Vec<String> {
     system_log_query(
@@ -503,7 +499,6 @@ impl DiagnosticModule for StorageModule {
         self.not_checked.clear();
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
 
-        // 1. Filesystem dirty bit, system drive space, VSS, and special partitions
         self.scan_dirty_bit(&dbg, &mut issues, &progress_tx).await;
         let volume_total_bytes = self
             .scan_system_drive_space(&dbg, &mut issues, &progress_tx)
@@ -513,14 +508,12 @@ impl DiagnosticModule for StorageModule {
         self.scan_special_partitions(&dbg, &mut issues, &progress_tx)
             .await;
 
-        // 2. Physical disk health, SSD TRIM, reliability/BitLocker, and event log errors
         self.scan_smart_health(&mut issues, &progress_tx).await;
         self.scan_ssd_trim(&dbg, &mut issues, &progress_tx).await;
         self.scan_reliability_and_bitlocker(&dbg, &mut issues, &progress_tx)
             .await;
         self.scan_storage_errors(&mut issues, &progress_tx).await;
 
-        // 3-4. Junk/temp files and Explorer icon cache
         self.scan_temp_files(&mut issues, &progress_tx).await;
         self.scan_icon_cache(&mut issues, &progress_tx).await;
 
@@ -617,12 +610,11 @@ impl DiagnosticModule for StorageModule {
                 }
                 cleanup_result("Temporary files cleaned", total)
             }
-            // Explorer holds the cache open, so it is stopped first; deleting
-            // before that, as this used to, deleted nothing. Open and hold the
-            // Explorer directory handle without FILE_SHARE_DELETE before
-            // stopping Explorer, then delete matching iconcache_*.db regular
-            // files directly through relative FILE_OPEN_REPARSE_POINT handles
-            // instead of running path-based Remove-Item in PowerShell.
+            // Explorer holds the cache open, so it must be stopped first. Open
+            // and hold the Explorer directory handle without FILE_SHARE_DELETE
+            // before stopping Explorer, then delete matching iconcache_*.db
+            // regular files directly through relative FILE_OPEN_REPARSE_POINT
+            // handles instead of running path-based Remove-Item in PowerShell.
             "storage_icon_cache_bloated" => {
                 dbg.section("rebuilding the icon cache").await;
                 let Some(dir) = &self.explorer_dir else {
@@ -1241,8 +1233,8 @@ impl StorageModule {
         .await;
         sleep(Duration::from_millis(150)).await;
 
-        // `%LOCALAPPDATA%\IconCache.db`, which this used to measure, is the
-        // cache of Windows 7; since Windows 8 it stays a few KB.
+        // Windows 8+ stores icons in Explorer\iconcache_*.db;
+        // `%LOCALAPPDATA%\IconCache.db` is a legacy Windows 7 stub.
         let (icon_files, icon_bytes) = self.icon_cache();
         if icon_bytes > ICON_CACHE_LIMIT_BYTES {
             let mut issue = Issue::new(
@@ -1462,7 +1454,7 @@ pub struct SystemDriveSpace {
     pub total_bytes: u64,
 }
 
-/// Parses `C:|free_bytes|total_bytes` from [`system_drive_space_script`].
+/// Parses `C:|free_bytes|total_bytes` from `system_drive_space_script`.
 pub fn parse_system_drive_space(output: &str) -> Option<SystemDriveSpace> {
     output.lines().find_map(|line| {
         let mut fields = line.trim().splitn(3, '|').map(str::trim);
@@ -1547,7 +1539,7 @@ pub enum DiskPartitionStyle {
 }
 
 /// One disk record (`DISK|disk_number|partition_style|disk_size`) from
-/// [`SPECIAL_PARTITIONS_SCRIPT`].
+/// `SPECIAL_PARTITIONS_SCRIPT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskLayoutDisk {
     pub disk_number: u32,
@@ -1555,7 +1547,7 @@ pub struct DiskLayoutDisk {
     pub size_bytes: u64,
 }
 
-/// One partition record (`PART|...`) from [`SPECIAL_PARTITIONS_SCRIPT`].
+/// One partition record (`PART|...`) from `SPECIAL_PARTITIONS_SCRIPT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskPartitionEntry {
     pub disk_number: u32,
@@ -1569,7 +1561,7 @@ pub struct DiskPartitionEntry {
     pub max_shrink_bytes: Option<u64>,
 }
 
-/// One GPT ESP or WinRE recovery partition from [`SPECIAL_PARTITIONS_SCRIPT`].
+/// One GPT ESP or WinRE recovery partition from `SPECIAL_PARTITIONS_SCRIPT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecialPartition {
     pub disk_number: u32,
@@ -1580,7 +1572,7 @@ pub struct SpecialPartition {
     pub volume_bytes: Option<u64>,
 }
 
-/// Full disk and partition layout parsed from [`SPECIAL_PARTITIONS_SCRIPT`].
+/// Full disk and partition layout parsed from `SPECIAL_PARTITIONS_SCRIPT`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PartitionLayout {
     pub disks: Vec<DiskLayoutDisk>,
@@ -1605,7 +1597,7 @@ fn parse_opt_u64(field: Option<&str>) -> Option<u64> {
 }
 
 /// Parses both the current tagged output (`DISK|...` and `PART|...`) of
-/// [`SPECIAL_PARTITIONS_SCRIPT`] and the legacy 6-field special-partition lines
+/// `SPECIAL_PARTITIONS_SCRIPT` and the legacy 6-field special-partition lines
 /// (`disk|partition|gpt_type|partition_size|free_bytes|volume_capacity`).
 pub fn parse_partition_layout(output: &str) -> PartitionLayout {
     let mut layout = PartitionLayout::default();
@@ -1725,7 +1717,6 @@ pub fn parse_partition_layout(output: &str) -> PartitionLayout {
     layout
 }
 
-/// Parses ESP and WinRE partitions from [`SPECIAL_PARTITIONS_SCRIPT`] output.
 pub fn parse_special_partitions(output: &str) -> Vec<SpecialPartition> {
     parse_partition_layout(output).special
 }
@@ -2299,7 +2290,7 @@ pub fn special_partition_findings_with_layout(
     issues
 }
 
-/// Media and bus classification of a physical disk from [`DISK_MEDIA_SCRIPT`].
+/// Media and bus classification of a physical disk from `DISK_MEDIA_SCRIPT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskMedia {
     pub media_type: String,
@@ -2323,7 +2314,7 @@ impl DiskMedia {
     }
 }
 
-/// Parses `media_type|bus_type|friendly_name` lines from [`DISK_MEDIA_SCRIPT`].
+/// Parses `media_type|bus_type|friendly_name` lines from `DISK_MEDIA_SCRIPT`.
 pub fn parse_disk_media(output: &str) -> Vec<DiskMedia> {
     output
         .lines()
@@ -2377,7 +2368,7 @@ pub fn parse_fsutil_trim_disabled(output: &str) -> Option<bool> {
     generic
 }
 
-/// Parses the integer printed by [`TRIM_REGISTRY_SCRIPT`] (`0` = enabled,
+/// Parses the integer printed by `TRIM_REGISTRY_SCRIPT` (`0` = enabled,
 /// `1` = disabled).
 pub fn parse_registry_trim_disabled(output: &str) -> Option<bool> {
     let token = output
@@ -2431,11 +2422,8 @@ fn dirty_bit_script(drive: &str) -> String {
     )
 }
 
-/// The drive Windows is on, `C:` on nearly every PC, from the Windows
-/// folder as Windows reports it. The dirty-bit check, its `fsutil` fallback
-/// and `chkdsk` all named `C:`: where Windows is on another letter its
-/// volume was never checked, and a `C:` that exists was reported as the
-/// system drive (#278).
+/// Drive letter Windows is installed on (e.g. `C:`), derived from the reported
+/// Windows root rather than hardcoding `C:`.
 pub fn system_drive() -> String {
     crate::utils::cmd::windows_dir()
         .and_then(|dir| drive_of(&dir.to_string_lossy()))
@@ -2449,7 +2437,6 @@ fn drive_of(path: &str) -> Option<String> {
     (chars.next() == Some(':')).then(|| format!("{}:", letter.to_ascii_uppercase()))
 }
 
-/// The verdict in [`dirty_bit_script`]'s output, if it gave one.
 pub fn parse_dirty_bit_set(output: &str) -> Option<bool> {
     match output.trim() {
         "True" => Some(true),
@@ -2504,7 +2491,6 @@ fn chkdsk_candidates() -> Vec<PathBuf> {
     ]
 }
 
-/// Translate a chkdsk exit code into the sentence the log should show.
 fn chkdsk_exit_meaning(code: i32) -> &'static str {
     match code {
         0 => "no errors found",

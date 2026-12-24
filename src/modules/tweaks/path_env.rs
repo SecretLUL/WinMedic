@@ -9,7 +9,8 @@
 //!    (`%SystemRoot%\system32`, `%SystemRoot%`, `%SystemRoot%\System32\Wbem`)
 //!    are missing.
 //!
-//! Repair backs up the `Path` value (HKLM-anchored via [`RegBackupManager`]),
+//! Repair backs up the `Path` value (HKLM-anchored via
+//! [`crate::safety::reg_backup::RegBackupManager`]),
 //! restores `REG_EXPAND_SZ`, appends only the missing core directories while
 //! preserving every existing entry, and reads the value back to verify.
 
@@ -250,7 +251,6 @@ fn build_issue(config: &ModuleConfig, finding: &PathEnvFinding, raw_path: Option
     .with_benefit(RepairBenefit::WindowsParts)
 }
 
-/// Whether `issue_id` belongs to this submodule.
 pub(crate) fn handles_issue(issue_id: &str) -> bool {
     issue_id == SYSTEM_PATH_ISSUE_ID
 }

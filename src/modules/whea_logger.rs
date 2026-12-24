@@ -19,7 +19,6 @@ use tokio::sync::mpsc::Sender;
 pub struct WheaEventRecord {
     pub event_id: u32,
     pub level: Option<String>,
-    /// When it was logged.
     pub logged: Option<DateTime<Utc>>,
     pub error_source: Option<String>,
     pub error_type: Option<String>,
@@ -36,12 +35,9 @@ pub struct WheaEventRecord {
 pub struct WheaLoggerModule {
     config: ModuleConfig,
     runner: Arc<dyn CommandRunner>,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
-// What the window says after a scan that gave a part of this check up
-// (#338). Until then it was a line of the verbose trace only.
 const OLDER_EVENTS_NOT_CHECKED: &str = "Older hardware errors were not checked: Windows logged more than this check reads at once, and the rest could not be read.";
 
 impl WheaLoggerModule {
@@ -68,9 +64,9 @@ impl WheaLoggerModule {
         u64::from(self.window_hours()) * 3_600_000
     }
 
-    /// The fatal, processor and memory events (1, 18, 19, 20, 46, 47, or any
-    /// Level 1/2 event) of the window that are not among `events`, for when the
-    /// first query came back full.
+    /// The fatal, processor, and memory events (1, 16, 18, 19, 20, 40, 46, 47,
+    /// or any Level 1/2 event) of the window that are not among `events`, for
+    /// when the first query came back full.
     ///
     /// A PC with a link power management problem logs event 17 many times a
     /// minute. The newest [`WHEA_EVENT_LIMIT`] events are then all 17, and a
@@ -140,7 +136,6 @@ impl DiagnosticModule for WheaLoggerModule {
         self.not_checked.clear();
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
 
-        // Step 1: Initialise WHEA Query
         let window_hours = self.window_hours();
         send_progress(
             &progress_tx,
@@ -174,7 +169,6 @@ impl DiagnosticModule for WheaLoggerModule {
             )
             .await;
 
-        // Step 2: Parse WHEA Events
         send_progress(
             &progress_tx,
             self.id(),
@@ -216,7 +210,6 @@ impl DiagnosticModule for WheaLoggerModule {
             return Ok(issues);
         }
 
-        // Step 3: Categorise and Triangulate Errors
         send_progress(
             &progress_tx,
             self.id(),
@@ -844,18 +837,13 @@ const SEVERE_EVENT_IDS: &str = "EventID=1 or EventID=16 or EventID=18 or EventID
 /// A week, see [`WheaLoggerModule::window_hours`].
 const MIN_WINDOW_HOURS: u32 = 7 * 24;
 
-/// Parses `wevtutil /f:xml` output into `WheaEventRecord`s.
-///
-/// Everything is read from the event's named `EventData` fields. The text
-/// rendering this used to parse labels them in the display language
-/// ("Fehlerquelle", "Prozessor-APIC-ID"), which no parser can keep up with,
-/// and its attempt at XML looked for `Name="..."` in double quotes while
-/// `wevtutil` writes single ones, so that branch never matched either.
+/// Parses `wevtutil /f:xml` output into `WheaEventRecord`s using named
+/// `EventData` fields (language-neutral; `wevtutil` text output localizes
+/// field labels and XML attributes may use single or double quotes).
 pub fn parse_whea_output(raw_output: &str) -> Vec<WheaEventRecord> {
     whea_records(parse_events(raw_output))
 }
 
-/// The WHEA-Logger events among `events`, as `WheaEventRecord`s.
 pub fn whea_records(events: Vec<EventRecord>) -> Vec<WheaEventRecord> {
     events
         .into_iter()

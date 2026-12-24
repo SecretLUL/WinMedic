@@ -196,7 +196,6 @@ pub fn dism_revert_deferred_to_boot(stdout: &str) -> bool {
         || lower.contains("restart required")
 }
 
-/// Build the `offline_pending_updates` finding.
 pub fn pending_updates_issue(
     module_id: &str,
     target: &OfflineTarget,

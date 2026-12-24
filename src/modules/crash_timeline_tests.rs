@@ -219,8 +219,6 @@ fn the_newest_point_before_the_first_crash_is_named() {
     );
 }
 
-/// Every point is younger than the first crash: none is named, and the
-/// finding is the one without a point.
 #[test]
 fn no_point_before_the_first_crash_names_none() {
     let crash = at("2026-10-08T12:00:00Z");
@@ -234,8 +232,6 @@ fn no_point_before_the_first_crash_names_none() {
     assert_eq!(issue.fix_steps, [ChangeKind::Program.undo().to_string()]);
 }
 
-/// With no change listed, a point from the week before the first crash
-/// is still worth naming; an older one is not.
 #[test]
 fn without_changes_only_a_point_from_the_week_before_is_named() {
     let crash = at("2026-10-09T14:02:01Z");
@@ -254,7 +250,6 @@ fn without_changes_only_a_point_from_the_week_before_is_named() {
     assert_eq!(named.map(|p| p.sequence), Some(255));
 }
 
-/// A point whose time is no WMI date has no place in the order.
 #[test]
 fn a_point_without_a_time_is_never_named() {
     let mut all = points();

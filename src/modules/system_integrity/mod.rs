@@ -1,8 +1,5 @@
 mod dism;
-/// Windows features whose installation was rolled back, for System
-/// Integrity.
 pub mod feature_rollback;
-/// Windows installation media as the repair source for DISM.
 pub mod install_media;
 mod sfc;
 mod winre;
@@ -985,7 +982,6 @@ impl DiagnosticModule for SystemIntegrityModule {
         let mut issues = Vec::new();
         self.not_checked.clear();
 
-        // 1. DISM CheckHealth
         let dism_check = self.run_dism_check_health(&progress_tx).await;
 
         // Read the 8 MB CBS.log tail once on a blocking thread and reuse it for
@@ -999,12 +995,10 @@ impl DiagnosticModule for SystemIntegrityModule {
             issues.push(issue);
         }
 
-        // 2. VSS Service Status
         if let Some(issue) = self.scan_vss_service(&progress_tx).await {
             issues.push(issue);
         }
 
-        // 3. CBS Logs Inspection (reusing the already-read 8 MB tail)
         if let Some(issue) = self
             .scan_cbs_logs(&progress_tx, &cbs_read, missing_backups)
             .await
@@ -1012,20 +1006,16 @@ impl DiagnosticModule for SystemIntegrityModule {
             issues.push(issue);
         }
 
-        // 4. Feature installations Windows rolled back
         issues.extend(self.scan_feature_rollbacks(&progress_tx).await);
 
-        // 5. Windows Recovery Environment
         if let Some(issue) = self.scan_winre(&progress_tx).await {
             issues.push(issue);
         }
 
-        // 6. WMI
         if let Some(issue) = self.scan_wmi(&progress_tx).await {
             issues.push(issue);
         }
 
-        // 7. App packages
         issues.extend(self.scan_app_packages(&progress_tx).await);
 
         send_progress(

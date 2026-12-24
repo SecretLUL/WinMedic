@@ -3,7 +3,7 @@
 /// Asks WMI for the classes WinMedic's own checks read, one line per class.
 pub(super) const WMI_PROBE_SCRIPT: &str = "foreach ($class in 'Win32_OperatingSystem', 'Win32_ComputerSystem', 'Win32_Volume') { try { $null = Get-CimInstance -ClassName $class -ErrorAction Stop; \"OK $class\" } catch { \"FAIL $class $($_.Exception.Message)\" } }";
 
-/// The failed classes in [`WMI_PROBE_SCRIPT`]'s output, or `None` when it
+/// The failed classes in `WMI_PROBE_SCRIPT`'s output, or `None` when it
 /// printed no verdict at all - PowerShell itself failing is not WMI failing.
 pub fn wmi_failures(output: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = output
@@ -37,7 +37,7 @@ const OFFLINE_STATUS: [&str; 2] = ["PackageOffline", "DataOffline"];
 /// A Store install or update is working on the package; it passes on its own.
 const PASSING_STATUS: [&str; 2] = ["DeploymentInProgress", "Servicing"];
 
-/// One line of [`APPX_PACKAGES_SCRIPT`]'s output.
+/// One line of `APPX_PACKAGES_SCRIPT`'s output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppxPackage {
     pub status: String,

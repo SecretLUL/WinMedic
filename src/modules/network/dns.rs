@@ -34,7 +34,7 @@ pub(super) fn dns_probe_script(name: &str) -> String {
     )
 }
 
-/// Whether [`dns_probe_script`] returned an address.
+/// Whether `dns_probe_script` returned an address.
 pub fn dns_probe_resolved(out: &CmdOutput) -> bool {
     out.success
         && out
@@ -83,7 +83,7 @@ pub(super) fn server_probe_script(server: &str) -> String {
     )
 }
 
-/// Whether [`server_probe_script`] says the DNS server could not be reached
+/// Whether `server_probe_script` says the DNS server could not be reached
 /// (`ERROR_TIMEOUT`, or Winsock transport errors such as `10054`
 /// `WSAECONNRESET` / `10061` `WSAECONNREFUSED` when UDP/TCP port 53 is closed
 /// on a dead loopback or LAN host, or `10051`/`10060`/`10064`/`10065`

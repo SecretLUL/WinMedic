@@ -292,7 +292,6 @@ pub struct WakeRecord {
 }
 
 impl WakeRecord {
-    /// Human-readable label for the wake source of this Event 1 record.
     pub fn source_label(&self) -> String {
         if let Some(owner) = self
             .wake_timer_owner
@@ -334,7 +333,6 @@ impl WakeRecord {
     }
 }
 
-/// Parse `Microsoft-Windows-Power-Troubleshooter` Event `1` records from XML.
 pub fn parse_power_troubleshooter_events(events: &[EventRecord]) -> Vec<WakeRecord> {
     events
         .iter()
@@ -485,7 +483,6 @@ pub fn modern_standby_wake_loop_finding(
         return None;
     }
 
-    // Aggregate top exit reasons and wake sources for clear diagnostics.
     let mut exit_reason_counts: BTreeMap<String, usize> = BTreeMap::new();
     let standby_to_summarize: Vec<&ModernStandbySession> =
         if aborted_standby.len() >= MIN_WAKE_LOOP_EVENTS {
@@ -936,7 +933,6 @@ pub struct BatteryQueryResult {
     pub win32_batteries: Vec<Win32BatteryInfo>,
 }
 
-/// Parse the JSON emitted by [`BATTERY_HEALTH_SCRIPT`].
 pub fn parse_battery_query_json(stdout: &str) -> Result<BatteryQueryResult, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -987,7 +983,6 @@ pub enum BatteryHealthVerdict {
     Finding(Box<Issue>),
 }
 
-/// Evaluate a parsed [`BatteryQueryResult`] into a [`BatteryHealthVerdict`].
 pub fn evaluate_battery_health(
     module_id: &str,
     result: &BatteryQueryResult,
@@ -1152,8 +1147,6 @@ pub fn evaluate_battery_health(
     ))
 }
 
-/// Diagnostic module inspecting Modern Standby (S0ix) wake loops, active
-/// `powercfg /requests` sleep blockers, and laptop battery health.
 pub struct PowerBatteryModule {
     config: ModuleConfig,
     runner: Arc<dyn CommandRunner>,
@@ -1204,7 +1197,6 @@ impl DiagnosticModule for PowerBatteryModule {
         let mut issues = Vec::new();
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
 
-        // 1. Modern Standby (Kernel-Power 506/507) + Power-Troubleshooter Event 1
         send_progress(
             &progress_tx,
             self.id(),
@@ -1268,7 +1260,6 @@ impl DiagnosticModule for PowerBatteryModule {
             issues.push(issue);
         }
 
-        // 2. Active powercfg /requests sleep blockers
         send_progress(
             &progress_tx,
             self.id(),
@@ -1317,7 +1308,6 @@ impl DiagnosticModule for PowerBatteryModule {
             }
         }
 
-        // 3. Laptop battery health (skips cleanly on desktops/VMs without a battery)
         send_progress(
             &progress_tx,
             self.id(),

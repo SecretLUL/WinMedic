@@ -192,8 +192,6 @@ pub struct InspectError {
     pub issue_id: Option<String>,
 }
 
-// --------------------------------------------------------- module metadata
-
 /// Return metadata for all registered diagnostic modules without touching the
 /// host OS (instantiates modules with [`MockCommandRunner`] and inert paths).
 pub fn registered_modules() -> Vec<ModuleInfo> {
@@ -207,8 +205,6 @@ pub fn registered_modules() -> Vec<ModuleInfo> {
         })
         .collect()
 }
-
-// --------------------------------------------------------- public entrypoints
 
 /// Testable implementation of `--status` using an injected [`InspectEnv`].
 pub fn run_status_with(options: InspectOptions, env: &InspectEnv) -> CliOutcome {
@@ -396,8 +392,6 @@ fn finish_inspect_report<T: Serialize>(
         ),
     }
 }
-
-// --------------------------------------------------------- internal helpers
 
 fn scan_state_error_outcome(
     err: ScanStateLoadError,
@@ -664,8 +658,6 @@ fn live_reboot_pending() -> RebootPendingStatus {
 fn live_reboot_pending() -> RebootPendingStatus {
     RebootPendingStatus::default()
 }
-
-// --------------------------------------------------------- rendering helpers
 
 fn error_outcome(
     code: u8,

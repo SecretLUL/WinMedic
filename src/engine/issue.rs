@@ -20,11 +20,13 @@ pub fn hashed_issue_id(prefix: &str, slug: &str, hash: &str) -> String {
     format!("{prefix}{slug}_{hash}")
 }
 
+/// Ordered from highest to lowest severity (`Critical < Warning < Info`);
+/// callers rely on derived `Ord` for sorting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
-    Critical, // Coral Red (#EF4444)
-    Warning,  // Amber (#F59E0B)
-    Info,     // Cyan / Slate (#00D2FF)
+    Critical,
+    Warning,
+    Info,
 }
 
 impl Severity {

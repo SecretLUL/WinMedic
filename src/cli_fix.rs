@@ -65,7 +65,6 @@ pub struct CliFixOptions {
 }
 
 impl CliFixOptions {
-    /// Extract shared CLI formatting/redaction options.
     pub fn output_options(&self) -> OutputOptions {
         OutputOptions {
             json: self.json,
@@ -282,7 +281,6 @@ pub async fn run_targeted_fix_report(
         return refused_cancelled(requested_ids, options, &env.identity);
     }
 
-    // 1. Discover current findings (live scan unless caller explicitly injected issues).
     let (discovered_issues, mut failed_modules, scan_cancelled) = match env.initial_issues {
         Some(ref issues) => (issues.clone(), Vec::new(), false),
         None => scan_specific_modules(&env.engine, env.engine.modules(), &env.cancel).await,
@@ -291,7 +289,7 @@ pub async fn run_targeted_fix_report(
         return refused_cancelled(requested_ids, options, &env.identity);
     }
 
-    // 2. Preflight validation: fail closed before requesting VSS or running any repair.
+    // Fail closed before requesting VSS or running any repair.
     let (mut selected_issues, refusals) =
         preflight_select(&requested_ids, &discovered_issues, options);
     if !refusals.is_empty() {
@@ -318,7 +316,7 @@ pub async fn run_targeted_fix_report(
         issue.is_selected = true;
     }
 
-    // 3. Dry-run preview (also runs engine simulation so DRYRUN audit entry matches CLI).
+    // Dry-run still invokes engine simulation so the DRYRUN audit entry matches CLI.
     if options.dry_run {
         let plan: Vec<DryRunPlanItem> = selected_issues
             .iter()
@@ -355,7 +353,6 @@ pub async fn run_targeted_fix_report(
         return finalize_outcome(report, options, &env.identity);
     }
 
-    // 4. Live repair pass through WinMedic's 6-phase engine pipeline.
     let create_vss = !options.no_vss && env.config.create_vss_before_repair;
     let repair_opts = RepairOptions {
         create_vss,
@@ -385,8 +382,7 @@ pub async fn run_targeted_fix_report(
         message: outcome.vss.message.clone(),
     };
 
-    // 5. Optional targeted post-repair verification (`--verify`), re-scanning only
-    // affected module(s) for settled, non-reboot-pending fixes.
+    // Re-scan only affected module(s) for settled, non-reboot-pending fixes.
     let mut verified_modules = Vec::new();
     let mut verify_failed_modules = HashSet::new();
     let mut verify_cancelled = false;

@@ -57,11 +57,8 @@ pub const AUDIO_SERVICES: [(&str, &str); 2] = [
     ("AudioEndpointBuilder", "Windows Audio Endpoint Builder"),
 ];
 
-/// Unchecked note emitted when `audiodg.exe` Application Error 1000 events
-/// cannot be read.
 pub const APO_NOT_CHECKED: &str = "Windows Audio (audiodg.exe) APO crashes were not checked: the Application event log could not be read.";
 
-/// Unchecked note emitted when core audio services cannot be queried.
 pub const AUDIO_SERVICES_NOT_CHECKED: &str = "Windows Audio services (Audiosrv / AudioEndpointBuilder) were not checked: service status could not be read.";
 
 /// Known Windows inbox system and audio binaries under `%SystemRoot%` (outside
@@ -195,7 +192,7 @@ pub trait BinaryInspector: Send + Sync {
     async fn inspect(&self, path: &str) -> BinaryState;
 }
 
-/// Production [`BinaryInspector`] backed by [`CommandRunner::run_powershell`].
+/// Production [`BinaryInspector`] backed by [`CommandRunner::query_powershell`].
 pub struct RunnerBinaryInspector<'a> {
     runner: &'a dyn CommandRunner,
 }
@@ -321,17 +318,16 @@ pub struct AudioApoCrash {
 }
 
 impl AudioApoCrash {
-    /// File name of the crashing module, e.g. `RtkAPO64.dll`.
     pub fn file_name(&self) -> &str {
         shell_extensions::file_name(&self.module_path)
     }
 
-    /// How many logged crashes occurred in `version` of the module.
     pub fn crashes_of(&self, version: &str) -> usize {
         shell_extensions::crashes_of_version(&self.versions, version)
     }
 
-    /// Most recently logged non-empty `ModuleVersion`, if any.
+    /// Most recently logged non-empty `ModuleVersion` (events are ordered newest-first),
+    /// ignoring `0.0.0.0`.
     pub fn latest_version(&self) -> Option<&str> {
         self.versions
             .iter()
@@ -360,8 +356,6 @@ impl AudioApoCrash {
     }
 }
 
-/// Whether `path` resides under `<windows_dir>\System32\` or
-/// `<windows_dir>\SysWOW64\` (including subfolders such as `DriverStore`).
 pub fn is_under_windows_system_dir(path: &str, windows_dir: &str) -> bool {
     let root = windows_dir.trim_end_matches('\\').to_ascii_lowercase();
     let lower = path.to_ascii_lowercase();
@@ -370,7 +364,6 @@ pub fn is_under_windows_system_dir(path: &str, windows_dir: &str) -> bool {
     lower.starts_with(&sys32) || lower.starts_with(&syswow)
 }
 
-/// Whether `path` resides inside `<windows_dir>\System32\DriverStore\FileRepository\`.
 fn is_in_driver_store(path: &str, windows_dir: &str) -> bool {
     let root = windows_dir.trim_end_matches('\\').to_ascii_lowercase();
     let lower = path.to_ascii_lowercase();
@@ -600,11 +593,6 @@ pub async fn apo_findings(
     apo_findings_with_inspector(runner, &inspector, module_id, windows_dir).await
 }
 
-// ---------------------------------------------------------------------------
-// Core Windows Audio Service Health (`Audiosrv`, `AudioEndpointBuilder`)
-// ---------------------------------------------------------------------------
-
-/// Finding ID for a stopped/failed core audio service.
 pub fn service_issue_id(service_name: &str) -> String {
     format!("{AUDIO_SVC_ID_PREFIX}{}", service_name.to_ascii_lowercase())
 }
@@ -635,7 +623,6 @@ impl ServiceScanResult {
     }
 }
 
-/// Whether a non-disabled audio service is unexpectedly stopped or failed.
 fn is_unhealthy_audio_service(start_type: u32, status: &ServiceStatus) -> bool {
     if start_type == SERVICE_DISABLED {
         // Disabled services are intentionally off or handled by TweaksModule.
@@ -801,7 +788,6 @@ pub async fn repair_service_status(
     }
 }
 
-/// Convenience wrapper around [`repair_service_status`] returning `Result<String, String>`.
 pub async fn repair_service(
     runner: &dyn CommandRunner,
     issue_id: &str,

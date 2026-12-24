@@ -33,14 +33,10 @@ pub struct WindowsUpdatesModule {
     /// `%SystemRoot%\SoftwareDistribution` and `%SystemRoot%\System32\catroot2`,
     /// which the component reset renames.
     component_dirs: [PathBuf; 2],
-    /// How pending-reboot registry keys are read.
     reboot_signals: RebootSignalsSource,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
-// What the window says after a scan that gave a part of this check up
-// (#338). Until then each was only a step text, gone when the check finished.
 const SERVICE_NOT_CHECKED: &str =
     "A service Windows Update needs was not checked: Windows did not report how it starts.";
 const FAILED_UPDATES_NOT_CHECKED: &str =
@@ -123,7 +119,6 @@ pub fn pending_reboot_reason(signals: &RebootSignals) -> Option<String> {
     (!evidence.is_empty()).then(|| evidence.join(" | "))
 }
 
-/// Read the three restart signals out of the registry.
 fn read_reboot_signals() -> RebootSignals {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
 
@@ -178,9 +173,8 @@ fn no_pending_reboot_log(signals: &RebootSignals) -> String {
     log
 }
 
-/// The finding for a restart Windows is waiting for. Advice: WinMedic has
-/// nothing to run for it. As a repair it only wrote a line into the report,
-/// and the window then counted it as a repair waiting for the restart.
+/// Advice-only finding for a pending Windows restart (WinMedic has no repair
+/// command to run for it).
 pub fn reboot_pending_finding(module_id: &str, evidence: &str) -> Issue {
     Issue::new(
         REBOOT_PENDING,
@@ -203,7 +197,7 @@ const FAILED_UPDATE_DAYS: u64 = 30;
 const MIN_FAILURES: usize = 2;
 
 /// The events of Windows Update installing (19) or failing to install (20)
-/// something within the last [`FAILED_UPDATE_DAYS`].
+/// something within the last `FAILED_UPDATE_DAYS`.
 pub fn install_events_query() -> Vec<String> {
     system_log_query(
         &format!("Provider[@Name='{WU_PROVIDER}'] and (EventID=19 or EventID=20)"),
@@ -221,7 +215,7 @@ pub struct FailedUpdate {
     pub failures: usize,
 }
 
-/// Updates that failed at least [`MIN_FAILURES`] times since the last update
+/// Updates that failed at least `MIN_FAILURES` times since the last update
 /// that did install.
 ///
 /// Store apps (their own service, several a day) and Defender's signatures
@@ -438,12 +432,9 @@ fn failed_list(updates: &[&FailedUpdate]) -> String {
 
 /// Whether an `errorCode` says that nothing is wrong with Windows Update.
 ///
-/// `0x80070103`: the driver offered is already installed, or is no better
-/// than the one that is. Windows Update offers it again and again and
-/// fails the same way each time, which is common and harmless. It fell
-/// under "nothing more specific" and got the component reset, which erases
-/// the update history and changes nothing about the driver: the finding
-/// came back with the next two attempts.
+/// `0x80070103`: the offered driver is already installed or older than the
+/// current one. Windows Update retries it harmlessly, and resetting Windows
+/// Update components would erase update history without changing the driver.
 fn needs_no_repair(error_code: &str) -> bool {
     error_code.trim().eq_ignore_ascii_case("0x80070103")
 }
@@ -798,7 +789,6 @@ impl DiagnosticModule for WindowsUpdatesModule {
         let mut issues = Vec::new();
         self.not_checked.clear();
 
-        // 1. Service Status
         send_progress(
             &progress_tx,
             self.id(),
@@ -870,7 +860,6 @@ impl DiagnosticModule for WindowsUpdatesModule {
             }
         }
 
-        // 2. SoftwareDistribution Cache
         send_progress(
             &progress_tx,
             self.id(),
@@ -928,7 +917,6 @@ impl DiagnosticModule for WindowsUpdatesModule {
             }
         }
 
-        // 3. Pending Reboot Keys
         send_progress(
             &progress_tx,
             self.id(),
@@ -954,7 +942,6 @@ impl DiagnosticModule for WindowsUpdatesModule {
             }
         }
 
-        // 4. Updates that keep failing
         send_progress(
             &progress_tx,
             self.id(),
