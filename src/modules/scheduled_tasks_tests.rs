@@ -123,10 +123,6 @@ fn has_token_ci(text: &str, needle: &str) -> bool {
         .any(|tok| tok.eq_ignore_ascii_case(needle))
 }
 
-// ============================================================================
-// Line Parsing, Failure Classification, Ownership & State Parsing
-// ============================================================================
-
 #[test]
 fn parse_task_line_handles_pipes_missing_fields_and_empty_info() {
     let piped =
@@ -260,10 +256,6 @@ fn parse_reported_state_cases() {
     }
 }
 
-// ============================================================================
-// Environment Variable Expansion, Missing Target Safety & Issue IDs
-// ============================================================================
-
 #[test]
 fn expand_env_vars_and_per_user_guards() {
     // Unset variable and lone `%` survive verbatim; unset var stays out of orphan checks.
@@ -390,10 +382,6 @@ fn issue_id_is_stable_and_separates_punctuation_variants() {
         ScheduledTasksModule::issue_id("sched_failing", full)
     );
 }
-
-// ============================================================================
-// Scan Contracts & Inventory Error Handling
-// ============================================================================
 
 #[tokio::test]
 async fn scan_leaves_healthy_disabled_mapped_and_retired_tasks_clean() {
@@ -600,10 +588,6 @@ async fn inventory_errors_fail_closed_or_record_partial_not_checked() {
     assert_eq!(issues.len(), 1);
     assert_eq!(partial_mod.not_checked(), [PARTIAL_INVENTORY_NOT_CHECKED]);
 }
-
-// ============================================================================
-// Repair Guards, COM Quoting/Security & Pre-Disable Re-Verification
-// ============================================================================
 
 #[tokio::test]
 async fn owner_repair_guards_protect_windows_and_office_failing_tasks() {
@@ -928,10 +912,6 @@ async fn com_access_or_rpc_errors_during_recheck_return_err_across_all_repair_pa
         assert!(!ran_any_toggle(&mock));
     }
 }
-
-// ============================================================================
-// Audit-Log History & Re-Enable Safety Guards
-// ============================================================================
 
 #[test]
 fn the_real_history_names_every_task_winmedic_switched_off() {

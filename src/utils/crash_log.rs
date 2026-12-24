@@ -87,8 +87,8 @@ pub struct Report {
     pub time: DateTime<FixedOffset>,
     pub version: String,
     pub windows: String,
-    /// How WinMedic was started: window, --scan, --auto-fix, --dry-run,
-    /// helper or --uninstall.
+    /// How WinMedic was started (e.g. `window`, `--scan`, `--auto-fix`,
+    /// `--dry-run`, `--offline`, `helper`, or `--uninstall`).
     pub mode: String,
     pub thread: String,
     pub running: Option<String>,

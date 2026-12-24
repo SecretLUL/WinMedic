@@ -1,4 +1,4 @@
-//! Consolidated Zone B in-process table-driven tests for all five shared
+//! Consolidated Zone B in-process table-driven tests for the four shared
 //! Windows diagnostic rule families across both online and offline modes.
 
 use super::bcd::{

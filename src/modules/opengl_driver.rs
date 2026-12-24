@@ -46,7 +46,6 @@ pub const ID_PREFIX: &str = "dev_opengl_";
 /// The setup class of display adapters, the first part of their driver keys.
 const DISPLAY_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-/// Where the driver keys are.
 const CLASS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Class";
 
 /// Each OpenGL entry, and the Direct3D entry for the same programs.
@@ -72,12 +71,10 @@ pub fn graphics_cards(devices: &[PnpDevice]) -> impl Iterator<Item = &PnpDevice>
     })
 }
 
-/// The id of the finding about `card`.
 pub fn issue_id(card: &PnpDevice) -> String {
     format!("{ID_PREFIX}{}", slug(&card.instance_id))
 }
 
-/// The driver key of `card`, as `reg` takes it.
 fn driver_key(card: &PnpDevice) -> String {
     format!(r"{CLASS_KEY}\{}", card.driver)
 }
@@ -93,7 +90,6 @@ pub struct DriverStore {
 }
 
 impl DriverStore {
-    /// This Windows' driver store.
     pub fn of_this_windows() -> Self {
         let on_disk = windows_root().join(r"System32\DriverStore\FileRepository");
         let registered = on_disk.to_string_lossy().into_owned();
@@ -133,7 +129,6 @@ impl DriverStore {
         })
     }
 
-    /// Whether `path` is a file in the driver store.
     fn is_file(&self, path: &str) -> bool {
         self.on_disk(path).is_some_and(|file| file.is_file())
     }
@@ -159,7 +154,6 @@ struct Broken {
     replacement: Result<String, String>,
 }
 
-/// The values of `key` itself, or why they could not be read.
 async fn read_key(reg: &SafeRegistry, key: &str) -> Result<RegKeyValues, String> {
     let wanted = registry::expand_hive(key);
     reg.query_key(key, RegView::Default, false)
@@ -660,7 +654,6 @@ pub(crate) mod test_support {
             std::fs::write(path, b"").unwrap();
         }
 
-        /// Takes `name` out of the card's own folder.
         pub fn remove_own(&self, name: &str) {
             std::fs::remove_file(self.file(&format!(r"{OWN}\{name}"))).unwrap();
         }

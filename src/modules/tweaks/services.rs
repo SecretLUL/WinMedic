@@ -326,7 +326,7 @@ try {
 } catch {}
 [PSCustomObject]@{ wlan_ok = $wlanOk; has_wlan = $hasWlan; bt_ok = $btOk; has_bluetooth = $hasBt } | ConvertTo-Json -Compress"#;
 
-/// Parsed result of [`WIRELESS_HARDWARE_SCRIPT`].
+/// Parsed result of `WIRELESS_HARDWARE_SCRIPT`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct WirelessHardware {
     #[serde(default)]
@@ -339,7 +339,7 @@ pub struct WirelessHardware {
     pub has_bluetooth: bool,
 }
 
-/// Parse the JSON emitted by [`WIRELESS_HARDWARE_SCRIPT`].
+/// Parse the JSON emitted by `WIRELESS_HARDWARE_SCRIPT`.
 pub fn parse_wireless_hardware(stdout: &str) -> Result<WirelessHardware, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {

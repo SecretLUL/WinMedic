@@ -30,7 +30,6 @@ impl MotionPreference {
         Self::from_windows_animates(windows_animates())
     }
 
-    /// Convert a raw `windows_animates` boolean into a [`MotionPreference`].
     pub const fn from_windows_animates(animates: bool) -> Self {
         if animates {
             Self::Normal
@@ -197,7 +196,7 @@ impl AppearanceWatcher {
     }
 
     /// Resolve the current appearance, refreshing OS values at most once per
-    /// [`SYSTEM_POLL_INTERVAL`] (or immediately on the first call).
+    /// `SYSTEM_POLL_INTERVAL` (or immediately on the first call).
     pub fn sample(&mut self, pref: ThemePreference) -> AppearanceState {
         self.sample_with(
             pref,

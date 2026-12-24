@@ -17,7 +17,7 @@
 //! - Finding is `RiskScore::High` (starts unticked), `RepairPhase::StorageAndCleanup`,
 //!   `deletes_files = true`, and clearly warns that rolling back to the previous
 //!   Windows version will no longer be possible.
-//! - Removal uses [`super::safe_fs`] handle-based traversal (`FILE_OPEN_REPARSE_POINT`,
+//! - Removal uses `safe_fs` handle-based traversal (`FILE_OPEN_REPARSE_POINT`,
 //!   no `FILE_SHARE_DELETE`) so NTFS junctions or symlinks inside `Windows.old`
 //!   (such as legacy `Users\All Users` or `Documents and Settings` links) are
 //!   never followed into host directories, followed by mandatory read-back
@@ -173,7 +173,7 @@ pub fn is_past_rollback_window(age: Option<Duration>, min_age: Duration) -> bool
     age.is_some_and(|elapsed| elapsed > min_age)
 }
 
-/// Synchronously inspect `Windows.old` via [`safe_fs::open_dir_no_follow`] so
+/// Synchronously inspect `Windows.old` via `safe_fs::open_dir_no_follow` so
 /// symlinks and junctions are never followed.
 ///
 /// Checks [`is_past_rollback_window`] before measuring directory size so an

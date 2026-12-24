@@ -20,10 +20,6 @@ use winmedic::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgr
 use winmedic::utils::cmd::{CmdOutput, MockCommandRunner};
 use winmedic::utils::updater::check_for_update;
 
-// ============================================================================
-// TIER 3: Cross-Module Integration Contracts
-// ============================================================================
-
 #[tokio::test]
 async fn test_tier3_scan_cleaner_and_updater_startup_flow() {
     let ws = TempWorkspace::new("tier3_scan_updater");
@@ -38,13 +34,11 @@ async fn test_tier3_scan_cleaner_and_updater_startup_flow() {
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
 
-    // 1. Run diagnostic scan
     let scan_engine = engine.clone();
     let scan_tx = tx.clone();
     let scan_cancel = cancel.clone();
     let scan_handle = tokio::spawn(async move { scan_engine.run_scan(scan_tx, scan_cancel).await });
 
-    // 2. Concurrently check for updates
     let runner_clone = runner.clone();
     let update_handle = tokio::spawn(async move {
         check_for_update(&*runner_clone, "0.1.0", Duration::from_secs(5)).await
@@ -507,7 +501,6 @@ async fn test_tier3_scan_cancellation_during_system_cleaner() {
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
 
-    // Cancel immediately
     cancel.cancel();
 
     let scan_handle = tokio::spawn(async move { engine.run_scan(tx, cancel).await });
@@ -560,7 +553,7 @@ async fn test_tier3_repair_cancellation_between_cleaner_fixes() {
     let engine = DiagnosticEngine::with_modules(vec![Arc::new(cleaner)]);
     let (tx, mut rx) = channel(50);
     let cancel = CancellationToken::new();
-    cancel.cancel(); // cancel before start
+    cancel.cancel();
 
     let options = RepairOptions {
         create_vss: false,

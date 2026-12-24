@@ -41,7 +41,7 @@ pub fn source_missing(out: &CmdOutput) -> bool {
 /// first. Not every ISO there is a Windows one.
 const MAX_ISOS: usize = 3;
 
-/// Whether `folder` is a local drive-letter directory path (`<Drive>:\...`)
+/// Whether `path` is a local drive-letter directory path (`<Drive>:\...`)
 /// with no control characters, UNC prefix, device prefix, or parent traversal.
 fn is_local_drive_dir(path: &Path) -> bool {
     let Some(s) = path.to_str() else {

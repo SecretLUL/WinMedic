@@ -302,8 +302,6 @@ async fn aspm_is_switched_off_and_read_back() {
     ));
 }
 
-/// What powercfg answered to the command without `ASPM` that used to
-/// count as a repair.
 #[tokio::test]
 async fn a_refused_powercfg_is_a_failure() {
     let refused = crate::utils::decode::decode_output(include_bytes!(
@@ -528,8 +526,6 @@ async fn a_burst_of_pcie_errors_does_not_hide_a_memory_error() {
     assert!(module.not_checked().is_empty());
 }
 
-/// #338: the second query of a burst that Windows refuses was a line of
-/// the verbose trace. The window is told.
 #[tokio::test]
 async fn older_events_that_could_not_be_read_are_told_to_the_window() {
     let pcie = whea_event(
@@ -590,8 +586,6 @@ async fn a_memory_test_passed_after_the_errors_is_not_offered_again() {
     }
 }
 
-/// A test from before the errors, or one that found errors, answers
-/// nothing: the test is offered as before.
 #[tokio::test]
 async fn an_older_or_failed_memory_test_leaves_the_test_on_offer() {
     for (id, logged) in [

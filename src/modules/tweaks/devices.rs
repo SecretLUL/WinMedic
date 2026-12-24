@@ -28,7 +28,6 @@ pub(super) struct CoreDevice {
     pub(super) known_fault: bool,
 }
 
-/// No fault is known to come from disabling the device.
 pub(super) const NO_KNOWN_FAULT: &str = "No fault is known to come from this; enable it if something has misbehaved since it was disabled.";
 
 pub(super) const CORE_DEVICES: &[CoreDevice] = &[
@@ -158,7 +157,7 @@ pub(super) const DEFAULT_SPLIT_THRESHOLD_KB: u64 = 3_670_016;
 /// Windows has, and the services ran grouped.
 ///
 /// Only where Windows' own value would split them. On a PC with less memory
-/// than [`DEFAULT_SPLIT_THRESHOLD_KB`] - 2 or 3 GB, or 4 GB with part of it
+/// than `DEFAULT_SPLIT_THRESHOLD_KB` (3.5 GB) - 2 or 3 GB, or 4 GB with part of it
 /// reserved for graphics - the default groups the services too, by design:
 /// there it was a finding on an untouched Windows, and the repair wrote the
 /// same value back, so the next scan raised it again.

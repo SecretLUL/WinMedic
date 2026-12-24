@@ -59,7 +59,7 @@ struct RawMsiexecResponse {
     error: Option<String>,
 }
 
-/// Parse the JSON emitted by [`MSIEXEC_PROCESS_SCRIPT`].
+/// Parse the JSON emitted by `MSIEXEC_PROCESS_SCRIPT`.
 pub fn parse_msiexec_processes_json(stdout: &str) -> Result<MsiexecProcessState, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -176,7 +176,6 @@ fn build_issue(config: &ModuleConfig, keys: &[registry::RegKeyValues]) -> Issue 
     .with_benefit(RepairBenefit::WindowsParts)
 }
 
-/// Whether `issue_id` belongs to this submodule.
 pub(crate) fn handles_issue(issue_id: &str) -> bool {
     issue_id == INSTALLER_LOCK_ID
 }

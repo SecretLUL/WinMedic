@@ -491,7 +491,7 @@ fn put_back_if_unlocked(
 
 /// Put Windows' once-a-day limit for restore points back if an earlier
 /// WinMedic was ended while it had it lifted. For the start of the program;
-/// see [`DailyLimit`].
+/// see `DailyLimit`.
 ///
 /// Skips restoring the limit if another WinMedic instance currently holds the
 /// cross-process restore-point lock (e.g. a GUI repair running concurrently
@@ -542,7 +542,7 @@ type RestorePointFuture = Pin<Box<dyn Future<Output = RestorePointResult> + Send
 /// turn is ask Windows for a checkpoint, and `Checkpoint-Computer` is not
 /// something a test run should ever trigger on the developer's own PC. So this
 /// follows the same shape as the `CommandRunner`, `CleanerPaths` and
-/// `SystemActions` seams: [`Default`] is the *inert* implementation, and the
+/// `DesktopHost` seams: [`Default`] is the *inert* implementation, and the
 /// real one is installed explicitly by the entry points via
 /// [`RestorePointService::real`].
 #[derive(Debug, Clone, Copy)]

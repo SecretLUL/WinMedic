@@ -1,7 +1,7 @@
 //! Target-agnostic Windows diagnostic rules shared by online [`crate::modules::tweaks`]
 //! and offline WinRE [`crate::modules::offline`] checks.
 //!
-//! Centralizes the pure parsing and evaluation logic for all five shared
+//! Centralizes the pure parsing and evaluation logic for the four shared
 //! Windows rule families so quirks and policy semantics are fixed once and
 //! never drift between online and offline modes:
 //! - [`bcd`] — Boot Configuration Data (`bcdedit /enum`, WMI `BcdStore`, boot traps)

@@ -41,7 +41,6 @@ pub struct CliOutcome {
 }
 
 impl CliOutcome {
-    /// Outcome that emits `text` on stdout with `exit_code`.
     pub fn stdout(exit_code: u8, text: impl Into<String>) -> Self {
         Self {
             exit_code,
@@ -50,7 +49,6 @@ impl CliOutcome {
         }
     }
 
-    /// Outcome that emits `text` on stderr with `exit_code`.
     pub fn stderr(exit_code: u8, text: impl Into<String>) -> Self {
         Self {
             exit_code,
@@ -59,7 +57,6 @@ impl CliOutcome {
         }
     }
 
-    /// Outcome that emits both stdout and stderr streams with `exit_code`.
     pub fn both(exit_code: u8, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
         Self {
             exit_code,
@@ -159,7 +156,7 @@ pub fn redact_str<'a>(text: &'a str, redact: bool, identity: &Identity) -> Cow<'
 /// Recursively scrub free-text JSON string values using [`redact_text`].
 ///
 /// Object keys, non-string primitives (booleans, numbers, null), and direct
-/// string values under [`PROTECTED_JSON_STRING_KEYS`] are preserved untouched
+/// string values under `PROTECTED_JSON_STRING_KEYS` are preserved untouched
 /// so schema field names, enum variants, status/error codes, and SHA-256
 /// digests can never be corrupted if a username or hostname matches them.
 pub fn redact_json_value(value: &mut serde_json::Value, identity: &Identity) {

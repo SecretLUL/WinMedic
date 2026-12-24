@@ -1,4 +1,4 @@
-//! Shared directory measurement.
+//! Shared directory measurement and reparse-proof file I/O helpers.
 //!
 //! Several diagnostic modules need "how big is this tree, and how many files".
 //! They used to each carry their own `read_dir` loop, which drifted apart on the

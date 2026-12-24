@@ -214,10 +214,6 @@ fn event_naming_memory_dmp(at: DateTime<Utc>) -> String {
     event
 }
 
-// ============================================================================
-// 7-Day Change Timeline & Restore Point Correlation
-// ============================================================================
-
 #[tokio::test]
 async fn timeline_week_before_first_crash_and_short_log_guard() {
     let dir = TempDir::new("dmp_timeline_week");
@@ -350,11 +346,6 @@ async fn timeline_restore_point_selection_and_failure_guards() {
     );
 }
 
-// ============================================================================
-// Minidump Header, Folder & Bugcheck Metadata Parsers
-// ============================================================================
-
-/// #278. The minidumps are in the Windows folder, on whatever drive.
 #[test]
 fn the_minidump_folder_is_in_the_windows_folder() {
     assert_eq!(
@@ -419,8 +410,6 @@ fn parse_minidump_header_cases() {
     }
 }
 
-/// Only the start of a dump is read, and it is enough: the header of a
-/// dump of 3 MB parses as the whole file does.
 #[test]
 fn only_the_start_of_a_dump_is_read() {
     let dir = TempDir::new("dmp_header_only");
@@ -469,10 +458,6 @@ fn bugcheck_info_known_and_unknown() {
         );
     }
 }
-
-// ============================================================================
-// Event XML Parsing (Real Fixtures & Legacy Providers)
-// ============================================================================
 
 #[test]
 fn parse_crash_events_handles_real_fixtures_and_legacy_providers() {
@@ -565,12 +550,6 @@ fn parse_crash_events_handles_real_fixtures_and_legacy_providers() {
     }
 }
 
-// ============================================================================
-// BSOD Dump Classification, Driver-Blame Guard & Deduplication
-// ============================================================================
-
-/// A dump lists every loaded driver; WinMedic reports only the stop code and
-/// never blames a loaded module from the dump's module list.
 #[tokio::test]
 async fn dump_module_list_never_blames_loaded_drivers_and_tracks_recurrence() {
     let dir = TempDir::new("dmp_module_list");
@@ -970,10 +949,6 @@ async fn crash_deduplication_merges_same_crash_and_keeps_distinct_crashes() {
     }
 }
 
-// ============================================================================
-// Clean Scan & Query Failure `not_checked` Reporting
-// ============================================================================
-
 #[tokio::test]
 async fn scan_clean_clears_prior_not_checked_and_query_failures_record_exact_notes() {
     let dir = TempDir::new("dmp_clean_and_not_checked");
@@ -1024,10 +999,6 @@ async fn scan_clean_clears_prior_not_checked_and_query_failures_record_exact_not
         assert_eq!(module.not_checked(), expected, "{name}");
     }
 }
-
-// ============================================================================
-// Stale Dumps & Repair Contracts
-// ============================================================================
 
 #[tokio::test]
 async fn stale_dump_scan_fix_and_script_safety() {
@@ -1168,10 +1139,6 @@ async fn fix_schedules_memory_test_and_rejects_advice_or_unknown_ids() {
     }
     assert_eq!(mock.executed().len(), 1);
 }
-
-// ============================================================================
-// GPU TDR Resets (Display 4101), CPU Throttling (Event 37) & PROCTHROTTLEMAX
-// ============================================================================
 
 #[tokio::test]
 async fn gpu_tdr_4101_threshold_and_7_day_timeline_correlation() {

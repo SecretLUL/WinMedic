@@ -119,7 +119,7 @@ fn parse_bcd_u64(raw: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// Parse the JSON emitted by [`HYPERVISOR_BCD_WMI_SCRIPT`].
+/// Parse the JSON emitted by `HYPERVISOR_BCD_WMI_SCRIPT`.
 pub fn parse_hypervisor_bcd_wmi_json(stdout: &str) -> Result<HypervisorLaunchType, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -230,7 +230,7 @@ fn normalize_enabled_features(raw: Vec<String>) -> Vec<String> {
     matched
 }
 
-/// Parse the JSON emitted by [`VIRTUALIZATION_FEATURES_SCRIPT`].
+/// Parse the JSON emitted by `VIRTUALIZATION_FEATURES_SCRIPT`.
 pub fn parse_virtualization_features_json(stdout: &str) -> Result<Vec<String>, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -402,7 +402,6 @@ fn build_issue(config: &ModuleConfig, backup_dir: &Path, enabled_features: &[Str
     issue
 }
 
-/// Whether `issue_id` belongs to this submodule.
 pub(crate) fn handles_issue(issue_id: &str) -> bool {
     issue_id == HYPERVISOR_LAUNCH_OFF_ID
 }

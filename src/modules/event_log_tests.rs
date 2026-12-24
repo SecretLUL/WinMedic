@@ -31,7 +31,6 @@ async fn errors_in_the_system_log_are_not_a_finding_by_themselves() {
 #[tokio::test]
 async fn a_refused_event_query_fails_the_module_instead_of_passing_it() {
     let mock = MockCommandRunner::new();
-    // What wevtutil answered to every query WinMedic used to send.
     mock.add_response(
         "MemoryDiagnostics",
         CmdOutput::with_output(87, "Es wurden zu viele Argumente angegeben.", ""),
@@ -50,7 +49,6 @@ async fn a_refused_event_query_fails_the_module_instead_of_passing_it() {
     assert!(query.contains("timediff(@SystemTime)"), "{query}");
 }
 
-/// A MemoryDiagnostics-Results event in the shape wevtutil prints it.
 fn memtest_event(id: u32) -> String {
     memory_test_event(id, "2026-09-20T06:12:03.0000000Z")
 }
@@ -137,7 +135,6 @@ fn memory_finding() -> Issue {
     )
 }
 
-/// The test passed after the evidence: offering it again is no repair.
 #[test]
 fn a_memory_test_passed_after_the_evidence_leaves_advice() {
     let issue = memory_test_finding(
@@ -157,8 +154,6 @@ fn a_memory_test_passed_after_the_evidence_leaves_advice() {
     assert_eq!(issue.fix_steps, ["Lower XMP/EXPO memory frequency in BIOS"]);
 }
 
-/// Evidence newer than the test, of unknown time, or no test at all:
-/// the test is offered as before.
 #[test]
 fn otherwise_the_memory_test_stays_on_offer() {
     for (passed, evidence) in [

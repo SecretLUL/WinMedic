@@ -160,7 +160,6 @@ impl RegData {
         }
     }
 
-    /// Short description for error reporting.
     fn describe(&self) -> String {
         match self {
             Self::Dword(n) => format!("REG_DWORD 0x{n:x}"),
@@ -289,8 +288,8 @@ pub enum BackupSpec {
         view: RegView,
         description: String,
     },
-    /// Back up `name` as a single value if it exists; otherwise back up `key`
-    /// if `key` exists.
+    /// Back up `name` as a single value if it exists; otherwise export `key`
+    /// (failing if `key` does not exist).
     ValueOrKey {
         key: String,
         name: String,
@@ -452,10 +451,6 @@ impl fmt::Display for RegistryError {
 }
 
 impl std::error::Error for RegistryError {}
-
-// ---------------------------------------------------------------------------
-// Parsing & `reg.exe` helpers
-// ---------------------------------------------------------------------------
 
 /// Parse the output of `reg query <key> [/v name] [/s]`.
 pub fn parse_reg_query(output: &str) -> Vec<RegKeyValues> {
@@ -1215,10 +1210,6 @@ pub fn drivers_excluded_from_updates(wu: &[RegKeyValues]) -> bool {
     find(wu, WU_POLICY_KEY, "ExcludeWUDriversInQualityUpdate").and_then(|v| v.number()) == Some(1)
 }
 
-// ---------------------------------------------------------------------------
-// Single Registry Seam (`RegistryStore`) + Two Adapters
-// ---------------------------------------------------------------------------
-
 /// The single registry backend seam backing [`SafeRegistry`].
 ///
 /// Implemented by exactly two adapters:
@@ -1289,9 +1280,12 @@ pub trait RegistryStore: Send + Sync {
         view: RegView,
     ) -> Result<(), String>;
 
-    /// Enumerate `(clsid, InprocServer32 default value)` pairs matching
-    /// `dll_name` across `HKLM\SOFTWARE\Classes\CLSID` and
-    /// `HKCU\Software\Classes\CLSID`.
+    /// Enumerate `(clsid, InprocServer32 default value)` pairs across
+    /// `HKLM\SOFTWARE\Classes\CLSID` and `HKCU\Software\Classes\CLSID`.
+    ///
+    /// `dll_name` is a pre-filter hint used only by `reg.exe query /f`;
+    /// direct-API stores ignore it and return all pairs, so callers must still
+    /// filter the result by `dll_name`.
     async fn find_clsid_inproc_servers(
         &self,
         dll_name: &str,
@@ -1622,10 +1616,6 @@ impl RegistryStore for WindowsRegistryStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Adapter 2: In-Memory Test Adapter (`InMemoryRegistryStore`)
-// ---------------------------------------------------------------------------
-
 /// Recorded write operation for test assertions on [`InMemoryRegistryStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedWrite {
@@ -1719,7 +1709,7 @@ impl InMemoryRegistryStore {
         (lookup, display)
     }
 
-    /// Create an empty key (and any missing ancestor keys) in `view`.
+    /// Create an empty key in `view` if it does not already exist.
     pub fn create_key(&self, key: &str, view: RegView) {
         let mut st = self.state.lock().unwrap();
         let (lookup, display) = Self::canonical_key(key, view);
@@ -2163,10 +2153,6 @@ impl RegistryStore for InMemoryRegistryStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Deep Transactional Module (`SafeRegistry`)
-// ---------------------------------------------------------------------------
-
 /// Deep transactional registry module consolidating WOW64 views, anchored
 /// pre-mutation backups, mutations, and mandatory read-back verification.
 ///
@@ -2230,8 +2216,6 @@ impl SafeRegistry {
     pub fn supports_direct_api(&self) -> bool {
         self.store.supports_direct_api()
     }
-
-    // -- Read operations ----------------------------------------------------
 
     pub async fn query_key(
         &self,
@@ -2326,8 +2310,6 @@ impl SafeRegistry {
             })
     }
 
-    // -- Pre-mutation backup barrier ----------------------------------------
-
     async fn backup_one(&self, spec: &BackupSpec) -> Result<Option<BackupRecord>, RegistryError> {
         let mgr = RegBackupManager::with_dir(self.backup_dir.clone());
         let target = spec.key_label();
@@ -2415,8 +2397,6 @@ impl SafeRegistry {
         }
         Ok(records)
     }
-
-    // -- Transactional write/delete operations ------------------------------
 
     async fn verify_written(
         &self,
@@ -2961,10 +2941,6 @@ mod tests {
         ));
         assert!(text.contains(r#""DisableRegistryTools"=dword:00000002"#));
     }
-
-    // -----------------------------------------------------------------------
-    // Zone A/B Transactional SafeRegistry + InMemoryRegistryStore Tests
-    // -----------------------------------------------------------------------
 
     #[tokio::test]
     async fn safe_registry_wow64_32_and_64_views_are_isolated_and_aligned_with_wow6432node() {

@@ -331,7 +331,7 @@ pub fn parse_pnputil_enum_drivers(stdout: &str) -> Option<Vec<OemDriverPackage>>
             || lower.contains("microsoft pnp utility")
             || lower.contains("microsoft-pnp-hilfsprogramm")
         {
-            // Banner present with zero OEM blocks only if explicitly "no third-party"
+            // Banner alone is not enough; require an explicit empty-store message.
             if lower.contains("no third-party")
                 || lower.contains("no driver packages")
                 || lower.contains("keine drittanbieter")

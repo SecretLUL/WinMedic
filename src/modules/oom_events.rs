@@ -20,35 +20,20 @@ use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// Event log provider that records low virtual memory exhaustion diagnostics.
 pub(crate) const OOM_PROVIDER: &str = "Microsoft-Windows-Resource-Exhaustion-Detector";
-
-/// Event ID emitted in the System log when Windows diagnoses low virtual memory.
 pub(crate) const OOM_EVENT_ID: u32 = 2004;
-
-/// Lookback window for low virtual memory events (30 days).
 pub(crate) const OOM_LOOKBACK_DAYS: u64 = 30;
-
-/// Maximum number of Event 2004 records requested from `wevtutil`.
 pub(crate) const OOM_EVENT_LIMIT: usize = 50;
-
-/// Finding ID for aggregated low virtual memory events under `crash_analysis`.
 pub(crate) const OOM_ISSUE_ID: &str = "crash_oom_virtual_memory";
-
-/// User-facing `not_checked` note when Event 2004 cannot be queried.
 pub(crate) const OOM_NOT_CHECKED: &str = "Low virtual memory events (Resource-Exhaustion-Detector Event 2004) were not checked: the System event log could not be read.";
 
-/// Number of top commit-consuming processes extracted per Event 2004 record.
 const TOP_PROCESSES: usize = 3;
 
 /// Number of Event 2004 records needed in [`OOM_LOOKBACK_DAYS`] to escalate
 /// from Warning to Critical severity.
 const CRITICAL_EVENT_THRESHOLD: usize = 3;
 
-/// Maximum length kept for a sanitized process name.
 const MAX_PROCESS_NAME_CHARS: usize = 80;
-
-/// Maximum length kept for a sanitized file version string.
 const MAX_VERSION_CHARS: usize = 48;
 
 /// Maximum description length matching `ai_prompt.rs`'s `MAX_DESCRIPTION_CHARS`.
@@ -59,7 +44,6 @@ const MAX_DESCRIPTION_CHARS: usize = 320;
 /// 18-line / 1400-char high-signal diagnostic budget).
 const MAX_EARLIER_EVENTS: usize = 4;
 
-/// Maximum number of recurring offenders shown in technical details.
 const MAX_RECURRING_CONSUMERS: usize = 3;
 
 /// One top commit-consuming process extracted from Event 2004 `<ProcessInfo>`.
@@ -152,8 +136,6 @@ pub(crate) fn read_oom_events(output: Result<CmdOutput, String>) -> Result<Vec<O
     Ok(parse_oom_events(&out.stdout))
 }
 
-/// Parse all `Microsoft-Windows-Resource-Exhaustion-Detector` Event 2004
-/// records from `wevtutil /f:xml` output.
 pub(crate) fn parse_oom_events(xml: &str) -> Vec<OomEvent> {
     let mut events = Vec::new();
     let mut rest = xml;

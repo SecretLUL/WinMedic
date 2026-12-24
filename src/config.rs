@@ -303,7 +303,7 @@ pub struct AppConfig {
     pub check_for_updates: bool,
     /// Include pre-release previews when checking GitHub for updates.
     /// Defaults to `true` on pre-release builds and `false` on stable builds;
-    /// inactive while `check_for_updates` is `false`.
+    /// applies to both automatic startup checks and manual update checks.
     pub check_for_prereleases: bool,
     /// Emit detailed diagnostic traces and debug logs during scan and repair.
     pub verbose_logging: bool,
@@ -670,7 +670,7 @@ mod tests {
         let dir = TempDir::new("roundtrip");
         let mut cfg = AppConfig::default();
         cfg.toggle_id(SettingId::CreateVssBeforeRepair);
-        cfg.adjust_id(SettingId::TempCleanThresholdMb, true); // threshold -> 600
+        cfg.adjust_id(SettingId::TempCleanThresholdMb, true);
 
         cfg.save_to(&dir.config()).unwrap();
         let (loaded, status) = AppConfig::load_from(&dir.config());

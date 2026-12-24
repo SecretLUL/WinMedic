@@ -990,8 +990,6 @@ fn bind_modal_callbacks(window: &MainWindow, runtime: &Rc<RefCell<WinMedicRuntim
     });
 }
 
-// ----------------------------------------------------------------- Banners
-
 pub(crate) const UPDATE_QUOTES: [&str; 6] = [
     "Even medics need their booster shot",
     "Physician, heal thyself",

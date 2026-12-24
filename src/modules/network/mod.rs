@@ -225,7 +225,6 @@ impl NetworkModule {
         Ok(self.configured_internet_settings().await?.auto_config_url)
     }
 
-    /// Probe one `host:port` endpoint via `self.proxy_probe`.
     async fn probe_endpoint(&self, endpoint: &str) -> Result<(), String> {
         let probe = self.proxy_probe.clone();
         let target = endpoint.to_string();
@@ -376,7 +375,6 @@ impl NetworkModule {
         ))
     }
 
-    /// Read `EnableActiveProbing` under [`NCSI_INTERNET_KEY`].
     async fn configured_ncsi_probing(&self) -> Result<Option<RegValue>, String> {
         self.safe_registry()
             .read_value(
@@ -1008,7 +1006,6 @@ impl NetworkModule {
             ));
         }
 
-        // Physical adapters switched off in Windows.
         for adapter in physical.iter().filter(|a| a.switched_off()) {
             issues.push(self.build_adapter_issue(
                 connected,
@@ -1828,19 +1825,15 @@ impl DiagnosticModule for NetworkModule {
         let physical = self.scan_physical_adapters(&progress_tx).await;
         let conn = self.probe_connectivity(&physical, &progress_tx).await;
 
-        // 3. Physical adapters with DHCP failure or switched off
         let adapter_explains_offline =
             self.scan_adapter_findings(&physical, conn.connected, &mut issues);
 
-        // 4. Dead static DNS servers on connected adapters
         let dead_static_dns = self
             .scan_static_dns(&physical, &conn, &mut issues, &progress_tx)
             .await;
 
-        // 5. Catch-all NRPT rules under Dnscache
         let dead_nrpt = self.scan_nrpt_rules(&conn, &mut issues, &progress_tx).await;
 
-        // 6. Overall DNS resolution / offline verdict
         self.record_resolver_verdict(
             &conn,
             dead_static_dns,
@@ -1851,20 +1844,16 @@ impl DiagnosticModule for NetworkModule {
         )
         .await;
 
-        // 7-8. User proxy, PAC (AutoConfigURL), and WinHTTP system proxy
         let offline = conn.is_offline();
         self.scan_user_proxy_and_pac(offline, &mut issues, &progress_tx)
             .await;
         self.scan_winhttp_proxy(offline, &mut issues, &progress_tx)
             .await;
 
-        // 9. NCSI active internet connectivity probing
         self.scan_ncsi_probing(&mut issues, &progress_tx).await;
 
-        // 10. Winsock catalog integrity
         self.scan_winsock_catalog(&mut issues, &progress_tx).await;
 
-        // 11. TCP Receive Window Auto-Tuning, stale default routes, and CAPI2 certificate cache
         send_progress(
             &progress_tx,
             self.id(),

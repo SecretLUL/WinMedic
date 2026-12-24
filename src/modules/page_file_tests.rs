@@ -169,8 +169,6 @@ async fn an_absent_page_file_under_automatic_management_is_not_reported() {
     assert!(module.scan(None).await.unwrap().is_empty());
 }
 
-/// #338: a probe that failed was taken as an empty answer, without a
-/// step. The window is told which part that cost.
 #[tokio::test]
 async fn probes_that_failed_are_told_to_the_window() {
     let mock = MockCommandRunner::new();
@@ -193,7 +191,6 @@ async fn probes_that_failed_are_told_to_the_window() {
     );
 }
 
-/// A non-zero exit code with partial stdout is still a failure, not a valid probe.
 #[tokio::test]
 async fn failed_probe_with_non_empty_stdout_still_marks_not_checked() {
     let mock = MockCommandRunner::new();
@@ -231,7 +228,6 @@ async fn a_missing_value_is_not_read_as_an_empty_one() {
     let module = module(mock, 4);
     let issues = module.scan(None).await.unwrap();
     assert!(!issues.iter().any(|i| i.id == "pagefile_disabled"));
-    // #338: the window is told, the log line is gone with the scan.
     assert_eq!(module.not_checked(), [PAGE_FILE_NOT_CHECKED]);
 }
 

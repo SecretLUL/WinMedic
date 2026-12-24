@@ -45,7 +45,7 @@ pub(crate) fn app_crashes_query_for_days(days: u64) -> Vec<String> {
     )
 }
 
-/// The newest program crashes of the last [`CRASH_DAYS`], from the
+/// The newest program crashes of the last `CRASH_DAYS`, from the
 /// Application log.
 pub fn app_crashes_query() -> Vec<String> {
     app_crashes_query_for_days(CRASH_DAYS)
@@ -76,12 +76,10 @@ pub struct ShellExtCrash {
 }
 
 impl ShellExtCrash {
-    /// `7-zip.dll`.
     pub fn file_name(&self) -> &str {
         file_name(&self.module_path)
     }
 
-    /// How many of the crashes happened in `version` of the module.
     pub fn crashes_of(&self, version: &str) -> usize {
         crashes_of_version(&self.versions, version)
     }
@@ -116,15 +114,11 @@ pub(crate) fn is_rooted_drive_path(path: &str) -> bool {
     bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\"
 }
 
-/// Count how many logged `ModuleVersion` entries match `version` (ignoring
-/// surrounding whitespace).
 pub(crate) fn crashes_of_version(versions: &[String], version: &str) -> usize {
     let expected = version.trim();
     versions.iter().filter(|v| v.trim() == expected).count()
 }
 
-/// Format a human-readable vendor / product label from `VersionInfo` fields;
-/// `None` when neither is populated.
 pub(crate) fn format_vendor_label(company: &str, product: &str) -> Option<String> {
     let company = company.trim();
     let product = product.trim();
@@ -138,7 +132,7 @@ pub(crate) fn format_vendor_label(company: &str, product: &str) -> Option<String
 }
 
 /// The modules outside `windows_dir` that Explorer crashed in at least
-/// [`MIN_CRASHES`] times. A crash inside Windows' own files is not an
+/// `MIN_CRASHES` times. A crash inside Windows' own files is not an
 /// extension's, and a crash without a module path names nothing.
 pub fn shell_extension_crashes(events: &[EventRecord], windows_dir: &str) -> Vec<ShellExtCrash> {
     let windows = format!(
@@ -191,7 +185,7 @@ fn version_info_script(path: &str) -> String {
     )
 }
 
-/// The file version in what [`version_info_script`] printed; `None` when the
+/// The file version in what `version_info_script` printed; `None` when the
 /// file has none (`0.0.0.0`).
 pub fn file_version(version_info: &str) -> Option<String> {
     let line = version_info.lines().find(|l| l.contains('|'))?;
@@ -201,7 +195,7 @@ pub fn file_version(version_info: &str) -> Option<String> {
 }
 
 /// `Microsoft Office (Microsoft Corporation)` from what
-/// [`version_info_script`] printed; `None` when it names nothing.
+/// `version_info_script` printed; `None` when it names nothing.
 pub fn program_name(version_info: &str) -> Option<String> {
     let line = version_info.lines().find(|l| l.contains('|'))?;
     let mut fields = line.splitn(3, '|');
@@ -530,7 +524,7 @@ pub(crate) fn clsids_from_pairs(entries: &[(String, String)], module_path: &str)
 }
 
 /// The CLSIDs whose in-process server is the file at `module_path`, among
-/// the keys `reg query /s /d /f` found; see [`names_module`].
+/// the keys `reg query /s /d /f` found; see `names_module`.
 pub fn clsids_of(keys: &[RegKeyValues], module_path: &str) -> Vec<String> {
     let mut pairs = Vec::new();
     for key in keys {
@@ -560,7 +554,6 @@ async fn registered_clsids(reg: &SafeRegistry, module_path: &str) -> Result<Vec<
     Ok(clsids_from_pairs(&pairs, module_path))
 }
 
-/// The CLSIDs among `clsids` the Blocked key does not hold.
 async fn not_blocked(reg: &SafeRegistry, clsids: &[String]) -> Result<Vec<String>, String> {
     let blocked = reg
         .query_key(BLOCKED_KEY, RegView::Default, false)
@@ -574,7 +567,7 @@ async fn not_blocked(reg: &SafeRegistry, clsids: &[String]) -> Result<Vec<String
         .collect())
 }
 
-/// What blocking `dll` would still change: the CLSIDs it is registered
+/// What blocking `module_path` would still change: the CLSIDs it is registered
 /// under that the Blocked key does not hold. Empty when every one is
 /// blocked, and when the DLL is no longer registered.
 async fn left_to_block(reg: &SafeRegistry, module_path: &str) -> Result<Vec<String>, String> {

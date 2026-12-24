@@ -37,7 +37,7 @@ pub fn memory_test_passed(event_id: u32) -> bool {
 }
 
 /// The newest Windows Memory Diagnostic result of the last
-/// [`MEMORY_TEST_LOOKBACK_MS`], passed or failed.
+/// `MEMORY_TEST_LOOKBACK_MS`, passed or failed.
 pub async fn latest_memory_test(runner: &dyn CommandRunner) -> Result<Option<EventRecord>, String> {
     let query = system_log_query(
         &format!(
@@ -67,7 +67,6 @@ pub async fn last_passed_memory_test(runner: &dyn CommandRunner) -> Option<DateT
     logged_at(&test)
 }
 
-/// What scheduling the memory test runs.
 pub const SCHEDULE_MEMORY_TEST: [&str; 2] = ["/bootsequence", "{memdiag}"];
 
 pub use crate::engine::issue::BY_HAND;
@@ -111,10 +110,9 @@ pub fn memory_test_finding(
         .with_pace(RepairPace::Quick);
     issue.risk_score = RiskScore::High;
     issue.is_selected = false;
-    // The repair schedules the test and nothing else. Its step named
-    // mdsched.exe, a dialog the repair does not start, and the steps after it
-    // are for the user: the simulation listed "Lower XMP/EXPO memory frequency
-    // in BIOS" among the steps that "would run".
+    // The automated repair only schedules the boot-time memory test via bcdedit;
+    // mark manual BIOS/DIMM steps with BY_HAND so dry-run previews do not claim
+    // WinMedic executes them.
     for step in &mut issue.fix_steps {
         *step = if step.contains("Windows Memory Diagnostic") {
             MEMORY_TEST_STEP.to_string()
@@ -125,7 +123,6 @@ pub fn memory_test_finding(
     issue
 }
 
-/// What [`schedule_memory_test`] runs, as a finding's step says it.
 pub const MEMORY_TEST_STEP: &str =
     "Schedule Windows Memory Diagnostic for the next restart (bcdedit /bootsequence {memdiag})";
 

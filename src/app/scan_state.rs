@@ -73,7 +73,7 @@ impl std::error::Error for ScanStateLoadError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanState {
-    /// A file from before [`FORMAT`] reads as 0 and is not loaded: the next
+    /// A file from before `FORMAT` reads as 0 and is not loaded: the next
     /// scan replaces it.
     #[serde(default)]
     pub format: u32,

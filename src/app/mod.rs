@@ -1,23 +1,21 @@
 //! Application state and behaviour for the interactive front end.
 //!
-//! This used to be one 1400-line file holding UI state, key dispatch, filtering,
-//! run orchestration, backup listing and the update notice together. The split
-//! follows what each piece is *for*, so a change to triage filtering does not
-//! touch the same file as a change to how a repair run starts:
-//!
 //! | Module | Responsibility |
 //! | --- | --- |
-//! | [`state`] | The [`App`] struct, construction, log buffers |
-//! | [`host`] | The stateful, inert-by-default [`DesktopHost`] OS port |
-//! | [`archive`] | Archived findings: sorted out as they come in, brought back from Settings |
-//! | [`input`] | Key dispatch — the only place a keystroke maps to an action |
-//! | [`run_control`] | Starting, cancelling and simulating scans and repairs |
-//! | [`events`] | Draining scan, repair and background channels into state |
-//! | [`filters`] | Severity/module filtering, live search, issue selection |
-//! | [`preview`] | What a repair run will free and fix, for Easy mode |
-//! | [`safety`] | Registry backups, restore points, rollback requests |
-//! | [`confirm`] | The confirmation modal and the parked update notice |
-//! | [`settings`] | Settings navigation and persistence, the Easy / Advanced switch |
+//! | [`state`] | The [`App`] struct, sub-state containers, construction, log buffers, report export |
+//! | [`host`] | Stateful, inert-by-default [`DesktopHost`] OS port |
+//! | [`scan_state`] | Persistence and reload migration of `last_scan.json` |
+//! | [`archive`] | Archived findings: filtered out on ingest and restored from Settings |
+//! | [`input`] | Toolkit-neutral key dispatch |
+//! | [`run_control`] | Starting, cancelling, and simulating scans and repairs |
+//! | [`events`] | Non-blocking draining of scan, repair, and background channels into state |
+//! | [`filters`] | Severity/module filtering, live search, and triage selection |
+//! | [`preview`] | Repair impact forecast (space, benefits, pace) for Easy mode |
+//! | [`safety`] | Registry backups, restore points, and rollback requests |
+//! | [`confirm`] | Confirmation modal, self-update install/restart, and self-removal |
+//! | [`crash_offer`] | Post-crash banner offer and crash report preview/export |
+//! | [`usage`] | First-start/usage consent modal and anonymous usage report assembly |
+//! | [`settings`] | Settings pages, keyboard navigation, and config persistence |
 
 use crate::utils::self_update::{InstalledUpdate, UpdateFailure};
 use crate::utils::updater::UpdateCheckOutcome;
@@ -58,20 +56,11 @@ pub const MAX_LOG_LINES: usize = 2000;
 /// Number of views in the main navigation.
 pub const TAB_COUNT: usize = 2;
 
-/// Scan, review and repair — the whole job, on one page.
-///
-/// This used to be four tabs (dashboard, scanner, triage, repair centre), and
-/// the user had to know which one the next step lived on. They are one page
-/// now: the header says what state the machine is in and offers the one action
-/// that makes sense next, and the body shows whatever that state has to show.
+/// Scan, review, and repair — unified on one page so the header always shows
+/// current machine state and the single next action that makes sense.
 pub const TAB_HOME: usize = 0;
-/// Settings *and* the safety surface — audit log, registry backups, VSS
-/// restore points and the `[U]` rollback.
-///
-/// These used to be two tabs. They were merged because the old "Backups & Logs"
-/// tab was a read-only wall of text that nobody navigated to, while every action
-/// it offered ([U] rollback, [R] refresh) is the same kind of "what is this tool
-/// allowed to do to my machine" decision the settings list already covers.
+/// Settings and safety surface — configuration, audit log, registry backups,
+/// VSS restore points, and `[U]` rollback.
 pub const TAB_SETTINGS: usize = 1;
 
 /// Results of short-lived background tasks that are not part of a scan or a
@@ -144,9 +133,6 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
 }
 
 /// Append to a log buffer, evicting the oldest line once it is full.
-///
-/// Private to `app`, but visible to every child module because a private item
-/// is in scope for the module it is declared in and all of its descendants.
 fn push_bounded_log(buffer: &mut VecDeque<String>, line: impl Into<String>) {
     if buffer.len() >= MAX_LOG_LINES {
         buffer.pop_front();

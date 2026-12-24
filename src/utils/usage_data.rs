@@ -551,7 +551,7 @@ pub fn record(dir: &Path, at: DateTime<Utc>, body: &str, outcome: &Result<(), St
 }
 
 /// Send `body` without holding up the window, and write it into the log
-/// folder. What [`crate::app::SystemActions::real`] sends reports with.
+/// folder. What [`crate::app::RealDesktopHost`] sends reports with.
 ///
 /// A report that does not arrive is not tried again: nothing depends on it.
 pub fn send_in_background(receiver: Receiver, body: String) {

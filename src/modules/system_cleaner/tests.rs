@@ -193,8 +193,8 @@ fn test_scan_and_clean_path_recursive() {
     assert_eq!(stats_after.bytes, 0);
 }
 
-/// M8: A directory junction inside a swept tree is unlinked with `remove_dir`
-/// (not `remove_file`, which fails with Access Denied on Windows), without
+/// M8: A directory junction inside a swept tree is unlinked via `safe_fs`
+/// (`FILE_OPEN_REPARSE_POINT` + `delete_by_handle`), without traversing or
 /// touching files inside the junction target.
 #[cfg(windows)]
 #[test]

@@ -2,7 +2,7 @@
 //!
 //! Running the suite used to open browser windows and raise UAC prompts on
 //! whoever ran it. Every action that reaches the desktop now sits behind a seam
-//! whose default does nothing ([`crate::app::SystemActions`],
+//! whose default does nothing ([`crate::app::DesktopHost`],
 //! [`crate::safety::restore_point::RestorePointService`],
 //! [`crate::safety::audit::AuditLogger`], [`crate::utils::cmd::CommandRunner`],
 //! [`crate::modules::system_cleaner::CleanerPaths`]); the guard tests are how
@@ -159,33 +159,28 @@ fn strip_comments_and_strings(source: &str) -> Vec<String> {
             let ch = chars[i];
             let prev_is_ident = i > 0 && is_ident_char(chars[i - 1]);
 
-            // Line comment.
             if ch == '/' && chars.get(i + 1) == Some(&'/') {
                 break;
             }
 
-            // Block comment.
             if ch == '/' && chars.get(i + 1) == Some(&'*') {
                 block_comment_depth += 1;
                 i += 2;
                 continue;
             }
 
-            // Raw string or raw byte string (`r"..."`, `r#"..."#`, `br#"..."#`).
             if !prev_is_ident && let Some((after_quote, hashes)) = raw_string_start(&chars, i) {
                 string_mode = StringMode::Raw { hashes };
                 i = after_quote;
                 continue;
             }
 
-            // Byte string (`b"..."`).
             if !prev_is_ident && ch == 'b' && chars.get(i + 1) == Some(&'"') {
                 string_mode = StringMode::Normal;
                 i += 2;
                 continue;
             }
 
-            // Normal string (`"..."`).
             if ch == '"' {
                 string_mode = StringMode::Normal;
                 i += 1;

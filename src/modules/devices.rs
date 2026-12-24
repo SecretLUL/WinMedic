@@ -36,7 +36,6 @@ use tokio::sync::mpsc::Sender;
 const CURRENT_VERSION_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 /// The build that brought `pnputil /restart-device` and `/scan-devices`.
 const PNPUTIL_REPAIR_BUILD: u32 = 19041;
-/// What to do where pnputil cannot.
 const OLD_PNPUTIL: &str = "This Windows cannot restart devices from the command line (that needs Windows 10 2004 or later). In Device Manager, right-click the device and choose Disable device, then Enable device, or Scan for hardware changes.";
 
 pub type Device = PnpDevice;
@@ -120,14 +119,12 @@ fn advice(problem: u32) -> (&'static str, &'static str) {
 const RESTART_WINDOWS: &str = "Restart Windows: Start -> Power -> Restart.";
 const REINSTALL_DRIVER: &str = "Update or reinstall its driver: Device Manager -> right-click the device -> Update driver, or Uninstall device and restart Windows.";
 
-/// The print spooler's service name.
 const SPOOLER: &str = "spooler";
 /// A print job waiting this long is stuck, not printing.
 const STUCK_JOB_AGE: Duration = Duration::from_secs(60 * 60);
-/// The finding for a stuck print queue.
 pub const PRINT_QUEUE_STUCK: &str = "dev_print_queue_stuck";
 
-/// Print jobs in `dir` older than [`STUCK_JOB_AGE`], or why the folder could
+/// Print jobs in `dir` older than `STUCK_JOB_AGE`, or why the folder could
 /// not be read. It needs Administrator rights.
 ///
 /// The spooler keeps each job as two files of the same name: the `.SPL` holds
@@ -158,7 +155,6 @@ pub fn stuck_print_jobs(dir: &Path) -> Result<usize, String> {
     Ok(jobs.len())
 }
 
-/// The files left in `dir`, or why the folder could not be read.
 fn files_in(dir: &Path) -> Result<usize, String> {
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("{} could not be read: {e}", dir.display()))?;
@@ -177,18 +173,12 @@ pub struct DevicesModule {
     restart_services: bool,
     /// The setting "Back up the registry before changing it".
     backup_registry: bool,
-    /// Where registry backups go.
     backup_dir: PathBuf,
-    /// Where the graphics cards' driver files are.
     driver_store: DriverStore,
-    /// Where Vulkan ICD manifests and DLLs are probed.
     vulkan_env: VulkanEnv,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
-// What the window says after a scan that gave a part of this check up
-// (#338). Until then it was a line of the scan log only.
 const OPENGL_NOT_CHECKED: &str =
     "The OpenGL driver of a graphics card was not checked: its settings could not be read.";
 const PRINT_QUEUE_NOT_CHECKED: &str =
@@ -224,7 +214,6 @@ impl DevicesModule {
         }
     }
 
-    /// Inject a [`RegistryStore`] (live Win32 adapter or in-memory test adapter).
     pub fn with_registry(mut self, registry: Arc<dyn RegistryStore>) -> Self {
         self.registry = registry;
         self
@@ -438,7 +427,6 @@ impl DevicesModule {
         ))
     }
 
-    /// The connected devices that report a problem.
     async fn problem_devices(&self) -> Result<Vec<Device>, String> {
         let mut devices = self.runner.connected_devices().await?;
         devices.retain(|d| d.problem != 0);
@@ -465,9 +453,9 @@ impl DevicesModule {
             .find(|d| d.instance_id.eq_ignore_ascii_case(&device.instance_id)))
     }
 
-    /// Whether this Windows' pnputil has `/restart-device` and
-    /// `/scan-devices`: Windows 10 2004 (build 19041) and later. Unknown
-    /// counts as yes, as it did before.
+    /// Whether this Windows' `pnputil` supports `/restart-device` and
+    /// `/scan-devices` (Windows 10 2004, build 19041+). Unknown build counts
+    /// as supported.
     async fn pnputil_can_repair(&self) -> bool {
         let Ok(value) = self
             .safe_registry()
@@ -802,7 +790,6 @@ impl DiagnosticModule for DevicesModule {
             {
                 Ok(found) => issues.extend(found),
                 Err(why) => {
-                    // One sentence, however many cards there are.
                     self.not_checked.push(OPENGL_NOT_CHECKED);
                     send_progress(
                         &progress_tx,

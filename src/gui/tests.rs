@@ -305,7 +305,7 @@ fn wcag_contrast(a: Color, b: Color) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-// ----------------------------------------------------------------- Fixtures
+// Fixtures
 
 fn fresh_app() -> App {
     let mut app = App::new();
@@ -431,7 +431,7 @@ fn assert_help_shortcut_alive(h: &GuiHarness, context: &str) {
     );
 }
 
-// ----------------------------------------------------------------- A. Off-Screen Render, WCAG & Unicode
+// A. Off-Screen Render, WCAG & Unicode
 
 #[test]
 fn offscreen_render_smoke_dark_and_light_at_min_and_large_sizes() {
@@ -576,11 +576,11 @@ fn unicode_umlauts_and_cjk_render_and_switch_font_family() {
     }
 }
 
-// ----------------------------------------------------------------- B. First-Start Consent & Critical Safety Modals
+// B. First-Start Consent & Critical Safety Modals
 
 #[test]
 fn first_start_and_usage_consent_ui_safety_barrier() {
-    // Fresh App::new() opens Easy Mode with MODAL_USAGE_CONSENT and share_usage_data == false.
+    // Opening the usage-consent modal in Easy Mode shows MODAL_USAGE_CONSENT with share_usage_data == false.
     let mut app = App::new();
     app.usage.receiver = Some(crate::app::usage::tests::RECEIVER);
     app.open_usage_question();
@@ -696,7 +696,7 @@ fn modal_traps_tab_focus_and_blocks_background_actions() {
     assert_eq!(h2.window.get_modals().active_modal, modals::MODAL_NONE);
 }
 
-// ----------------------------------------------------------------- C. Theme, Shell, Banners & Logs
+// C. Theme, Shell, Banners & Logs
 
 #[test]
 fn theme_switch_shell_and_banner_ui_wiring() {
@@ -837,7 +837,7 @@ fn collapsible_log_drawer_shortcuts_and_scroll_persistence() {
     assert!((h.window.get_repair_log_scroll_y() - repair_y).abs() < 1.0);
 }
 
-// ----------------------------------------------------------------- D. Slint Focus, Pointer & Control Guards
+// D. Slint Focus, Pointer & Control Guards
 
 #[test]
 fn setting_input_keyboard_edit_validation_and_focus_recovery() {
@@ -1319,7 +1319,7 @@ fn module_dropdown_keyboard_navigation_scrolls_into_view() {
     assert_eq!(h.app().module_filter(), None);
 }
 
-// ----------------------------------------------------------------- E. GUI Runtime, Close-Guard & Minimized Sync
+// E. GUI Runtime, Close-Guard & Minimized Sync
 
 #[test]
 fn runtime_poll_interval_close_guard_pre_hwnd_and_weak_timer() {
@@ -1473,7 +1473,7 @@ fn runtime_minimized_sync_and_stale_callback_guards() {
     }
     assert!(!h2.window.get_is_busy() && h2.window.get_findings().items.row_count() == 1);
 
-    // 3. Stale archive/toggle callbacks while sync_pending resync without mutating new findings.
+    // 2. Stale archive/toggle callbacks while sync_pending resync without mutating new findings.
     {
         let mut rt = h2.runtime.borrow_mut();
         rt.app.issues = vec![issue("fresh_1", "Fresh", Severity::Warning)];

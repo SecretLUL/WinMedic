@@ -75,7 +75,7 @@ pub struct AuditEntry {
 /// Where the record of every scan, repair, simulation and rollback goes.
 ///
 /// [`Default`] is the inert logger, like the other seams in
-/// [`crate::app::SystemActions`]: `cargo test` builds dozens of engines and
+/// [`crate::app::DesktopHost`]: `cargo test` builds dozens of engines and
 /// apps, and every scan and repair they run used to land in the developer's
 /// own `%ProgramData%\WinMedic\logs\audit.log`. Only the entry points that work
 /// on the real machine pass [`AuditLogger::real`].
@@ -170,14 +170,12 @@ impl AuditLogger {
             return;
         }
 
-        // Delete the oldest rotated file if it exceeds the max backup count.
         let oldest = canonical_dir.join(format!("{}.{}.{}", filename, MAX_ROTATED_FILES, ext));
         if is_plain_file(&oldest) {
             let _ = std::fs::remove_file(oldest);
         }
 
-        // Shift existing rotated files downwards, refusing to touch or
-        // overwrite any planted symlink or reparse point.
+        // Shift rotated files without touching or overwriting planted symlinks/reparse points.
         for i in (1..MAX_ROTATED_FILES).rev() {
             let src = canonical_dir.join(format!("{}.{}.{}", filename, i, ext));
             let dst = canonical_dir.join(format!("{}.{}.{}", filename, i + 1, ext));
@@ -186,7 +184,6 @@ impl AuditLogger {
             }
         }
 
-        // What was the active log file becomes .1.
         let first_backup = canonical_dir.join(format!("{}.1.{}", filename, ext));
         if is_plain_file(&aside) && !is_reparse_path(&first_backup) {
             let _ = std::fs::rename(&aside, first_backup);
@@ -258,7 +255,6 @@ impl AuditLogger {
             duration_ms,
         };
 
-        // 1. Text log (audit.log)
         self.rotate_if_needed(&canonical_dir, "audit", "log");
         let took = duration_ms
             .map(|ms| format!(" ({})", format_audit_duration(ms)))
@@ -280,7 +276,6 @@ impl AuditLogger {
             .and_then(|mut f| f.write_all(line.as_bytes()))
             .is_ok();
 
-        // 2. Append-only JSONL log (history.jsonl)
         self.rotate_if_needed(&canonical_dir, "history", "jsonl");
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
@@ -1177,7 +1172,6 @@ mod tests {
             );
         }
 
-        // Verify rotated file was created
         let rotated_file = temp_dir.join("history.1.jsonl");
         assert!(rotated_file.exists());
 
@@ -1193,7 +1187,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
 
-        // Create legacy history.json
         let legacy_file = temp_dir.join("history.json");
         let sample = vec![AuditEntry {
             timestamp: "2026-01-01 12:00:00".to_string(),
@@ -1206,7 +1199,6 @@ mod tests {
         }];
         std::fs::write(&legacy_file, serde_json::to_string(&sample).unwrap()).unwrap();
 
-        // Logger should migrate on the first read
         let logger = AuditLogger::with_dir_and_size(temp_dir.clone(), MAX_LOG_FILE_BYTES);
         let history = logger.get_history();
         assert!(!legacy_file.exists());

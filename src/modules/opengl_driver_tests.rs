@@ -193,8 +193,6 @@ async fn only_the_entry_whose_file_is_gone_is_named() {
     assert_eq!(issue.fix_steps.len(), 4, "{:?}", issue.fix_steps);
 }
 
-/// Without the file beside the Direct3D driver, or without a Direct3D
-/// driver to look beside, there is nothing to point the entry at.
 #[tokio::test]
 async fn without_the_file_beside_the_direct3d_driver_it_is_advice() {
     let folder = own(ICD).rsplit_once('\\').unwrap().0.to_string();
@@ -227,7 +225,6 @@ async fn without_the_file_beside_the_direct3d_driver_it_is_advice() {
     }
 }
 
-/// The file is gone, but the entry is not one this check judges.
 #[tokio::test]
 async fn an_entry_that_is_not_judged_raises_nothing() {
     let store = Store::new("unjudged");
