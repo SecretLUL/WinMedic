@@ -559,6 +559,27 @@ pub fn open_app_dir_at(
     })
 }
 
+/// Open (and optionally create) `<app_root>\tmp` through the central
+/// gatekeeper with [`DirAccess::AdminOnly`] (`SYSTEM` + `Administrators`
+/// Full Control, protected DACL).
+///
+/// Shared by [`crate::modules::network::capi2`] and curated child-process
+/// environments (`TEMP`/`TMP` in [`crate::utils::cmd`]) so both enforce the
+/// exact same reparse-point and admin-ACL invariants.
+pub fn open_app_tmp_dir_at(
+    app_root: &Path,
+    create: bool,
+    require_admin_acl: bool,
+) -> std::io::Result<PinnedAppDir> {
+    open_app_dir_at(
+        app_root,
+        Some("tmp"),
+        DirAccess::AdminOnly,
+        create,
+        require_admin_acl,
+    )
+}
+
 fn verify_store_acl(handle: &std::fs::File, display_path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {

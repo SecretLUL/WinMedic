@@ -23,7 +23,9 @@
 use crate::config::AppConfig;
 use crate::safety::reg_backup;
 use crate::utils::acl;
-use crate::utils::cmd::{powershell_module_path, ps_single_quoted, system_dir, system_program};
+use crate::utils::cmd::{
+    ChildTempPolicy, curated_child_env, ps_single_quoted, system_dir, system_program,
+};
 use crate::utils::legacy_registrations;
 use crate::utils::self_update::update_leftovers;
 
@@ -501,6 +503,8 @@ impl Removal {
 
         let powershell = system_program("powershell.exe")?;
         let mut cmd = std::process::Command::new(&powershell);
+        let child_env = curated_child_env(&powershell, ChildTempPolicy::NoCreateAppTmp);
+        child_env.apply_std(&mut cmd);
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -514,9 +518,6 @@ impl Removal {
         })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-        if let Some(modules) = powershell_module_path(&powershell) {
-            cmd.env("PSModulePath", modules);
-        }
         if let Some(dir) = system_dir() {
             cmd.current_dir(dir);
         }
