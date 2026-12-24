@@ -849,13 +849,16 @@ pub fn whea_records(events: Vec<EventRecord>) -> Vec<WheaEventRecord> {
         .into_iter()
         .filter(|event| event.provider == WHEA_PROVIDER)
         .map(|event| {
-            let text = |name: &str| event.data(name).map(str::to_string);
+            let non_empty = |name: &str| {
+                event
+                    .data(name)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            };
+            let text = |name: &str| non_empty(name).map(str::to_string);
             let number = |name: &str| event.data(name).and_then(parse_number);
-            let bus_dev_func = match (
-                event.data("Bus"),
-                event.data("Device"),
-                event.data("Function"),
-            ) {
+            let bus_dev_func = match (non_empty("Bus"), non_empty("Device"), non_empty("Function"))
+            {
                 (Some(bus), Some(device), Some(function)) => {
                     Some(format!("{bus}:{device}:{function}"))
                 }
