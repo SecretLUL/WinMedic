@@ -168,7 +168,7 @@ pub fn build_state(app: &App, models: &UiModels) -> SettingsState {
         update_check_note: update_check_note.into(),
         update_check_tone,
         is_updating: app.is_updating,
-        is_busy: app.is_busy(),
+        is_busy: !app.can_start_operation(),
     }
 }
 
@@ -283,5 +283,35 @@ mod tests {
             vec![report.parent().unwrap().to_path_buf()]
         );
         let _ = std::fs::remove_file(report);
+    }
+
+    #[test]
+    fn settings_action_enablement_tracks_central_operation_gate() {
+        type Case = (&'static str, fn(&mut App), bool);
+        let cases: [Case; 7] = [
+            ("idle", |_| {}, false),
+            ("scanning", |a| a.scan.is_scanning = true, true),
+            ("fixing", |a| a.repair.is_fixing = true, true),
+            ("restoring", |a| a.safety.is_restoring = true, true),
+            ("updating", |a| a.is_updating = true, true),
+            (
+                "quit_when_repairs_end",
+                |a| {
+                    a.is_updating = true;
+                    a.request_quit();
+                    a.is_updating = false;
+                },
+                true,
+            ),
+            ("should_quit", |a| a.should_quit = true, true),
+        ];
+
+        for (label, configure, expected_disabled) in cases {
+            let mut app = App::new();
+            configure(&mut app);
+            let state = build_state(&app, &UiModels::default());
+            assert_eq!(state.is_busy, expected_disabled, "{label}");
+            assert_eq!(state.is_busy, !app.can_start_operation(), "{label}");
+        }
     }
 }

@@ -1874,3 +1874,110 @@ fn crash_report_send_keeps_modal_open_on_clipboard_failure_and_closes_on_success
         vec![expected_paste.clone(), expected_paste]
     );
 }
+
+#[test]
+fn action_gate_matches_button_enablement_and_blocks_callbacks_and_shortcuts() {
+    use crate::engine::runner::DiagnosticEngine;
+    use std::sync::Arc;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _enter = rt.enter();
+
+    let sample_backup = || BackupRecord {
+        id: "bk1".into(),
+        timestamp: "2026-10-09 18:00:00".into(),
+        description: "DNS backup".into(),
+        key_path: r"HKCU\Test\DNS".into(),
+        file_path: r"C:\backups\bk1.reg".into(),
+        kind: crate::safety::reg_backup::BackupKind::Registry,
+    };
+
+    let build_app = || {
+        let mut app = scanned_app();
+        app.engine = Arc::new(DiagnosticEngine::with_modules(Vec::new()));
+        app.safety.backup_records = vec![sample_backup()];
+        app
+    };
+
+    type BlockCase = (&'static str, fn(&mut App));
+    let blocked_cases: [BlockCase; 6] = [
+        ("scanning", |a| a.scan.is_scanning = true),
+        ("fixing", |a| a.repair.is_fixing = true),
+        ("restoring", |a| a.safety.is_restoring = true),
+        ("updating", |a| a.is_updating = true),
+        ("quit_when_repairs_end", |a| {
+            a.is_updating = true;
+            a.request_quit();
+            a.is_updating = false;
+        }),
+        ("should_quit", |a| a.should_quit = true),
+    ];
+
+    for (label, set_blocked) in blocked_cases {
+        let mut app = build_app();
+        set_blocked(&mut app);
+        let h = GuiHarness::sized(app, MIN_WIDTH, MIN_HEIGHT);
+
+        assert!(!h.app().can_start_operation(), "{label}");
+        assert!(h.window.get_is_busy(), "{label}: window.is_busy");
+        assert!(h.window.get_home().is_busy, "{label}: home.is_busy");
+        assert!(h.window.get_settings().is_busy, "{label}: settings.is_busy");
+        assert!(
+            !h.window.get_banners().can_restart,
+            "{label}: banners.can_restart"
+        );
+
+        let prev_scanning = h.app().scan.is_scanning;
+        let prev_fixing = h.app().repair.is_fixing;
+        let prev_dry_run = h.app().dry_run;
+
+        // UI callbacks and Home shortcuts S/F/D are blocked.
+        h.window.invoke_start_scan();
+        h.window.invoke_start_repairs();
+        h.window.invoke_toggle_dry_run();
+        h.press_key("s");
+        h.press_key("f");
+        h.press_key("d");
+        assert_eq!(h.app().scan.is_scanning, prev_scanning, "{label}");
+        assert_eq!(h.app().repair.is_fixing, prev_fixing, "{label}");
+        assert_eq!(h.app().dry_run, prev_dry_run, "{label}");
+        assert!(h.app().scan.event_rx.is_none(), "{label}");
+        assert!(h.app().repair.event_rx.is_none(), "{label}");
+
+        // Settings rollback callback and shortcut U are blocked even with backups present.
+        h.window.invoke_select_tab(TAB_SETTINGS as i32);
+        h.app_mut().safety.backup_records = vec![sample_backup()];
+        h.sync();
+        assert_eq!(h.window.get_settings().backups.row_count(), 1, "{label}");
+        assert!(h.window.get_settings().is_busy, "{label}");
+        h.window.invoke_restore_backup();
+        h.press_key("u");
+        assert!(h.app().pending_confirm().is_none(), "{label}");
+        assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+    }
+
+    // Idle state enables Home & Settings buttons and permits shortcuts/callbacks.
+    let h = GuiHarness::sized(build_app(), MIN_WIDTH, MIN_HEIGHT);
+    assert!(h.app().can_start_operation());
+    assert!(!h.window.get_is_busy());
+    assert!(!h.window.get_home().is_busy);
+    assert!(!h.window.get_settings().is_busy);
+
+    h.window.invoke_select_tab(TAB_SETTINGS as i32);
+    h.app_mut().safety.backup_records = vec![sample_backup()];
+    h.sync();
+    assert_eq!(h.window.get_settings().backups.row_count(), 1);
+    h.press_key("u");
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_CONFIRM);
+    h.window.invoke_confirm_dismiss();
+    assert_eq!(h.window.get_modals().active_modal, modals::MODAL_NONE);
+
+    h.window.invoke_select_tab(TAB_HOME as i32);
+    h.press_key("s");
+    assert!(h.app().scan.is_scanning);
+    assert!(h.window.get_home().is_busy);
+    assert!(h.window.get_settings().is_busy);
+}

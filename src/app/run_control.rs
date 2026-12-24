@@ -10,8 +10,23 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 impl App {
+    /// Centralized action gate for starting a new scan, repair run, simulation,
+    /// or registry rollback.
+    ///
+    /// Returns `false` while another operation is running ([`Self::is_busy`]),
+    /// while a self-update is installing ([`Self::is_updating`]) or waiting to
+    /// relaunch, or once a quit has been requested
+    /// ([`Self::quit_when_repairs_end`] / [`Self::should_quit`]).
+    pub fn can_start_operation(&self) -> bool {
+        !self.is_busy()
+            && !self.is_updating
+            && !self.quit_when_repairs_end
+            && !self.should_quit
+            && self.update.restart_into.is_none()
+    }
+
     pub fn start_scan(&mut self) {
-        if self.is_busy() {
+        if !self.can_start_operation() {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -125,7 +140,7 @@ impl App {
     }
 
     fn start_repairs_with(&mut self, create_vss: bool) {
-        if self.is_busy() {
+        if !self.can_start_operation() {
             return;
         }
 
@@ -236,9 +251,10 @@ impl App {
         true
     }
 
-    /// Toggle simulation mode. Not allowed while a run is in progress.
+    /// Toggle simulation mode. Not allowed while a run is in progress or while
+    /// WinMedic is updating or closing.
     pub fn toggle_dry_run(&mut self) {
-        if self.is_busy() {
+        if !self.can_start_operation() {
             self.status_message =
                 Some("Simulation mode cannot be changed while a run is in progress.".to_string());
             return;
@@ -249,5 +265,143 @@ impl App {
         } else {
             "Simulation mode OFF - [F] really executes repairs.".to_string()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::issue::{Issue, RiskScore, Severity};
+    use crate::engine::runner::DiagnosticEngine;
+    use crate::safety::reg_backup::{BackupKind, BackupRecord};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn gate_ready_app() -> App {
+        let mut app = App::new();
+        app.engine = Arc::new(DiagnosticEngine::with_modules(Vec::new()));
+        let mut issue = Issue::new(
+            "net_dns_failure",
+            "network",
+            "DNS failure",
+            "Network",
+            Severity::Warning,
+            RiskScore::Low,
+            "desc",
+            "details",
+            "fix",
+            vec![],
+        );
+        issue.is_selected = true;
+        app.issues = vec![issue];
+        app.safety.backup_records = vec![BackupRecord {
+            id: "b1".to_string(),
+            timestamp: "2026-10-09 18:00:00".to_string(),
+            description: "DNS backup".to_string(),
+            key_path: r"HKCU\Test\DNS".to_string(),
+            file_path: r"C:\backups\b1.reg".to_string(),
+            kind: BackupKind::Registry,
+        }];
+        app
+    }
+
+    #[tokio::test]
+    async fn can_start_operation_blocks_all_operations_when_busy_updating_or_quitting() {
+        type BlockCase = (&'static str, fn(&mut App));
+        let blocking_cases: [BlockCase; 7] = [
+            ("scanning", |app| app.scan.is_scanning = true),
+            ("fixing", |app| app.repair.is_fixing = true),
+            ("restoring", |app| app.safety.is_restoring = true),
+            ("updating", |app| app.is_updating = true),
+            ("quit_when_repairs_end", |app| {
+                app.quit_when_repairs_end = true
+            }),
+            ("should_quit", |app| app.should_quit = true),
+            ("pending_update_relaunch", |app| {
+                app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic.exe"))
+            }),
+        ];
+
+        for (label, block) in blocking_cases {
+            let mut app = gate_ready_app();
+            block(&mut app);
+            assert!(
+                !app.can_start_operation(),
+                "{label}: gate must report false"
+            );
+
+            let prev_scanning = app.scan.is_scanning;
+            let prev_fixing = app.repair.is_fixing;
+            let prev_dry_run = app.dry_run;
+
+            app.start_scan();
+            assert_eq!(
+                app.scan.is_scanning, prev_scanning,
+                "{label}: start_scan must be blocked"
+            );
+            assert!(
+                app.scan.event_rx.is_none(),
+                "{label}: start_scan must not spawn a scan channel"
+            );
+
+            app.start_repairs();
+            assert_eq!(
+                app.repair.is_fixing, prev_fixing,
+                "{label}: start_repairs must be blocked"
+            );
+            assert!(
+                app.repair.event_rx.is_none(),
+                "{label}: start_repairs must not spawn a repair channel"
+            );
+
+            app.start_repairs_without_restore_point();
+            assert_eq!(
+                app.repair.is_fixing, prev_fixing,
+                "{label}: start_repairs_without_restore_point must be blocked"
+            );
+            assert!(app.repair.event_rx.is_none());
+
+            app.request_rollback();
+            assert!(
+                app.pending_confirm().is_none(),
+                "{label}: request_rollback must not open confirm modal"
+            );
+
+            app.toggle_dry_run();
+            assert_eq!(
+                app.dry_run, prev_dry_run,
+                "{label}: toggle_dry_run must be blocked"
+            );
+        }
+
+        // Realistic quit-during-update flow: request_quit sets quit_when_repairs_end
+        // while is_busy() is false, and the gate blocks new operations.
+        let mut quitting = gate_ready_app();
+        quitting.is_updating = true;
+        quitting.request_quit();
+        assert!(!quitting.is_busy() && quitting.quit_when_repairs_end && !quitting.should_quit);
+        assert!(!quitting.can_start_operation());
+        quitting.start_scan();
+        quitting.start_repairs();
+        quitting.request_rollback();
+        assert!(
+            !quitting.scan.is_scanning
+                && !quitting.repair.is_fixing
+                && quitting.pending_confirm().is_none()
+        );
+
+        // Idle app passes the gate and allows scan, repair, and rollback.
+        let mut scan_idle = gate_ready_app();
+        assert!(scan_idle.can_start_operation());
+        scan_idle.start_scan();
+        assert!(scan_idle.scan.is_scanning && scan_idle.scan.event_rx.is_some());
+
+        let mut repair_idle = gate_ready_app();
+        repair_idle.start_repairs();
+        assert!(repair_idle.repair.is_fixing && repair_idle.repair.event_rx.is_some());
+
+        let mut rollback_idle = gate_ready_app();
+        rollback_idle.request_rollback();
+        assert!(rollback_idle.pending_confirm().is_some());
     }
 }

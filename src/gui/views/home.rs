@@ -485,7 +485,7 @@ pub fn build_state(app: &App, log_open: bool, log_kind: LogKind, models: &UiMode
         selected_count: selected as i32,
         repair_label: repair_label(app.dry_run, selected, "finding").into(),
         dry_run: app.dry_run,
-        is_busy: app.is_busy(),
+        is_busy: !app.can_start_operation(),
         failed_notices: sync_vec_model(&models.failed_notices, &failed_notices_vec),
         diff_summary: SharedString::new(),
         diff_badge: SharedString::new(),
@@ -689,6 +689,36 @@ mod tests {
                 !deletes_files(&sample_issue(id, Severity::Warning, true)),
                 "{id}"
             );
+        }
+    }
+
+    #[test]
+    fn home_action_enablement_tracks_central_operation_gate() {
+        type Case = (&'static str, fn(&mut App), bool);
+        let cases: [Case; 7] = [
+            ("idle", |_| {}, false),
+            ("scanning", |a| a.scan.is_scanning = true, true),
+            ("fixing", |a| a.repair.is_fixing = true, true),
+            ("restoring", |a| a.safety.is_restoring = true, true),
+            ("updating", |a| a.is_updating = true, true),
+            (
+                "quit_when_repairs_end",
+                |a| {
+                    a.is_updating = true;
+                    a.request_quit();
+                    a.is_updating = false;
+                },
+                true,
+            ),
+            ("should_quit", |a| a.should_quit = true, true),
+        ];
+
+        for (label, configure, expected_disabled) in cases {
+            let mut app = App::new();
+            configure(&mut app);
+            let state = build(&app, false, LogKind::Scan);
+            assert_eq!(state.is_busy, expected_disabled, "{label}");
+            assert_eq!(state.is_busy, !app.can_start_operation(), "{label}");
         }
     }
 }
