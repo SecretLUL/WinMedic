@@ -56,6 +56,15 @@ fn queries_use_application_log_xml_and_timediff() {
     assert!(wsearch[2].contains("Provider[@Name='Microsoft-Windows-Search']"));
     assert!(wsearch[2].contains("(Level=1 or Level=2)"));
     assert!(wsearch.contains(&"/f:xml".to_string()));
+
+    let rebuild = wsearch_rebuild_query();
+    assert_eq!(&rebuild[..2], ["qe", "Application"]);
+    assert!(rebuild[2].contains("Provider[@Name='Microsoft-Windows-Search']"));
+    for id in WSEARCH_REBUILD_EVENT_IDS {
+        assert!(rebuild[2].contains(&format!("EventID={id}")));
+    }
+    assert!(!rebuild[2].contains("EventID=1009"));
+    assert!(rebuild.contains(&"/f:xml".to_string()));
 }
 
 #[test]
@@ -565,7 +574,7 @@ async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebui
         "Provider[@Name='ESENT']",
         CmdOutput::ok(search_esent_xml(467, "2026-10-14T10:00:00.000Z")),
     );
-    mock_old.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+    mock_old.add_response("EventID=1004 or EventID=1005", CmdOutput::ok(""));
     mock_old.add_response(
         "(Level=1 or Level=2)",
         CmdOutput::ok(format!(
@@ -596,7 +605,7 @@ async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebui
             search_esent_xml(474, "2026-10-14T14:30:00.000Z"),
         )),
     );
-    mock_new.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+    mock_new.add_response("EventID=1004 or EventID=1005", CmdOutput::ok(""));
     mock_new.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
 
     let issues_new = SearchIndexModule::with_runner(ModuleConfig::default(), mock_new)
@@ -654,7 +663,7 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
         "Provider[@Name='ESENT']",
         CmdOutput::ok(search_esent_xml(467, "2026-10-14T11:59:59.000Z")),
     );
-    mock_rescan.add_response("EventID=1008 or EventID=1009", CmdOutput::ok(""));
+    mock_rescan.add_response("EventID=1004 or EventID=1005", CmdOutput::ok(""));
     mock_rescan.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
 
     let module_rescan =
@@ -672,8 +681,8 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
         CmdOutput::ok(search_esent_xml(467, "2026-10-14T10:00:00.000Z")),
     );
     mock_evt_rebuild.add_response(
-        "EventID=1008 or EventID=1009",
-        CmdOutput::ok(wsearch_error_xml(1008, 4, "2026-10-14T13:00:00.000Z")),
+        "EventID=1004 or EventID=1005",
+        CmdOutput::ok(wsearch_error_xml(1008, 3, "2026-10-14T13:00:00.000Z")),
     );
     mock_evt_rebuild.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
 
@@ -682,4 +691,70 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
         module_evt.scan(None).await.unwrap().is_empty(),
         "Event 1008 index rebuild timestamp must filter out earlier ESENT errors"
     );
+}
+
+#[tokio::test]
+async fn event_1009_exception_never_suppresses_esent_or_search_errors() {
+    let ts = "2026-10-14T13:00:00.000Z";
+    let expected_ts = parse_utc(ts);
+
+    // Table-driven check on `latest_wsearch_rebuild_event`: Event 1009 (Level-2
+    // exception) and any Level-1/2 event never establish a cutoff, whereas all
+    // genuine manifest rebuild IDs do.
+    let cutoff_cases: [(&str, u32, u8, Option<DateTime<Utc>>); 7] = [
+        ("exception_1009_level2", 1009, 2, None),
+        ("error_1006_level2", 1006, 2, None),
+        ("creating_1004_info", 1004, 4, Some(expected_ts)),
+        ("created_1005_info", 1005, 4, Some(expected_ts)),
+        ("removing_1008_warn", 1008, 3, Some(expected_ts)),
+        ("removed_1010_info", 1010, 4, Some(expected_ts)),
+        ("resetting_3041_info", 3041, 4, Some(expected_ts)),
+    ];
+    for (case, event_id, level, want) in cutoff_cases {
+        let parsed = crate::utils::event_xml::parse_events(&wsearch_error_xml(event_id, level, ts));
+        assert_eq!(latest_wsearch_rebuild_event(&parsed), want, "{case}");
+    }
+
+    // Full scan regression: a newer Event 1009 must never suppress earlier
+    // ESENT Windows.edb corruption or recurring Windows Search errors.
+    let scan_cases = [
+        (
+            "esent_corruption_before_1009",
+            search_esent_xml(467, "2026-10-14T10:00:00.000Z"),
+            wsearch_error_xml(1009, 2, ts),
+            Severity::Critical,
+        ),
+        (
+            "search_errors_before_1009",
+            String::new(),
+            format!(
+                "{}{}{}",
+                wsearch_error_xml(3036, 2, "2026-10-14T08:00:00.000Z"),
+                wsearch_error_xml(7010, 2, "2026-10-14T09:00:00.000Z"),
+                wsearch_error_xml(1009, 2, ts),
+            ),
+            Severity::Warning,
+        ),
+    ];
+
+    for (case, esent_xml, wsearch_err_xml, expected_severity) in scan_cases {
+        let mock = wsearch_scan_mock(1);
+        mock.add_response("Provider[@Name='ESENT']", CmdOutput::ok(esent_xml));
+        // Even if the event log returned Event 1009 to the rebuild query,
+        // `latest_wsearch_rebuild_event` still rejects it.
+        mock.add_response(
+            "EventID=1004 or EventID=1005",
+            CmdOutput::ok(wsearch_error_xml(1009, 2, ts)),
+        );
+        mock.add_response("(Level=1 or Level=2)", CmdOutput::ok(wsearch_err_xml));
+
+        let issues = SearchIndexModule::with_runner(ModuleConfig::default(), mock)
+            .scan(None)
+            .await
+            .expect("scan succeeds");
+        assert_eq!(issues.len(), 1, "{case}");
+        assert_eq!(issues[0].id, SEARCH_INDEX_CORRUPT_ID, "{case}");
+        assert_eq!(issues[0].severity, expected_severity, "{case}");
+        assert_eq!(issues[0].risk_score, RiskScore::High, "{case}");
+    }
 }
