@@ -93,11 +93,6 @@ impl StoreReport {
 const REPORT_START: &str = "Checking System Update Readiness.";
 const REPORT_END: &str = "Total Repaired Corruption:";
 
-/// Whether `log` holds a DISM report or the end of one.
-pub(super) fn holds_store_report(log: &str) -> bool {
-    log.contains(REPORT_START) || log.contains(REPORT_END)
-}
-
 /// The last report of a DISM scan or repair in `log`: from "Checking System
 /// Update Readiness." to its summary, one `(p)` line per damaged item.
 pub fn last_store_report(log: &str) -> Option<StoreReport> {
