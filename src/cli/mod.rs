@@ -698,7 +698,6 @@ async fn execute_scan_phase(
 fn compute_scan_diff(
     issues: &[Issue],
     health_score: u8,
-    save_baseline: bool,
     snapshot_store: &ScanSnapshotStore,
     ctx: &ScanRenderCtx<'_>,
 ) -> Option<ScanDiff> {
@@ -706,14 +705,12 @@ fn compute_scan_diff(
     let diff = snapshot_store
         .load()
         .map(|previous| ScanDiff::compute(&previous, &current_snapshot));
-    if save_baseline {
-        let snapshot_to_save = current_snapshot.with_previous_diff(diff.clone());
-        if let Err(err) = snapshot_store.save(&snapshot_to_save) {
-            eprintln!(
-                "WinMedic: could not save scan snapshot: {}",
-                ctx.scrub(&err)
-            );
-        }
+    let snapshot_to_save = current_snapshot.with_previous_diff(diff.clone());
+    if let Err(err) = snapshot_store.save(&snapshot_to_save) {
+        eprintln!(
+            "WinMedic: could not save scan snapshot: {}",
+            ctx.scrub(&err)
+        );
     }
     diff
 }
@@ -943,16 +940,11 @@ async fn run_scan_command(
     // Before/after scan diff against the previous completed full online scan.
     // Offline, filtered (--only/--skip), cancelled, or failed-module runs
     // never compute a misleading partial diff or overwrite the baseline.
-    let mut scan_diff = if is_offline || is_filtered || scan_cancelled {
+    let mut scan_diff = if is_offline || is_filtered || scan_cancelled || !failed_modules.is_empty()
+    {
         None
     } else {
-        compute_scan_diff(
-            &issues,
-            health_score,
-            failed_modules.is_empty(),
-            &env.snapshot_store,
-            &ctx,
-        )
+        compute_scan_diff(&issues, health_score, &env.snapshot_store, &ctx)
     };
 
     // With repairs to follow, the JSON document is emitted at the very end so it
@@ -3099,6 +3091,198 @@ mod tests {
             if redact {
                 assert!(line.contains("%USERPROFILE%"), "{line}");
                 assert!(line.contains("<computer>"), "{line}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_failed_module_suppresses_scan_diff_and_preserves_baseline() {
+        use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress};
+        use tokio::sync::mpsc::Sender;
+
+        struct StubModule {
+            id: &'static str,
+            outcome: Result<Vec<Issue>, &'static str>,
+        }
+
+        #[async_trait::async_trait]
+        impl DiagnosticModule for StubModule {
+            fn id(&self) -> &'static str {
+                self.id
+            }
+            fn name(&self) -> &'static str {
+                self.id
+            }
+            fn description(&self) -> &'static str {
+                "Stub diagnostic module"
+            }
+            fn icon(&self) -> &'static str {
+                "*"
+            }
+            async fn scan(
+                &self,
+                _progress_tx: Option<Sender<ModuleProgress>>,
+            ) -> Result<Vec<Issue>, String> {
+                match &self.outcome {
+                    Ok(issues) => Ok(issues.clone()),
+                    Err(err) => Err((*err).to_string()),
+                }
+            }
+            async fn fix(
+                &self,
+                _issue_id: &str,
+                _progress_tx: Option<Sender<FixProgress>>,
+            ) -> Result<String, String> {
+                Ok(String::new())
+            }
+        }
+
+        const BASELINE_TS: &str = "2026-12-12 08:00:00";
+
+        let ok_issue = Issue::new(
+            "ok_issue_1",
+            "ok_mod",
+            "Open warning in ok_mod",
+            "Network",
+            Severity::Warning,
+            RiskScore::Low,
+            "desc",
+            "details",
+            "fix",
+            vec![],
+        );
+        let flaky_baseline_issue = Issue::new(
+            "flaky_issue_1",
+            "flaky_mod",
+            "Prior issue in flaky_mod",
+            "Storage",
+            Severity::Warning,
+            RiskScore::Low,
+            "desc",
+            "details",
+            "fix",
+            vec![],
+        );
+
+        let cases = [
+            (
+                "failed_module_json",
+                true,
+                true,
+                false,
+                exit_code::INCOMPLETE,
+            ),
+            (
+                "failed_module_console",
+                true,
+                false,
+                false,
+                exit_code::INCOMPLETE,
+            ),
+            ("all_succeeded_json", false, true, true, exit_code::WARNINGS),
+        ];
+
+        for (case, fail_second_module, emit_json_flag, expect_diff, expected_code) in cases {
+            let dir = TempDir::new(&format!("cli_scan_diff_{case}"));
+            let snap_path = dir.join("last_scan_snapshot.json");
+            let store = ScanSnapshotStore::at_path(&snap_path);
+            let baseline = ScanSnapshot::from_issues_at(
+                &[ok_issue.clone(), flaky_baseline_issue.clone()],
+                70,
+                BASELINE_TS,
+            );
+            store.save(&baseline).unwrap();
+
+            let audit_logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+            let flaky_outcome = if fail_second_module {
+                Err("simulated module failure")
+            } else {
+                Ok(Vec::new())
+            };
+            let engine = Arc::new(
+                DiagnosticEngine::with_modules(vec![
+                    Arc::new(StubModule {
+                        id: "ok_mod",
+                        outcome: Ok(vec![ok_issue.clone()]),
+                    }),
+                    Arc::new(StubModule {
+                        id: "flaky_mod",
+                        outcome: flaky_outcome,
+                    }),
+                ])
+                .with_audit_log(audit_logger.clone()),
+            );
+            let mut env = test_headless_env_with_mock(
+                &dir,
+                AppConfig::default(),
+                CancellationToken::new(),
+                Arc::new(MockCommandRunner::with_default_success()),
+                store.clone(),
+            );
+            env.audit_logger = audit_logger;
+            env.engine = engine;
+
+            let out_path = dir.join("report.json");
+            let ai_path = dir.join("ai.md");
+            let mut argv = vec![
+                "--scan",
+                "--output",
+                out_path.to_str().unwrap(),
+                "--output-ai",
+                ai_path.to_str().unwrap(),
+            ];
+            if emit_json_flag {
+                argv.push("--json");
+            }
+            let args = parse(&argv).unwrap();
+
+            let mut stdout_json = Vec::new();
+            let code = run_headless_impl(args, env, |j| stdout_json.push(j.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(code, expected_code, "{case}");
+
+            if emit_json_flag {
+                assert_eq!(stdout_json.len(), 1, "{case}");
+                let stdout_doc: serde_json::Value = serde_json::from_str(&stdout_json[0]).unwrap();
+                let diff_val = stdout_doc.get("scan_diff");
+                assert_eq!(diff_val.is_some(), expect_diff, "{case}: {stdout_doc}");
+                if expect_diff {
+                    let parsed_diff: ScanDiff =
+                        serde_json::from_value(diff_val.unwrap().clone()).unwrap();
+                    assert_eq!(parsed_diff.previous_timestamp, BASELINE_TS, "{case}");
+                    assert_eq!(parsed_diff.resolved.len(), 1, "{case}");
+                    assert_eq!(parsed_diff.resolved[0].id, "flaky_issue_1", "{case}");
+                }
+            } else {
+                assert!(stdout_json.is_empty(), "{case}");
+            }
+
+            let out_doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+            assert_eq!(
+                out_doc.get("scan_diff").is_some(),
+                expect_diff,
+                "{case}: {out_doc}"
+            );
+
+            let ai_text = std::fs::read_to_string(&ai_path).unwrap();
+            assert_eq!(
+                ai_text.contains(BASELINE_TS),
+                expect_diff,
+                "{case}: AI summary baseline timestamp presence mismatch"
+            );
+
+            let stored = store.load().expect("baseline snapshot must remain present");
+            if fail_second_module {
+                assert_eq!(
+                    stored, baseline,
+                    "{case}: failed module must not overwrite baseline"
+                );
+            } else {
+                let ids: Vec<&str> = stored.issues.iter().map(|i| i.id.as_str()).collect();
+                assert_eq!(ids, vec!["ok_issue_1"], "{case}");
+                assert!(stored.previous_diff.is_some(), "{case}");
             }
         }
     }
