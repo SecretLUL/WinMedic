@@ -540,7 +540,11 @@ async fn registry_repaired_services_scan_fix_and_contract_guards() {
             s.fail_writes_matching("Dnscache", "denied");
         }
         if sticky {
-            s.make_write_sticky(&format!(r"{SERVICES_KEY}\Dnscache"), Some("Start"), RegView::Default);
+            s.make_write_sticky(
+                &format!(r"{SERVICES_KEY}\Dnscache"),
+                Some("Start"),
+                RegView::Default,
+            );
         }
         if fail_read {
             s.fail_reads_matching("Dnscache", "denied");
@@ -783,8 +787,8 @@ async fn membership_local_gpo_wu_hint_and_store_policy_repair() {
         let reg = InMemoryRegistryStore::new();
         reg.insert_dword(key, val, 1);
         let pol = build_preg(&[(key.split_once('\\').unwrap().1, val, 4, &one)]);
-        let mut mw = module(MockCommandRunner::new(), dir.path(), b"")
-            .with_registry(Arc::new(reg.clone()));
+        let mut mw =
+            module(MockCommandRunner::new(), dir.path(), b"").with_registry(Arc::new(reg.clone()));
         if user_pol {
             let p = dir.path().join("User.pol");
             std::fs::write(&p, pol).unwrap();
@@ -819,7 +823,10 @@ async fn membership_local_gpo_wu_hint_and_store_policy_repair() {
         );
     }
     let ux_reg = healthy_tweaks_store();
-    ux_reg.load_reg_query(&wu_policy_with(&["SetDisableUXWUAccess"], &[]), RegView::Default);
+    ux_reg.load_reg_query(
+        &wu_policy_with(&["SetDisableUXWUAccess"], &[]),
+        RegView::Default,
+    );
     let mu = module(MockCommandRunner::healthy_pc(), dir.path(), b"")
         .with_registry(Arc::new(ux_reg.clone()));
     assert_eq!(issue_ids(&mu.scan(None).await.unwrap()), [WU_CHECK_HIDDEN]);
@@ -1323,7 +1330,14 @@ async fn split_threshold_ram_boundaries_and_repair_contracts() {
     for (label, val, sticky, fail_read, use_backup, expect_ok) in [
         ("stale", TUNED_THRESHOLD, true, false, false, false),
         ("bak_fail", TUNED_THRESHOLD, false, true, true, false),
-        ("noop", DEFAULT_SPLIT_THRESHOLD_KB, false, false, false, true),
+        (
+            "noop",
+            DEFAULT_SPLIT_THRESHOLD_KB,
+            false,
+            false,
+            false,
+            true,
+        ),
     ] {
         let d = sandbox(&format!("split_{label}"));
         let s = InMemoryRegistryStore::new();

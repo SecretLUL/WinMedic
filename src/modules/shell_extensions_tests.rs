@@ -572,7 +572,11 @@ async fn access_denied_clsid_query_returns_error_instead_of_suppressing_finding(
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
     let store = InMemoryRegistryStore::new();
     store.fail_reads_matching(r"classes\clsid", "ERROR: Access is denied.");
-    assert!(registered_clsids(&reg_for(&store, None), VISSHE).await.is_err());
+    assert!(
+        registered_clsids(&reg_for(&store, None), VISSHE)
+            .await
+            .is_err()
+    );
     // Because `left_to_block` returns Err (not Ok(empty)), the finding stays visible.
     let issues = findings(
         &mock,
@@ -608,7 +612,11 @@ async fn blocking_backs_up_adds_and_reads_back() {
     let writes = store.recorded_writes();
     assert_eq!(writes.len(), 3);
     // The Epson entry already in the key stays as it is.
-    assert!(!writes.iter().any(|w| w.value.as_deref().is_some_and(|v| v.contains("9421DD08"))));
+    assert!(
+        !writes
+            .iter()
+            .any(|w| w.value.as_deref().is_some_and(|v| v.contains("9421DD08")))
+    );
 }
 
 #[tokio::test]

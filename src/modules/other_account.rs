@@ -276,10 +276,6 @@ impl RegistryStore for WithoutHkcu {
     fn is_live_host(&self) -> bool {
         self.0.is_live_host()
     }
-
-    fn supports_direct_api(&self) -> bool {
-        self.0.supports_direct_api()
-    }
 }
 
 #[cfg(test)]

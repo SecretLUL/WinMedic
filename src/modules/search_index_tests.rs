@@ -367,7 +367,11 @@ async fn fix_restarts_wsearch_when_reg_write_or_readback_fails() {
         ],
     );
     let store_rb_fail = search_reg_store(Some(1));
-    store_rb_fail.make_write_sticky(WINDOWS_SEARCH_KEY, Some(SETUP_COMPLETED_VALUE), RegView::Default);
+    store_rb_fail.make_write_sticky(
+        WINDOWS_SEARCH_KEY,
+        Some(SETUP_COMPLETED_VALUE),
+        RegView::Default,
+    );
 
     let module_rb = SearchIndexModule::with_runner(cfg, mock_readback_fail.clone())
         .with_registry(Arc::new(store_rb_fail));

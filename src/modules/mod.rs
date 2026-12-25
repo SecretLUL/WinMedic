@@ -686,7 +686,9 @@ mod tests {
                 .find(|m| m.id() == "registry_startup")
                 .expect("registry_startup registered");
             let issues = startup.scan(None).await.unwrap();
-            let saw_hkcu = issues.iter().any(|i| i.id.starts_with("reg_orphaned_hkcu_"));
+            let saw_hkcu = issues
+                .iter()
+                .any(|i| i.id.starts_with("reg_orphaned_hkcu_"));
             assert_eq!(saw_hkcu, !other_account, "{issues:?}");
         }
     }

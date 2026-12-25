@@ -1026,6 +1026,14 @@ async fn contract_winlogon_userinit_online_offline_parity_across_all_states() {
 
         let runner: Arc<dyn CommandRunner> =
             Arc::new(WinlogonParityRunner(raw_value.map(str::to_string)));
+        let store = winmedic::utils::registry::InMemoryRegistryStore::new();
+        if let Some(val) = raw_value {
+            store.insert_sz(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                "Userinit",
+                val,
+            );
+        }
         let online_issues = TweaksModule::with_paths(
             ModuleConfig::default(),
             Arc::clone(&runner),
@@ -1033,6 +1041,7 @@ async fn contract_winlogon_userinit_online_offline_parity_across_all_states() {
             pol_path.clone(),
             backup_dir.clone(),
         )
+        .with_registry(Arc::new(store))
         .with_windows_root(PathBuf::from(windows_root))
         .with_drive_type(Arc::new(|_| DRIVE_FIXED))
         .with_ram(Arc::new(|| 16 * 1024 * 1024 * 1024))
