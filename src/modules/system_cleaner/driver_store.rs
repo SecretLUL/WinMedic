@@ -1,24 +1,4 @@
-//! Superseded OEM driver package diagnostics and opt-in Driver Store cleanup.
-//!
-//! Windows retains older third-party driver packages in
-//! `%SystemRoot%\System32\DriverStore\FileRepository` after graphics, chipset,
-//! or network driver updates. Removing packages indiscriminately is dangerous
-//! (it can break unplugged peripherals or rollback paths), so this module
-//! enforces strict safety invariants:
-//!
-//! - Enumerates OEM packages via `pnputil.exe /enum-drivers` using
-//!   language-neutral structural parsing (plus XML fallback).
-//! - Cross-checks against currently bound PnP devices via CIM
-//!   `Win32_PnPSignedDriver`.
-//! - ONLY flags packages that are **provably superseded**: same Provider, same
-//!   Class GUID, same Original INF (hardware family), same optional Extension ID,
-//!   strictly older numeric Driver Version than an actively bound `oemXX.inf`,
-//!   and NEVER an `oemXX.inf` currently bound to any device.
-//! - Measures reclaimable sizes exclusively through an inert `sys_root` /
-//!   `DriverStore\FileRepository` seam (or injected measurer in tests).
-//! - Deletes via `pnputil.exe /delete-driver oemXX.inf` **strictly without
-//!   `/force`**, followed by mandatory read-back verification via
-//!   `pnputil.exe /enum-drivers`.
+//! Superseded OEM driver package diagnostics and safe Driver Store cleanup.
 
 use crate::engine::issue::{Issue, RepairPace, RepairPhase, RiskScore, Severity};
 use crate::modules::Repaired;
@@ -34,31 +14,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Finding ID for reclaimable superseded OEM packages in the Driver Store.
 pub const ISSUE_ID: &str = "sys_clean_driver_store";
-
-/// Minimum total reclaimable size before raising a Driver Store cleanup finding.
 pub const MIN_REPORTABLE_DRIVER_STORE_BYTES: u64 = 100 * 1024 * 1024;
-
-/// Shown in `not_checked` when `pnputil /enum-drivers` failed or returned
-/// unparseable output.
 pub const NOT_CHECKED_ENUM_DRIVERS: &str =
     "Driver Store packages were not checked: pnputil did not return a readable driver list.";
-
-/// Shown in `not_checked` when `Win32_PnPSignedDriver` failed or returned no
-/// bound drivers (fail-safe: never flag drivers without knowing what is bound).
 pub const NOT_CHECKED_BOUND_DEVICES: &str =
     "Active PnP driver bindings were not checked: Win32_PnPSignedDriver could not be read.";
-
-/// Language-independent CIM query returning currently bound PnP drivers as
-/// `InfName|DriverProviderName|ClassGuid|DriverVersion|DeviceID`.
+/// Language-independent CIM query returning bound PnP drivers as pipe-delimited rows.
 pub const BOUND_DRIVERS_SCRIPT: &str = "Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.InfName } | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.InfName, $_.DriverProviderName, $_.ClassGuid, $_.DriverVersion, $_.DeviceID }";
 
 const PNPUTIL_TIMEOUT: Duration = Duration::from_secs(30);
 const BOUND_DRIVERS_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_INF_READ_BYTES: u64 = 128 * 1024;
 
-/// Numeric 4-part Windows driver version (`major.minor.build.revision`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DriverVersion(pub u32, pub u32, pub u32, pub u32);
 
@@ -68,28 +36,18 @@ impl std::fmt::Display for DriverVersion {
     }
 }
 
-/// One third-party OEM driver package parsed from `pnputil /enum-drivers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OemDriverPackage {
-    /// Lowercase published INF name, e.g. `"oem12.inf"`.
     pub published_name: String,
-    /// Lowercase original INF file name, e.g. `"nv_dispig.inf"`.
     pub original_name: String,
-    /// Provider string as reported by Windows, e.g. `"NVIDIA"`.
     pub provider: String,
-    /// Optional human-readable class name, e.g. `"Display"`.
     pub class_name: Option<String>,
-    /// Lowercase braced class GUID, e.g. `"{4d36e968-e325-11ce-bfc1-08002be10318}"`.
     pub class_guid: String,
-    /// Optional lowercase braced Extension ID for extension INFs.
     pub extension_id: Option<String>,
-    /// Optional driver date string from `Driver Version`, e.g. `"03/15/2026"`.
     pub driver_date: Option<String>,
-    /// Parsed 4-part numeric driver version.
     pub version: DriverVersion,
 }
 
-/// One bound PnP driver row parsed from [`BOUND_DRIVERS_SCRIPT`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundPnpDriver {
     pub inf_name: String,
@@ -99,8 +57,6 @@ pub struct BoundPnpDriver {
     pub device_id: String,
 }
 
-/// A provably superseded OEM driver package paired with the actively bound
-/// package that supersedes it and its measured size on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupersededDriver {
     pub package: OemDriverPackage,
@@ -109,7 +65,6 @@ pub struct SupersededDriver {
     pub size_bytes: u64,
 }
 
-/// Result of [`scan_driver_store`] / [`scan_driver_store_with_seam`].
 #[derive(Debug, Clone, Default)]
 pub struct DriverStoreScanResult {
     pub issue: Option<Issue>,
@@ -117,114 +72,65 @@ pub struct DriverStoreScanResult {
     pub not_checked: Vec<String>,
 }
 
-/// Optional test seam for measuring the on-disk size of each OEM package
-/// without touching `C:\Windows\System32\DriverStore\FileRepository`.
 pub type PackageSizeMeasurer =
     Arc<dyn Fn(&[OemDriverPackage]) -> HashMap<String, u64> + Send + Sync>;
 
-/// Resolve `<sys_root>\System32\DriverStore\FileRepository`, returning `None`
-/// when `sys_root` is empty (as in [`super::CleanerPaths::inert`]).
+/// Resolve `<sys_root>\System32\DriverStore\FileRepository`; empty roots return `None`.
 pub fn discover_driver_store_repo(sys_root: &Path) -> Option<PathBuf> {
     if sys_root.as_os_str().is_empty() {
         return None;
     }
-    Some(
-        sys_root
-            .join("System32")
-            .join("DriverStore")
-            .join("FileRepository"),
-    )
+    Some(sys_root.join(r"System32\DriverStore\FileRepository"))
 }
 
-/// Whether `name` is strictly a valid third-party published OEM INF filename
-/// (`oem<digits>.inf`, ASCII case-insensitive).
-///
-/// Rejects inbox INFs, path separators, flags, and whitespace so
-/// `pnputil /delete-driver` can never be handed anything unexpected.
+/// Strictly match `oem<digits>.inf` so inbox INFs or flags can never reach `pnputil`.
 pub fn is_valid_oem_inf(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("oem") else {
-        return false;
-    };
-    let Some(digits) = rest.strip_suffix(".inf") else {
-        return false;
-    };
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    lower
+        .strip_prefix("oem")
+        .and_then(|r| r.strip_suffix(".inf"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `value` is a braced UUID `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`.
 fn normalize_braced_guid(value: &str) -> Option<String> {
     let s = value.trim();
     if s.len() != 38 || !s.starts_with('{') || !s.ends_with('}') {
         return None;
     }
-    let bytes = s.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        match idx {
-            0 => {
-                if b != b'{' {
-                    return None;
-                }
-            }
-            37 => {
-                if b != b'}' {
-                    return None;
-                }
-            }
-            9 | 14 | 19 | 24 => {
-                if b != b'-' {
-                    return None;
-                }
-            }
-            _ => {
-                if !b.is_ascii_hexdigit() {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(s.to_ascii_lowercase())
+    let valid = s.as_bytes().iter().enumerate().all(|(i, &b)| match i {
+        0 => b == b'{',
+        37 => b == b'}',
+        9 | 14 | 19 | 24 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    });
+    valid.then(|| s.to_ascii_lowercase())
 }
 
-/// Parse a dotted numeric Windows driver version (`a.b.c.d`, or 2-3 parts
-/// zero-padded on the right).
+/// Parse a 2-to-4-part dotted numeric driver version, zero-padding on the right.
 pub fn parse_driver_version(input: &str) -> Option<DriverVersion> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = trimmed.split('.').collect();
+    let parts: Vec<&str> = input.trim().split('.').collect();
     if !(2..=4).contains(&parts.len()) {
         return None;
     }
     let mut nums = [0u32; 4];
-    for (idx, part) in parts.iter().enumerate() {
+    for (i, part) in parts.iter().enumerate() {
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        nums[idx] = part.parse::<u32>().ok()?;
+        nums[i] = part.parse().ok()?;
     }
     Some(DriverVersion(nums[0], nums[1], nums[2], nums[3]))
 }
 
-/// Parse a strictly 4-part dotted numeric Windows driver version (`a.b.c.d`).
-///
-/// Used as an undated language-neutral fallback in `parse_pnputil_block` so
-/// 2-part metadata fields such as `Class Version: 4.0` / `Klassenversion: 4.0`
-/// are never mistaken for `Driver Version`.
+/// Undated fallback requires 4 parts so `Class Version: 4.0` is never matched.
 fn parse_four_part_driver_version(input: &str) -> Option<DriverVersion> {
-    let trimmed = input.trim();
-    if trimmed.split('.').count() != 4 {
-        return None;
-    }
-    parse_driver_version(trimmed)
+    (input.trim().split('.').count() == 4)
+        .then(|| parse_driver_version(input))
+        .flatten()
 }
 
-/// Parse a dated `pnputil` Driver Version value such as
-/// `"03/15/2026 32.0.15.6636"` (or `"2026-03-15 32.0.15.6636"`).
 fn parse_pnputil_dated_version(value: &str) -> Option<(String, DriverVersion)> {
-    let tokens: Vec<&str> = value.split_whitespace().collect();
-    match tokens.as_slice() {
+    match value.split_whitespace().collect::<Vec<_>>().as_slice() {
         [date, ver] if looks_like_date(date) => {
             Some(((*date).to_string(), parse_driver_version(ver)?))
         }
@@ -232,15 +138,11 @@ fn parse_pnputil_dated_version(value: &str) -> Option<(String, DriverVersion)> {
     }
 }
 
-/// Parse a `pnputil` Driver Version value such as `"03/15/2026 32.0.15.6636"`
-/// (or `"2026-03-15 32.0.15.6636"`, or a bare version on a known Driver Version
-/// field) into `(Option<date>, DriverVersion)`.
 fn parse_pnputil_date_and_version(value: &str) -> Option<(Option<String>, DriverVersion)> {
     if let Some((date, ver)) = parse_pnputil_dated_version(value) {
         return Some((Some(date), ver));
     }
-    let tokens: Vec<&str> = value.split_whitespace().collect();
-    match tokens.as_slice() {
+    match value.split_whitespace().collect::<Vec<_>>().as_slice() {
         [ver] => Some((None, parse_driver_version(ver)?)),
         _ => None,
     }
@@ -272,34 +174,24 @@ fn looks_like_date(token: &str) -> bool {
 }
 
 fn looks_like_inf_filename(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty()
-        && !trimmed.contains(['\\', '/', ' ', '\t'])
-        && trimmed.to_ascii_lowercase().ends_with(".inf")
+    let t = value.trim();
+    !t.is_empty() && !t.contains(['\\', '/', ' ', '\t']) && t.to_ascii_lowercase().ends_with(".inf")
 }
 
-/// Parse `pnputil.exe /enum-drivers` output (text in any display language, or
-/// XML if supplied).
-///
-/// Returns `None` when the output is neither a valid driver listing nor a
-/// recognized empty OEM driver store message, so callers record `Unchecked`
-/// instead of assuming the store is empty.
+/// Parse `pnputil.exe /enum-drivers` text (any locale) or XML; `None` if unreadable.
 pub fn parse_pnputil_enum_drivers(stdout: &str) -> Option<Vec<OemDriverPackage>> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return None;
     }
-
     if trimmed.contains("<Driver") && trimmed.contains("<PublishedName>") {
         let xml_pkgs = parse_pnputil_xml(trimmed);
         return (!xml_pkgs.is_empty()).then_some(xml_pkgs);
     }
 
-    // Group lines into blocks starting at every line whose value after `:` is
-    // `oem<digits>.inf` (language-neutral record delimiter).
+    // Group lines starting at each `oem<digits>.inf` value (language-neutral delimiter).
     let mut blocks: Vec<Vec<(String, String)>> = Vec::new();
     let mut current: Vec<(String, String)> = Vec::new();
-
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -311,8 +203,7 @@ pub fn parse_pnputil_enum_drivers(stdout: &str) -> Option<Vec<OemDriverPackage>>
         let Some((key, val)) = line.split_once(':') else {
             continue;
         };
-        let key = key.trim().to_string();
-        let val = val.trim().to_string();
+        let (key, val) = (key.trim().to_string(), val.trim().to_string());
         if is_valid_oem_inf(&val) && !current.is_empty() {
             blocks.push(std::mem::take(&mut current));
         }
@@ -326,68 +217,36 @@ pub fn parse_pnputil_enum_drivers(stdout: &str) -> Option<Vec<OemDriverPackage>>
 
     if blocks.is_empty() {
         let lower = stdout.to_lowercase();
-        if lower.contains("no third-party driver packages")
-            || lower.contains("keine drittanbieter-treiberpakete")
-            || lower.contains("microsoft pnp utility")
-            || lower.contains("microsoft-pnp-hilfsprogramm")
-        {
-            // Banner alone is not enough; require an explicit empty-store message.
-            if lower.contains("no third-party")
-                || lower.contains("no driver packages")
-                || lower.contains("keine drittanbieter")
-                || lower.contains("keine treiberpakete")
-            {
-                return Some(Vec::new());
-            }
-        }
-        return None;
+        let is_empty_msg = lower.contains("no third-party")
+            || lower.contains("no driver packages")
+            || lower.contains("keine drittanbieter")
+            || lower.contains("keine treiberpakete");
+        return is_empty_msg.then(Vec::new);
     }
 
-    let mut packages = Vec::new();
-    for block in &blocks {
-        if let Some(pkg) = parse_pnputil_block(block) {
-            packages.push(pkg);
-        }
-    }
-
-    // If pnputil printed OEM blocks but NONE could be parsed cleanly, treat as
-    // unparseable rather than silently returning an empty store.
-    if packages.is_empty() {
-        None
-    } else {
-        Some(packages)
-    }
+    let packages: Vec<OemDriverPackage> = blocks
+        .iter()
+        .filter_map(|b| parse_pnputil_block(b))
+        .collect();
+    (!packages.is_empty()).then_some(packages)
 }
 
 fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> {
-    let mut published_name: Option<String> = None;
-    let mut original_name: Option<String> = None;
-    let mut original_idx: Option<usize> = None;
-    let mut provider: Option<String> = None;
-    let mut class_name: Option<String> = None;
-    let mut class_guid: Option<String> = None;
-    let mut class_guid_idx: Option<usize> = None;
-    let mut extension_id: Option<String> = None;
-    let mut driver_date: Option<String> = None;
-    let mut version: Option<DriverVersion> = None;
-    let mut undated_version_fallback: Option<DriverVersion> = None;
+    let (mut published_name, mut original_name, mut provider, mut class_name) =
+        (None, None, None, None);
+    let (mut class_guid, mut extension_id, mut driver_date) = (None, None, None);
+    let (mut version, mut undated_fallback) = (None, None);
+    let (mut original_idx, mut class_guid_idx) = (None, None);
 
     for (idx, (key, val)) in fields.iter().enumerate() {
         let key_lower = key.to_lowercase();
-
         if published_name.is_none() && is_valid_oem_inf(val) {
             published_name = Some(val.to_ascii_lowercase());
-            continue;
-        }
-
-        if key_lower.contains("extension id") || key_lower.contains("erweiterungs-id") {
+        } else if key_lower.contains("extension id") || key_lower.contains("erweiterungs-id") {
             if let Some(guid) = normalize_braced_guid(val) {
                 extension_id = Some(guid);
             }
-            continue;
-        }
-
-        if let Some(guid) = normalize_braced_guid(val) {
+        } else if let Some(guid) = normalize_braced_guid(val) {
             if key_lower.contains("class guid")
                 || key_lower.contains("klassen-guid")
                 || class_guid.is_none()
@@ -397,68 +256,39 @@ fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> 
             } else if extension_id.is_none() {
                 extension_id = Some(guid);
             }
+        } else if is_class_or_whcp_version_key(&key_lower) {
             continue;
-        }
-
-        // Skip non-driver version lines (`Class Version` / `Klassenversion`,
-        // `WHCP Version` / `WHCP-Version`) so e.g. `Klassenversion: 4.0` is
-        // never consumed before `Treiberversion: 06/21/2006 10.0.26100.1`.
-        if is_class_or_whcp_version_key(&key_lower) {
-            continue;
-        }
-
-        if is_driver_version_key(&key_lower) {
+        } else if is_driver_version_key(&key_lower) {
             if let Some((date, ver)) = parse_pnputil_date_and_version(val) {
                 driver_date = date;
                 version = Some(ver);
             }
-            continue;
-        }
-
-        // Language-neutral match: `pnputil /enum-drivers` prints Driver Version
-        // as `<date> <version>`, whereas Class Version (in any locale) is a
-        // bare 2-part version (`4.0`, `2.0`). Require a dated version here and
-        // only fall back to a bare 4-part version if no dated version appears.
-        if version.is_none()
+        } else if version.is_none()
             && let Some((date, ver)) = parse_pnputil_dated_version(val)
         {
             driver_date = Some(date);
             version = Some(ver);
-            continue;
-        }
-
-        if version.is_none()
-            && undated_version_fallback.is_none()
+        } else if version.is_none()
+            && undated_fallback.is_none()
             && let Some(ver) = parse_four_part_driver_version(val)
         {
-            undated_version_fallback = Some(ver);
-            continue;
-        }
-
-        if original_name.is_none() && looks_like_inf_filename(val) && !is_valid_oem_inf(val) {
+            undated_fallback = Some(ver);
+        } else if original_name.is_none() && looks_like_inf_filename(val) && !is_valid_oem_inf(val)
+        {
             original_name = Some(val.to_ascii_lowercase());
             original_idx = Some(idx);
-            continue;
-        }
-
-        if key_lower.contains("provider") || key_lower.contains("anbieter") {
-            if !val.is_empty() {
-                provider = Some(val.clone());
-            }
-            continue;
-        }
-
-        if key_lower.contains("class name") || key_lower.contains("klassenname") {
-            if !val.is_empty() {
-                class_name = Some(val.clone());
-            }
-            continue;
+        } else if (key_lower.contains("provider") || key_lower.contains("anbieter"))
+            && !val.is_empty()
+        {
+            provider = Some(val.clone());
+        } else if (key_lower.contains("class name") || key_lower.contains("klassenname"))
+            && !val.is_empty()
+        {
+            class_name = Some(val.clone());
         }
     }
 
-    // Language-neutral positional fallbacks matching pnputil's canonical field
-    // order: Published Name -> Original Name -> Provider Name -> Class Name ->
-    // Class GUID -> Driver Version -> Signer Name.
+    // Positional fallbacks for canonical pnputil field order in unknown locales.
     if provider.is_none()
         && let Some(orig_i) = original_idx
         && let Some((_, val)) = fields.get(orig_i + 1)
@@ -469,7 +299,6 @@ fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> 
     {
         provider = Some(val.clone());
     }
-
     if class_name.is_none()
         && let Some(guid_i) = class_guid_idx
         && guid_i >= 3
@@ -488,17 +317,14 @@ fn parse_pnputil_block(fields: &[(String, String)]) -> Option<OemDriverPackage> 
         class_guid: class_guid?,
         extension_id,
         driver_date,
-        version: version.or(undated_version_fallback)?,
+        version: version.or(undated_fallback)?,
     })
 }
 
 fn xml_tag_text<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = block.find(&open)? + open.len();
-    let rest = &block[start..];
-    let end = rest.find(&close)?;
-    Some(rest[..end].trim())
+    let rest = &block[block.find(&open)? + open.len()..];
+    Some(rest[..rest.find(&format!("</{tag}>"))?].trim())
 }
 
 fn parse_pnputil_xml(xml: &str) -> Vec<OemDriverPackage> {
@@ -509,39 +335,35 @@ fn parse_pnputil_xml(xml: &str) -> Vec<OemDriverPackage> {
         let Some(end) = body.find("</Driver>") else {
             break;
         };
-        let chunk = &body[..end];
-        let published = xml_tag_text(chunk, "PublishedName")
-            .filter(|v| is_valid_oem_inf(v))
-            .map(|v| v.to_ascii_lowercase());
-        let original = xml_tag_text(chunk, "OriginalName")
-            .filter(|v| looks_like_inf_filename(v) && !is_valid_oem_inf(v))
-            .map(|v| v.to_ascii_lowercase());
-        let provider = xml_tag_text(chunk, "ProviderName")
-            .filter(|v| !v.is_empty())
-            .map(ToOwned::to_owned);
-        let class_name = xml_tag_text(chunk, "ClassName")
-            .filter(|v| !v.is_empty())
-            .map(ToOwned::to_owned);
-        let class_guid = xml_tag_text(chunk, "ClassGuid").and_then(normalize_braced_guid);
-        let extension_id = xml_tag_text(chunk, "ExtensionId").and_then(normalize_braced_guid);
-        let date_ver =
-            xml_tag_text(chunk, "DriverVersion").and_then(parse_pnputil_date_and_version);
-
+        let tag = |t| xml_tag_text(&body[..end], t);
         if let (
             Some(published_name),
             Some(original_name),
             Some(provider),
             Some(class_guid),
             Some((driver_date, version)),
-        ) = (published, original, provider, class_guid, date_ver)
-        {
+        ) = (
+            tag("PublishedName")
+                .filter(|v| is_valid_oem_inf(v))
+                .map(str::to_ascii_lowercase),
+            tag("OriginalName")
+                .filter(|v| looks_like_inf_filename(v) && !is_valid_oem_inf(v))
+                .map(str::to_ascii_lowercase),
+            tag("ProviderName")
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned),
+            tag("ClassGuid").and_then(normalize_braced_guid),
+            tag("DriverVersion").and_then(parse_pnputil_date_and_version),
+        ) {
             out.push(OemDriverPackage {
                 published_name,
                 original_name,
                 provider,
-                class_name,
+                class_name: tag("ClassName")
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned),
                 class_guid,
-                extension_id,
+                extension_id: tag("ExtensionId").and_then(normalize_braced_guid),
                 driver_date,
                 version,
             });
@@ -551,47 +373,31 @@ fn parse_pnputil_xml(xml: &str) -> Vec<OemDriverPackage> {
     out
 }
 
-/// Parse lines from [`BOUND_DRIVERS_SCRIPT`] (`InfName|Provider|ClassGuid|Version|DeviceID`).
 pub fn parse_bound_drivers(stdout: &str) -> Vec<BoundPnpDriver> {
     stdout
         .lines()
         .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let mut fields = trimmed.splitn(5, '|').map(str::trim);
+            let mut fields = line.trim().splitn(5, '|').map(str::trim);
             let inf_name = fields.next()?.to_ascii_lowercase();
             if !looks_like_inf_filename(&inf_name) {
                 return None;
             }
-            let provider = fields.next().unwrap_or("").to_string();
-            let class_guid = fields
-                .next()
-                .and_then(normalize_braced_guid)
-                .unwrap_or_default();
-            let version = fields.next().and_then(parse_driver_version);
-            let device_id = fields.next().unwrap_or("").to_string();
             Some(BoundPnpDriver {
                 inf_name,
-                provider,
-                class_guid,
-                version,
-                device_id,
+                provider: fields.next().unwrap_or("").to_string(),
+                class_guid: fields
+                    .next()
+                    .and_then(normalize_braced_guid)
+                    .unwrap_or_default(),
+                version: fields.next().and_then(parse_driver_version),
+                device_id: fields.next().unwrap_or("").to_string(),
             })
         })
         .collect()
 }
 
-/// Identify strictly superseded OEM driver packages.
-///
-/// Safety invariants enforced here:
-/// 1. Any `oemXX.inf` present in `bound_drivers` is NEVER flagged.
-/// 2. A candidate is flagged ONLY if an actively bound `oemYY.inf` in `packages`
-///    shares the exact same `(provider, class_guid, original_name, extension_id)`
-///    AND has a strictly newer numeric [`DriverVersion`] (`bound.version > candidate.version`).
-/// 3. Unbound driver families (e.g. disconnected printers or USB peripherals
-///    whose `original_name` has no actively bound device) are NEVER flagged.
+/// Only flag unbound OEM packages strictly older than an actively bound match
+/// with identical `(provider, class_guid, original_name, extension_id)`.
 pub fn find_superseded_drivers(
     packages: &[OemDriverPackage],
     bound_drivers: &[BoundPnpDriver],
@@ -601,10 +407,7 @@ pub fn find_superseded_drivers(
         .iter()
         .map(|d| d.inf_name.to_ascii_lowercase())
         .collect();
-
-    // Map each actively bound family key -> highest actively bound (version, inf).
-    type FamilyKey = (String, String, String, Option<String>);
-    let family_key = |pkg: &OemDriverPackage| -> FamilyKey {
+    let family_key = |pkg: &OemDriverPackage| {
         (
             pkg.provider.trim().to_ascii_lowercase(),
             pkg.class_guid.to_ascii_lowercase(),
@@ -613,51 +416,37 @@ pub fn find_superseded_drivers(
         )
     };
 
-    let mut highest_bound_by_family: HashMap<FamilyKey, (DriverVersion, String)> = HashMap::new();
-    for pkg in packages {
-        if !bound_infs.contains(&pkg.published_name) {
-            continue;
-        }
-        let key = family_key(pkg);
-        highest_bound_by_family
-            .entry(key)
-            .and_modify(|existing| {
-                if pkg.version > existing.0 {
-                    *existing = (pkg.version, pkg.published_name.clone());
+    let mut highest_bound: HashMap<_, (DriverVersion, String)> = HashMap::new();
+    for pkg in packages
+        .iter()
+        .filter(|p| bound_infs.contains(&p.published_name))
+    {
+        highest_bound
+            .entry(family_key(pkg))
+            .and_modify(|e| {
+                if pkg.version > e.0 {
+                    *e = (pkg.version, pkg.published_name.clone());
                 }
             })
             .or_insert_with(|| (pkg.version, pkg.published_name.clone()));
     }
 
-    let mut superseded = Vec::new();
-    for pkg in packages {
-        if !is_valid_oem_inf(&pkg.published_name) {
-            continue;
-        }
-        // Invariant 1: never flag any currently bound OEM INF.
-        if bound_infs.contains(&pkg.published_name) {
-            continue;
-        }
-        // Invariant 2 & 3: must match an actively bound package in the exact
-        // same family with a strictly newer version.
-        let key = family_key(pkg);
-        if let Some((bound_ver, bound_inf)) = highest_bound_by_family.get(&key)
-            && pkg.version < *bound_ver
-        {
-            let size_bytes = size_by_published
-                .get(&pkg.published_name)
-                .copied()
-                .unwrap_or(0);
-            superseded.push(SupersededDriver {
+    let mut superseded: Vec<SupersededDriver> = packages
+        .iter()
+        .filter(|p| is_valid_oem_inf(&p.published_name) && !bound_infs.contains(&p.published_name))
+        .filter_map(|pkg| {
+            let (bound_ver, bound_inf) = highest_bound.get(&family_key(pkg))?;
+            (pkg.version < *bound_ver).then(|| SupersededDriver {
                 package: pkg.clone(),
                 superseded_by_inf: bound_inf.clone(),
                 superseded_by_version: *bound_ver,
-                size_bytes,
-            });
-        }
-    }
-
-    // Deterministic order: largest packages first, then published name.
+                size_bytes: size_by_published
+                    .get(&pkg.published_name)
+                    .copied()
+                    .unwrap_or(0),
+            })
+        })
+        .collect();
     superseded.sort_by(|a, b| {
         b.size_bytes
             .cmp(&a.size_bytes)
@@ -666,11 +455,15 @@ pub fn find_superseded_drivers(
     superseded
 }
 
-/// Parse `DriverVer = MM/DD/YYYY, x.y.z.w` from an INF file's text.
 pub fn parse_inf_driver_ver(inf_text: &str) -> Option<(Option<String>, DriverVersion)> {
     for raw_line in inf_text.lines() {
-        let line = raw_line.split(';').next().unwrap_or("").trim();
-        let Some((lhs, rhs)) = line.split_once('=') else {
+        let Some((lhs, rhs)) = raw_line
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .split_once('=')
+        else {
             continue;
         };
         if !lhs.trim().eq_ignore_ascii_case("driverver") {
@@ -678,62 +471,48 @@ pub fn parse_inf_driver_ver(inf_text: &str) -> Option<(Option<String>, DriverVer
         }
         let mut parts = rhs.split(',').map(str::trim);
         let first = parts.next()?;
-        let second = parts.next();
-        match second {
-            Some(ver_part) => {
-                if let Some(ver) = parse_driver_version(ver_part) {
-                    let date = looks_like_date(first).then(|| first.to_string());
-                    return Some((date, ver));
-                }
+        if let Some(ver_part) = parts.next() {
+            if let Some(ver) = parse_driver_version(ver_part) {
+                return Some((looks_like_date(first).then(|| first.to_string()), ver));
             }
-            None => {
-                if let Some(ver) = parse_driver_version(first) {
-                    return Some((None, ver));
-                }
-            }
+        } else if let Some(ver) = parse_driver_version(first) {
+            return Some((None, ver));
         }
     }
     None
 }
 
-/// Read up to [`MAX_INF_READ_BYTES`] from `path` without following symlinks or
-/// junctions, decoding UTF-8, UTF-16LE, or UTF-16BE transparently.
 fn read_inf_text_no_follow(path: &Path) -> Option<String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    let file = open_no_follow(path, &mut opts).ok()?;
     let mut bytes = Vec::new();
-    file.take(MAX_INF_READ_BYTES).read_to_end(&mut bytes).ok()?;
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        let u16s: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
-        Some(String::from_utf16_lossy(&u16s))
+    open_no_follow(path, &mut opts)
+        .ok()?
+        .take(MAX_INF_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let decode = |f: fn([u8; 2]) -> u16| {
+        String::from_utf16_lossy(
+            &bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(f)
+                .collect::<Vec<_>>(),
+        )
+    };
+    Some(if bytes.starts_with(&[0xFF, 0xFE]) {
+        decode(u16::from_le_bytes)
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        let u16s: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_be_bytes)
-            .collect();
-        Some(String::from_utf16_lossy(&u16s))
+        decode(u16::from_be_bytes)
     } else {
-        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        Some(String::from_utf8_lossy(slice).into_owned())
-    }
+        String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes))
+            .into_owned()
+    })
 }
 
-/// Measure package directory sizes inside an explicit `FileRepository`
-/// directory for the given `packages`, matching each folder to its package via
-/// `<original_name>_*` folder prefix and the INF's `DriverVer` version.
-///
-/// Refuses to traverse junctions or symlinks. Returns an empty map if
-/// `repo_dir` is missing, unreadable, or lies behind a link.
+/// Measure `FileRepository` folders matching `packages` without following links.
 pub fn measure_driver_packages_in_repo(
     repo_dir: &Path,
     packages: &[OemDriverPackage],
@@ -742,20 +521,12 @@ pub fn measure_driver_packages_in_repo(
     if packages.is_empty() || repo_dir.as_os_str().is_empty() || !reached_without_link(repo_dir) {
         return sizes;
     }
-
-    let wanted_originals: HashSet<&str> =
-        packages.iter().map(|p| p.original_name.as_str()).collect();
-
+    let wanted: HashSet<&str> = packages.iter().map(|p| p.original_name.as_str()).collect();
     let Ok(entries) = std::fs::read_dir(repo_dir) else {
         return sizes;
     };
-
-    type RepoPackageKey = (String, DriverVersion);
-    type DatedFolderSize = (Option<String>, u64);
-
-    // Group package directories by `(original_name_lower, version)`.
-    let mut folder_sizes: HashMap<RepoPackageKey, Vec<DatedFolderSize>> = HashMap::new();
-
+    let mut folder_sizes: HashMap<(String, DriverVersion), Vec<(Option<String>, u64)>> =
+        HashMap::new();
     for entry in entries.flatten() {
         let folder = entry.path();
         let Ok(meta) = folder.symlink_metadata() else {
@@ -765,84 +536,64 @@ pub fn measure_driver_packages_in_repo(
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let Some(&orig_name) = wanted_originals
+        let Some(&orig_name) = wanted
             .iter()
             .find(|orig| dir_name.starts_with(&format!("{orig}_")))
         else {
             continue;
         };
-
-        let inf_path = folder.join(orig_name);
-        let Some(inf_text) = read_inf_text_no_follow(&inf_path) else {
+        let Some(inf_text) = read_inf_text_no_follow(&folder.join(orig_name)) else {
             continue;
         };
         let Some((date, ver)) = parse_inf_driver_ver(&inf_text) else {
             continue;
         };
-        let bytes = dir_stats_recursive(&folder).bytes;
         folder_sizes
             .entry((orig_name.to_string(), ver))
             .or_default()
-            .push((date, bytes));
+            .push((date, dir_stats_recursive(&folder).bytes));
     }
-
-    // Match each package to at most one folder so sizes are never double-counted.
+    // Consume each matched folder once so sizes are never double-counted.
     for pkg in packages {
-        let key = (pkg.original_name.clone(), pkg.version);
-        if let Some(candidates) = folder_sizes.get_mut(&key) {
+        if let Some(cands) = folder_sizes.get_mut(&(pkg.original_name.clone(), pkg.version)) {
             let pick = pkg
                 .driver_date
                 .as_deref()
-                .and_then(|d| {
-                    candidates
-                        .iter()
-                        .position(|(cd, _)| cd.as_deref() == Some(d))
-                })
-                .or_else(|| (!candidates.is_empty()).then_some(0));
+                .and_then(|d| cands.iter().position(|(cd, _)| cd.as_deref() == Some(d)))
+                .or_else(|| (!cands.is_empty()).then_some(0));
             if let Some(idx) = pick {
-                let (_, bytes) = candidates.remove(idx);
-                sizes.insert(pkg.published_name.clone(), bytes);
+                sizes.insert(pkg.published_name.clone(), cands.remove(idx).1);
             }
         }
     }
-
     sizes
 }
 
-/// Build the [`Issue`] for superseded OEM driver packages when their combined
-/// reclaimable size meets or exceeds `min_bytes`.
 pub fn driver_store_finding(
     module_id: &str,
     superseded: &[SupersededDriver],
     min_bytes: u64,
 ) -> Option<Issue> {
-    if superseded.is_empty() {
-        return None;
-    }
     let total_bytes: u64 = superseded
         .iter()
         .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
-    if total_bytes < min_bytes {
+    if superseded.is_empty() || total_bytes < min_bytes {
         return None;
     }
-
     let count = superseded.len();
     let total_fmt = format_bytes(total_bytes);
-
     let details = superseded
         .iter()
         .map(|item| {
-            let class_label = item
-                .package
-                .class_name
-                .as_deref()
-                .unwrap_or(&item.package.class_guid);
             format!(
                 "{} ({}, {}, {}, v{}) -> superseded by {} (v{}) [{}]",
                 item.package.published_name,
                 item.package.original_name,
                 item.package.provider,
-                class_label,
+                item.package
+                    .class_name
+                    .as_deref()
+                    .unwrap_or(&item.package.class_guid),
                 item.package.version,
                 item.superseded_by_inf,
                 item.superseded_by_version,
@@ -872,19 +623,13 @@ pub fn driver_store_finding(
         Issue::new(
             ISSUE_ID,
             module_id,
-            format!(
-                "Superseded Driver Store packages ({total_fmt} across {count} old OEM package(s))"
-            ),
+            format!("Superseded Driver Store packages ({total_fmt} across {count} old OEM package(s))"),
             "System & Cache Cleaner",
             Severity::Info,
             RiskScore::High,
-            format!(
-                "The Windows Driver Store holds {count} older third-party driver package(s) ({total_fmt}) that have been superseded by newer versions actively bound to your hardware. Removing them frees disk space; rolling back to those older driver versions in Device Manager will require downloading them again. Actively bound drivers and unbound device families are never touched."
-            ),
+            format!("The Windows Driver Store holds {count} older third-party driver package(s) ({total_fmt}) that have been superseded by newer versions actively bound to your hardware. Removing them frees disk space; rolling back to those older driver versions in Device Manager will require downloading them again. Actively bound drivers and unbound device families are never touched."),
             details,
-            format!(
-                "Remove {count} superseded OEM driver package(s) safely via pnputil /delete-driver (without /force)"
-            ),
+            format!("Remove {count} superseded OEM driver package(s) safely via pnputil /delete-driver (without /force)"),
             steps,
         )
         .with_reclaimable_bytes(total_bytes)
@@ -894,24 +639,16 @@ pub fn driver_store_finding(
     )
 }
 
-/// Extract every `oem<digits>.inf` filename appearing anywhere in raw
-/// `pnputil /enum-drivers` output, independent of full block parsing.
-///
-/// Used during post-delete read-back verification so a still-present target
-/// sitting inside a malformed or unexpected block can never be falsely
-/// reported as removed.
+/// Raw `oem<digits>.inf` scan so read-back catches targets in malformed blocks.
 pub fn extract_all_oem_infs_raw(stdout: &str) -> HashSet<String> {
     let mut found = HashSet::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some((_, rhs)) = trimmed.split_once(':') {
-            let val = rhs.trim();
-            if is_valid_oem_inf(val) {
-                found.insert(val.to_ascii_lowercase());
-            }
+        if let Some((_, rhs)) = trimmed.split_once(':')
+            && is_valid_oem_inf(rhs)
+        {
+            found.insert(rhs.trim().to_ascii_lowercase());
         }
-        // Also scan XML tags or whitespace/punctuation-delimited tokens so
-        // malformed lines without `:` or XML `<PublishedName>` are caught.
         for token in trimmed.split(|c: char| {
             c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ',' | ';' | ':' | '(' | ')')
         }) {
@@ -931,7 +668,7 @@ fn first_error_line(out: &CmdOutput) -> &str {
     };
     stream
         .lines()
-        .find(|line| !line.trim().is_empty())
+        .find(|l| !l.trim().is_empty())
         .map_or("", str::trim)
 }
 
@@ -961,23 +698,18 @@ async fn query_oem_drivers(
         .ok_or_else(|| "pnputil /enum-drivers output could not be parsed".to_string())
 }
 
-/// Read back every `oem<digits>.inf` still present in `pnputil /enum-drivers`
-/// raw stdout without depending on full block parsing.
 async fn query_remaining_oem_infs_raw(
     runner: &Arc<dyn CommandRunner>,
     dbg: &DebugTrace,
 ) -> Result<HashSet<String>, String> {
     let stdout = run_pnputil_enum_drivers(runner, dbg).await?;
     let raw_infs = extract_all_oem_infs_raw(&stdout);
-    if raw_infs.is_empty() {
-        // Accept an empty set ONLY when stdout is a recognized empty-store
-        // response; blank or garbled output fails verification honestly.
-        match parse_pnputil_enum_drivers(&stdout) {
-            Some(empty) if empty.is_empty() => Ok(raw_infs),
-            _ => Err("pnputil /enum-drivers read-back output could not be verified".to_string()),
-        }
-    } else {
+    if !raw_infs.is_empty()
+        || matches!(parse_pnputil_enum_drivers(&stdout), Some(e) if e.is_empty())
+    {
         Ok(raw_infs)
+    } else {
+        Err("pnputil /enum-drivers read-back output could not be verified".to_string())
     }
 }
 
@@ -1004,23 +736,17 @@ async fn query_bound_drivers(
     Ok(drivers)
 }
 
-/// Identify superseded OEM packages and measure only those candidates on disk
-/// (or via an injected test seam) before sorting by size.
 async fn find_and_size_superseded_drivers(
     packages: &[OemDriverPackage],
     bound: &[BoundPnpDriver],
     repo_dir: Option<PathBuf>,
     measurer: Option<PackageSizeMeasurer>,
 ) -> Vec<SupersededDriver> {
-    // Filter superseded packages first so we only measure superseded packages
-    // on disk rather than walking the entire DriverStore repository.
     let candidates = find_superseded_drivers(packages, bound, &HashMap::new());
     if candidates.is_empty() {
         return Vec::new();
     }
-
-    let candidate_pkgs: Vec<OemDriverPackage> =
-        candidates.iter().map(|c| c.package.clone()).collect();
+    let candidate_pkgs: Vec<OemDriverPackage> = candidates.into_iter().map(|c| c.package).collect();
     let sizes = if let Some(measure) = measurer {
         measure(&candidate_pkgs)
     } else if let Some(repo) = repo_dir {
@@ -1030,15 +756,9 @@ async fn find_and_size_superseded_drivers(
     } else {
         HashMap::new()
     };
-
     find_superseded_drivers(packages, bound, &sizes)
 }
 
-/// Scan the Driver Store for provably superseded OEM packages using `sys_root`
-/// to locate `System32\DriverStore\FileRepository`.
-///
-/// When `sys_root` is empty (`CleanerPaths::inert()`), no host filesystem is
-/// scanned and sizes evaluate to 0 bytes.
 pub async fn scan_driver_store(
     runner: &Arc<dyn CommandRunner>,
     module_id: &str,
@@ -1056,8 +776,6 @@ pub async fn scan_driver_store(
     .await
 }
 
-/// Scan with explicit repository path, byte floor, and optional size-measurer
-/// seam for deterministic unit testing.
 pub async fn scan_driver_store_with_seam(
     runner: &Arc<dyn CommandRunner>,
     module_id: &str,
@@ -1067,7 +785,6 @@ pub async fn scan_driver_store_with_seam(
     dbg: &DebugTrace,
 ) -> DriverStoreScanResult {
     let mut result = DriverStoreScanResult::default();
-
     let packages = match query_oem_drivers(runner, dbg).await {
         Ok(pkgs) => pkgs,
         Err(err) => {
@@ -1078,11 +795,9 @@ pub async fn scan_driver_store_with_seam(
             return result;
         }
     };
-
     if packages.is_empty() {
         return result;
     }
-
     let bound = match query_bound_drivers(runner, dbg).await {
         Ok(b) => b,
         Err(err) => {
@@ -1093,16 +808,12 @@ pub async fn scan_driver_store_with_seam(
             return result;
         }
     };
-
     let superseded = find_and_size_superseded_drivers(&packages, &bound, repo_dir, measurer).await;
     result.issue = driver_store_finding(module_id, &superseded, min_bytes);
     result.superseded = superseded;
     result
 }
 
-/// Remove provably superseded OEM driver packages via
-/// `pnputil.exe /delete-driver oemXX.inf` (strictly WITHOUT `/force`), then
-/// verify removal by reading back `pnputil.exe /enum-drivers`.
 pub async fn fix_driver_store(
     runner: &Arc<dyn CommandRunner>,
     sys_root: &Path,
@@ -1111,8 +822,6 @@ pub async fn fix_driver_store(
     fix_driver_store_with_seam(runner, discover_driver_store_repo(sys_root), None, dbg).await
 }
 
-/// Repair entrypoint with explicit repository path and optional size measurer
-/// seam for deterministic tests.
 pub async fn fix_driver_store_with_seam(
     runner: &Arc<dyn CommandRunner>,
     repo_dir: Option<PathBuf>,
@@ -1121,14 +830,12 @@ pub async fn fix_driver_store_with_seam(
 ) -> Result<Repaired, String> {
     dbg.section("cleaning superseded Driver Store packages")
         .await;
-
     let packages = query_oem_drivers(runner, dbg)
         .await
-        .map_err(|err| format!("Cannot clean Driver Store: {err}"))?;
+        .map_err(|e| format!("Cannot clean Driver Store: {e}"))?;
     let bound = query_bound_drivers(runner, dbg)
         .await
-        .map_err(|err| format!("Cannot verify active PnP driver bindings before cleanup: {err}"))?;
-
+        .map_err(|e| format!("Cannot verify active PnP driver bindings before cleanup: {e}"))?;
     let targets = find_and_size_superseded_drivers(&packages, &bound, repo_dir, measurer).await;
     if targets.is_empty() {
         return Ok(Repaired::NothingToRemove(
@@ -1142,9 +849,7 @@ pub async fn fix_driver_store_with_seam(
         if !is_valid_oem_inf(inf) {
             continue;
         }
-        // SAFETY: strictly NEVER pass `/force`. If Windows reports the driver
-        // is still referenced by a device (including a disconnected one), let
-        // pnputil refuse cleanly rather than breaking hardware.
+        // SAFETY: strictly never pass `/force`.
         match dbg
             .run(
                 runner,
@@ -1167,25 +872,22 @@ pub async fn fix_driver_store_with_seam(
         }
     }
 
-    // Mandatory read-back verification via raw `oem<digits>.inf` scan of
-    // `pnputil.exe /enum-drivers` stdout so a still-present target inside a
-    // malformed block can never be falsely confirmed removed.
     let remaining_infs = query_remaining_oem_infs_raw(runner, dbg)
         .await
         .map_err(|err| {
             format!("pnputil /delete-driver finished, but read-back verification failed: {err}")
         })?;
 
-    let mut confirmed_removed: Vec<&SupersededDriver> = Vec::new();
-    let mut still_present: Vec<String> = Vec::new();
+    let (mut confirmed_removed, mut still_present) = (Vec::new(), Vec::new());
     for item in &targets {
         let inf = &item.package.published_name;
         if remaining_infs.contains(inf) {
-            let why = delete_errors
-                .get(inf)
-                .map(|e| format!("{inf} ({e})"))
-                .unwrap_or_else(|| format!("{inf} (still listed by pnputil after deletion)"));
-            still_present.push(why);
+            still_present.push(
+                delete_errors
+                    .get(inf)
+                    .map(|e| format!("{inf} ({e})"))
+                    .unwrap_or_else(|| format!("{inf} (still listed by pnputil after deletion)")),
+            );
         } else {
             confirmed_removed.push(item);
         }
@@ -1198,34 +900,30 @@ pub async fn fix_driver_store_with_seam(
         .iter()
         .map(|i| i.package.published_name.as_str())
         .collect();
-
     if still_present.is_empty() {
-        let size_note = if freed_bytes > 0 {
-            format!(", ~{} freed", format_bytes(freed_bytes))
-        } else {
-            String::new()
-        };
+        let size_note = (freed_bytes > 0)
+            .then(|| format!(", ~{} freed", format_bytes(freed_bytes)))
+            .unwrap_or_default();
         return Ok(Repaired::Changed(format!(
             "Removed {} superseded OEM driver package(s) ({}{size_note}) — verified via pnputil.",
             confirmed_removed.len(),
             removed_names.join(", "),
         )));
     }
-
     if confirmed_removed.is_empty() {
-        return Err(format!(
+        Err(format!(
             "Failed to remove superseded driver package(s) without /force: {}",
             still_present.join("; ")
-        ));
+        ))
+    } else {
+        Err(format!(
+            "Partially cleaned Driver Store: removed {} package(s) ({}), but {} package(s) could not be removed without /force: {}",
+            confirmed_removed.len(),
+            removed_names.join(", "),
+            still_present.len(),
+            still_present.join("; ")
+        ))
     }
-
-    Err(format!(
-        "Partially cleaned Driver Store: removed {} package(s) ({}), but {} package(s) could not be removed without /force: {}",
-        confirmed_removed.len(),
-        removed_names.join(", "),
-        still_present.len(),
-        still_present.join("; ")
-    ))
 }
 
 #[cfg(test)]

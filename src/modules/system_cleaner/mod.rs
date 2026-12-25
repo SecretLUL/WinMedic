@@ -53,28 +53,17 @@ pub struct SystemCleanerModule {
     config: ModuleConfig,
     runner: Arc<dyn CommandRunner>,
     paths: CleanerPaths,
-    /// The reclaimable packages the last scan counted, and when: the WinSxS
-    /// repair's "before". See [`SCAN_COUNT_MAX_AGE`].
     scan_count: Mutex<Option<(u32, Instant)>>,
     scan_count_max_age: Duration,
-    /// How often the bar moves while the analysis runs.
     analysis_tick: Duration,
-    /// [`DISM_ANALYZE_TIMEOUT`], or a test's own limit.
     analysis_timeout: Duration,
-    /// [`DISM_VERIFY_TIMEOUT`], or a test's own limit for package recounting
-    /// during a repair.
     verify_timeout: Duration,
-    /// Test seam overriding the live CBS registry probe for WinSxS caching.
     store_probe: Option<StoreStateProbe>,
-    /// Maximum age for reusing a cached WinSxS analysis ([`WINSXS_CACHE_MAX_AGE`]).
     cache_max_age: Duration,
-    /// Test seam overriding `Utc::now().timestamp()` for cache TTL checks.
     clock: Option<UnixClock>,
-    /// What the last scan left unchecked, see [`DiagnosticModule::not_checked`].
     not_checked: crate::modules::Unchecked,
 }
 
-/// How a [`CacheScanSpec`] measures its discovered directories.
 #[derive(Clone, Copy)]
 enum CacheScanKind {
     Recursive,
@@ -83,8 +72,6 @@ enum CacheScanKind {
     TempMinAge,
 }
 
-/// Declarative specification of one file-cache scan target in
-/// [`SystemCleanerModule::scan`].
 struct CacheScanSpec {
     progress_pct: u8,
     step_label: &'static str,
@@ -121,7 +108,7 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
             "Run PowerShell Delete-DeliveryOptimizationCache -Force",
             "Empty the Delivery Optimization cache directories",
         ],
-        discover: |paths| discover_delivery_optimization_dirs(&paths.sys_root),
+        discover: |p| discover_delivery_optimization_dirs(&p.sys_root),
         scan_kind: CacheScanKind::Recursive,
     },
     CacheScanSpec {
@@ -138,7 +125,7 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         details_suffix: "files in the detected profiles",
         recommended_fix: "Clean browser caches (files held by active browser sessions are safely skipped)",
         steps: &["Empty the Chrome / Edge / Brave / Opera / Firefox cache directories"],
-        discover: |paths| discover_browser_cache_dirs(&paths.local_app_data, &paths.app_data),
+        discover: |p| discover_browser_cache_dirs(&p.local_app_data, &p.app_data),
         scan_kind: CacheScanKind::Recursive,
     },
     CacheScanSpec {
@@ -157,7 +144,7 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         steps: &[
             "Clean the Panther, CBS, DISM and MoSetup log directories, keeping CBS.log and CbsPersist_*.log",
         ],
-        discover: |paths| discover_setup_log_dirs(&paths.sys_root),
+        discover: |p| discover_setup_log_dirs(&p.sys_root),
         scan_kind: CacheScanKind::LogFiles,
     },
     CacheScanSpec {
@@ -174,7 +161,7 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         details_suffix: "files",
         recommended_fix: "Delete stored crash dumps and WER report archives",
         steps: &["Empty WER ReportArchive, ReportQueue and %LOCALAPPDATA%\\CrashDumps"],
-        discover: |paths| discover_wer_and_dump_dirs(&paths.local_app_data, &paths.prog_data),
+        discover: |p| discover_wer_and_dump_dirs(&p.local_app_data, &p.prog_data),
         scan_kind: CacheScanKind::Recursive,
     },
     CacheScanSpec {
@@ -191,7 +178,7 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         details_suffix: "files",
         recommended_fix: "Empty stale shader builds and the CRL cache",
         steps: &["Empty D3DSCache, DirectX ShaderCache and CryptnetUrlCache"],
-        discover: |paths| discover_shader_and_cert_dirs(&paths.local_app_data, &paths.user_profile),
+        discover: |p| discover_shader_and_cert_dirs(&p.local_app_data, &p.user_profile),
         scan_kind: CacheScanKind::Recursive,
     },
     CacheScanSpec {
@@ -201,10 +188,7 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         issue_id: "sys_clean_recycle_bin",
         title_prefix: "Windows Recycle Bin",
         count_unit: "items",
-        // Emptying the bin permanently deletes user files (no restore point
-        // recovers them), so it starts unselected as an opt-in cleanup without
-        // being labeled red High risk (no reboot or system change is involved,
-        // #396).
+        // Permanent user-file deletion: opt-in (unselected) without red High risk.
         risk: RiskScore::Medium,
         default_selected: false,
         description: "Your Recycle Bin holds deleted files on the local drives. Other accounts' Recycle Bins are left alone. WARNING: emptying it is permanent — not even the system restore point brings these files back.",
@@ -215,7 +199,7 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
             "Run PowerShell Clear-RecycleBin -Force for each local drive",
             r"Delete what the shell leaves behind in your folder of $Recycle.Bin on those drives",
         ],
-        discover: |paths| paths.recycle_bins.clone(),
+        discover: |p| p.recycle_bins.clone(),
         scan_kind: CacheScanKind::RecycleBin,
     },
     CacheScanSpec {
@@ -232,13 +216,11 @@ const CACHE_SCAN_TARGETS: &[CacheScanSpec] = &[
         details_suffix: "files",
         recommended_fix: "Clean the extended system temp directories (files in use and files written in the last day are skipped)",
         steps: &["Clean systemprofile\\AppData\\Local\\Temp and SystemTemp"],
-        discover: |paths| discover_system_temp_dirs(&paths.sys_root),
+        discover: |p| discover_system_temp_dirs(&p.sys_root),
         scan_kind: CacheScanKind::TempMinAge,
     },
 ];
 
-/// How long the WinSxS repair takes the scan's count of reclaimable packages
-/// for its own "before".
 const SCAN_COUNT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 impl SystemCleanerModule {
@@ -250,13 +232,11 @@ impl SystemCleanerModule {
         )
     }
 
-    /// Build a module with a custom command runner and [`CleanerPaths::inert`]
-    /// so tests never scan or touch host directories by accident.
+    /// Uses [`CleanerPaths::inert`] so tests never scan or touch host directories.
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
         Self::with_runner_and_paths(config, runner, CleanerPaths::inert())
     }
 
-    /// Build a module rooted at explicit paths instead of the live system.
     pub fn with_runner_and_paths(
         config: ModuleConfig,
         runner: Arc<dyn CommandRunner>,
@@ -278,8 +258,6 @@ impl SystemCleanerModule {
         }
     }
 
-    /// For tests: inject a synthetic CBS store-state probe for the short-term
-    /// WinSxS analysis cache without touching the host machine's registry.
     pub fn with_store_probe<F>(mut self, probe: F) -> Self
     where
         F: Fn() -> Option<ComponentStoreState> + Send + Sync + 'static,
@@ -288,18 +266,36 @@ impl SystemCleanerModule {
         self
     }
 
-    /// For tests: override the short-term WinSxS cache TTL.
     pub fn with_cache_max_age(mut self, max_age: Duration) -> Self {
         self.cache_max_age = max_age;
         self
     }
 
-    /// For tests: override the UTC Unix clock used for cache age comparisons.
     pub fn with_clock<F>(mut self, clock: F) -> Self
     where
         F: Fn() -> i64 + Send + Sync + 'static,
     {
         self.clock = Some(Arc::new(clock));
+        self
+    }
+
+    pub fn with_scan_count_max_age(mut self, max_age: Duration) -> Self {
+        self.scan_count_max_age = max_age;
+        self
+    }
+
+    pub fn with_analysis_timeout(mut self, limit: Duration) -> Self {
+        self.analysis_timeout = limit;
+        self
+    }
+
+    pub fn with_verify_timeout(mut self, limit: Duration) -> Self {
+        self.verify_timeout = limit;
+        self
+    }
+
+    pub fn with_analysis_tick(mut self, tick: Duration) -> Self {
+        self.analysis_tick = tick;
         self
     }
 
@@ -316,53 +312,20 @@ impl SystemCleanerModule {
     fn now_unix(&self) -> i64 {
         self.clock
             .as_ref()
-            .map_or_else(|| chrono::Utc::now().timestamp(), |clock| clock())
+            .map_or_else(|| chrono::Utc::now().timestamp(), |c| c())
     }
 
-    /// For tests: how long the scan's count of reclaimable packages stands
-    /// in for the repair's own.
-    pub fn with_scan_count_max_age(mut self, max_age: Duration) -> Self {
-        self.scan_count_max_age = max_age;
-        self
-    }
-
-    /// For tests: how long the scan gives the analysis. A real DISM runs
-    /// into a short limit on purpose (#339); nothing else can make it late.
-    pub fn with_analysis_timeout(mut self, limit: Duration) -> Self {
-        self.analysis_timeout = limit;
-        self
-    }
-
-    /// For tests: how long the repair gives a WinSxS package recount.
-    pub fn with_verify_timeout(mut self, limit: Duration) -> Self {
-        self.verify_timeout = limit;
-        self
-    }
-
-    /// For tests: how often the bar moves while the analysis runs.
-    pub fn with_analysis_tick(mut self, tick: Duration) -> Self {
-        self.analysis_tick = tick;
-        self
-    }
-
-    /// The scan's count of reclaimable packages, once and only while it is
-    /// young enough. A repair that used it leaves none: the cleanup changes
-    /// the store.
     fn take_scan_count(&self) -> Option<u32> {
         let (count, at) = self.scan_count.lock().ok()?.take()?;
         (at.elapsed() <= self.scan_count_max_age).then_some(count)
     }
 
-    /// Configured minimum reclaimable size in bytes for temp, cache, log, WER,
-    /// WUDO, shader, and Recycle Bin findings (unified with `StorageModule`).
     fn cleanup_threshold_bytes(&self) -> u64 {
         self.config
             .temp_clean_threshold_mb
             .saturating_mul(1024 * 1024)
     }
 
-    /// Measure one [`CacheScanSpec`] target through [`Self::paths`] and build
-    /// its finding when the reclaimable size meets `threshold_bytes`.
     async fn scan_cache_target(
         &self,
         spec: &CacheScanSpec,
@@ -377,7 +340,6 @@ impl SystemCleanerModule {
             Some(spec.step_detail),
         )
         .await;
-
         let dirs = (spec.discover)(&self.paths);
         let stats = match spec.scan_kind {
             CacheScanKind::Recursive => measure_dirs(dirs, scan_path_recursive).await,
@@ -388,11 +350,9 @@ impl SystemCleanerModule {
                 measure_dirs(dirs, move |dir| scan_temp_dir(dir, min_age)).await
             }
         };
-
         if !worth_reporting(stats, threshold_bytes) {
             return None;
         }
-
         let issue = Issue::new(
             spec.issue_id,
             self.id(),
@@ -419,7 +379,6 @@ impl SystemCleanerModule {
         )
         .with_reclaimable_bytes(stats.bytes)
         .with_deletes_files(true);
-
         Some(if spec.default_selected {
             issue
         } else {
@@ -427,8 +386,6 @@ impl SystemCleanerModule {
         })
     }
 
-    /// Analyse the WinSxS component store (reusing a valid short-term cache
-    /// when CBS markers are unchanged, otherwise running DISM).
     async fn scan_winsxs_store(
         &self,
         issues: &mut Vec<Issue>,
@@ -436,18 +393,16 @@ impl SystemCleanerModule {
     ) {
         let store_before = self.probe_component_store();
         let cached_analysis = store_before.as_ref().and_then(|state| {
-            let cached = self.paths.load_winsxs_analysis_cache()?;
-            cached
+            self.paths
+                .load_winsxs_analysis_cache()?
                 .reusable_for(state, self.now_unix(), self.cache_max_age)
                 .cloned()
         });
-
         if let Some(analysis) = cached_analysis {
             let count = analysis.reclaimable_packages;
             let modified = store_before
                 .as_ref()
-                .map(|s| s.last_modified_utc.as_str())
-                .unwrap_or("unknown");
+                .map_or("unknown", |s| s.last_modified_utc.as_str());
             send_progress(
                 progress_tx,
                 self.id(),
@@ -496,14 +451,7 @@ impl SystemCleanerModule {
                     biased;
                     out = &mut analysis => break out,
                     _ = tick.tick() => {
-                        send_progress(
-                            progress_tx,
-                            self.id(),
-                            analysis_percent(started.elapsed(), expected),
-                            &step,
-                            None,
-                        )
-                        .await;
+                        send_progress(progress_tx, self.id(), analysis_percent(started.elapsed(), expected), &step, None).await;
                     }
                 }
             }
@@ -528,9 +476,7 @@ impl SystemCleanerModule {
                 self.id(),
                 99,
                 "Component store not checked",
-                Some(&format!(
-                    "The component store analysis did not finish, so this scan cannot say whether it holds packages to reclaim: {reason}"
-                )),
+                Some(&format!("The component store analysis did not finish, so this scan cannot say whether it holds packages to reclaim: {reason}")),
             )
             .await;
         }
@@ -538,22 +484,19 @@ impl SystemCleanerModule {
         if let Some(out) = dism_check.ok().filter(dism_finished) {
             let analysis = parse_winsxs_analysis(&out.stdout);
             if analysis.parsed_reclaimable_packages.is_some() {
-                if out.exit_code != Some(DISM_DONE_RESTART_PENDING) {
-                    let store_after = self.probe_component_store();
-                    if let Some(state) = store_after
-                        && store_before.as_ref() == Some(&state)
-                        && state.is_cacheable()
-                    {
-                        self.paths
-                            .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
-                                self.now_unix(),
-                                state,
-                                analysis.clone(),
-                            ));
-                    } else if store_before.is_some() {
-                        self.paths.clear_winsxs_analysis_cache();
-                    }
-                } else {
+                if out.exit_code != Some(DISM_DONE_RESTART_PENDING)
+                    && let Some(state) = self.probe_component_store()
+                    && store_before.as_ref() == Some(&state)
+                    && state.is_cacheable()
+                {
+                    self.paths
+                        .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
+                            self.now_unix(),
+                            state,
+                            analysis.clone(),
+                        ));
+                } else if out.exit_code == Some(DISM_DONE_RESTART_PENDING) || store_before.is_some()
+                {
                     self.paths.clear_winsxs_analysis_cache();
                 }
             }
@@ -562,7 +505,6 @@ impl SystemCleanerModule {
         }
     }
 
-    /// Delete the contents of `dirs` on a blocking thread, reporting each one.
     async fn clean_dirs_reporting<F>(dirs: Vec<PathBuf>, sweep: F, dbg: &DebugTrace) -> CleanStats
     where
         F: Fn(&Path) -> CleanStats + Send + Copy + 'static,
@@ -571,11 +513,7 @@ impl SystemCleanerModule {
             return sweep_blocking(move || {
                 let mut total = CleanStats::default();
                 for dir in &dirs {
-                    let stats = sweep(dir);
-                    total.freed_bytes += stats.freed_bytes;
-                    total.deleted_files += stats.deleted_files;
-                    total.skipped_locked += stats.skipped_locked;
-                    total.locked_bytes += stats.locked_bytes;
+                    total.add(sweep(dir));
                 }
                 total
             })
@@ -610,7 +548,7 @@ impl SystemCleanerModule {
             .await;
             if stats.skipped_locked > 0 {
                 for path in remaining_entries(&dir, 6) {
-                    dbg.warn(format!("locked: {}", path)).await;
+                    dbg.warn(format!("locked: {path}")).await;
                 }
                 if stats.deleted_files == 0 {
                     dbg.hint(if stats.locked_bytes == 0 {
@@ -621,21 +559,11 @@ impl SystemCleanerModule {
                     .await;
                 }
             }
-            total.freed_bytes += stats.freed_bytes;
-            total.deleted_files += stats.deleted_files;
-            total.skipped_locked += stats.skipped_locked;
-            total.locked_bytes += stats.locked_bytes;
+            total.add(stats);
         }
         total
     }
 
-    /// Run `DISM /AnalyzeComponentStore` during a repair and return the parsed
-    /// analysis together with DISM's exit code, or `None` when DISM failed,
-    /// timed out, or produced unparseable output.
-    ///
-    /// Streamed and announced as its own repair sub-step so DISM's progress
-    /// bar reaches the window instead of leaving the repair frozen at 100%
-    /// after `StartComponentCleanup`.
     async fn analyze_component_store_for_repair(
         &self,
         issue_id: &str,
@@ -660,108 +588,87 @@ impl SystemCleanerModule {
         Some((analysis, out.exit_code))
     }
 
-    /// Turn a parsed [`WinSxSAnalysis`] (either freshly returned by DISM or
-    /// reused from the short-term cache) into scan state and findings.
     async fn apply_winsxs_analysis(
         &self,
         analysis: &WinSxSAnalysis,
         issues: &mut Vec<Issue>,
         progress_tx: &Option<Sender<ModuleProgress>>,
     ) {
-        match analysis.parsed_reclaimable_packages {
-            None => {
-                self.not_checked.push(WINSXS_UNPARSEABLE_NOT_CHECKED);
-                send_progress(
-                    progress_tx,
+        let Some(found) = analysis.parsed_reclaimable_packages else {
+            self.not_checked.push(WINSXS_UNPARSEABLE_NOT_CHECKED);
+            send_progress(
+                progress_tx,
+                self.id(),
+                99,
+                "Component store not checked",
+                Some(WINSXS_UNPARSEABLE_NOT_CHECKED),
+            )
+            .await;
+            return;
+        };
+        if let Ok(mut scan_count) = self.scan_count.lock() {
+            *scan_count = Some((found, Instant::now()));
+        }
+        let left_by_last_cleanup = self.paths.packages_left_by_last_cleanup();
+        if left_by_last_cleanup.is_some_and(|left| left != found) {
+            self.paths.remember_packages_left(None);
+        }
+        if found > 0 && left_by_last_cleanup == Some(found) {
+            send_progress(
+                progress_tx,
+                self.id(),
+                99,
+                "Component store cleanup has nothing to reclaim",
+                Some(&format!("DISM reports {found} reclaimable packages, as many as the last StartComponentCleanup left: it does not remove them. No finding raised until DISM reports a different number.")),
+            )
+            .await;
+        } else if found > 0 {
+            let mut details = Vec::new();
+            if let Some(size) = &analysis.reported_size {
+                details.push(format!("Explorer size: {size}"));
+            }
+            if let Some(backups) = &analysis.backups_size {
+                details.push(format!("Backups: {backups}"));
+            }
+            if let Some(cache) = &analysis.cache_size {
+                details.push(format!("Cache & temp: {cache}"));
+            }
+            details.push(format!("Reclaimable packages: {found}"));
+            issues.push(
+                Issue::new(
+                    "sys_clean_winsxs",
                     self.id(),
-                    99,
-                    "Component store not checked",
-                    Some(WINSXS_UNPARSEABLE_NOT_CHECKED),
+                    format!("WinSxS component store cleanup recommended ({found} reclaimable packages)"),
+                    "System & Cache Cleaner",
+                    Severity::Warning,
+                    RiskScore::Medium,
+                    "The Windows component store (WinSxS) holds superseded update packages and backup data that can safely be reclaimed.",
+                    details.join(" | "),
+                    "Clean the WinSxS component store via DISM (dism.exe /Online /Cleanup-Image /StartComponentCleanup)",
+                    vec![
+                        "Run dism.exe /Online /Cleanup-Image /StartComponentCleanup (may take several minutes)".to_string(),
+                        "Count the reclaimable packages again (dism.exe /Online /Cleanup-Image /AnalyzeComponentStore) and remember how many the cleanup left".to_string(),
+                    ],
                 )
-                .await;
-            }
-            Some(found) => {
-                if let Ok(mut scan_count) = self.scan_count.lock() {
-                    *scan_count = Some((found, Instant::now()));
-                }
-                let left_by_last_cleanup = self.paths.packages_left_by_last_cleanup();
-                if left_by_last_cleanup.is_some_and(|left| left != found) {
-                    self.paths.remember_packages_left(None);
-                }
-                if found > 0 && left_by_last_cleanup == Some(found) {
-                    send_progress(
-                        progress_tx,
-                        self.id(),
-                        99,
-                        "Component store cleanup has nothing to reclaim",
-                        Some(&format!(
-                            "DISM reports {found} reclaimable packages, as many as the last StartComponentCleanup left: it does not remove them. No finding raised until DISM reports a different number."
-                        )),
-                    )
-                    .await;
-                } else if found > 0 {
-                    let title = format!(
-                        "WinSxS component store cleanup recommended ({} reclaimable packages)",
-                        found
-                    );
-
-                    let mut details = Vec::new();
-                    if let Some(size) = &analysis.reported_size {
-                        details.push(format!("Explorer size: {}", size));
-                    }
-                    if let Some(backups) = &analysis.backups_size {
-                        details.push(format!("Backups: {}", backups));
-                    }
-                    if let Some(cache) = &analysis.cache_size {
-                        details.push(format!("Cache & temp: {}", cache));
-                    }
-                    details.push(format!("Reclaimable packages: {}", found));
-                    let details_str = details.join(" | ");
-
-                    issues.push(
-                        Issue::new(
-                            "sys_clean_winsxs",
-                            self.id(),
-                            title,
-                            "System & Cache Cleaner",
-                            Severity::Warning,
-                            RiskScore::Medium,
-                            "The Windows component store (WinSxS) holds superseded update packages and backup data that can safely be reclaimed.",
-                            details_str,
-                            "Clean the WinSxS component store via DISM (dism.exe /Online /Cleanup-Image /StartComponentCleanup)",
-                            vec![
-                                "Run dism.exe /Online /Cleanup-Image /StartComponentCleanup (may take several minutes)".to_string(),
-                                "Count the reclaimable packages again (dism.exe /Online /Cleanup-Image /AnalyzeComponentStore) and remember how many the cleanup left".to_string(),
-                            ],
-                        )
-                        .with_pace(RepairPace::Minutes)
-                        .with_frees_unmeasured(true)
-                        .with_deletes_files(true),
-                    );
-                } else if analysis.cleanup_recommended {
-                    send_progress(
-                        progress_tx,
-                        self.id(),
-                        99,
-                        "Component store cleanup has nothing to reclaim",
-                        Some(&format!(
-                            "DISM recommends a component store cleanup but reports 0 reclaimable packages{}. StartComponentCleanup has nothing to remove; that size sits in backups and disabled features, which only '/ResetBase' reclaims - at the price of no longer being able to uninstall any installed update. No finding raised.",
-                            analysis
-                                .backups_size
-                                .as_ref()
-                                .map(|b| format!(" ({} in backups and disabled features)", b))
-                                .unwrap_or_default()
-                        )),
-                    )
-                    .await;
-                }
-            }
+                .with_pace(RepairPace::Minutes)
+                .with_frees_unmeasured(true)
+                .with_deletes_files(true),
+            );
+        } else if analysis.cleanup_recommended {
+            send_progress(
+                progress_tx,
+                self.id(),
+                99,
+                "Component store cleanup has nothing to reclaim",
+                Some(&format!(
+                    "DISM recommends a component store cleanup but reports 0 reclaimable packages{}. StartComponentCleanup has nothing to remove; that size sits in backups and disabled features, which only '/ResetBase' reclaims - at the price of no longer being able to uninstall any installed update. No finding raised.",
+                    analysis.backups_size.as_ref().map(|b| format!(" ({b} in backups and disabled features)")).unwrap_or_default()
+                )),
+            )
+            .await;
         }
     }
 
-    /// The WinSxS repair: StartComponentCleanup, with the reclaimable packages
-    /// counted before and after it. "Before" is the scan's count while that
-    /// is fresh (see [`SCAN_COUNT_MAX_AGE`]).
     async fn clean_component_store(
         &self,
         issue_id: &str,
@@ -772,10 +679,6 @@ impl SystemCleanerModule {
             .unwrap_or_else(|| Err("Cancelled by the user.".to_string()))
     }
 
-    /// Cancellable [`Self::clean_component_store`]: cancelling before or during
-    /// `StartComponentCleanup` cancels the repair (`None`), while cancelling
-    /// during the post-cleanup recount stops DISM and keeps the finished
-    /// cleanup (`Some(Ok(...))`).
     async fn clean_component_store_cancellable(
         &self,
         issue_id: &str,
@@ -799,11 +702,8 @@ impl SystemCleanerModule {
                     biased;
                     _ = cancel.cancelled() => return None,
                     res = self.analyze_component_store_for_repair(
-                        issue_id,
-                        &progress_tx,
-                        &dbg,
-                        "Counting reclaimable WinSxS packages (DISM)...",
-                    ) => res.and_then(|(analysis, _)| analysis.parsed_reclaimable_packages),
+                        issue_id, &progress_tx, &dbg, "Counting reclaimable WinSxS packages (DISM)...",
+                    ) => res.and_then(|(a, _)| a.parsed_reclaimable_packages),
                 };
                 send_fix_step(
                     &progress_tx,
@@ -814,121 +714,102 @@ impl SystemCleanerModule {
                 count
             }
         };
-        // Streamed for its progress bar: the cleanup takes minutes.
         let out = tokio::select! {
             biased;
             _ = cancel.cancelled() => return None,
             res = dbg.run_streaming(
-                &self.runner,
-                "dism.exe",
-                DISM_CLEANUP_ARGS,
-                console_lines(issue_id, progress_tx.as_ref()),
-                SERVICING_TIMEOUT,
+                &self.runner, "dism.exe", DISM_CLEANUP_ARGS, console_lines(issue_id, progress_tx.as_ref()), SERVICING_TIMEOUT,
             ) => match res {
                 Ok(out) => out,
                 Err(err) => return Some(Err(err)),
             },
         };
-        if dism_finished(&out) {
-            // The cleanup modified the store: drop any pre-cleanup analysis
-            // cache immediately so a cancelled/timed-out verification never
-            // leaves stale scan numbers behind.
-            self.paths.clear_winsxs_analysis_cache();
-            let cleanup_restart_pending = out.exit_code == Some(DISM_DONE_RESTART_PENDING);
-            let restart = dism_restart_note(&out);
-            let verified = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                res = self.analyze_component_store_for_repair(
-                    issue_id,
-                    &progress_tx,
-                    &dbg,
-                    "Verifying WinSxS component store after cleanup (DISM)...",
-                ) => Some(res),
-            };
-            let Some(verified) = verified else {
-                if cleanup_restart_pending {
-                    self.paths.remember_packages_left(None);
-                }
-                return Some(Ok(Repaired::Changed(format!(
-                    "WinSxS component store cleaned successfully (StartComponentCleanup finished). Package verification was skipped after cancellation.{restart}"
-                ))));
-            };
-            let left = verified
-                .as_ref()
-                .and_then(|(analysis, _)| analysis.parsed_reclaimable_packages);
-            let verify_restart_pending = verified
-                .as_ref()
-                .is_some_and(|(_, exit)| *exit == Some(DISM_DONE_RESTART_PENDING));
-            let restart_pending = cleanup_restart_pending || verify_restart_pending;
-            if restart_pending {
-                // Pending reboot work means the reported package count is not
-                // final; clear any remembered suppression and skip caching so
-                // the post-reboot state is re-checked on the next scan.
-                self.paths.remember_packages_left(None);
-            } else if let Some((analysis, _)) = verified
-                && let Some(left) = analysis.parsed_reclaimable_packages
-            {
-                self.paths
-                    .remember_packages_left(Some(left).filter(|&n| n > 0));
-                if let Some(state) = self
-                    .probe_component_store()
-                    .filter(ComponentStoreState::is_cacheable)
-                {
-                    self.paths
-                        .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
-                            self.now_unix(),
-                            state,
-                            analysis,
-                        ));
-                }
-            }
-            Some(Ok(match (before, left) {
-                // A failed, timed-out or unparseable verification must never turn a
-                // finished cleanup into a failed repair, nor claim 0 packages.
-                (_, None) => Repaired::Changed(format!(
-                    "WinSxS component store cleaned successfully (StartComponentCleanup finished).{restart}"
-                )),
-                (_, Some(0)) => Repaired::Changed(format!(
-                    "WinSxS component store cleaned successfully (StartComponentCleanup finished). The store now reports 0 reclaimable packages.{restart}"
-                )),
-                (_, Some(left)) if cleanup_restart_pending => Repaired::Changed(format!(
-                    "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s) while a restart is pending.{restart}"
-                )),
-                (Some(before), Some(left)) if left >= before => {
-                    if verify_restart_pending {
-                        Repaired::NothingToRemove(format!(
-                            "DISM still reports {left} reclaimable package(s) after StartComponentCleanup while a restart is pending.{restart}"
-                        ))
-                    } else {
-                        Repaired::NothingToRemove(format!(
-                            "DISM still reports {left} reclaimable package(s) after StartComponentCleanup, which leaves them in place (for example a checkpoint cumulative update that later updates are built on). This finding comes back only when DISM reports a different number.{restart}"
-                        ))
-                    }
-                }
-                (_, Some(left)) => {
-                    if verify_restart_pending {
-                        Repaired::Changed(format!(
-                            "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s) while a restart is pending.{restart}"
-                        ))
-                    } else {
-                        Repaired::Changed(format!(
-                            "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s), which the cleanup leaves in place; this is raised again only when DISM reports a different number.{restart}"
-                        ))
-                    }
-                }
-            }))
-        } else {
+        if !dism_finished(&out) {
             let err = if out.stderr.trim().is_empty() {
                 out.stdout
             } else {
                 out.stderr
             };
-            Some(Err(format!(
-                "DISM error during StartComponentCleanup: {}",
-                err
-            )))
+            return Some(Err(format!(
+                "DISM error during StartComponentCleanup: {err}"
+            )));
         }
+
+        // Drop pre-cleanup cache immediately so cancelled/failed verification leaves no stale numbers.
+        self.paths.clear_winsxs_analysis_cache();
+        let cleanup_restart_pending = out.exit_code == Some(DISM_DONE_RESTART_PENDING);
+        let restart = dism_restart_note(&out);
+        let verified = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = self.analyze_component_store_for_repair(
+                issue_id, &progress_tx, &dbg, "Verifying WinSxS component store after cleanup (DISM)...",
+            ) => Some(res),
+        };
+        let Some(verified) = verified else {
+            if cleanup_restart_pending {
+                self.paths.remember_packages_left(None);
+            }
+            return Some(Ok(Repaired::Changed(format!(
+                "WinSxS component store cleaned successfully (StartComponentCleanup finished). Package verification was skipped after cancellation.{restart}"
+            ))));
+        };
+        let left = verified
+            .as_ref()
+            .and_then(|(a, _)| a.parsed_reclaimable_packages);
+        let verify_restart_pending = verified
+            .as_ref()
+            .is_some_and(|(_, exit)| *exit == Some(DISM_DONE_RESTART_PENDING));
+        if cleanup_restart_pending || verify_restart_pending {
+            self.paths.remember_packages_left(None);
+        } else if let Some((analysis, _)) = verified
+            && let Some(left) = analysis.parsed_reclaimable_packages
+        {
+            self.paths
+                .remember_packages_left(Some(left).filter(|&n| n > 0));
+            if let Some(state) = self
+                .probe_component_store()
+                .filter(ComponentStoreState::is_cacheable)
+            {
+                self.paths
+                    .save_winsxs_analysis_cache(&CachedWinSxSAnalysis::new(
+                        self.now_unix(),
+                        state,
+                        analysis,
+                    ));
+            }
+        }
+        Some(Ok(match (before, left) {
+            (_, None) => Repaired::Changed(format!(
+                "WinSxS component store cleaned successfully (StartComponentCleanup finished).{restart}"
+            )),
+            (_, Some(0)) => Repaired::Changed(format!(
+                "WinSxS component store cleaned successfully (StartComponentCleanup finished). The store now reports 0 reclaimable packages.{restart}"
+            )),
+            (_, Some(left)) if cleanup_restart_pending => Repaired::Changed(format!(
+                "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s) while a restart is pending.{restart}"
+            )),
+            (Some(before), Some(left)) if left >= before => {
+                Repaired::NothingToRemove(if verify_restart_pending {
+                    format!(
+                        "DISM still reports {left} reclaimable package(s) after StartComponentCleanup while a restart is pending.{restart}"
+                    )
+                } else {
+                    format!(
+                        "DISM still reports {left} reclaimable package(s) after StartComponentCleanup, which leaves them in place (for example a checkpoint cumulative update that later updates are built on). This finding comes back only when DISM reports a different number.{restart}"
+                    )
+                })
+            }
+            (_, Some(left)) => Repaired::Changed(if verify_restart_pending {
+                format!(
+                    "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s) while a restart is pending.{restart}"
+                )
+            } else {
+                format!(
+                    "WinSxS component store cleaned (StartComponentCleanup finished). DISM still reports {left} reclaimable package(s), which the cleanup leaves in place; this is raised again only when DISM reports a different number.{restart}"
+                )
+            }),
+        }))
     }
 }
 
@@ -937,25 +818,19 @@ impl DiagnosticModule for SystemCleanerModule {
     fn id(&self) -> &'static str {
         "system_cleaner"
     }
-
     fn name(&self) -> &'static str {
         "System & Cache Cleaner"
     }
-
     fn description(&self) -> &'static str {
         "Cleans WinSxS, Delivery Optimization, browser caches, setup logs, shader caches and temporary system data."
     }
-
     fn icon(&self) -> &'static str {
         "[CLR]"
     }
-
-    /// As much as twelve other checks: they are through in seconds, the
-    /// component store analysis takes minutes.
+    /// Weighted higher because DISM component store analysis takes minutes.
     fn scan_weight(&self) -> u32 {
         12
     }
-
     fn not_checked(&self) -> Vec<String> {
         self.not_checked.notes()
     }
@@ -966,7 +841,6 @@ impl DiagnosticModule for SystemCleanerModule {
     ) -> Result<Vec<Issue>, String> {
         let mut issues = Vec::new();
         self.not_checked.clear();
-
         if self.config.verbose_logging {
             send_progress(
                 &progress_tx,
@@ -977,9 +851,7 @@ impl DiagnosticModule for SystemCleanerModule {
             )
             .await;
         }
-
         let threshold_bytes = self.cleanup_threshold_bytes();
-
         for spec in CACHE_SCAN_TARGETS {
             if let Some(issue) = self
                 .scan_cache_target(spec, threshold_bytes, &progress_tx)
@@ -988,7 +860,6 @@ impl DiagnosticModule for SystemCleanerModule {
                 issues.push(issue);
             }
         }
-
         let dbg = DebugTrace::scan(self.id(), progress_tx.clone(), self.config.verbose_logging);
         send_progress(
             &progress_tx,
@@ -1017,7 +888,6 @@ impl DiagnosticModule for SystemCleanerModule {
         }
 
         self.scan_winsxs_store(&mut issues, &progress_tx).await;
-
         send_progress(
             &progress_tx,
             self.id(),
@@ -1026,7 +896,6 @@ impl DiagnosticModule for SystemCleanerModule {
             None,
         )
         .await;
-
         Ok(issues)
     }
 
@@ -1036,17 +905,13 @@ impl DiagnosticModule for SystemCleanerModule {
         progress_tx: Option<Sender<FixProgress>>,
     ) -> Result<String, String> {
         let dbg = DebugTrace::fix(issue_id, progress_tx.clone(), self.config.verbose_logging);
-
         match issue_id {
             "sys_clean_winsxs" => self
                 .clean_component_store(issue_id, progress_tx)
                 .await
-                .map(|repaired| repaired.message()),
+                .map(|r| r.message()),
             "sys_clean_delivery_optimization" => {
-                // The cmdlet runs *first*: it asks the Delivery Optimization
-                // service to release and flush its own cache. `-ErrorAction Stop`
-                // ensures a non-terminating cmdlet error fails cleanly instead
-                // of exiting 0 and hiding locked-file failures from `cleanup_result`.
+                // Flush via cmdlet first so the DO service releases its cache.
                 dbg.section("Delivery Optimization cache").await;
                 let ps = dbg
                     .run_powershell(
@@ -1065,79 +930,94 @@ impl DiagnosticModule for SystemCleanerModule {
                     },
                 )
                 .await;
-
-                let wudo_dirs = discover_delivery_optimization_dirs(&self.paths.sys_root);
-                let total_clean =
-                    Self::clean_dirs_reporting(wudo_dirs, clean_path_contents, &dbg).await;
-
+                let total = Self::clean_dirs_reporting(
+                    discover_delivery_optimization_dirs(&self.paths.sys_root),
+                    clean_path_contents,
+                    &dbg,
+                )
+                .await;
                 if !cmdlet_ok {
-                    return cleanup_result(
-                        "Delivery Optimization (WUDO) cache cleaned",
-                        total_clean,
-                    );
+                    return cleanup_result("Delivery Optimization (WUDO) cache cleaned", total);
                 }
                 Ok(format!(
                     "Delivery Optimization (WUDO) cache cleaned: cmdlet executed, {} further files deleted ({} freed, {} locked files skipped).",
-                    total_clean.deleted_files,
-                    format_bytes(total_clean.freed_bytes),
-                    total_clean.skipped_locked
+                    total.deleted_files,
+                    format_bytes(total.freed_bytes),
+                    total.skipped_locked
                 ))
             }
-            "sys_clean_browser_cache" => {
-                dbg.section("browser caches").await;
-                let browser_dirs =
-                    discover_browser_cache_dirs(&self.paths.local_app_data, &self.paths.app_data);
-                let total_clean =
-                    Self::clean_dirs_reporting(browser_dirs, clean_path_contents, &dbg).await;
-                cleanup_result("Browser caches cleaned", total_clean)
-            }
-            "sys_clean_setup_logs" => {
-                dbg.section("Windows setup & system logs").await;
-                let setup_log_dirs = discover_setup_log_dirs(&self.paths.sys_root);
-                let total_clean =
-                    Self::clean_dirs_reporting(setup_log_dirs, clean_log_dir_files, &dbg).await;
-                cleanup_result("Windows setup & system logs cleaned", total_clean)
-            }
-            "sys_clean_error_reporting" => {
-                dbg.section("error reports & crash dumps").await;
-                let wer_dirs =
-                    discover_wer_and_dump_dirs(&self.paths.local_app_data, &self.paths.prog_data);
-                let total_clean =
-                    Self::clean_dirs_reporting(wer_dirs, clean_path_contents, &dbg).await;
-                cleanup_result("Windows error reports & crash dumps cleaned", total_clean)
-            }
-            "sys_clean_shader_certs" => {
-                dbg.section("DirectX shader & certificate caches").await;
-                let shader_dirs = discover_shader_and_cert_dirs(
-                    &self.paths.local_app_data,
-                    &self.paths.user_profile,
-                );
-                let total_clean =
-                    Self::clean_dirs_reporting(shader_dirs, clean_path_contents, &dbg).await;
-                cleanup_result("DirectX shader & certificate caches cleaned", total_clean)
+            "sys_clean_browser_cache"
+            | "sys_clean_setup_logs"
+            | "sys_clean_error_reporting"
+            | "sys_clean_shader_certs"
+            | "sys_clean_system_temp" => {
+                let (section, label, dirs) = match issue_id {
+                    "sys_clean_browser_cache" => (
+                        "browser caches",
+                        "Browser caches cleaned",
+                        discover_browser_cache_dirs(
+                            &self.paths.local_app_data,
+                            &self.paths.app_data,
+                        ),
+                    ),
+                    "sys_clean_setup_logs" => (
+                        "Windows setup & system logs",
+                        "Windows setup & system logs cleaned",
+                        discover_setup_log_dirs(&self.paths.sys_root),
+                    ),
+                    "sys_clean_error_reporting" => (
+                        "error reports & crash dumps",
+                        "Windows error reports & crash dumps cleaned",
+                        discover_wer_and_dump_dirs(
+                            &self.paths.local_app_data,
+                            &self.paths.prog_data,
+                        ),
+                    ),
+                    "sys_clean_shader_certs" => (
+                        "DirectX shader & certificate caches",
+                        "DirectX shader & certificate caches cleaned",
+                        discover_shader_and_cert_dirs(
+                            &self.paths.local_app_data,
+                            &self.paths.user_profile,
+                        ),
+                    ),
+                    _ => (
+                        "extended system temp directories",
+                        "Extended system temp directories cleaned",
+                        discover_system_temp_dirs(&self.paths.sys_root),
+                    ),
+                };
+                dbg.section(section).await;
+                let total = match issue_id {
+                    "sys_clean_setup_logs" => {
+                        Self::clean_dirs_reporting(dirs, clean_log_dir_files, &dbg).await
+                    }
+                    "sys_clean_system_temp" => {
+                        let min_age = self.paths.temp_min_age;
+                        Self::clean_dirs_reporting(
+                            dirs,
+                            move |dir| clean_temp_dir(dir, min_age),
+                            &dbg,
+                        )
+                        .await
+                    }
+                    _ => Self::clean_dirs_reporting(dirs, clean_path_contents, &dbg).await,
+                };
+                cleanup_result(label, total)
             }
             "sys_clean_recycle_bin" => {
                 dbg.section("emptying the Recycle Bin").await;
-                dbg.hint(
-                    "Clear-RecycleBin without -DriveLetter walks every drive PowerShell can see, mapped network drives included, and a single unusable drive fails the whole call",
-                )
-                .await;
-
+                dbg.hint("Clear-RecycleBin without -DriveLetter walks every drive PowerShell can see, mapped network drives included, and a single unusable drive fails the whole call").await;
                 let out = dbg
                     .run_powershell(&self.runner, RECYCLE_BIN_SCRIPT, Duration::from_secs(60))
                     .await?;
-
                 let report = RecycleBinReport::parse(&out.stdout);
                 for (drive, outcome) in &report.drives {
                     match outcome {
-                        Ok(()) => dbg.kv(&format!("drive {}:", drive), "emptied").await,
-                        Err(msg) => {
-                            dbg.warn(format!("drive {}: refused - {}", drive, msg))
-                                .await
-                        }
+                        Ok(()) => dbg.kv(&format!("drive {drive}:"), "emptied").await,
+                        Err(msg) => dbg.warn(format!("drive {drive}: refused - {msg}")).await,
                     }
                 }
-
                 dbg.section("leftover entries on disk").await;
                 dbg.kv(
                     "scope",
@@ -1151,32 +1031,19 @@ impl DiagnosticModule for SystemCleanerModule {
                     &dbg,
                 )
                 .await;
-
                 report.into_result(leftovers, out.success, has_existing_bin, || {
                     failure_reason(&out)
                 })
             }
-            "sys_clean_system_temp" => {
-                dbg.section("extended system temp directories").await;
-                let system_temp_dirs = discover_system_temp_dirs(&self.paths.sys_root);
-                let min_age = self.paths.temp_min_age;
-                let total_clean = Self::clean_dirs_reporting(
-                    system_temp_dirs,
-                    move |dir| clean_temp_dir(dir, min_age),
-                    &dbg,
-                )
-                .await;
-                cleanup_result("Extended system temp directories cleaned", total_clean)
-            }
             driver_store::ISSUE_ID => {
                 driver_store::fix_driver_store(&self.runner, &self.paths.sys_root, &dbg)
                     .await
-                    .map(|repaired| repaired.message())
+                    .map(|r| r.message())
             }
             windows_old::ISSUE_ID => windows_old::fix_windows_old(&self.paths.sys_root, &dbg)
                 .await
-                .map(|repaired| repaired.message()),
-            _ => Err(format!("Unknown issue ID: {}", issue_id)),
+                .map(|r| r.message()),
+            _ => Err(format!("Unknown issue ID: {issue_id}")),
         }
     }
 
@@ -1188,12 +1055,19 @@ impl DiagnosticModule for SystemCleanerModule {
         match issue_id {
             "sys_clean_winsxs" => self.clean_component_store(issue_id, progress_tx).await,
             driver_store::ISSUE_ID => {
-                let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
-                driver_store::fix_driver_store(&self.runner, &self.paths.sys_root, &dbg).await
+                driver_store::fix_driver_store(
+                    &self.runner,
+                    &self.paths.sys_root,
+                    &DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging),
+                )
+                .await
             }
             windows_old::ISSUE_ID => {
-                let dbg = DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging);
-                windows_old::fix_windows_old(&self.paths.sys_root, &dbg).await
+                windows_old::fix_windows_old(
+                    &self.paths.sys_root,
+                    &DebugTrace::fix(issue_id, progress_tx, self.config.verbose_logging),
+                )
+                .await
             }
             _ => self.fix(issue_id, progress_tx).await.map(Repaired::Changed),
         }
@@ -1205,26 +1079,20 @@ impl DiagnosticModule for SystemCleanerModule {
         progress_tx: Option<Sender<FixProgress>>,
         cancel: CancellationToken,
     ) -> Option<Result<Repaired, String>> {
-        match issue_id {
-            "sys_clean_winsxs" => {
-                self.clean_component_store_cancellable(issue_id, progress_tx, cancel)
-                    .await
-            }
-            _ => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => None,
-                    res = self.repair(issue_id, progress_tx) => Some(res),
-                }
-            }
+        if issue_id == "sys_clean_winsxs" {
+            return self
+                .clean_component_store_cancellable(issue_id, progress_tx, cancel)
+                .await;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = self.repair(issue_id, progress_tx) => Some(res),
         }
     }
 }
 
-/// Empty the Recycle Bin one drive at a time, naming each drive in the output.
-///
-/// `Get-Volume -ErrorAction Stop` ensures a WMI/storage query failure exits
-/// non-zero instead of silently producing zero `DRIVE` lines.
+/// `-ErrorAction Stop` ensures WMI/storage failures exit non-zero instead of emitting zero drives.
 const RECYCLE_BIN_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Continue'
 foreach ($vol in Get-Volume -ErrorAction Stop) {
@@ -1240,36 +1108,30 @@ foreach ($vol in Get-Volume -ErrorAction Stop) {
 }
 "#;
 
-/// Per-drive outcome parsed out of [`RECYCLE_BIN_SCRIPT`]'s output.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RecycleBinReport {
-    /// Drive letter and whether it could be emptied, in the script's order.
     drives: Vec<(String, Result<(), String>)>,
 }
 
 impl RecycleBinReport {
     fn parse(stdout: &str) -> Self {
-        let mut drives = Vec::new();
-        for line in stdout.lines() {
-            let Some(rest) = line.trim().strip_prefix("DRIVE ") else {
-                continue;
-            };
-            let mut parts = rest.splitn(3, ' ');
-            let (Some(letter), Some(status)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let detail = parts.next().unwrap_or("").trim();
-            let outcome = match status {
-                "OK" => Ok(()),
-                _ if detail.is_empty() => Err("no reason reported".to_string()),
-                _ => Err(detail.to_string()),
-            };
-            drives.push((letter.to_string(), outcome));
-        }
+        let drives = stdout
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.trim().strip_prefix("DRIVE ")?.splitn(3, ' ');
+                let (letter, status) = (parts.next()?, parts.next()?);
+                let detail = parts.next().unwrap_or("").trim();
+                let outcome = match status {
+                    "OK" => Ok(()),
+                    _ if detail.is_empty() => Err("no reason reported".to_string()),
+                    _ => Err(detail.to_string()),
+                };
+                Some((letter.to_string(), outcome))
+            })
+            .collect();
         Self { drives }
     }
 
-    /// Turn the per-drive outcomes and the leftover sweep into one result.
     fn into_result(
         self,
         leftovers: CleanStats,
@@ -1280,20 +1142,14 @@ impl RecycleBinReport {
         let cleared: Vec<String> = self
             .drives
             .iter()
-            .filter(|(_, outcome)| outcome.is_ok())
-            .map(|(letter, _)| format!("{}:", letter))
+            .filter(|(_, o)| o.is_ok())
+            .map(|(l, _)| format!("{l}:"))
             .collect();
         let refused: Vec<String> = self
             .drives
             .iter()
-            .filter_map(|(letter, outcome)| {
-                outcome
-                    .as_ref()
-                    .err()
-                    .map(|msg| format!("{}: {}", letter, msg))
-            })
+            .filter_map(|(l, o)| o.as_ref().err().map(|m| format!("{l}: {m}")))
             .collect();
-
         let swept = if leftovers.deleted_files > 0 {
             format!(
                 " {} leftover entries removed from disk ({} freed).",
@@ -1307,21 +1163,17 @@ impl RecycleBinReport {
         if !cleared.is_empty() {
             return Ok(if refused.is_empty() {
                 format!(
-                    "Windows Recycle Bin emptied successfully on every drive ({}).{}",
-                    cleared.join(", "),
-                    swept
+                    "Windows Recycle Bin emptied successfully on every drive ({}).{swept}",
+                    cleared.join(", ")
                 )
             } else {
                 format!(
-                    "Windows Recycle Bin emptied on {} - refused on {}.{}",
+                    "Windows Recycle Bin emptied on {} - refused on {}.{swept}",
                     cleared.join(", "),
-                    refused.join("; "),
-                    swept
+                    refused.join("; ")
                 )
             });
         }
-
-        // Nothing the shell would admit to clearing. The sweep decides.
         if leftovers.deleted_files > 0 {
             let reason = if refused.is_empty() {
                 shell_failure()
@@ -1329,12 +1181,10 @@ impl RecycleBinReport {
                 refused.join("; ")
             };
             return Ok(format!(
-                "Windows Recycle Bin: the shell cleared nothing ({}), but{}",
-                reason,
+                "Windows Recycle Bin: the shell cleared nothing ({reason}), but{}",
                 swept.trim_end_matches('.')
             ));
         }
-
         if leftovers.locked_bytes > 0 {
             return Err(format!(
                 "Failed to empty the Recycle Bin: {} locked file(s) ({} still in use) could not be removed.",
@@ -1342,18 +1192,15 @@ impl RecycleBinReport {
                 format_bytes(leftovers.locked_bytes)
             ));
         }
-
         if self.drives.is_empty() && has_existing_bin {
             return Err(format!(
                 "Failed to empty the Recycle Bin: no fixed drives were reported by PowerShell ({}).",
                 shell_failure()
             ));
         }
-
         if refused.is_empty() && shell_ok {
             return Ok("Windows Recycle Bin emptied successfully on every drive.".to_string());
         }
-
         Err(format!(
             "Failed to empty the Recycle Bin: {}",
             if refused.is_empty() {
@@ -1365,25 +1212,26 @@ impl RecycleBinReport {
     }
 }
 
-/// What is still sitting in `dir` after a sweep, up to `limit` entries.
 fn remaining_entries(dir: &Path, limit: usize) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .take(limit)
-        .map(|entry| {
-            let size = entry
-                .metadata()
-                .map(|m| format_bytes(m.len()))
-                .unwrap_or_else(|_| "size unknown".to_string());
-            format!("{} ({})", entry.path().display(), size)
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .take(limit)
+                .map(|e| {
+                    format!(
+                        "{} ({})",
+                        e.path().display(),
+                        e.metadata()
+                            .map(|m| format_bytes(m.len()))
+                            .unwrap_or_else(|_| "size unknown".to_string())
+                    )
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
 }
 
-/// The most informative reason a command can give for having failed.
 fn failure_reason(out: &crate::utils::cmd::CmdOutput) -> String {
     for stream in [out.stderr.trim(), out.stdout.trim()] {
         if !stream.is_empty() {
@@ -1393,7 +1241,6 @@ fn failure_reason(out: &crate::utils::cmd::CmdOutput) -> String {
     format!(
         "the command exited with code {} without writing any reason - it was suppressed rather than absent",
         out.exit_code
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "unknown".to_string())
+            .map_or_else(|| "unknown".to_string(), |c| c.to_string())
     )
 }

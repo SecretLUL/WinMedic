@@ -1,26 +1,5 @@
 //! Handle-based, TOCTOU-free directory traversal and file deletion on Windows.
-//!
-//! Walking user-writable directories (`%TEMP%`, browser caches, Explorer's icon
-//! cache) by string path is vulnerable to symlink/junction swap races (such as
-//! NTFS oplock attacks): an unprivileged process can replace a validated folder
-//! or sibling subdirectory with an NTFS junction pointing at a protected system
-//! directory between `symlink_metadata()` and `read_dir()`/`remove_file()`.
-//!
-//! This module eliminates that class of TOCTOU by:
-//! 1. Opening the root directory component-by-component from the volume root
-//!    using `NtCreateFile` relative to each verified parent directory handle
-//!    with `FILE_OPEN_REPARSE_POINT`, rejecting any symlink or junction along
-//!    the path.
-//! 2. Holding directory handles open without `FILE_SHARE_DELETE` while sweeping
-//!    inside them so the directory cannot be renamed or swapped mid-walk.
-//! 3. Enumerating entries directly from the open directory handle via
-//!    `GetFileInformationByHandleEx(FileFullDirectoryInfo)`.
-//! 4. Opening each child entry relative to its parent directory handle via
-//!    `NtCreateFile` with `FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED`,
-//!    verifying that the parent handle is still a non-reparse directory and
-//!    that the opened child's canonical NT path (`GetFinalPathNameByHandleW`)
-//!    is a direct child of the parent on the same volume, then deleting it
-//!    through that same handle via `SetFileInformationByHandle`.
+//! Opens directories without following reparse points and holds handles without `FILE_SHARE_DELETE`.
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -276,12 +255,7 @@ pub(crate) fn file_info(handle: HANDLE) -> Option<BY_HANDLE_FILE_INFORMATION> {
     Some(info)
 }
 
-/// Whether `handle` is currently a real directory without `FILE_ATTRIBUTE_REPARSE_POINT`.
-///
-/// An unprivileged owner can convert an already-open, empty directory handle
-/// into a mount point via `FSCTL_SET_REPARSE_POINT` (which only needs
-/// `FILE_WRITE_ATTRIBUTES`, bypassing `FILE_SHARE_WRITE`). Callers must re-check
-/// this before and after relative opens.
+/// Check `handle` is still a real directory (not converted via `FSCTL_SET_REPARSE_POINT`).
 pub(crate) fn is_verified_non_reparse_dir(handle: HANDLE) -> bool {
     file_info(handle).is_some_and(|info| {
         info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
@@ -352,16 +326,7 @@ fn is_descendant_nt_path(root_nt: &[u16], candidate_nt: &[u16]) -> bool {
         && utf16_eq_ignore_case(&candidate_nt[..root_nt.len()], root_nt)
 }
 
-/// Verify that `parent` is still a non-reparse directory and that `child`
-/// resolved to a direct child of `parent` on the same volume.
-///
-/// Closes the NTFS `RootDirectory` reparse-point swap window (e.g. oplock +
-/// `FSCTL_SET_REPARSE_POINT` converting an already-open directory handle into
-/// a mount point): `NtCreateFile` evaluates reparse points on `RootDirectory`
-/// whenever `ObjectName` is non-empty, even with `FILE_OPEN_REPARSE_POINT`.
-/// Checking both `parent`'s current attributes and `child`'s resolved NT path
-/// fails closed even if an attacker removes the reparse point right after
-/// `NtCreateFile` returns.
+/// Fail closed if `parent` became a reparse point or `child` resolved outside `parent`.
 fn verify_direct_child(parent: HANDLE, child: HANDLE) -> Result<(), i32> {
     let Some(parent_info) = file_info(parent) else {
         return Err(STATUS_REPARSE_POINT_ENCOUNTERED);
@@ -499,12 +464,8 @@ pub(crate) fn open_relative(
     Ok(owned)
 }
 
-/// Open `path` as a directory by walking component-by-component from the volume
-/// root without following any symlink, NTFS junction, or other reparse point.
-///
-/// When `lock_delete` is `true`, the final directory handle is opened without
-/// `FILE_SHARE_DELETE`, preventing other processes from renaming or replacing
-/// the directory while the handle is held.
+/// Open `path` component-by-component without following reparse points.
+/// When `lock_delete` is `true`, holds the leaf without `FILE_SHARE_DELETE`.
 pub(crate) fn open_dir_no_follow(
     path: &Path,
     lock_delete: bool,
@@ -630,20 +591,33 @@ pub(crate) fn open_dir_no_follow(
     Ok(cur)
 }
 
-/// Mark an already-open handle for deletion via `SetFileInformationByHandle`.
-///
-/// Tries `FileDispositionInfoEx` with POSIX unlink + read-only ignore first
-/// (NTFS on Windows 10+), then falls back to clearing `FILE_ATTRIBUTE_READONLY`
-/// via `FileBasicInfo` and setting standard `FileDispositionInfo` for volumes
-/// or objects that do not support `FileDispositionInfoEx`.
+fn set_basic_attrs(handle: HANDLE, attrs: u32) -> bool {
+    let basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: attrs,
+    };
+    // SAFETY: zero timestamps tell Windows to leave them unchanged.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            (&raw const basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+    }
+}
+
+/// Unlink an open handle via POSIX `FileDispositionInfoEx`, falling back to `FileDispositionInfo`.
 pub(crate) fn delete_by_handle(handle: HANDLE, attributes: u32) -> bool {
     let disp_ex = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
             | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     };
-    // SAFETY: `handle` is open with `DELETE` access and `disp_ex` matches
-    // `FileDispositionInfoEx`.
+    // SAFETY: `handle` is open with `DELETE` access and `disp_ex` matches `FileDispositionInfoEx`.
     let ok = unsafe {
         SetFileInformationByHandle(
             handle,
@@ -659,33 +633,18 @@ pub(crate) fn delete_by_handle(handle: HANDLE, attributes: u32) -> bool {
     let mut cleared_readonly = false;
     if attributes & FILE_ATTRIBUTE_READONLY != 0 {
         let stripped = attributes & !FILE_ATTRIBUTE_READONLY;
-        let basic = FILE_BASIC_INFO {
-            CreationTime: 0,
-            LastAccessTime: 0,
-            LastWriteTime: 0,
-            ChangeTime: 0,
-            FileAttributes: if stripped == 0 {
+        cleared_readonly = set_basic_attrs(
+            handle,
+            if stripped == 0 {
                 FILE_ATTRIBUTE_NORMAL
             } else {
                 stripped
             },
-        };
-        // SAFETY: `basic` has zero timestamps (telling Windows to leave them
-        // unchanged) and valid attributes.
-        let cleared = unsafe {
-            SetFileInformationByHandle(
-                handle,
-                FileBasicInfo,
-                (&raw const basic).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        };
-        cleared_readonly = cleared != 0;
+        );
     }
 
     let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // SAFETY: `handle` is open with `DELETE` access and `disp` matches
-    // `FileDispositionInfo`.
+    // SAFETY: `handle` is open with `DELETE` access and `disp` matches `FileDispositionInfo`.
     let ok = unsafe {
         SetFileInformationByHandle(
             handle,
@@ -699,22 +658,7 @@ pub(crate) fn delete_by_handle(handle: HANDLE, attributes: u32) -> bool {
     }
 
     if cleared_readonly {
-        // Restore read-only attribute if deletion failed (e.g. locked file).
-        let restore = FILE_BASIC_INFO {
-            CreationTime: 0,
-            LastAccessTime: 0,
-            LastWriteTime: 0,
-            ChangeTime: 0,
-            FileAttributes: attributes,
-        };
-        unsafe {
-            let _ = SetFileInformationByHandle(
-                handle,
-                FileBasicInfo,
-                (&raw const restore).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            );
-        }
+        set_basic_attrs(handle, attributes);
     }
     false
 }
@@ -779,9 +723,7 @@ pub(crate) fn is_reparse_abort_status(status: i32) -> bool {
     status == STATUS_REPARSE_POINT_ENCOUNTERED
 }
 
-/// Open a child file/reparse-point handle for deletion relative to `parent`,
-/// requesting `FILE_WRITE_ATTRIBUTES` when permitted so read-only files can be
-/// unlinked even on filesystems without `FileDispositionInfoEx`.
+/// Delete a child file/reparse-point handle, requesting write-attributes when allowed.
 pub(crate) fn open_child_for_delete(
     parent: HANDLE,
     name_utf16: &[u16],
@@ -811,48 +753,37 @@ pub(crate) fn open_child_for_delete(
     }
 }
 
-/// Open a child directory handle relative to `parent` without `FILE_SHARE_DELETE`
-/// so it cannot be renamed or swapped while being swept. Returns the handle and
-/// whether `DELETE` access was granted (if another process holds the folder as a
-/// working directory without `FILE_SHARE_DELETE`, falls back to read/list-only
-/// so unlocked files inside can still be swept).
+/// Open a child directory without `FILE_SHARE_DELETE`; returns `(handle, can_delete)`.
 pub(crate) fn open_child_dir(
     parent: HANDLE,
     name_utf16: &[u16],
 ) -> Result<(OwnedHandle, bool), i32> {
-    match open_relative(
-        parent,
-        name_utf16,
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
-        FILE_SHARE_NO_DELETE,
-        0,
-    ) {
-        Ok(handle) => return Ok((handle, true)),
-        Err(status)
-            if is_gone_status(status)
-                || is_reparse_abort_status(status)
-                || status == STATUS_OPLOCK_BREAK_IN_PROGRESS =>
-        {
-            return Err(status);
+    let attempts = [
+        (
+            FILE_LIST_DIRECTORY
+                | FILE_READ_ATTRIBUTES
+                | FILE_WRITE_ATTRIBUTES
+                | DELETE
+                | SYNCHRONIZE,
+            true,
+        ),
+        (
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            true,
+        ),
+    ];
+    for (access, can_delete) in attempts {
+        match open_relative(parent, name_utf16, access, FILE_SHARE_NO_DELETE, 0) {
+            Ok(handle) => return Ok((handle, can_delete)),
+            Err(status)
+                if is_gone_status(status)
+                    || is_reparse_abort_status(status)
+                    || status == STATUS_OPLOCK_BREAK_IN_PROGRESS =>
+            {
+                return Err(status);
+            }
+            Err(_) => {}
         }
-        Err(_) => {}
-    }
-    match open_relative(
-        parent,
-        name_utf16,
-        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
-        FILE_SHARE_NO_DELETE,
-        0,
-    ) {
-        Ok(handle) => return Ok((handle, true)),
-        Err(status)
-            if is_gone_status(status)
-                || is_reparse_abort_status(status)
-                || status == STATUS_OPLOCK_BREAK_IN_PROGRESS =>
-        {
-            return Err(status);
-        }
-        Err(_) => {}
     }
     open_relative(
         parent,
