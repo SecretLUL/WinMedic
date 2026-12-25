@@ -493,8 +493,8 @@ mod tests {
         }
         let (t1, t2) = ("2026-12-20 09:00:00", "2026-12-20 10:00:00");
         let (a, b) = (w("a"), w("b"));
-        let s1 = ScanSnapshot::from_issues_at(&[a.clone()], 60, t1);
-        let s2 = ScanSnapshot::from_issues_at(&[b.clone()], 80, t2);
+        let s1 = ScanSnapshot::from_issues_at(std::slice::from_ref(&a), 60, t1);
+        let s2 = ScanSnapshot::from_issues_at(std::slice::from_ref(&b), 80, t2);
         let d12 = s1.diff_against(&s2);
         let mk = |ts: &str, v| {
             let mut x = ScanState::new(80, v, vec![], Some(1));

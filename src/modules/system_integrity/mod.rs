@@ -108,6 +108,7 @@ impl SystemIntegrityModule {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn issue(
         &self,
         id: impl Into<String>,

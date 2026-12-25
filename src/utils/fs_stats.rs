@@ -509,9 +509,9 @@ mod tests {
     #[tokio::test]
     async fn dir_stats_measure_dirs_and_format_bytes() {
         let root = TempDir::new("fs_stats_walk");
-        root.write_file("a/one.bin", &[0u8; 10]);
-        root.write_file("a/b/two.bin", &[0u8; 20]);
-        root.write_file("c/three.bin", &[0u8; 30]);
+        root.write_file("a/one.bin", [0u8; 10]);
+        root.write_file("a/b/two.bin", [0u8; 20]);
+        root.write_file("c/three.bin", [0u8; 30]);
         let walked = dir_stats_recursive(root.path());
         assert_eq!((walked.files, walked.bytes), (3, 60));
         assert_eq!(
@@ -540,7 +540,7 @@ mod tests {
     fn zone_a_junction_guards_for_stats_open_write_pin_and_remove() {
         let root = TempDir::new("fs_stats_zone_a");
         let victim = root.create_dir("victim/inner");
-        root.write_file("victim/inner/keep.docx", &[0u8; 10]);
+        root.write_file("victim/inner/keep.docx", [0u8; 10]);
         let dir = root.create_dir("logs");
         root.write_file("logs/old.log", b"bye");
         root.write_file("outside.txt", b"keep");

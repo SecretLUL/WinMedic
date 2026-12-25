@@ -227,9 +227,11 @@ pub fn audio_apo_crashes(events: &[EventRecord], windows_dir: &str) -> Vec<Audio
                 module_path: path.into(),
                 crashes: 1,
                 versions: vec![ver],
-                exceptions: (!exc.is_empty())
-                    .then(|| vec![exc.into()])
-                    .unwrap_or_default(),
+                exceptions: if !exc.is_empty() {
+                    vec![exc.into()]
+                } else {
+                    Vec::new()
+                },
             }),
         }
     }

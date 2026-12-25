@@ -28,6 +28,7 @@ pub fn is_valid_winlogon_userinit(v: &str) -> bool {
     shared_valid_userinit(v, WinlogonTarget::Offline)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_issue(
     id: &'static str,
     val_name: &'static str,

@@ -16,10 +16,6 @@ impl AdapterIpv4 {
     pub fn dhcp_failed(&self) -> bool {
         self.dhcp && !self.addresses.is_empty() && self.addresses.iter().all(|a| is_apipa(a))
     }
-    #[cfg(test)]
-    pub(super) fn has_usable_address(&self) -> bool {
-        self.addresses.iter().any(|a| !is_apipa(a))
-    }
 }
 
 fn is_apipa(address: &str) -> bool {

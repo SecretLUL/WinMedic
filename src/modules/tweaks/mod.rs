@@ -63,24 +63,17 @@ use crate::modules::windows_rules::policies::{
 #[cfg(test)]
 use bcd::{BCD_NOT_CHECKED, BCD_WMI_SCRIPT};
 #[cfg(test)]
-use defender::{DEFENDER_EXCLUSIONS_NOT_CHECKED, DEFENDER_EXCLUSIONS_SCRIPT};
+use defender::DEFENDER_EXCLUSIONS_SCRIPT;
 #[cfg(test)]
-use devices::{
-    CONTROL_KEY, ENUM_KEY, SERVICE_CHAINS_NOT_CHECKED, SERVICE_GROUPING_NOT_CHECKED,
-    SPLIT_THRESHOLD,
-};
+use devices::{ENUM_KEY, SERVICE_CHAINS_NOT_CHECKED};
 #[cfg(test)]
-use hosts::HOSTS_NOT_CHECKED;
-#[cfg(test)]
-use policies::{DEFENDER_POLICY_NOT_CHECKED, MEMBERSHIP_NOT_KNOWN};
+use policies::MEMBERSHIP_NOT_KNOWN;
 #[cfg(test)]
 use profiles::PROFILES_NOT_CHECKED;
 #[cfg(test)]
-use services::{
-    CONDITIONAL_SERVICES_NOT_CHECKED, CORE_SERVICES_NOT_CHECKED, WIRELESS_HARDWARE_SCRIPT,
-};
+use services::{CONDITIONAL_SERVICES_NOT_CHECKED, WIRELESS_HARDWARE_SCRIPT};
 #[cfg(test)]
-use shell_tools::{SHELL_TOOLS_NOT_CHECKED, WINLOGON_KEY};
+use shell_tools::WINLOGON_KEY;
 
 use crate::engine::issue::{Issue, RiskScore, Severity};
 use crate::modules::windows_rules::{RuleTarget, evaluate_reg_rule, fix_reg_rule};

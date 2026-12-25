@@ -281,6 +281,7 @@ async fn run_headless_cmd_with(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_scan_json(
     issues: &[Issue],
     health_score: u8,
@@ -468,7 +469,7 @@ async fn run_scan_command(
                 issues,
                 not_checked,
             } => {
-                println!("[OK] '{module_id}' ({} issues)", issues.len());
+                println!("[OK] Module '{module_id}' ({} issues)", issues.len());
                 for n in not_checked {
                     println!("[!] {}", sc(&n));
                 }

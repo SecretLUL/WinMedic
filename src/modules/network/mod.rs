@@ -166,6 +166,7 @@ impl NetworkModule {
         send_progress(tx, "network", p, msg, (!det.is_empty()).then_some(det)).await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn issue(
         id: impl Into<String>,
         title: impl Into<String>,
@@ -735,6 +736,7 @@ impl NetworkModule {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fix_reg_val(
         &self,
         key: &str,

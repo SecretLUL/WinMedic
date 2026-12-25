@@ -98,12 +98,6 @@ fn i_px(s: &str) -> String {
         &format!("    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    {s}\r\n"),
     )
 }
-fn i_pac(u: &str) -> String {
-    r_inet().replace(
-        "    ProxyEnable    REG_DWORD    0x0\r\n",
-        &format!("    ProxyEnable    REG_DWORD    0x0\r\n    AutoConfigURL    REG_SZ    {u}\r\n"),
-    )
-}
 fn tcp_dns(s: &str) -> String {
     let r = r_tcp();
     let (h, t) = r.split_at(

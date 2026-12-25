@@ -220,9 +220,9 @@ async fn cbs_straddling_tail_winre_wmi_vss_and_sfc() {
     let filler = cbs_line("Exec: verifying component payload");
     let reps = (STORE_REPORT_TAIL_BYTES as usize / filler.len()) + 2;
     let strad = [
-        raw[..at].as_bytes(),
+        &raw.as_bytes()[..at],
         filler.repeat(reps).as_bytes(),
-        raw[at..].as_bytes(),
+        &raw.as_bytes()[at..],
     ]
     .concat();
     let dir = TempDir::new("si_strad");
@@ -244,7 +244,7 @@ async fn cbs_straddling_tail_winre_wmi_vss_and_sfc() {
 
     let rpath = dir.write_file(
         "ReAgent.xml",
-        &REAGENT_ENABLED.replace("state=\"1\"", "state=\"0\""),
+        REAGENT_ENABLED.replace("state=\"1\"", "state=\"0\""),
     );
     let wm = MockCommandRunner::new();
     wm.add_response("dism.exe", dism_says(HEALTHY));

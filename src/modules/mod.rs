@@ -666,7 +666,7 @@ mod tests {
                 "Gone",
                 r"C:\WinMedic-no-such-dir\gone.exe",
             );
-            let modules = all_modules(
+            all_modules(
                 &ModuleConfig::default(),
                 runner,
                 Arc::new(store),
@@ -674,8 +674,7 @@ mod tests {
                 crate::safety::audit::AuditLogger::inert(),
                 false,
                 other_account,
-            );
-            modules
+            )
         };
         for other_account in [false, true] {
             let modules = build(other_account);

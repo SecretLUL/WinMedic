@@ -164,7 +164,8 @@ mod tests {
         app.open_crash_report();
         app.open_confirm(ConfirmRequest::Remove);
 
-        let steps: [(ActiveModalKind, i32, fn(&mut App)); 6] = [
+        type ModalStep = (ActiveModalKind, i32, fn(&mut App));
+        let steps: [ModalStep; 6] = [
             (
                 ActiveModalKind::Confirm,
                 MODAL_CONFIRM,

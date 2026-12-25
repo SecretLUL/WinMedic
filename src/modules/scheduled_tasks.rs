@@ -231,9 +231,11 @@ fn build_issue(id: String, t: &ScheduledTask, kind: Kind<'_>) -> Issue {
                 .with_pace(RepairPace::Quick)
         }
         Kind::Failing(code) => {
-            let miss = (mr > 0)
-                .then(|| format!(" and has missed {mr} scheduled run(s)"))
-                .unwrap_or_default();
+            let miss = if mr > 0 {
+                format!(" and has missed {mr} scheduled run(s)")
+            } else {
+                String::new()
+            };
             i.severity = if mr > 0 {
                 Severity::Warning
             } else {
