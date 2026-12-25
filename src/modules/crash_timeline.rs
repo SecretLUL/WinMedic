@@ -1,25 +1,12 @@
-//! What changed on the PC in the week before its crashes began.
-//!
-//! Crashes that start out of nowhere mostly start after something changed: an
-//! update, a new driver, a new program. Windows logs all three, so the week
-//! before the first crash can be laid out next to it. No log says which change
-//! is to blame; the list is where to start. A restore point from before the
-//! first crash takes back all of them at once, and what no log names.
-//!
-//! What decides is read from fields that are the same in every display
-//! language: event ids, GUIDs, paths, a status number. Update titles and
-//! program names are shown as Windows wrote them.
+//! Changes on the PC in the week before a crash series began.
 
 use crate::engine::issue::{Issue, RiskScore, Severity};
 use crate::safety::restore_point::RestorePoint;
 use crate::utils::event_xml::EventRecord;
 use chrono::{DateTime, Local, TimeDelta, Utc};
 
-/// How far back the first crash of a series is looked for.
 pub const SERIES_DAYS: i64 = 30;
-/// How long before the first crash a change is listed.
 pub const WEEK_DAYS: i64 = 7;
-/// Listed at most: the ones closest to the crash.
 const MAX_CHANGES: usize = 10;
 
 pub use crate::utils::event_xml::{
@@ -43,7 +30,6 @@ impl ChangeKind {
         }
     }
 
-    /// How to undo a change of this kind.
     pub fn undo(self) -> &'static str {
         match self {
             ChangeKind::Update => {
@@ -65,7 +51,6 @@ pub struct Change {
 }
 
 impl Change {
-    /// `25 Jul 23:59  New driver: BEDaisy (C:\...\BEDaisy.sys)`, local time.
     pub fn line(&self) -> String {
         format!(
             "{}  {}: {}",
@@ -76,15 +61,10 @@ impl Change {
     }
 }
 
-/// Crash events closer together than this are one crash: a bugcheck logs its
-/// event 1001 and a Kernel-Power 41 at the same start.
+/// Events closer than this belong to one crash (e.g. bugcheck 1001 + Kernel-Power 41).
 pub const SAME_CRASH_MINUTES: i64 = 15;
-/// A series takes at least this many crashes. One unexpected shutdown, a
-/// power cut say, starts none.
 pub const MIN_SERIES: usize = 2;
 
-/// The first crash of a series among the times crash events were logged, or
-/// `None` when they make fewer than [`MIN_SERIES`] crashes.
 pub fn first_of_series(mut logged: Vec<DateTime<Utc>>) -> Option<DateTime<Utc>> {
     logged.sort_unstable();
     let crashes = logged
@@ -99,36 +79,29 @@ pub fn week_before(first_crash: DateTime<Utc>) -> DateTime<Utc> {
     first_crash - TimeDelta::days(WEEK_DAYS)
 }
 
-/// Updates Windows Update installed (event 19), without the Store's apps and
-/// Defender's signatures.
+/// Windows Update installs (event 19), excluding Store apps and Defender signatures.
 pub fn updates(events: &[EventRecord]) -> Vec<Change> {
     events
         .iter()
         .filter(|e| e.provider == WU_PROVIDER && e.event_id == 19)
         .filter(|e| {
             e.data("serviceGuid")
-                .is_none_or(|service| !service.eq_ignore_ascii_case(STORE_SERVICE))
+                .is_none_or(|s| !s.eq_ignore_ascii_case(STORE_SERVICE))
         })
         .filter_map(|e| {
             let title = e.data("updateTitle")?;
-            if title.contains(DEFENDER_SIGNATURES) {
-                return None;
-            }
-            Some(Change {
-                when: logged_at(e)?,
-                kind: ChangeKind::Update,
-                what: title.to_string(),
-            })
+            (!title.contains(DEFENDER_SIGNATURES)).then(|| {
+                Some(Change {
+                    when: logged_at(e)?,
+                    kind: ChangeKind::Update,
+                    what: title.to_string(),
+                })
+            })?
         })
         .collect()
 }
 
-/// Kernel drivers (a service whose image is a `.sys` file, event 7045), each
-/// at its first install.
-///
-/// Tools that load a driver while they run register it again on every start,
-/// so only the first event of a service is a change. `events` has to reach
-/// back further than the week for that to be known.
+/// Kernel `.sys` driver installs (event 7045), keeping each service's earliest event.
 pub fn new_drivers(events: &[EventRecord]) -> Vec<Change> {
     let mut drivers: Vec<(String, Change)> = Vec::new();
     for event in events
@@ -142,17 +115,14 @@ pub fn new_drivers(events: &[EventRecord]) -> Vec<Change> {
         ) else {
             continue;
         };
-        if !image
-            .trim_matches('"')
-            .to_ascii_lowercase()
-            .ends_with(".sys")
-        {
+        let image = image.trim_matches('"');
+        if !image.to_ascii_lowercase().ends_with(".sys") {
             continue;
         }
         let change = Change {
             when,
             kind: ChangeKind::Driver,
-            what: format!("{name} ({})", image.trim_matches('"')),
+            what: format!("{name} ({image})"),
         };
         match drivers
             .iter_mut()
@@ -163,34 +133,29 @@ pub fn new_drivers(events: &[EventRecord]) -> Vec<Change> {
             None => drivers.push((name.to_string(), change)),
         }
     }
-    drivers.into_iter().map(|(_, change)| change).collect()
+    drivers.into_iter().map(|(_, c)| c).collect()
 }
 
-/// Programs Windows Installer installed (event 1033 with status 0 or 3010
-/// `ERROR_SUCCESS_REBOOT_REQUIRED`), each name and version at its first
-/// install. Its fields have no names: product, version, language, status,
-/// manufacturer.
+/// MSI installs (event 1033, status 0 or 3010), keeping each name+version's earliest event.
 pub fn new_programs(events: &[EventRecord]) -> Vec<Change> {
     let mut programs: Vec<Change> = Vec::new();
     for event in events
         .iter()
         .filter(|e| e.provider == MSI_PROVIDER && e.event_id == 1033)
     {
-        let field = |at: usize| event.data.get(at).map(|(_, value)| value.as_str());
+        let field = |at: usize| event.data.get(at).map(|(_, v)| v.as_str());
         let (Some(name), Some(version), Some("0" | "3010"), Some(when)) =
             (field(0), field(1), field(3), logged_at(event))
         else {
             continue;
         };
-        // "Microsoft Visual C++ 2010  x64 Redistributable - 10.0.40219"
-        // carries its version already, and a double space.
         let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
         let what = if name.contains(version) {
             name
         } else {
             format!("{name} {version}")
         };
-        match programs.iter_mut().find(|known| known.what == what) {
+        match programs.iter_mut().find(|k| k.what == what) {
             Some(first) if first.when <= when => {}
             Some(first) => first.when = when,
             None => programs.push(Change {
@@ -203,11 +168,7 @@ pub fn new_programs(events: &[EventRecord]) -> Vec<Change> {
     programs
 }
 
-/// The restore point the timeline names: the newest one made before the
-/// first crash. System Restore to it takes back every change since, the
-/// listed ones and those no log names. With no change listed, only a point
-/// from the week before the first crash is named: an older one would take
-/// back weeks of changes nothing points at.
+/// Newest restore point before `first_crash` (restricted to the prior week if no changes).
 pub fn point_before(
     first_crash: DateTime<Utc>,
     points: Vec<RestorePoint>,
@@ -218,14 +179,11 @@ pub fn point_before(
         .into_iter()
         .filter(|p| {
             p.created
-                .is_some_and(|t| t < first_crash && from.is_none_or(|from| t >= from))
+                .is_some_and(|t| t < first_crash && from.is_none_or(|f| t >= f))
         })
         .max_by_key(|p| (p.created, p.sequence))
 }
 
-/// The finding that lays the week out, and names the restore point from
-/// before it. Advice: which change to undo, and whether to go back to the
-/// point, is the user's call.
 pub fn finding(
     module_id: &str,
     first_crash: DateTime<Utc>,
@@ -288,8 +246,7 @@ pub fn finding(
     .with_advice_only()
 }
 
-/// The changes in the week before `first_crash`, oldest first; the ten
-/// closest to it when there are more.
+/// Changes in the week before `first_crash`, oldest first (capped to `MAX_CHANGES`).
 pub fn before(first_crash: DateTime<Utc>, mut changes: Vec<Change>) -> Vec<Change> {
     let from = week_before(first_crash);
     changes.retain(|c| c.when >= from && c.when <= first_crash);
