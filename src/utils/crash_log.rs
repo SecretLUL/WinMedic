@@ -1,44 +1,23 @@
-//! The crash log WinMedic leaves behind when it panics (#224).
-//!
-//! The window gives its console back as it starts and sets the standard
-//! handles to null (`utils::console`), so what Rust prints on the way out of a
-//! panic reaches nobody. The hook here first writes down what happened, next
-//! to the audit log: the version and the Windows build, what WinMedic was
-//! doing, the message and where it was raised, and the stack.
-//!
-//! Only `main` installs the hook. A test that did would write into the real
-//! log folder whenever another test provokes a panic, so what the hook writes
-//! is put together by [`Report`], which the tests build from plain values.
+//! Crash log writer for panics (GUI detaches stdio so stderr is unavailable).
 
 use chrono::{DateTime, FixedOffset};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// How many crash logs are kept: writing a sixth deletes the oldest.
 pub const KEEP: usize = 5;
-
-/// `crash-20261012-224107-1234-1.log`: the time, the process, and which of
-/// its panics. The names sort by time.
 const FILE_PREFIX: &str = "crash-";
 const FILE_SUFFIX: &str = ".log";
-
-/// The panics of this process so far. Two can come within a second, as a
-/// repair's and then the window's did in a test of the release build, and the
-/// second log must not take the first one's name.
-static PANICS: AtomicU32 = AtomicU32::new(0);
-
-/// Room to spare: a panicking check's stack in the release build is under
-/// twenty frames deep.
 const MAX_FRAMES: usize = 128;
+
+// Prevents filename collisions when two panics occur within the same second.
+static PANICS: AtomicU32 = AtomicU32::new(0);
 
 tokio::task_local! {
     static RUNNING: Running;
 }
 
-/// The check or repair a task runs, and the step it last reported: what a
-/// crash log names as running. The engine sets it around each check and
-/// repair.
+/// Active check/repair context recorded in crash logs.
 #[derive(Clone, Debug)]
 pub struct Running {
     what: Arc<str>,
@@ -53,7 +32,6 @@ impl Running {
         }
     }
 
-    /// Note the step a progress report names.
     pub fn set_step(&self, step: &str) {
         if let Ok(mut current) = self.step.lock() {
             current.clear();
@@ -61,13 +39,11 @@ impl Running {
         }
     }
 
-    /// Run `future` as this check or repair.
     pub async fn scope<F: Future>(self, future: F) -> F::Output {
         RUNNING.scope(self, future).await
     }
 
-    /// Only tries the lock: a panic raised while a step is noted must not
-    /// wait for itself.
+    // Use try_lock so panicking while updating `step` cannot deadlock.
     fn describe(&self) -> String {
         match self.step.try_lock() {
             Ok(step) if !step.is_empty() => format!("{}, at \"{}\"", self.what, step),
@@ -76,42 +52,27 @@ impl Running {
     }
 }
 
-/// What the task that panicked was running, when the engine named it.
 pub fn running_now() -> Option<String> {
     RUNNING.try_with(Running::describe).ok()
 }
 
-/// What a crash log says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub time: DateTime<FixedOffset>,
     pub version: String,
     pub windows: String,
-    /// How WinMedic was started (e.g. `window`, `--scan`, `--auto-fix`,
-    /// `--dry-run`, `--offline`, `helper`, or `--uninstall`).
     pub mode: String,
     pub thread: String,
     pub running: Option<String>,
     pub location: String,
     pub message: String,
-    /// Each return address as the module it lies in and the offset into it.
     pub stack: Vec<String>,
 }
 
 impl Report {
-    /// The file's text: one field to a line, then the message and the stack,
-    /// each indented below its heading, since a message can span lines.
     pub fn render(&self) -> String {
         let mut text = format!(
-            "WinMedic {} panicked\n\
-             Time: {}\n\
-             Windows: {}\n\
-             Mode: {}\n\
-             Thread: {}\n\
-             Running: {}\n\
-             Location: {}\n\
-             \n\
-             Message:\n",
+            "WinMedic {} panicked\nTime: {}\nWindows: {}\nMode: {}\nThread: {}\nRunning: {}\nLocation: {}\n\nMessage:\n",
             self.version,
             self.time.format("%Y-%m-%d %H:%M:%S %:z"),
             self.windows,
@@ -146,11 +107,7 @@ impl Report {
     }
 }
 
-/// Have every panic leave a crash log in `dir` before Rust's own hook prints
-/// it. `mode` says how WinMedic was started.
-///
-/// The Windows build is read now rather than in the hook, which should do as
-/// little as it can while the process is in trouble.
+/// Install the panic hook. Only `main` should call this.
 pub fn install(dir: PathBuf, mode: &'static str) {
     let windows = windows_build();
     let rust_hook = std::panic::take_hook();
@@ -178,12 +135,7 @@ pub fn install(dir: PathBuf, mode: &'static str) {
     }));
 }
 
-/// Write `report` into `dir` and keep the newest [`KEEP`] crash logs there.
-/// `id` tells apart the logs of one second.
-///
-/// Pins `dir` open without `FILE_SHARE_DELETE` across creation, writing, and
-/// pruning so an unprivileged process cannot swap `dir` or an ancestor for a
-/// junction mid-operation, and deletes pruned files by verified open handle.
+/// Write `report` into pinned `dir` and retain only the newest [`KEEP`] crash logs.
 pub fn write(dir: &Path, report: &Report, id: &str) -> std::io::Result<PathBuf> {
     let (_pinned_dir, canonical_dir) = crate::utils::fs_stats::open_pinned_dir(dir, true)?;
     let file_name = report.file_name(id);
@@ -205,7 +157,6 @@ pub fn write(dir: &Path, report: &Report, id: &str) -> std::io::Result<PathBuf> 
     Ok(dir.join(file_name))
 }
 
-/// The crash logs in `dir`, oldest first.
 pub fn crash_logs(dir: &Path) -> Vec<PathBuf> {
     let Ok((_pinned_dir, canonical_dir)) = crate::utils::fs_stats::open_pinned_dir(dir, false)
     else {
@@ -234,8 +185,6 @@ fn crash_logs_in_dir(dir: &Path) -> Vec<PathBuf> {
     logs
 }
 
-/// The Windows build as the bug report form asks for it, such as "Windows 11
-/// Pro 25H2, build 26200.9550".
 pub fn windows_build() -> String {
     use winreg::RegKey;
     use winreg::enums::HKEY_LOCAL_MACHINE;
@@ -246,7 +195,6 @@ pub fn windows_build() -> String {
         return "unknown".to_string();
     };
     let text = |name: &str| key.get_value::<String, _>(name).unwrap_or_default();
-    // DisplayVersion came with 20H2; ReleaseId names the versions before it.
     let release = Some(text("DisplayVersion"))
         .filter(|release| !release.is_empty())
         .unwrap_or_else(|| text("ReleaseId"));
@@ -258,9 +206,7 @@ pub fn windows_build() -> String {
     )
 }
 
-/// ProductName still says "Windows 10" on Windows 11 ("Windows 10 Pro" on the
-/// development PC, 25H2): only the build tells them apart, and Windows 11
-/// starts at 22000.
+// ProductName still reports "Windows 10" on Windows 11; build >= 22000 distinguishes them.
 fn describe_windows(product: &str, release: &str, build: &str, revision: Option<u32>) -> String {
     let mut text = match build.parse::<u32>() {
         Ok(number) if number >= 22000 => product.replacen("Windows 10", "Windows 11", 1),
@@ -280,20 +226,12 @@ fn describe_windows(product: &str, release: &str, build: &str, revision: Option<
     text
 }
 
-/// The return addresses on the stack, each as the module it lies in and the
-/// offset into it.
-///
-/// The release ships without its PDB, so no symbol name is to be had on the
-/// user's PC, while an offset into winmedic.exe is the same on every PC; the
-/// release workflow keeps the PDB that resolves it. File names only: the path
-/// to winmedic.exe can name the user.
+/// Capture return addresses as `module+offset` (file names only, no user paths).
 #[cfg(windows)]
 fn stack() -> Vec<String> {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
     let mut addresses = [std::ptr::null_mut(); MAX_FRAMES];
-    // SAFETY: the buffer holds MAX_FRAMES pointers, as many as are asked for,
-    // and no hash is wanted.
     let captured = unsafe {
         RtlCaptureStackBackTrace(
             0,
@@ -321,9 +259,7 @@ fn frame(address: *mut std::ffi::c_void) -> String {
     };
 
     let mut module = std::ptr::null_mut();
-    // SAFETY: with FROM_ADDRESS the second argument is read as an address
-    // inside a module, not as a name, and UNCHANGED_REFCOUNT takes no
-    // reference that would have to be released.
+    // UNCHANGED_REFCOUNT avoids taking a module reference that must be released.
     let found = unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -335,8 +271,6 @@ fn frame(address: *mut std::ffi::c_void) -> String {
         return format!("{address:p}");
     }
     let mut path = [0u16; 1024];
-    // SAFETY: the pointer and the length describe the same array; the call
-    // writes at most that many characters and returns how many it wrote.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
     let name = path.rsplit('\\').next().unwrap_or_default();

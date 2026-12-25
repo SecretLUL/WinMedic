@@ -1,22 +1,4 @@
-//! Structured verbose tracing for scans and repairs.
-//!
-//! A repair that fails is only actionable if the log says *what ran*, *what came
-//! back* and *what that means*. The plain progress lines deliberately stay short
-//! and human-readable, so everything diagnostic goes through [`DebugTrace`],
-//! which writes into the same console buffer but with a marker the UI can pick
-//! out and colour separately.
-//!
-//! Every line looks like this:
-//!
-//! ```text
-//! [DBG 09:30:48.123] EXEC chkdsk.exe C: /scan
-//! [DBG 09:30:48.140] WARN spawn refused by the OS: os error 5
-//! [DBG 09:30:48.140] HINT ACCESS_DENIED - the image never started
-//! ```
-//!
-//! Tracing is off unless the user turns on "Enable verbose / debug logs" in the
-//! settings tab, and a disabled [`DebugTrace`] does no formatting work at all —
-//! the `enabled` check happens before any `format!`.
+//! Structured verbose tracing for scans and repairs (no-op when disabled).
 
 use crate::modules::{FixProgress, ModuleProgress};
 use crate::utils::cmd::{CmdOutput, CommandRunner, describe_os_error};
@@ -25,36 +7,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 
-/// Opening marker of every verbose line, used by the UI to recognise them.
 pub const DEBUG_MARKER: &str = "[DBG ";
-
-/// Number of leading output lines echoed into the trace per command.
 const MAX_ECHOED_STDOUT_LINES: usize = 8;
-/// Number of error-stream lines echoed into the trace per command.
 const MAX_ECHOED_STDERR_LINES: usize = 12;
 
-/// The kind of a verbose line. Rendered as a fixed-width tag so the log stays
-/// in columns, and mapped to its own colour by the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DebugTag {
-    /// A step inside a repair or check.
     Step,
-    /// A command about to be executed.
     Exec,
-    /// The result of a command.
     Exit,
-    /// A value read from the system (path, size, registry value, ...).
     Data,
-    /// Something went wrong, or looks wrong.
     Warn,
-    /// An interpretation of the failure: what it usually means.
     Hint,
-    /// A duration measurement.
     Time,
 }
 
 impl DebugTag {
-    /// Fixed-width label written into the log line.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Step => "STEP",
@@ -67,7 +35,6 @@ impl DebugTag {
         }
     }
 
-    /// Parse a tag back out of a rendered line.
     pub fn from_label(label: &str) -> Option<Self> {
         Some(match label {
             "STEP" => Self::Step,
@@ -82,20 +49,13 @@ impl DebugTag {
     }
 }
 
-/// A rendered verbose line, split into its parts for styling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDebugLine<'a> {
-    /// `[DBG 09:30:48.123]`, including the brackets.
     pub stamp: &'a str,
     pub tag: DebugTag,
     pub message: &'a str,
 }
 
-/// Split a console line into its verbose parts, or `None` for a normal line.
-///
-/// The UI uses this to colour traces differently from repair output, so it has
-/// to reject anything that merely *looks* like a trace — a command that printed
-/// `[DBG ...]` itself, for instance, must keep flowing through the normal path.
 pub fn parse_debug_line(line: &str) -> Option<ParsedDebugLine<'_>> {
     let rest = line.strip_prefix(DEBUG_MARKER)?;
     let close = rest.find(']')?;
@@ -111,10 +71,6 @@ pub fn parse_debug_line(line: &str) -> Option<ParsedDebugLine<'_>> {
     })
 }
 
-/// Render one verbose line, timestamp and all.
-///
-/// Public because the repair engine writes into a different channel than the
-/// modules do but has to produce lines the UI recognises just the same.
 pub fn render_debug_line(tag: DebugTag, message: &str) -> String {
     format!(
         "{}{}] {} {}",
@@ -125,12 +81,10 @@ pub fn render_debug_line(tag: DebugTag, message: &str) -> String {
     )
 }
 
-/// Render a `key = value` fact, aligned into a column.
 pub fn render_debug_kv(key: &str, value: &str) -> String {
     render_debug_line(DebugTag::Data, &format!("{:<22} {}", key, value))
 }
 
-/// Where the rendered lines are sent.
 enum DebugSink {
     Fix {
         issue_id: String,
@@ -140,21 +94,15 @@ enum DebugSink {
         module_id: String,
         tx: Sender<ModuleProgress>,
     },
-    /// Verbose mode off, or nobody listening.
     Discard,
 }
 
-/// Emitter for verbose diagnostic lines.
-///
-/// Cheap to create and to pass around; when tracing is off every method returns
-/// immediately without allocating.
 pub struct DebugTrace {
     sink: DebugSink,
     enabled: bool,
 }
 
 impl DebugTrace {
-    /// Trace attached to a running repair.
     pub fn fix(issue_id: &str, tx: Option<Sender<FixProgress>>, enabled: bool) -> Self {
         match tx {
             Some(tx) if enabled => Self {
@@ -168,7 +116,6 @@ impl DebugTrace {
         }
     }
 
-    /// Trace attached to a running module scan.
     pub fn scan(module_id: &str, tx: Option<Sender<ModuleProgress>>, enabled: bool) -> Self {
         match tx {
             Some(tx) if enabled => Self {
@@ -182,7 +129,6 @@ impl DebugTrace {
         }
     }
 
-    /// A trace that swallows everything.
     pub fn disabled() -> Self {
         Self {
             sink: DebugSink::Discard,
@@ -238,7 +184,6 @@ impl DebugTrace {
         self.emit(DebugTag::Time, message).await;
     }
 
-    /// A `key = value` fact about the system, aligned into a column.
     pub async fn kv(&self, key: &str, value: impl AsRef<str>) {
         if !self.enabled {
             return;
@@ -247,7 +192,6 @@ impl DebugTrace {
             .await;
     }
 
-    /// Report a filesystem path with everything the log needs to judge it.
     pub async fn path(&self, label: &str, path: &std::path::Path) {
         if !self.enabled {
             return;
@@ -261,7 +205,6 @@ impl DebugTrace {
             .await;
     }
 
-    /// A named divider that groups the lines that follow it.
     pub async fn section(&self, title: &str) {
         if !self.enabled {
             return;
@@ -270,10 +213,6 @@ impl DebugTrace {
             .await;
     }
 
-    /// Run a command and trace the call, the result and any failure reason.
-    ///
-    /// The returned value is exactly what the runner produced; tracing never
-    /// changes the outcome of a repair.
     pub async fn run(
         &self,
         runner: &Arc<dyn CommandRunner>,
@@ -288,8 +227,6 @@ impl DebugTrace {
         result
     }
 
-    /// [`Self::run`] for a command whose output goes to `lines` as it
-    /// arrives, progress bar included.
     pub async fn run_streaming(
         &self,
         runner: &Arc<dyn CommandRunner>,
@@ -317,7 +254,6 @@ impl DebugTrace {
         self.kv("timeout", format!("{:?}", timeout)).await;
     }
 
-    /// Run a PowerShell script and trace the script itself alongside the result.
     pub async fn run_powershell(
         &self,
         runner: &Arc<dyn CommandRunner>,
@@ -335,14 +271,12 @@ impl DebugTrace {
             }
             self.kv("timeout", format!("{:?}", timeout)).await;
         }
-
         let started = Instant::now();
         let result = runner.run_powershell(script, timeout).await;
         self.trace_outcome("powershell", started, &result).await;
         result
     }
 
-    /// Report how a command ended: exit code, duration and its output streams.
     async fn trace_outcome(
         &self,
         program: &str,
@@ -353,7 +287,6 @@ impl DebugTrace {
             return;
         }
         let elapsed = started.elapsed();
-
         match result {
             Ok(out) => {
                 self.emit(
@@ -370,12 +303,10 @@ impl DebugTrace {
                     ),
                 )
                 .await;
-
                 self.echo_stream(DebugTag::Data, "out", &out.stdout, MAX_ECHOED_STDOUT_LINES)
                     .await;
                 self.echo_stream(DebugTag::Warn, "err", &out.stderr, MAX_ECHOED_STDERR_LINES)
                     .await;
-
                 if !out.success && out.stdout.trim().is_empty() && out.stderr.trim().is_empty() {
                     self.hint(format!(
                         "'{}' failed without writing a single byte of output - the reason was suppressed, not absent (PowerShell does this with -ErrorAction SilentlyContinue).",
@@ -391,9 +322,6 @@ impl DebugTrace {
                 if let Some(code) = extract_os_error_code(err)
                     && let Some(desc) = describe_os_error(code)
                 {
-                    // The command layer already appends the meaning to the
-                    // message it hands back, so repeating it here would print
-                    // the same sentence twice in a row.
                     if !err.contains(desc.name) {
                         self.hint(format!("{} - {}", desc.name, desc.meaning)).await;
                     }
@@ -405,7 +333,6 @@ impl DebugTrace {
         }
     }
 
-    /// Echo the first `limit` non-empty lines of an output stream.
     async fn echo_stream(&self, tag: DebugTag, label: &str, stream: &str, limit: usize) {
         let lines: Vec<&str> = stream
             .lines()
@@ -429,10 +356,6 @@ impl DebugTrace {
     }
 }
 
-/// Pull the numeric code out of an `std::io::Error` rendered into a message.
-///
-/// The command layer hands failures back as strings, so the code has to be
-/// recovered from the `(os error N)` suffix Rust appends.
 pub fn extract_os_error_code(message: &str) -> Option<i32> {
     let start = message.rfind("(os error ")? + "(os error ".len();
     let rest = &message[start..];

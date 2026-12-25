@@ -8,24 +8,18 @@ use std::time::Duration;
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 
-/// Marker prefix printed by the checkpoint script to avoid matching localized text.
 const RESULT_MARKER: &str = "WINMEDIC_RP:";
 
-/// Outcome of a restore point request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestorePointOutcome {
     Created,
-    /// Windows declined to create a new point despite lifting the 24h throttle.
     Throttled,
-    /// Checkpoint did not fail, but reading back the list failed (usually missing privileges).
     Unverified,
     Failed(String),
-    /// Inert service was used; Windows was never asked.
     NotRequested,
 }
 
 impl RestorePointOutcome {
-    /// Only a confirmed new restore point counts as protection.
     pub fn is_protected(&self) -> bool {
         matches!(self, Self::Created)
     }
@@ -44,9 +38,7 @@ impl RestorePointOutcome {
                  points was unreadable (missing Administrator privileges?). Whether \
                  a point exists is unknown."
                 .to_string(),
-            Self::Failed(err) => {
-                format!("Restore point failed: {}", err)
-            }
+            Self::Failed(err) => format!("Restore point failed: {}", err),
         }
     }
 }
@@ -69,7 +61,6 @@ impl RestorePointResult {
         }
     }
 
-    /// Message plus rounded elapsed seconds; omitted for [`RestorePointOutcome::NotRequested`].
     pub fn audit_details(&self, took: Duration) -> String {
         if self.outcome == RestorePointOutcome::NotRequested {
             return self.message.clone();
@@ -78,13 +69,11 @@ impl RestorePointResult {
     }
 }
 
-/// Map the script's marker line onto an outcome.
 pub fn parse_checkpoint_output(output: &str) -> RestorePointOutcome {
     let marker = output
         .lines()
         .rev()
         .find_map(|line| line.trim().strip_prefix(RESULT_MARKER));
-
     match marker {
         Some("CREATED") => RestorePointOutcome::Created,
         Some("THROTTLED") => RestorePointOutcome::Throttled,
@@ -98,35 +87,27 @@ pub fn parse_checkpoint_output(output: &str) -> RestorePointOutcome {
         }
         Some(rest) => {
             let detail = rest.strip_prefix("ERROR:").unwrap_or(rest).trim();
-            let detail = if detail.is_empty() {
+            RestorePointOutcome::Failed(if detail.is_empty() {
                 "unknown error".to_string()
             } else {
                 detail.to_string()
-            };
-            RestorePointOutcome::Failed(detail)
+            })
         }
-        // No marker at all means the script did not run to completion.
         None => {
             let tail = output.trim();
-            let detail = if tail.is_empty() {
+            RestorePointOutcome::Failed(if tail.is_empty() {
                 "PowerShell produced no output".to_string()
             } else {
                 tail.lines().next_back().unwrap_or(tail).trim().to_string()
-            };
-            RestorePointOutcome::Failed(detail)
+            })
         }
     }
 }
 
-/// What the newest restore point's sequence number was, before or after the
-/// checkpoint, as the script prints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NewestPoint {
-    /// The list was read and holds this one.
     Number(u32),
-    /// The list was read and is empty.
     None,
-    /// The list could not be read.
     Unreadable,
 }
 
@@ -140,7 +121,6 @@ impl NewestPoint {
     }
 }
 
-/// Compare pre- and post-checkpoint sequence readings; unreadable reads never confirm creation.
 fn checkpoint_outcome(before: NewestPoint, after: NewestPoint) -> RestorePointOutcome {
     use NewestPoint::{None, Number, Unreadable};
     match (before, after) {
@@ -169,13 +149,8 @@ fn checkpoint_script(description: &str) -> String {
 
         try {{
             $before = Get-MaxSeq
-            # Turns System Protection on for the system drive if it is off.
             Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
-            # Windows reports its 24h rate limit as a *warning*, not an error,
-            # so -WarningAction SilentlyContinue lets throttling fall through
-            # to the sequence-number comparison, while -ErrorAction Stop turns
-            # real VSS / SRService / GPO / shadow-storage errors into catchable
-            # exceptions instead of misreporting them as Throttled.
+            # 24h rate limit is reported as a warning; -ErrorAction Stop turns real failures into exceptions.
             Checkpoint-Computer -Description {} -RestorePointType 'MODIFY_SETTINGS' -WarningAction SilentlyContinue -ErrorAction Stop
             $after = Get-MaxSeq
             "{}SEQ:" + $before + ":" + $after
@@ -189,30 +164,19 @@ fn checkpoint_script(description: &str) -> String {
     )
 }
 
-/// The key Windows reads its restore point limit from.
 const SYSTEM_RESTORE_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore";
-
-/// Minutes that have to pass between two restore points; absent means 1440.
 const CREATION_FREQUENCY: &str = "SystemRestorePointCreationFrequency";
-
-/// Under [`MACHINE_KEY`]: what [`CREATION_FREQUENCY`] was before WinMedic set
-/// it to 0, a number or [`NOT_SET`], for as long as it is 0.
 const FREQUENCY_BEFORE: &str = "RestorePointFrequencyBefore";
-
-/// [`FREQUENCY_BEFORE`] for a value that was not there.
 const NOT_SET: &str = "not set";
+const LIMIT_LOCK_FILE_NAME: &str = ".restore_point_limit.lock";
 
 /// Persists the prior 24h throttle value so drop or next startup restores it even after a crash.
 struct DailyLimit {
-    /// [`SYSTEM_RESTORE_KEY`].
     limit: RegKey,
-    /// [`MACHINE_KEY`].
     note: RegKey,
 }
 
 impl DailyLimit {
-    /// The limit of this Windows. `None` when a key cannot be opened; the
-    /// note's key is made only when `create_note` says so.
     fn of_this_windows(create_note: bool) -> Option<Self> {
         let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
         let note = if create_note {
@@ -228,11 +192,7 @@ impl DailyLimit {
         Some(Self { limit, note })
     }
 
-    /// Note the limit and set it to 0. A note that is there already is from a
-    /// run that never put the limit back: it holds the real old value, and
-    /// the 0 in the registry is that run's.
-    #[cfg(test)]
-    fn lift(self) -> std::io::Result<LiftedLimit> {
+    fn record_and_zero(&self) -> std::io::Result<()> {
         if self.note.get_value::<String, _>(FREQUENCY_BEFORE).is_err() {
             let before = match self.limit.get_value::<u32, _>(CREATION_FREQUENCY) {
                 Ok(minutes) => minutes.to_string(),
@@ -241,6 +201,12 @@ impl DailyLimit {
             };
             self.note.set_value(FREQUENCY_BEFORE, &before)?;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn lift(self) -> std::io::Result<LiftedLimit> {
+        self.record_and_zero()?;
         let lifted = LiftedLimit {
             limit: self,
             _lock: None,
@@ -249,8 +215,16 @@ impl DailyLimit {
         Ok(lifted)
     }
 
-    /// Put the limit back as the note says, and drop the note. Nothing
-    /// happens without a note.
+    fn lift_with_lock(self, lock: LimitLock) -> std::io::Result<LiftedLimit> {
+        self.record_and_zero()?;
+        let lifted = LiftedLimit {
+            limit: self,
+            _lock: Some(lock),
+        };
+        lifted.limit.limit.set_value(CREATION_FREQUENCY, &0u32)?;
+        Ok(lifted)
+    }
+
     fn put_back(&self) -> std::io::Result<()> {
         let Ok(before) = self.note.get_value::<String, _>(FREQUENCY_BEFORE) else {
             return Ok(());
@@ -264,27 +238,19 @@ impl DailyLimit {
         }
         self.note.delete_value(FREQUENCY_BEFORE)
     }
+
+    fn has_note(&self) -> bool {
+        self.note.get_value::<String, _>(FREQUENCY_BEFORE).is_ok()
+    }
 }
 
-/// Exclusive cross-process lock file inside `%ProgramData%\WinMedic` held
-/// while a WinMedic process has lifted `SystemRestorePointCreationFrequency`.
-///
-/// Uses an exclusive file handle (`share_mode(0)` + `FILE_FLAG_DELETE_ON_CLOSE`
-/// on Windows) rather than a Win32 mutex so it has no thread affinity across
-/// Tokio `.await` points while still being released automatically by the OS
-/// kernel if the process terminates unexpectedly.
-const LIMIT_LOCK_FILE_NAME: &str = ".restore_point_limit.lock";
-
+// File lock has no thread affinity across `.await` and is released by the OS on crash.
 struct LimitLock {
     _dir: crate::utils::acl::PinnedDir,
     _file: std::fs::File,
 }
 
 impl LimitLock {
-    /// Non-blocking attempt to acquire the restore-point limit lock in `dir`.
-    /// Returns `None` if another WinMedic process currently holds the lock, or
-    /// if `dir` (or any ancestor) is a link/junction or fails the admin-only
-    /// ACL check when `require_admin_acl` is true.
     fn try_acquire_in(dir: &std::path::Path, require_admin_acl: bool) -> Option<Self> {
         let pinned_dir = crate::utils::acl::pin_dir(
             dir,
@@ -293,7 +259,6 @@ impl LimitLock {
             require_admin_acl,
         )
         .ok()?;
-
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true);
         #[cfg(windows)]
@@ -305,7 +270,6 @@ impl LimitLock {
         };
         #[cfg(not(windows))]
         let extra_flags = 0u32;
-
         let file = pinned_dir
             .open_file(
                 std::ffi::OsStr::new(LIMIT_LOCK_FILE_NAME),
@@ -314,7 +278,6 @@ impl LimitLock {
                 false,
             )
             .ok()?;
-
         Some(Self {
             _dir: pinned_dir,
             _file: file,
@@ -326,8 +289,6 @@ fn default_limit_lock_dir() -> std::path::PathBuf {
     crate::safety::reg_backup::program_data().join("WinMedic")
 }
 
-/// The limit while it is lifted; dropped, it is put back before releasing the
-/// cross-process lock.
 struct LiftedLimit {
     limit: DailyLimit,
     _lock: Option<LimitLock>,
@@ -339,34 +300,6 @@ impl Drop for LiftedLimit {
     }
 }
 
-impl DailyLimit {
-    /// Note the limit and set it to 0 while holding `lock` so concurrent
-    /// WinMedic startups (`put_back_daily_limit`) will not restore the throttle
-    /// mid-checkpoint.
-    fn lift_with_lock(self, lock: LimitLock) -> std::io::Result<LiftedLimit> {
-        if self.note.get_value::<String, _>(FREQUENCY_BEFORE).is_err() {
-            let before = match self.limit.get_value::<u32, _>(CREATION_FREQUENCY) {
-                Ok(minutes) => minutes.to_string(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => NOT_SET.to_string(),
-                Err(e) => return Err(e),
-            };
-            self.note.set_value(FREQUENCY_BEFORE, &before)?;
-        }
-        let lifted = LiftedLimit {
-            limit: self,
-            _lock: Some(lock),
-        };
-        lifted.limit.limit.set_value(CREATION_FREQUENCY, &0u32)?;
-        Ok(lifted)
-    }
-
-    fn has_note(&self) -> bool {
-        self.note.get_value::<String, _>(FREQUENCY_BEFORE).is_ok()
-    }
-}
-
-/// Restore the daily limit if a stale note is present AND no other WinMedic
-/// process currently holds the restore-point limit lock in `lock_dir`.
 fn put_back_if_unlocked(
     lock_dir: &std::path::Path,
     require_admin_acl: bool,
@@ -379,44 +312,23 @@ fn put_back_if_unlocked(
         return;
     }
     let Some(_lock) = LimitLock::try_acquire_in(lock_dir, require_admin_acl) else {
-        // Another WinMedic process is actively creating a restore point (or the
-        // lock folder is not trustworthy): do not sabotage its lifted limit.
         return;
     };
     let _ = limit.put_back();
 }
 
-/// Put Windows' once-a-day limit for restore points back if an earlier
-/// WinMedic was ended while it had it lifted. For the start of the program;
-/// see `DailyLimit`.
-///
-/// Skips restoring the limit if another WinMedic instance currently holds the
-/// cross-process restore-point lock (e.g. a GUI repair running concurrently
-/// with `winmedic --scan`).
+/// Restore the 24h restore-point limit left lifted by a crashed run, unless another instance holds the lock.
 pub fn put_back_daily_limit() {
     let lock_dir = default_limit_lock_dir();
     put_back_if_unlocked(&lock_dir, true, || DailyLimit::of_this_windows(false));
 }
 
-/// Create a Windows System Restore Point (VSS Checkpoint).
-///
-/// Verifies that a restore point was really added instead of trusting the exit
-/// status, because Windows silently declines to create one if another was made
-/// within the last 24 hours.
-///
-/// Deliberately private: the only way to reach it is through
-/// [`RestorePointService::real`], so a caller cannot create a restore point on
-/// the machine running the code without saying so out loud.
 async fn create_system_restore_point(description: &str) -> RestorePointResult {
     let script = checkpoint_script(description);
-    // Hold the cross-process lock for the entire duration of the frequency
-    // override + Checkpoint-Computer call so another WinMedic instance starting
-    // up (`put_back_daily_limit`) cannot restore the 24h throttle mid-flight.
     let lock_dir = default_limit_lock_dir();
     let _lifted = LimitLock::try_acquire_in(&lock_dir, true).and_then(|lock| {
         DailyLimit::of_this_windows(true).and_then(|l| l.lift_with_lock(lock).ok())
     });
-
     match run_powershell(&script, Duration::from_secs(180)).await {
         Ok(out) => {
             let combined = format!("{}\n{}", out.stdout, out.stderr);
@@ -429,32 +341,16 @@ async fn create_system_restore_point(description: &str) -> RestorePointResult {
     }
 }
 
-/// A boxed future, so the service below can stay a plain function pointer and
-/// therefore stay `Copy` — the engine and the app pass it around by value.
 type RestorePointFuture = Pin<Box<dyn Future<Output = RestorePointResult> + Send>>;
 
-/// Where a repair run's pre-repair restore point comes from.
-///
-/// The one thing `run_repairs` does to the machine before any module gets a
-/// turn is ask Windows for a checkpoint, and `Checkpoint-Computer` is not
-/// something a test run should ever trigger on the developer's own PC. So this
-/// follows the same shape as the `CommandRunner`, `CleanerPaths` and
-/// `DesktopHost` seams: [`Default`] is the *inert* implementation, and the
-/// real one is installed explicitly by the entry points via
-/// [`RestorePointService::real`].
+/// Seam for pre-repair restore point creation; defaults to inert.
 #[derive(Debug, Clone, Copy)]
 pub struct RestorePointService {
     checkpoint: fn(String) -> RestorePointFuture,
-    /// Whether `checkpoint` really talks to Windows.
-    ///
-    /// Carried as data so a guard test can assert that an engine is inert
-    /// *without* invoking it — invoking it is exactly what such a test must
-    /// never do.
     live: bool,
 }
 
 impl RestorePointService {
-    /// The real thing: runs `Checkpoint-Computer` on this machine.
     pub fn real() -> Self {
         fn checkpoint(description: String) -> RestorePointFuture {
             Box::pin(async move { create_system_restore_point(&description).await })
@@ -465,8 +361,6 @@ impl RestorePointService {
         }
     }
 
-    /// Reports [`RestorePointOutcome::NotRequested`] without touching Windows.
-    /// The default.
     pub fn inert() -> Self {
         fn checkpoint(description: String) -> RestorePointFuture {
             Box::pin(std::future::ready(RestorePointResult::from_outcome(
@@ -480,8 +374,6 @@ impl RestorePointService {
         }
     }
 
-    /// Reports [`RestorePointOutcome::Created`] without touching Windows:
-    /// what a run looks like after Windows created the point.
     #[cfg(test)]
     pub(crate) fn created() -> Self {
         fn checkpoint(description: String) -> RestorePointFuture {
@@ -496,8 +388,6 @@ impl RestorePointService {
         }
     }
 
-    /// Reports [`RestorePointOutcome::Throttled`] without touching Windows:
-    /// a request Windows answered without a new point.
     #[cfg(test)]
     pub(crate) fn declined() -> Self {
         fn checkpoint(description: String) -> RestorePointFuture {
@@ -512,8 +402,6 @@ impl RestorePointService {
         }
     }
 
-    /// Never completes: for testing cancellation while a slow VSS checkpoint
-    /// is in flight.
     #[cfg(test)]
     pub(crate) fn pending() -> Self {
         fn checkpoint(_description: String) -> RestorePointFuture {
@@ -525,7 +413,6 @@ impl RestorePointService {
         }
     }
 
-    /// Whether [`Self::create`] reaches the real Windows System Restore.
     pub fn is_live(&self) -> bool {
         self.live
     }
@@ -541,24 +428,15 @@ impl Default for RestorePointService {
     }
 }
 
-/// Lists the restore points one per line, `<SequenceNumber> | <Description>
-/// | <CreationTime>`. `CreationTime` is a WMI date string, and interpolated it
-/// stays one (`20261009201051.313055-000`); Rust converts it, see
-/// [`parse_wmi_datetime`]. Needs Administrator. Settings and the crash
-/// timeline both read it.
 pub const LIST_SCRIPT: &str = r#"
         Get-ComputerRestorePoint | Select-Object -Property SequenceNumber, Description, CreationTime | ForEach-Object {
             "$($_.SequenceNumber) | $($_.Description) | $($_.CreationTime)"
         }
     "#;
 
-/// How a restore point's time is shown: `09 Oct 2026, 22:10`.
 const TIME_FORMAT: &str = "%d %b %Y, %H:%M";
 
-/// A WMI date, `yyyymmddHHMMSS.mmmmmmsUUU`: the time where it was taken,
-/// then the sign and the minutes that zone is ahead of UTC (`-000` is UTC,
-/// `+120` two hours ahead). `None` for anything else, such as the asterisks
-/// WMI writes for fields it leaves out.
+/// Parse a WMI datetime (`yyyymmddHHMMSS.mmmmmmsUUU`) into UTC.
 pub fn parse_wmi_datetime(text: &str) -> Option<DateTime<Utc>> {
     let text = text.trim();
     if text.len() != 25 || !text.is_ascii() || &text[14..15] != "." {
@@ -566,10 +444,11 @@ pub fn parse_wmi_datetime(text: &str) -> Option<DateTime<Utc>> {
     }
     let number = |from: usize, to: usize| -> Option<u32> {
         let digits = &text[from..to];
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse().ok()
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten()
     };
     let local = NaiveDate::from_ymd_opt(number(0, 4)? as i32, number(4, 6)?, number(6, 8)?)?
         .and_hms_micro_opt(
@@ -590,21 +469,15 @@ pub fn parse_wmi_datetime(text: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// One line of [`LIST_SCRIPT`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePoint {
     pub sequence: u32,
     pub description: String,
-    /// `None` when `CreationTime` was no WMI date.
     pub created: Option<DateTime<Utc>>,
-    /// `CreationTime` as Windows wrote it.
     creation_time: String,
 }
 
 impl RestorePoint {
-    /// `None` for a line that is not `<number> | <description> | <time>`. A
-    /// description may itself contain ` | `, so the number is split off the
-    /// front and the time off the back.
     pub fn parse(line: &str) -> Option<Self> {
         let (sequence, rest) = line.trim().split_once(" | ")?;
         let (description, creation_time) = rest.rsplit_once(" | ")?;
@@ -616,8 +489,6 @@ impl RestorePoint {
         })
     }
 
-    /// When it was created, in `zone`; as Windows wrote it when that was no
-    /// WMI date.
     pub fn time_in<Tz: TimeZone>(&self, zone: &Tz) -> String
     where
         Tz::Offset: Display,
@@ -628,7 +499,6 @@ impl RestorePoint {
         }
     }
 
-    /// `255 | WinMedic Auto-Restore Point (before repairs) | 09 Oct 2026, 22:10`.
     pub fn line_in<Tz: TimeZone>(&self, zone: &Tz) -> String
     where
         Tz::Offset: Display,
@@ -642,15 +512,10 @@ impl RestorePoint {
     }
 }
 
-/// The restore points in [`LIST_SCRIPT`]'s output; lines that are none are
-/// left out.
 pub fn parse_restore_points(stdout: &str) -> Vec<RestorePoint> {
     stdout.lines().filter_map(RestorePoint::parse).collect()
 }
 
-/// What Settings lists for [`LIST_SCRIPT`]'s output: each point with its time
-/// in local time. A line that does not parse is shown as it came, rather than
-/// not at all.
 pub fn settings_lines(stdout: &str) -> Vec<String> {
     stdout
         .lines()
@@ -662,7 +527,6 @@ pub fn settings_lines(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// Query existing Windows restore points, as Settings lists them.
 pub async fn list_restore_points() -> Vec<String> {
     match run_powershell(LIST_SCRIPT, Duration::from_secs(30)).await {
         Ok(out) => settings_lines(&out.stdout),

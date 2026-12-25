@@ -2,50 +2,32 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// File name of the config file inside `%ProgramData%\WinMedic`.
 pub const CONFIG_FILE_NAME: &str = "config.json";
-
-/// Maximum accepted `config.json` file size (1 MiB).
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
-/// Whether a SemVer string represents a pre-release build (contains a `-` suffix).
 pub fn is_prerelease_version(version: &str) -> bool {
     version.contains('-')
 }
 
-/// Whether this WinMedic binary is a pre-release build (`vX.Y.Z-pre.N`).
 pub fn is_prerelease_build() -> bool {
     is_prerelease_version(env!("CARGO_PKG_VERSION"))
 }
 
-/// What [`AppConfig::load_from`] found on disk.
-///
-/// The distinction between [`Self::Missing`] and [`Self::Corrupt`] is the point
-/// of this type. Collapsing both into "use the defaults" is what previously let
-/// a truncated write silently re-enable settings the user had deliberately
-/// turned off, with nothing shown to say it had happened.
+/// Outcome of loading `config.json`, distinguishing missing from corrupt files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigStatus {
-    /// No config file yet — the normal first run. Defaults apply, silently.
     Missing,
-    /// Read and parsed from disk.
     Loaded,
-    /// A file was there but could not be used. Defaults apply, and the
-    /// unreadable file was preserved at `quarantined` unless moving it aside
-    /// failed too.
     Corrupt {
         error: String,
         quarantined: Option<PathBuf>,
     },
-    /// A file was there but could not be used, and this run left it where it
-    /// is ([`AppConfig::read_from`]). Defaults apply for this run only.
-    LeftInPlace { error: String },
+    LeftInPlace {
+        error: String,
+    },
 }
 
 impl ConfigStatus {
-    /// Message worth putting in front of the user, if any.
-    ///
-    /// `Missing` and `Loaded` are both unremarkable, so neither produces one.
     pub fn warning(&self) -> Option<String> {
         match self {
             Self::Missing | Self::Loaded => None,
@@ -79,20 +61,12 @@ impl ConfigStatus {
     }
 }
 
-/// Internal error returned by [`AppConfig::parse_file`], separating
-/// quarantinable file corruption from untrusted paths (links, junctions, or
-/// untrusted directory ACLs) that must never be renamed.
 struct ParseError {
     message: String,
     quarantinable: bool,
 }
 
-/// Move an unusable config file aside, returning where it was preserved.
-///
-/// Pins the parent directory without `FILE_SHARE_DELETE` (going through the
-/// central admin-only gatekeeper when under `%ProgramData%\WinMedic`), opens
-/// the source file non-following with `DELETE` access, and renames that exact
-/// verified handle without replacing an existing destination.
+/// Move a corrupt config file aside using handle-based no-replace rename inside a pinned dir.
 fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path.file_name().ok_or_else(|| {
@@ -117,7 +91,6 @@ fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
     }
     let source =
         crate::utils::fs_stats::open_verified_file(&canonical_dir, file_name, &mut opts, 0)?;
-
     let name_str = file_name.to_string_lossy();
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
     let mut counter: u32 = 0;
@@ -160,51 +133,29 @@ fn quarantine(path: &Path) -> Result<PathBuf, std::io::Error> {
     }
 }
 
-/// A finding the user archived. It stays out of the list, the counts, the
-/// health score and every repair run until Settings brings it back.
-///
-/// Keyed by the finding's id, which names the device, task or drive it is
-/// about and so stays the same from one scan to the next. The title is kept
-/// so Settings can name it without a scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArchivedFinding {
     pub id: String,
     pub title: String,
-    /// The day it was archived, `YYYY-MM-DD`.
     pub archived_at: String,
 }
 
-/// Identifies one editable setting exposed in the Settings view.
-///
-/// Replaces raw positional `usize` indices with compiler-checked
-/// exhaustiveness across config descriptions, toggles, numeric adjustments,
-/// and Settings page layouts.
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingId {
-    /// 0: Create a VSS system restore point before repairs.
     CreateVssBeforeRepair,
-    /// 1: Export affected registry keys before modifying them.
     AutoBackupRegistry,
-    /// 2: Automatically stop and restart Windows services during fixes.
     AutoRestartServices,
-    /// 3: Check GitHub for newer WinMedic releases at startup.
     CheckForUpdates,
-    /// 4: Temp/junk file reporting threshold in megabytes.
     TempCleanThresholdMb,
-    /// 5: Event log lookback window in hours.
     MaxEventLogHours,
-    /// 6: Emit verbose diagnostic traces in scan/repair logs.
     VerboseLogging,
-    /// 7: Share anonymous usage counts after a scan or repair.
     ShareUsageData,
-    /// 8: Include pre-release builds when checking GitHub for updates.
     CheckForPrereleases,
 }
 
 impl SettingId {
-    /// Every editable setting, in canonical index order (`0..9`).
     pub const ALL: [SettingId; 9] = [
         SettingId::CreateVssBeforeRepair,
         SettingId::AutoBackupRegistry,
@@ -217,7 +168,6 @@ impl SettingId {
         SettingId::CheckForPrereleases,
     ];
 
-    /// Resolve a positional setting index (`0..9`) to its [`SettingId`].
     pub const fn from_index(index: usize) -> Option<Self> {
         if index < Self::ALL.len() {
             Some(Self::ALL[index])
@@ -226,21 +176,15 @@ impl SettingId {
         }
     }
 
-    /// The canonical positional index (`0..9`) for this setting.
     pub const fn index(self) -> usize {
         self as usize
     }
 
-    /// Whether this setting holds a numeric threshold/interval rather than a boolean toggle.
     pub const fn is_numeric(self) -> bool {
         matches!(self, Self::TempCleanThresholdMb | Self::MaxEventLogHours)
     }
 }
 
-/// Preferred window color scheme.
-///
-/// `System` follows Windows' light/dark app theme; `Light` and `Dark` force
-/// the corresponding Fluent Petrol/Teal palette.
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -252,10 +196,8 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
-    /// All supported preferences in UI display order.
     pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
-    /// Human-readable label shown in Settings.
     pub const fn label(self) -> &'static str {
         match self {
             Self::System => "System",
@@ -264,12 +206,10 @@ impl ThemePreference {
         }
     }
 
-    /// Zero-based index matching [`Self::ALL`].
     pub const fn index(self) -> usize {
         self as usize
     }
 
-    /// Resolve a zero-based index back to a [`ThemePreference`].
     pub const fn from_index(index: usize) -> Option<Self> {
         if index < Self::ALL.len() {
             Some(Self::ALL[index])
@@ -279,49 +219,21 @@ impl ThemePreference {
     }
 }
 
-/// Persistent user configuration.
-///
-/// Every field is `#[serde(default)]` so that config files written by older or
-/// newer WinMedic versions still load instead of silently falling back to the
-/// complete default set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Restart Windows services automatically when a fix requires stopping them.
-    /// When disabled, fixes that would leave a service stopped refuse to run.
     pub auto_restart_services: bool,
-    /// Create a VSS system restore point before applying any repair.
     pub create_vss_before_repair: bool,
-    /// Export affected registry keys to a `.reg` file before modifying them.
-    /// When disabled, registry fixes run without a safety net.
     pub auto_backup_registry: bool,
-    /// Report temp/junk files as an issue once they exceed this many megabytes.
     pub temp_clean_threshold_mb: u64,
-    /// How far back crash and hardware-error events are read.
     pub max_event_log_hours: u32,
-    /// Check for newer WinMedic releases on GitHub upon startup.
     pub check_for_updates: bool,
-    /// Include pre-release previews when checking GitHub for updates.
-    /// Defaults to `true` on pre-release builds and `false` on stable builds;
-    /// applies to both automatic startup checks and manual update checks.
     pub check_for_prereleases: bool,
-    /// Emit detailed diagnostic traces and debug logs during scan and repair.
     pub verbose_logging: bool,
-    /// Show the whole Scan & Repair page — ticks, filters, the detail pane,
-    /// the logs, simulation — instead of Easy mode's short list. Switched with
-    /// F7 or the button next to "Export report", not from the settings list.
     pub advanced_mode: bool,
-    /// Findings the user archived, oldest first.
     pub archived_findings: Vec<ArchivedFinding>,
-    /// When the window last looked for WinMedic's own crashes, each of which
-    /// it offers once (#236). Not a setting.
     pub crashes_offered_until: Option<chrono::DateTime<chrono::Utc>>,
-    /// Send anonymous usage data after a scan or a repair
-    /// ([`crate::utils::usage_data`]). Off until the user says yes: a config
-    /// written before the question existed, and one of a user who was never
-    /// asked, load as off.
     pub share_usage_data: bool,
-    /// Preferred window color scheme (`system`, `light`, `dark`).
     pub theme: ThemePreference,
 }
 
@@ -346,26 +258,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Standard path for `config.json`: `%ProgramData%\WinMedic\config.json`.
     pub fn config_path() -> PathBuf {
         crate::utils::known_folders::app_data_dir().join(CONFIG_FILE_NAME)
     }
 
-    /// Load the config from the standard location, reporting what happened.
     pub fn load_reporting() -> (Self, ConfigStatus) {
         Self::load_from(&Self::config_path())
     }
 
-    /// Load the config from an explicit path.
-    ///
-    /// This is the seam the tests use so they operate on a sandbox rather than
-    /// the real `%ProgramData%\WinMedic\config.json`.
-    ///
-    /// An unusable file is moved aside before the caller gets a chance to save
-    /// over it, so a hand edit with one missing brace costs the user their
-    /// settings for this session but never the file itself. Untrusted paths
-    /// (links, junctions, or directories failing the admin-only gatekeeper) are
-    /// never quarantined.
+    /// Load config from `path`, quarantining corrupt (but never untrusted) files.
     pub fn load_from(path: &Path) -> (Self, ConfigStatus) {
         match Self::parse_file(path) {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
@@ -373,38 +274,21 @@ impl AppConfig {
             Err(ParseError {
                 message,
                 quarantinable,
-            }) => {
-                let quarantined = if quarantinable {
-                    quarantine(path).ok()
-                } else {
-                    None
-                };
-                (
-                    Self::default(),
-                    ConfigStatus::Corrupt {
-                        error: message,
-                        quarantined,
-                    },
-                )
-            }
+            }) => (
+                Self::default(),
+                ConfigStatus::Corrupt {
+                    error: message,
+                    quarantined: quarantinable.then(|| quarantine(path).ok()).flatten(),
+                },
+            ),
         }
     }
 
-    /// Read the config from the standard location for a run without a
-    /// window. See [`Self::read_from`].
     pub fn read_reporting() -> (Self, ConfigStatus) {
         Self::read_from(&Self::config_path())
     }
 
-    /// Read the config without moving an unusable file aside.
-    ///
-    /// For the runs without a window, on the command line. They used
-    /// [`Self::load_from`], so the first of them to meet a damaged file moved
-    /// it aside and said so on a stderr nobody reads. The window then found no
-    /// file, which is a first run and no warning: the settings were back to
-    /// defaults and the archive was empty, with nothing shown. Left in place,
-    /// the file is still there for the window, which sets it aside and says
-    /// so.
+    /// Read config for headless/CLI runs without quarantining a corrupt file.
     pub fn read_from(path: &Path) -> (Self, ConfigStatus) {
         match Self::parse_file(path) {
             Ok(Some(config)) => (config, ConfigStatus::Loaded),
@@ -416,8 +300,6 @@ impl AppConfig {
         }
     }
 
-    /// The config in `path`; `None` when there is no file, and what was wrong
-    /// when there is one that cannot be used.
     fn parse_file(path: &Path) -> Result<Option<Self>, ParseError> {
         let data = match crate::utils::fs_stats::read_to_string_bounded_no_follow(
             path,
@@ -438,10 +320,7 @@ impl AppConfig {
                 });
             }
         };
-
-        // PowerShell 5.1's `Set-Content -Encoding UTF8` and Notepad's "UTF-8 with
-        // BOM" start the file with a byte order mark, which serde_json rejects:
-        // such a file was moved aside as corrupt.
+        // Strip UTF-8 BOM written by PowerShell 5.1 / Notepad so serde_json accepts it.
         serde_json::from_str::<Self>(data.strip_prefix('\u{feff}').unwrap_or(&data))
             .map(|mut cfg| {
                 cfg.temp_clean_threshold_mb = cfg.temp_clean_threshold_mb.clamp(
@@ -463,36 +342,19 @@ impl AppConfig {
         self.save_to(&Self::config_path())
     }
 
-    /// Persist the config to an explicit path, atomically and without
-    /// following symlinks or directory junctions.
-    ///
-    /// The write goes to a unique temp file created with `create_new` that is
-    /// then renamed over the target, so an interrupted save leaves the
-    /// previous config intact and concurrent writers cannot collide.
     pub fn save_to(&self, path: &Path) -> Result<(), std::io::Error> {
         let json = serde_json::to_string_pretty(self)?;
         crate::utils::fs_stats::write_atomic_no_follow(path, json.as_bytes())
     }
 
-    /// Single-source-of-truth numeric bounds shared between config load/adjust
-    /// clamps and the GUI `SettingInput` validator.
     pub const TEMP_CLEAN_THRESHOLD_MIN_MB: u64 = 100;
     pub const TEMP_CLEAN_THRESHOLD_MAX_MB: u64 = 100_000;
     pub const MAX_EVENT_LOG_HOURS_MIN: u32 = 1;
     pub const MAX_EVENT_LOG_HOURS_MAX: u32 = 720;
-
-    /// Number of editable settings exposed in the settings tab.
     pub const SETTING_COUNT: usize = SettingId::ALL.len();
 
-    /// Human readable label, current value and explanation for setting `id`.
     pub fn describe_id(&self, id: SettingId) -> (&'static str, String, &'static str) {
-        let on_off = |b: bool| {
-            if b {
-                "ON".to_string()
-            } else {
-                "OFF".to_string()
-            }
-        };
+        let on_off = |b: bool| if b { "ON" } else { "OFF" }.to_string();
         match id {
             SettingId::CreateVssBeforeRepair => (
                 "Create a restore point before repairs",
@@ -542,55 +404,48 @@ impl AppConfig {
         }
     }
 
-    /// Toggle the boolean setting `id`. Returns `false` for numeric settings.
     pub fn toggle_id(&mut self, id: SettingId) -> bool {
         match id {
-            SettingId::CreateVssBeforeRepair => {
-                self.create_vss_before_repair = !self.create_vss_before_repair
-            }
-            SettingId::AutoBackupRegistry => self.auto_backup_registry = !self.auto_backup_registry,
-            SettingId::AutoRestartServices => {
-                self.auto_restart_services = !self.auto_restart_services
-            }
-            SettingId::CheckForUpdates => self.check_for_updates = !self.check_for_updates,
-            SettingId::CheckForPrereleases => {
-                self.check_for_prereleases = !self.check_for_prereleases
-            }
-            SettingId::VerboseLogging => self.verbose_logging = !self.verbose_logging,
-            SettingId::ShareUsageData => self.share_usage_data = !self.share_usage_data,
+            SettingId::CreateVssBeforeRepair => self.create_vss_before_repair ^= true,
+            SettingId::AutoBackupRegistry => self.auto_backup_registry ^= true,
+            SettingId::AutoRestartServices => self.auto_restart_services ^= true,
+            SettingId::CheckForUpdates => self.check_for_updates ^= true,
+            SettingId::CheckForPrereleases => self.check_for_prereleases ^= true,
+            SettingId::VerboseLogging => self.verbose_logging ^= true,
+            SettingId::ShareUsageData => self.share_usage_data ^= true,
             SettingId::TempCleanThresholdMb | SettingId::MaxEventLogHours => return false,
         }
         true
     }
 
-    /// Increase (`increase == true`) or decrease the numeric setting `id`, or
-    /// toggle a boolean setting. Returns `true` if anything changed.
     pub fn adjust_id(&mut self, id: SettingId, increase: bool) -> bool {
+        let step = |cur: u64, delta: u64, min: u64, max: u64| {
+            if increase {
+                cur.saturating_add(delta)
+            } else {
+                cur.saturating_sub(delta)
+            }
+            .clamp(min, max)
+        };
         match id {
             SettingId::TempCleanThresholdMb => {
-                let new = if increase {
-                    self.temp_clean_threshold_mb
-                        .saturating_add(100)
-                        .min(Self::TEMP_CLEAN_THRESHOLD_MAX_MB)
-                } else {
-                    self.temp_clean_threshold_mb
-                        .saturating_sub(100)
-                        .max(Self::TEMP_CLEAN_THRESHOLD_MIN_MB)
-                };
+                let new = step(
+                    self.temp_clean_threshold_mb,
+                    100,
+                    Self::TEMP_CLEAN_THRESHOLD_MIN_MB,
+                    Self::TEMP_CLEAN_THRESHOLD_MAX_MB,
+                );
                 let changed = new != self.temp_clean_threshold_mb;
                 self.temp_clean_threshold_mb = new;
                 changed
             }
             SettingId::MaxEventLogHours => {
-                let new = if increase {
-                    self.max_event_log_hours
-                        .saturating_add(6)
-                        .min(Self::MAX_EVENT_LOG_HOURS_MAX)
-                } else {
-                    self.max_event_log_hours
-                        .saturating_sub(6)
-                        .max(Self::MAX_EVENT_LOG_HOURS_MIN)
-                };
+                let new = step(
+                    u64::from(self.max_event_log_hours),
+                    6,
+                    u64::from(Self::MAX_EVENT_LOG_HOURS_MIN),
+                    u64::from(Self::MAX_EVENT_LOG_HOURS_MAX),
+                ) as u32;
                 let changed = new != self.max_event_log_hours;
                 self.max_event_log_hours = new;
                 changed

@@ -8,43 +8,25 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// Active append-only JSONL history filename inside the log directory.
 pub const HISTORY_FILE_NAME: &str = "history.jsonl";
-/// Default maximum size in bytes before rotating log files (5 MB).
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
-/// How many entries "Recent activity" shows.
 pub const RECENT_ENTRIES: usize = 10;
-/// How much of the history's end is read first. An entry is about 225 bytes
-/// on the development PC (17,232 in 3.9 MB), so this holds some 290.
 const FIRST_WINDOW_BYTES: u64 = 64 * 1024;
-/// Upper bound on bytes scanned from the tail of `history.jsonl` so a corrupt
-/// multi-gigabyte file can never exhaust memory (64 MiB).
 pub const MAX_HISTORY_SCAN_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum number of rotated log backup files to keep.
 pub const MAX_ROTATED_FILES: usize = 5;
-/// The status of an entry written before a repair starts. The entry with its
-/// result follows; when none does, WinMedic or the PC went down during it.
+/// Status written before a repair starts; unmatched entries indicate interruption.
 pub const STARTED: &str = "STARTED";
 
-/// Result of a bounded, pinned tail read of a JSONL history file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryTail {
-    /// Up to `limit` entries in chronological order (oldest first), with
-    /// finished [`STARTED`] entries collapsed.
     pub entries: Vec<AuditEntry>,
-    /// `true` when additional entries or unparsed bytes exist before the
-    /// returned slice.
     pub truncated: bool,
-    /// `false` when the history directory or file does not exist yet.
     pub file_present: bool,
 }
 
-/// Structured failure returned when reading an audit history file fails closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryReadError {
-    /// Path is or lies behind a symlink/junction, or access was denied.
     UnsafeOrDenied(String),
-    /// Any other filesystem or I/O error.
     Io(String),
 }
 
@@ -61,13 +43,11 @@ impl std::error::Error for HistoryReadError {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub timestamp: String,
-    pub action_type: String, // "SCAN", "FIX", "BACKUP", "RESTORE", "DRYRUN"
+    pub action_type: String,
     pub module_id: String,
     pub title: String,
-    pub status: String, // "SUCCESS", "FAILED", "WARNING", "INFO", "STARTED"
+    pub status: String,
     pub details: String,
-    /// How long the action took in milliseconds, when measured. Omitted from
-    /// JSON when absent so existing log consumers see the same schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
@@ -75,7 +55,6 @@ pub struct AuditEntry {
 /// Audit log destination; defaults to inert so tests never write `%ProgramData%`.
 #[derive(Debug, Clone)]
 pub struct AuditLogger {
-    /// `None` for the inert logger, which records nothing and has no history.
     log_dir: Option<PathBuf>,
     max_file_size: u64,
 }
@@ -87,12 +66,13 @@ impl Default for AuditLogger {
 }
 
 impl AuditLogger {
-    /// The log in `%ProgramData%\WinMedic\logs`.
     pub fn real() -> Self {
-        Self::with_dir_and_size(Self::real_dir(), MAX_LOG_FILE_BYTES)
+        Self::with_dir_and_size(
+            crate::utils::known_folders::app_logs_dir(),
+            MAX_LOG_FILE_BYTES,
+        )
     }
 
-    /// Records nothing and has no history. The default.
     pub fn inert() -> Self {
         Self {
             log_dir: None,
@@ -107,80 +87,52 @@ impl AuditLogger {
         }
     }
 
-    fn real_dir() -> PathBuf {
-        crate::utils::known_folders::app_logs_dir()
-    }
-
-    /// Whether entries are written anywhere at all.
     pub fn is_live(&self) -> bool {
         self.log_dir.is_some()
     }
 
-    /// The folder the log is written to; `None` for the inert logger.
     pub fn log_dir(&self) -> Option<&Path> {
         self.log_dir.as_deref()
     }
 
-    /// Rotate files if the base file exceeds `max_file_size`.
-    /// e.g. for "history.jsonl":
-    /// history.4.jsonl -> history.5.jsonl
-    /// history.3.jsonl -> history.4.jsonl
-    /// ...
-    /// history.jsonl -> history.1.jsonl
-    ///
-    /// Caller must hold `canonical_dir` pinned open without `FILE_SHARE_DELETE`
-    /// so no ancestor can be swapped for a junction during rotation.
-    ///
-    /// Serialized with an exclusive lock file (`share_mode(0)` +
-    /// `FILE_FLAG_DELETE_ON_CLOSE` on Windows) so concurrent GUI and
-    /// `winmedic --scan` processes cannot shift generations twice and drop a
-    /// rotated file.
+    // Serialized by an exclusive lock file inside pinned `canonical_dir` so concurrent processes cannot double-rotate.
     fn rotate_if_needed(&self, canonical_dir: &Path, filename: &str, ext: &str) {
-        let base_path = canonical_dir.join(format!("{}.{}", filename, ext));
-        let aside = canonical_dir.join(format!("{}.0.{}", filename, ext));
+        let base_path = canonical_dir.join(format!("{filename}.{ext}"));
+        let aside = canonical_dir.join(format!("{filename}.0.{ext}"));
         let needs_rotate = plain_file_len(&base_path).is_some_and(|len| len >= self.max_file_size)
-            || is_plain_file(&aside);
+            || fs_stats::is_plain_file(&aside);
         if !needs_rotate {
             return;
         }
-
         let Some(_lock) = acquire_rotation_lock(canonical_dir, filename, ext) else {
             return;
         };
-
-        // Re-check under the exclusive lock so a second writer that raced on
-        // the size check does not rotate a freshly created file.
         if aside.symlink_metadata().is_err() {
             let still_over =
                 plain_file_len(&base_path).is_some_and(|len| len >= self.max_file_size);
             if !still_over || std::fs::rename(&base_path, &aside).is_err() {
                 return;
             }
-        } else if !is_plain_file(&aside) {
+        } else if !fs_stats::is_plain_file(&aside) {
             return;
         }
-
-        let oldest = canonical_dir.join(format!("{}.{}.{}", filename, MAX_ROTATED_FILES, ext));
-        if is_plain_file(&oldest) {
+        let oldest = canonical_dir.join(format!("{filename}.{MAX_ROTATED_FILES}.{ext}"));
+        if fs_stats::is_plain_file(&oldest) {
             let _ = std::fs::remove_file(oldest);
         }
-
-        // Shift rotated files without touching or overwriting planted symlinks/reparse points.
         for i in (1..MAX_ROTATED_FILES).rev() {
-            let src = canonical_dir.join(format!("{}.{}.{}", filename, i, ext));
-            let dst = canonical_dir.join(format!("{}.{}.{}", filename, i + 1, ext));
-            if is_plain_file(&src) && !is_reparse_path(&dst) {
+            let src = canonical_dir.join(format!("{filename}.{i}.{ext}"));
+            let dst = canonical_dir.join(format!("{filename}.{}.{ext}", i + 1));
+            if fs_stats::is_plain_file(&src) && !fs_stats::is_reparse_path(&dst) {
                 let _ = std::fs::rename(src, dst);
             }
         }
-
-        let first_backup = canonical_dir.join(format!("{}.1.{}", filename, ext));
-        if is_plain_file(&aside) && !is_reparse_path(&first_backup) {
+        let first_backup = canonical_dir.join(format!("{filename}.1.{ext}"));
+        if fs_stats::is_plain_file(&aside) && !fs_stats::is_reparse_path(&first_backup) {
             let _ = std::fs::rename(&aside, first_backup);
         }
     }
 
-    /// Append an entry in O(1) time to append-only JSONL and formatted text log.
     pub fn log(
         &self,
         action_type: &str,
@@ -192,8 +144,6 @@ impl AuditLogger {
         self.write_entry(action_type, module_id, title, status, details, None);
     }
 
-    /// Like [`Self::log`], recording how long the action took in both
-    /// `audit.log` and `history.jsonl` without altering `details`.
     pub fn log_timed(
         &self,
         action_type: &str,
@@ -207,14 +157,10 @@ impl AuditLogger {
         self.write_entry(action_type, module_id, title, status, details, Some(ms));
     }
 
-    /// Record that an action is about to start, so that one the PC does not
-    /// survive leaves a trace too. Returns whether the entry was written; the
-    /// inert logger has nothing to write and says yes.
     pub fn log_started(&self, action_type: &str, module_id: &str, title: &str) -> bool {
         self.write_entry(action_type, module_id, title, STARTED, "", None)
     }
 
-    /// Returns whether both logs took the entry.
     fn write_entry(
         &self,
         action_type: &str,
@@ -227,14 +173,10 @@ impl AuditLogger {
         let Some(dir) = self.log_dir.as_deref() else {
             return true;
         };
-        // Hold the log directory open without FILE_SHARE_DELETE for the whole
-        // write + rotation sequence and verify GetFinalPathNameByHandleW so no
-        // unprivileged process can swap `logs` (or an ancestor) for a junction.
-        let Some((_pinned_dir, canonical_dir)) = open_pinned_log_dir(dir, true) else {
+        let Ok((_pinned_dir, canonical_dir)) = fs_stats::open_pinned_dir(dir, true) else {
             return false;
         };
         Self::migrate_legacy_json_pinned(&canonical_dir);
-
         let entry = AuditEntry {
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             action_type: action_type.to_string(),
@@ -244,7 +186,6 @@ impl AuditLogger {
             details: details.to_string(),
             duration_ms,
         };
-
         self.rotate_if_needed(&canonical_dir, "audit", "log");
         let took = duration_ms
             .map(|ms| format!(" ({})", format_audit_duration(ms)))
@@ -259,13 +200,11 @@ impl AuditLogger {
             took,
             entry.details
         );
-
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         let text_written = open_verified_file(&canonical_dir, "audit.log", &mut opts, 0)
             .and_then(|mut f| f.write_all(line.as_bytes()))
             .is_ok();
-
         self.rotate_if_needed(&canonical_dir, "history", "jsonl");
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
@@ -275,9 +214,6 @@ impl AuditLogger {
         text_written && entry_written
     }
 
-    /// Read up to the last `limit` structured entries from this logger's
-    /// active `history.jsonl` without following symlinks/junctions or mutating
-    /// disk state.
     pub fn read_tail(&self, limit: usize) -> Result<HistoryTail, HistoryReadError> {
         let Some(dir) = self.log_dir.as_deref() else {
             return Ok(HistoryTail {
@@ -289,32 +225,15 @@ impl AuditLogger {
         Self::read_tail_from(&dir.join(HISTORY_FILE_NAME), limit)
     }
 
-    /// Read up to the last `limit` structured entries from `path` using a
-    /// pinned directory handle, non-following file open, bounded tail window
-    /// (capped at [`MAX_HISTORY_SCAN_BYTES`]), torn UTF-8 recovery, glued JSON
-    /// line recovery, and finished-[`STARTED`] collapsing.
-    ///
-    /// A missing directory or file returns `Ok(HistoryTail { file_present: false, .. })`;
-    /// symlink/junction paths or I/O failures return a typed [`HistoryReadError`].
     pub fn read_tail_from(path: &Path, limit: usize) -> Result<HistoryTail, HistoryReadError> {
         read_tail_from_bounded(path, limit, MAX_HISTORY_SCAN_BYTES)
     }
 
-    /// Tail entries (oldest first) covering at least [`RECENT_ENTRIES`].
     pub fn recent_history(&self) -> Vec<AuditEntry> {
-        // At most every second entry is a start that is left out.
         without_finished_starts(self.history_end(|entries| entries.len() >= 2 * RECENT_ENTRIES))
     }
 
-    /// The end of the history that reaches back to `since` (`%Y-%m-%d
-    /// %H:%M:%S`, or an offset-bearing timestamp), oldest first, for a report
-    /// of what one run did. It starts with an entry older than `since` unless
-    /// the file holds none: the caller picks its own.
-    ///
-    /// If rotation occurred mid-run (so active `history.jsonl` is empty or its
-    /// oldest entry is already `>= since`), also reads the tail of
-    /// `history.1.jsonl` (and any in-flight `history.0.jsonl`) so entries from
-    /// earlier in the run are never lost.
+    /// History reaching back to `since`, checking rotated `history.1/0.jsonl` if needed.
     pub fn history_since(&self, since: &str) -> Vec<AuditEntry> {
         let Some(dir) = self.log_dir.as_deref() else {
             return Vec::new();
@@ -325,33 +244,27 @@ impl AuditLogger {
                 .first()
                 .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since))
         });
-
-        let reached_before = active
+        if active
             .first()
-            .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since));
-        if reached_before {
+            .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since))
+        {
             return without_finished_starts(active);
         }
-
         let mut combined = Vec::new();
         for rotated in ["history.1.jsonl", "history.0.jsonl"] {
             let path = dir.join(rotated);
             if path.exists() {
-                let older = read_file_end(&path, |entries| {
+                combined.extend(read_file_end(&path, |entries| {
                     entries
                         .first()
                         .is_some_and(|oldest| !timestamp_ge(&oldest.timestamp, since))
-                });
-                combined.extend(older);
+                }));
             }
         }
         combined.extend(active);
         without_finished_starts(combined)
     }
 
-    /// The entries at the end of the active file, oldest first: read from a
-    /// window at its end that grows until `enough` says so or it is the
-    /// whole file.
     fn history_end(&self, enough: impl Fn(&[AuditEntry]) -> bool) -> Vec<AuditEntry> {
         let Some(dir) = self.log_dir.as_deref() else {
             return Vec::new();
@@ -360,80 +273,55 @@ impl AuditLogger {
         read_file_end(&dir.join("history.jsonl"), enough)
     }
 
-    /// Read all of the active history file, in chronological order. What the
-    /// window shows and a report carries comes from
-    /// [`Self::recent_history`] and [`Self::history_since`], which read its
-    /// end only.
-    ///
-    /// Each line is read as a stream of entries: up to 0.8.0, two writers
-    /// appending at the same moment could glue their entries onto one line
-    /// (see `append_entry`), and reading one entry per line skipped it whole.
-    /// A damaged entry costs the rest of its line.
     pub fn get_history(&self) -> Vec<AuditEntry> {
         let mut entries = Vec::new();
         let Some(dir) = self.log_dir.as_deref() else {
             return entries;
         };
         Self::migrate_legacy_json_if_needed(dir);
-        let history_file = dir.join("history.jsonl");
-
-        read_entries(&history_file, None, &mut entries);
+        read_entries(&dir.join("history.jsonl"), None, &mut entries);
         entries
     }
 
-    /// Every entry on a line that holds `needle`, from the rotated files and
-    /// the active one, oldest first.
-    ///
-    /// For a module that asks what WinMedic itself did weeks ago, which
-    /// [`Self::get_history`] cannot answer: it reads the active file only,
-    /// and all of it. Here a line that cannot match is not parsed, so six
-    /// files of 5 MB cost a search and little else. A line that holds
-    /// several entries (see [`Self::get_history`]) gives all of them: the
-    /// caller still looks at each entry.
     pub fn history_mentioning(&self, needle: &str) -> Vec<AuditEntry> {
         let mut entries = Vec::new();
         let Some(dir) = self.log_dir.as_deref() else {
             return entries;
         };
-        // `history.0.jsonl` is the active file of a rotation that was cut
-        // off: newer than every numbered one.
+        // `history.0.jsonl` is an interrupted rotation's active file (newer than numbered ones).
         let rotated = (0..=MAX_ROTATED_FILES)
             .rev()
-            .map(|generation| dir.join(format!("history.{generation}.jsonl")));
+            .map(|g| dir.join(format!("history.{g}.jsonl")));
         for file in rotated.chain([dir.join("history.jsonl")]) {
             read_entries(&file, Some(needle), &mut entries);
         }
         entries
     }
 
-    /// Migrate legacy history.json to history.jsonl if present, verifying
-    /// through pinned non-following handles that neither `dir` nor
-    /// `history.json` is a symlink or junction before reading or deleting it.
     fn migrate_legacy_json_if_needed(dir: &Path) {
-        let Some((_pinned_dir, canonical_dir)) = open_pinned_log_dir(dir, false) else {
-            return;
-        };
-        Self::migrate_legacy_json_pinned(&canonical_dir);
+        if let Ok((_pinned_dir, canonical_dir)) = fs_stats::open_pinned_dir(dir, false) {
+            Self::migrate_legacy_json_pinned(&canonical_dir);
+        }
     }
 
     fn migrate_legacy_json_pinned(canonical_dir: &Path) {
-        let jsonl_file = canonical_dir.join("history.jsonl");
-        if jsonl_file.symlink_metadata().is_ok() {
+        if canonical_dir
+            .join("history.jsonl")
+            .symlink_metadata()
+            .is_ok()
+        {
             return;
         }
         let legacy_path = canonical_dir.join("history.json");
-        if !is_plain_file(&legacy_path) {
+        if !fs_stats::is_plain_file(&legacy_path) {
             return;
         }
-
         let mut read_opts = OpenOptions::new();
         read_opts.read(true);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
-            // Request DELETE on the exact handle we read and exclude concurrent
-            // openers so `history.json` cannot be swapped before disposal.
             read_opts
                 .access_mode(FILE_GENERIC_READ | DELETE)
                 .share_mode(0);
@@ -443,7 +331,6 @@ impl AuditLogger {
         else {
             return;
         };
-
         let mut content = String::new();
         if legacy_file.read_to_string(&mut content).is_ok()
             && let Ok(legacy_entries) = serde_json::from_str::<Vec<AuditEntry>>(&content)
@@ -456,16 +343,14 @@ impl AuditLogger {
                 }
             }
         }
-
-        // Delete the exact verified legacy handle (zero TOCTOU).
         #[cfg(windows)]
         {
-            let _ = mark_handle_delete_on_close(&legacy_file);
+            let _ = fs_stats::mark_handle_delete_on_close(&legacy_file);
         }
         #[cfg(not(windows))]
         {
             drop(legacy_file);
-            if is_plain_file(&legacy_path) {
+            if fs_stats::is_plain_file(&legacy_path) {
                 let _ = std::fs::remove_file(&legacy_path);
             }
         }
@@ -475,7 +360,7 @@ impl AuditLogger {
         let Some(dir) = self.log_dir.as_deref() else {
             return String::new();
         };
-        let Some((_pinned_dir, canonical_dir)) = open_pinned_log_dir(dir, false) else {
+        let Ok((_pinned_dir, canonical_dir)) = fs_stats::open_pinned_dir(dir, false) else {
             return String::new();
         };
         let mut opts = OpenOptions::new();
@@ -489,12 +374,9 @@ impl AuditLogger {
     }
 }
 
-fn is_reparse_path(path: &Path) -> bool {
-    fs_stats::is_reparse_path(path)
-}
-
-fn is_plain_file(path: &Path) -> bool {
-    fs_stats::is_plain_file(path)
+#[cfg(test)]
+fn open_pinned_log_dir(dir: &Path, create: bool) -> Option<(fs_stats::PinnedDir, PathBuf)> {
+    fs_stats::open_pinned_dir(dir, create).ok()
 }
 
 fn plain_file_len(path: &Path) -> Option<u64> {
@@ -502,16 +384,6 @@ fn plain_file_len(path: &Path) -> Option<u64> {
     (!fs_stats::is_reparse_meta(&meta) && meta.is_file()).then_some(meta.len())
 }
 
-/// Pin `dir` open without `FILE_SHARE_DELETE` (preventing any unprivileged
-/// process from renaming or swapping `dir` or its ancestors into a junction)
-/// and verify its `GetFinalPathNameByHandleW` matches `dir` directly.
-fn open_pinned_log_dir(dir: &Path, create: bool) -> Option<(fs_stats::PinnedDir, PathBuf)> {
-    fs_stats::open_pinned_dir(dir, create).ok()
-}
-
-/// Open `canonical_dir.join(name)` without following reparse points and verify
-/// the opened handle is a plain file whose final path matches the expected
-/// path inside the pinned directory.
 fn open_verified_file(
     canonical_dir: &Path,
     name: &str,
@@ -521,19 +393,9 @@ fn open_verified_file(
     fs_stats::open_verified_file(canonical_dir, std::ffi::OsStr::new(name), opts, extra_flags)
 }
 
-/// Mark an already-open verified file handle for deletion on close via
-/// `SetFileInformationByHandle(FileDispositionInfo)`.
-#[cfg(windows)]
-fn mark_handle_delete_on_close(file: &File) -> std::io::Result<()> {
-    fs_stats::mark_handle_delete_on_close(file)
-}
-
-/// Acquire an exclusive non-blocking rotation lock in the pinned `canonical_dir`
-/// for `<filename>.<ext>`. Returns `None` if another writer holds the lock or
-/// if a symlink/reparse point is present at the lock path.
 fn acquire_rotation_lock(canonical_dir: &Path, filename: &str, ext: &str) -> Option<File> {
     let lock_name = format!(".{filename}.{ext}.rotate.lock");
-    if is_reparse_path(&canonical_dir.join(&lock_name)) {
+    if fs_stats::is_reparse_path(&canonical_dir.join(&lock_name)) {
         return None;
     }
     let mut opts = OpenOptions::new();
@@ -547,7 +409,6 @@ fn acquire_rotation_lock(canonical_dir: &Path, filename: &str, ext: &str) -> Opt
     };
     #[cfg(not(windows))]
     let extra_flags = 0;
-
     open_verified_file(canonical_dir, &lock_name, &mut opts, extra_flags).ok()
 }
 
@@ -559,9 +420,6 @@ fn map_history_io_err(err: std::io::Error) -> HistoryReadError {
     }
 }
 
-/// Open `path` for reading through a pinned parent directory without following
-/// reparse points or junctions. Returns `Ok(None)` when either the directory
-/// or the file does not exist yet.
 fn open_history_file_pinned(
     path: &Path,
 ) -> Result<Option<(fs_stats::PinnedDir, File)>, HistoryReadError> {
@@ -572,13 +430,11 @@ fn open_history_file_pinned(
     let name = path
         .file_name()
         .ok_or_else(|| HistoryReadError::Io("history path has no file name".to_string()))?;
-
     let (pinned, canonical_dir) = match fs_stats::open_pinned_dir(dir, false) {
         Ok(pair) => pair,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(map_history_io_err(err)),
     };
-
     let mut opts = OpenOptions::new();
     opts.read(true);
     match fs_stats::open_verified_file(&canonical_dir, name, &mut opts, 0) {
@@ -588,9 +444,6 @@ fn open_history_file_pinned(
     }
 }
 
-/// Read the tail of one JSONL file on a single pinned open handle, growing the
-/// window up to `max_scan_bytes` until `transform_and_enough` is satisfied or
-/// the entire file (or cap) has been scanned.
 fn read_tail_windowed(
     file: &mut File,
     len: u64,
@@ -600,10 +453,8 @@ fn read_tail_windowed(
     let mut window = FIRST_WINDOW_BYTES.min(max_scan_bytes.max(1));
     loop {
         let capped = window >= max_scan_bytes;
-        let effective_window = window.min(max_scan_bytes);
-        let start = len.saturating_sub(effective_window);
+        let start = len.saturating_sub(window.min(max_scan_bytes));
         let whole_file = start == 0;
-
         file.seek(SeekFrom::Start(start))
             .map_err(map_history_io_err)?;
         let mut reader = BufReader::new(&*file);
@@ -613,7 +464,6 @@ fn read_tail_windowed(
                 .read_until(b'\n', &mut discard)
                 .map_err(map_history_io_err)?;
         }
-
         let mut entries = Vec::new();
         entries_from(reader, None, &mut entries);
         let (entries, enough) = transform_and_enough(entries);
@@ -624,8 +474,6 @@ fn read_tail_windowed(
     }
 }
 
-/// Bounded tail read with configurable scan cap (used by [`AuditLogger::read_tail_from`]
-/// and unit tests).
 fn read_tail_from_bounded(
     path: &Path,
     limit: usize,
@@ -638,7 +486,6 @@ fn read_tail_from_bounded(
             file_present: false,
         });
     };
-
     let len = file.metadata().map_err(map_history_io_err)?.len();
     if limit == 0 {
         return Ok(HistoryTail {
@@ -647,7 +494,6 @@ fn read_tail_from_bounded(
             file_present: true,
         });
     }
-
     let (mut entries, whole_file) = read_tail_windowed(&mut file, len, max_scan_bytes, |raw| {
         let collapsed = without_finished_starts(raw);
         let enough = collapsed.len() >= limit;
@@ -664,8 +510,6 @@ fn read_tail_from_bounded(
     })
 }
 
-/// Read the tail of one JSONL file, growing the window until `enough` holds or
-/// the entire file (up to [`MAX_HISTORY_SCAN_BYTES`]) has been read.
 fn read_file_end(path: &Path, enough: impl Fn(&[AuditEntry]) -> bool) -> Vec<AuditEntry> {
     let Ok(Some((_pinned, mut file))) = open_history_file_pinned(path) else {
         return Vec::new();
@@ -681,9 +525,6 @@ fn read_file_end(path: &Path, enough: impl Fn(&[AuditEntry]) -> bool) -> Vec<Aud
     .unwrap_or_default()
 }
 
-/// Compare two audit timestamps, using UTC instants when both carry an offset
-/// (e.g. RFC3339 or `%Y-%m-%d %H:%M:%S %:z`, safe across DST fallbacks) and
-/// falling back to lexicographical comparison for legacy local timestamps.
 pub(crate) fn timestamp_ge(entry_ts: &str, since: &str) -> bool {
     match (parse_utc_timestamp(entry_ts), parse_utc_timestamp(since)) {
         (Some(a), Some(b)) => a.cmp(&b) != Ordering::Less,
@@ -699,23 +540,15 @@ fn parse_utc_timestamp(ts: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Add the entries of the JSONL file `path` to `entries`, in the file's
-/// order; with a `needle`, only those on a line that holds it. A file that
-/// is not there, or is a link/junction, adds nothing.
 fn read_entries(path: &Path, needle: Option<&str>, entries: &mut Vec<AuditEntry>) {
     if let Ok(Some((_pinned, file))) = open_history_file_pinned(path) {
         entries_from(BufReader::new(file), needle, entries);
     }
 }
 
-/// Add the entries `reader` gives to `entries`; with a `needle`, only those
-/// on a line that holds it.
 fn entries_from(mut reader: impl BufRead, needle: Option<&str>, entries: &mut Vec<AuditEntry>) {
     let mut line = Vec::new();
-    // Line by line as bytes: `lines()` gives an error for a line that is not
-    // UTF-8, such as a write a power cut tore in the middle of a character,
-    // and the loop ended there. Every later entry was written and never
-    // shown or exported, until the file rotated.
+    // Read raw bytes so a torn UTF-8 write does not abort reading later entries.
     while reader
         .read_until(b'\n', &mut line)
         .is_ok_and(|read| read > 0)
@@ -733,18 +566,13 @@ fn entries_from(mut reader: impl BufRead, needle: Option<&str>, entries: &mut Ve
     }
 }
 
-/// Append `entry` and its line break with one write. As two writes, another
-/// writer's entry could land in between: both on one line, an empty line
-/// after them.
+// Single write prevents concurrent entries from interleaving with the trailing newline.
 fn append_entry(file: &mut File, entry: &AuditEntry) -> std::io::Result<()> {
     let mut line = serde_json::to_string(entry)?;
     line.push('\n');
     file.write_all(line.as_bytes())
 }
 
-/// `entries` (oldest first) without the [`STARTED`] ones whose result
-/// follows: a finished repair is one line, and a start that is left is a
-/// repair that never got to its end.
 pub fn without_finished_starts(entries: Vec<AuditEntry>) -> Vec<AuditEntry> {
     let mut results = std::collections::HashSet::new();
     let keep: Vec<bool> = entries
@@ -767,17 +595,13 @@ pub fn without_finished_starts(entries: Vec<AuditEntry>) -> Vec<AuditEntry> {
         .collect()
 }
 
-/// Human-readable duration for `audit.log` lines (`450ms`, `12s`, `4m 12s`).
 fn format_audit_duration(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{}s", ms / 1000)
     } else {
-        let secs = ms / 1000;
-        if secs < 60 {
-            format!("{secs}s")
-        } else {
-            format!("{}m {:02}s", secs / 60, secs % 60)
-        }
+        format!("{}m {:02}s", ms / 60_000, (ms / 1000) % 60)
     }
 }
 
