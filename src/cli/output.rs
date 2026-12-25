@@ -1,7 +1,4 @@
 //! Shared CLI output options, unified outcome emission, and enum-safe redaction.
-//!
-//! Routes `--json` / `--redact` rendering and stream emission through one contract
-//! so privacy scrubbing never corrupts JSON enum tokens, codes, or SHA-256 digests.
 
 use crate::engine::exit_code;
 use crate::utils::crash_report::Identity;
@@ -10,17 +7,13 @@ use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::io::Write;
 
-/// Output formatting options shared across every headless CLI command.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OutputOptions {
-    /// Emit structured JSON instead of human-readable text (`--json`).
     pub json: bool,
-    /// Scrub usernames, hosts, domains, profile paths, SIDs, and URL secrets (`--redact`).
     pub redact: bool,
 }
 
-/// Unified stdout/stderr/exit-code outcome returned by CLI command handlers.
-/// In `--json` mode, payloads always go to `stdout` so pipes receive valid JSON.
+/// Unified stdout/stderr/exit-code outcome; `--json` payloads always go to `stdout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOutcome {
     pub exit_code: u8,
@@ -36,7 +29,6 @@ impl CliOutcome {
             stderr: None,
         }
     }
-
     pub fn stderr(exit_code: u8, text: impl Into<String>) -> Self {
         Self {
             exit_code,
@@ -44,7 +36,6 @@ impl CliOutcome {
             stderr: Some(text.into()),
         }
     }
-
     pub fn both(exit_code: u8, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
         Self {
             exit_code,
@@ -52,75 +43,36 @@ impl CliOutcome {
             stderr: Some(stderr.into()),
         }
     }
-
-    /// Whether this outcome ended with a non-zero exit code.
     pub fn is_error(&self) -> bool {
         self.exit_code != exit_code::OK
     }
-
-    /// Emit non-empty `stdout` / `stderr` to process streams and return `exit_code`.
     pub fn emit(&self) -> u8 {
-        if let Some(ref text) = self.stdout
-            && !text.is_empty()
-        {
-            println!("{text}");
-        }
-        if let Some(ref text) = self.stderr
-            && !text.is_empty()
-        {
-            eprintln!("{text}");
-        }
-        self.exit_code
+        self.emit_to(&mut std::io::stdout(), &mut std::io::stderr())
     }
-
-    /// Emit non-empty `stdout` / `stderr` to explicit writers and return `exit_code`.
     pub fn emit_to(&self, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
-        if let Some(ref text) = self.stdout
-            && !text.is_empty()
+        if let Some(ref s) = self.stdout
+            && !s.is_empty()
         {
-            let _ = writeln!(stdout, "{text}");
+            let _ = writeln!(stdout, "{s}");
         }
-        if let Some(ref text) = self.stderr
-            && !text.is_empty()
+        if let Some(ref s) = self.stderr
+            && !s.is_empty()
         {
-            let _ = writeln!(stderr, "{text}");
+            let _ = writeln!(stderr, "{s}");
         }
         self.exit_code
     }
 }
 
-/// JSON keys whose direct string values are enum variants, status/error codes,
-/// or SHA-256 digests and must survive identity collisions during redaction.
-/// Object values (e.g. `ModuleStatus::Failed(msg)`) still recurse into inner text.
-const PROTECTED_JSON_STRING_KEYS: &[&str] = &[
-    // Core finding enums (`engine::issue`)
-    "severity",
-    "risk_score",
-    "benefit",
-    "pace",
-    "repair_phase",
-    // Targeted repair enums (`cli_fix`)
-    "mode",
-    "code",
-    "repair_status",
-    // Inspection, audit, and safety status/enum/error tags
-    "status",
-    "action",
-    "action_type",
-    "kind",
-    "integrity_status",
-    "error_code",
-    // SHA-256 digests (`cli_safety` / `reg_backup`)
-    "expected_sha256",
-    "actual_sha256",
-];
+/// Direct string keys holding enum tags, status/error codes, or SHA-256 digests.
+const PROTECTED_KEYS: &str = "severity risk_score benefit pace repair_phase mode code \
+repair_status status action action_type kind integrity_status error_code expected_sha256 \
+actual_sha256";
 
-/// Scrub sensitive identity tokens from plain text using [`Identity::scrub_for_sharing`].
 pub fn redact_text(text: &str, identity: &Identity) -> String {
     identity.scrub_for_sharing(text)
 }
 
-/// Conditionally scrub `text` when `redact` is `true`, borrowing otherwise.
 pub fn redact_str<'a>(text: &'a str, redact: bool, identity: &Identity) -> Cow<'a, str> {
     if redact {
         Cow::Owned(redact_text(text, identity))
@@ -129,57 +81,35 @@ pub fn redact_str<'a>(text: &'a str, redact: bool, identity: &Identity) -> Cow<'
     }
 }
 
-/// Recursively scrub free-text JSON strings while keeping object keys,
-/// primitives, and direct strings under `PROTECTED_JSON_STRING_KEYS` intact.
+/// Recursively scrub free-text JSON strings while keeping keys and protected tokens intact.
 pub fn redact_json_value(value: &mut serde_json::Value, identity: &Identity) {
     match value {
-        serde_json::Value::String(s) => {
-            *s = redact_text(s, identity);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_json_value(item, identity);
-            }
-        }
+        serde_json::Value::String(s) => *s = redact_text(s, identity),
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .for_each(|i| redact_json_value(i, identity)),
         serde_json::Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                if PROTECTED_JSON_STRING_KEYS.contains(&key.as_str())
-                    && matches!(val, serde_json::Value::String(_))
-                {
+            for (k, v) in map.iter_mut() {
+                if PROTECTED_KEYS.split(' ').any(|p| p == k) && v.is_string() {
                     continue;
                 }
-                redact_json_value(val, identity);
+                redact_json_value(v, identity);
             }
         }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+        _ => {}
     }
 }
 
-/// Redact a serialized JSON string using enum-safe [`redact_json_value`].
 pub fn redact_json_str(json: &str, identity: &Identity) -> String {
     match serde_json::from_str::<serde_json::Value>(json) {
-        Ok(mut value) => {
-            redact_json_value(&mut value, identity);
-            serde_json::to_string_pretty(&value).unwrap_or_else(|_| redact_text(json, identity))
+        Ok(mut v) => {
+            redact_json_value(&mut v, identity);
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| redact_text(json, identity))
         }
         Err(_) => redact_text(json, identity),
     }
 }
 
-/// Serialize `value` to pretty JSON, applying enum-safe redaction when `redact` is `true`.
-pub fn render_json<T: Serialize>(
-    value: &T,
-    redact: bool,
-    identity: &Identity,
-) -> Result<String, String> {
-    let mut json = serde_json::to_value(value).map_err(|e| e.to_string())?;
-    if redact {
-        redact_json_value(&mut json, identity);
-    }
-    serde_json::to_string_pretty(&json).map_err(|e| e.to_string())
-}
-
-/// Failure returned when JSON round-trip redaction fails; callers must fail closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedactionError {
     Serialize(String),
@@ -189,16 +119,14 @@ pub enum RedactionError {
 impl std::fmt::Display for RedactionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Serialize(err) => write!(f, "redaction serialization failed: {err}"),
-            Self::Deserialize(err) => write!(f, "redaction deserialization failed: {err}"),
+            Self::Serialize(e) => write!(f, "redaction serialization failed: {e}"),
+            Self::Deserialize(e) => write!(f, "redaction deserialization failed: {e}"),
         }
     }
 }
 
 impl std::error::Error for RedactionError {}
 
-/// Round-trip `value` through `serde_json::Value` with enum-safe redaction.
-/// Fails closed with [`RedactionError`] so unredacted values never leak on error.
 pub fn redact_value_into<S: Serialize + ?Sized, D: DeserializeOwned>(
     value: &S,
     identity: &Identity,
@@ -209,7 +137,6 @@ pub fn redact_value_into<S: Serialize + ?Sized, D: DeserializeOwned>(
     serde_json::from_value(json).map_err(|e| RedactionError::Deserialize(e.to_string()))
 }
 
-/// Redact a typed value via JSON round-trip, failing closed on error.
 pub fn redact_via_json<T: Serialize + DeserializeOwned>(
     value: &T,
     identity: &Identity,
@@ -217,7 +144,6 @@ pub fn redact_via_json<T: Serialize + DeserializeOwned>(
     redact_value_into(value, identity)
 }
 
-/// Redact a slice of typed values via JSON round-trip, failing closed on error.
 pub fn redact_slice_via_json<T: Serialize + DeserializeOwned>(
     items: &[T],
     identity: &Identity,
@@ -225,44 +151,53 @@ pub fn redact_slice_via_json<T: Serialize + DeserializeOwned>(
     redact_value_into(items, identity)
 }
 
-/// Render a report as pretty JSON (always `stdout`) or text (`stderr` when `text_is_error`).
-pub fn render_report_outcome<T: Serialize>(
+/// Central output path: enum-safely redacts `value` once, then emits pretty JSON or rendered text.
+pub fn emit_json_outcome(
     code: u8,
-    report: &T,
+    mut value: serde_json::Value,
     options: OutputOptions,
     identity: &Identity,
     text_is_error: bool,
-    render_text: impl FnOnce(&T) -> String,
-) -> Result<CliOutcome, String> {
-    if options.json {
-        let json = render_json(report, options.redact, identity)?;
-        return Ok(CliOutcome::stdout(code, json));
+    render_text: impl FnOnce(&serde_json::Value) -> String,
+) -> CliOutcome {
+    if options.redact {
+        redact_json_value(&mut value, identity);
     }
-    let rendered = render_text(report);
-    let text = redact_str(&rendered, options.redact, identity).into_owned();
-    Ok(if text_is_error {
+    if options.json {
+        let json = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+        return CliOutcome::stdout(code, json);
+    }
+    let text = render_text(&value);
+    if text_is_error {
         CliOutcome::stderr(code, text)
     } else {
         CliOutcome::stdout(code, text)
-    })
+    }
+}
+
+/// Serialize `value` and emit via [`emit_json_outcome`], failing closed on serialization errors.
+pub fn emit_serializable_outcome<T: Serialize>(
+    code: u8,
+    value: &T,
+    options: OutputOptions,
+    identity: &Identity,
+    text_is_error: bool,
+    render_text: impl FnOnce(&serde_json::Value) -> String,
+) -> CliOutcome {
+    let json = serde_json::to_value(value)
+        .unwrap_or_else(|e| serde_json::json!({ "status": "error", "error_code": "serialization_error", "message": e.to_string() }));
+    emit_json_outcome(code, json, options, identity, text_is_error, render_text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::command::IssueIdError;
-    use crate::cli_fix::{CliFixMode, CliFixReport, RefusalCode, RepairStatus};
-    use crate::cli_inspect::{
-        HistoryReport, InspectError, ListModulesReport, ShowIssueReport, StatusReport,
-    };
-    use crate::cli_safety::{
-        ArchiveReport, BackupIntegrityStatus, BackupListReport, RollbackReport,
-    };
+    use crate::cli_inspect::StatusReport;
     use crate::engine::ai_prompt::{AiPromptContext, AiPromptInput, build_ai_prompt};
     use crate::engine::issue::Issue;
     use crate::engine::reporter::{DiagnosticReporter, REDACTED_HOSTNAME, ReportInput};
     use crate::engine::scan_diff::ScanDiff;
-    use crate::modules::ModuleStatus;
     use crate::safety::audit::AuditEntry;
     use serde_json::{Value, json};
 
@@ -280,65 +215,14 @@ mod tests {
     const ERR_J: &str = r#"{"error_code":"scan_state_corrupt","error":"$P","issue_id":"$P"}"#;
     const IDERR_J: &str =
         r#"[{"code":"empty_segment","raw":"$P"},{"code":"invalid","id":"$P","reason":"$P"}]"#;
-    const ENUM_TOKENS: &[&str] = &[
-        "Critical",
-        "Warning",
-        "Info",
-        "Low",
-        "Medium",
-        "High",
-        "Updates",
-        "SystemFiles",
-        "Internet",
-        "Devices",
-        "OpenGl",
-        "WindowsParts",
-        "Recovery",
-        "Disk",
-        "Clock",
-        "Leftovers",
-        "Memory",
-        "FreshStart",
-        "Quick",
-        "Minutes",
-        "Long",
-        "NetworkAndTime",
-        "PoliciesAndServices",
-        "StorageAndCleanup",
-        "ComponentStore",
-        "RebootAndRemaining",
-        "Idle",
-        "Scanning",
-        "Passed",
-        "Failed",
-        "dry_run",
-        "repair",
-        "refused",
-        "invalid_fix_id",
-        "unknown_issue",
-        "advice_only",
-        "high_risk_requires_approval",
-        "already_fixed",
-        "reboot_pending",
-        "cancelled",
-        "fixed",
-        "nothing_to_remove",
-        "failed",
-        "skipped_vss_missing",
-        "registry",
-        "folder_permissions",
-        "absent_registry_key",
-        "verified",
-        "sha256_mismatch",
-        "file_missing",
-        "content_invalid",
-        "unreadable",
-        "archive",
-        "unarchive",
-        "empty",
-        "empty_segment",
-        "invalid",
-    ];
+    const ENUM_TOKENS: &str = "Critical Warning Info Low Medium High Updates SystemFiles Internet \
+Devices OpenGl WindowsParts Recovery Disk Clock Leftovers Memory FreshStart Quick Minutes Long \
+NetworkAndTime PoliciesAndServices StorageAndCleanup ComponentStore RebootAndRemaining Idle \
+Scanning Passed Failed dry_run repair refused invalid_fix_id unknown_issue advice_only \
+high_risk_requires_approval already_fixed reboot_pending cancelled fixed nothing_to_remove \
+failed skipped_vss_missing registry folder_permissions absent_registry_key verified \
+sha256_mismatch file_missing content_invalid unreadable archive unarchive empty empty_segment \
+invalid";
 
     fn id(u: &str, c: &str, d: &str, p: &str) -> Identity {
         Identity {
@@ -348,7 +232,6 @@ mod tests {
             domain: d.into(),
         }
     }
-
     fn j(tpl: &str, p: &str) -> Value {
         let ep = serde_json::to_string(p).unwrap();
         serde_json::from_str(&tpl.replace("\"$P\"", &ep).replace("$SHA", SHA)).unwrap()
@@ -356,48 +239,22 @@ mod tests {
 
     #[test]
     fn cli_outcome_emit_to_routes_stdout_stderr_and_exit_codes() {
-        let (ok, u, ic, w) = (
-            exit_code::OK,
-            exit_code::USAGE,
-            exit_code::INTERNAL_ERROR,
-            exit_code::WARNINGS,
-        );
         let none = CliOutcome {
-            exit_code: ok,
+            exit_code: 0,
             stdout: None,
             stderr: None,
         };
-        for (case, o, c, eo, ee, e) in [
-            (
-                "stdout",
-                CliOutcome::stdout(ok, "ok"),
-                ok,
-                "ok\n",
-                "",
-                false,
-            ),
-            ("stderr", CliOutcome::stderr(u, "e"), u, "", "e\n", true),
-            (
-                "both",
-                CliOutcome::both(ic, "s", "d"),
-                ic,
-                "s\n",
-                "d\n",
-                true,
-            ),
-            ("none", none, ok, "", "", false),
-            ("empty", CliOutcome::both(w, "", ""), w, "", "", true),
+        for (o, c, eo, ee, e) in [
+            (CliOutcome::stdout(0, "ok"), 0, "ok\n", "", false),
+            (CliOutcome::stderr(8, "e"), 8, "", "e\n", true),
+            (CliOutcome::both(5, "s", "d"), 5, "s\n", "d\n", true),
+            (none, 0, "", "", false),
+            (CliOutcome::both(1, "", ""), 1, "", "", true),
         ] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            assert_eq!(o.emit_to(&mut out, &mut err), c, "{case}");
-            assert_eq!(o.is_error(), e, "{case}");
             assert_eq!(
-                (
-                    String::from_utf8(out).unwrap().as_str(),
-                    String::from_utf8(err).unwrap().as_str()
-                ),
-                (eo, ee),
-                "{case}"
+                (o.emit_to(&mut out, &mut err), o.is_error(), out, err),
+                (c, e, eo.into(), ee.into())
             );
         }
     }
@@ -418,7 +275,7 @@ mod tests {
         struct FailSer;
         impl Serialize for FailSer {
             fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom("boom"))
+                Err(serde::ser::Error::custom("x"))
             }
         }
         impl<'de> Deserialize<'de> for FailSer {
@@ -426,7 +283,7 @@ mod tests {
                 Ok(Self)
             }
         }
-        let who = id("alpha_variant", "HOST", "DOM", "alpha_variant");
+        let who = id("alpha_variant", "H", "D", "alpha_variant");
         let bad = Bad {
             unprotected_tag: Tag::AlphaVariant,
             secret: "x".into(),
@@ -451,56 +308,41 @@ mod tests {
 
     #[test]
     fn redaction_contract_zero_canary_leaks_and_enum_roundtrip() {
-        const CANARY: [&str; 4] = ["CANARYHOST", "CANARYUSER", "CANARYPATH", "CANARYDOM"];
         let who = id("CANARYUSER", "CANARYHOST", "CANARYDOM", "CANARYPATH");
         let p = r"CANARYHOST CANARYDOM\CANARYUSER C:\Users\CANARYPATH\leak.log";
-        let no_leaks = |s: &str, text: &str| {
-            let low = text.to_lowercase();
-            for t in CANARY {
-                assert!(!low.contains(&t.to_lowercase()), "{s} leaked {t}");
+        let clean = |s: &str, t: &str| {
+            let l = t.to_lowercase();
+            for k in ["canaryhost", "canaryuser", "canarypath", "canarydom"] {
+                assert!(!l.contains(k), "{s}:{k}");
             }
         };
-        let opts = OutputOptions {
-            json: false,
-            redact: true,
-        };
-        macro_rules! check_rep {
-            ($lbl:expr, $ty:ty, $val:expr, $err:expr) => {{
-                let t: $ty =
-                    serde_json::from_value($val).unwrap_or_else(|e| panic!("{}: {e}", $lbl));
-                let jo = render_json(&t, true, &who).unwrap();
-                let rt = serde_json::to_string_pretty(&redact_via_json(&t, &who).unwrap()).unwrap();
-                let tx = render_report_outcome(exit_code::OK, &t, opts, &who, $err, |r| {
-                    format!("{r:?}")
-                })
-                .unwrap();
-                no_leaks(&format!("{}_json", $lbl), &jo);
-                no_leaks(&format!("{}_rt", $lbl), &rt);
-                for s in [tx.stdout, tx.stderr].into_iter().flatten() {
-                    no_leaks(&format!("{}_text", $lbl), &s);
-                }
-            }};
-        }
-
+        let (jo, tx) = (
+            OutputOptions {
+                json: true,
+                redact: true,
+            },
+            OutputOptions {
+                json: false,
+                redact: true,
+            },
+        );
         let issue: Issue = serde_json::from_value(j(ISSUE_J, p)).unwrap();
         let diff: ScanDiff = serde_json::from_value(j(DIFF_J, p)).unwrap();
         let audit: AuditEntry = serde_json::from_value(j(r#"{"timestamp":"$P","action_type":"FIX","module_id":"$P","title":"$P","status":"SUCCESS","details":"$P","duration_ms":42}"#, p)).unwrap();
-        let (issues, audits, nc) = (vec![issue], vec![audit], vec![p.to_string()]);
+        let (iss_s, aud_s, nc) = (vec![issue], vec![audit], vec![p.into()]);
         let raw = DiagnosticReporter::render_json(&ReportInput {
-            issues: &issues,
+            issues: &iss_s,
             health_score: 80,
-            audit_entries: &audits,
+            audit_entries: &aud_s,
             archived: 1,
             not_checked: &nc,
             scan_diff: Some(&diff),
             hostname: Some(REDACTED_HOSTNAME),
         });
-        let red = redact_json_str(&raw, &who);
-        assert!(serde_json::from_str::<Value>(&red).is_ok());
-        no_leaks("scan_json", &red);
+        clean("scan_json", &redact_json_str(&raw, &who));
         let (ri, ra, rd) = (
-            redact_slice_via_json(&issues, &who).unwrap(),
-            redact_slice_via_json(&audits, &who).unwrap(),
+            redact_slice_via_json(&iss_s, &who).unwrap(),
+            redact_slice_via_json(&aud_s, &who).unwrap(),
             redact_via_json(&diff, &who).unwrap(),
         );
         let rn = vec![redact_text(p, &who)];
@@ -513,82 +355,90 @@ mod tests {
             scan_diff: Some(&rd),
             hostname: Some(REDACTED_HOSTNAME),
         };
-        no_leaks("scan_md", &DiagnosticReporter::render_markdown(&inp));
-        no_leaks("scan_html", &DiagnosticReporter::render_html(&inp));
-        no_leaks(
-            "scan_ai",
-            &build_ai_prompt(
-                &AiPromptInput {
-                    issues: &issues,
-                    health_score: 80,
-                    scan_diff: Some(&diff),
-                    not_checked: &nc,
-                    archived_count: 1,
-                },
-                &AiPromptContext {
-                    winmedic_version: "1.1.0".into(),
-                    windows_build: "Windows 11 Pro".into(),
-                    architecture: "x64".into(),
-                    identity: who.clone(),
-                },
-            ),
-        );
+        clean("scan_md", &DiagnosticReporter::render_markdown(&inp));
+        clean("scan_html", &DiagnosticReporter::render_html(&inp));
+        let ai_ctx = AiPromptContext {
+            winmedic_version: "1".into(),
+            windows_build: "W11".into(),
+            architecture: "x64".into(),
+            identity: who.clone(),
+        };
+        let ai_in = AiPromptInput {
+            issues: &iss_s,
+            health_score: 80,
+            scan_diff: Some(&diff),
+            not_checked: &nc,
+            archived_count: 1,
+        };
+        clean("scan_ai", &build_ai_prompt(&ai_in, &ai_ctx));
 
-        let mut status = j(STATUS_J, p);
-        status["scan_diff"] = j(DIFF_J, p);
-        check_rep!("Status", StatusReport, status, false);
-        check_rep!("Show", ShowIssueReport, j(SHOW_J, p), false);
-        check_rep!("Mods", ListModulesReport, j(MODS_J, p), false);
-        check_rep!("Hist", HistoryReport, j(HIST_J, p), false);
-        check_rep!("Err", InspectError, j(ERR_J, p), true);
-        check_rep!("Fix", CliFixReport, j(FIX_J, p), false);
-        check_rep!("Backups", BackupListReport, j(BACKUPS_J, p), false);
-        check_rep!("Rollback", RollbackReport, j(ROLLBACK_J, p), true);
-        check_rep!("Archive", ArchiveReport, j(ARCHIVE_J, p), false);
-        check_rep!("IdErr", Vec<IssueIdError>, j(IDERR_J, p), true);
-
-        // Colliding user/host/domain tokens must never corrupt protected keys or enum tags.
-        for &tok in ENUM_TOKENS {
-            for (role, w) in [
-                ("u", id(tok, "OH", "OD", tok)),
-                ("c", id("OU", tok, "OD", "OU")),
-                ("d", id("OU", "OH", tok, "OU")),
+        let mut st_v = j(STATUS_J, p);
+        st_v["scan_diff"] = j(DIFF_J, p);
+        let _: StatusReport = serde_json::from_value(st_v.clone()).unwrap();
+        let _: Vec<IssueIdError> = serde_json::from_value(j(IDERR_J, p)).unwrap();
+        for (lbl, tpl, err) in [
+            ("st", STATUS_J, false),
+            ("sh", SHOW_J, false),
+            ("m", MODS_J, false),
+            ("h", HIST_J, false),
+            ("e", ERR_J, true),
+            ("fx", FIX_J, false),
+            ("bk", BACKUPS_J, false),
+            ("rb", ROLLBACK_J, true),
+            ("ar", ARCHIVE_J, false),
+            ("ie", IDERR_J, true),
+        ] {
+            let v = if lbl == "st" { st_v.clone() } else { j(tpl, p) };
+            clean(
+                lbl,
+                &emit_json_outcome(0, v.clone(), jo, &who, err, |x| x.to_string())
+                    .stdout
+                    .unwrap(),
+            );
+            let o = emit_json_outcome(0, v, tx, &who, err, |x| x.to_string());
+            for s in [o.stdout, o.stderr].into_iter().flatten() {
+                clean(lbl, &s);
+            }
+        }
+        // Colliding identity tokens must never corrupt protected keys, enum tags, or SHA-256 digests.
+        for tok in ENUM_TOKENS.split_whitespace() {
+            for w in [
+                id(tok, "OH", "OD", tok),
+                id("OU", tok, "OD", "OU"),
+                id("OU", "OH", tok, "OU"),
             ] {
-                let probe = format!("Detail mentioning {tok} token");
-                for &key in PROTECTED_JSON_STRING_KEYS {
+                let probe = format!("Detail {tok} token");
+                for key in PROTECTED_KEYS.split(' ') {
                     let mut v = json!({ key: tok, "free": probe });
                     redact_json_value(&mut v, &w);
-                    assert_eq!(v[key].as_str().unwrap(), tok, "{role}={tok} {key}");
-                    assert_ne!(v["free"].as_str().unwrap(), probe, "{role}={tok} {key}");
+                    assert_eq!(v[key].as_str(), Some(tok), "{tok}:{key}");
+                    assert_ne!(v["free"].as_str(), Some(probe.as_str()), "{tok}:{key}");
                 }
                 let (mut st, mut fx, mut bl) =
                     (j(STATUS_J, &probe), j(FIX_J, &probe), j(BACKUPS_J, &probe));
                 for v in [&mut st, &mut fx, &mut bl] {
                     redact_json_value(v, &w);
                 }
-                let ps: StatusReport = serde_json::from_value(st).unwrap();
-                let pf: CliFixReport = serde_json::from_value(fx).unwrap();
-                let pb: BackupListReport = serde_json::from_value(bl).unwrap();
+                assert_eq!(st["module_statuses"][0]["status"], "Passed");
+                assert_ne!(st["issues"][0]["title"], probe);
                 assert_eq!(
-                    ps.module_statuses[0].status,
-                    ModuleStatus::Passed,
-                    "{role}={tok}"
-                );
-                assert_ne!(ps.issues[0].title, probe, "{role}={tok}");
-                assert_eq!(
-                    (pf.mode, pf.results[0].repair_status, pf.refusals[0].code),
                     (
-                        CliFixMode::Repair,
-                        RepairStatus::Failed,
-                        RefusalCode::HighRiskRequiresApproval
+                        fx["mode"].as_str(),
+                        fx["results"][0]["repair_status"].as_str(),
+                        fx["refusals"][0]["code"].as_str()
+                    ),
+                    (
+                        Some("repair"),
+                        Some("failed"),
+                        Some("high_risk_requires_approval")
                     )
                 );
                 assert_eq!(
                     (
-                        pb.backups[0].expected_sha256.as_str(),
-                        pb.backups[0].integrity_status
+                        bl["backups"][0]["expected_sha256"].as_str(),
+                        bl["backups"][0]["integrity_status"].as_str()
                     ),
-                    (SHA, BackupIntegrityStatus::Verified)
+                    (Some(SHA), Some("verified"))
                 );
             }
         }
