@@ -102,6 +102,29 @@ pub fn show_error_dialog(title: &str, text: &str) {
     eprintln!("{title}: {text}");
 }
 
+/// Display an informational message box when no console is attached.
+#[cfg(windows)]
+pub fn show_info_dialog(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_info_dialog(title: &str, text: &str) {
+    println!("{title}: {text}");
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::release_console_if_owned;

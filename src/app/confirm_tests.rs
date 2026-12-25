@@ -124,8 +124,7 @@ fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
         r"C:\Users\Test\AppData\Local\Microsoft\WinGet\Packages\SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe\winmedic.exe",
     );
     let winget_body = ConfirmRequest::remove_body_for_exe(Some(winget_exe));
-    assert!(winget_body.len() > ConfirmRequest::remove_body_for_exe(None).len());
-    assert!(winget_body.iter().any(|l| l.contains("WinGet")));
+    assert!(winget_body.iter().any(|l| l.contains("winget uninstall")));
 
     let mut app = App::new();
     app.request_remove();

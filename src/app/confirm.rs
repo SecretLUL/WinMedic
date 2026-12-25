@@ -213,14 +213,12 @@ impl ConfirmRequest {
                 .map(|canon| crate::utils::acl::plain(&canon))
                 .unwrap_or_else(|_| path.to_path_buf())
         });
-        let from_winget = resolved
+        let winget_code = resolved
             .as_deref()
-            .and_then(self_remove::winget_product_code)
-            .is_some();
+            .and_then(self_remove::winget_product_code);
         let from_chocolatey = resolved
             .as_deref()
-            .and_then(self_remove::chocolatey_exe)
-            .is_some();
+            .is_some_and(self_remove::is_chocolatey_install);
         let config_dir = AppConfig::config_path()
             .parent()
             .map(std::path::Path::to_path_buf);
@@ -228,9 +226,8 @@ impl ConfirmRequest {
             .parent()
             .map(std::path::Path::to_path_buf);
         let mut body = vec![
-            "WinMedic closes and deletes itself, with everything it keeps on this PC:".to_string(),
+            "WinMedic closes and removes its data, registry anchors, and legacy tasks:".to_string(),
             String::new(),
-            format!("  • the program: {}", shown(resolved)),
         ];
         if config_dir == backup_root {
             body.push(format!(
@@ -244,13 +241,16 @@ impl ConfirmRequest {
             ));
             body.push(format!("  • registry backups: {}", shown(backup_root)));
         }
-        if from_winget {
-            body.push("  • WinGet's entry for WinMedic".to_string());
-        }
-        if from_chocolatey {
-            body.push("  • Chocolatey's entry for WinMedic".to_string());
-        }
+        let exe_hint = if let Some(code) = winget_code {
+            format!("Then remove the program with: winget uninstall --product-code {code}")
+        } else if from_chocolatey {
+            "Then remove the program with: choco uninstall winmedic".to_string()
+        } else {
+            format!("Then delete the program file: {}", shown(resolved))
+        };
         body.extend([
+            String::new(),
+            exe_hint,
             String::new(),
             "Without the backups, earlier repairs can no longer be undone from WinMedic."
                 .to_string(),

@@ -61,6 +61,37 @@ impl TempDir {
         std::fs::write(&full, contents).expect("failed to write temp file");
         full
     }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut found: Vec<String> = std::fs::read_dir(&self.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+/// Create an NTFS directory junction `link -> target` without opening a window.
+#[cfg(windows)]
+pub fn create_junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let cmd = crate::utils::cmd::system_program("cmd.exe").expect("cmd.exe in System32");
+    let out = std::process::Command::new(cmd)
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("cmd.exe mklink /J failed to start");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 impl Drop for TempDir {
