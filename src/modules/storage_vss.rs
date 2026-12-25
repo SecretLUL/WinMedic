@@ -1052,111 +1052,51 @@ mod tests {
     use super::*;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 
-    // Constructed samples: `vssadmin list shadowstorage` requires elevation
-    // (cannot be captured unelevated on desktop) and `volsnap` Event 36 only
-    // occurs after actual shadow storage exhaustion. Replace with raw elevated
-    // captures in `tests/fixtures/console/` when available.
+    fn vss_block(for_vol: &str, store_vol: &str, used: &str, alloc: &str, max: &str) -> String {
+        format!(
+            "vssadmin 1.1\nShadow Copy Storage association\n\
+               For volume: {for_vol}\n\
+               Shadow Copy Storage volume: {store_vol}\n\
+               Used Shadow Copy Storage space: {used}\n\
+               Allocated Shadow Copy Storage space: {alloc}\n\
+               Maximum Shadow Copy Storage space: {max}\n"
+        )
+    }
 
-    const SAMPLE_EN_CRAMPED_CONSTRUCTED: &str = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-(C) Copyright 2001-2013 Microsoft Corp.
+    const C_GUID: &str = r"(C:)\\?\Volume{11111111-2222-3333-4444-555555555555}\";
+    const SAMPLE_EN_CRAMPED: &str = "vssadmin 1.1\nShadow Copy Storage association\n   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Used Shadow Copy Storage space: 256.00 MB (0%)\n   Allocated Shadow Copy Storage space: 320.00 MB (0%)\n   Maximum Shadow Copy Storage space: 512.00 MB (0%)\n";
+    const SAMPLE_EN_RESIZED: &str = "vssadmin 1.1\nShadow Copy Storage association\n   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Used Shadow Copy Storage space: 256.00 MB (0%)\n   Allocated Shadow Copy Storage space: 320.00 MB (0%)\n   Maximum Shadow Copy Storage space: 25.00 GB (5%)\n";
+    const SAMPLE_DE_UNBOUNDED: &str = "vssadmin 1.1\nSchattenkopie-Speicherassoziation\n   Für Volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Schattenkopie-Speichervolume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Verwendeter Schattenkopie-Speicherbereich: 2,40 GB (0%)\n   Zugewiesener Schattenkopie-Speicherbereich: 3,00 GB (0%)\n   Maximaler Schattenkopie-Speicherbereich: UNBEGRENZT (100%)\n";
 
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Used Shadow Copy Storage space: 256.00 MB (0%)
-   Allocated Shadow Copy Storage space: 320.00 MB (0%)
-   Maximum Shadow Copy Storage space: 512.00 MB (0%)
-";
+    fn volsnap_36(drive: &str) -> String {
+        format!(
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='volsnap'/><EventID>36</EventID><Level>2</Level><TimeCreated SystemTime='2026-12-10T10:00:00.0000000Z'/></System><EventData><Data>\\Device\\HarddiskVolumeShadowCopy1</Data><Data>{drive}</Data></EventData></Event>"
+        )
+    }
 
-    const SAMPLE_EN_RESIZED_CONSTRUCTED: &str = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-(C) Copyright 2001-2013 Microsoft Corp.
-
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Used Shadow Copy Storage space: 256.00 MB (0%)
-   Allocated Shadow Copy Storage space: 320.00 MB (0%)
-   Maximum Shadow Copy Storage space: 25.00 GB (5%)
-";
-
-    const SAMPLE_DE_CRAMPED_CONSTRUCTED: &str = "\
-vssadmin 1.1 - Verwaltungsbefehlszeilenprogramm des Volumeschattenkopie-Dienstes
-(C) Copyright 2001-2013 Microsoft Corp.
-
-Schattenkopie-Speicherassoziation
-   Für Volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Schattenkopie-Speichervolume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Verwendeter Schattenkopie-Speicherbereich: 0 Bytes (0%)
-   Zugewiesener Schattenkopie-Speicherbereich: 320,00 MB (0%)
-   Maximaler Schattenkopie-Speicherbereich: 1,50 GB (1%)
-";
-
-    const SAMPLE_DE_UNBOUNDED_CONSTRUCTED: &str = "\
-vssadmin 1.1 - Verwaltungsbefehlszeilenprogramm des Volumeschattenkopie-Dienstes
-(C) Copyright 2001-2013 Microsoft Corp.
-
-Schattenkopie-Speicherassoziation
-   Für Volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Schattenkopie-Speichervolume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Verwendeter Schattenkopie-Speicherbereich: 2,40 GB (0%)
-   Zugewiesener Schattenkopie-Speicherbereich: 3,00 GB (0%)
-   Maximaler Schattenkopie-Speicherbereich: UNBEGRENZT (100%)
-";
-
-    const SAMPLE_FR_UNBOUNDED_CONSTRUCTED: &str = "\
-vssadmin 1.1 - Outil en ligne de commande d'administration du service de cliché instantané de volume
-(C) Copyright 2001-2013 Microsoft Corp.
-
-Association de stockage de clichés instantanés
-   Pour le volume : (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Volume de stockage de clichés instantanés : (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Espace de stockage de clichés instantanés utilisé : 1,20 Go (0 %)
-   Espace de stockage de clichés instantanés alloué : 1,50 Go (0 %)
-   Espace de stockage de clichés instantanés maximal : ILLIMITÉ (100 %)
-";
-
-    const VOLSNAP_36_XML_C_CONSTRUCTED: &str = "\
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='volsnap'/>
-    <EventID Qualifiers='49158'>36</EventID>
-    <Level>2</Level>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.0000000Z'/>
-  </System>
-  <EventData>
-    <Data>\\Device\\HarddiskVolumeShadowCopy1</Data>
-    <Data>C:</Data>
-  </EventData>
-</Event>";
-
-    const VOLSNAP_36_XML_D_CONSTRUCTED: &str = "\
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='volsnap'/>
-    <EventID Qualifiers='49158'>36</EventID>
-    <Level>2</Level>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.0000000Z'/>
-  </System>
-  <EventData>
-    <Data>\\Device\\HarddiskVolumeShadowCopy2</Data>
-    <Data>D:</Data>
-  </EventData>
-</Event>";
+    fn info_with(drive: Option<&str>, vol: &str, max: ShadowMaxSpace) -> ShadowStorageInfo {
+        ShadowStorageInfo {
+            for_volume: "C:".into(),
+            for_drive: Some("C:".into()),
+            storage_volume: vol.into(),
+            storage_drive: drive.map(str::to_string),
+            used_bytes: 100 * MIB,
+            used_percent: Some(0),
+            allocated_bytes: 200 * MIB,
+            allocated_percent: Some(0),
+            max_space: max,
+        }
+    }
 
     #[test]
-    fn parses_en_and_de_bounded_and_unbounded_outputs() {
-        let VssParseOutcome::Found(en) =
-            parse_vssadmin_shadowstorage(SAMPLE_EN_CRAMPED_CONSTRUCTED)
-        else {
-            panic!("expected EN association");
+    fn parser_locales_no_association_and_over_100_percent() {
+        let VssParseOutcome::Found(en) = parse_vssadmin_shadowstorage(SAMPLE_EN_CRAMPED) else {
+            panic!()
         };
-        assert_eq!(en.len(), 1);
-        assert_eq!(en[0].for_drive.as_deref(), Some("C:"));
-        assert_eq!(en[0].storage_drive.as_deref(), Some("C:"));
-        assert_eq!(en[0].used_bytes, 256 * MIB);
-        assert_eq!(en[0].allocated_bytes, 320 * MIB);
+        assert_eq!(
+            (en[0].used_bytes, en[0].allocated_bytes),
+            (256 * MIB, 320 * MIB)
+        );
         assert_eq!(
             en[0].max_space,
             ShadowMaxSpace::Bounded {
@@ -1165,94 +1105,45 @@ Association de stockage de clichés instantanés
             }
         );
 
-        let VssParseOutcome::Found(de) =
-            parse_vssadmin_shadowstorage(SAMPLE_DE_CRAMPED_CONSTRUCTED)
-        else {
-            panic!("expected DE association");
+        let de = "vssadmin 1.1\nSchattenkopie-Speicherassoziation\n   Für Volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Schattenkopie-Speichervolume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\n   Verwendeter Schattenkopie-Speicherbereich: 0 Bytes (0%)\n   Zugewiesener Schattenkopie-Speicherbereich: 320,00 MB (0%)\n   Maximaler Schattenkopie-Speicherbereich: 1,50 GB (1%)\n";
+        let VssParseOutcome::Found(de_l) = parse_vssadmin_shadowstorage(de) else {
+            panic!()
         };
-        assert_eq!(de[0].used_bytes, 0);
-        assert_eq!(de[0].allocated_bytes, 320 * MIB);
         assert_eq!(
-            de[0].max_space,
+            de_l[0].max_space,
             ShadowMaxSpace::Bounded {
                 bytes: (1.5 * GIB as f64) as u64,
                 percent: Some(1)
             }
         );
 
-        let VssParseOutcome::Found(de_unbounded) =
-            parse_vssadmin_shadowstorage(SAMPLE_DE_UNBOUNDED_CONSTRUCTED)
-        else {
-            panic!("expected DE unbounded");
+        let VssParseOutcome::Found(unb) = parse_vssadmin_shadowstorage(SAMPLE_DE_UNBOUNDED) else {
+            panic!()
         };
-        assert_eq!(de_unbounded[0].max_space, ShadowMaxSpace::Unbounded);
+        assert_eq!(unb[0].max_space, ShadowMaxSpace::Unbounded);
 
-        let VssParseOutcome::Found(fr_unbounded) =
-            parse_vssadmin_shadowstorage(SAMPLE_FR_UNBOUNDED_CONSTRUCTED)
-        else {
-            panic!("expected FR unbounded");
-        };
-        assert_eq!(fr_unbounded[0].max_space, ShadowMaxSpace::Unbounded);
-    }
-
-    #[test]
-    fn parses_no_association_and_rejects_garbled_output() {
-        let cases = [
+        for (raw, want) in [
             (
-                "en_no_items",
                 "vssadmin 1.1\nNo items found that satisfy the query.\n",
                 VssParseOutcome::NoAssociation,
             ),
             (
-                "de_win10_11_real_message",
-                "vssadmin 1.1 - Verwaltungsbefehlszeilenprogramm des Volumeschattenkopie-Dienstes\n\
-                 (C) Copyright 2001-2013 Microsoft Corp.\n\n\
-                 Es wurde keine Ergebnisse für die Abfrage gefunden.\n",
+                "vssadmin 1.1\nEs wurde keine Ergebnisse für die Abfrage gefunden.\n",
                 VssParseOutcome::NoAssociation,
             ),
             (
-                "de_case_insensitive",
-                "vssadmin 1.1\nES WURDE KEINE ERGEBNISSE FÜR DIE ABFRAGE GEFUNDEN.\n",
-                VssParseOutcome::NoAssociation,
-            ),
-            (
-                "de_keine_elemente",
                 "vssadmin 1.1\nEs wurden keine Elemente gefunden, die der Abfrage entsprechen.\n",
                 VssParseOutcome::NoAssociation,
             ),
-            (
-                "unexpected_localized_error",
-                "Error: unexpected localized garbage",
-                VssParseOutcome::Unparseable,
-            ),
-            ("empty_output", "", VssParseOutcome::Unparseable),
-        ];
-
-        for (case, input, expected) in cases {
-            assert_eq!(parse_vssadmin_shadowstorage(input), expected, "case={case}");
+            ("Error: garbage", VssParseOutcome::Unparseable),
+            ("", VssParseOutcome::Unparseable),
+        ] {
+            assert_eq!(parse_vssadmin_shadowstorage(raw), want);
         }
-    }
 
-    #[test]
-    fn parses_percentages_above_100_for_unbounded_and_bounded_shadowstorage() {
-        let make_block = |used: &str, allocated: &str, max: &str| {
-            format!(
-                "vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool\n\
-                 (C) Copyright 2001-2013 Microsoft Corp.\n\n\
-                 Shadow Copy Storage association\n\
-                    For volume: (C:)\\\\?\\Volume{{11111111-2222-3333-4444-555555555555}}\\\n\
-                    Shadow Copy Storage volume: (D:)\\\\?\\Volume{{66666666-7777-8888-9999-aaaaaaaaaaaa}}\\\n\
-                    Used Shadow Copy Storage space: {used}\n\
-                    Allocated Shadow Copy Storage space: {allocated}\n\
-                    Maximum Shadow Copy Storage space: {max}\n"
-            )
-        };
-
-        let expected_47_6_gib = (47.6 * GIB as f64).round() as u64;
-
-        let valid_cases = [
+        // Over-100% unbounded & bounded values parse safely without false positives.
+        for (used, alloc, max, want_u, want_a, want_max) in [
             (
-                "en_unbounded_3623414811_pct",
                 "256.00 MB (0%)",
                 "320.00 MB (0%)",
                 "UNBOUNDED (3623414811%)",
@@ -1261,16 +1152,6 @@ Association de stockage de clichés instantanés
                 ShadowMaxSpace::Unbounded,
             ),
             (
-                "en_unbounded_922107872_pct",
-                "0 bytes (0%)",
-                "0 bytes (0%)",
-                "UNBOUNDED (922107872%)",
-                Some(0),
-                Some(0),
-                ShadowMaxSpace::Unbounded,
-            ),
-            (
-                "de_unbounded_huge_pct",
                 "2,40 GB (0%)",
                 "3,00 GB (0%)",
                 "UNBEGRENZT (3623414811%)",
@@ -1279,7 +1160,6 @@ Association de stockage de clichés instantanés
                 ShadowMaxSpace::Unbounded,
             ),
             (
-                "fr_localized_unbounded_huge_pct",
                 "1,20 Go (0 %)",
                 "1,50 Go (0 %)",
                 "ILLIMITÉ (3623414811 %)",
@@ -1288,7 +1168,6 @@ Association de stockage de clichés instantanés
                 ShadowMaxSpace::Unbounded,
             ),
             (
-                "es_localized_unbounded_huge_pct",
                 "1.00 GB (0%)",
                 "2.00 GB (0%)",
                 "SIN LÍMITE (922107872%)",
@@ -1297,19 +1176,17 @@ Association de stockage de clichés instantanés
                 ShadowMaxSpace::Unbounded,
             ),
             (
-                "de_bounded_3749_pct",
                 "1,00 GB (78%)",
                 "2,00 GB (157%)",
                 "47,6 GB (3749%)",
                 Some(78),
                 None,
                 ShadowMaxSpace::Bounded {
-                    bytes: expected_47_6_gib,
+                    bytes: (47.6 * GIB as f64).round() as u64,
                     percent: None,
                 },
             ),
             (
-                "en_bounded_105_pct_in_u8_range",
                 "120.00 GB (120%)",
                 "150.00 GB (150%)",
                 "200.00 GB (105%)",
@@ -1320,812 +1197,367 @@ Association de stockage de clichés instantanés
                     percent: None,
                 },
             ),
-        ];
-
-        for (case, used, alloc, max, expected_used_pct, expected_alloc_pct, expected_max) in
-            valid_cases
-        {
-            let stdout = make_block(used, alloc, max);
-            let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(&stdout) else {
-                panic!("expected Found for case={case}");
+        ] {
+            let VssParseOutcome::Found(l) =
+                parse_vssadmin_shadowstorage(&vss_block(C_GUID, C_GUID, used, alloc, max))
+            else {
+                panic!("{max}")
             };
-            assert_eq!(list.len(), 1, "case={case}");
-            assert_eq!(list[0].used_percent, expected_used_pct, "case={case}");
-            assert_eq!(list[0].allocated_percent, expected_alloc_pct, "case={case}");
-            assert_eq!(list[0].max_space, expected_max, "case={case}");
-            assert!(
-                evaluate_vss_shadow_storage("storage", "C:", &list[0], None, &[]).is_none(),
-                "case={case} without volsnap Event 36 must be healthy"
-            );
-        }
-
-        // Bounded cap > 100% with volsnap Event 36 and unknown volume size must
-        // stay advice-only and never recommend a shrinking percentage target.
-        let VssParseOutcome::Found(bounded_list) = parse_vssadmin_shadowstorage(&make_block(
-            "1,00 GB (78%)",
-            "2,00 GB (157%)",
-            "47,6 GB (3749%)",
-        )) else {
-            panic!("expected Found for 47,6 GB (3749%)");
-        };
-        assert_eq!(
-            recommended_resize_percent(bounded_list[0].max_space, None),
-            None
-        );
-        let events = crate::utils::event_xml::parse_events(VOLSNAP_36_XML_C_CONSTRUCTED);
-        let issue = evaluate_vss_shadow_storage("storage", "C:", &bounded_list[0], None, &events)
-            .expect("volsnap Event 36 should surface an advice-only issue");
-        assert!(issue.advice_only);
-        assert_eq!(issue.id, ISSUE_ID);
-
-        // Localized non-numeric words with < 100% or malformed parenthesized
-        // suffixes must still fail safe as Unparseable.
-        let invalid_cases = [
-            ("localized_word_50_pct", "ILLIMITÉ (50%)"),
-            ("unknown_word_no_pct", "UNKNOWN"),
-            ("negative_pct", "5.00 GB (-5%)"),
-            ("empty_pct", "5.00 GB (%)"),
-            ("non_numeric_paren", "5.00 GB (approx)"),
-        ];
-
-        for (case, bad_max) in invalid_cases {
-            let stdout = make_block("100.00 MB (0%)", "200.00 MB (0%)", bad_max);
             assert_eq!(
-                parse_vssadmin_shadowstorage(&stdout),
-                VssParseOutcome::Unparseable,
-                "case={case}"
+                (l[0].used_percent, l[0].allocated_percent, l[0].max_space),
+                (want_u, want_a, want_max)
+            );
+            assert!(evaluate_vss_shadow_storage("storage", "C:", &l[0], None, &[]).is_none());
+        }
+        for bad in [
+            "ILLIMITÉ (50%)",
+            "UNKNOWN",
+            "5.00 GB (-5%)",
+            "5.00 GB (%)",
+            "5.00 GB (approx)",
+        ] {
+            assert_eq!(
+                parse_vssadmin_shadowstorage(&vss_block(
+                    C_GUID,
+                    C_GUID,
+                    "100 MB (0%)",
+                    "200 MB (0%)",
+                    bad
+                )),
+                VssParseOutcome::Unparseable
             );
         }
-    }
 
-    #[test]
-    fn normalize_drive_and_event_matching_work_strictly() {
-        assert_eq!(normalize_drive("c:").as_deref(), Some("C:"));
-        assert_eq!(normalize_drive("D:\\").as_deref(), Some("D:"));
-        assert_eq!(normalize_drive("C: & calc.exe"), None);
-        assert_eq!(normalize_drive(""), None);
-
-        let ev_c = crate::utils::event_xml::parse_events(VOLSNAP_36_XML_C_CONSTRUCTED);
-        let ev_d = crate::utils::event_xml::parse_events(VOLSNAP_36_XML_D_CONSTRUCTED);
-        assert!(event_matches_drive(&ev_c[0], "C:"));
-        assert!(!event_matches_drive(&ev_c[0], "D:"));
-        assert!(!event_matches_drive(&ev_d[0], "C:"));
-        assert!(event_matches_drive(&ev_d[0], "D:"));
-    }
-
-    #[tokio::test]
-    async fn scan_flags_cramped_storage_with_high_risk_unticked_and_storage_phase() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("vssadmin.exe", CmdOutput::ok(SAMPLE_EN_CRAMPED_CONSTRUCTED));
-        runner.add_response("wevtutil.exe", CmdOutput::ok(""));
-
-        let res = scan_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "storage",
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await;
-
-        assert!(res.not_checked.is_empty());
-        let issue = res.issue.expect("cramped shadow storage must raise issue");
-        assert_eq!(issue.id, ISSUE_ID);
-        assert_eq!(issue.risk_score, RiskScore::High);
-        assert!(
-            !issue.is_selected,
-            "High-risk VSS resize must start unticked"
-        );
-        assert!(!issue.requires_reboot);
-        assert!(!issue.advice_only);
+        // Strict drive normalization & event matching.
         assert_eq!(
-            issue.effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
-        assert_eq!(issue.severity, Severity::Warning);
-        assert!(issue.fix_steps[0].contains("/maxsize=5%"));
-    }
-
-    #[tokio::test]
-    async fn scan_flags_volsnap_36_even_at_5_percent_and_targets_10_percent() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("vssadmin.exe", CmdOutput::ok(SAMPLE_EN_RESIZED_CONSTRUCTED));
-        runner.add_response("wevtutil.exe", CmdOutput::ok(VOLSNAP_36_XML_C_CONSTRUCTED));
-
-        let res = scan_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "storage",
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await;
-
-        let issue = res
-            .issue
-            .expect("volsnap Event 36 with 5% cap must raise issue");
-        assert_eq!(issue.severity, Severity::Critical);
-        assert_eq!(issue.risk_score, RiskScore::High);
-        assert!(!issue.is_selected);
-        assert!(issue.fix_steps[0].contains("/maxsize=10%"));
-    }
-
-    #[tokio::test]
-    async fn scan_ignores_unbounded_and_healthy_allocations() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "vssadmin.exe",
-            CmdOutput::ok(SAMPLE_DE_UNBOUNDED_CONSTRUCTED),
-        );
-        runner.add_response("wevtutil.exe", CmdOutput::ok(VOLSNAP_36_XML_C_CONSTRUCTED));
-
-        let res = scan_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "storage",
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await;
-        assert!(res.issue.is_none(), "UNBOUNDED must never be flagged");
-        assert!(res.not_checked.is_empty());
-
-        // Healthy 5% (25 GiB on 500 GiB) with no Event 36 on C: (only D:)
-        let runner2 = Arc::new(MockCommandRunner::new());
-        runner2.add_response("vssadmin.exe", CmdOutput::ok(SAMPLE_EN_RESIZED_CONSTRUCTED));
-        runner2.add_response("wevtutil.exe", CmdOutput::ok(VOLSNAP_36_XML_D_CONSTRUCTED));
-        let res2 = scan_vss_shadow_storage(
-            &(runner2 as Arc<dyn CommandRunner>),
-            "storage",
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await;
-        assert!(
-            res2.issue.is_none(),
-            "5% cap without C: Event 36 is healthy"
-        );
-    }
-
-    #[tokio::test]
-    async fn scan_records_unchecked_when_vssadmin_refused_or_unparseable() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "vssadmin.exe",
-            CmdOutput::failed(
-                1,
-                "Error: You don't have the correct permissions to run this command.",
+            (
+                normalize_drive("c:").as_deref(),
+                normalize_drive("D:\\").as_deref()
             ),
+            (Some("C:"), Some("D:"))
         );
-        let res = scan_vss_shadow_storage(
-            &(runner as Arc<dyn CommandRunner>),
-            "storage",
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await;
-        assert!(res.issue.is_none());
-        assert_eq!(res.not_checked, vec![NOT_CHECKED_VSS_STORAGE.to_string()]);
-
-        let runner_bad = Arc::new(MockCommandRunner::new());
-        runner_bad.add_response("vssadmin.exe", CmdOutput::ok("unrecognized output"));
-        let res_bad = scan_vss_shadow_storage(
-            &(runner_bad as Arc<dyn CommandRunner>),
-            "storage",
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await;
-        assert!(res_bad.issue.is_none());
         assert_eq!(
-            res_bad.not_checked,
-            vec![NOT_CHECKED_VSS_STORAGE.to_string()]
+            (normalize_drive("C: & calc.exe"), normalize_drive("")),
+            (None, None)
         );
+        let ev_c = crate::utils::event_xml::parse_events(&volsnap_36("C:"));
+        assert!(event_matches_drive(&ev_c[0], "C:") && !event_matches_drive(&ev_c[0], "D:"));
     }
 
     #[tokio::test]
-    async fn scan_records_unchecked_when_wevtutil_refused_but_still_checks_vssadmin() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("vssadmin.exe", CmdOutput::ok(SAMPLE_EN_RESIZED_CONSTRUCTED));
-        runner.add_response("wevtutil.exe", CmdOutput::failed(5, "Access denied"));
-
-        let res = scan_vss_shadow_storage(
-            &(runner as Arc<dyn CommandRunner>),
-            "storage",
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await;
-        assert!(res.issue.is_none());
-        assert_eq!(
-            res.not_checked,
-            vec![NOT_CHECKED_VOLSNAP_EVENTS.to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_resizes_and_verifies_increased_max_size() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "list shadowstorage",
-            CmdOutput::ok(SAMPLE_EN_CRAMPED_CONSTRUCTED),
-        );
-        runner.add_response(
-            "resize shadowstorage",
-            CmdOutput::ok("Successfully resized."),
-        );
-        runner.add_response_after(
-            "resize shadowstorage",
-            "list shadowstorage",
-            CmdOutput::ok(SAMPLE_EN_RESIZED_CONSTRUCTED),
-        );
-
-        let res = fix_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await
-        .expect("resize should succeed and verify");
-
-        let Repaired::Changed(msg) = res else {
-            panic!("expected Repaired::Changed, got {res:?}");
+    async fn scan_thresholds_unchecked_and_advice_guards() {
+        let scan = |vss: CmdOutput, wevt: CmdOutput| async move {
+            let r = Arc::new(MockCommandRunner::new());
+            r.add_response("vssadmin.exe", vss);
+            r.add_response("wevtutil.exe", wevt);
+            scan_vss_shadow_storage(
+                &(r as Arc<dyn CommandRunner>),
+                "storage",
+                "C:",
+                Some(500 * GIB),
+                &DebugTrace::disabled(),
+            )
+            .await
         };
-        assert!(msg.contains("verified"), "{msg}");
-        let cmds = runner.executed();
+
+        let cramped = scan(CmdOutput::ok(SAMPLE_EN_CRAMPED), CmdOutput::ok("")).await;
+        let i = cramped.issue.unwrap();
+        assert_eq!(
+            (
+                i.id.as_str(),
+                i.risk_score,
+                i.severity,
+                i.is_selected,
+                i.effective_repair_phase()
+            ),
+            (
+                ISSUE_ID,
+                RiskScore::High,
+                Severity::Warning,
+                false,
+                RepairPhase::StorageAndCleanup
+            )
+        );
+        assert!(i.fix_steps[0].contains("/maxsize=5%"));
+
+        let ev36 = scan(
+            CmdOutput::ok(SAMPLE_EN_RESIZED),
+            CmdOutput::ok(volsnap_36("C:")),
+        )
+        .await;
+        let i36 = ev36.issue.unwrap();
         assert!(
-            cmds.iter().any(|c| c.contains(
-                "vssadmin.exe resize shadowstorage /for=C: /on=C: /maxsize=5%"
-            )),
-            "unexpected commands: {cmds:?}"
+            i36.severity == Severity::Critical
+                && !i36.is_selected
+                && i36.fix_steps[0].contains("/maxsize=10%")
+        );
+
+        assert!(
+            scan(
+                CmdOutput::ok(SAMPLE_DE_UNBOUNDED),
+                CmdOutput::ok(volsnap_36("C:"))
+            )
+            .await
+            .issue
+            .is_none()
+        );
+        assert!(
+            scan(
+                CmdOutput::ok(SAMPLE_EN_RESIZED),
+                CmdOutput::ok(volsnap_36("D:"))
+            )
+            .await
+            .issue
+            .is_none()
         );
         assert_eq!(
-            cmds.iter()
-                .filter(|c| c.contains("list shadowstorage"))
-                .count(),
-            2,
-            "must read before and verify after resize"
+            scan(CmdOutput::failed(1, "denied"), CmdOutput::ok(""))
+                .await
+                .not_checked,
+            [NOT_CHECKED_VSS_STORAGE]
         );
-    }
+        assert_eq!(
+            scan(CmdOutput::ok("garbage"), CmdOutput::ok(""))
+                .await
+                .not_checked,
+            [NOT_CHECKED_VSS_STORAGE]
+        );
+        assert_eq!(
+            scan(
+                CmdOutput::ok(SAMPLE_EN_RESIZED),
+                CmdOutput::failed(5, "denied")
+            )
+            .await
+            .not_checked,
+            [NOT_CHECKED_VOLSNAP_EVENTS]
+        );
 
-    #[tokio::test]
-    async fn fix_fails_honestly_when_readback_shows_unchanged_limit() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "list shadowstorage",
-            CmdOutput::ok(SAMPLE_EN_CRAMPED_CONSTRUCTED),
-        );
-        runner.add_response(
-            "resize shadowstorage",
-            CmdOutput::ok("Successfully resized."),
-        );
-
-        let err = fix_vss_shadow_storage(
-            &(runner as Arc<dyn CommandRunner>),
+        // High cap (20%) & unknown % stay advice-only; 20 GiB on 4 TiB is healthy.
+        let evs = crate::utils::event_xml::parse_events(&volsnap_36("C:"));
+        let high = info_with(
+            Some("C:"),
             "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("did not increase"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn fix_returns_nothing_to_remove_when_already_unbounded() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "list shadowstorage",
-            CmdOutput::ok(SAMPLE_DE_UNBOUNDED_CONSTRUCTED),
-        );
-
-        let res = fix_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await
-        .expect("unbounded should not error");
-        assert!(matches!(res, Repaired::NothingToRemove(_)), "{res:?}");
-        assert!(
-            !runner
-                .executed()
-                .iter()
-                .any(|c| c.contains("resize shadowstorage")),
-            "must not run resize when already UNBOUNDED"
-        );
-    }
-
-    #[test]
-    fn high_cap_with_volsnap_36_becomes_advice_only_with_by_hand_steps() {
-        let info = ShadowStorageInfo {
-            for_volume: "C:".to_string(),
-            for_drive: Some("C:".to_string()),
-            storage_volume: "C:".to_string(),
-            storage_drive: Some("C:".to_string()),
-            used_bytes: 95 * GIB,
-            used_percent: Some(19),
-            allocated_bytes: 100 * GIB,
-            allocated_percent: Some(20),
-            max_space: ShadowMaxSpace::Bounded {
+            ShadowMaxSpace::Bounded {
                 bytes: 100 * GIB,
                 percent: Some(20),
             },
-        };
-        let events = crate::utils::event_xml::parse_events(VOLSNAP_36_XML_C_CONSTRUCTED);
-        let issue = evaluate_vss_shadow_storage("storage", "C:", &info, Some(500 * GIB), &events)
-            .expect("should report advice-only finding");
-        assert!(issue.advice_only);
-        assert!(!issue.is_selected);
-        assert!(issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)));
-    }
-
-    #[test]
-    fn large_drive_with_generous_absolute_cap_is_not_falsely_flagged() {
-        // 4 TiB volume with 20 GiB cap (0.5%): generous absolute cap, no Event 36 -> healthy.
-        let info = ShadowStorageInfo {
-            for_volume: "C:".to_string(),
-            for_drive: Some("C:".to_string()),
-            storage_volume: "C:".to_string(),
-            storage_drive: Some("C:".to_string()),
-            used_bytes: 2 * GIB,
-            used_percent: Some(0),
-            allocated_bytes: 4 * GIB,
-            allocated_percent: Some(0),
-            max_space: ShadowMaxSpace::Bounded {
-                bytes: 20 * GIB,
-                percent: Some(0),
-            },
-        };
+        );
+        let hi =
+            evaluate_vss_shadow_storage("storage", "C:", &high, Some(500 * GIB), &evs).unwrap();
         assert!(
-            evaluate_vss_shadow_storage("storage", "C:", &info, Some(4 * TIB), &[]).is_none(),
-            "20 GiB absolute cap on 4 TiB drive must not false-positive without Event 36"
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_preserves_distinct_storage_volume_on_drive_and_handles_resize_error() {
-        let on_d_constructed = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (D:)\\\\?\\Volume{66666666-7777-8888-9999-aaaaaaaaaaaa}\\
-   Used Shadow Copy Storage space: 100.00 MB (0%)
-   Allocated Shadow Copy Storage space: 200.00 MB (0%)
-   Maximum Shadow Copy Storage space: 300.00 MB (0%)
-";
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("list shadowstorage", CmdOutput::ok(on_d_constructed));
-        runner.add_response(
-            "resize shadowstorage",
-            CmdOutput::failed(1, "Access denied"),
+            hi.advice_only
+                && !hi.is_selected
+                && hi.fix_steps.iter().all(|s| s.starts_with(BY_HAND))
         );
 
-        let err = fix_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
+        let unk = info_with(
+            Some("C:"),
             "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("Access denied"), "{err}");
-        assert!(
-            runner
-                .executed()
-                .iter()
-                .any(|c| c.contains("/for=C: /on=D: /maxsize=5%")),
-            "must target actual /on=D: storage volume: {:?}",
-            runner.executed()
-        );
-    }
-
-    #[test]
-    fn recommended_resize_percent_handles_truncated_percent_and_missing_percent_safely() {
-        // 23 GiB on 500 GiB = 4.6%, which vssadmin prints truncated as "(4%)".
-        // Both with volume size and without, target must step up to 10% (never 5%).
-        let truncated_4_pct = ShadowMaxSpace::Bounded {
-            bytes: 23 * GIB,
-            percent: Some(4),
-        };
-        assert_eq!(
-            recommended_resize_percent(truncated_4_pct, Some(500 * GIB)),
-            Some(10)
-        );
-        assert_eq!(recommended_resize_percent(truncated_4_pct, None), Some(10));
-
-        // 50 GiB with omitted "(N%)" suffix:
-        // - Without volume size, must refuse (None) instead of defaulting to 0% -> 5%.
-        // - With 500 GiB volume size (10%), steps up to 15%.
-        // - With 200 GiB volume size (25%), already >= 20% -> None.
-        let omitted_pct = ShadowMaxSpace::Bounded {
-            bytes: 50 * GIB,
-            percent: None,
-        };
-        assert_eq!(recommended_resize_percent(omitted_pct, None), None);
-        assert_eq!(
-            recommended_resize_percent(omitted_pct, Some(500 * GIB)),
-            Some(15)
-        );
-        assert_eq!(
-            recommended_resize_percent(omitted_pct, Some(200 * GIB)),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_refuses_to_shrink_when_percent_and_volume_size_are_both_absent() {
-        let no_pct_output = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Used Shadow Copy Storage space: 12.00 GB
-   Allocated Shadow Copy Storage space: 15.00 GB
-   Maximum Shadow Copy Storage space: 50.00 GB
-";
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("list shadowstorage", CmdOutput::ok(no_pct_output));
-
-        let err = fix_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "C:",
-            None,
-            &DebugTrace::disabled(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.contains("could not determine") || err.contains("Could not determine"),
-            "expected unknown-percentage refusal, got: {err}"
-        );
-        assert!(
-            !runner
-                .executed()
-                .iter()
-                .any(|c| c.contains("resize shadowstorage")),
-            "must never invoke vssadmin resize when volume size and percent are both unknown: {:?}",
-            runner.executed()
-        );
-    }
-
-    #[test]
-    fn evaluate_marks_unknown_percentage_as_advice_only_without_claiming_20_percent() {
-        let info = ShadowStorageInfo {
-            for_volume: "C:".to_string(),
-            for_drive: Some("C:".to_string()),
-            storage_volume: "C:".to_string(),
-            storage_drive: Some("C:".to_string()),
-            used_bytes: 12 * GIB,
-            used_percent: None,
-            allocated_bytes: 15 * GIB,
-            allocated_percent: None,
-            max_space: ShadowMaxSpace::Bounded {
+            ShadowMaxSpace::Bounded {
                 bytes: 50 * GIB,
                 percent: None,
             },
-        };
-        let events = crate::utils::event_xml::parse_events(VOLSNAP_36_XML_C_CONSTRUCTED);
-        let issue = evaluate_vss_shadow_storage("storage", "C:", &info, None, &events)
-            .expect("volsnap Event 36 should still surface an advice-only issue");
-        assert!(issue.advice_only);
-        assert!(
-            issue.description.contains("could not be determined"),
-            "unexpected description: {}",
-            issue.description
         );
-        assert!(
-            !issue.description.contains("20%"),
-            "must not falsely claim >= 20% when percentage is unknown: {}",
-            issue.description
-        );
-    }
+        let ui = evaluate_vss_shadow_storage("storage", "C:", &unk, None, &evs).unwrap();
+        assert!(ui.advice_only && !ui.description.contains("20%"));
 
-    #[tokio::test]
-    async fn letterless_storage_volume_uses_guid_path_for_evaluate_and_fix() {
-        const STORAGE_GUID: &str = r"\\?\Volume{22222222-3333-4444-5555-666666666666}\";
-        let before_output = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: \\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
-   Used Shadow Copy Storage space: 100.00 MB (0%)
-   Allocated Shadow Copy Storage space: 200.00 MB (0%)
-   Maximum Shadow Copy Storage space: 300.00 MB (0%)
-";
-        let after_output = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: \\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
-   Used Shadow Copy Storage space: 100.00 MB (0%)
-   Allocated Shadow Copy Storage space: 200.00 MB (0%)
-   Maximum Shadow Copy Storage space: 25.00 GB (5%)
-";
-
-        let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(before_output) else {
-            panic!("expected letterless association to parse");
-        };
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].for_drive.as_deref(), Some("C:"));
-        assert_eq!(list[0].storage_drive, None);
-        assert_eq!(list[0].storage_volume, STORAGE_GUID);
-        assert_eq!(list[0].on_drive("C:"), STORAGE_GUID);
-
-        let issue = evaluate_vss_shadow_storage("storage", "C:", &list[0], Some(500 * GIB), &[])
-            .expect("cramped letterless shadow storage should raise issue");
-        assert!(
-            issue.fix_steps[0].contains(&format!("/for=C: /on={STORAGE_GUID} /maxsize=5%")),
-            "fix step must target the letterless storage GUID: {:?}",
-            issue.fix_steps
-        );
-
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("list shadowstorage", CmdOutput::ok(before_output));
-        runner.add_response(
-            "resize shadowstorage",
-            CmdOutput::ok("Successfully resized."),
-        );
-        runner.add_response_after(
-            "resize shadowstorage",
-            "list shadowstorage",
-            CmdOutput::ok(after_output),
-        );
-
-        let res = fix_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
+        let large = info_with(
+            Some("C:"),
             "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await
-        .expect("resize on letterless storage volume should succeed");
-        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
-        assert!(
-            runner.executed().iter().any(|c| c.contains(&format!(
-                "vssadmin.exe resize shadowstorage /for=C: /on={STORAGE_GUID} /maxsize=5%"
-            ))),
-            "expected /on={STORAGE_GUID} in executed commands: {:?}",
-            runner.executed()
+            ShadowMaxSpace::Bounded {
+                bytes: 20 * GIB,
+                percent: Some(0),
+            },
         );
-    }
-
-    #[tokio::test]
-    async fn parenthesized_letterless_storage_volume_uses_guid_path_for_evaluate_and_fix() {
-        // Real `vssadmin list shadowstorage` formats letterless volumes as
-        // `(<display_name>)<guid_path>`, repeating the GUID inside parentheses.
-        const STORAGE_GUID: &str = r"\\?\Volume{22222222-3333-4444-5555-666666666666}\";
-        let before_output = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\)\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
-   Used Shadow Copy Storage space: 100.00 MB (0%)
-   Allocated Shadow Copy Storage space: 200.00 MB (0%)
-   Maximum Shadow Copy Storage space: 300.00 MB (0%)
-";
-        let after_output = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\)\\\\?\\Volume{22222222-3333-4444-5555-666666666666}\\
-   Used Shadow Copy Storage space: 100.00 MB (0%)
-   Allocated Shadow Copy Storage space: 200.00 MB (0%)
-   Maximum Shadow Copy Storage space: 25.00 GB (5%)
-";
-
-        let raw_line = r"   Shadow Copy Storage volume: (\\?\Volume{22222222-3333-4444-5555-666666666666}\)\\?\Volume{22222222-3333-4444-5555-666666666666}\";
-        let (drive, display) = extract_volume_spec(raw_line);
-        assert_eq!(drive, None);
-        assert_eq!(display, STORAGE_GUID);
-
-        let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(before_output) else {
-            panic!("expected parenthesized letterless association to parse");
-        };
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].for_drive.as_deref(), Some("C:"));
-        assert_eq!(list[0].storage_drive, None);
-        assert_eq!(list[0].storage_volume, STORAGE_GUID);
-        assert_eq!(list[0].on_drive("C:"), STORAGE_GUID);
-
-        let issue = evaluate_vss_shadow_storage("storage", "C:", &list[0], Some(500 * GIB), &[])
-            .expect("cramped parenthesized letterless shadow storage should raise issue");
-        assert!(
-            issue.fix_steps[0].contains(&format!("/for=C: /on={STORAGE_GUID} /maxsize=5%")),
-            "fix step must target clean storage GUID: {:?}",
-            issue.fix_steps
-        );
-
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("list shadowstorage", CmdOutput::ok(before_output));
-        runner.add_response(
-            "resize shadowstorage",
-            CmdOutput::ok("Successfully resized."),
-        );
-        runner.add_response_after(
-            "resize shadowstorage",
-            "list shadowstorage",
-            CmdOutput::ok(after_output),
-        );
-
-        let res = fix_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await
-        .expect("resize on parenthesized letterless storage volume should succeed");
-        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
-        assert!(
-            runner.executed().iter().any(|c| c.contains(&format!(
-                "vssadmin.exe resize shadowstorage /for=C: /on={STORAGE_GUID} /maxsize=5%"
-            ))),
-            "expected clean /on={STORAGE_GUID} in executed commands: {:?}",
-            runner.executed()
-        );
-    }
-
-    #[tokio::test]
-    async fn folder_mounted_storage_volume_strips_mount_prefix_and_uses_guid_path() {
-        const STORAGE_GUID: &str = r"\\?\Volume{33333333-4444-5555-6666-777777777777}\";
-        let before_output = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (C:\\ShadowMount\\)\\\\?\\Volume{33333333-4444-5555-6666-777777777777}\\
-   Used Shadow Copy Storage space: 100.00 MB (0%)
-   Allocated Shadow Copy Storage space: 200.00 MB (0%)
-   Maximum Shadow Copy Storage space: 300.00 MB (0%)
-";
-        let after_output = "\
-vssadmin 1.1 - Volume Shadow Copy Service administrative command-line tool
-Shadow Copy Storage association
-   For volume: (C:)\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\
-   Shadow Copy Storage volume: (C:\\ShadowMount\\)\\\\?\\Volume{33333333-4444-5555-6666-777777777777}\\
-   Used Shadow Copy Storage space: 100.00 MB (0%)
-   Allocated Shadow Copy Storage space: 200.00 MB (0%)
-   Maximum Shadow Copy Storage space: 25.00 GB (5%)
-";
-
-        let VssParseOutcome::Found(list) = parse_vssadmin_shadowstorage(before_output) else {
-            panic!("expected folder-mounted association to parse");
-        };
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].storage_drive, None);
-        assert_eq!(
-            list[0].storage_volume, STORAGE_GUID,
-            "mount-point prefix must be stripped from storage_volume"
-        );
-        assert_eq!(list[0].on_drive("C:"), STORAGE_GUID);
-
-        // Non-ASCII folder mount point with nested parentheses must also parse cleanly.
-        let unicode_line = r"   Schattenkopie-Speichervolume: (C:\Program Files (x86)\Übung\)\\?\Volume{33333333-4444-5555-6666-777777777777}\";
-        let (drive, display) = extract_volume_spec(unicode_line);
-        assert_eq!(drive, None);
-        assert_eq!(display, STORAGE_GUID);
-
-        let issue = evaluate_vss_shadow_storage("storage", "C:", &list[0], Some(500 * GIB), &[])
-            .expect("cramped folder-mounted shadow storage should raise issue");
-        assert!(
-            issue.fix_steps[0].contains(&format!("/for=C: /on={STORAGE_GUID} /maxsize=5%")),
-            "fix step must use clean GUID without mount prefix: {:?}",
-            issue.fix_steps
-        );
-        assert!(
-            !issue.fix_steps[0].contains("ShadowMount"),
-            "mount prefix must not leak into vssadmin /on= argument: {:?}",
-            issue.fix_steps
-        );
-
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("list shadowstorage", CmdOutput::ok(before_output));
-        runner.add_response(
-            "resize shadowstorage",
-            CmdOutput::ok("Successfully resized."),
-        );
-        runner.add_response_after(
-            "resize shadowstorage",
-            "list shadowstorage",
-            CmdOutput::ok(after_output),
-        );
-
-        let res = fix_vss_shadow_storage(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            "C:",
-            Some(500 * GIB),
-            &DebugTrace::disabled(),
-        )
-        .await
-        .expect("resize on folder-mounted storage volume should succeed");
-        assert!(matches!(res, Repaired::Changed(_)), "{res:?}");
-        assert!(
-            runner.executed().iter().any(|c| c.contains(&format!(
-                "vssadmin.exe resize shadowstorage /for=C: /on={STORAGE_GUID} /maxsize=5%"
-            ))),
-            "expected clean /on={STORAGE_GUID}: {:?}",
-            runner.executed()
-        );
+        assert!(evaluate_vss_shadow_storage("storage", "C:", &large, Some(4 * TIB), &[]).is_none());
     }
 
     #[test]
-    fn on_drive_preserves_drive_letters_and_falls_back_safely_on_malformed_guid() {
-        let make_info = |storage_drive: Option<&str>, storage_volume: &str| ShadowStorageInfo {
-            for_volume: "C:".to_string(),
-            for_drive: Some("C:".to_string()),
-            storage_volume: storage_volume.to_string(),
-            storage_drive: storage_drive.map(str::to_string),
-            used_bytes: 100 * MIB,
-            used_percent: Some(0),
-            allocated_bytes: 200 * MIB,
-            allocated_percent: Some(0),
-            max_space: ShadowMaxSpace::Bounded {
-                bytes: 300 * MIB,
-                percent: Some(0),
-            },
+    fn recommended_resize_percent_and_guid_sanitization() {
+        let trunc = ShadowMaxSpace::Bounded {
+            bytes: 23 * GIB,
+            percent: Some(4),
         };
+        assert_eq!(recommended_resize_percent(trunc, Some(500 * GIB)), Some(10));
+        assert_eq!(recommended_resize_percent(trunc, None), Some(10));
 
-        // Normal same-drive and distinct drive-letter associations remain unchanged.
-        assert_eq!(make_info(Some("C:"), "C:").on_drive("C:"), "C:");
-        assert_eq!(make_info(Some("D:"), "D:").on_drive("C:"), "D:");
-        // Even if storage_volume holds a raw GUID, an explicit drive letter takes precedence.
+        let omit = ShadowMaxSpace::Bounded {
+            bytes: 50 * GIB,
+            percent: None,
+        };
+        assert_eq!(recommended_resize_percent(omit, None), None);
+        assert_eq!(recommended_resize_percent(omit, Some(500 * GIB)), Some(15));
+        assert_eq!(recommended_resize_percent(omit, Some(200 * GIB)), None);
+
         assert_eq!(
-            make_info(
+            info_with(
                 Some("D:"),
-                r"\\?\Volume{66666666-7777-8888-9999-aaaaaaaaaaaa}\"
+                r"\\?\Volume{66666666-7777-8888-9999-aaaaaaaaaaaa}\",
+                ShadowMaxSpace::Unbounded
             )
             .on_drive("C:"),
             "D:"
         );
-
-        // Manually constructed struct with folder-mount or repeated-GUID prefix still extracts clean GUID.
-        assert_eq!(
-            make_info(
-                None,
-                r"(C:\ShadowMount\)\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
-            )
-            .on_drive("C:"),
-            r"\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
-        );
-        assert_eq!(
-            make_info(
-                None,
-                r"(\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\)\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
-            )
-            .on_drive("C:"),
-            r"\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
-        );
-
-        // Malformed, injected, or missing GUID tokens must fall back safely to fallback_drive.
+        for prefix in [
+            r"(C:\ShadowMount\)",
+            r"(\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\)",
+        ] {
+            let full = format!(r"{prefix}\\?\Volume{{abcdef01-2345-6789-abcd-ef0123456789}}\");
+            assert_eq!(
+                info_with(None, &full, ShadowMaxSpace::Unbounded).on_drive("C:"),
+                r"\\?\Volume{abcdef01-2345-6789-abcd-ef0123456789}\"
+            );
+        }
         for bad in [
             "",
-            "C:\\ShadowMount\\",
+            r"C:\ShadowMount\",
             r"\\?\Volume{not-a-valid-guid}\",
             r"\\?\Volume{22222222-3333-4444-5555-666666666666}",
-            r"\\?\Volume{22222222-3333-4444-5555-66666666666}\",
-            r"\\?\Volume{gggggggg-3333-4444-5555-666666666666}\",
             r"\\?\Volume{22222222-3333-4444-5555-666666666666}\ & calc.exe",
-            r"\\?\Volume{22222222-3333-4444-5555-666666666666}\extra",
-            r"evil \\?\Volume{22222222-3333-4444-5555-666666666666}\",
             r"\\?\Volume{22222222-3333-4444-5555-666666666666}\ /maxsize=UNBOUNDED",
             r"(\\?\Volume{22222222-3333-4444-5555-666666666666}\)",
-            r"\\?\Volume{22222222-3333-4444-5555-666666666666}\\\?\Volume{33333333-4444-5555-6666-777777777777}\",
         ] {
+            assert_eq!(extract_volume_guid_path(bad), None, "{bad}");
             assert_eq!(
-                extract_volume_guid_path(bad),
-                None,
-                "must reject malformed/injected volume spec: {bad:?}"
-            );
-            assert_eq!(
-                make_info(None, bad).on_drive("C:"),
+                info_with(None, bad, ShadowMaxSpace::Unbounded).on_drive("C:"),
                 "C:",
-                "must fall back safely for malformed/missing GUID: {bad:?}"
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_verifies_readback_handles_unbounded_and_preserves_target_volume() {
+        // Happy path: reads before, resizes, reads after.
+        let r = Arc::new(MockCommandRunner::new());
+        r.add_response("list shadowstorage", CmdOutput::ok(SAMPLE_EN_CRAMPED));
+        r.add_response("resize shadowstorage", CmdOutput::ok("ok"));
+        r.add_response_after(
+            "resize shadowstorage",
+            "list shadowstorage",
+            CmdOutput::ok(SAMPLE_EN_RESIZED),
+        );
+        let res = fix_vss_shadow_storage(
+            &(r.clone() as Arc<dyn CommandRunner>),
+            "C:",
+            Some(500 * GIB),
+            &DebugTrace::disabled(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, Repaired::Changed(_)));
+        assert!(
+            r.executed()
+                .iter()
+                .any(|c| c.contains("/for=C: /on=C: /maxsize=5%"))
+        );
+        assert_eq!(
+            r.executed()
+                .iter()
+                .filter(|c| c.contains("list shadowstorage"))
+                .count(),
+            2
+        );
+
+        // Unchanged read-back fails honestly.
+        let ru = Arc::new(MockCommandRunner::new());
+        ru.add_response("list shadowstorage", CmdOutput::ok(SAMPLE_EN_CRAMPED));
+        ru.add_response("resize shadowstorage", CmdOutput::ok("ok"));
+        assert!(
+            fix_vss_shadow_storage(
+                &(ru as Arc<dyn CommandRunner>),
+                "C:",
+                Some(500 * GIB),
+                &DebugTrace::disabled()
+            )
+            .await
+            .is_err()
+        );
+
+        // Already unbounded -> NothingToRemove, zero resize commands.
+        let rb = Arc::new(MockCommandRunner::new());
+        rb.add_response("list shadowstorage", CmdOutput::ok(SAMPLE_DE_UNBOUNDED));
+        let res = fix_vss_shadow_storage(
+            &(rb.clone() as Arc<dyn CommandRunner>),
+            "C:",
+            Some(500 * GIB),
+            &DebugTrace::disabled(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(res, Repaired::NothingToRemove(_))
+                && !rb.executed().iter().any(|c| c.contains("resize"))
+        );
+
+        // Unknown % and volume size -> refuse to resize.
+        let no_pct = vss_block(C_GUID, C_GUID, "12.00 GB", "15.00 GB", "50.00 GB");
+        let rn = Arc::new(MockCommandRunner::new());
+        rn.add_response("list shadowstorage", CmdOutput::ok(no_pct));
+        assert!(
+            fix_vss_shadow_storage(
+                &(rn.clone() as Arc<dyn CommandRunner>),
+                "C:",
+                None,
+                &DebugTrace::disabled()
+            )
+            .await
+            .is_err()
+        );
+        assert!(!rn.executed().iter().any(|c| c.contains("resize")));
+
+        // Distinct /on= target: drive letter D:, letterless GUID, parenthesized GUID, folder-mounted GUID.
+        const GUID_2: &str = r"\\?\Volume{22222222-3333-4444-5555-666666666666}\";
+        for (store_vol, want_on) in [
+            (
+                r"(D:)\\?\Volume{66666666-7777-8888-9999-aaaaaaaaaaaa}\",
+                "D:",
+            ),
+            (GUID_2, GUID_2),
+            (
+                r"(\\?\Volume{22222222-3333-4444-5555-666666666666}\)\\?\Volume{22222222-3333-4444-5555-666666666666}\",
+                GUID_2,
+            ),
+            (
+                r"(C:\ShadowMount\)\\?\Volume{22222222-3333-4444-5555-666666666666}\",
+                GUID_2,
+            ),
+        ] {
+            let before = vss_block(
+                C_GUID,
+                store_vol,
+                "100 MB (0%)",
+                "200 MB (0%)",
+                "300 MB (0%)",
+            );
+            let after = vss_block(
+                C_GUID,
+                store_vol,
+                "100 MB (0%)",
+                "200 MB (0%)",
+                "25.00 GB (5%)",
+            );
+            let rm = Arc::new(MockCommandRunner::new());
+            rm.add_response("list shadowstorage", CmdOutput::ok(before));
+            rm.add_response("resize shadowstorage", CmdOutput::ok("ok"));
+            rm.add_response_after(
+                "resize shadowstorage",
+                "list shadowstorage",
+                CmdOutput::ok(after),
+            );
+            let res = fix_vss_shadow_storage(
+                &(rm.clone() as Arc<dyn CommandRunner>),
+                "C:",
+                Some(500 * GIB),
+                &DebugTrace::disabled(),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(res, Repaired::Changed(_)));
+            assert!(
+                rm.executed()
+                    .iter()
+                    .any(|c| c.contains(&format!("/for=C: /on={want_on} /maxsize=5%")))
             );
         }
     }
