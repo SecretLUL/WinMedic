@@ -9,7 +9,6 @@ use crate::gui::{
     HomeState, LogLine, MainWindow, ModalState, ModuleCheckItem, NotCheckedGroup, SettingRow,
     SettingsState, ShortcutRow, Theme, WinMedicRuntime, keys, modals, motion, views,
 };
-use crate::utils::fs_stats::format_bytes;
 use crate::utils::updater::UpdateInfo;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -220,7 +219,7 @@ impl FocusSnapshot {
             show_not_checked,
             not_checked_has_button: show_not_checked && !banners.not_checked_single,
             show_update: banners.show_update,
-            update_has_button: banners.show_update && !banners.is_updating,
+            update_has_button: banners.show_update,
             is_busy,
             report_in_status,
             restore_points_loading: settings.restore_points_loading,
@@ -401,7 +400,7 @@ pub(crate) fn effective_ui_fonts(app: &App) -> (&'static str, &'static str) {
 /// Derive a truthful status-bar string that reflects active scan/repair/update
 /// operations instead of showing a stale `"Ready"` while busy.
 pub(crate) fn effective_status_message(app: &App) -> String {
-    let is_active = app.is_busy() || app.is_updating;
+    let is_active = app.is_busy();
     if let Some(msg) = app.status_message.as_deref()
         && !(is_active && msg == "Ready")
     {
@@ -430,13 +429,6 @@ pub(crate) fn effective_status_message(app: &App) -> String {
     }
     if app.safety.is_restoring {
         return "Restoring backup...".to_string();
-    }
-    if app.is_updating {
-        return app
-            .update
-            .step
-            .clone()
-            .unwrap_or_else(|| "Updating WinMedic...".to_string());
     }
     "Ready".to_string()
 }
@@ -1023,27 +1015,11 @@ fn version(tag: &str) -> String {
     format!("v{}", tag.trim_start_matches(['v', 'V']))
 }
 
-fn update_line(app: &App, update: &UpdateInfo) -> String {
-    if !app.is_updating {
-        return format!(
-            "Ready to install · You have {}",
-            version(&update.current_version)
-        );
-    }
-    match app.update.download {
-        Some((received, total)) if received < total => format!(
-            "Downloading update: {} of {}",
-            format_bytes(received),
-            format_bytes(total)
-        ),
-        Some((received, 0)) => format!("Downloading update: {}", format_bytes(received)),
-        Some(_) => app
-            .update
-            .step
-            .clone()
-            .unwrap_or_else(|| "Installing update...".to_string()),
-        None => "Downloading update...".to_string(),
-    }
+fn update_line(update: &UpdateInfo) -> String {
+    format!(
+        "Click to open download page · You have {}",
+        version(&update.current_version)
+    )
 }
 
 /// Which top-level notification toasts are currently eligible to display.
@@ -1124,11 +1100,10 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
                 true,
                 update_quote(),
                 version(&update.latest_version),
-                update_line(app, update),
+                update_line(update),
             ),
             None => (false, "", String::new(), String::new()),
         };
-    let update_fraction_opt = app.update_download_fraction();
     let show_crash = toasts.crash;
 
     // One toast at a time covers little of the page. The others wait behind
@@ -1166,9 +1141,6 @@ fn build_banners(app: &App, ui: &UiState) -> BannerState {
         update_quote: SharedString::from(update_quote_str),
         update_version: update_version_str.into(),
         update_line: update_line_str.into(),
-        is_updating: app.is_updating,
-        update_has_fraction: update_fraction_opt.is_some(),
-        update_fraction: update_fraction_opt.unwrap_or(0.0),
         update_show_shortcut: app.active_tab != TAB_SETTINGS,
         show_crash,
         crash_minimized: open != Some(0),

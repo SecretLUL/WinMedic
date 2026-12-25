@@ -6,36 +6,25 @@ use crate::engine::scan_diff::ScanSnapshotStore;
 use crate::safety::audit::AuditLogger;
 use crate::utils::crash_report::Identity;
 use crate::utils::test_tmp::TempDir;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const RELEASE_URL: &str = "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0";
 
-fn sample_download() -> UpdateDownload {
-    UpdateDownload {
-        binary_name: "winmedic-v0.2.0.exe".into(),
-        binary_url: "https://github.com/SecretLUL/WinMedic/releases/download/v0.2.0/winmedic-v0.2.0.exe".into(),
-        checksum_url: "https://github.com/SecretLUL/WinMedic/releases/download/v0.2.0/winmedic-v0.2.0.exe.sha256".into(),
-        size: 4_200_000,
-    }
-}
-
-fn update_info(download: Option<UpdateDownload>) -> crate::utils::updater::UpdateInfo {
+fn update_info() -> crate::utils::updater::UpdateInfo {
     crate::utils::updater::UpdateInfo {
         current_version: "0.1.0".into(),
         latest_version: "v0.2.0".into(),
         release_url: RELEASE_URL.into(),
         release_name: None,
         release_body: None,
-        download,
     }
 }
 
-fn update_request(download: Option<UpdateDownload>) -> ConfirmRequest {
+fn update_request() -> ConfirmRequest {
     ConfirmRequest::UpdateAvailable {
         current_version: "0.1.0".into(),
         latest_version: "v0.2.0".into(),
         release_url: RELEASE_URL.into(),
-        download,
     }
 }
 
@@ -46,10 +35,8 @@ fn default_app_is_inert_and_injected_host_builds_once() {
     assert!(host.open_release_page("not a release url").is_ok());
     assert!(host.open_issue_form("not an issue url").is_ok());
     assert!(host.restore_registry("not a backup").is_ok());
-    assert!(host.start_installed_update(Path::new("not an exe")).is_ok());
-    assert!(host.copy_to_clipboard("inert-clipboard").is_ok());
     assert!(host.open_folder(Path::new("not a folder")).is_ok());
-    assert!(!host.restore_point_service().is_live() && !host.self_update_service().is_live());
+    assert!(!host.restore_point_service().is_live());
     assert!(!host.persistence_enabled());
     assert!(!app.scan.snapshot_store.is_live() && !app.engine.creates_real_restore_points());
     assert!(!app.safety.audit_logger.is_live() && !app.engine.records_audit_log());
@@ -80,10 +67,7 @@ fn default_app_is_inert_and_injected_host_builds_once() {
 
 #[test]
 fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
-    let verifiable = update_request(Some(sample_download()));
-    let browser_only = update_request(None);
-    assert_ne!(verifiable.confirm_label(), browser_only.confirm_label());
-    assert!(verifiable.body().join("\n").contains("winmedic-v0.2.0.exe"));
+    let browser_only = update_request();
     let browser_body = browser_only.body().join("\n");
     assert!(
         browser_body.contains("v0.1.0")
@@ -148,40 +132,22 @@ fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
 }
 
 #[tokio::test]
-async fn update_notice_and_install_dialog_state_transitions() {
+async fn update_notice_opens_browser_and_clears_available_update() {
     let mut app = App::new();
-    app.available_update = Some(update_info(Some(sample_download())));
+    app.available_update = Some(update_info());
     app.show_update_notice();
     assert!(matches!(
         app.pending_confirm(),
-        Some(ConfirmRequest::UpdateAvailable { download: Some(d), .. })
-            if d.binary_name == "winmedic-v0.2.0.exe"
+        Some(ConfirmRequest::UpdateAvailable { .. })
     ));
 
-    app.dismiss_confirm();
-    app.is_updating = true;
-    app.show_update_notice();
-    assert!(app.pending_confirm().is_none());
-
-    let mut app = App::new();
-    app.open_confirm(update_request(None));
+    let host = RecordingHost::shared();
+    let mut app = App::with_host(host.clone());
+    app.available_update = Some(update_info());
+    app.open_confirm(update_request());
     app.confirm_pending_action();
-    assert!(app.pending_confirm().is_none() && !app.is_updating && app.status_message.is_some());
-
-    let mut app = App::new();
-    app.open_confirm(update_request(Some(sample_download())));
-    app.confirm_pending_action();
-    assert!(app.pending_confirm().is_none() && app.is_updating && app.status_message.is_some());
-
-    let mut app = App::new();
-    app.available_update = Some(update_info(Some(sample_download())));
-    app.fall_back_to_browser(RELEASE_URL, "SHA256 mismatch");
-    assert!(app.available_update.is_none());
-    assert!(
-        app.status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("SHA256 mismatch"))
-    );
+    assert!(app.pending_confirm().is_none() && app.available_update.is_none());
+    assert_eq!(host.opened_release_urls(), vec![RELEASE_URL.to_string()]);
 }
 
 #[test]
@@ -220,11 +186,10 @@ fn restart_confirm_handles_success_refusal_and_dismiss() {
 #[test]
 fn remove_flow_guards_busy_states_dismiss_and_disables_persistence() {
     // Removal is refused while any background task is running.
-    let busy_states: [fn(&mut App); 4] = [
+    let busy_states: [fn(&mut App); 3] = [
         |app| app.scan.is_scanning = true,
         |app| app.repair.is_fixing = true,
         |app| app.safety.is_restoring = true,
-        |app| app.is_updating = true,
     ];
     for make_busy in busy_states {
         let mut app = App::new();
@@ -250,7 +215,6 @@ fn remove_flow_guards_busy_states_dismiss_and_disables_persistence() {
     host.set_persistence(true);
     host.set_snapshot_store(ScanSnapshotStore::at_path(dir.join("snapshot.json")));
     let mut app = App::with_host(host.clone());
-    app.update.restart_into = Some(PathBuf::from("winmedic-v9.9.9.exe"));
 
     app.request_remove();
     assert_eq!(host.removal_calls(), 0);
@@ -258,7 +222,6 @@ fn remove_flow_guards_busy_states_dismiss_and_disables_persistence() {
     assert_eq!(host.removal_calls(), 1);
     assert!(app.should_quit);
     assert!(!app.host.persistence_enabled() && !app.scan.snapshot_store.is_live());
-    assert_eq!(app.update.restart_into, None);
 }
 
 #[test]

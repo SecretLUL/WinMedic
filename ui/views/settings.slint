@@ -19,7 +19,6 @@ component SettingCard inherits FluentCard {
     in property <bool> update-check-in-progress: false;
     in property <string> update-check-note: "";
     in property <int> update-check-tone: 0;
-    in property <bool> is-updating: false;
 
     callback toggle(int);
     callback edit(int);
@@ -180,7 +179,7 @@ component SettingCard inherits FluentCard {
                     compact: true;
                     text: root.update-check-in-progress ? "Checking..." : "Check for updates";
                     variant: "secondary";
-                    enabled: !root.update-check-in-progress && !root.is-updating;
+                    enabled: !root.update-check-in-progress;
                     clicked => { root.check-for-updates(); }
                 }
 
@@ -531,7 +530,6 @@ export component SettingsView inherits Rectangle {
                     update-check-in-progress: root.state.update-check-in-progress;
                     update-check-note: root.state.update-check-note;
                     update-check-tone: root.state.update-check-tone;
-                    is-updating: root.state.is-updating;
                     toggle(id) => { root.toggle-setting(id); }
                     edit(id) => { root.edit-setting(id); }
                     check-for-updates => { root.check-for-updates(); }

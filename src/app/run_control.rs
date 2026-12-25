@@ -18,11 +18,7 @@ impl App {
     /// relaunch, or once a quit has been requested
     /// ([`Self::quit_when_repairs_end`] / [`Self::should_quit`]).
     pub fn can_start_operation(&self) -> bool {
-        !self.is_busy()
-            && !self.is_updating
-            && !self.quit_when_repairs_end
-            && !self.should_quit
-            && self.update.restart_into.is_none()
+        !self.is_busy() && !self.quit_when_repairs_end && !self.should_quit
     }
 
     pub fn start_scan(&mut self) {
@@ -103,8 +99,6 @@ impl App {
     /// window closes once it has ended. A scan changes nothing and is left
     /// behind at once.
     pub fn request_quit(&mut self) {
-        // Explicit user quit supersedes any pending deferred self-update relaunch.
-        self.update.restart_into = None;
         if !self.is_mutating() {
             self.should_quit = true;
             return;
@@ -121,10 +115,6 @@ impl App {
         } else if self.safety.is_restoring {
             self.status_message = Some(
                 "A registry restore is running. WinMedic closes once it has finished.".to_string(),
-            );
-        } else if self.is_updating {
-            self.status_message = Some(
-                "An update is being installed. WinMedic closes once it has finished.".to_string(),
             );
         }
     }
@@ -274,7 +264,6 @@ mod tests {
     use crate::engine::issue::{Issue, RiskScore, Severity};
     use crate::engine::runner::DiagnosticEngine;
     use crate::safety::reg_backup::{BackupKind, BackupRecord};
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     fn gate_ready_app() -> App {
@@ -308,18 +297,14 @@ mod tests {
     #[tokio::test]
     async fn can_start_operation_blocks_all_operations_when_busy_updating_or_quitting() {
         type BlockCase = (&'static str, fn(&mut App));
-        let blocking_cases: [BlockCase; 7] = [
+        let blocking_cases: [BlockCase; 5] = [
             ("scanning", |app| app.scan.is_scanning = true),
             ("fixing", |app| app.repair.is_fixing = true),
             ("restoring", |app| app.safety.is_restoring = true),
-            ("updating", |app| app.is_updating = true),
             ("quit_when_repairs_end", |app| {
                 app.quit_when_repairs_end = true
             }),
             ("should_quit", |app| app.should_quit = true),
-            ("pending_update_relaunch", |app| {
-                app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic.exe"))
-            }),
         ];
 
         for (label, block) in blocking_cases {
@@ -374,12 +359,10 @@ mod tests {
             );
         }
 
-        // Realistic quit-during-update flow: request_quit sets quit_when_repairs_end
-        // while is_busy() is false, and the gate blocks new operations.
         let mut quitting = gate_ready_app();
-        quitting.is_updating = true;
+        quitting.safety.is_restoring = true;
         quitting.request_quit();
-        assert!(!quitting.is_busy() && quitting.quit_when_repairs_end && !quitting.should_quit);
+        assert!(quitting.quit_when_repairs_end && !quitting.should_quit);
         assert!(!quitting.can_start_operation());
         quitting.start_scan();
         quitting.start_repairs();

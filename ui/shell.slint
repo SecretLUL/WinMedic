@@ -247,39 +247,9 @@ export component BannerStack inherits Rectangle {
             title: root.state.update-quote;
             version-badge: root.state.update-version;
             detail: root.state.update-line;
-            primary-label: root.state.is-updating ? "" : "Update now";
+            primary-label: "Update now";
             primary-shortcut: root.state.update-show-shortcut ? "U" : "";
             primary-clicked => { root.update-now(); }
-
-            if root.state.is-updating : HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-bottom: 10px;
-                spacing: 10px;
-                alignment: stretch;
-
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-
-                    FluentProgressBar {
-                        progress: root.state.update-fraction;
-                        indeterminate: !root.state.update-has-fraction;
-                        bar-height: 6px;
-                    }
-                }
-
-                if root.state.update-has-fraction : Text {
-                    text: Math.round(Math.clamp(root.state.update-fraction, 0.0, 1.0) * 100) + "%";
-                    font-family: Theme.mono-family;
-                    font-size: Theme.font-caption;
-                    font-weight: 600;
-                    color: Theme.accent;
-                    vertical-alignment: center;
-                    min-width: 34px;
-                    horizontal-alignment: right;
-                }
-            }
         }
     }
 }

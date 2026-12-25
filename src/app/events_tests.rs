@@ -11,9 +11,7 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, NotChecked, 
 use crate::safety::audit::AuditLogger;
 use crate::safety::restore_point::RestorePointService;
 use crate::utils::debug_log::DebugTrace;
-use crate::utils::self_update::{InstalledUpdate, SignatureStatus, UpdateFailure};
 use crate::utils::test_tmp::TempDir;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -261,39 +259,6 @@ fn finish_repair_run(app: &mut App, first: &str, second: &str) {
     );
 }
 
-fn audit_app() -> (App, Arc<RecordingHost>, TempDir) {
-    let dir = TempDir::new("events_audit");
-    let host = RecordingHost::shared();
-    host.set_audit_logger(AuditLogger::with_dir_and_size(
-        dir.path().to_path_buf(),
-        5 * 1024 * 1024,
-    ));
-    let mut app = App::with_host(host.clone());
-    app.is_updating = true;
-    (app, host, dir)
-}
-
-fn installed_update() -> InstalledUpdate {
-    InstalledUpdate {
-        installed: PathBuf::from(r"C:\Tools\winmedic.exe"),
-        replaced: PathBuf::from(r"C:\Tools\winmedic.exe"),
-        retired: PathBuf::from(r"C:\Tools\winmedic.exe.old-v0.2.0"),
-        sha256: "a".repeat(64),
-        signature: SignatureStatus::Unsigned,
-    }
-}
-
-fn finish_update(app: &mut App, result: Result<InstalledUpdate, UpdateFailure>) {
-    app.bg_tx
-        .send(BackgroundEvent::UpdateInstallFinished {
-            version: "v0.2.0".into(),
-            release_url: RELEASE_URL.into(),
-            result,
-        })
-        .unwrap();
-    app.process_background_events();
-}
-
 #[tokio::test]
 async fn scan_progress_isolation_clocks_failure_and_late_updates() {
     let (mut app, tx) = scanning_app();
@@ -378,159 +343,6 @@ fn overall_progress_weights_system_cleaner_above_other_modules() {
         app.scan.overall_progress as usize,
         (10 * weight + 80) / total
     );
-}
-
-#[test]
-fn self_update_install_retarget_active_run_wait_and_failure_audit() {
-    // Standard install restarts and audits SUCCESS; renamed install launches new path.
-    let (mut app, host, _dir) = audit_app();
-    finish_update(&mut app, Ok(installed_update()));
-    assert!(!app.is_updating && app.available_update.is_none() && app.should_quit);
-    assert_eq!(
-        host.started_updates(),
-        vec![PathBuf::from(r"C:\Tools\winmedic.exe")]
-    );
-    let entry = app
-        .safety
-        .audit_entries
-        .iter()
-        .find(|e| e.action_type == "UPDATE")
-        .unwrap();
-    assert_eq!(entry.status, "SUCCESS");
-
-    let (mut app, host, _dir) = audit_app();
-    let mut renamed = installed_update();
-    renamed.installed = PathBuf::from(r"C:\Tools\winmedic-v0.2.0.exe");
-    finish_update(&mut app, Ok(renamed));
-    assert_eq!(
-        host.started_updates().first().map(PathBuf::as_path),
-        Some(Path::new(r"C:\Tools\winmedic-v0.2.0.exe"))
-    );
-
-    // Active repair defers restart until completion.
-    let (mut app, _host, _dir) = audit_app();
-    app.repair.is_fixing = true;
-    finish_update(&mut app, Ok(installed_update()));
-    assert!(!app.should_quit && app.update.restart_into.is_some());
-    app.repair.is_fixing = false;
-    app.process_background_events();
-    assert!(app.should_quit);
-
-    // Failed relaunch stays open and clears restart_into to stop retry loops.
-    let (mut app, host, _dir) = audit_app();
-    host.set_start_update_result(Err("denied".into()));
-    finish_update(&mut app, Ok(installed_update()));
-    assert!(!app.should_quit && app.update.restart_into.is_none() && app.status_message.is_some());
-
-    // Verification refusal clears flags and writes VERIFICATION audit status.
-    let (mut app, _host, _dir) = audit_app();
-    finish_update(&mut app, Err(UpdateFailure::Verification("SHA256".into())));
-    assert!(!app.is_updating && !app.should_quit);
-    let entry = app
-        .safety
-        .audit_entries
-        .iter()
-        .find(|e| e.action_type == "UPDATE")
-        .unwrap();
-    assert_eq!(entry.status, "VERIFICATION");
-}
-
-#[test]
-fn self_update_download_fraction_and_late_progress_cleanup() {
-    let mut app = App::new();
-    app.is_updating = true;
-    for (received, total, expected) in [
-        (0, 16_000_000, Some(0.0)),
-        (4_000_000, 16_000_000, Some(0.25)),
-        (16_000_000, 16_000_000, Some(1.0)),
-        (17_000_000, 16_000_000, Some(1.0)),
-        (4_000_000, 0, None),
-    ] {
-        app.bg_tx
-            .send(BackgroundEvent::UpdateDownloaded { received, total })
-            .unwrap();
-        app.process_background_events();
-        assert_eq!(app.update_download_fraction(), expected);
-    }
-
-    // Late progress events after finish must not linger.
-    let (mut app, _host, _dir) = audit_app();
-    app.bg_tx
-        .send(BackgroundEvent::UpdateInstallFinished {
-            version: "v0.2.0".into(),
-            release_url: RELEASE_URL.into(),
-            result: Ok(installed_update()),
-        })
-        .unwrap();
-    app.bg_tx
-        .send(BackgroundEvent::UpdateDownloaded {
-            received: 5,
-            total: 10,
-        })
-        .unwrap();
-    app.bg_tx
-        .send(BackgroundEvent::UpdateInstallStep("late".into()))
-        .unwrap();
-    app.process_background_events();
-    assert_eq!((app.update.step, app.update.download), (None, None));
-}
-
-#[test]
-fn explicit_quit_during_update_or_repair_never_relaunches_update() {
-    let (mut app, host, _dir) = audit_app();
-    app.request_quit();
-    assert!(!app.should_quit && app.quit_when_repairs_end);
-    finish_update(&mut app, Ok(installed_update()));
-    assert!(!app.is_updating && app.should_quit && app.update.restart_into.is_none());
-    assert!(host.started_updates().is_empty());
-
-    let host = RecordingHost::shared();
-    let mut app = App::with_host(host.clone());
-    let (_tx, rx) = channel(8);
-    let (outcome_tx, outcome_rx) = oneshot::channel();
-    app.repair.event_rx = Some(rx);
-    app.repair.outcome_rx = Some(outcome_rx);
-    app.repair.is_fixing = true;
-    app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic.exe"));
-    app.request_quit();
-    assert!(app.quit_when_repairs_end && app.update.restart_into.is_none());
-    deliver_outcome(
-        &mut app,
-        outcome_tx,
-        run_outcome(
-            false,
-            RepairTermination::Cancelled { remaining: 1 },
-            0,
-            0,
-            vec![],
-        ),
-    );
-    assert!(app.should_quit && host.started_updates().is_empty());
-}
-
-#[test]
-fn deferred_self_update_waits_for_open_non_confirm_modals() {
-    let (mut app, host, _dir) = audit_app();
-    let crash_bytes =
-        include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000_winmedic.bin");
-    let events =
-        crate::utils::event_xml::parse_events(&crate::utils::decode::decode_output(crash_bytes));
-    let at = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 10, 13, 22, 0, 0).unwrap();
-    app.offer_crashes(&[], &events, at);
-    app.open_crash_report();
-
-    finish_update(&mut app, Ok(installed_update()));
-    assert!(!app.should_quit && host.started_updates().is_empty());
-
-    app.close_crash_report();
-    app.select_setting(SettingId::TempCleanThresholdMb);
-    app.open_setting_input();
-    app.process_background_events();
-    assert!(!app.should_quit && host.started_updates().is_empty());
-
-    app.cancel_setting_input();
-    app.process_background_events();
-    assert!(app.should_quit && host.started_updates().len() == 1);
 }
 
 #[test]
@@ -755,15 +567,13 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
     assert!(app.issues[0].is_fixed && !app.issues[1].is_fixed && app.issues[1].fix_error.is_none());
     assert_eq!(app.repair.last_repair, Some((1, 0)));
 
-    // Open confirm modal is not overwritten; queued RestorePointMissing holds restart until closed.
+    // Open confirm modal is not overwritten; queued RestorePointMissing surfaces once dismissed.
     let (mut app, _tx, outcome_tx) = repairing_app(1);
     app.open_confirm(ConfirmRequest::UpdateAvailable {
         current_version: "0.1.0".into(),
         latest_version: "0.2.0".into(),
         release_url: RELEASE_URL.into(),
-        download: None,
     });
-    app.update.restart_into = Some(PathBuf::from(r"C:\Tools\winmedic-v0.2.0.exe"));
     deliver_outcome(&mut app, outcome_tx, vss_missing("off", 0, 1, vec![]));
     assert!(matches!(
         app.pending_confirm(),
@@ -774,11 +584,8 @@ async fn restore_point_missing_confirmation_gate_partial_vss_and_modal_queue() {
         app.pending_confirm(),
         Some(ConfirmRequest::RepairWithoutRestorePoint { .. })
     ));
-    app.process_background_events();
-    assert!(!app.should_quit);
     app.dismiss_confirm();
-    app.process_background_events();
-    assert!(app.should_quit);
+    assert!(app.pending_confirm().is_none());
 }
 
 #[test]

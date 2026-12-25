@@ -35,9 +35,6 @@ export struct BannerState {
     update-quote: string,
     update-version: string,
     update-line: string,
-    is-updating: bool,
-    update-has-fraction: bool,
-    update-fraction: float,
     update-show-shortcut: bool,
 
     // Crash report offer toast
@@ -299,7 +296,6 @@ export struct SettingsState {
     update-check-note: string,
     // 0 = muted, 1 = accent ("Update available!"), 2 = green ("Up to date"), 3 = amber (failed)
     update-check-tone: int,
-    is-updating: bool,
     // Shared
     is-busy: bool,
 }

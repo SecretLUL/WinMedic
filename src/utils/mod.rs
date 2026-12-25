@@ -16,7 +16,6 @@ pub mod pnp;
 pub mod progress;
 pub mod registry;
 pub mod self_remove;
-pub mod self_update;
 pub mod service;
 pub mod system_info;
 #[cfg(test)]

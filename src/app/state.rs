@@ -247,21 +247,10 @@ pub enum ManualUpdateStatus {
     Failed,
 }
 
-/// In-place update download and deferred-restart state.
+/// Update check state.
 #[derive(Default)]
 pub struct UpdateState {
-    /// The step the running update is at, for the banner: the status line
-    /// shows it too, until the next message takes its place.
-    pub step: Option<String>,
-    /// How much of the running update's binary has arrived, and of how much
-    /// (0 when the release does not say). `None` before the first bytes.
-    pub download: Option<(u64, u64)>,
-    /// The installed update to restart into, once no scan, repair or restore
-    /// is running.
-    pub restart_into: Option<std::path::PathBuf>,
-    /// True when the desktop front end requested the startup GitHub update
-    /// check while the first-start modal was still open, deferring the network
-    /// call until the user confirms `Continue`.
+    /// True when the startup GitHub update check waits for the first-start modal.
     pub deferred_startup_check: bool,
     /// Progress/result of a manual update check from Settings > General.
     pub manual_status: ManualUpdateStatus,
@@ -441,9 +430,6 @@ pub struct App {
     /// Where the last report of this session was saved.
     pub exported_report: Option<std::path::PathBuf>,
     pub available_update: Option<UpdateInfo>,
-    /// True from the moment the user accepts an update until the download has
-    /// either been installed or given up on.
-    pub is_updating: bool,
 
     pub scan: ScanSession,
     pub repair: RepairSession,
@@ -613,7 +599,6 @@ impl App {
                     .unwrap_or_else(|| "Ready".to_string()),
             ),
             available_update: None,
-            is_updating: false,
             scan: ScanSession {
                 is_scanning: false,
                 overall_progress: 0,
@@ -735,7 +720,7 @@ impl App {
     /// Runs regardless of `config.check_for_updates` and respects
     /// `config.check_for_prereleases`.
     pub fn check_for_updates_now(&mut self) {
-        if self.update.manual_status == ManualUpdateStatus::Checking || self.is_updating {
+        if self.update.manual_status == ManualUpdateStatus::Checking {
             return;
         }
         self.spawn_update_check(true);
@@ -821,7 +806,7 @@ impl App {
 
     /// Open the restart confirmation dialog if there are issues pending a reboot.
     pub fn show_reboot_notice(&mut self) {
-        if self.pending_confirm().is_some() || self.is_busy() || self.is_updating {
+        if self.pending_confirm().is_some() || self.is_busy() {
             return;
         }
         let reboot_issues: Vec<String> = self
@@ -931,26 +916,9 @@ impl App {
         self.scan.is_scanning || self.repair.is_fixing || self.safety.is_restoring
     }
 
-    /// True while an operation that modifies system state (repairs, registry
-    /// rollback, or self-update installation) is in flight and should not be
-    /// cut short by an immediate quit or reboot.
+    /// True while a state-modifying operation (repairs or rollback) is in flight.
     pub fn is_mutating(&self) -> bool {
-        self.repair.is_fixing || self.safety.is_restoring || self.is_updating
-    }
-
-    /// How far the running update's download is, from 0 to 1.
-    ///
-    /// `None` when no update runs, before its first bytes have arrived, and
-    /// for a release that does not say how large its binary is: there is
-    /// then nothing to measure the bytes against.
-    pub fn update_download_fraction(&self) -> Option<f32> {
-        if !self.is_updating {
-            return None;
-        }
-        match self.update.download? {
-            (_, 0) => None,
-            (received, total) => Some((received as f32 / total as f32).clamp(0.0, 1.0)),
-        }
+        self.repair.is_fixing || self.safety.is_restoring
     }
 
     /// The single highest-precedence modal currently active on screen, if any.

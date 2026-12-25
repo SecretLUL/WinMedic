@@ -718,7 +718,6 @@ fn capture_modern_banners_and_manual_update_screenshots() {
             release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0-pre.1".into(),
             release_name: None,
             release_body: None,
-            download: None,
         });
         settings_app.active_tab = TAB_SETTINGS;
         settings_app.open_settings_page(SettingsPage::General);
@@ -727,24 +726,7 @@ fn capture_modern_banners_and_manual_update_screenshots() {
             h_set.save_png(&out_dir.join(format!("settings_manual_update_{tag}_960x640.png")));
         assert!(distinct_pixel_colors(&buf) >= 5);
 
-        // 2. Update downloading progress in Petrol Gradient top banner (Home view).
-        let mut dl_app = easy_fresh_app();
-        dl_app.config.theme = theme;
-        dl_app.available_update = Some(UpdateInfo {
-            current_version: env!("CARGO_PKG_VERSION").into(),
-            latest_version: "v1.2.0".into(),
-            release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0".into(),
-            release_name: None,
-            release_body: None,
-            download: None,
-        });
-        dl_app.is_updating = true;
-        dl_app.update.download = Some((4_800_000, 7_500_000));
-        let h_dl = GuiHarness::sized(dl_app, 960, 640);
-        let buf = h_dl.save_png(&out_dir.join(format!("update_downloading_{tag}_960x640.png")));
-        assert!(distinct_pixel_colors(&buf) >= 5);
-
-        // 3. Bottom-right VS Code Gradient Toasts (Crash + Not checked expanded + Restart)
+        // 2. Bottom-right VS Code Gradient Toasts (Crash + Not checked expanded + Restart)
         //    alongside the Petrol Gradient top Update banner on Advanced Findings.
         let mut toast_app = rich_advanced_findings_app(theme);
         toast_app.available_update = Some(UpdateInfo {
@@ -753,7 +735,6 @@ fn capture_modern_banners_and_manual_update_screenshots() {
             release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v1.2.0".into(),
             release_name: None,
             release_body: None,
-            download: None,
         });
         toast_app.issues.push({
             let mut r = issue("pagefile_disabled", "Page file", Severity::Warning);

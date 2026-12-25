@@ -193,19 +193,7 @@ fn mutation_guards_block_conflicting_actions_and_sync_without_runtime_is_safe() 
     app.request_quit();
     assert!(!app.should_quit && app.quit_when_repairs_end);
 
-    // 2. is_updating blocks reboot and immediate quit.
-    let mut app = App::new();
-    let mut reboot_issue = finding("chkdsk");
-    reboot_issue.is_reboot_pending = true;
-    app.issues = vec![reboot_issue];
-    app.is_updating = true;
-    assert!(app.is_mutating());
-    app.show_reboot_notice();
-    assert!(app.pending_confirm().is_none());
-    app.request_quit();
-    assert!(!app.should_quit && app.quit_when_repairs_end);
-
-    // 3. Calling async starters outside a tokio runtime never panics.
+    // 2. Calling async starters outside a tokio runtime never panics.
     let mut app = App::new();
     app.issues = vec![finding("dns")];
     app.start_scan();

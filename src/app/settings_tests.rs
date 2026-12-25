@@ -233,7 +233,6 @@ async fn manual_update_check_runs_when_auto_updates_off_and_respects_prereleases
                     .into(),
                 release_name: None,
                 release_body: None,
-                download: None,
             })
         } else {
             UpdateCheckOutcome::UpToDate

@@ -151,13 +151,6 @@ fn run(command: CliCommand) -> Result<u8, Box<dyn std::error::Error>> {
         return Ok(exit_code::NEEDS_ADMIN);
     }
 
-    // A binary replaced by an in-place update is still mapped by the process
-    // that replaced it, so it cannot delete itself; the new version, started by
-    // that process as it closes, is the first that can. Best-effort and silent:
-    // leftover junk beside the executable is untidy, never a reason to refuse
-    // to run.
-    utils::self_update::sweep_leftovers_beside_current_exe();
-
     // A WinMedic that was ended while it created a restore point left
     // Windows' once-a-day limit for them lifted; this start puts it back.
     safety::restore_point::put_back_daily_limit();

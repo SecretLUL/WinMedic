@@ -315,7 +315,6 @@ fn with_update(mut app: App) -> App {
         release_url: "https://github.com/SecretLUL/WinMedic/releases/tag/v0.5.3".into(),
         release_name: None,
         release_body: None,
-        download: None,
     });
     app
 }
@@ -653,15 +652,14 @@ fn action_gate_matches_button_enablement_and_blocks_callbacks_and_shortcuts() {
         app
     };
 
-    let blocked: [(&str, fn(&mut App)); 6] = [
+    let blocked: [(&str, fn(&mut App)); 5] = [
         ("scanning", |a| a.scan.is_scanning = true),
         ("fixing", |a| a.repair.is_fixing = true),
         ("restoring", |a| a.safety.is_restoring = true),
-        ("updating", |a| a.is_updating = true),
         ("quit_when_repairs_end", |a| {
-            a.is_updating = true;
+            a.safety.is_restoring = true;
             a.request_quit();
-            a.is_updating = false;
+            a.safety.is_restoring = false;
         }),
         ("should_quit", |a| a.should_quit = true),
     ];
@@ -778,7 +776,6 @@ fn runtime_poll_interval_close_guard_pre_hwnd_and_weak_timer() {
     for toggle in [
         (|a: &mut App, v| a.scan.is_scanning = v) as fn(&mut App, bool),
         |a, v| a.repair.is_fixing = v,
-        |a, v| a.is_updating = v,
         |a, v| a.safety.restore_points_loading = v,
     ] {
         toggle(&mut rt.app, true);
@@ -790,7 +787,6 @@ fn runtime_poll_interval_close_guard_pre_hwnd_and_weak_timer() {
     for toggle in [
         (|a: &mut App, v| a.repair.is_fixing = v) as fn(&mut App, bool),
         |a, v| a.safety.is_restoring = v,
-        |a, v| a.is_updating = v,
     ] {
         toggle(&mut rt.app, true);
         assert_eq!(

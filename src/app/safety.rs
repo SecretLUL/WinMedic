@@ -178,11 +178,10 @@ mod tests {
 
         // Every state rejected by the centralized action gate blocks rollback.
         type BlockCase = (&'static str, fn(&mut App));
-        let blocked: [BlockCase; 6] = [
+        let blocked: [BlockCase; 5] = [
             ("scanning", |a| a.scan.is_scanning = true),
             ("fixing", |a| a.repair.is_fixing = true),
             ("restoring", |a| a.safety.is_restoring = true),
-            ("updating", |a| a.is_updating = true),
             ("quit_when_repairs_end", |a| a.quit_when_repairs_end = true),
             ("should_quit", |a| a.should_quit = true),
         ];

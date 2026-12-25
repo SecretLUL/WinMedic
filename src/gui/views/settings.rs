@@ -167,7 +167,6 @@ pub fn build_state(app: &App, models: &UiModels) -> SettingsState {
         update_check_in_progress,
         update_check_note: update_check_note.into(),
         update_check_tone,
-        is_updating: app.is_updating,
         is_busy: !app.can_start_operation(),
     }
 }
@@ -288,18 +287,17 @@ mod tests {
     #[test]
     fn settings_action_enablement_tracks_central_operation_gate() {
         type Case = (&'static str, fn(&mut App), bool);
-        let cases: [Case; 7] = [
+        let cases: [Case; 6] = [
             ("idle", |_| {}, false),
             ("scanning", |a| a.scan.is_scanning = true, true),
             ("fixing", |a| a.repair.is_fixing = true, true),
             ("restoring", |a| a.safety.is_restoring = true, true),
-            ("updating", |a| a.is_updating = true, true),
             (
                 "quit_when_repairs_end",
                 |a| {
-                    a.is_updating = true;
+                    a.safety.is_restoring = true;
                     a.request_quit();
-                    a.is_updating = false;
+                    a.safety.is_restoring = false;
                 },
                 true,
             ),
