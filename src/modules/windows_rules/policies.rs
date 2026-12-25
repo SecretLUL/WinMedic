@@ -1,9 +1,10 @@
 //! Shared Windows policy and TLS 1.2 rules for online [`crate::modules::tweaks`]
 //! and offline WinRE [`crate::modules::offline`] checks.
 
-use super::engine::{RegCheck, RegCondition, RegFix, RegRoot, RegRule};
+use super::engine::{RegCheck, RegCondition, RegFix, RegRoot, RegRule, ServiceRule};
 use crate::engine::issue::{RepairBenefit, RiskScore, Severity};
 use crate::utils::registry::{self, RegKeyValues, WU_POLICY_KEY};
+use crate::utils::service::StartMode;
 use RegCondition::{DwordEq, DwordNonZero};
 use RegFix::{AdviceOnly, DeleteValue, SetDword};
 use RepairBenefit::{Internet, Updates, WindowsParts};
@@ -338,6 +339,96 @@ pub const OFFLINE_POLICY_RULES: &[RegRule] = &[
             DwordEq(1),
             AdviceOnly,
         )],
+    ),
+];
+
+const fn off_svc(
+    name: &'static str,
+    display: &'static str,
+    restore: StartMode,
+    severity: Severity,
+    impact: &'static str,
+) -> ServiceRule {
+    ServiceRule {
+        name,
+        display,
+        restore,
+        severity,
+        impact,
+    }
+}
+
+/// Critical services checked for `Start = 4` (Disabled) in offline `SYSTEM` hives.
+pub const OFFLINE_CRITICAL_SERVICES: &[ServiceRule] = &[
+    off_svc(
+        "RpcSs",
+        "Remote Procedure Call (RPC)",
+        StartMode::Auto,
+        Critical,
+        "Core boot/logon subsystems depend on RPC.",
+    ),
+    off_svc(
+        "EventLog",
+        "Windows Event Log",
+        StartMode::Auto,
+        Warning,
+        "Crash and boot failures cannot be logged.",
+    ),
+    off_svc(
+        "TrustedInstaller",
+        "Windows Modules Installer",
+        StartMode::Demand,
+        Warning,
+        "DISM, SFC, and updates cannot run.",
+    ),
+    off_svc(
+        "wuauserv",
+        "Windows Update",
+        StartMode::Demand,
+        Warning,
+        "Updates and online DISM repairs cannot run.",
+    ),
+    off_svc(
+        "VSS",
+        "Volume Shadow Copy",
+        StartMode::Demand,
+        Warning,
+        "Restore points and shadow copies cannot be created.",
+    ),
+    off_svc(
+        "Dhcp",
+        "DHCP Client",
+        StartMode::Auto,
+        Warning,
+        "Adapters cannot obtain IP addresses automatically.",
+    ),
+    off_svc(
+        "Dnscache",
+        "DNS Client",
+        StartMode::Auto,
+        Warning,
+        "Domain name resolution fails.",
+    ),
+    off_svc(
+        "WinDefend",
+        "Microsoft Defender Antivirus",
+        StartMode::Auto,
+        Warning,
+        "Built-in antivirus protection is disabled.",
+    ),
+    off_svc(
+        "BFE",
+        "Base Filtering Engine",
+        StartMode::Auto,
+        Warning,
+        "Firewall and IPsec networking depend on BFE.",
+    ),
+    off_svc(
+        "CryptSvc",
+        "Cryptographic Services",
+        StartMode::Auto,
+        Warning,
+        "Signatures, updates, and TLS validation fail.",
     ),
 ];
 
