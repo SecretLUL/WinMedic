@@ -1,5 +1,5 @@
 use super::*;
-use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::cmd::{CmdOutput, MockCommandRunner, ps_json_script};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
 
@@ -7,6 +7,9 @@ const MISSING_EXE: &str = r"C:\Program Files\WinMedicDeletedVendor\ghost.exe";
 const SWITCHED_OFF_HISTORY: &[u8] =
     include_bytes!("../../tests/fixtures/files/history_scheduled_tasks_switched_off.bin");
 const SB_UPDATE: &str = r"\Microsoft\Windows\PI\Secure-Boot-Update";
+const WIN: &str = r"\Microsoft\Windows\";
+const USO: &str = r"\Microsoft\Windows\UpdateOrchestrator\";
+const OFF: &str = r"\Microsoft\Office\";
 
 fn live_exe() -> String {
     std::env::current_exe()
@@ -14,8 +17,12 @@ fn live_exe() -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn inv(lines: Vec<String>) -> CmdOutput {
-    CmdOutput::ok(lines.join("\r\n"))
+fn tj(p: &str, n: &str, st: &str, r: Option<i64>, m: u32, e: &str) -> String {
+    serde_json::json!({"path":p,"name":n,"state":st,"last_result":r,"missed_runs":m,"execute":e})
+        .to_string()
+}
+fn inv(items: Vec<String>) -> CmdOutput {
+    CmdOutput::ok(format!("[{}]", items.join(",")))
 }
 fn drives(letter: char) -> u32 {
     match letter {
@@ -31,19 +38,26 @@ fn tref(p: &str, n: &str) -> TaskRef {
         name: n.into(),
     }
 }
-fn mod_with(lines: Vec<String>) -> ScheduledTasksModule {
+fn mod_with(items: Vec<String>) -> ScheduledTasksModule {
     let m = MockCommandRunner::new();
-    m.add_response("Schedule.Service", inv(lines));
+    m.add_response("Schedule.Service", inv(items));
     ScheduledTasksModule::with_runner(Arc::new(m))
 }
-fn mod_dis(lines: Vec<String>, out: CmdOutput) -> (ScheduledTasksModule, MockCommandRunner) {
+fn mod_dis(items: Vec<String>, out: CmdOutput) -> (ScheduledTasksModule, MockCommandRunner) {
     let m = MockCommandRunner::new();
     m.add_response("$task.Enabled = $false", out);
-    m.add_response("Schedule.Service", inv(lines));
+    m.add_response("Schedule.Service", inv(items));
     (ScheduledTasksModule::with_runner(Arc::new(m.clone())), m)
 }
-fn sb_line(state: &str) -> String {
-    format!(r"\Microsoft\Windows\PI\|Secure-Boot-Update|{state}|2147944153|0|")
+fn sb_json(state: &str) -> String {
+    tj(
+        r"\Microsoft\Windows\PI\",
+        "Secure-Boot-Update",
+        state,
+        Some(2147944153),
+        0,
+        "",
+    )
 }
 fn logger(dir: &std::path::Path) -> AuditLogger {
     AuditLogger::with_dir_and_size(dir.to_path_buf(), crate::safety::audit::MAX_LOG_FILE_BYTES)
@@ -53,10 +67,10 @@ fn log_dir(name: &str, history: &[u8]) -> TempDir {
     d.write_file("history.jsonl", history);
     d
 }
-fn mod_hist(name: &str, lines: Vec<String>) -> (ScheduledTasksModule, MockCommandRunner, TempDir) {
+fn mod_hist(name: &str, items: Vec<String>) -> (ScheduledTasksModule, MockCommandRunner, TempDir) {
     let d = log_dir(name, SWITCHED_OFF_HISTORY);
     let m = MockCommandRunner::new();
-    let out = inv(lines);
+    let out = inv(items);
     m.add_response("$folders.Enqueue", out.clone());
     m.add_response("$t = $service.GetFolder", out);
     let tm =
@@ -75,7 +89,7 @@ fn entry(a: &str, mod_id: &str, st: &str, details: &str) -> AuditEntry {
     }
 }
 fn ran_s(m: &MockCommandRunner, s: &str) -> bool {
-    m.executed().iter().any(|c| c.ends_with(s))
+    m.executed().iter().any(|c| c.contains(s))
 }
 fn toggled(m: &MockCommandRunner) -> bool {
     m.executed().iter().any(|c| {
@@ -96,53 +110,40 @@ fn has_tok(text: &str, needle: &str) -> bool {
 }
 
 #[test]
-fn task_parsers_env_vars_and_missing_target_guards() {
-    let p = ScheduledTasksModule::parse_task_line(r"\V\|B|Ready|0|0|C:\a|b.exe").unwrap();
-    assert_eq!(
-        (p.path.as_str(), p.name.as_str(), p.execute.as_str()),
-        (r"\V\", "B", r"C:\a|b.exe")
-    );
-    assert_eq!(
-        ScheduledTasksModule::parse_task_line(r"\V\|B|Ready|||C:\b.exe")
-            .unwrap()
-            .last_result,
-        None
-    );
-    assert!(ScheduledTasksModule::parse_task_line(r"\V\|B|Ready").is_none());
-
-    for b in BENIGN_TASK_RESULTS {
-        assert!(
-            !ScheduledTasksModule::parse_task_line(&format!(r"\V\|T|Ready|{b}|0|C:\t.exe"))
-                .unwrap()
-                .last_run_failed()
-        );
+fn task_results_owners_env_vars_and_missing_target_guards() {
+    let task = |res: Option<i64>, exec: &str| ScheduledTask {
+        path: r"\V\".into(),
+        name: "T".into(),
+        state: "Ready".into(),
+        last_result: res,
+        missed_runs: 0,
+        execute: exec.into(),
+    };
+    assert!(!task(None, r"C:\b.exe").last_run_failed());
+    for &b in BENIGN_TASK_RESULTS {
+        assert!(!task(Some(b), r"C:\t.exe").last_run_failed());
     }
-    for (line, fail) in [
-        (r"\V\|T|Ready|2147942402|0|C:\t.exe", true),
-        (r"\V\|T|Ready|268435456|0|", false),
-        (r"\V\|T|Ready|2147942405|0|", true),
-        (r"\V\|T|Ready|268435456|0|C:\t.exe", true),
-        (r"\V\|T|Ready|1056|0|%windir%\system32\sc.exe", false),
-        (r#"\V\|T|Ready|1056|0|"C:\Windows\System32\sc.exe""#, false),
-        (r"\V\|T|Ready|1056|0|C:\Tools\x.exe", true),
+    for (res, exec, fail) in [
+        (2147942402, r"C:\t.exe", true),
+        (268435456, "", false),
+        (2147942405, "", true),
+        (268435456, r"C:\t.exe", true),
+        (1056, r"%windir%\system32\sc.exe", false),
+        (1056, r#""C:\Windows\System32\sc.exe""#, false),
+        (1056, r"C:\Tools\x.exe", true),
     ] {
         assert_eq!(
-            ScheduledTasksModule::parse_task_line(line)
-                .unwrap()
-                .last_run_failed(),
+            task(Some(res), exec).last_run_failed(),
             fail,
-            "{line}"
+            "{res} {exec}"
         );
     }
-    assert_eq!(
-        TaskOwner::of(r"\Microsoft\Windows\T\", "S"),
-        TaskOwner::Windows
-    );
+    assert_eq!(TaskOwner::of(&format!(r"{WIN}T\"), "S"), TaskOwner::Windows);
     assert_eq!(
         TaskOwner::of(r"\", "CreateExplorerShellUnelevatedTask"),
         TaskOwner::Windows
     );
-    assert_eq!(TaskOwner::of(r"\Microsoft\Office\", "U"), TaskOwner::Office);
+    assert_eq!(TaskOwner::of(OFF, "U"), TaskOwner::Office);
     assert_eq!(
         TaskOwner::of(r"\Microsoft\WindowsUpdateLookalike\", "T"),
         TaskOwner::Other
@@ -193,13 +194,8 @@ fn task_parsers_env_vars_and_missing_target_guards() {
     let tmp = TempDir::new("sched_exts");
     for ext in ["exe", "com", "bat", "cmd"] {
         std::fs::write(tmp.join(format!("r_{ext}.{ext}")), b"").unwrap();
-        assert_eq!(
-            ScheduledTasksModule::missing_target(
-                &tmp.join(format!("r_{ext}")).to_string_lossy(),
-                &fixed
-            ),
-            None
-        );
+        let p = tmp.join(format!("r_{ext}")).to_string_lossy().into_owned();
+        assert_eq!(ScheduledTasksModule::missing_target(&p, &fixed), None);
     }
     assert_ne!(
         ScheduledTasksModule::issue_id("sched_orphaned", r"\V\A B"),
@@ -210,20 +206,45 @@ fn task_parsers_env_vars_and_missing_target_guards() {
 #[tokio::test]
 async fn scan_clean_classification_and_inventory_errors() {
     let mus = r"C:\WinMedicDoesNotExist\MusNotification.exe";
-    for lines in [
-        vec![r"\V\|N|Ready|0|0|Z:\b.exe".into()],
-        vec![format!(r"\Microsoft\Windows\|A|Ready|0|0|{}", live_exe()), r"\Microsoft\Windows\|B|Ready|267011|0|powershell.exe".into()],
-        vec![r"\Microsoft\Windows\Time Synchronization\|SynchronizeTime|Ready|1056|0|%windir%\system32\sc.exe".into()],
-        vec![format!(r"\V\|G|Disabled|0|0|{MISSING_EXE}")],
-        vec![format!(r"\|CreateExplorerShellUnelevatedTask|Ready|1073807364|0|{}", live_exe())],
-        vec![format!(r"\Microsoft\Windows\UpdateOrchestrator\|USO_UxBroker|Ready|2147942402|1|{mus}")],
+    let le = live_exe();
+    for items in [
+        vec![tj(r"\V\", "N", "Ready", Some(0), 0, r"Z:\b.exe")],
+        vec![
+            tj(WIN, "A", "Ready", Some(0), 0, &le),
+            tj(WIN, "B", "Ready", Some(267011), 0, "powershell.exe"),
+        ],
+        vec![tj(
+            &format!(r"{WIN}Time Synchronization\"),
+            "SynchronizeTime",
+            "Ready",
+            Some(1056),
+            0,
+            r"%windir%\system32\sc.exe",
+        )],
+        vec![tj(r"\V\", "G", "Disabled", Some(0), 0, MISSING_EXE)],
+        vec![tj(
+            r"\",
+            "CreateExplorerShellUnelevatedTask",
+            "Ready",
+            Some(1073807364),
+            0,
+            &le,
+        )],
+        vec![tj(USO, "USO_UxBroker", "Ready", Some(2147942402), 1, mus)],
     ] {
-        assert!(mod_with(lines).with_drive_type(Arc::new(drives)).scan(None).await.unwrap().is_empty());
+        assert!(
+            mod_with(items)
+                .with_drive_type(Arc::new(drives))
+                .scan(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     let orphan = &mod_with(vec![
-        format!(r"\V\|Ghost|Ready|0|0|{MISSING_EXE}"),
-        format!(r"\Microsoft\Windows\|Ok|Ready|0|0|{}", live_exe()),
+        tj(r"\V\", "Ghost", "Ready", Some(0), 0, MISSING_EXE),
+        tj(WIN, "Ok", "Ready", Some(0), 0, &le),
     ])
     .scan(None)
     .await
@@ -238,48 +259,47 @@ async fn scan_clean_classification_and_inventory_errors() {
         )
     );
 
-    let failing = &mod_with(vec![format!(
-        r"\V\|Flaky|Ready|2147942402|3|{}",
-        live_exe()
-    )])
-    .scan(None)
-    .await
-    .unwrap()[0];
+    let failing = &mod_with(vec![tj(r"\V\", "Flaky", "Ready", Some(2147942402), 3, &le)])
+        .scan(None)
+        .await
+        .unwrap()[0];
     assert!(
         failing.id.starts_with("sched_failing_")
             && !failing.is_selected
             && failing.benefit.is_none()
     );
 
-    let both = mod_with(vec![format!(r"\V\|G|Ready|2147942402|2|{MISSING_EXE}")])
-        .scan(None)
-        .await
-        .unwrap();
+    let both = mod_with(vec![tj(
+        r"\V\",
+        "G",
+        "Ready",
+        Some(2147942402),
+        2,
+        MISSING_EXE,
+    )])
+    .scan(None)
+    .await
+    .unwrap();
     assert!(both.len() == 1 && both[0].id.starts_with("sched_orphaned_"));
 
     let uso = mod_with(vec![
-        format!(r"\Microsoft\Windows\UpdateOrchestrator\|USO_Core|Ready|0|0|C:\Gone\usoclient.exe"),
-        format!(r"\V\|FakeUx|Ready|0|0|{mus}"),
+        tj(
+            USO,
+            "USO_Core",
+            "Ready",
+            Some(0),
+            0,
+            r"C:\Gone\usoclient.exe",
+        ),
+        tj(r"\V\", "FakeUx", "Ready", Some(0), 0, mus),
     ])
     .scan(None)
     .await
     .unwrap();
-    assert!(
-        uso.iter()
-            .find(|i| i.id
-                == ScheduledTasksModule::issue_id(
-                    "sched_orphaned",
-                    r"\Microsoft\Windows\UpdateOrchestrator\USO_Core"
-                ))
-            .unwrap()
-            .advice_only
-    );
-    assert!(
-        !uso.iter()
-            .find(|i| i.id == ScheduledTasksModule::issue_id("sched_orphaned", r"\V\FakeUx"))
-            .unwrap()
-            .advice_only
-    );
+    let core_id = ScheduledTasksModule::issue_id("sched_orphaned", &format!("{USO}USO_Core"));
+    let fake_id = ScheduledTasksModule::issue_id("sched_orphaned", r"\V\FakeUx");
+    assert!(uso.iter().find(|i| i.id == core_id).unwrap().advice_only);
+    assert!(!uso.iter().find(|i| i.id == fake_id).unwrap().advice_only);
 
     let err_m = MockCommandRunner::new();
     err_m.add_response("Schedule.Service", CmdOutput::failed(1, "denied"));
@@ -290,10 +310,15 @@ async fn scan_clean_classification_and_inventory_errors() {
             .is_err()
     );
 
+    // Partial inventory: non-zero exit with bare single-object JSON still parses and marks not_checked.
     let pm = MockCommandRunner::new();
     pm.add_response(
         "Schedule.Service",
-        CmdOutput::with_output(1, format!(r"\V\|G|Ready|0|0|{MISSING_EXE}"), "denied"),
+        CmdOutput::with_output(
+            1,
+            tj(r"\V\", "G", "Ready", Some(0), 0, MISSING_EXE),
+            "denied",
+        ),
     );
     let pmod = ScheduledTasksModule::with_runner(Arc::new(pm));
     assert_eq!(pmod.scan(None).await.unwrap().len(), 1);
@@ -302,24 +327,36 @@ async fn scan_clean_classification_and_inventory_errors() {
 
 #[tokio::test]
 async fn owner_guards_com_safety_and_reverification() {
-    for (line, id_path) in [
+    let le = live_exe();
+    for (item, id_path) in [
         (
-            r"\Microsoft\Windows\DiskFootprint\|StorageSense|Ready|2147746132|0|".into(),
-            r"\Microsoft\Windows\DiskFootprint\StorageSense",
+            tj(
+                &format!(r"{WIN}DiskFootprint\"),
+                "StorageSense",
+                "Ready",
+                Some(2147746132),
+                0,
+                "",
+            ),
+            format!(r"{WIN}DiskFootprint\StorageSense"),
         ),
         (
-            format!(
-                r"\Microsoft\Office\|Office Feature Updates|Ready|2147946720|0|{}",
-                live_exe()
+            tj(
+                OFF,
+                "Office Feature Updates",
+                "Ready",
+                Some(2147946720),
+                0,
+                &le,
             ),
-            r"\Microsoft\Office\Office Feature Updates",
+            format!(r"{OFF}Office Feature Updates"),
         ),
     ] {
-        let (m, mock) = mod_dis(vec![line], CmdOutput::ok("WINMEDIC_TASK_STATE=Disabled"));
+        let (m, mock) = mod_dis(vec![item], CmdOutput::ok("WINMEDIC_TASK_STATE=Disabled"));
         assert!(m.scan(None).await.unwrap().is_empty());
         assert!(
             m.fix(
-                &ScheduledTasksModule::issue_id("sched_failing", id_path),
+                &ScheduledTasksModule::issue_id("sched_failing", &id_path),
                 None
             )
             .await
@@ -327,10 +364,15 @@ async fn owner_guards_com_safety_and_reverification() {
                 && !toggled(&mock)
         );
     }
-    let off_t = tref(r"\Microsoft\Office\", "Office Feature Updates");
+    let off_t = tref(OFF, "Office Feature Updates");
     let (om, omock) = mod_dis(
-        vec![format!(
-            r"\Microsoft\Office\|Office Feature Updates|Ready|0|0|{MISSING_EXE}"
+        vec![tj(
+            OFF,
+            "Office Feature Updates",
+            "Ready",
+            Some(0),
+            0,
+            MISSING_EXE,
         )],
         CmdOutput::ok("WINMEDIC_TASK_STATE=Disabled"),
     );
@@ -344,13 +386,15 @@ async fn owner_guards_com_safety_and_reverification() {
     // Brackets use literal COM; hostile quotes parse cleanly; refused disable never runs takeown/icacls.
     let br = tref(r"\V [1]\", "G [U]");
     let (bm, bmock) = mod_dis(
-        vec![format!(r"\V [1]\|G [U]|Ready|0|0|{MISSING_EXE}")],
+        vec![tj(r"\V [1]\", "G [U]", "Ready", Some(0), 0, MISSING_EXE)],
         CmdOutput::ok("WINMEDIC_TASK_STATE=Disabled"),
     );
     let bi = bm.scan(None).await.unwrap();
     bm.fix(&bi[0].id, None).await.unwrap();
-    let ds = ScheduledTasksModule::disable_script(&br);
-    let ss = ScheduledTasksModule::single_task_script(&br);
+    let (ds, ss) = (
+        ScheduledTasksModule::disable_script(&br),
+        ScheduledTasksModule::single_task_script(&br),
+    );
     assert!(
         ran_s(&bmock, &ds)
             && ran_s(&bmock, &ss)
@@ -359,12 +403,12 @@ async fn owner_guards_com_safety_and_reverification() {
     );
 
     let tricky = tref(
-        r"\Microsoft\Windows\It's [h]\",
+        &format!(r"{WIN}It's [h]\"),
         "Evil'; Remove-Item C:\\Windows; '",
     );
     for s in [
-        TASK_INVENTORY_SCRIPT.into(),
-        ScheduledTasksModule::single_task_script(&tricky),
+        ps_json_script(TASK_INVENTORY_SCRIPT),
+        ps_json_script(&ScheduledTasksModule::single_task_script(&tricky)),
         ScheduledTasksModule::disable_script(&tricky),
         ScheduledTasksModule::enable_script(&tricky),
     ] {
@@ -377,10 +421,7 @@ async fn owner_guards_com_safety_and_reverification() {
     );
     assert!(
         ScheduledTasksModule::with_runner(Arc::new(ref_m.clone()))
-            .disable_task(&tref(
-                r"\Microsoft\Windows\UpdateOrchestrator\",
-                "USO_UxBroker"
-            ))
+            .toggle_task(&tref(USO, "USO_UxBroker"), false)
             .await
             .is_err()
     );
@@ -406,7 +447,7 @@ async fn owner_guards_com_safety_and_reverification() {
 
     // Swallowed disable fails; confirmed succeeds; dynamic lookup works; unknown fails.
     let (sw, _) = mod_dis(
-        vec![format!(r"\V\|G|Ready|0|0|{MISSING_EXE}")],
+        vec![tj(r"\V\", "G", "Ready", Some(0), 0, MISSING_EXE)],
         CmdOutput::ok("WINMEDIC_TASK_STATE=Ready"),
     );
     assert!(
@@ -415,7 +456,7 @@ async fn owner_guards_com_safety_and_reverification() {
             .is_err()
     );
     let (okm, _) = mod_dis(
-        vec![format!(r"\V\|G|Ready|0|0|{MISSING_EXE}")],
+        vec![tj(r"\V\", "G", "Ready", Some(0), 0, MISSING_EXE)],
         CmdOutput::ok("WINMEDIC_TASK_STATE=Disabled"),
     );
     assert_eq!(
@@ -431,7 +472,7 @@ async fn owner_guards_com_safety_and_reverification() {
             .is_err()
     );
     let (dm, dmock) = mod_dis(
-        vec![r"\V\|Orph|Ready|0|0|C:\Gone\g.exe".into()],
+        vec![tj(r"\V\", "Orph", "Ready", Some(0), 0, r"C:\Gone\g.exe")],
         CmdOutput::ok("WINMEDIC_TASK_STATE=Disabled"),
     );
     assert!(
@@ -450,7 +491,7 @@ async fn owner_guards_com_safety_and_reverification() {
     // Reverification: missing toggles once; reinstalled/disabled/unregistered stay untouched.
     let dir = TempDir::new("task_rv");
     let prog = dir.join("tool.exe");
-    let line = |st: &str| CmdOutput::ok(format!("\\V\\|U|{st}|0|0|{}", prog.display()));
+    let row = |st: &str| CmdOutput::ok(tj(r"\V\", "U", st, Some(0), 0, &prog.to_string_lossy()));
     let uid = ScheduledTasksModule::issue_id("sched_orphaned", r"\V\U");
     let fm = |m: &MockCommandRunner| {
         ScheduledTasksModule::with_runner(Arc::new(m.clone()))
@@ -459,7 +500,7 @@ async fn owner_guards_com_safety_and_reverification() {
 
     let m1 = MockCommandRunner::new();
     m1.add_response("$task.Enabled = $false", CmdOutput::ok(""));
-    m1.add_response("Schedule.Service", line("Ready"));
+    m1.add_response("Schedule.Service", row("Ready"));
     let t1 = fm(&m1);
     t1.scan(None).await.unwrap();
     t1.fix(&uid, None).await.unwrap();
@@ -467,18 +508,18 @@ async fn owner_guards_com_safety_and_reverification() {
 
     let m2 = MockCommandRunner::new();
     m2.add_response("$task.Enabled = $false", CmdOutput::ok(""));
-    m2.add_response("Schedule.Service", line("Ready"));
+    m2.add_response("Schedule.Service", row("Ready"));
     let t2 = fm(&m2);
     t2.scan(None).await.unwrap();
     std::fs::write(&prog, b"x").unwrap();
     t2.fix(&uid, None).await.unwrap();
     assert!(!toggled(&m2));
 
-    for rc in [line("Disabled"), CmdOutput::ok("")] {
+    for rc in [row("Disabled"), CmdOutput::ok("")] {
         let m = MockCommandRunner::new();
         m.add_response("$task.Enabled = $false", CmdOutput::ok(""));
         m.add_response("GetTask('U')", rc);
-        m.add_response("Schedule.Service", line("Ready"));
+        m.add_response("Schedule.Service", row("Ready"));
         let tm = fm(&m);
         tm.scan(None).await.unwrap();
         tm.fix(&uid, None).await.unwrap();
@@ -490,12 +531,12 @@ async fn owner_guards_com_safety_and_reverification() {
         CmdOutput::failed(1, "0x80070005"),
         CmdOutput::with_output(1, "warn", "0x800706BA"),
     ] {
-        for inv_l in [
-            format!(r"\V\|O|Ready|0|0|{MISSING_EXE}"),
-            format!(r"\V\|F|Ready|2147942402|2|{}", live_exe()),
+        for inv_item in [
+            tj(r"\V\", "O", "Ready", Some(0), 0, MISSING_EXE),
+            tj(r"\V\", "F", "Ready", Some(2147942402), 2, &le),
         ] {
             let m = MockCommandRunner::new();
-            m.add_response("$folders.Enqueue", inv(vec![inv_l]));
+            m.add_response("$folders.Enqueue", inv(vec![inv_item]));
             m.add_response("$t = $service.GetFolder", fail.clone());
             let tm = ScheduledTasksModule::with_runner(Arc::new(m.clone()));
             assert!(
@@ -505,7 +546,7 @@ async fn owner_guards_com_safety_and_reverification() {
                     && !toggled(&m)
             );
         }
-        let (rm, rmock, _d) = mod_hist("re_err", vec![sb_line("Disabled")]);
+        let (rm, rmock, _d) = mod_hist("re_err", vec![sb_json("Disabled")]);
         rmock.add_response_after("$folders.Enqueue", "$t = $service.GetFolder", fail);
         assert!(
             rm.fix(&rm.scan(None).await.unwrap()[0].id, None)
@@ -526,10 +567,10 @@ async fn history_fixture_and_reenable_contracts() {
     for (t, d) in [
         (SB_UPDATE, Some("2026-08-22")),
         (
-            r"\Microsoft\Office\Office Startup Maintenance",
+            &format!(r"{OFF}Office Startup Maintenance"),
             Some("2026-10-09"),
         ),
-        (r"\Microsoft\Windows\Defrag\ScheduledDefrag", None),
+        (&format!(r"{WIN}Defrag\ScheduledDefrag"), None),
     ] {
         assert_eq!(off.get(&t.to_lowercase()).map(String::as_str), d, "{t}");
     }
@@ -552,7 +593,7 @@ async fn history_fixture_and_reenable_contracts() {
         assert_eq!(switched_off_by_winmedic(&list).contains_key(r"\a\t"), want);
     }
 
-    let (m, mock, ldir) = mod_hist("re_ok", vec![sb_line("Disabled")]);
+    let (m, mock, ldir) = mod_hist("re_ok", vec![sb_json("Disabled")]);
     mock.add_response(
         "$task.Enabled = $true",
         CmdOutput::ok("WINMEDIC_TASK_STATE=Ready"),
@@ -562,10 +603,7 @@ async fn history_fixture_and_reenable_contracts() {
     let msg = m.fix(&i.id, None).await.unwrap();
     assert!(ran_s(
         &mock,
-        &ScheduledTasksModule::enable_script(&tref(
-            r"\Microsoft\Windows\PI\",
-            "Secure-Boot-Update"
-        ))
+        &ScheduledTasksModule::enable_script(&tref(&format!(r"{WIN}PI\"), "Secure-Boot-Update"))
     ));
     logger(ldir.path()).log("FIX", "scheduled_tasks", &i.title, "SUCCESS", &msg);
     assert!(m.scan(None).await.unwrap().is_empty() && m.fix(&i.id, None).await.is_err());
@@ -573,39 +611,44 @@ async fn history_fixture_and_reenable_contracts() {
     let (o, om, _d) = mod_hist(
         "re_o",
         vec![
-            r"\Microsoft\Windows\Defrag\|ScheduledDefrag|Disabled|0|0|".into(),
-            sb_line("Ready"),
-            format!(r"\GoogleUserPEH\|H|Disabled|0|0|{MISSING_EXE}"),
-            format!(r"\Microsoft\Windows\Location\|N|Disabled|0|0|{MISSING_EXE}"),
+            tj(
+                &format!(r"{WIN}Defrag\"),
+                "ScheduledDefrag",
+                "Disabled",
+                Some(0),
+                0,
+                "",
+            ),
+            sb_json("Ready"),
+            tj(r"\GoogleUserPEH\", "H", "Disabled", Some(0), 0, MISSING_EXE),
+            tj(
+                &format!(r"{WIN}Location\"),
+                "N",
+                "Disabled",
+                Some(0),
+                0,
+                MISSING_EXE,
+            ),
         ],
     );
     assert!(o.scan(None).await.unwrap().is_empty());
+    let defrag =
+        ScheduledTasksModule::issue_id("sched_reenable", &format!(r"{WIN}Defrag\ScheduledDefrag"));
+    assert!(o.fix(&defrag, None).await.is_err() && !toggled(&om));
     assert!(
-        o.fix(
-            &ScheduledTasksModule::issue_id(
-                "sched_reenable",
-                r"\Microsoft\Windows\Defrag\ScheduledDefrag"
-            ),
-            None
-        )
-        .await
-        .is_err()
-            && !toggled(&om)
-    );
-    assert!(
-        mod_with(vec![sb_line("Disabled")])
+        mod_with(vec![sb_json("Disabled")])
             .scan(None)
             .await
             .unwrap()
             .is_empty()
     );
 
-    let (set, sm, _d2) = mod_hist("re_s", vec![sb_line("Disabled")]);
+    let (set, sm, _d2) = mod_hist("re_s", vec![sb_json("Disabled")]);
     let sb_id = set.scan(None).await.unwrap()[0].id.clone();
     sm.add_response_after(
         "$folders.Enqueue",
         "$t = $service.GetFolder",
-        inv(vec![sb_line("Ready")]),
+        inv(vec![sb_json("Ready")]),
     );
     assert!(set.fix(&sb_id, None).await.is_ok() && !toggled(&sm));
     let (gone, gm, _d3) = mod_hist("re_g", vec![]);
@@ -614,7 +657,7 @@ async fn history_fixture_and_reenable_contracts() {
         CmdOutput::ok("WINMEDIC_TASK_STATE=Disabled"),
         CmdOutput::failed(1, "denied"),
     ] {
-        let (rm, rmock, _d4) = mod_hist("re_r", vec![sb_line("Disabled")]);
+        let (rm, rmock, _d4) = mod_hist("re_r", vec![sb_json("Disabled")]);
         rmock.add_response("$task.Enabled = $true", ans);
         assert!(
             rm.fix(&rm.scan(None).await.unwrap()[0].id, None)

@@ -1,61 +1,26 @@
-//! TCP Receive Window Auto-Tuning diagnostic check and repair.
-//!
-//! Windows tunes the TCP receive window dynamically (`Normal` by default) so
-//! high-bandwidth or high-latency connections can scale beyond the legacy 64 KB
-//! window. Tweaking utilities and outdated guides frequently disable it with
-//! `netsh interface tcp set global autotuninglevel=disabled`, which can cap
-//! throughput on modern broadband connections, Windows Update downloads, and
-//! cloud transfers.
-//!
-//! Detection prefers the language-neutral PowerShell cmdlet
-//! `Get-NetTCPSetting -SettingName Internet` (reading both the numeric
-//! `AutoTuningLevelLocal` enum value and its invariant enum name) and falls
-//! back to `netsh interface tcp show global` if PowerShell/CIM is unavailable.
-//! Any failed, refused, or unrecognized query records [`NOT_CHECKED`] in
-//! [`Unchecked`] instead of reporting the system healthy.
-//!
-//! Repair restores `autotuninglevel=normal` via `netsh.exe` and reads the
-//! setting back to verify it took effect. It is classified [`RiskScore::Low`]
-//! (ticked by default, no reboot required, [`RepairPhase::NetworkAndTime`])
-//! because restoring Windows' default auto-tuning level is non-destructive,
-//! restarts no services, drops no active connections, and is trivially
-//! reversible.
+//! TCP Receive Window Auto-Tuning check and repair.
 
 use crate::engine::issue::{Issue, RepairBenefit, RepairPhase, RiskScore, Severity};
 use crate::modules::Unchecked;
 use crate::utils::cmd::CommandRunner;
 use std::time::Duration;
 
-/// Stable issue ID for disabled TCP Receive Window Auto-Tuning.
 pub const ISSUE_ID: &str = "net_tcp_autotuning_disabled";
-
-/// User-facing `not_checked` note when neither PowerShell nor `netsh` could
-/// report the TCP Receive Window Auto-Tuning setting.
 pub const NOT_CHECKED: &str =
     "TCP Receive Window Auto-Tuning was not checked: Windows did not report the setting.";
-
-/// Language-neutral PowerShell query reading `AutoTuningLevelLocal` on the
-/// `Internet` TCP setting template as `<int>|<EnumName>` (e.g. `3|Normal`,
-/// `0|Disabled`).
+/// Emits `<int>|<EnumName>` from `Get-NetTCPSetting` for language-neutral parsing.
 pub(crate) const PS_QUERY_SCRIPT: &str = "$s = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop | Select-Object -First 1; if ($null -eq $s) { exit 2 }; '{0}|{1}' -f [int]$s.AutoTuningLevelLocal, $s.AutoTuningLevelLocal";
 
-/// Windows `AutoTuningLevelLocal` enum values for `MSFT_NetTCPSetting`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpAutoTuningLevel {
-    /// `0` (`Disabled`): fixed receive window, severely throttles throughput.
     Disabled,
-    /// `1` (`HighlyRestricted`): conservative scaling.
     HighlyRestricted,
-    /// `2` (`Restricted`): limited scaling.
     Restricted,
-    /// `3` (`Normal`): Windows default dynamic receive window scaling.
     Normal,
-    /// `4` (`Experimental`): aggressive scaling.
     Experimental,
 }
 
 impl TcpAutoTuningLevel {
-    /// Invariant enum / `netsh` name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Disabled => "Disabled",
@@ -65,8 +30,6 @@ impl TcpAutoTuningLevel {
             Self::Experimental => "Experimental",
         }
     }
-
-    /// Parse from the Windows `AutoTuningLevelLocal` integer representation.
     pub fn from_code(code: u32) -> Option<Self> {
         match code {
             0 => Some(Self::Disabled),
@@ -77,8 +40,6 @@ impl TcpAutoTuningLevel {
             _ => None,
         }
     }
-
-    /// Parse from the invariant English enum / `netsh` value name.
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "disabled" => Some(Self::Disabled),
@@ -91,162 +52,78 @@ impl TcpAutoTuningLevel {
     }
 }
 
-/// Source that answered the TCP auto-tuning query, for technical details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpQuerySource {
     PowerShell,
     NetshFallback,
 }
 
-impl TcpQuerySource {
-    fn label(self) -> &'static str {
-        match self {
-            Self::PowerShell => "Get-NetTCPSetting -SettingName Internet",
-            Self::NetshFallback => "netsh interface tcp show global",
-        }
-    }
-}
-
-/// Parse the `<int>|<EnumName>` (or plain integer / enum name) printed by
-/// `PS_QUERY_SCRIPT`. Returns `None` on empty or unrecognized output so the
-/// caller never assumes healthy on garbage output.
 pub fn parse_ps_tcp_setting(stdout: &str) -> Option<TcpAutoTuningLevel> {
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((code_part, name_part)) = line.split_once('|') {
-            if let Ok(code) = code_part.trim().parse::<u32>()
-                && let Some(level) = TcpAutoTuningLevel::from_code(code)
-            {
-                return Some(level);
-            }
-            if let Some(level) = TcpAutoTuningLevel::from_name(name_part) {
-                return Some(level);
-            }
-        } else if let Ok(code) = line.parse::<u32>() {
-            if let Some(level) = TcpAutoTuningLevel::from_code(code) {
-                return Some(level);
-            }
-        } else if let Some(level) = TcpAutoTuningLevel::from_name(line) {
-            return Some(level);
-        }
-    }
-    None
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .find_map(|l| {
+            let (a, b) = l.split_once('|').unwrap_or((l, l));
+            a.trim()
+                .parse::<u32>()
+                .ok()
+                .and_then(TcpAutoTuningLevel::from_code)
+                .or_else(|| TcpAutoTuningLevel::from_name(b))
+        })
 }
 
-/// Parse `netsh interface tcp show global` output as a fail-safe fallback.
-///
-/// Only matches the specific Receive Window Auto-Tuning line (English or
-/// German `.mui` label) and invariant English value tokens (`disabled`,
-/// `normal`, `restricted`, `highlyrestricted`, `experimental`). Never scans
-/// arbitrary `: disabled` lines (ECN, RFC 1323 timestamps, etc.) and returns
-/// `None` on unrecognized display languages so the caller marks the check
-/// `Unchecked` instead of guessing.
+/// Matches only English/German auto-tuning labels so unrelated `: disabled` lines are ignored.
 pub fn parse_netsh_tcp_global(stdout: &str) -> Option<TcpAutoTuningLevel> {
-    for line in stdout.lines() {
-        let Some((label, value)) = line.split_once(':') else {
-            continue;
-        };
-        let label_lower = label.trim().to_ascii_lowercase();
-        let is_autotuning_label = label_lower.contains("receive window auto-tuning")
-            || label_lower.contains("autom. abstimmungsgrad empfangsfenster")
-            || label_lower.contains("automatischer abstimmungsgrad");
-        if !is_autotuning_label {
-            continue;
-        }
-        if let Some(level) = TcpAutoTuningLevel::from_name(value) {
-            return Some(level);
-        }
-    }
-    None
+    stdout.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        let kl = k.trim().to_ascii_lowercase();
+        (kl.contains("receive window auto-tuning")
+            || kl.contains("autom. abstimmungsgrad empfangsfenster")
+            || kl.contains("automatischer abstimmungsgrad"))
+        .then(|| TcpAutoTuningLevel::from_name(v))
+        .flatten()
+    })
 }
 
-/// Query the current TCP Receive Window Auto-Tuning level using PowerShell
-/// first and `netsh` as a fail-safe fallback.
 pub async fn query_tcp_autotuning(
     runner: &dyn CommandRunner,
 ) -> Result<(TcpAutoTuningLevel, TcpQuerySource), String> {
-    let ps_err = match runner
+    if let Ok(o) = runner
         .query_powershell(PS_QUERY_SCRIPT, Duration::from_secs(15))
         .await
+        && o.success
+        && let Some(lvl) = parse_ps_tcp_setting(&o.stdout)
     {
-        Ok(out) if out.success => {
-            if let Some(level) = parse_ps_tcp_setting(&out.stdout) {
-                return Ok((level, TcpQuerySource::PowerShell));
-            }
-            format!(
-                "Get-NetTCPSetting returned unrecognized output: '{}'",
-                out.stdout.trim()
-            )
-        }
-        Ok(out) => format!(
-            "Get-NetTCPSetting failed (exit code {:?}): {}",
-            out.exit_code,
-            first_non_empty(&out.stderr, &out.stdout)
-        ),
-        Err(err) => format!("Get-NetTCPSetting could not be run: {err}"),
-    };
-
-    let netsh_err = match runner
+        return Ok((lvl, TcpQuerySource::PowerShell));
+    }
+    if let Ok(o) = runner
         .run(
             "netsh.exe",
             &["interface", "tcp", "show", "global"],
             Duration::from_secs(10),
         )
         .await
+        && o.success
+        && let Some(lvl) = parse_netsh_tcp_global(&o.stdout)
     {
-        Ok(out) if out.success => {
-            if let Some(level) = parse_netsh_tcp_global(&out.stdout) {
-                return Ok((level, TcpQuerySource::NetshFallback));
-            }
-            "netsh interface tcp show global did not contain a recognized auto-tuning line"
-                .to_string()
-        }
-        Ok(out) => format!(
-            "netsh interface tcp show global failed (exit code {:?}): {}",
-            out.exit_code,
-            first_non_empty(&out.stderr, &out.stdout)
-        ),
-        Err(err) => format!("netsh interface tcp show global could not be run: {err}"),
-    };
-
-    Err(format!("{ps_err}; fallback failed: {netsh_err}"))
+        return Ok((lvl, TcpQuerySource::NetshFallback));
+    }
+    Err("could not query TCP Receive Window Auto-Tuning".into())
 }
 
-/// Scan entry point called by `NetworkModule::scan`.
-///
-/// Only `TcpAutoTuningLevel::Disabled` raises a finding; `Normal`,
-/// `Restricted`, `HighlyRestricted`, and `Experimental` are left untouched.
-/// Query failures record [`NOT_CHECKED`] in `not_checked`.
 pub(crate) async fn scan_tcp_tuning(
     runner: &dyn CommandRunner,
     not_checked: &Unchecked,
 ) -> Vec<Issue> {
     match query_tcp_autotuning(runner).await {
-        Ok((TcpAutoTuningLevel::Disabled, source)) => vec![
-            Issue::new(
-                ISSUE_ID,
-                "network",
-                "TCP Receive Window Auto-Tuning is disabled",
-                "Network & DNS",
-                Severity::Warning,
-                RiskScore::Low,
-                "TCP Receive Window Auto-Tuning is explicitly disabled on the Internet TCP template. This caps the TCP receive window (often to 64 KB) and severely throttles download speeds on broadband, high-latency links, Windows Update, and cloud transfers. Restoring the Windows default (Normal) lets the network stack scale receive buffers automatically without rebooting or dropping connections.",
-                format!(
-                    "Source: {}\nSettingName: Internet\nAutoTuningLevelLocal: Disabled (0; Windows default is Normal)",
-                    source.label()
-                ),
-                "Restore TCP Receive Window Auto-Tuning to Normal (netsh interface tcp set global autotuninglevel=normal)",
-                vec![
-                    "Run netsh interface tcp set global autotuninglevel=normal".to_string(),
-                    "Verify AutoTuningLevelLocal reads back as Normal".to_string(),
-                ],
-            )
-            .with_repair_phase(RepairPhase::NetworkAndTime)
-            .with_benefit(RepairBenefit::Internet),
-        ],
+        Ok((TcpAutoTuningLevel::Disabled, src)) => {
+            let lbl = match src {
+                TcpQuerySource::PowerShell => "Get-NetTCPSetting -SettingName Internet",
+                TcpQuerySource::NetshFallback => "netsh interface tcp show global",
+            };
+            vec![Issue::new(ISSUE_ID, "network", "TCP Receive Window Auto-Tuning is disabled", "Network & DNS", Severity::Warning, RiskScore::Low, "Disabled auto-tuning caps throughput on broadband and Windows Update.", format!("Source: {lbl}\nSettingName: Internet\nAutoTuningLevelLocal: Disabled (0; default is Normal)"), "Restore TCP auto-tuning to Normal", vec!["netsh interface tcp set global autotuninglevel=normal".into(), "Verify Normal".into()]).with_repair_phase(RepairPhase::NetworkAndTime).with_benefit(RepairBenefit::Internet)]
+        }
         Ok(_) => Vec::new(),
         Err(_) => {
             not_checked.push(NOT_CHECKED);
@@ -255,22 +132,14 @@ pub(crate) async fn scan_tcp_tuning(
     }
 }
 
-/// Repair entry point called by `NetworkModule::fix` for [`ISSUE_ID`].
-///
-/// Re-checks the live state first, applies
-/// `netsh interface tcp set global autotuninglevel=normal`, and verifies via
-/// read-back that `AutoTuningLevelLocal` is now [`TcpAutoTuningLevel::Normal`].
 pub(crate) async fn fix_tcp_autotuning(runner: &dyn CommandRunner) -> Result<String, String> {
-    let (before, _) = query_tcp_autotuning(runner).await.map_err(|err| {
-        format!("Could not read current TCP Receive Window Auto-Tuning level before repair: {err}")
-    })?;
+    let (before, _) = query_tcp_autotuning(runner).await?;
     if before != TcpAutoTuningLevel::Disabled {
         return Ok(format!(
-            "TCP Receive Window Auto-Tuning is already set to {} - nothing was changed.",
+            "TCP Receive Window Auto-Tuning is already set to {}.",
             before.as_str()
         ));
     }
-
     let out = runner
         .run(
             "netsh.exe",
@@ -286,37 +155,20 @@ pub(crate) async fn fix_tcp_autotuning(runner: &dyn CommandRunner) -> Result<Str
         .await?;
     if !out.success {
         return Err(format!(
-            "netsh interface tcp set global autotuninglevel=normal failed (exit code {:?}): {}",
+            "netsh failed ({:?}): {}",
             out.exit_code,
-            first_non_empty(&out.stderr, &out.stdout)
+            out.stderr.trim()
         ));
     }
-
-    let (after, _) = query_tcp_autotuning(runner).await.map_err(|err| {
-        format!(
-            "netsh ran, but the TCP Receive Window Auto-Tuning level could not be read back to verify the change: {err}"
-        )
-    })?;
-    if after == TcpAutoTuningLevel::Normal {
-        Ok(
-            "TCP Receive Window Auto-Tuning was restored to Normal. To revert, run: netsh interface tcp set global autotuninglevel=disabled"
-                .to_string(),
-        )
-    } else {
-        Err(format!(
-            "netsh accepted the change, but TCP Receive Window Auto-Tuning still reads as {}. A group policy or tuning tool may be reverting it.",
-            after.as_str()
-        ))
+    match query_tcp_autotuning(runner).await? {
+        (TcpAutoTuningLevel::Normal, _) => {
+            Ok("TCP Receive Window Auto-Tuning restored to Normal.".into())
+        }
+        (other, _) => Err(format!(
+            "TCP Receive Window Auto-Tuning still reads as {}.",
+            other.as_str()
+        )),
     }
-}
-
-fn first_non_empty<'a>(primary: &'a str, secondary: &'a str) -> &'a str {
-    primary
-        .lines()
-        .chain(secondary.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("(no output)")
 }
 
 #[cfg(test)]
