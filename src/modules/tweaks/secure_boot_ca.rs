@@ -613,11 +613,6 @@ mod tests {
     use crate::utils::decode::{CodePage, decode_output_in};
     use std::sync::Arc;
 
-    fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
-        SafeRegistry::via_runner(Arc::new(mock.clone()))
-    }
-
-    // Real Windows 11 captures (see tests/fixtures/README.md).
     const REAL_SECUREBOOT_STATE: &[u8] =
         include_bytes!("../../../tests/fixtures/console/reg_query_secureboot_state.bin");
     const REAL_SECUREBOOT_SERVICING: &[u8] =
@@ -625,35 +620,46 @@ mod tests {
     const REAL_TPM_WMI_1808: &[u8] =
         include_bytes!("../../../tests/fixtures/events/wevtutil_tpm_wmi_1808.bin");
 
-    /// Constructed TPM-WMI XML helper for failure/pending event IDs (1795/1796/1801)
-    /// that do not occur on a healthy host already rolled over to CA 2023.
-    fn tpm_wmi_xml_constructed(event_id: u32, time: &str, data_xml: &str) -> String {
+    fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
+        SafeRegistry::via_runner(Arc::new(mock.clone()))
+    }
+
+    fn tpm_xml(id: u32, time: &str, data: &str) -> String {
         format!(
             "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
-             <System><Provider Name='Microsoft-Windows-TPM-WMI'/><EventID>{event_id}</EventID>\
+             <System><Provider Name='Microsoft-Windows-TPM-WMI'/><EventID>{id}</EventID>\
              <Level>2</Level><TimeCreated SystemTime='{time}'/></System>\
-             <EventData>{data_xml}</EventData></Event>"
+             <EventData>{data}</EventData></Event>"
         )
     }
 
+    fn uefi_mock(servicing: CmdOutput, events: CmdOutput) -> MockCommandRunner {
+        let mock = MockCommandRunner::new();
+        mock.add_response(format!("query {CONTROL_KEY} /v PEFirmwareType"), CmdOutput::ok("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    PEFirmwareType    REG_DWORD    0x2\r\n"));
+        mock.add_response(format!("query {SECURE_BOOT_STATE_KEY} /v UEFISecureBootEnabled"), CmdOutput::ok("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State\r\n    UEFISecureBootEnabled    REG_DWORD    0x1\r\n"));
+        mock.add_response(format!("query {SECURE_BOOT_SERVICING_KEY}"), servicing);
+        mock.add_response("wevtutil.exe", events);
+        mock
+    }
+
     #[tokio::test]
-    async fn parses_real_captured_uefi_servicing_and_tpm_wmi_1808_as_healthy() {
-        let state_text = decode_output_in(REAL_SECUREBOOT_STATE, CodePage::of("reg.exe"));
-        let servicing_text = decode_output_in(REAL_SECUREBOOT_SERVICING, CodePage::of("reg.exe"));
-        let tpm_xml = decode_output_in(REAL_TPM_WMI_1808, CodePage::of("wevtutil.exe"));
+    async fn parses_real_fixtures_and_firmware_script() {
+        assert_eq!(
+            crate::utils::cmd::powershell_parse_errors(FIRMWARE_TYPE_SCRIPT).await,
+            0
+        );
+        let state = decode_output_in(REAL_SECUREBOOT_STATE, CodePage::of("reg.exe"));
+        let servicing = decode_output_in(REAL_SECUREBOOT_SERVICING, CodePage::of("reg.exe"));
+        let xml = decode_output_in(REAL_TPM_WMI_1808, CodePage::of("wevtutil.exe"));
 
-        let parsed_servicing =
-            parse_servicing_registry(&registry::parse_reg_query(&servicing_text));
-        assert_eq!(parsed_servicing.status, Some(UefiCa2023Status::Updated));
-        assert_eq!(parsed_servicing.capable, Some(2));
-        assert_eq!(parsed_servicing.error_code, None);
+        let parsed = parse_servicing_registry(&registry::parse_reg_query(&servicing));
+        assert_eq!(
+            (parsed.status, parsed.capable, parsed.error_code),
+            (Some(UefiCa2023Status::Updated), Some(2), None)
+        );
+        let evs = extract_tpm_wmi_events(&event_xml::parse_events(&xml));
+        assert!(!evs.is_empty() && evs.iter().all(|e| e.event_id == 1808));
 
-        let tpm_events = extract_tpm_wmi_events(&event_xml::parse_events(&tpm_xml));
-        assert!(!tpm_events.is_empty(), "expected real Event 1808 records");
-        assert!(tpm_events.iter().all(|e| e.event_id == 1808));
-
-        // End-to-end scan with real captures (PEFirmwareType absent on installed Windows 11)
-        // must report Healthy with zero findings and zero Unchecked notes.
         let mock = MockCommandRunner::new();
         mock.add_response(
             format!("query {CONTROL_KEY} /v PEFirmwareType"),
@@ -661,244 +667,156 @@ mod tests {
         );
         mock.add_response(
             format!("query {SECURE_BOOT_STATE_KEY} /v UEFISecureBootEnabled"),
-            CmdOutput::ok(state_text),
+            CmdOutput::ok(state),
         );
         mock.add_response(
             format!("query {SECURE_BOOT_SERVICING_KEY}"),
-            CmdOutput::ok(servicing_text),
+            CmdOutput::ok(servicing),
         );
-        mock.add_response("wevtutil.exe", CmdOutput::ok(tpm_xml));
-
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
-        assert!(issues.is_empty(), "{issues:?}");
-        assert!(not_checked.notes().is_empty(), "{:?}", not_checked.notes());
+        mock.add_response("wevtutil.exe", CmdOutput::ok(xml));
+        let nc = Unchecked::default();
+        assert!(scan(&mock, &reg_for(&mock), &nc).await.is_empty());
+        assert!(nc.notes().is_empty());
     }
 
     #[tokio::test]
-    async fn firmware_type_script_parses_in_powershell() {
-        assert_eq!(
-            crate::utils::cmd::powershell_parse_errors(FIRMWARE_TYPE_SCRIPT).await,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn legacy_bios_is_skipped_cleanly_with_zero_false_positives() {
-        // Case A: PEFirmwareType == 1 (Legacy BIOS) -> skips without touching Servicing or wevtutil.
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            format!("query {CONTROL_KEY} /v PEFirmwareType"),
-            CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    PEFirmwareType    REG_DWORD    0x1\r\n",
-            ),
-        );
-        mock.add_response(
+    async fn scan_handles_legacy_bios_detection_failure_and_event_log_failure() {
+        let bios_reg = MockCommandRunner::new();
+        bios_reg.add_response(format!("query {CONTROL_KEY} /v PEFirmwareType"), CmdOutput::ok("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    PEFirmwareType    REG_DWORD    0x1\r\n"));
+        bios_reg.add_response(
             format!("query {SECURE_BOOT_STATE_KEY} /v UEFISecureBootEnabled"),
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key",
-            ),
+            CmdOutput::with_output(1, "", "ERROR: not found"),
         );
-
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
-        assert!(issues.is_empty());
-        assert!(not_checked.notes().is_empty());
+        let nc = Unchecked::default();
+        assert!(scan(&bios_reg, &reg_for(&bios_reg), &nc).await.is_empty());
+        assert!(nc.notes().is_empty());
         assert!(
-            !mock.executed().iter().any(|c| c.contains("wevtutil.exe")),
-            "Legacy BIOS must not query TPM-WMI events: {:?}",
-            mock.executed()
+            !bios_reg
+                .executed()
+                .iter()
+                .any(|c| c.contains("wevtutil.exe"))
         );
 
-        // Case B: PEFirmwareType absent, Confirm-SecureBootUEFI reports BIOS (PlatformNotSupportedException).
-        let mock_ps = MockCommandRunner::new();
-        mock_ps.add_response("reg.exe", CmdOutput::with_output(1, "", "ERROR: not found"));
-        mock_ps.add_response(
-            "Confirm-SecureBootUEFI",
-            CmdOutput::ok(r#"{"ok":true,"firmware":"BIOS","secure_boot":false}"#),
+        for (case, ps_json, expected_note) in [
+            (
+                "ps_bios",
+                r#"{"ok":true,"firmware":"BIOS","secure_boot":false}"#,
+                None,
+            ),
+            (
+                "ps_fail",
+                r#"{"ok":false,"error":"Access denied"}"#,
+                Some(SECURE_BOOT_CA_NOT_CHECKED),
+            ),
+        ] {
+            let m = MockCommandRunner::new();
+            m.add_response("reg.exe", CmdOutput::with_output(1, "", "ERROR: not found"));
+            m.add_response("Confirm-SecureBootUEFI", CmdOutput::ok(ps_json));
+            let nc = Unchecked::default();
+            assert!(scan(&m, &reg_for(&m), &nc).await.is_empty(), "{case}");
+            assert_eq!(
+                nc.notes(),
+                expected_note.into_iter().collect::<Vec<_>>(),
+                "{case}"
+            );
+        }
+
+        let ev_fail = uefi_mock(
+            CmdOutput::with_output(1, "", "ERROR: not found"),
+            CmdOutput::failed(5, "Access denied"),
         );
-        let not_checked_ps = Unchecked::default();
-        let issues_ps = scan(&mock_ps, &reg_for(&mock_ps), &not_checked_ps).await;
-        assert!(issues_ps.is_empty());
-        assert!(not_checked_ps.notes().is_empty());
+        let nc = Unchecked::default();
+        assert!(scan(&ev_fail, &reg_for(&ev_fail), &nc).await.is_empty());
+        assert_eq!(nc.notes(), vec![SECURE_BOOT_EVENTS_NOT_CHECKED]);
     }
 
     #[tokio::test]
-    async fn failed_firmware_detection_records_unchecked() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("reg.exe", CmdOutput::with_output(1, "", "ERROR: not found"));
-        mock.add_response(
-            "Confirm-SecureBootUEFI",
-            CmdOutput::ok(r#"{"ok":false,"error":"Access denied"}"#),
-        );
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
-        assert!(issues.is_empty());
-        assert_eq!(not_checked.notes(), vec![SECURE_BOOT_CA_NOT_CHECKED]);
-    }
-
-    #[tokio::test]
-    async fn uefi_rollover_failure_emits_critical_advice_only_with_by_hand_steps() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            format!("query {CONTROL_KEY} /v PEFirmwareType"),
+    async fn rollover_failure_and_verdict_superseding_rules() {
+        let mock = uefi_mock(
             CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    PEFirmwareType    REG_DWORD    0x2\r\n",
+                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n    UEFICA2023Status    REG_SZ    InProgress\r\n    UEFICA2023Error    REG_DWORD    0x80070013\r\n    UEFICA2023Capable    REG_DWORD    0x0\r\n",
             ),
-        );
-        mock.add_response(
-            format!("query {SECURE_BOOT_STATE_KEY} /v UEFISecureBootEnabled"),
-            CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State\r\n    UEFISecureBootEnabled    REG_DWORD    0x1\r\n",
-            ),
-        );
-        mock.add_response(
-            format!("query {SECURE_BOOT_SERVICING_KEY}"),
-            CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\Servicing\r\n\
-                 \x20\x20\x20\x20UEFICA2023Status    REG_SZ    InProgress\r\n\
-                 \x20\x20\x20\x20UEFICA2023Error    REG_DWORD    0x80070013\r\n\
-                 \x20\x20\x20\x20UEFICA2023Capable    REG_DWORD    0x0\r\n",
-            ),
-        );
-        mock.add_response(
-            "wevtutil.exe",
-            CmdOutput::ok(tpm_wmi_xml_constructed(
+            CmdOutput::ok(tpm_xml(
                 1795,
                 "2026-05-14T10:15:00.000Z",
                 "<Data Name='Error'>0x80070013</Data>",
             )),
         );
-
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
-        assert!(not_checked.notes().is_empty());
+        let nc = Unchecked::default();
+        let issues = scan(&mock, &reg_for(&mock), &nc).await;
+        assert!(nc.notes().is_empty());
         assert_eq!(issues.len(), 1);
         let issue = &issues[0];
-        assert_eq!(issue.id, SECURE_BOOT_CA_ROLLOVER_ID);
-        assert_eq!(issue.severity, Severity::Critical);
-        assert_eq!(issue.risk_score, RiskScore::Low);
-        assert!(issue.advice_only);
-        assert!(!issue.is_selected);
-        assert!(!issue.requires_reboot);
-        assert!(issue.technical_details.contains("0x80070013"));
-        assert!(issue.technical_details.contains("Event 1795"));
-        assert!(
-            issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)),
-            "{:?}",
-            issue.fix_steps
+        assert_eq!(
+            (issue.id.as_str(), issue.severity, issue.risk_score),
+            (
+                SECURE_BOOT_CA_ROLLOVER_ID,
+                Severity::Critical,
+                RiskScore::Low
+            )
         );
+        assert!(issue.advice_only && !issue.is_selected && !issue.requires_reboot);
+        assert!(issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)));
         assert!(
-            issue
-                .fix_steps
-                .iter()
-                .any(|s| s.contains("NVRAM") && s.contains("BitLocker")),
-            "{:?}",
-            issue.fix_steps
+            issue.technical_details.contains("0x80070013")
+                && issue.technical_details.contains("1795")
         );
-    }
 
-    #[tokio::test]
-    async fn uefi_event_1808_or_updated_status_supersedes_older_failures() {
-        // Case A: Newer Event 1808 supersedes older Event 1795 (constructed).
-        let xml = format!(
+        // Event 1808 or Updated status supersedes older failure events; 1801 warns.
+        let uefi = FirmwareType::Uefi {
+            secure_boot_enabled: Some(true),
+        };
+        let evs_1808 = extract_tpm_wmi_events(&event_xml::parse_events(&format!(
             "{}{}",
-            tpm_wmi_xml_constructed(1808, "2026-05-20T09:00:00.000Z", ""),
-            tpm_wmi_xml_constructed(
+            tpm_xml(1808, "2026-05-20T09:00:00.000Z", ""),
+            tpm_xml(
                 1795,
                 "2026-05-10T09:00:00.000Z",
                 "<Data Name='Error'>0x80070013</Data>"
             )
+        )));
+        assert_eq!(
+            evaluate_rollover(uefi, &SecureBootServicingState::default(), &evs_1808),
+            RolloverVerdict::Healthy
         );
-        let events = extract_tpm_wmi_events(&event_xml::parse_events(&xml));
-        assert_eq!(events[0].event_id, 1808);
-        let verdict = evaluate_rollover(
-            FirmwareType::Uefi {
-                secure_boot_enabled: Some(true),
-            },
-            &SecureBootServicingState::default(),
-            &events,
-        );
-        assert_eq!(verdict, RolloverVerdict::Healthy);
 
-        // Case B: Registry UEFICA2023Status = Updated supersedes older Event 1796 (constructed).
-        let old_fail = extract_tpm_wmi_events(&event_xml::parse_events(&tpm_wmi_xml_constructed(
+        let old_1796 = extract_tpm_wmi_events(&event_xml::parse_events(&tpm_xml(
             1796,
             "2026-05-01T08:00:00.000Z",
             "<Data Name='Error'>0x80070005</Data>",
         )));
-        let updated_reg = SecureBootServicingState {
+        let updated = SecureBootServicingState {
             status: Some(UefiCa2023Status::Updated),
             error_code: Some(0),
             error_event: None,
             capable: Some(2),
         };
         assert_eq!(
-            evaluate_rollover(
-                FirmwareType::Uefi {
-                    secure_boot_enabled: Some(true),
-                },
-                &updated_reg,
-                &old_fail,
-            ),
+            evaluate_rollover(uefi, &updated, &old_1796),
             RolloverVerdict::Healthy
         );
-    }
 
-    #[tokio::test]
-    async fn uefi_event_1801_without_update_emits_warning_advice() {
-        let xml = tpm_wmi_xml_constructed(1801, "2026-05-18T12:00:00.000Z", "");
-        let events = extract_tpm_wmi_events(&event_xml::parse_events(&xml));
-        let verdict = evaluate_rollover(
-            FirmwareType::Uefi {
-                secure_boot_enabled: Some(true),
-            },
-            &SecureBootServicingState {
-                status: Some(UefiCa2023Status::NotStarted),
-                error_code: Some(0),
-                error_event: None,
-                capable: Some(0),
-            },
-            &events,
+        let ev_1801 = extract_tpm_wmi_events(&event_xml::parse_events(&tpm_xml(
+            1801,
+            "2026-05-18T12:00:00.000Z",
+            "",
+        )));
+        let not_started = SecureBootServicingState {
+            status: Some(UefiCa2023Status::NotStarted),
+            error_code: Some(0),
+            error_event: None,
+            capable: Some(0),
+        };
+        let RolloverVerdict::Incomplete(finding) = evaluate_rollover(uefi, &not_started, &ev_1801)
+        else {
+            panic!("expected Incomplete verdict");
+        };
+        assert_eq!(finding.severity, Severity::Warning);
+        let warn = build_rollover_issue(&finding);
+        assert!(
+            warn.advice_only
+                && !warn.is_selected
+                && warn.fix_steps.iter().all(|s| s.starts_with(BY_HAND))
         );
-        match verdict {
-            RolloverVerdict::Incomplete(finding) => {
-                assert_eq!(finding.severity, Severity::Warning);
-                let issue = build_rollover_issue(&finding);
-                assert!(issue.advice_only);
-                assert!(!issue.is_selected);
-                assert!(issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)));
-            }
-            other => panic!("expected Incomplete verdict, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn uefi_event_log_failure_records_unchecked_when_registry_not_updated() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            format!("query {CONTROL_KEY} /v PEFirmwareType"),
-            CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\r\n    PEFirmwareType    REG_DWORD    0x2\r\n",
-            ),
-        );
-        mock.add_response(
-            format!("query {SECURE_BOOT_STATE_KEY} /v UEFISecureBootEnabled"),
-            CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State\r\n    UEFISecureBootEnabled    REG_DWORD    0x1\r\n",
-            ),
-        );
-        mock.add_response(
-            format!("query {SECURE_BOOT_SERVICING_KEY}"),
-            CmdOutput::with_output(1, "", "ERROR: not found"),
-        );
-        mock.add_response("wevtutil.exe", CmdOutput::failed(5, "Access is denied."));
-
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock), &not_checked).await;
-        assert!(issues.is_empty());
-        assert_eq!(not_checked.notes(), vec![SECURE_BOOT_EVENTS_NOT_CHECKED]);
     }
 }

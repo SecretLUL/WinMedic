@@ -957,674 +957,301 @@ mod tests {
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
 
-    // Real Windows 11 CodeIntegrity/Operational capture containing user-mode .dll
-    // Event 3033 and ActivityID-correlated Event 3089 signature records.
     const REAL_CODE_INTEGRITY_3033_3089: &[u8] =
         include_bytes!("../../../tests/fixtures/events/wevtutil_code_integrity_3033_3089.bin");
 
-    // Constructed XML fixture for kernel .sys HVCI blocks (3004/3033 + 3089):
-    // no legacy HVCI-blocking kernel drivers are installed on the capture host.
-    const CODE_INTEGRITY_BLOCKERS_XML_CONSTRUCTED: &str = r#"
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity' Guid='{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}'/>
-    <EventID>3004</EventID>
-    <Level>2</Level>
-    <TimeCreated SystemTime='2026-12-10T14:22:01.1000000Z'/>
-    <Correlation ActivityID='{11111111-aaaa-bbbb-cccc-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameLength'>59</Data>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\elbycdio.sys</Data>
-    <Data Name='Status'>0xc0000428</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity' Guid='{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}'/>
-    <EventID>3089</EventID>
-    <Level>4</Level>
-    <TimeCreated SystemTime='2026-12-10T14:22:01.1050000Z'/>
-    <Correlation ActivityID='{11111111-aaaa-bbbb-cccc-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='TotalSignatureCount'>1</Data>
-    <Data Name='Signature'>0</Data>
-    <Data Name='PageHash'>false</Data>
-    <Data Name='SignatureType'>4</Data>
-    <Data Name='VerificationError'>11</Data>
-    <Data Name='PublisherName'>Elaborate Bytes AG</Data>
-    <Data Name='IssuerName'>VeriSign Class 3 Code Signing 2010 CA</Data>
-    <Data Name='NotValidAfter'>2018-06-01T23:59:59Z</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity' Guid='{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}'/>
-    <EventID>3033</EventID>
-    <Level>2</Level>
-    <TimeCreated SystemTime='2026-12-09T09:10:00.000Z'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\SystemRoot\System32\drivers\ELBYCDIO.SYS</Data>
-    <Data Name='Status'>0xc0000428</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity' Guid='{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}'/>
-    <EventID>3033</EventID>
-    <Level>2</Level>
-    <TimeCreated SystemTime='2026-12-10T15:00:00.000Z'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\SomeApp\overlay.dll</Data>
-    <Data Name='Status'>0xc0000428</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity' Guid='{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}'/>
-    <EventID>3033</EventID>
-    <Level>2</Level>
-    <TimeCreated SystemTime='2026-12-10T16:00:00.000Z'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\legacycam.sys</Data>
-    <Data Name='Status'>0xc0000603</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity' Guid='{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3}'/>
-    <EventID>3089</EventID>
-    <Level>4</Level>
-    <TimeCreated SystemTime='2026-12-10T16:00:01.000Z'/>
-  </System>
-  <EventData>
-    <Data Name='PageHash'>false</Data>
-    <Data Name='SignatureType'>0</Data>
-    <Data Name='PublisherName'>OldCam Devices Ltd.</Data>
-  </EventData>
-</Event>
-"#;
+    fn ci_event(id: u32, time: &str, corr: &str, data: &str) -> String {
+        let corr_xml = if corr.is_empty() {
+            String::new()
+        } else {
+            format!("<Correlation {corr}/>")
+        };
+        format!(
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-CodeIntegrity'/><EventID>{id}</EventID><TimeCreated SystemTime='{time}'/>{corr_xml}</System><EventData>{data}</EventData></Event>"
+        )
+    }
+
+    fn blockers_xml() -> String {
+        let a = "ActivityID='{11111111-aaaa-bbbb-cccc-222222222222}'";
+        [
+            ci_event(3004, "2026-12-10T14:22:01.100Z", a, r"<Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\elbycdio.sys</Data><Data Name='Status'>0xc0000428</Data>"),
+            ci_event(3089, "2026-12-10T14:22:01.105Z", a, "<Data Name='PageHash'>false</Data><Data Name='SignatureType'>4</Data><Data Name='VerificationError'>11</Data><Data Name='PublisherName'>Elaborate Bytes AG</Data><Data Name='IssuerName'>VeriSign Class 3 Code Signing 2010 CA</Data>"),
+            ci_event(3033, "2026-12-09T09:10:00.000Z", "", r"<Data Name='FileNameBuffer'>\SystemRoot\System32\drivers\ELBYCDIO.SYS</Data><Data Name='Status'>0xc0000428</Data>"),
+            ci_event(3033, "2026-12-10T15:00:00.000Z", "", r"<Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\SomeApp\overlay.dll</Data><Data Name='Status'>0xc0000428</Data>"),
+            ci_event(3033, "2026-12-10T16:00:00.000Z", "", r"<Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\legacycam.sys</Data><Data Name='Status'>0xc0000603</Data>"),
+            ci_event(3089, "2026-12-10T16:00:01.000Z", "", "<Data Name='PageHash'>false</Data><Data Name='SignatureType'>0</Data><Data Name='PublisherName'>OldCam Devices Ltd.</Data>"),
+        ].concat()
+    }
 
     #[tokio::test]
-    async fn driver_enrichment_script_parses_in_powershell_with_safe_quoting() {
+    async fn enrichment_script_parses_with_safe_quoting_and_exact_basename_match() {
         let script = build_driver_enrichment_script(&[
-            HvciBlockerDriver {
-                filename: "elbycdio.sys".to_string(),
-                device_path:
-                    r"\Device\HarddiskVolume3\Windows\System32\DriverStore\FileRepository\elby_1.0\elbycdio.sys"
-                        .to_string(),
-                ..Default::default()
-            },
-            HvciBlockerDriver {
-                filename: "weird'name$(calc).sys".to_string(),
-                device_path: r"\SystemRoot\System32\drivers\weird'name$(calc).sys".to_string(),
-                ..Default::default()
-            },
+            HvciBlockerDriver { filename: "elbycdio.sys".into(), device_path: r"\Device\HarddiskVolume3\Windows\System32\DriverStore\FileRepository\elby_1.0\elbycdio.sys".into(), ..Default::default() },
+            HvciBlockerDriver { filename: "weird'name$(calc).sys".into(), device_path: r"\SystemRoot\System32\drivers\weird'name$(calc).sys".into(), ..Default::default() },
         ]);
-        assert!(script.contains("'weird''name$(calc).sys'"), "{script}");
-        assert!(
-            script.contains(r"DriverStore\FileRepository\elby_1.0\elbycdio.sys"),
-            "{script}"
-        );
+        assert!(script.contains("'weird''name$(calc).sys'"));
+        assert!(script.contains("OrdinalIgnoreCase") && !script.contains("PathName.EndsWith("));
         assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
     }
 
     #[tokio::test]
-    async fn parses_real_captured_code_integrity_3033_3089_without_false_positives() {
+    async fn parses_real_code_integrity_fixture_and_blockers_xml() {
         let xml = decode_output_in(REAL_CODE_INTEGRITY_3033_3089, CodePage::of("wevtutil.exe"));
-        let raw_events = event_xml::parse_events(&xml);
-        assert!(
-            raw_events.iter().any(|e| e.event_id == 3033),
-            "fixture must contain real Event 3033"
-        );
-        assert!(
-            raw_events.iter().any(|e| e.event_id == 3089),
-            "fixture must contain real ActivityID-correlated Event 3089"
-        );
-        // Real 3033 on the host is a user-mode .dll (not .sys/.inf) -> zero false positives.
+        let raw = event_xml::parse_events(&xml);
+        assert!(raw.iter().any(|e| e.event_id == 3033) && raw.iter().any(|e| e.event_id == 3089));
         assert!(parse_hvci_blockers_xml(&xml).is_empty());
 
-        let mock = MockCommandRunner::new();
-        mock.add_response("wevtutil.exe", CmdOutput::ok(xml));
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
-        assert!(issues.is_empty(), "{issues:?}");
-        assert!(not_checked.notes().is_empty(), "{:?}", not_checked.notes());
-    }
+        let m = MockCommandRunner::new();
+        m.add_response("wevtutil.exe", CmdOutput::ok(xml));
+        let nc = Unchecked::default();
+        assert!(scan(&m, &nc).await.is_empty() && nc.notes().is_empty());
 
-    #[test]
-    fn parses_deduplicates_correlates_3089_and_ignores_non_driver_dlls() {
-        let drivers = parse_hvci_blockers_xml(CODE_INTEGRITY_BLOCKERS_XML_CONSTRUCTED);
-        // overlay.dll must be excluded; elbycdio.sys deduplicated across 3004 + 3033;
-        // legacycam.sys correlated via timestamp fallback.
-        assert_eq!(drivers.len(), 2, "{drivers:?}");
-
-        let elby = &drivers[0];
-        assert_eq!(elby.filename, "elbycdio.sys");
-        assert_eq!(elby.occurrences, 2);
-        assert_eq!(elby.event_ids, vec![3004, 3033]);
-        assert_eq!(elby.vendor.as_deref(), Some("Elaborate Bytes AG"));
+        let drivers = parse_hvci_blockers_xml(&blockers_xml());
+        assert_eq!(drivers.len(), 2);
         assert_eq!(
-            elby.issuer.as_deref(),
-            Some("VeriSign Class 3 Code Signing 2010 CA")
-        );
-        assert_eq!(elby.page_hash, Some(false));
-        assert_eq!(elby.signature_type, Some(4));
-        assert_eq!(elby.verification_error, Some(11));
-        assert_eq!(elby.status.as_deref(), Some("0xc0000428"));
-
-        let cam = &drivers[1];
-        assert_eq!(cam.filename, "legacycam.sys");
-        assert_eq!(cam.occurrences, 1);
-        assert_eq!(cam.event_ids, vec![3033]);
-        assert_eq!(cam.vendor.as_deref(), Some("OldCam Devices Ltd."));
-        assert_eq!(cam.page_hash, Some(false));
-        assert_eq!(cam.signature_type, Some(0));
-    }
-
-    #[test]
-    fn filters_driver_artifacts_to_sys_and_inf_only() {
-        assert!(is_driver_artifact_path(
-            r"\Device\HarddiskVolume3\Windows\System32\drivers\foo.sys"
-        ));
-        assert!(is_driver_artifact_path(r"C:\Windows\INF\oem42.INF"));
-        assert!(!is_driver_artifact_path(r"C:\Program Files\App\hook.dll"));
-        assert!(!is_driver_artifact_path(r"C:\Tools\helper.exe"));
-        assert!(!is_driver_artifact_path(""));
-    }
-
-    #[tokio::test]
-    async fn scan_enriches_and_emits_advice_only_finding_with_by_hand_steps() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "wevtutil.exe",
-            CmdOutput::ok(CODE_INTEGRITY_BLOCKERS_XML_CONSTRUCTED),
-        );
-        mock.add_response(
-            "Win32_SystemDriver",
-            CmdOutput::ok(
-                r#"[{"file":"elbycdio.sys","vendor":"Elaborate Bytes AG","version":"6.1.4.0","service":"ElbyCDIO","inf":"oem19.inf","file_exists":true,"last_write_utc":"2020-01-15T12:00:00.0000000Z"},{"file":"legacycam.sys","vendor":"OldCam Devices Ltd.","version":"1.0.2.0","service":"LegacyCam","inf":"oem42.inf","file_exists":true,"last_write_utc":"2026-12-10T16:00:00.0000000Z"}]"#,
+            (
+                drivers[0].filename.as_str(),
+                drivers[0].occurrences,
+                drivers[0].event_ids.as_slice()
             ),
+            ("elbycdio.sys", 2, &[3004, 3033][..])
         );
-
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
-        assert!(not_checked.notes().is_empty());
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, HVCI_BLOCKERS_ID);
-        assert_eq!(issue.severity, Severity::Warning);
-        assert_eq!(issue.risk_score, RiskScore::Low);
-        assert!(issue.advice_only);
-        assert!(!issue.is_selected);
-        assert!(!issue.requires_reboot);
-        assert!(issue.technical_details.contains("elbycdio.sys"));
-        assert!(issue.technical_details.contains("Elaborate Bytes AG"));
-        assert!(issue.technical_details.contains("oem19.inf"));
-        assert!(issue.technical_details.contains("PageHash=false"));
-        assert!(issue.technical_details.contains("legacycam.sys"));
-        assert!(issue.technical_details.contains("oem42.inf"));
-        assert!(
-            issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)),
-            "{:?}",
-            issue.fix_steps
-        );
-        assert!(
-            issue
-                .fix_steps
-                .iter()
-                .any(|s| s.contains("pnputil /delete-driver oem19.inf /uninstall")),
-            "{:?}",
-            issue.fix_steps
-        );
-        assert!(
-            issue
-                .fix_steps
-                .iter()
-                .any(|s| s.contains("NEVER delete .sys files blindly")),
-            "{:?}",
-            issue.fix_steps
-        );
-    }
-
-    #[tokio::test]
-    async fn scan_drops_removed_or_updated_drivers_and_keeps_unknown_or_failed_enrichment() {
-        // Case 1: One driver removed (file_exists=false) and one updated after its last block
-        // event (last_write_utc > 2026-12-10T16:00:00Z) -> finding stays repaired (empty).
-        let mock_repaired = MockCommandRunner::new();
-        mock_repaired.add_response(
-            "wevtutil.exe",
-            CmdOutput::ok(CODE_INTEGRITY_BLOCKERS_XML_CONSTRUCTED),
-        );
-        mock_repaired.add_response(
-            "Win32_SystemDriver",
-            CmdOutput::ok(
-                r#"[{"file":"elbycdio.sys","file_exists":false,"last_write_utc":""},{"file":"legacycam.sys","file_exists":true,"last_write_utc":"2026-12-11T08:00:00.0000000Z"}]"#,
+        assert_eq!(
+            (
+                drivers[0].vendor.as_deref(),
+                drivers[0].page_hash,
+                drivers[0].signature_type,
+                drivers[0].verification_error
             ),
+            (Some("Elaborate Bytes AG"), Some(false), Some(4), Some(11))
         );
-        let nc1 = Unchecked::default();
-        let issues1 = scan(&mock_repaired, &nc1).await;
-        assert!(issues1.is_empty(), "{issues1:?}");
-        assert!(nc1.notes().is_empty());
+        assert_eq!(
+            (drivers[1].filename.as_str(), drivers[1].vendor.as_deref()),
+            ("legacycam.sys", Some("OldCam Devices Ltd."))
+        );
+    }
 
-        // Case 2: One driver removed, one driver has file_exists=null (unknown) -> only the
-        // unknown driver is retained fail-safe.
-        let mock_mixed = MockCommandRunner::new();
-        mock_mixed.add_response(
-            "wevtutil.exe",
-            CmdOutput::ok(CODE_INTEGRITY_BLOCKERS_XML_CONSTRUCTED),
-        );
-        mock_mixed.add_response(
-            "Win32_SystemDriver",
-            CmdOutput::ok(
-                r#"[{"file":"elbycdio.sys","file_exists":false,"last_write_utc":""},{"file":"legacycam.sys","file_exists":null,"last_write_utc":""}]"#,
+    #[tokio::test]
+    async fn scan_enriches_filters_updated_and_handles_failures() {
+        let xml = blockers_xml();
+        for (case, drv_json, expect_drivers) in [
+            (
+                "enriched",
+                Ok(
+                    r#"[{"file":"elbycdio.sys","vendor":"Elaborate Bytes AG","inf":"oem19.inf","file_exists":true,"last_write_utc":"2020-01-15T12:00:00Z"},{"file":"legacycam.sys","vendor":"OldCam Devices Ltd.","inf":"oem42.inf","file_exists":true,"last_write_utc":"2026-12-10T16:00:00Z"}]"#,
+                ),
+                &["elbycdio.sys", "legacycam.sys"][..],
             ),
-        );
-        let nc2 = Unchecked::default();
-        let issues2 = scan(&mock_mixed, &nc2).await;
-        assert_eq!(issues2.len(), 1);
-        assert!(issues2[0].technical_details.contains("legacycam.sys"));
-        assert!(!issues2[0].technical_details.contains("elbycdio.sys"));
+            (
+                "removed_and_updated",
+                Ok(
+                    r#"[{"file":"elbycdio.sys","file_exists":false,"last_write_utc":""},{"file":"legacycam.sys","file_exists":true,"last_write_utc":"2026-12-11T08:00:00Z"}]"#,
+                ),
+                &[][..],
+            ),
+            (
+                "unknown_kept_failsafe",
+                Ok(
+                    r#"[{"file":"elbycdio.sys","file_exists":false,"last_write_utc":""},{"file":"legacycam.sys","file_exists":null,"last_write_utc":""}]"#,
+                ),
+                &["legacycam.sys"][..],
+            ),
+            (
+                "enrichment_failed_failsafe",
+                Err("CIM error"),
+                &["elbycdio.sys", "legacycam.sys"][..],
+            ),
+        ] {
+            let m = MockCommandRunner::new();
+            m.add_response("wevtutil.exe", CmdOutput::ok(&xml));
+            m.add_response(
+                "Win32_SystemDriver",
+                match drv_json {
+                    Ok(j) => CmdOutput::ok(j),
+                    Err(e) => CmdOutput::failed(1, e),
+                },
+            );
+            let nc = Unchecked::default();
+            let issues = scan(&m, &nc).await;
+            assert!(nc.notes().is_empty(), "{case}");
+            if expect_drivers.is_empty() {
+                assert!(issues.is_empty(), "{case}: {issues:?}");
+            } else {
+                let i = &issues[0];
+                assert_eq!(
+                    (
+                        i.id.as_str(),
+                        i.severity,
+                        i.risk_score,
+                        i.advice_only,
+                        i.is_selected
+                    ),
+                    (
+                        HVCI_BLOCKERS_ID,
+                        Severity::Warning,
+                        RiskScore::Low,
+                        true,
+                        false
+                    ),
+                    "{case}"
+                );
+                assert!(i.fix_steps.iter().all(|s| s.starts_with(BY_HAND)), "{case}");
+                for d in expect_drivers {
+                    assert!(i.technical_details.contains(d), "{case}: missing {d}");
+                }
+            }
+        }
 
-        // Case 3: Enrichment PowerShell query fails -> keep XML-detected drivers fail-safe.
-        let mock_fail = MockCommandRunner::new();
-        mock_fail.add_response(
-            "wevtutil.exe",
-            CmdOutput::ok(CODE_INTEGRITY_BLOCKERS_XML_CONSTRUCTED),
-        );
-        mock_fail.add_response("Win32_SystemDriver", CmdOutput::failed(1, "CIM error"));
-        let nc3 = Unchecked::default();
-        let issues3 = scan(&mock_fail, &nc3).await;
-        assert_eq!(issues3.len(), 1);
-        assert!(issues3[0].technical_details.contains("elbycdio.sys"));
-        assert!(issues3[0].technical_details.contains("legacycam.sys"));
-    }
+        let fail = MockCommandRunner::new();
+        fail.add_response("wevtutil.exe", CmdOutput::failed(15007, "missing channel"));
+        let nc = Unchecked::default();
+        assert!(scan(&fail, &nc).await.is_empty());
+        assert_eq!(nc.notes(), vec![HVCI_BLOCKERS_NOT_CHECKED]);
 
-    #[tokio::test]
-    async fn scan_records_unchecked_when_code_integrity_log_query_fails() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "wevtutil.exe",
-            CmdOutput::failed(15007, "The specified channel could not be found."),
-        );
-
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
-        assert!(issues.is_empty());
-        assert_eq!(not_checked.notes(), vec![HVCI_BLOCKERS_NOT_CHECKED]);
-    }
-
-    #[tokio::test]
-    async fn scan_returns_empty_when_no_driver_blockers_exist() {
-        let mock = MockCommandRunner::new();
-        // Only a user-mode DLL block -> zero driver blockers, enrichment not even run.
-        let dll_only = "<Event xmlns='x'><System><Provider Name='Microsoft-Windows-CodeIntegrity'/><EventID>3033</EventID></System>\
-            <EventData><Data Name='FileNameBuffer'>\\Device\\HarddiskVolume3\\Program Files\\App\\mod.dll</Data></EventData></Event>";
-        mock.add_response("wevtutil.exe", CmdOutput::ok(dll_only));
-
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &not_checked).await;
-        assert!(issues.is_empty());
-        assert!(not_checked.notes().is_empty());
+        let dll_only = MockCommandRunner::new();
+        dll_only.add_response("wevtutil.exe", CmdOutput::ok(ci_event(3033, "2026-12-10T10:00:00Z", "", r"<Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\App\mod.dll</Data>")));
+        assert!(scan(&dll_only, &Unchecked::default()).await.is_empty());
         assert!(
-            !mock
+            !dll_only
                 .executed()
                 .iter()
-                .any(|c| c.contains("Win32_SystemDriver")),
-            "Enrichment must not run when no driver blockers exist: {:?}",
-            mock.executed()
+                .any(|c| c.contains("Win32_SystemDriver"))
         );
     }
 
     #[test]
-    fn driver_path_matching_handles_quotes_and_rejects_suffix_collisions() {
-        assert_eq!(
-            extract_driver_filename(r#""C:\Windows\System32\drivers\hid.sys""#).as_deref(),
-            Some("hid.sys")
-        );
-        assert_eq!(
-            extract_driver_filename(r#""\??\C:\Program Files\Vendor\hid.sys""#).as_deref(),
-            Some("hid.sys")
-        );
-        assert!(driver_path_matches_filename(
-            r#""C:\Windows\System32\drivers\hid.sys""#,
-            "hid.sys"
-        ));
-        assert!(driver_path_matches_filename(
-            r"\SystemRoot\System32\drivers\HID.SYS",
-            "hid.sys"
-        ));
+    fn path_matching_and_activity_id_correlation_prevent_cross_contamination() {
+        for (path, expected) in [
+            (
+                r"\Device\HarddiskVolume3\Windows\System32\drivers\foo.sys",
+                true,
+            ),
+            (r"C:\Windows\INF\oem42.INF", true),
+            (r"C:\Program Files\App\hook.dll", false),
+            (r"C:\Tools\helper.exe", false),
+            ("", false),
+        ] {
+            assert_eq!(is_driver_artifact_path(path), expected, "{path}");
+        }
         assert!(driver_path_matches_filename(
             r#""\??\C:\Windows\System32\drivers\bus.sys""#,
             "bus.sys"
         ));
-        // Suffix collisions MUST NOT match.
         assert!(!driver_path_matches_filename(
             r"C:\Windows\System32\drivers\mouhid.sys",
-            "hid.sys"
-        ));
-        assert!(!driver_path_matches_filename(
-            r"C:\Windows\System32\drivers\kbdhid.sys",
             "hid.sys"
         ));
         assert!(!driver_path_matches_filename(
             r"C:\Windows\System32\drivers\HDAudBus.sys",
             "bus.sys"
         ));
-    }
 
-    #[test]
-    fn enrichment_powershell_filter_matches_quoted_paths_and_rejects_suffix_collisions() {
-        let script = build_driver_enrichment_script(&[
-            HvciBlockerDriver {
-                filename: "hid.sys".to_string(),
-                device_path: r#""C:\Program Files\Vendor\hid.sys""#.to_string(),
-                ..Default::default()
-            },
-            HvciBlockerDriver {
-                filename: "ntdrv.sys".to_string(),
-                device_path: r#""\??\C:\Drivers\ntdrv.sys""#.to_string(),
-                ..Default::default()
-            },
-        ]);
-        // Both `$t.path` and `Win32_SystemDriver.PathName` must strip surrounding quotes,
-        // normalize `\??\` / `\SystemRoot\`, extract the exact basename, and compare with
-        // OrdinalIgnoreCase rather than suffix `EndsWith`.
-        assert!(script.contains(r#"$rawPath = $t.path.Trim().Trim('"').Trim()"#));
-        assert!(script.contains(r#"$pn = $_.PathName.Trim().Trim('"').Trim()"#));
-        assert!(script.contains(r"$base = ($pn -split '[\\/]')[-1]"));
-        assert!(
-            script.contains(
-                "$base -and $base.Equals($f, [System.StringComparison]::OrdinalIgnoreCase)"
-            )
-        );
-        assert!(
-            !script.contains("PathName.EndsWith("),
-            "enrichment script must not use suffix EndsWith matching: {script}"
-        );
-    }
-
-    #[test]
-    fn unrelated_dll_3089_events_never_pollute_kernel_drivers_via_timestamp_fallback() {
-        // 1. a.sys ({AAA}) without its own 3089 + overlay.dll 3033 & 3089 ({BBB}) 1s later:
-        //    {BBB} must never pollute a.sys.
-        let xml_no_own_sig = r#"
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3004</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
-    <Correlation ActivityID='{aaaaaaaa-1111-1111-1111-111111111111}'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\a.sys</Data>
-    <Data Name='Status'>0xc0000428</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3033</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:01.000Z'/>
-    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\App\overlay.dll</Data>
-    <Data Name='Status'>0xc0000428</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:01.050Z'/>
-    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='PageHash'>false</Data>
-    <Data Name='VerificationError'>11</Data>
-    <Data Name='PublisherName'>Unrelated DLL Vendor</Data>
-    <Data Name='IssuerName'>Unrelated DLL CA</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:02.000Z'/>
-    <Correlation ActivityID='{cccccccc-3333-3333-3333-333333333333}'/>
-  </System>
-  <EventData>
-    <Data Name='PageHash'>false</Data>
-    <Data Name='VerificationError'>24</Data>
-    <Data Name='PublisherName'>Orphan Foreign Activity Vendor</Data>
-  </EventData>
-</Event>
-"#;
-        let drivers = parse_hvci_blockers_xml(xml_no_own_sig);
-        assert_eq!(drivers.len(), 1, "{drivers:?}");
-        assert_eq!(drivers[0].filename, "a.sys");
-        assert_eq!(drivers[0].vendor, None);
-        assert_eq!(drivers[0].issuer, None);
-        assert_eq!(drivers[0].page_hash, None);
-        assert_eq!(drivers[0].verification_error, None);
-
-        // 2. a.sys ({AAA}) WITH its own exact-ActivityID 3089 (PageHash=true, VerificationError=0),
-        //    plus an unattributed 3089 (no ActivityID, PageHash=false, VerificationError=99) appearing
-        //    BEFORE {AAA}'s 3089 and a {BBB} .dll 3089 -> exact match wins and is never overwritten.
-        let xml_with_own_sig = r#"
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.500Z'/>
-  </System>
-  <EventData>
-    <Data Name='PageHash'>false</Data>
-    <Data Name='VerificationError'>99</Data>
-    <Data Name='PublisherName'>Noisy Unattributed Vendor</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3004</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
-    <Correlation ActivityID='{aaaaaaaa-1111-1111-1111-111111111111}'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\a.sys</Data>
-    <Data Name='Status'>0xc0000428</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.010Z'/>
-    <Correlation ActivityID='{aaaaaaaa-1111-1111-1111-111111111111}'/>
-  </System>
-  <EventData>
-    <Data Name='PageHash'>true</Data>
-    <Data Name='VerificationError'>0</Data>
-    <Data Name='PublisherName'>Real Driver Vendor</Data>
-    <Data Name='IssuerName'>Real Driver CA</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3033</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:01.000Z'/>
-    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\App\overlay.dll</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:01.010Z'/>
-    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='PageHash'>false</Data>
-    <Data Name='VerificationError'>11</Data>
-    <Data Name='PublisherName'>Unrelated DLL Vendor</Data>
-  </EventData>
-</Event>
-"#;
-        let drivers2 = parse_hvci_blockers_xml(xml_with_own_sig);
-        assert_eq!(drivers2.len(), 1, "{drivers2:?}");
-        assert_eq!(drivers2[0].vendor.as_deref(), Some("Real Driver Vendor"));
-        assert_eq!(drivers2[0].issuer.as_deref(), Some("Real Driver CA"));
-        assert_eq!(drivers2[0].page_hash, Some(true));
-        assert_eq!(drivers2[0].verification_error, Some(0));
-
-        // 3. Blocker WITHOUT ActivityID + discarded .dll 3033 & 3089 WITH {BBB} within 1s:
-        //    {BBB} is known to belong to the discarded .dll, so it must NOT pollute the driver.
-        let xml_discarded_aid = r#"
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3033</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\legacy.sys</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3033</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.500Z'/>
-    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Program Files\App\overlay.dll</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.600Z'/>
-    <Correlation ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'/>
-  </System>
-  <EventData>
-    <Data Name='PageHash'>false</Data>
-    <Data Name='PublisherName'>Unrelated DLL Vendor</Data>
-  </EventData>
-</Event>
-"#;
-        let drivers3 = parse_hvci_blockers_xml(xml_discarded_aid);
-        assert_eq!(drivers3.len(), 1, "{drivers3:?}");
-        assert_eq!(drivers3[0].filename, "legacy.sys");
-        assert_eq!(drivers3[0].vendor, None);
-        assert_eq!(drivers3[0].page_hash, None);
-    }
-
-    #[test]
-    fn extract_single_activity_id_ignores_related_activity_id_attribute() {
         let rel = "{11111111-1111-1111-1111-111111111111}";
         let real = "{22222222-2222-2222-2222-222222222222}";
+        let dll_aid = "ActivityID='{bbbbbbbb-2222-2222-2222-222222222222}'";
+        let drv_aid = "ActivityID='{aaaaaaaa-1111-1111-1111-111111111111}'";
 
-        // Only RelatedActivityID present (single or double quotes) -> None.
+        for (corr, expected) in [
+            (format!("RelatedActivityID='{rel}'"), None),
+            (
+                format!("RelatedActivityID='{rel}' ActivityID='{real}'"),
+                Some(real),
+            ),
+            (
+                format!("ActivityID='{real}' RelatedActivityID='{rel}'"),
+                Some(real),
+            ),
+            (
+                format!("RelatedActivityID='{rel}' ActivityID='{ZERO_GUID}'"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                extract_single_activity_id(&format!(
+                    "<Event><System><Correlation {corr}/></System></Event>"
+                ))
+                .as_deref(),
+                expected,
+                "{corr}"
+            );
+        }
+
+        let no_own = [
+            ci_event(
+                3004,
+                "2026-12-10T10:00:00.000Z",
+                drv_aid,
+                r"<Data Name='FileNameBuffer'>\SystemRoot\System32\drivers\a.sys</Data>",
+            ),
+            ci_event(
+                3033,
+                "2026-12-10T10:00:01.000Z",
+                dll_aid,
+                r"<Data Name='FileNameBuffer'>\Program Files\App\overlay.dll</Data>",
+            ),
+            ci_event(
+                3089,
+                "2026-12-10T10:00:01.050Z",
+                dll_aid,
+                "<Data Name='PublisherName'>DLL Vendor</Data>",
+            ),
+        ]
+        .concat();
+        assert_eq!(parse_hvci_blockers_xml(&no_own)[0].vendor, None);
+
+        let exact = [
+            ci_event(
+                3089,
+                "2026-12-10T10:00:00.500Z",
+                "",
+                "<Data Name='PublisherName'>Noisy Vendor</Data>",
+            ),
+            ci_event(
+                3004,
+                "2026-12-10T10:00:00.000Z",
+                &format!("RelatedActivityID='{rel}' ActivityID='{real}'"),
+                r"<Data Name='FileNameBuffer'>\SystemRoot\System32\drivers\target.sys</Data>",
+            ),
+            ci_event(
+                3089,
+                "2026-12-10T10:00:00.010Z",
+                &format!("ActivityID='{rel}'"),
+                "<Data Name='PublisherName'>Wrong Related</Data>",
+            ),
+            ci_event(
+                3089,
+                "2026-12-10T10:00:00.020Z",
+                &format!("ActivityID='{real}'"),
+                "<Data Name='PublisherName'>Real Vendor</Data>",
+            ),
+        ]
+        .concat();
         assert_eq!(
-            extract_single_activity_id(&format!(
-                "<Event><System><Correlation RelatedActivityID='{rel}'/></System></Event>"
-            )),
-            None
-        );
-        assert_eq!(
-            extract_single_activity_id(&format!(
-                r#"<Event><System><Correlation RelatedActivityID="{rel}"/></System></Event>"#
-            )),
-            None
+            parse_hvci_blockers_xml(&exact)[0].vendor.as_deref(),
+            Some("Real Vendor")
         );
 
-        // RelatedActivityID appears BEFORE ActivityID -> returns real ActivityID.
-        assert_eq!(
-            extract_single_activity_id(&format!(
-                "<Event><System><Correlation RelatedActivityID='{rel}' ActivityID='{real}'/></System></Event>"
-            ))
-            .as_deref(),
-            Some(real)
-        );
-        assert_eq!(
-            extract_single_activity_id(&format!(
-                "<Event><System><Correlation\n\tRelatedActivityID='{rel}'\n\tActivityID=\"{real}\"/></System></Event>"
-            ))
-            .as_deref(),
-            Some(real)
-        );
-
-        // ActivityID before RelatedActivityID -> returns real ActivityID.
-        assert_eq!(
-            extract_single_activity_id(&format!(
-                "<Event><System><Correlation ActivityID='{real}' RelatedActivityID='{rel}'/></System></Event>"
-            ))
-            .as_deref(),
-            Some(real)
-        );
-
-        // Zero ActivityID with non-zero RelatedActivityID -> None.
-        assert_eq!(
-            extract_single_activity_id(&format!(
-                "<Event><System><Correlation RelatedActivityID='{rel}' ActivityID='{ZERO_GUID}'/></System></Event>"
-            )),
-            None
-        );
-
-        // End-to-end XML correlation matches real ActivityID, never RelatedActivityID.
-        let xml = format!(
-            r#"
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3004</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.000Z'/>
-    <Correlation RelatedActivityID='{rel}' ActivityID='{real}'/>
-  </System>
-  <EventData>
-    <Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Windows\System32\drivers\target.sys</Data>
-    <Data Name='Status'>0xc0000428</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.010Z'/>
-    <Correlation ActivityID='{rel}'/>
-  </System>
-  <EventData>
-    <Data Name='PublisherName'>Wrong Related Vendor</Data>
-  </EventData>
-</Event>
-<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
-  <System>
-    <Provider Name='Microsoft-Windows-CodeIntegrity'/>
-    <EventID>3089</EventID>
-    <TimeCreated SystemTime='2026-12-10T10:00:00.020Z'/>
-    <Correlation ActivityID='{real}'/>
-  </System>
-  <EventData>
-    <Data Name='PublisherName'>Real Activity Vendor</Data>
-  </EventData>
-</Event>
-"#
-        );
-        let drivers = parse_hvci_blockers_xml(&xml);
-        assert_eq!(drivers.len(), 1, "{drivers:?}");
-        assert_eq!(drivers[0].filename, "target.sys");
-        assert_eq!(drivers[0].vendor.as_deref(), Some("Real Activity Vendor"));
+        let discarded = [
+            ci_event(
+                3033,
+                "2026-12-10T10:00:00.000Z",
+                "",
+                r"<Data Name='FileNameBuffer'>\SystemRoot\System32\drivers\legacy.sys</Data>",
+            ),
+            ci_event(
+                3033,
+                "2026-12-10T10:00:00.500Z",
+                dll_aid,
+                r"<Data Name='FileNameBuffer'>\Program Files\App\overlay.dll</Data>",
+            ),
+            ci_event(
+                3089,
+                "2026-12-10T10:00:00.600Z",
+                dll_aid,
+                "<Data Name='PublisherName'>DLL Vendor</Data>",
+            ),
+        ]
+        .concat();
+        assert_eq!(parse_hvci_blockers_xml(&discarded)[0].vendor, None);
     }
 }

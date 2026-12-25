@@ -120,129 +120,75 @@ mod tests {
     use crate::utils::test_tmp::TempDir;
 
     #[test]
-    fn unquoted_orphaned_debugger_and_winlogon_shell_ignore_existing_dir_prefixes() {
+    fn unquoted_paths_ignore_dir_prefixes_but_respect_prefix_exes() {
         let dir = TempDir::new("shell_tools_dir_prefix");
-        let win_root = dir.create_dir("Windows");
-        // Mirrors `C:\Program Files` existing as a directory alongside
-        // `C:\Program Files (x86)\OldApp\old.exe`.
+        let win = dir.create_dir("Windows");
         let _prefix_dir = dir.create_dir("Program Files");
-        let present_dir = dir.create_dir(r"Program Files (x86)\PresentApp");
-        let present_exe = present_dir.join("app.exe");
-        std::fs::write(&present_exe, b"MZ").unwrap();
-
-        let missing_exe = dir.join(r"Program Files (x86)\OldApp\old.exe");
+        let present = dir
+            .create_dir(r"Program Files (x86)\PresentApp")
+            .join("app.exe");
+        std::fs::write(&present, b"MZ").unwrap();
+        let missing = dir.join(r"Program Files (x86)\OldApp\old.exe");
         let fixed = |_: char| DRIVE_FIXED;
-
-        let missing_cmd = format!("{} --tray", missing_exe.display());
-        let present_cmd = format!("{} --tray", present_exe.display());
-
-        assert_eq!(
-            orphaned_debugger_target(&missing_cmd, &win_root, &fixed),
-            Some(missing_exe.clone()),
-            "existing directory prefix must not hide an orphaned unquoted IFEO debugger"
-        );
-        assert!(
-            is_winlogon_shell_missing_target(&missing_cmd, &win_root, &fixed),
-            "existing directory prefix must not hide a missing unquoted Winlogon\\Shell"
-        );
+        let missing_cmd = format!("{} --tray", missing.display());
+        let present_cmd = format!("{} --tray", present.display());
 
         assert_eq!(
-            orphaned_debugger_target(&present_cmd, &win_root, &fixed),
-            None,
-            "existing unquoted executable under Program Files (x86) must not be flagged"
+            orphaned_debugger_target(&missing_cmd, &win, &fixed),
+            Some(missing)
         );
-        assert!(
-            !is_winlogon_shell_missing_target(&present_cmd, &win_root, &fixed),
-            "existing unquoted Winlogon\\Shell must not be treated as missing"
-        );
-
-        // If an actual file exists at a CreateProcessW space prefix (e.g.
-        // `Program Files.exe`), Windows would execute it, so it is NOT orphaned.
-        let prefix_exe = dir.join("Program Files.exe");
-        std::fs::write(&prefix_exe, b"MZ").unwrap();
-        assert_eq!(
-            orphaned_debugger_target(&missing_cmd, &win_root, &fixed),
-            None,
-            "an existing executable file at a space-separated prefix must prevent false orphan detection"
-        );
-        assert!(
-            !is_winlogon_shell_missing_target(&missing_cmd, &win_root, &fixed),
-            "an existing executable file at a space-separated prefix must prevent missing-shell classification"
-        );
-    }
-
-    #[test]
-    fn env_var_failsafe_applies_to_entire_unquoted_path_not_only_first_candidate() {
-        let dir = TempDir::new("shell_tools_env_var");
-        let win_root = dir.create_dir("Windows");
-        let _prefix_dir = dir.create_dir("Program Files");
-        let fixed = |_: char| DRIVE_FIXED;
-
-        let unquoted_mid_var = format!(
-            r"{}\Program Files\%CUSTOM_APP%\debugger.exe",
-            dir.path().display()
-        );
-        assert_eq!(
-            orphaned_debugger_target(&unquoted_mid_var, &win_root, &fixed),
-            None,
-            "unquoted path with %VAR% after spaces must fail safe"
-        );
-        assert!(
-            !is_winlogon_shell_missing_target(&unquoted_mid_var, &win_root, &fixed),
-            "unquoted Winlogon\\Shell with %VAR% after spaces must fail safe"
-        );
-
-        let unquoted_with_args = format!(
-            r"{}\Program Files (x86)\My Tools\%LOCALAPPDATA%\shell.exe --minimized",
-            dir.path().display()
-        );
-        assert_eq!(
-            orphaned_debugger_target(&unquoted_with_args, &win_root, &fixed),
-            None
-        );
+        assert!(is_winlogon_shell_missing_target(&missing_cmd, &win, &fixed));
+        assert_eq!(orphaned_debugger_target(&present_cmd, &win, &fixed), None);
         assert!(!is_winlogon_shell_missing_target(
-            &unquoted_with_args,
-            &win_root,
+            &present_cmd,
+            &win,
             &fixed
         ));
 
+        // Real executable at a space prefix (Program Files.exe) means Windows runs it.
+        std::fs::write(dir.join("Program Files.exe"), b"MZ").unwrap();
+        assert_eq!(orphaned_debugger_target(&missing_cmd, &win, &fixed), None);
+        assert!(!is_winlogon_shell_missing_target(
+            &missing_cmd,
+            &win,
+            &fixed
+        ));
+    }
+
+    #[test]
+    fn env_var_failsafe_applies_across_entire_path() {
+        let dir = TempDir::new("shell_tools_env_var");
+        let win = dir.create_dir("Windows");
+        let _prefix_dir = dir.create_dir("Program Files");
+        let fixed = |_: char| DRIVE_FIXED;
+        let root = dir.path().display();
+
+        for cmd in [
+            format!(r"{root}\Program Files\%CUSTOM_APP%\debugger.exe"),
+            format!(r"{root}\Program Files (x86)\My Tools\%LOCALAPPDATA%\shell.exe --minimized"),
+            r"%SystemRoot%\System32\%CUSTOM%\missing.exe".to_string(),
+            r"%LOCALAPPDATA%\My App\missing.exe".to_string(),
+            format!(r#""{root}\Program Files\%CUSTOM%\debugger.exe" /t"#),
+        ] {
+            assert_eq!(orphaned_debugger_target(&cmd, &win, &fixed), None, "{cmd}");
+            assert!(
+                !is_winlogon_shell_missing_target(&cmd, &win, &fixed),
+                "{cmd}"
+            );
+        }
+
+        let missing_quoted = dir.join(r"Program Files\OldApp\missing.exe");
         assert_eq!(
             orphaned_debugger_target(
-                r"%SystemRoot%\System32\%CUSTOM%\missing.exe",
-                &win_root,
+                &format!(r#""{}" %1"#, missing_quoted.display()),
+                &win,
                 &fixed
             ),
-            None
+            Some(missing_quoted)
         );
         assert_eq!(
-            orphaned_debugger_target(r"%LOCALAPPDATA%\My App\missing.exe", &win_root, &fixed),
-            None
-        );
-
-        let quoted_var = format!(
-            r#""{}\Program Files\%CUSTOM%\debugger.exe" /t"#,
-            dir.path().display()
-        );
-        assert_eq!(
-            orphaned_debugger_target(&quoted_var, &win_root, &fixed),
-            None
-        );
-
-        let missing_quoted_target = dir.join(r"Program Files\OldApp\missing.exe");
-        let quoted_with_arg_pct = format!(r#""{}" %1"#, missing_quoted_target.display());
-        assert_eq!(
-            orphaned_debugger_target(&quoted_with_arg_pct, &win_root, &fixed),
-            Some(missing_quoted_target)
-        );
-
-        let expected_sysroot_target = win_root.join(r"System32\missing_debugger.exe");
-        assert_eq!(
-            orphaned_debugger_target(
-                r"%SystemRoot%\System32\missing_debugger.exe",
-                &win_root,
-                &fixed
-            ),
-            Some(expected_sysroot_target)
+            orphaned_debugger_target(r"%SystemRoot%\System32\missing_debugger.exe", &win, &fixed),
+            Some(win.join(r"System32\missing_debugger.exe"))
         );
     }
 }

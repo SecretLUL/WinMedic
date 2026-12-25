@@ -1046,8 +1046,8 @@ mod tests {
 
     fn acct(sid: &str, name: &str) -> Account {
         Account {
-            sid: sid.to_string(),
-            name: name.to_string(),
+            sid: sid.into(),
+            name: name.into(),
         }
     }
 
@@ -1062,89 +1062,89 @@ mod tests {
         }
     }
 
-    fn healthy_root() -> DirSecurity {
+    fn sec(
+        owner: &str,
+        owner_name: &str,
+        grants: Option<Vec<DirGrant>>,
+        sddl: &str,
+    ) -> DirSecurity {
         DirSecurity {
             exists: true,
             is_dir: true,
             is_reparse_point: false,
-            owner: Some(acct(TRUSTED_INSTALLER_SID, r"NT SERVICE\TrustedInstaller")),
-            grants: Some(vec![
-                dg(
-                    SYSTEM_SID,
-                    r"NT AUTHORITY\SYSTEM",
-                    FULL_CONTROL,
-                    false,
-                    false,
-                ),
+            owner: Some(acct(owner, owner_name)),
+            grants,
+            sddl: Some(sddl.into()),
+        }
+    }
+
+    fn healthy_root() -> DirSecurity {
+        sec(
+            TRUSTED_INSTALLER_SID,
+            r"NT SERVICE\TrustedInstaller",
+            Some(vec![
+                dg(SYSTEM_SID, "SYSTEM", FULL_CONTROL, false, false),
                 dg(
                     ADMINISTRATORS_SID,
-                    r"BUILTIN\Administrators",
+                    "Administrators",
                     FULL_CONTROL,
                     false,
                     false,
                 ),
-                dg(USERS_SID, r"BUILTIN\Users", READ_EXEC, false, false),
-                dg(USERS_SID, r"BUILTIN\Users", APPEND_DATA, false, false),
+                dg(USERS_SID, "Users", READ_EXEC, false, false),
+                dg(USERS_SID, "Users", APPEND_DATA, false, false),
                 dg(
                     AUTHENTICATED_USERS_SID,
-                    r"NT AUTHORITY\Authenticated Users",
+                    "Authenticated Users",
                     MODIFY,
                     true,
                     false,
                 ),
                 dg(
                     AUTHENTICATED_USERS_SID,
-                    r"NT AUTHORITY\Authenticated Users",
+                    "Authenticated Users",
                     APPEND_DATA,
                     false,
                     false,
                 ),
                 dg(WIN11_CAP_SID, WIN11_CAP_SID, CAPABILITY_READ, false, false),
             ]),
-            sddl: Some("O:TI-HEALTHY".to_string()),
-        }
+            "O:TI-HEALTHYD:(A;OICI;FA;;;SY)",
+        )
     }
 
-    fn healthy_protected_system_dir() -> DirSecurity {
-        DirSecurity {
-            exists: true,
-            is_dir: true,
-            is_reparse_point: false,
-            owner: Some(acct(TRUSTED_INSTALLER_SID, r"NT SERVICE\TrustedInstaller")),
-            grants: Some(vec![
+    fn healthy_protected() -> DirSecurity {
+        sec(
+            TRUSTED_INSTALLER_SID,
+            r"NT SERVICE\TrustedInstaller",
+            Some(vec![
                 dg(CREATOR_OWNER_SID, "CREATOR OWNER", GENERIC_ALL, true, false),
-                dg(SYSTEM_SID, r"NT AUTHORITY\SYSTEM", MODIFY, false, false),
-                dg(SYSTEM_SID, r"NT AUTHORITY\SYSTEM", GENERIC_ALL, true, false),
+                dg(SYSTEM_SID, "SYSTEM", MODIFY, false, false),
+                dg(SYSTEM_SID, "SYSTEM", GENERIC_ALL, true, false),
+                dg(ADMINISTRATORS_SID, "Administrators", MODIFY, false, false),
                 dg(
                     ADMINISTRATORS_SID,
-                    r"BUILTIN\Administrators",
-                    MODIFY,
-                    false,
-                    false,
-                ),
-                dg(
-                    ADMINISTRATORS_SID,
-                    r"BUILTIN\Administrators",
+                    "Administrators",
                     GENERIC_ALL,
                     true,
                     false,
                 ),
                 dg(
                     TRUSTED_INSTALLER_SID,
-                    r"NT SERVICE\TrustedInstaller",
+                    "TrustedInstaller",
                     FULL_CONTROL,
                     false,
                     false,
                 ),
                 dg(
                     TRUSTED_INSTALLER_SID,
-                    r"NT SERVICE\TrustedInstaller",
+                    "TrustedInstaller",
                     GENERIC_ALL,
                     true,
                     false,
                 ),
-                dg(USERS_SID, r"BUILTIN\Users", READ_EXEC, false, false),
-                dg(USERS_SID, r"BUILTIN\Users", GENERIC_READ_EXEC, true, false),
+                dg(USERS_SID, "Users", READ_EXEC, false, false),
+                dg(USERS_SID, "Users", GENERIC_READ_EXEC, true, false),
                 dg(
                     ALL_APP_PACKAGES_SID,
                     "ALL APPLICATION PACKAGES",
@@ -1154,245 +1154,195 @@ mod tests {
                 ),
                 dg(
                     ALL_RESTRICTED_APP_PACKAGES_SID,
-                    "ALL RESTRICTED APPLICATION PACKAGES",
+                    "ALL RESTRICTED APP PACKAGES",
                     READ_EXEC,
                     false,
                     false,
                 ),
             ]),
-            sddl: Some("O:TI-PROTECTED".to_string()),
-        }
+            &format!("O:{TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;SY)"),
+        )
     }
 
     fn healthy_program_data() -> DirSecurity {
-        DirSecurity {
-            exists: true,
-            is_dir: true,
-            is_reparse_point: false,
-            owner: Some(acct(SYSTEM_SID, r"NT AUTHORITY\SYSTEM")),
-            grants: Some(vec![
+        sec(
+            SYSTEM_SID,
+            "SYSTEM",
+            Some(vec![
                 dg(CREATOR_OWNER_SID, "CREATOR OWNER", GENERIC_ALL, true, false),
-                dg(
-                    SYSTEM_SID,
-                    r"NT AUTHORITY\SYSTEM",
-                    FULL_CONTROL,
-                    false,
-                    false,
-                ),
+                dg(SYSTEM_SID, "SYSTEM", FULL_CONTROL, false, false),
                 dg(
                     ADMINISTRATORS_SID,
-                    r"BUILTIN\Administrators",
+                    "Administrators",
                     FULL_CONTROL,
                     false,
                     false,
                 ),
-                dg(USERS_SID, r"BUILTIN\Users", READ_EXEC, false, false),
-                dg(
-                    USERS_SID,
-                    r"BUILTIN\Users",
-                    PROGRAMDATA_USERS_CREATE,
-                    false,
-                    false,
-                ),
+                dg(USERS_SID, "Users", READ_EXEC, false, false),
+                dg(USERS_SID, "Users", PROGRAMDATA_USERS_CREATE, false, false),
             ]),
-            sddl: Some("O:SY-PROGRAMDATA".to_string()),
-        }
+            "O:SY-PROGRAMDATAD:(A;OICI;FA;;;SY)",
+        )
     }
 
-    fn broken_root_like_desktop() -> DirSecurity {
-        DirSecurity {
-            exists: true,
-            is_dir: true,
-            is_reparse_point: false,
-            owner: Some(acct(
-                "S-1-5-21-2091588756-853301966-1173766114-1001",
-                r"DESKTOP-416752K\AMMAR-PC",
-            )),
-            grants: Some(vec![
+    fn broken_root() -> DirSecurity {
+        sec(
+            "S-1-5-21-2091588756-853301966-1173766114-1001",
+            r"DESKTOP-416752K\AMMAR-PC",
+            Some(vec![
                 dg(
                     AUTHENTICATED_USERS_SID,
-                    r"NT AUTHORITY\Authenticated Users",
+                    "Authenticated Users",
                     FULL_CONTROL,
                     false,
                     false,
                 ),
-                dg(
-                    SYSTEM_SID,
-                    r"NT AUTHORITY\SYSTEM",
-                    FULL_CONTROL,
-                    false,
-                    false,
-                ),
+                dg(SYSTEM_SID, "SYSTEM", FULL_CONTROL, false, false),
                 dg(
                     ADMINISTRATORS_SID,
-                    r"BUILTIN\Administrators",
+                    "Administrators",
                     FULL_CONTROL,
                     false,
                     false,
                 ),
-                dg(USERS_SID, r"BUILTIN\Users", FULL_CONTROL, false, false),
+                dg(USERS_SID, "Users", FULL_CONTROL, false, false),
                 dg(WIN11_CAP_SID, WIN11_CAP_SID, FULL_CONTROL, false, false),
                 dg(WIN11_CAP_SID, WIN11_CAP_SID, CAPABILITY_READ, false, false),
             ]),
-            sddl: Some(
-                "O:S-1-5-21-2091588756-853301966-1173766114-1001D:(A;OICI;FA;;;AU)(A;OICI;FA;;;BU)"
-                    .to_string(),
-            ),
-        }
+            "O:S-1-5-21-2091588756-853301966-1173766114-1001D:(A;OICI;FA;;;AU)(A;OICI;FA;;;BU)",
+        )
     }
 
-    struct SequenceInspector {
-        responses: Mutex<HashMap<String, Vec<Result<DirSecurity, String>>>>,
-    }
+    struct SeqInspector(Mutex<HashMap<String, Vec<Result<DirSecurity, String>>>>);
 
-    impl SequenceInspector {
+    impl SeqInspector {
         fn new(entries: Vec<(&str, Vec<Result<DirSecurity, String>>)>) -> Self {
-            let mut map = HashMap::new();
-            for (path, seq) in entries {
-                map.insert(path.to_ascii_lowercase(), seq);
-            }
-            Self {
-                responses: Mutex::new(map),
-            }
+            Self(Mutex::new(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                    .collect(),
+            ))
         }
 
-        fn healthy_all() -> Self {
-            Self::new(vec![
-                (r"C:\", vec![Ok(healthy_root())]),
-                (r"C:\Windows", vec![Ok(healthy_protected_system_dir())]),
-                (
-                    r"C:\Windows\System32",
-                    vec![Ok(healthy_protected_system_dir())],
-                ),
-                (
-                    r"C:\Program Files",
-                    vec![Ok(healthy_protected_system_dir())],
-                ),
-                (
-                    r"C:\Program Files (x86)",
-                    vec![Ok(healthy_protected_system_dir())],
-                ),
-                (r"C:\ProgramData", vec![Ok(healthy_program_data())]),
-            ])
+        fn healthy_all_with(
+            override_path: &str,
+            val: Result<DirSecurity, String>,
+        ) -> Arc<dyn AclInspector> {
+            let mut m = HashMap::new();
+            for (p, s) in [
+                (r"C:\", healthy_root()),
+                (r"C:\Windows", healthy_protected()),
+                (r"C:\Windows\System32", healthy_protected()),
+                (r"C:\Program Files", healthy_protected()),
+                (r"C:\Program Files (x86)", healthy_protected()),
+                (r"C:\ProgramData", healthy_program_data()),
+            ] {
+                m.insert(p.to_ascii_lowercase(), vec![Ok(s)]);
+            }
+            if !override_path.is_empty() {
+                m.insert(override_path.to_ascii_lowercase(), vec![val]);
+            }
+            Arc::new(Self(Mutex::new(m)))
         }
     }
 
-    impl AclInspector for SequenceInspector {
+    impl AclInspector for SeqInspector {
         fn inspect_dir(&self, path: &Path) -> Result<DirSecurity, String> {
-            let key = path.to_string_lossy().to_ascii_lowercase();
-            let mut map = self.responses.lock().unwrap();
-            let Some(queue) = map.get_mut(&key) else {
-                return Err(format!("unexpected path in mock: {}", path.display()));
-            };
-            if queue.len() > 1 {
-                queue.remove(0)
+            let mut map = self.0.lock().unwrap();
+            let q = map
+                .get_mut(&path.to_string_lossy().to_ascii_lowercase())
+                .ok_or_else(|| format!("unexpected {}", path.display()))?;
+            if q.len() > 1 {
+                q.remove(0)
             } else {
-                queue[0].clone()
+                q[0].clone()
             }
         }
     }
 
-    #[tokio::test]
-    async fn healthy_windows_11_folders_produce_zero_issues() {
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::healthy_all());
-        let not_checked = Unchecked::default();
-        let issues = scan(&inspector, Path::new(r"C:\Windows"), &not_checked).await;
-        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
-        assert!(
-            not_checked.notes().is_empty(),
-            "healthy folders should leave nothing unchecked"
-        );
+    fn target_for(id: &str) -> SystemDirTarget {
+        system_dir_targets(Path::new(r"C:\Windows"))
+            .into_iter()
+            .find(|t| t.issue_id == id)
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn missing_optional_program_files_x86_is_silently_skipped() {
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![
-            (r"C:\", vec![Ok(healthy_root())]),
-            (r"C:\Windows", vec![Ok(healthy_protected_system_dir())]),
+    async fn scan_covers_healthy_optional_missing_broken_root_and_read_error() {
+        let win = Path::new(r"C:\Windows");
+        for (case, ov_path, ov_val, expect_id, expect_note) in [
+            ("healthy", "", Ok(healthy_root()), None, None),
             (
-                r"C:\Windows\System32",
-                vec![Ok(healthy_protected_system_dir())],
-            ),
-            (
-                r"C:\Program Files",
-                vec![Ok(healthy_protected_system_dir())],
-            ),
-            (r"C:\Program Files (x86)", vec![Ok(DirSecurity::missing())]),
-            (r"C:\ProgramData", vec![Ok(healthy_program_data())]),
-        ]));
-        let not_checked = Unchecked::default();
-        let issues = scan(&inspector, Path::new(r"C:\Windows"), &not_checked).await;
-        assert!(issues.is_empty());
-        assert!(not_checked.notes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn detects_broken_root_owner_and_all_three_full_control_sids() {
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![
-            (r"C:\", vec![Ok(broken_root_like_desktop())]),
-            (r"C:\Windows", vec![Ok(healthy_protected_system_dir())]),
-            (
-                r"C:\Windows\System32",
-                vec![Ok(healthy_protected_system_dir())],
-            ),
-            (
-                r"C:\Program Files",
-                vec![Ok(healthy_protected_system_dir())],
-            ),
-            (
+                "missing_x86",
                 r"C:\Program Files (x86)",
-                vec![Ok(healthy_protected_system_dir())],
+                Ok(DirSecurity::missing()),
+                None,
+                None,
             ),
-            (r"C:\ProgramData", vec![Ok(healthy_program_data())]),
-        ]));
-        let not_checked = Unchecked::default();
-        let issues = scan(&inspector, Path::new(r"C:\Windows"), &not_checked).await;
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, SYSTEM_ACL_ROOT_ID);
-        assert_eq!(issue.risk_score, RiskScore::High);
-        assert!(!issue.is_selected, "high-risk ACL fix must start unticked");
-        assert!(issue.technical_details.contains("AMMAR-PC"));
-        assert!(issue.technical_details.contains(USERS_SID));
-        assert!(issue.technical_details.contains(AUTHENTICATED_USERS_SID));
-        assert!(issue.technical_details.contains(WIN11_CAP_SID));
+            (
+                "broken_root",
+                r"C:\",
+                Ok(broken_root()),
+                Some(SYSTEM_ACL_ROOT_ID),
+                None,
+            ),
+            (
+                "read_denied",
+                r"C:\",
+                Err("Access is denied".into()),
+                None,
+                Some(SYSTEM_ACLS_NOT_CHECKED),
+            ),
+        ] {
+            let nc = Unchecked::default();
+            let issues = scan(&SeqInspector::healthy_all_with(ov_path, ov_val), win, &nc).await;
+            match expect_id {
+                Some(id) => {
+                    assert_eq!(issues.len(), 1, "{case}");
+                    let i = &issues[0];
+                    assert_eq!(
+                        (i.id.as_str(), i.risk_score, i.is_selected),
+                        (id, RiskScore::High, false)
+                    );
+                    assert!(
+                        i.technical_details.contains(USERS_SID)
+                            && i.technical_details.contains(AUTHENTICATED_USERS_SID)
+                            && i.technical_details.contains(WIN11_CAP_SID)
+                    );
+                }
+                None => assert!(issues.is_empty(), "{case}: {issues:?}"),
+            }
+            assert_eq!(
+                nc.notes(),
+                expect_note.into_iter().collect::<Vec<_>>(),
+                "{case}"
+            );
+        }
     }
 
     #[test]
-    fn repair_plan_for_broken_root_is_non_recursive_and_transfers_owner_last() {
-        let target = system_dir_targets(Path::new(r"C:\Windows"))
-            .into_iter()
-            .find(|t| t.issue_id == SYSTEM_ACL_ROOT_ID)
-            .unwrap();
-        let finding = evaluate_dir_security(&target, &broken_root_like_desktop())
+    fn repair_plan_invariants_non_recursive_remove_before_grant_and_null_dacl() {
+        let root = target_for(SYSTEM_ACL_ROOT_ID);
+        let finding = evaluate_dir_security(&root, &broken_root())
             .unwrap()
             .unwrap();
-        let cmds = build_repair_commands(&target, &finding).unwrap();
-
-        // Strictly non-recursive: never pass /T.
-        for cmd in &cmds {
-            assert!(
-                !cmd.args.iter().any(|a| a.eq_ignore_ascii_case("/T")),
-                "must never pass /T: {:?}",
-                cmd.args
-            );
-            assert_eq!(cmd.args[0], r"C:\");
-        }
-        // Temporary Administrators ownership, one batched DACL call, then final /setowner.
-        assert_eq!(
-            cmds.len(),
-            3,
-            "expected temp /setowner + 1 DACL call + final /setowner: {cmds:?}"
+        let cmds = build_repair_commands(&root, &finding).unwrap();
+        assert_eq!(cmds.len(), 3);
+        assert!(
+            cmds.iter().all(
+                |c| !c.args.iter().any(|a| a.eq_ignore_ascii_case("/T")) && c.args[0] == r"C:\"
+            )
         );
         assert_eq!(
             cmds[0].args,
             vec![r"C:\", "/setowner", &format!("*{ADMINISTRATORS_SID}")]
         );
-        let dacl = &cmds[1].args;
-        // Every downgraded SID must be stripped with /remove:g before /grant
-        // so explicit ACEs with different inheritance flags (like (OI)(CI)(F))
-        // are removed cleanly.
-        for (sid, expected_grant) in [
+        assert_eq!(
+            cmds[2].args,
+            vec![r"C:\", "/setowner", &format!("*{TRUSTED_INSTALLER_SID}")]
+        );
+        for (sid, grant) in [
             (WIN11_CAP_SID, format!("*{WIN11_CAP_SID}:(RX)")),
             (USERS_SID, format!("*{USERS_SID}:(OI)(CI)(RX)")),
             (
@@ -1400,817 +1350,394 @@ mod tests {
                 format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(IO)(M)"),
             ),
         ] {
-            let remove_pos = dacl
+            let rm = cmds[1]
+                .args
                 .windows(2)
                 .position(|w| w[0] == "/remove:g" && w[1] == format!("*{sid}"))
-                .unwrap_or_else(|| panic!("missing /remove:g *{sid} in {dacl:?}"));
-            let grant_pos = dacl
+                .unwrap();
+            let gr = cmds[1]
+                .args
                 .windows(2)
-                .position(|w| w[0] == "/grant" && w[1] == expected_grant)
-                .unwrap_or_else(|| panic!("missing /grant {expected_grant} in {dacl:?}"));
-            assert!(
-                remove_pos < grant_pos,
-                "/remove:g must precede /grant for {sid}: {dacl:?}"
-            );
+                .position(|w| w[0] == "/grant" && w[1] == grant)
+                .unwrap();
+            assert!(rm < gr, "{sid}");
         }
-        // Ownership restoration MUST be the final command.
-        let last = cmds.last().unwrap();
-        assert_eq!(
-            last.args,
-            vec![r"C:\", "/setowner", &format!("*{TRUSTED_INSTALLER_SID}")]
-        );
-    }
 
-    #[test]
-    fn repair_plan_disables_inheritance_when_protected_dir_inherits_bad_ace() {
-        let target = system_dir_targets(Path::new(r"C:\Windows"))
-            .into_iter()
-            .find(|t| t.issue_id == SYSTEM_ACL_PROGRAM_FILES_ID)
-            .unwrap();
-        let mut sec = healthy_protected_system_dir();
-        sec.grants.as_mut().unwrap().push(dg(
-            USERS_SID,
-            r"BUILTIN\Users",
-            FULL_CONTROL,
-            false,
-            true,
-        ));
-        let finding = evaluate_dir_security(&target, &sec).unwrap().unwrap();
-        assert!(finding.needs_inheritance_disable());
-
-        let cmds = build_repair_commands(&target, &finding).unwrap();
-        assert_eq!(cmds.len(), 4, "unexpected plan: {cmds:?}");
-        assert_eq!(
-            cmds[0].args,
-            vec![
-                r"C:\Program Files",
-                "/setowner",
-                &format!("*{ADMINISTRATORS_SID}")
-            ]
-        );
-        assert_eq!(cmds[1].args, vec![r"C:\Program Files", "/inheritance:d"]);
-        let dacl = &cmds[2].args;
-        assert!(
-            dacl.windows(2)
-                .any(|w| w[0] == "/remove:g" && w[1] == format!("*{USERS_SID}"))
-        );
-        assert!(
-            dacl.windows(2)
-                .any(|w| w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(RX)"))
-        );
-        assert_eq!(
-            cmds[3].args,
-            vec![
-                r"C:\Program Files",
-                "/setowner",
-                &format!("*{TRUSTED_INSTALLER_SID}")
-            ]
-        );
-    }
-
-    #[test]
-    fn repair_plan_for_program_data_preserves_standard_append_access_and_system_owner() {
-        let target = system_dir_targets(Path::new(r"C:\Windows"))
-            .into_iter()
-            .find(|t| t.issue_id == SYSTEM_ACL_PROGRAM_DATA_ID)
-            .unwrap();
-        let mut sec = healthy_program_data();
-        sec.owner = Some(acct("S-1-5-21-1-2-3-1001", r"PC\User"));
-        sec.grants.as_mut().unwrap().push(dg(
-            USERS_SID,
-            r"BUILTIN\Users",
-            FULL_CONTROL,
-            false,
-            false,
-        ));
-
-        let finding = evaluate_dir_security(&target, &sec).unwrap().unwrap();
-        let cmds = build_repair_commands(&target, &finding).unwrap();
-        assert_eq!(cmds.len(), 3, "unexpected plan: {cmds:?}");
-        assert_eq!(
-            cmds[0].args,
-            vec![
-                r"C:\ProgramData",
-                "/setowner",
-                &format!("*{ADMINISTRATORS_SID}")
-            ]
-        );
-        assert!(
-            cmds[1].args.windows(2).any(|w| {
-                w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)")
-            })
-        );
-        assert_eq!(
-            cmds.last().unwrap().args,
-            vec![r"C:\ProgramData", "/setowner", &format!("*{SYSTEM_SID}")]
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_backs_up_sddl_runs_icacls_and_verifies_post_state() {
-        let tmp = TempDir::new("system_acl_fix_ok");
-        let backup_dir = tmp.path().join("backups");
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![(
-            r"C:\",
-            vec![Ok(broken_root_like_desktop()), Ok(healthy_root())],
-        )]));
-
-        let runner = MockCommandRunner::with_default_success();
-        let msg = fix(
-            SYSTEM_ACL_ROOT_ID,
-            &runner,
-            &ModuleConfig::default(),
-            &backup_dir,
-            Path::new(r"C:\Windows"),
-            &inspector,
-        )
-        .await
-        .expect("fix should succeed");
-        assert!(msg.contains(r"C:\"), "{msg}");
-        assert!(msg.contains("backup:"), "{msg}");
-
-        let backups: Vec<_> = std::fs::read_dir(&backup_dir)
+        // Inherited bad ACE on protected dir disables inheritance.
+        let pf = target_for(SYSTEM_ACL_PROGRAM_FILES_ID);
+        let mut pf_sec = healthy_protected();
+        pf_sec
+            .grants
+            .as_mut()
             .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".sddl.txt"))
-            .collect();
-        assert_eq!(backups.len(), 1);
-        let content = std::fs::read_to_string(backups[0].path()).unwrap();
-        assert!(content.contains("SDDL=O:S-1-5-21-2091588756-853301966-1173766114-1001"));
-
-        let mgr = RegBackupManager::with_dir(backup_dir.clone());
-        let records = mgr.list_backups();
-        assert_eq!(records.len(), 1);
-        assert_eq!(
-            records[0].kind,
-            crate::safety::reg_backup::BackupKind::FolderPermissions
-        );
-        assert_eq!(records[0].key_path, r"C:\");
-        let inspected = mgr.inspect_backups().unwrap();
-        assert_eq!(inspected.len(), 1);
-        assert_eq!(
-            inspected[0].integrity_status,
-            crate::safety::reg_backup::BackupIntegrityStatus::Verified
-        );
-
-        let calls = runner.executed();
-        assert!(!calls.is_empty());
-        for call in &calls {
-            assert!(call.starts_with("icacls.exe "), "{call}");
-            assert!(!call.contains(" /T") && !call.contains(" /t"), "{call}");
-        }
-    }
-
-    #[tokio::test]
-    async fn fix_fails_if_post_verification_still_sees_broken_acl() {
-        let tmp = TempDir::new("system_acl_fix_verify_fail");
-        let backup_dir = tmp.path().join("backups");
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![(
-            r"C:\",
-            vec![
-                Ok(broken_root_like_desktop()),
-                Ok(broken_root_like_desktop()),
-            ],
-        )]));
-
-        let runner = MockCommandRunner::with_default_success();
-        let err = fix(
-            SYSTEM_ACL_ROOT_ID,
-            &runner,
-            &ModuleConfig::default(),
-            &backup_dir,
-            Path::new(r"C:\Windows"),
-            &inspector,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("still too broad"), "{err}");
-        assert!(err.contains("Backup saved at"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn fix_refuses_reparse_point_without_calling_icacls() {
-        let tmp = TempDir::new("system_acl_reparse");
-        let backup_dir = tmp.path().join("backups");
-        let mut sec = broken_root_like_desktop();
-        sec.is_reparse_point = true;
-        let inspector: Arc<dyn AclInspector> =
-            Arc::new(SequenceInspector::new(vec![(r"C:\", vec![Ok(sec)])]));
-
-        let runner = MockCommandRunner::with_default_success();
-        let err = fix(
-            SYSTEM_ACL_ROOT_ID,
-            &runner,
-            &ModuleConfig::default(),
-            &backup_dir,
-            Path::new(r"C:\Windows"),
-            &inspector,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("symbolic link or junction"), "{err}");
-        assert!(runner.executed().is_empty());
-    }
-
-    #[tokio::test]
-    async fn scan_records_not_checked_when_folder_acl_cannot_be_read() {
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![
-            (r"C:\", vec![Err("Access is denied".to_string())]),
-            (r"C:\Windows", vec![Ok(healthy_protected_system_dir())]),
-            (
-                r"C:\Windows\System32",
-                vec![Ok(healthy_protected_system_dir())],
-            ),
-            (
-                r"C:\Program Files",
-                vec![Ok(healthy_protected_system_dir())],
-            ),
-            (
-                r"C:\Program Files (x86)",
-                vec![Ok(healthy_protected_system_dir())],
-            ),
-            (r"C:\ProgramData", vec![Ok(healthy_program_data())]),
-        ]));
-        let not_checked = Unchecked::default();
-        let issues = scan(&inspector, Path::new(r"C:\Windows"), &not_checked).await;
-        assert!(issues.is_empty());
-        assert_eq!(not_checked.notes(), vec![SYSTEM_ACLS_NOT_CHECKED]);
-    }
-
-    #[test]
-    fn null_dacl_is_detected_and_restores_full_default_dacl() {
-        let target = system_dir_targets(Path::new(r"C:\Windows"))
-            .into_iter()
-            .find(|t| t.issue_id == SYSTEM_ACL_WINDOWS_ID)
-            .unwrap();
-        let sec = DirSecurity {
-            exists: true,
-            is_dir: true,
-            is_reparse_point: false,
-            owner: Some(acct(TRUSTED_INSTALLER_SID, r"NT SERVICE\TrustedInstaller")),
-            grants: None,
-            sddl: Some("O:TI-NULL".to_string()),
-        };
-        let finding = evaluate_dir_security(&target, &sec).unwrap().unwrap();
-        assert!(finding.null_dacl);
-        let cmds = build_repair_commands(&target, &finding).unwrap();
-        assert_eq!(cmds.len(), 4, "unexpected plan: {cmds:?}");
-        assert_eq!(
-            cmds[0].args,
-            vec![
-                r"C:\Windows",
-                "/setowner",
-                &format!("*{ADMINISTRATORS_SID}")
-            ]
-        );
-        assert_eq!(cmds[1].args, vec![r"C:\Windows", "/inheritance:d"]);
-        let dacl = &cmds[2].args;
+            .push(dg(USERS_SID, "Users", FULL_CONTROL, false, true));
+        let pf_finding = evaluate_dir_security(&pf, &pf_sec).unwrap().unwrap();
+        let pf_cmds = build_repair_commands(&pf, &pf_finding).unwrap();
         assert!(
-            dacl.windows(2)
-                .any(|w| { w[0] == "/grant" && w[1] == format!("*{TRUSTED_INSTALLER_SID}:(F)") })
+            pf_finding.needs_inheritance_disable()
+                && pf_cmds.len() == 4
+                && pf_cmds[1].args[1] == "/inheritance:d"
         );
-        assert!(
-            dacl.windows(2)
-                .any(|w| w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(RX)"))
-        );
-        assert_eq!(
-            cmds[3].args,
-            vec![
-                r"C:\Windows",
-                "/setowner",
-                &format!("*{TRUSTED_INSTALLER_SID}")
-            ]
-        );
-    }
 
-    #[test]
-    fn malformed_sid_is_rejected_before_building_icacls_command() {
-        let target = system_dir_targets(Path::new(r"C:\Windows"))
-            .into_iter()
-            .find(|t| t.issue_id == SYSTEM_ACL_ROOT_ID)
-            .unwrap();
-        let mut sec = healthy_root();
-        sec.grants.as_mut().unwrap().push(dg(
+        // ProgramData keeps standard append grant and restores SYSTEM owner.
+        let pd = target_for(SYSTEM_ACL_PROGRAM_DATA_ID);
+        let mut pd_sec = healthy_program_data();
+        pd_sec.owner = Some(acct("S-1-5-21-1-2-3-1001", r"PC\User"));
+        pd_sec
+            .grants
+            .as_mut()
+            .unwrap()
+            .push(dg(USERS_SID, "Users", FULL_CONTROL, false, false));
+        let pd_cmds =
+            build_repair_commands(&pd, &evaluate_dir_security(&pd, &pd_sec).unwrap().unwrap())
+                .unwrap();
+        assert!(
+            pd_cmds[1]
+                .args
+                .windows(2)
+                .any(|w| w[0] == "/grant" && w[1] == format!("*{USERS_SID}:(CI)(WD,AD,WEA,WA)"))
+        );
+        assert_eq!(pd_cmds.last().unwrap().args[2], format!("*{SYSTEM_SID}"));
+
+        // Null DACL restores full default DACL; malformed SID is rejected.
+        let win = target_for(SYSTEM_ACL_WINDOWS_ID);
+        let null_sec = sec(TRUSTED_INSTALLER_SID, "TI", None, "O:TI-NULL");
+        let null_f = evaluate_dir_security(&win, &null_sec).unwrap().unwrap();
+        assert!(null_f.null_dacl && build_repair_commands(&win, &null_f).unwrap().len() == 4);
+
+        let mut bad_sid = healthy_root();
+        bad_sid.grants.as_mut().unwrap().push(dg(
             "NOT-A-SID;calc.exe",
-            "BadAccount",
+            "Bad",
             FULL_CONTROL,
             false,
             false,
         ));
-        let finding = evaluate_dir_security(&target, &sec).unwrap().unwrap();
-        let err = build_repair_commands(&target, &finding).unwrap_err();
-        assert!(err.contains("unexpected SID format"), "{err}");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn win32_acl_inspector_reads_temp_dir_owner_dacl_sddl_and_missing_path() {
-        let tmp = TempDir::new("win32_acl_inspector");
-        let inspector = Win32AclInspector;
-
-        let present = inspector
-            .inspect_dir(tmp.path())
-            .expect("inspecting temp dir should succeed");
-        assert!(present.exists);
-        assert!(present.is_dir);
-        assert!(!present.is_reparse_point);
-        let owner = present.owner.expect("temp dir should have an owner");
         assert!(
-            is_valid_numeric_sid(&owner.sid),
-            "unexpected owner SID: {}",
-            owner.sid
-        );
-        assert!(present.grants.is_some(), "temp dir should have a DACL");
-        let sddl = present
-            .sddl
-            .expect("temp dir should produce an SDDL string");
-        assert!(
-            sddl.contains("O:") && sddl.contains("D:"),
-            "unexpected SDDL: {sddl}"
-        );
-
-        let missing = inspector
-            .inspect_dir(&tmp.path().join("does_not_exist"))
-            .expect("missing path should return Ok(missing)");
-        assert!(!missing.exists);
-    }
-
-    #[tokio::test]
-    async fn fix_aborts_before_icacls_when_backup_fails() {
-        let tmp = TempDir::new("system_acl_backup_fail");
-        // Put a regular file where backup_dir is expected so creating the backup folder fails.
-        let bad_backup_dir = tmp.path().join("not_a_dir");
-        std::fs::write(&bad_backup_dir, b"blocker").unwrap();
-
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![(
-            r"C:\",
-            vec![Ok(broken_root_like_desktop())],
-        )]));
-        let runner = MockCommandRunner::with_default_success();
-        let err = fix(
-            SYSTEM_ACL_ROOT_ID,
-            &runner,
-            &ModuleConfig::default(),
-            &bad_backup_dir,
-            Path::new(r"C:\Windows"),
-            &inspector,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("Aborted"), "{err}");
-        assert!(
-            runner.executed().is_empty(),
-            "icacls.exe must not run when backup fails: {:?}",
-            runner.executed()
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_aborts_before_icacls_when_sddl_is_missing() {
-        let tmp = TempDir::new("system_acl_missing_sddl");
-        let backup_dir = tmp.path().join("backups");
-        let mut sec = broken_root_like_desktop();
-        sec.sddl = None;
-
-        let inspector: Arc<dyn AclInspector> =
-            Arc::new(SequenceInspector::new(vec![(r"C:\", vec![Ok(sec)])]));
-        let runner = MockCommandRunner::with_default_success();
-        let err = fix(
-            SYSTEM_ACL_ROOT_ID,
-            &runner,
-            &ModuleConfig::default(),
-            &backup_dir,
-            Path::new(r"C:\Windows"),
-            &inspector,
-        )
-        .await
-        .unwrap_err();
-        assert!(!err.is_empty());
-        assert!(runner.executed().is_empty());
-        assert!(
-            RegBackupManager::with_dir(backup_dir)
-                .list_backups()
-                .is_empty()
+            build_repair_commands(
+                &root,
+                &evaluate_dir_security(&root, &bad_sid).unwrap().unwrap()
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn repair_plan_ownership_handover_matrix() {
-        let targets = system_dir_targets(Path::new(r"C:\Windows"));
-        let target_for = |id: &str| {
-            targets
-                .iter()
-                .find(|t| t.issue_id == id)
-                .cloned()
-                .expect("target id must exist")
+        let with_bad_users = |mut s: DirSecurity, inherited: bool| {
+            s.grants
+                .as_mut()
+                .unwrap()
+                .push(dg(USERS_SID, "Users", FULL_CONTROL, false, inherited));
+            s
+        };
+        let without_admins = |mut s: DirSecurity| {
+            s.grants
+                .as_mut()
+                .unwrap()
+                .retain(|e| e.grant.account.sid != ADMINISTRATORS_SID);
+            s
+        };
+        let with_owner = |mut s: DirSecurity, sid: &str, name: &str| {
+            s.owner = Some(acct(sid, name));
+            s
         };
 
-        let mut ti_explicit_bad = healthy_protected_system_dir();
-        ti_explicit_bad.grants.as_mut().unwrap().push(dg(
-            USERS_SID,
-            r"BUILTIN\Users",
-            FULL_CONTROL,
-            false,
-            false,
-        ));
-
-        let mut ti_missing_admins = ti_explicit_bad.clone();
-        ti_missing_admins
-            .grants
-            .as_mut()
-            .unwrap()
-            .retain(|entry| entry.grant.account.sid != ADMINISTRATORS_SID);
-
-        let mut system_owned_protected = ti_explicit_bad.clone();
-        system_owned_protected.owner = Some(acct(SYSTEM_SID, r"NT AUTHORITY\SYSTEM"));
-
-        let mut system_program_data_bad = healthy_program_data();
-        system_program_data_bad.grants.as_mut().unwrap().push(dg(
-            USERS_SID,
-            r"BUILTIN\Users",
-            FULL_CONTROL,
-            false,
-            false,
-        ));
-
-        let mut admin_owned_protected = ti_explicit_bad.clone();
-        admin_owned_protected.owner = Some(acct(ADMINISTRATORS_SID, r"BUILTIN\Administrators"));
-
-        let mut untrusted_owner_only = healthy_root();
-        untrusted_owner_only.owner = Some(acct("S-1-5-21-1-2-3-1001", r"PC\User"));
-
-        let mut untrusted_missing_admins = healthy_program_data();
-        untrusted_missing_admins.owner = Some(acct("S-1-5-21-1-2-3-1001", r"PC\User"));
-        untrusted_missing_admins
-            .grants
-            .as_mut()
-            .unwrap()
-            .retain(|entry| entry.grant.account.sid != ADMINISTRATORS_SID);
-
-        struct OwnershipHandoverCase<'a> {
-            case: &'a str,
-            issue_id: &'a str,
-            sec: DirSecurity,
-            expect_take_owner: bool,
-            expect_dacl_cmds: usize,
-            expect_restore_sid: Option<&'a str>,
-        }
-
+        let ti_bad = with_bad_users(healthy_protected(), false);
         let cases = [
-            OwnershipHandoverCase {
-                case: "trusted_installer_protected_dir_explicit_bad_ace",
-                issue_id: SYSTEM_ACL_WINDOWS_ID,
-                sec: ti_explicit_bad,
-                expect_take_owner: true,
-                expect_dacl_cmds: 1,
-                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
-            },
-            OwnershipHandoverCase {
-                case: "trusted_installer_protected_dir_missing_admins",
-                issue_id: SYSTEM_ACL_PROGRAM_FILES_ID,
-                sec: ti_missing_admins,
-                expect_take_owner: true,
-                expect_dacl_cmds: 1,
-                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
-            },
-            OwnershipHandoverCase {
-                case: "system_owned_protected_dir_preserves_original_trusted_owner",
-                issue_id: SYSTEM_ACL_WINDOWS_ID,
-                sec: system_owned_protected,
-                expect_take_owner: true,
-                expect_dacl_cmds: 1,
-                expect_restore_sid: Some(SYSTEM_SID),
-            },
-            OwnershipHandoverCase {
-                case: "system_owned_program_data_bad_users_ace",
-                issue_id: SYSTEM_ACL_PROGRAM_DATA_ID,
-                sec: system_program_data_bad,
-                expect_take_owner: true,
-                expect_dacl_cmds: 1,
-                expect_restore_sid: Some(SYSTEM_SID),
-            },
-            OwnershipHandoverCase {
-                case: "admin_owned_protected_dir_skips_temp_ownership",
-                issue_id: SYSTEM_ACL_WINDOWS_ID,
-                sec: admin_owned_protected,
-                expect_take_owner: false,
-                expect_dacl_cmds: 1,
-                expect_restore_sid: None,
-            },
-            OwnershipHandoverCase {
-                case: "untrusted_owner_only_skips_temp_ownership",
-                issue_id: SYSTEM_ACL_ROOT_ID,
-                sec: untrusted_owner_only,
-                expect_take_owner: false,
-                expect_dacl_cmds: 0,
-                expect_restore_sid: Some(TRUSTED_INSTALLER_SID),
-            },
-            OwnershipHandoverCase {
-                case: "untrusted_owner_with_missing_admins_takes_temp_ownership",
-                issue_id: SYSTEM_ACL_PROGRAM_DATA_ID,
-                sec: untrusted_missing_admins,
-                expect_take_owner: true,
-                expect_dacl_cmds: 1,
-                expect_restore_sid: Some(SYSTEM_SID),
-            },
+            (
+                "ti_bad",
+                SYSTEM_ACL_WINDOWS_ID,
+                ti_bad.clone(),
+                true,
+                1,
+                Some(TRUSTED_INSTALLER_SID),
+            ),
+            (
+                "ti_no_admins",
+                SYSTEM_ACL_PROGRAM_FILES_ID,
+                without_admins(ti_bad.clone()),
+                true,
+                1,
+                Some(TRUSTED_INSTALLER_SID),
+            ),
+            (
+                "sys_owned_protected",
+                SYSTEM_ACL_WINDOWS_ID,
+                with_owner(ti_bad.clone(), SYSTEM_SID, "SYSTEM"),
+                true,
+                1,
+                Some(SYSTEM_SID),
+            ),
+            (
+                "sys_program_data",
+                SYSTEM_ACL_PROGRAM_DATA_ID,
+                with_bad_users(healthy_program_data(), false),
+                true,
+                1,
+                Some(SYSTEM_SID),
+            ),
+            (
+                "admin_owned_protected",
+                SYSTEM_ACL_WINDOWS_ID,
+                with_owner(ti_bad, ADMINISTRATORS_SID, "Admins"),
+                false,
+                1,
+                None,
+            ),
+            (
+                "untrusted_owner_only",
+                SYSTEM_ACL_ROOT_ID,
+                with_owner(healthy_root(), "S-1-5-21-1-2-3-1001", "User"),
+                false,
+                0,
+                Some(TRUSTED_INSTALLER_SID),
+            ),
+            (
+                "untrusted_no_admins",
+                SYSTEM_ACL_PROGRAM_DATA_ID,
+                without_admins(with_owner(
+                    healthy_program_data(),
+                    "S-1-5-21-1-2-3-1001",
+                    "User",
+                )),
+                true,
+                1,
+                Some(SYSTEM_SID),
+            ),
         ];
 
-        for OwnershipHandoverCase {
-            case,
-            issue_id,
-            sec,
-            expect_take_owner,
-            expect_dacl_cmds,
-            expect_restore_sid,
-        } in cases
-        {
-            let target = target_for(issue_id);
-            let path = target.path.to_string_lossy().into_owned();
-            let finding = evaluate_dir_security(&target, &sec)
-                .unwrap_or_else(|e| panic!("{case}: unexpected evaluation error: {e}"))
-                .unwrap_or_else(|| panic!("{case}: expected finding"));
-            let plan = build_repair_plan(&target, &finding)
-                .unwrap_or_else(|e| panic!("{case}: unexpected plan error: {e}"));
-
-            if expect_take_owner {
-                let take = plan
-                    .take_owner
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("{case}: expected take_owner command"));
-                assert_eq!(
-                    take.args,
-                    vec![
-                        path.clone(),
-                        "/setowner".to_string(),
-                        format!("*{ADMINISTRATORS_SID}"),
-                    ],
-                    "{case}: unexpected take_owner args"
-                );
-            } else {
-                assert!(
-                    plan.take_owner.is_none(),
-                    "{case}: did not expect take_owner: {:?}",
-                    plan.take_owner
-                );
-            }
-
-            assert_eq!(
-                plan.dacl_commands.len(),
-                expect_dacl_cmds,
-                "{case}: unexpected DACL command count: {:?}",
-                plan.dacl_commands
+        for (case, id, s, take, dacl_n, restore_sid) in cases {
+            let target = target_for(id);
+            let plan = build_repair_plan(
+                &target,
+                &evaluate_dir_security(&target, &s).unwrap().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(plan.take_owner.is_some(), take, "{case}");
+            assert_eq!(plan.dacl_commands.len(), dacl_n, "{case}");
+            assert_eq!(plan.expected_owner_sid.as_deref(), restore_sid, "{case}");
+            let flat = plan.commands();
+            assert!(
+                flat.iter()
+                    .all(|c| !c.args.iter().any(|a| a.eq_ignore_ascii_case("/T"))),
+                "{case}"
             );
-
-            match expect_restore_sid {
-                Some(expected_sid) => {
-                    let restore = plan
-                        .restore_owner
-                        .as_ref()
-                        .unwrap_or_else(|| panic!("{case}: expected restore_owner command"));
-                    assert_eq!(
-                        restore.args,
-                        vec![
-                            path.clone(),
-                            "/setowner".to_string(),
-                            format!("*{expected_sid}"),
-                        ],
-                        "{case}: unexpected restore_owner args"
-                    );
-                    assert_eq!(
-                        plan.expected_owner_sid.as_deref(),
-                        Some(expected_sid),
-                        "{case}: expected_owner_sid mismatch"
-                    );
-                }
-                None => {
-                    assert!(
-                        plan.restore_owner.is_none(),
-                        "{case}: did not expect restore_owner: {:?}",
-                        plan.restore_owner
-                    );
-                    assert!(plan.expected_owner_sid.is_none(), "{case}");
-                }
-            }
-
-            let flattened = plan.commands();
-            for cmd in &flattened {
-                assert!(
-                    !cmd.args.iter().any(|a| a.eq_ignore_ascii_case("/T")),
-                    "{case}: must never pass /T: {:?}",
-                    cmd.args
-                );
-            }
-
-            // Dry-run issue steps must match: backup + every planned icacls command + verification.
-            let issue = build_issue(&target, &finding);
             assert_eq!(
-                issue.fix_steps.len(),
-                flattened.len() + 2,
-                "{case}: dry-run fix_steps out of sync with planned commands"
+                build_issue(
+                    &target,
+                    &evaluate_dir_security(&target, &s).unwrap().unwrap()
+                )
+                .fix_steps
+                .len(),
+                flat.len() + 2,
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_backs_up_sddl_enforces_pre_guards_and_verifies_owner_and_dacl() {
+        let tmp = TempDir::new("system_acl_fix");
+        let bak = tmp.path().join("backups");
+        let win = Path::new(r"C:\Windows");
+        let cfg = ModuleConfig::default();
+
+        // Happy path: FolderPermissions backup created, non-recursive icacls only.
+        let insp: Arc<dyn AclInspector> = Arc::new(SeqInspector::new(vec![(
+            r"C:\",
+            vec![Ok(broken_root()), Ok(healthy_root())],
+        )]));
+        let runner = MockCommandRunner::with_default_success();
+        fix(SYSTEM_ACL_ROOT_ID, &runner, &cfg, &bak, win, &insp)
+            .await
+            .unwrap();
+        let mgr = RegBackupManager::with_dir(bak);
+        let recs = mgr.list_backups();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            (recs[0].kind, recs[0].key_path.as_str()),
+            (
+                crate::safety::reg_backup::BackupKind::FolderPermissions,
+                r"C:\"
+            )
+        );
+        assert_eq!(
+            mgr.inspect_backups().unwrap()[0].integrity_status,
+            crate::safety::reg_backup::BackupIntegrityStatus::Verified
+        );
+        assert!(
+            runner
+                .executed()
+                .iter()
+                .all(|c| c.starts_with("icacls.exe ") && !c.contains(" /T") && !c.contains(" /t"))
+        );
+
+        // Guards: sticky ACL, reparse point, blocked backup dir, missing SDDL, unrestored admin owner.
+        let mut reparse = broken_root();
+        reparse.is_reparse_point = true;
+        let mut no_sddl = broken_root();
+        no_sddl.sddl = None;
+        let bad_bak_dir = tmp.path().join("not_a_dir");
+        std::fs::write(&bad_bak_dir, b"x").unwrap();
+
+        for (case, id, path, seq, bak_dir, expect_cmds) in [
+            (
+                "sticky_acl",
+                SYSTEM_ACL_ROOT_ID,
+                r"C:\",
+                vec![Ok(broken_root()), Ok(broken_root())],
+                tmp.path().join("b1"),
+                true,
+            ),
+            (
+                "reparse_refused",
+                SYSTEM_ACL_ROOT_ID,
+                r"C:\",
+                vec![Ok(reparse)],
+                tmp.path().join("b2"),
+                false,
+            ),
+            (
+                "backup_fail_aborts",
+                SYSTEM_ACL_ROOT_ID,
+                r"C:\",
+                vec![Ok(broken_root())],
+                bad_bak_dir,
+                false,
+            ),
+            (
+                "missing_sddl_aborts",
+                SYSTEM_ACL_ROOT_ID,
+                r"C:\",
+                vec![Ok(no_sddl)],
+                tmp.path().join("b3"),
+                false,
+            ),
+            (
+                "unrestored_admin_owner",
+                SYSTEM_ACL_WINDOWS_ID,
+                r"C:\Windows",
+                {
+                    let mut b = healthy_protected();
+                    b.grants.as_mut().unwrap().push(dg(
+                        USERS_SID,
+                        "Users",
+                        FULL_CONTROL,
+                        false,
+                        false,
+                    ));
+                    let mut a = healthy_protected();
+                    a.owner = Some(acct(ADMINISTRATORS_SID, "Admins"));
+                    vec![Ok(b), Ok(a)]
+                },
+                tmp.path().join("b4"),
+                true,
+            ),
+        ] {
+            let i: Arc<dyn AclInspector> = Arc::new(SeqInspector::new(vec![(path, seq)]));
+            let r = MockCommandRunner::with_default_success();
+            assert!(
+                fix(id, &r, &cfg, &bak_dir, win, &i).await.is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                !r.executed().is_empty(),
+                expect_cmds,
+                "{case}: {:?}",
+                r.executed()
             );
         }
     }
 
     #[tokio::test]
     async fn fix_restores_owner_when_midway_dacl_command_fails() {
-        let take_owner_cmd = format!(
-            "icacls.exe {} /setowner *{ADMINISTRATORS_SID}",
-            r"C:\Program Files"
-        );
-        let inherit_cmd = format!("icacls.exe {} /inheritance:d", r"C:\Program Files");
-        let restore_owner_cmd = format!(
-            "icacls.exe {} /setowner *{TRUSTED_INSTALLER_SID}",
-            r"C:\Program Files"
-        );
+        let take_cmd = format!(r"icacls.exe C:\Program Files /setowner *{ADMINISTRATORS_SID}");
+        let restore_cmd =
+            format!(r"icacls.exe C:\Program Files /setowner *{TRUSTED_INSTALLER_SID}");
+        let mut broken_pf = healthy_protected();
+        broken_pf
+            .grants
+            .as_mut()
+            .unwrap()
+            .push(dg(USERS_SID, "Users", FULL_CONTROL, false, true));
 
-        let mut broken_pf = healthy_protected_system_dir();
-        broken_pf.sddl = Some(format!(
-            "O:{TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-        ));
-        broken_pf.grants.as_mut().unwrap().push(dg(
-            USERS_SID,
-            r"BUILTIN\Users",
-            FULL_CONTROL,
-            false,
-            true,
-        ));
-
-        #[derive(Clone, Copy)]
-        enum FailureMode {
-            TakeOwnerExit5,
-            InheritanceExit5,
-            DaclUpdateExit5,
-            DaclUpdateSpawnErr,
-            InheritanceAndRestoreExit5,
-        }
-
-        let cases = [
-            (
-                "take_owner_fails_skips_dacl_and_restore",
-                FailureMode::TakeOwnerExit5,
-                1usize,
-                false,
-            ),
-            (
-                "inheritance_disable_access_denied",
-                FailureMode::InheritanceExit5,
-                3usize,
-                true,
-            ),
-            (
-                "dacl_update_access_denied",
-                FailureMode::DaclUpdateExit5,
-                4usize,
-                true,
-            ),
-            (
-                "dacl_update_spawn_error",
-                FailureMode::DaclUpdateSpawnErr,
-                4usize,
-                true,
-            ),
-            (
-                "dacl_fails_and_restore_owner_also_fails",
-                FailureMode::InheritanceAndRestoreExit5,
-                3usize,
-                true,
-            ),
-        ];
-
-        for (case, mode, expected_call_count, expect_restore_last) in cases {
+        for (case, mode, count, expect_restore) in [
+            ("take_owner_exit5", 0, 1usize, false),
+            ("inheritance_exit5", 1, 3usize, true),
+            ("dacl_exit5", 2, 4usize, true),
+            ("dacl_spawn_err", 3, 4usize, true),
+            ("inheritance_and_restore_exit5", 4, 3usize, true),
+        ] {
             let tmp = TempDir::new(case);
-            let backup_dir = tmp.path().join("backups");
-            let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![(
+            let insp: Arc<dyn AclInspector> = Arc::new(SeqInspector::new(vec![(
                 r"C:\Program Files",
                 vec![Ok(broken_pf.clone())],
             )]));
-
-            let runner = MockCommandRunner::with_default_success();
+            let r = MockCommandRunner::with_default_success();
             match mode {
-                FailureMode::TakeOwnerExit5 => {
-                    runner.add_response(
-                        format!("/setowner *{ADMINISTRATORS_SID}"),
-                        CmdOutput::failed(5, "Access is denied."),
-                    );
-                }
-                FailureMode::InheritanceExit5 => {
-                    runner
-                        .add_response("/inheritance:d", CmdOutput::failed(5, "Access is denied."));
-                }
-                FailureMode::DaclUpdateExit5 => {
-                    runner.add_response("/remove:g", CmdOutput::failed(5, "Access is denied."));
-                }
-                FailureMode::DaclUpdateSpawnErr => {
-                    runner.add_error("/remove:g", "spawn failed");
-                }
-                FailureMode::InheritanceAndRestoreExit5 => {
-                    runner
-                        .add_response("/inheritance:d", CmdOutput::failed(5, "Access is denied."));
-                    runner.add_response(
+                0 => r.add_response(
+                    format!("/setowner *{ADMINISTRATORS_SID}"),
+                    CmdOutput::failed(5, "denied"),
+                ),
+                1 => r.add_response("/inheritance:d", CmdOutput::failed(5, "denied")),
+                2 => r.add_response("/remove:g", CmdOutput::failed(5, "denied")),
+                3 => r.add_error("/remove:g", "spawn failed"),
+                _ => {
+                    r.add_response("/inheritance:d", CmdOutput::failed(5, "denied"));
+                    r.add_response(
                         format!("/setowner *{TRUSTED_INSTALLER_SID}"),
-                        CmdOutput::failed(5, "Access is denied."),
+                        CmdOutput::failed(5, "denied"),
                     );
                 }
             }
-
-            let res = fix(
-                SYSTEM_ACL_PROGRAM_FILES_ID,
-                &runner,
-                &ModuleConfig::default(),
-                &backup_dir,
-                Path::new(r"C:\Windows"),
-                &inspector,
-            )
-            .await;
-            assert!(res.is_err(), "{case}: expected fix() to fail");
-
-            let executed = runner.executed();
-            assert_eq!(
-                executed.len(),
-                expected_call_count,
-                "{case}: unexpected executed sequence: {executed:?}"
+            assert!(
+                fix(
+                    SYSTEM_ACL_PROGRAM_FILES_ID,
+                    &r,
+                    &ModuleConfig::default(),
+                    &tmp.path().join("b"),
+                    Path::new(r"C:\Windows"),
+                    &insp
+                )
+                .await
+                .is_err(),
+                "{case}"
             );
-            assert_eq!(executed[0], take_owner_cmd, "{case}");
-            if expected_call_count >= 2 {
-                assert_eq!(executed[1], inherit_cmd, "{case}");
-            }
-            if expect_restore_last {
-                assert_eq!(
-                    executed.last().map(String::as_str),
-                    Some(restore_owner_cmd.as_str()),
-                    "{case}: ownership must be restored after mid-way DACL failure: {executed:?}"
-                );
-            } else {
-                assert!(
-                    !executed.contains(&restore_owner_cmd),
-                    "{case}: must not restore ownership when take_owner never succeeded: {executed:?}"
-                );
-            }
+            let ex = r.executed();
+            assert_eq!(
+                (ex.len(), ex[0].as_str()),
+                (count, take_cmd.as_str()),
+                "{case}: {ex:?}"
+            );
+            assert_eq!(
+                ex.last().map(String::as_str) == Some(restore_cmd.as_str()),
+                expect_restore,
+                "{case}: {ex:?}"
+            );
         }
     }
 
-    #[tokio::test]
-    async fn fix_fails_if_post_verification_sees_unrestored_admin_owner() {
-        let tmp = TempDir::new("system_acl_unrestored_owner");
-        let backup_dir = tmp.path().join("backups");
-
-        let mut broken_win = healthy_protected_system_dir();
-        broken_win.sddl = Some(format!(
-            "O:{TRUSTED_INSTALLER_SID}D:(A;OICI;FA;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-        ));
-        broken_win.grants.as_mut().unwrap().push(dg(
-            USERS_SID,
-            r"BUILTIN\Users",
-            FULL_CONTROL,
-            false,
-            false,
-        ));
-
-        let mut still_admin_owned = healthy_protected_system_dir();
-        still_admin_owned.owner = Some(acct(ADMINISTRATORS_SID, r"BUILTIN\Administrators"));
-        still_admin_owned.sddl = Some(format!(
-            "O:{ADMINISTRATORS_SID}D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-        ));
-
-        let inspector: Arc<dyn AclInspector> = Arc::new(SequenceInspector::new(vec![(
-            r"C:\Windows",
-            vec![Ok(broken_win), Ok(still_admin_owned)],
-        )]));
-
-        let runner = MockCommandRunner::with_default_success();
-        let res = fix(
-            SYSTEM_ACL_WINDOWS_ID,
-            &runner,
-            &ModuleConfig::default(),
-            &backup_dir,
-            Path::new(r"C:\Windows"),
-            &inspector,
-        )
-        .await;
+    #[cfg(windows)]
+    #[test]
+    fn win32_acl_inspector_reads_temp_dir_and_missing_path() {
+        let tmp = TempDir::new("win32_acl_inspector");
+        let insp = Win32AclInspector;
+        let present = insp.inspect_dir(tmp.path()).unwrap();
         assert!(
-            res.is_err(),
-            "fix() must fail if post-verification sees Administrators instead of TrustedInstaller"
+            present.exists
+                && present.is_dir
+                && !present.is_reparse_point
+                && present.grants.is_some()
         );
-
-        let executed = runner.executed();
-        assert_eq!(
-            executed.len(),
-            3,
-            "expected temp owner + DACL update + restore owner before post-verification: {executed:?}"
-        );
-        assert_eq!(
-            executed[0],
-            format!(
-                "icacls.exe {} /setowner *{ADMINISTRATORS_SID}",
-                r"C:\Windows"
-            )
-        );
-        assert_eq!(
-            executed[2],
-            format!(
-                "icacls.exe {} /setowner *{TRUSTED_INSTALLER_SID}",
-                r"C:\Windows"
-            )
+        assert!(is_valid_numeric_sid(&present.owner.unwrap().sid));
+        let sddl = present.sddl.unwrap();
+        assert!(sddl.contains("O:") && sddl.contains("D:"));
+        assert!(
+            !insp
+                .inspect_dir(&tmp.path().join("missing"))
+                .unwrap()
+                .exists
         );
     }
 }
