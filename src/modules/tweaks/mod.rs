@@ -30,7 +30,6 @@ pub mod service_chain;
 mod services;
 mod shell_tools;
 pub mod system_acls;
-mod tls;
 pub mod uac_pol;
 
 #[cfg(test)]
@@ -38,6 +37,9 @@ mod security_tests;
 #[cfg(test)]
 mod tests;
 
+pub use crate::modules::windows_rules::policies::{
+    POLICY_DISABLE_ROOT_AUTO_UPDATE_ID, TLS12_CLIENT_RULE, TLS12_DISABLED_ID,
+};
 pub use crate::utils::registry::{WU_POLICY_KEY, drivers_excluded_from_updates};
 pub use bcd::{
     BCD_NO_INTEGRITY_CHECKS_ID, BCD_NUMPROC_ID, BCD_REMOVE_MEMORY_ID, BCD_SAFE_BOOT_ID,
@@ -63,11 +65,18 @@ pub use shell_tools::{
     POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID, WINLOGON_SHELL_ID, ifeo_issue_id,
     ifeo_key, is_default_winlogon_shell, orphaned_debugger_target, tool_and_privacy_policy_hits,
 };
-pub use tls::{
-    POLICY_DISABLE_ROOT_AUTO_UPDATE_ID, TLS12_DISABLED_ID, Tls12DisabledState,
-    auth_root_policy_hit, tls12_client_state,
-};
 
+#[cfg(test)]
+use crate::modules::windows_rules::policies::{
+    APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
+    HKLM_SYSTEM_POLICY_KEY, HKLM_WINDOWS_SYSTEM_POLICY_KEY,
+};
+#[cfg(test)]
+use crate::modules::windows_rules::policies::{AUTH_ROOT_POLICY_KEY, TLS12_CLIENT_KEY};
+use crate::modules::windows_rules::policies::{POLICY_REG_RULES, policy_rule_by_id};
+use crate::modules::windows_rules::{
+    RegRuleMatch, RuleTarget, evaluate_reg_rule, evaluate_reg_rules, fix_reg_rule,
+};
 use bcd::{
     BCD_ID_PREFIX, BCD_WMI_SCRIPT, bcd_element_for_issue, bcd_element_still_active,
     parse_bcd_wmi_fallback_cpus,
@@ -86,11 +95,8 @@ use services::{
     WIRELESS_HARDWARE_SCRIPT, service_benefit, service_for_issue, service_issue_id, service_key,
 };
 use shell_tools::{
-    APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKCU_WINDOWS_SYSTEM_POLICY_KEY,
-    HKLM_SYSTEM_POLICY_KEY, HKLM_WINDOWS_SYSTEM_POLICY_KEY, IFEO_CORE_TOOLS, WINLOGON_KEY,
-    disable_regedit_policy_hit, ifeo_tool_for_issue, is_winlogon_shell_missing_target,
+    IFEO_CORE_TOOLS, WINLOGON_KEY, ifeo_tool_for_issue, is_winlogon_shell_missing_target,
 };
-use tls::{AUTH_ROOT_POLICY_KEY, TLS12_CLIENT_KEY};
 
 use crate::engine::issue::{Issue, RepairBenefit, RiskScore, Severity};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
@@ -99,7 +105,7 @@ use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::pnp::{PnpDevice, Remedy, meaning, remedy};
 use crate::utils::registry::{
     BackupSpec, DeleteValueOp, InMemoryRegistryStore, RegData, RegKeyValues, RegValue, RegView,
-    RegistryError, RegistryStore, SafeRegistry, SetValueOp, WindowsRegistryStore,
+    RegistryError, RegistryStore, SafeRegistry, WindowsRegistryStore,
 };
 use crate::utils::service::{
     self, EnableError, EnableStartOutcome, SERVICE_DISABLED, StartAfterEnable,
@@ -143,7 +149,8 @@ pub struct TweaksModule {
 }
 
 struct PolicyScanOutcome {
-    hits: Vec<PolicyHit>,
+    rule_matches: Vec<RegRuleMatch<'static>>,
+    compound_hits: Vec<PolicyHit>,
     error: Option<String>,
 }
 
@@ -378,36 +385,14 @@ impl TweaksModule {
         parse_entra_joined(&out.stdout)
     }
 
-    /// Read active `DisableRegistryTools` values directly via [`SafeRegistry`].
-    async fn read_disable_regedit_direct(&self) -> Result<Vec<(&'static str, u32)>, String> {
-        let safe = self.safe_registry();
-        let mut active = Vec::new();
-        for key in [HKCU_SYSTEM_POLICY_KEY, HKLM_SYSTEM_POLICY_KEY] {
-            match safe
-                .read_dword(key, "DisableRegistryTools", RegView::Default)
-                .await
-            {
-                Ok(Some(val)) if val != 0 => active.push((key, val)),
-                Ok(_) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Ok(active)
-    }
-
-    async fn query_reg_policy_hits(&self) -> Result<Vec<PolicyHit>, String> {
-        let safe = self.safe_registry();
-        let wu = query_key_or_empty(&safe, WU_POLICY_KEY, true).await?;
-        let store = query_key_or_empty(&safe, STORE_POLICY_KEY, false).await?;
-        let defender = query_key_or_empty(&safe, DEFENDER_POLICY_KEY, true).await?;
-        let hkcu_sys = query_key_or_empty(&safe, HKCU_SYSTEM_POLICY_KEY, false).await?;
-        let hklm_sys = query_key_or_empty(&safe, HKLM_SYSTEM_POLICY_KEY, false).await?;
-        let hkcu_win_sys = query_key_or_empty(&safe, HKCU_WINDOWS_SYSTEM_POLICY_KEY, false).await?;
-        let hklm_win_sys = query_key_or_empty(&safe, HKLM_WINDOWS_SYSTEM_POLICY_KEY, false).await?;
-        let app_privacy = query_key_or_empty(&safe, APP_PRIVACY_POLICY_KEY, false).await?;
-        let auth_root = query_key_or_empty(&safe, AUTH_ROOT_POLICY_KEY, false).await?;
-        // Only asked when there is a Store policy to judge. Not read, it is
-        // `None`, which judges none.
+    async fn query_compound_policy_hits(
+        &self,
+        safe: &SafeRegistry,
+    ) -> Result<Vec<PolicyHit>, String> {
+        let wu = query_key_or_empty(safe, WU_POLICY_KEY, true).await?;
+        let store = query_key_or_empty(safe, STORE_POLICY_KEY, false).await?;
+        let defender = query_key_or_empty(safe, DEFENDER_POLICY_KEY, true).await?;
+        // Only asked when there is a Store policy to judge.
         let edition = if store.is_empty() {
             None
         } else {
@@ -417,52 +402,33 @@ impl TweaksModule {
                 .flatten()
                 .map(|value| value.data)
         };
-        let mut hits = policy_hits(&wu, &store, edition.as_deref());
+        let mut hits: Vec<PolicyHit> = policy_hits(&wu, &store, edition.as_deref())
+            .into_iter()
+            .filter(|h| matches!(h.id, "tweak_policy_wsus" | "tweak_policy_store_off"))
+            .collect();
         hits.extend(defender_policy_hit(&defender));
-        hits.extend(tool_and_privacy_policy_hits(
-            &hkcu_sys,
-            &hklm_sys,
-            &hkcu_win_sys,
-            &hklm_win_sys,
-            &app_privacy,
-        ));
-        hits.extend(auth_root_policy_hit(&auth_root));
         Ok(hits)
     }
 
     async fn scan_policy_hits(&self) -> PolicyScanOutcome {
-        let mut hits = Vec::new();
-        let mut error = None;
-
-        match self.read_disable_regedit_direct().await {
-            Ok(active) => {
-                let keys: Vec<&'static str> = active.into_iter().map(|(k, _)| k).collect();
-                if let Some(hit) = disable_regedit_policy_hit(&keys) {
-                    hits.push(hit);
-                }
-            }
-            Err(e) => {
-                error = Some(e);
-            }
-        }
-
-        match self.query_reg_policy_hits().await {
-            Ok(reg_hits) => {
-                for hit in reg_hits {
-                    if hit.id == POLICY_DISABLE_REGEDIT_ID {
-                        continue;
-                    }
-                    hits.push(hit);
-                }
-            }
+        let safe = self.safe_registry();
+        let (rule_matches, rule_errors) =
+            evaluate_reg_rules(&RuleTarget::Online(&safe), POLICY_REG_RULES).await;
+        let mut error = rule_errors.into_iter().next();
+        let compound_hits = match self.query_compound_policy_hits(&safe).await {
+            Ok(hits) => hits,
             Err(e) => {
                 if error.is_none() {
                     error = Some(e);
                 }
+                Vec::new()
             }
+        };
+        PolicyScanOutcome {
+            rule_matches,
+            compound_hits,
+            error,
         }
-
-        PolicyScanOutcome { hits, error }
     }
 
     /// Whether a `(key, value)` pair is actively set in the local Group Policy
@@ -513,75 +479,43 @@ impl TweaksModule {
         None
     }
 
-    /// Unlock `DisableRegistryTools` directly via [`SafeRegistry`] (bypassing
-    /// `reg.exe`, which refuses both `reg export` and `reg delete` while
-    /// `DisableRegistryTools` is active).
-    async fn fix_disable_regedit_direct(&self) -> Result<String, String> {
-        let active = self.read_disable_regedit_direct().await?;
-        if active.is_empty() {
-            return Err("The policy is no longer set - nothing to change.".to_string());
-        }
-
-        let values: Vec<(&'static str, &'static str)> = active
-            .iter()
-            .map(|&(key, _)| (key, "DisableRegistryTools"))
-            .collect();
-        if let Some(name) = self.first_local_policy_value(&values).await {
-            return Err(format!(
-                "'{name}' is set in the local Group Policy, which would put it back at the next policy refresh. Nothing was changed; change the setting in gpedit.msc instead."
+    async fn fix_policy(&self, issue_id: &str) -> Result<String, String> {
+        let safe = self.safe_registry();
+        if let Some(rule) = policy_rule_by_id(issue_id) {
+            let target = RuleTarget::Online(&safe);
+            let hit = evaluate_reg_rule(&target, rule)
+                .await?
+                .ok_or_else(|| "The policy is no longer set - nothing to change.".to_string())?;
+            let values: Vec<(&str, &str)> = hit
+                .matched
+                .iter()
+                .map(|m| (m.2.as_str(), m.0.value))
+                .collect();
+            if let Some(name) = self.first_local_policy_value(&values).await {
+                return Err(format!(
+                    "'{name}' is set in the local Group Policy, which would put it back at the next policy refresh. Nothing was changed; change the setting in gpedit.msc instead."
+                ));
+            }
+            let removed = fix_reg_rule(
+                &target,
+                rule,
+                &format!("Before removing the policy behind '{}'", rule.title),
+            )
+            .await?;
+            return Ok(format!(
+                "Removed {} policy value(s): {}.{}",
+                removed.len(),
+                removed.join(", "),
+                if safe.auto_backup() {
+                    " A registry backup was taken first."
+                } else {
+                    ""
+                }
             ));
         }
 
-        let backups: Vec<BackupSpec> = active
-            .iter()
-            .map(|&(key, _)| {
-                BackupSpec::value(
-                    key,
-                    "DisableRegistryTools",
-                    RegView::Default,
-                    "Before removing the policy behind 'Registry Editor is disabled by policy'",
-                )
-            })
-            .collect();
-        let ops: Vec<DeleteValueOp> = active
-            .iter()
-            .map(|&(key, _)| DeleteValueOp::new(key, "DisableRegistryTools", RegView::Default))
-            .collect();
-
-        self.safe_registry()
-            .delete_values_verified(&ops, &backups)
-            .await
-            .map_err(|e| match e {
-                RegistryError::StillPresent { .. } => {
-                    "The values were deleted but the policy is still in effect - something re-applies it."
-                        .to_string()
-                }
-                other => other.to_string(),
-            })?;
-
-        Ok(format!(
-            "Removed {} policy value(s): {}.{}",
-            values.len(),
-            values
-                .iter()
-                .map(|(_, name)| *name)
-                .collect::<Vec<_>>()
-                .join(", "),
-            if self.config.auto_backup_registry {
-                " A registry backup was taken first."
-            } else {
-                ""
-            }
-        ))
-    }
-
-    async fn fix_policy(&self, issue_id: &str) -> Result<String, String> {
-        if issue_id == POLICY_DISABLE_REGEDIT_ID {
-            return self.fix_disable_regedit_direct().await;
-        }
-
         let hit = self
-            .query_reg_policy_hits()
+            .query_compound_policy_hits(&safe)
             .await?
             .into_iter()
             .find(|hit| hit.id == issue_id)
@@ -613,7 +547,6 @@ impl TweaksModule {
             .map(|(key, name)| DeleteValueOp::new(*key, *name, RegView::Default))
             .collect();
 
-        let safe = self.safe_registry();
         safe.delete_values_verified(&ops, &backups)
             .await
             .map_err(|e| match e {
@@ -625,7 +558,7 @@ impl TweaksModule {
             })?;
 
         if self
-            .query_reg_policy_hits()
+            .query_compound_policy_hits(&safe)
             .await?
             .iter()
             .any(|still| still.id == issue_id)
@@ -1620,86 +1553,20 @@ impl TweaksModule {
         ))
     }
 
-    fn tls12_disabled_issue(&self, state: &Tls12DisabledState) -> Issue {
-        let mut steps = Vec::new();
-        if self.config.auto_backup_registry {
-            steps.push(format!(
-                "Back up {TLS12_CLIENT_KEY} to the registry backups"
-            ));
-        }
-        if state.enabled_zero {
-            steps.push(format!(
-                "reg add \"{TLS12_CLIENT_KEY}\" /v Enabled /t REG_DWORD /d 1 /f"
-            ));
-        }
-        if state.disabled_by_default {
-            steps.push(format!(
-                "reg add \"{TLS12_CLIENT_KEY}\" /v DisabledByDefault /t REG_DWORD /d 0 /f"
-            ));
-        }
-        steps.push("Read SCHANNEL TLS 1.2 Client values back".to_string());
-        steps.push("Restart Windows".to_string());
-
-        let mut issue = Issue::new(
-            TLS12_DISABLED_ID,
-            self.id(),
-            "TLS 1.2 client protocol is disabled in SCHANNEL",
-            "Tweaks & Policies",
-            Severity::Critical,
-            RiskScore::High,
-            "Windows SCHANNEL disables outgoing TLS 1.2 connections. Modern HTTPS websites, Windows Update, Microsoft Store, and app updaters require TLS 1.2 and fail with connection or handshake errors when it is switched off.",
-            state.evidence_lines().join("\n"),
-            "Back up the SCHANNEL TLS 1.2 Client key, re-enable TLS 1.2, and restart Windows",
-            steps,
-        )
-        .with_requires_reboot(true)
-        .with_benefit(RepairBenefit::Internet);
-        issue.is_selected = false;
-        issue
-    }
-
     async fn fix_tls12_client(&self) -> Result<String, String> {
         let safe = self.safe_registry();
-        let before_keys = safe
-            .query_key(TLS12_CLIENT_KEY, RegView::Default, false)
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let state = tls12_client_state(&before_keys);
-        if !state.is_disabled() {
+        let removed = fix_reg_rule(
+            &RuleTarget::Online(&safe),
+            &TLS12_CLIENT_RULE,
+            "Before re-enabling SCHANNEL TLS 1.2 Client",
+        )
+        .await?;
+        if removed.is_empty() {
             return Ok("TLS 1.2 client is already enabled - nothing to change.".to_string());
         }
-
-        let mut ops = Vec::new();
-        if state.enabled_zero {
-            ops.push(SetValueOp::named(
-                TLS12_CLIENT_KEY,
-                "Enabled",
-                RegData::Dword(1),
-                RegView::Default,
-            ));
-        }
-        if state.disabled_by_default {
-            ops.push(SetValueOp::named(
-                TLS12_CLIENT_KEY,
-                "DisabledByDefault",
-                RegData::Dword(0),
-                RegView::Default,
-            ));
-        }
-        let backups = [BackupSpec::key(
-            TLS12_CLIENT_KEY,
-            RegView::Default,
-            "Before re-enabling SCHANNEL TLS 1.2 Client",
-        )];
-
-        safe.set_values_verified(&ops, &backups)
-            .await
-            .map_err(|e| e.to_string())?;
-
         Ok(format!(
             "Re-enabled TLS 1.2 client in SCHANNEL. Restart Windows for the change to take effect.{}",
-            if self.config.auto_backup_registry {
+            if safe.auto_backup() {
                 " A registry backup was taken first."
             } else {
                 ""
@@ -2048,7 +1915,13 @@ impl TweaksModule {
 
         let mut issues = Vec::new();
         let outcome = self.scan_policy_hits().await;
-        for hit in outcome.hits {
+        issues.extend(
+            outcome
+                .rule_matches
+                .into_iter()
+                .map(|hit| hit.to_issue(self.id(), self.config.auto_backup_registry)),
+        );
+        for hit in outcome.compound_hits {
             // Defender switched off by policy is only a fault while nothing
             // else protects the PC. Set when Windows Security did not list the
             // antivirus products: Defender is off, and whether anything else
@@ -2293,18 +2166,8 @@ impl TweaksModule {
             Some("Reading SCHANNEL\\Protocols\\TLS 1.2\\Client"),
         )
         .await;
-        match safe_reg
-            .query_key(TLS12_CLIENT_KEY, RegView::Default, false)
-            .await
-        {
-            Ok(Some(keys)) => {
-                let state = tls12_client_state(&keys);
-                if state.is_disabled() {
-                    vec![self.tls12_disabled_issue(&state)]
-                } else {
-                    Vec::new()
-                }
-            }
+        match evaluate_reg_rule(&RuleTarget::Online(safe_reg), &TLS12_CLIENT_RULE).await {
+            Ok(Some(hit)) => vec![hit.to_issue(self.id(), self.config.auto_backup_registry)],
             Ok(None) => Vec::new(),
             Err(e) => {
                 self.not_checked.push(TLS_NOT_CHECKED);
@@ -2313,7 +2176,7 @@ impl TweaksModule {
                     self.id(),
                     91,
                     "TLS 1.2 settings not checked",
-                    Some(&e.to_string()),
+                    Some(&e),
                 )
                 .await;
                 Vec::new()

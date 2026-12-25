@@ -6,37 +6,26 @@
 //! `[MS-GPREG]` `Registry.pol` binary parser.
 
 use super::defender::DEFENDER_OFF;
-use super::shell_tools::{
-    POLICY_APP_PRIVACY_CAMERA_ID, POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID,
-    POLICY_DISABLE_REGEDIT_ID, POLICY_DISABLE_TASKMGR_ID,
-};
-use super::tls::POLICY_DISABLE_ROOT_AUTO_UPDATE_ID;
 use crate::engine::issue::RepairBenefit;
 #[cfg(test)]
 pub(super) use crate::modules::windows_rules::policies::{DO_NOT_CONNECT, WU_AU_POLICY_KEY};
 pub use crate::modules::windows_rules::policies::{
-    PolicyHit, WU_CHECK_HIDDEN, store_policies_apply, wu_and_store_policy_hits as policy_hits,
+    PolicyHit, WU_CHECK_HIDDEN, policy_rule_by_id, store_policies_apply,
+    wu_and_store_policy_hits as policy_hits,
 };
 pub(super) use crate::modules::windows_rules::policies::{STORE_POLICY_KEY, is_on};
 
 /// Holds `EditionID`: `Professional`, `Enterprise`, `Education`, ...
 pub(super) const CURRENT_VERSION_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
-/// Repair benefit for a policy finding. `WU_CHECK_HIDDEN` stops no background
-/// updates, so it deliberately carries no benefit.
+/// Repair benefit for a policy finding. `WU_CHECK_HIDDEN` carries no benefit.
 pub(super) fn policy_benefit(issue_id: &str) -> Option<RepairBenefit> {
+    if let Some(rule) = policy_rule_by_id(issue_id) {
+        return rule.benefit;
+    }
     match issue_id {
-        "tweak_policy_wsus" | "tweak_policy_wu_blocked" | "tweak_policy_no_auto_update" => {
-            Some(RepairBenefit::Updates)
-        }
-        POLICY_DISABLE_ROOT_AUTO_UPDATE_ID => Some(RepairBenefit::Internet),
-        "tweak_policy_store_off"
-        | DEFENDER_OFF
-        | POLICY_DISABLE_TASKMGR_ID
-        | POLICY_DISABLE_REGEDIT_ID
-        | POLICY_DISABLE_CMD_ID
-        | POLICY_APP_PRIVACY_MIC_ID
-        | POLICY_APP_PRIVACY_CAMERA_ID => Some(RepairBenefit::WindowsParts),
+        "tweak_policy_wsus" => Some(RepairBenefit::Updates),
+        "tweak_policy_store_off" | DEFENDER_OFF => Some(RepairBenefit::WindowsParts),
         _ => None,
     }
 }

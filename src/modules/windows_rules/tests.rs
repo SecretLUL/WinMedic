@@ -7,12 +7,17 @@ use super::bcd::{
     BcdEvalMode, BcdState, BcdTrap, evaluate_bcd, parse_bcd_integer, parse_bcd_wmi_json,
     parse_bcdedit_bool, parse_bcdedit_enum,
 };
+use super::engine::{
+    RegCondition, RuleTarget, ServiceRule, ServiceTarget, evaluate_reg_rule, evaluate_service_rule,
+    fix_reg_rule, fix_service_rule_in_registry,
+};
 use super::policies::{
     APP_PRIVACY_POLICY_KEY, HKCU_SYSTEM_POLICY_KEY, HKLM_SYSTEM_POLICY_KEY,
-    HKLM_WINDOWS_SYSTEM_POLICY_KEY, OFFLINE_POLICY_SPECS, POLICY_APP_PRIVACY_CAMERA_ID,
+    HKLM_WINDOWS_SYSTEM_POLICY_KEY, OFFLINE_POLICY_RULES, POLICY_APP_PRIVACY_CAMERA_ID,
     POLICY_APP_PRIVACY_MIC_ID, POLICY_DISABLE_CMD_ID, POLICY_DISABLE_REGEDIT_ID,
-    POLICY_DISABLE_TASKMGR_ID, PolicyTrigger, WU_CHECK_HIDDEN, matches_offline_policy,
-    store_policies_apply, tool_and_privacy_policy_hits, wu_and_store_policy_hits,
+    POLICY_DISABLE_TASKMGR_ID, POLICY_REG_RULES, TLS12_CLIENT_KEY, TLS12_CLIENT_RULE,
+    WU_CHECK_HIDDEN, policy_rule_by_id, store_policies_apply, tool_and_privacy_policy_hits,
+    wu_and_store_policy_hits,
 };
 use super::profiles::{
     STATE_DETACHED_BACKUP, STATE_TEMP_PROFILE, find_temp_profile, find_temp_profile_any_mount,
@@ -22,8 +27,13 @@ use super::winlogon::{
     DEFAULT_WINLOGON_USERINIT, WinlogonTarget, default_winlogon_userinit,
     is_default_winlogon_shell, is_valid_winlogon_userinit,
 };
-use crate::utils::registry::{self, RegValue};
+use crate::engine::issue::Severity;
+use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::registry::{self, InMemoryRegistryStore, RegValue, SafeRegistry};
+use crate::utils::service::StartMode;
+use crate::utils::test_tmp::TempDir;
 use std::path::Path;
+use std::sync::Arc;
 
 #[test]
 fn bcd_parsers_and_online_offline_evaluation_are_consistent() {
@@ -299,54 +309,139 @@ fn profile_rules_detect_bak_temp_paths_and_state_flags_identically_online_and_of
     }
 }
 
-#[test]
-fn policy_rules_catch_disable_registry_tools_2_and_other_locks_identically_online_and_offline() {
-    // 1. Trigger table covering EqualsOne, NonZero (including = 2), and Equals(2).
-    for (trigger, val, expected) in [
-        (PolicyTrigger::EqualsOne, 0, false),
-        (PolicyTrigger::EqualsOne, 1, true),
-        (PolicyTrigger::EqualsOne, 2, false),
-        (PolicyTrigger::NonZero, 0, false),
-        (PolicyTrigger::NonZero, 1, true),
-        (PolicyTrigger::NonZero, 2, true),
-        (PolicyTrigger::Equals(2), 1, false),
-        (PolicyTrigger::Equals(2), 2, true),
+#[tokio::test]
+async fn reg_and_service_rules_work_identically_online_and_offline() {
+    // 1. Condition predicate table covering all RegCondition variants.
+    let dv = |s: &str| RegValue {
+        name: "V".into(),
+        kind: "REG_DWORD".into(),
+        data: s.into(),
+    };
+    let sv = |s: &str| RegValue {
+        name: "V".into(),
+        kind: "REG_SZ".into(),
+        data: s.into(),
+    };
+    for (cond, val, expected) in [
+        (RegCondition::DwordEq(1), None, false),
+        (RegCondition::DwordEq(1), Some(dv("0x1")), true),
+        (RegCondition::DwordEq(1), Some(dv("0x2")), false),
+        (RegCondition::DwordNonZero, Some(dv("0x0")), false),
+        (RegCondition::DwordNonZero, Some(dv("0x2")), true),
+        (RegCondition::DwordNeIfPresent(1), None, false),
+        (RegCondition::DwordNeIfPresent(1), Some(dv("0x0")), true),
+        (RegCondition::DwordNeIfPresent(1), Some(dv("0x1")), false),
+        (RegCondition::DwordMustBe(1), None, true),
+        (RegCondition::DwordMustBe(1), Some(dv("0x1")), false),
+        (RegCondition::StrNeIfPresent("ok"), None, false),
+        (RegCondition::StrNeIfPresent("ok"), Some(sv("OK")), false),
+        (RegCondition::StrNeIfPresent("ok"), Some(sv("bad")), true),
     ] {
-        assert_eq!(trigger.matches_u64(val), expected, "{trigger:?} @ {val}");
+        assert_eq!(cond.matches(val.as_ref()), expected, "{cond:?} @ {val:?}");
     }
 
-    // 2. DisableRegistryTools = 1 AND = 2 must BOTH trigger identically online AND offline!
-    let offline_regedit_spec = OFFLINE_POLICY_SPECS
+    // 2. DisableRegistryTools = 1 AND = 2 trigger identically online & offline.
+    let offline_regedit = OFFLINE_POLICY_RULES
         .iter()
-        .find(|s| s.issue_id == "offline_policy_disable_regedit")
-        .expect("offline regedit spec");
-
-    for (dword_hex, expected) in [("0x0", false), ("0x1", true), ("0x2", true)] {
-        let reg_val = RegValue {
-            name: "DisableRegistryTools".to_string(),
-            kind: "REG_DWORD".to_string(),
-            data: dword_hex.to_string(),
-        };
+        .find(|r| r.id == "offline_policy_disable_regedit")
+        .expect("offline regedit rule");
+    let online_regedit = policy_rule_by_id(POLICY_DISABLE_REGEDIT_ID).expect("online regedit rule");
+    for (dword, expected) in [(0u32, false), (1, true), (2, true)] {
+        let store = Arc::new(InMemoryRegistryStore::new());
+        store.insert_dword(HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools", dword);
+        let safe = SafeRegistry::new(store).with_auto_backup(false);
         assert_eq!(
-            matches_offline_policy(offline_regedit_spec, &reg_val),
-            expected,
-            "offline DisableRegistryTools={dword_hex}"
+            evaluate_reg_rule(&RuleTarget::Online(&safe), online_regedit)
+                .await
+                .unwrap()
+                .is_some(),
+            expected
         );
 
-        let online_keys = registry::parse_reg_query(&format!(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableRegistryTools    REG_DWORD    {dword_hex}\r\n"
-        ));
-        let online_hits = tool_and_privacy_policy_hits(&[], &online_keys, &[], &[], &[]);
+        let mock = MockCommandRunner::new();
+        mock.add_response(
+            "/v DisableRegistryTools",
+            CmdOutput::ok(format!(
+                "HKEY_LOCAL_MACHINE\\Off\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableRegistryTools    REG_DWORD    0x{dword:x}\r\n"
+            )),
+        );
+        let off_target = RuleTarget::OfflineHive(&mock, r"HKLM\Off", None);
         assert_eq!(
-            online_hits
-                .iter()
-                .any(|h| h.id == POLICY_DISABLE_REGEDIT_ID),
-            expected,
-            "online DisableRegistryTools={dword_hex}"
+            evaluate_reg_rule(&off_target, offline_regedit)
+                .await
+                .unwrap()
+                .is_some(),
+            expected
         );
     }
 
-    // 3. DisableCMD = 1 and = 2, DisableTaskMgr = 1, AppPrivacy = 2 online & offline parity.
+    // 3. fix_reg_rule: TLS 1.2 backup-before-mutate, abort on backup error, and offline store parity.
+    let dir = TempDir::new("rules_engine_fix");
+    let mem = Arc::new(InMemoryRegistryStore::new());
+    mem.insert_dword(TLS12_CLIENT_KEY, "Enabled", 0);
+    mem.insert_dword(TLS12_CLIENT_KEY, "DisabledByDefault", 1);
+    let safe_ok = SafeRegistry::new(mem.clone()).with_backup_dir(dir.join("ok"));
+    let changed = fix_reg_rule(&RuleTarget::Online(&safe_ok), &TLS12_CLIENT_RULE, "tls")
+        .await
+        .unwrap();
+    assert_eq!(changed.len(), 2);
+    assert_eq!(mem.recorded_exports().len(), 1);
+    assert!(
+        evaluate_reg_rule(&RuleTarget::Online(&safe_ok), &TLS12_CLIENT_RULE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mem_abort = Arc::new(InMemoryRegistryStore::new());
+    mem_abort.insert_dword(TLS12_CLIENT_KEY, "Enabled", 0);
+    mem_abort.fail_exports_matching("TLS 1.2", "denied");
+    let safe_abort = SafeRegistry::new(mem_abort.clone()).with_backup_dir(dir.join("abort"));
+    assert!(
+        fix_reg_rule(&RuleTarget::Online(&safe_abort), &TLS12_CLIENT_RULE, "tls")
+            .await
+            .is_err()
+    );
+    assert!(mem_abort.recorded_writes().is_empty());
+
+    let off_mem = Arc::new(InMemoryRegistryStore::new());
+    let off_key = r"HKLM\OffSys\ControlSet002\Services\Dnscache";
+    off_mem.insert_dword(off_key, "Start", 4);
+    let off_safe = SafeRegistry::new(off_mem.clone()).with_backup_dir(dir.join("off"));
+    let off_target = RuleTarget::OfflineStore(&off_safe, r"HKLM\OffSys", Some("ControlSet002"));
+    let svc_rule = ServiceRule {
+        name: "Dnscache",
+        display: "DNS Client",
+        restore: StartMode::Auto,
+        severity: Severity::Critical,
+        impact: "DNS",
+    };
+    assert!(
+        evaluate_service_rule(&ServiceTarget::Registry(&off_target), &svc_rule)
+            .await
+            .unwrap()
+    );
+    fix_service_rule_in_registry(&off_target, &svc_rule)
+        .await
+        .unwrap();
+    assert!(
+        !evaluate_service_rule(&ServiceTarget::Registry(&off_target), &svc_rule)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        crate::safety::reg_backup::RegBackupManager::with_dir(dir.join("off"))
+            .list_backups()
+            .len(),
+        1
+    );
+
+    // 4. Online tool/privacy rules and WU/Store edition gating remain intact.
+    assert!(
+        POLICY_REG_RULES
+            .iter()
+            .any(|r| r.id == POLICY_DISABLE_REGEDIT_ID)
+    );
     let hkcu_sys = registry::parse_reg_query(
         "HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableTaskMgr    REG_DWORD    0x1\r\n",
     );
@@ -392,7 +487,6 @@ fn policy_rules_catch_disable_registry_tools_2_and_other_locks_identically_onlin
         vec![(APP_PRIVACY_POLICY_KEY, "LetAppsAccessCamera")]
     );
 
-    // 4. WU & Store policies + edition gating.
     let wu = registry::parse_reg_query(
         "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\r\n    SetDisableUXWUAccess    REG_DWORD    0x1\r\n",
     );
@@ -403,15 +497,18 @@ fn policy_rules_catch_disable_registry_tools_2_and_other_locks_identically_onlin
     assert!(store_policies_apply("Education"));
     assert!(store_policies_apply("IoTEnterpriseS"));
     assert!(!store_policies_apply("Professional"));
-
-    let pro_hits = wu_and_store_policy_hits(&wu, &store, Some("Professional"));
     assert_eq!(
-        pro_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+        wu_and_store_policy_hits(&wu, &store, Some("Professional"))
+            .iter()
+            .map(|h| h.id)
+            .collect::<Vec<_>>(),
         vec![WU_CHECK_HIDDEN]
     );
-    let ent_hits = wu_and_store_policy_hits(&wu, &store, Some("Enterprise"));
     assert_eq!(
-        ent_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+        wu_and_store_policy_hits(&wu, &store, Some("Enterprise"))
+            .iter()
+            .map(|h| h.id)
+            .collect::<Vec<_>>(),
         vec![WU_CHECK_HIDDEN, "tweak_policy_store_off"]
     );
 }
