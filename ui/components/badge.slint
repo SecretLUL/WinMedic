@@ -8,38 +8,26 @@ export component SeverityBadge inherits Rectangle {
     height: 22px;
     border-radius: Theme.radius-sm;
     border-width: 1px;
-    background: root.severity == 2 ? Theme.danger-bg : (root.severity == 1 ? Theme.caution-bg : Theme.info-bg);
-    border-color: root.severity == 2 ? Theme.danger-border : (root.severity == 1 ? Theme.caution-border : Theme.info-border);
-
+    background: Theme.tone-bg(Theme.sev-tone(root.severity));
+    border-color: Theme.tone-border(Theme.sev-tone(root.severity));
     accessible-role: text;
     accessible-label: root.label;
 
     HorizontalLayout {
-        padding-left: 7px;
-        padding-right: 7px;
-        spacing: 5px;
-        alignment: center;
-
+        padding-left: 7px; padding-right: 7px; spacing: 5px; alignment: center;
         Rectangle {
-            width: 6px;
-            height: 6px;
-            border-radius: 3px;
+            width: 6px; height: 6px; border-radius: 3px;
             y: (parent.height - self.height) / 2;
-            background: root.severity == 2 ? Theme.red : (root.severity == 1 ? Theme.amber : Theme.blue);
+            background: Theme.sev-color(root.severity);
         }
-
         Text {
-            text: root.label;
-            font-family: Theme.font-family;
-            font-size: Theme.font-caption;
-            font-weight: 600;
-            color: root.severity == 2 ? Theme.red : (root.severity == 1 ? Theme.amber : Theme.blue);
-            vertical-alignment: center;
+            text: root.label; font-size: Theme.font-caption; font-weight: 600;
+            color: Theme.sev-color(root.severity); vertical-alignment: center;
         }
     }
 }
 
-// Generic colored status badge: tone 0 = muted, 1 = green, 2 = amber, 3 = red, 4 = blue.
+// Generic colored status badge: 0=muted, 1=green, 2=amber, 3=red, 4=blue.
 export component StatusPill inherits Rectangle {
     in property <string> text;
     in property <int> tone: 0;
@@ -48,39 +36,14 @@ export component StatusPill inherits Rectangle {
     height: 22px;
     border-radius: Theme.radius-sm;
     border-width: root.bordered ? 1px : 0px;
-    border-color: {
-        if (root.tone == 1) { Theme.success-border }
-        else if (root.tone == 2) { Theme.caution-border }
-        else if (root.tone == 3) { Theme.danger-border }
-        else if (root.tone == 4) { Theme.info-border }
-        else { Theme.border }
-    };
-    background: {
-        if (root.tone == 1) { Theme.success-bg }
-        else if (root.tone == 2) { Theme.caution-bg }
-        else if (root.tone == 3) { Theme.danger-bg }
-        else if (root.tone == 4) { Theme.info-bg }
-        else { Theme.subtle }
-    };
+    border-color: Theme.tone-border(root.tone);
+    background: Theme.tone-bg(root.tone);
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        alignment: center;
-
+        padding-left: 8px; padding-right: 8px; alignment: center;
         Text {
-            text: root.text;
-            font-family: Theme.font-family;
-            font-size: Theme.font-caption;
-            font-weight: 600;
-            color: {
-                if (root.tone == 1) { Theme.green }
-                else if (root.tone == 2) { Theme.amber }
-                else if (root.tone == 3) { Theme.red }
-                else if (root.tone == 4) { Theme.blue }
-                else { Theme.muted }
-            };
-            vertical-alignment: center;
+            text: root.text; font-size: Theme.font-caption; font-weight: 600;
+            color: Theme.tone-color(root.tone); vertical-alignment: center;
         }
     }
 }
@@ -88,25 +51,18 @@ export component StatusPill inherits Rectangle {
 export component KeyCap inherits Rectangle {
     in property <string> key-text;
 
-    height: 22px;
-    min-width: 24px;
+    height: 22px; min-width: 24px;
     border-radius: Theme.radius-sm;
     background: Theme.card;
     border-width: 1px;
     border-color: Theme.scroll-thumb.with-alpha(60%);
 
     HorizontalLayout {
-        padding-left: 6px;
-        padding-right: 6px;
-        alignment: center;
-
+        padding-left: 6px; padding-right: 6px; alignment: center;
         Text {
-            text: root.key-text;
-            font-family: Theme.mono-family;
-            font-size: Theme.font-caption;
-            font-weight: 600;
-            color: Theme.text;
-            vertical-alignment: center;
+            text: root.key-text; font-family: Theme.mono-family;
+            font-size: Theme.font-caption; font-weight: 600;
+            color: Theme.text; vertical-alignment: center;
         }
     }
 }

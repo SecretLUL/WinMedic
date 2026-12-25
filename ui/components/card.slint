@@ -1,4 +1,6 @@
 import { Theme } from "../theme.slint";
+import { StatusPill } from "badge.slint";
+import { ScrollArea } from "scrollbar.slint";
 
 export component FluentCard inherits Rectangle {
     in property <length> card-padding: 16px;
@@ -8,7 +10,6 @@ export component FluentCard inherits Rectangle {
     border-radius: Theme.radius-lg;
     border-width: 1px;
     border-color: root.highlighted ? Theme.accent : Theme.border;
-
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
@@ -20,7 +21,6 @@ export component FluentCard inherits Rectangle {
 }
 
 export component FluentSectionHeader inherits Text {
-    font-family: Theme.font-family;
     font-size: Theme.font-subtitle;
     font-weight: 600;
     color: Theme.text;
@@ -29,4 +29,224 @@ export component FluentSectionHeader inherits Text {
 export component FluentDivider inherits Rectangle {
     height: 1px;
     background: Theme.border;
+}
+
+export component SectionHeaderRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <int> count: -1;
+    in property <string> caption: "";
+    in property <string> hint: "";
+
+    spacing: 8px;
+    alignment: space-between;
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        FluentSectionHeader {
+            text: root.title;
+            vertical-alignment: center;
+        }
+        if root.count >= 0 : StatusPill {
+            text: root.count + "";
+            y: (parent.height - self.height) / 2;
+        }
+        if root.hint != "" : Text {
+            text: root.hint;
+            font-size: Theme.font-caption;
+            color: Theme.muted;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.caption != "" : Text {
+        text: root.caption;
+        font-size: Theme.font-caption;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+    @children
+}
+
+// Tonal callout / alert box with optional left accent bar.
+export component CalloutBox inherits Rectangle {
+    in property <int> tone: 4;
+    in property <string> title: "";
+    in property <bool> accent-bar: false;
+    in property <bool> inset-bar: false;
+    in property <length> bar-width: 3px;
+    in property <length> box-padding: 10px;
+    in property <length> pad-x: root.box-padding;
+    in property <length> pad-y: root.box-padding;
+    in property <length> content-spacing: 4px;
+    in property <length> radius: Theme.radius-md;
+    in property <bool> use-card-bg: false;
+
+    border-radius: root.radius;
+    background: root.use-card-bg ? Theme.card : Theme.tone-bg(root.tone);
+    border-width: 1px;
+    border-color: Theme.tone-border(root.tone);
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: root.inset-bar ? root.pad-x : 0px;
+        padding-right: root.inset-bar ? root.pad-x : 0px;
+        padding-top: root.inset-bar ? root.pad-y : 0px;
+        padding-bottom: root.inset-bar ? root.pad-y : 0px;
+        spacing: root.inset-bar ? 10px : 0px;
+
+        if root.accent-bar : Rectangle {
+            width: root.bar-width;
+            border-radius: root.bar-width / 2;
+            background: root.tone == 4 ? Theme.accent : (root.tone == 3 ? Theme.danger : Theme.tone-color(root.tone));
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: root.inset-bar ? 0px : root.pad-x;
+            padding-right: root.inset-bar ? 0px : root.pad-x;
+            padding-top: root.inset-bar ? 0px : root.pad-y;
+            padding-bottom: root.inset-bar ? 0px : root.pad-y;
+            spacing: root.content-spacing;
+
+            if root.title != "" : Text {
+                text: root.title;
+                font-size: Theme.font-caption;
+                font-weight: 600;
+                color: Theme.tone-text(root.tone);
+                wrap: word-wrap;
+            }
+            @children
+        }
+    }
+}
+
+export component EmptyState inherits Rectangle {
+    in property <string> title;
+    in property <string> body: "";
+    in property <bool> in-card: true;
+    in property <bool> centered: false;
+    in property <length> pad: 14px;
+
+    background: root.in-card ? Theme.card : Colors.transparent;
+    border-radius: root.in-card ? Theme.radius-lg : 0px;
+    border-width: root.in-card ? 1px : 0px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: root.pad;
+        spacing: root.centered ? 8px : 4px;
+        alignment: root.centered ? center : start;
+
+        if root.title != "" : Text {
+            text: root.title;
+            font-size: root.centered ? Theme.font-body-lg : Theme.font-body;
+            font-weight: 600;
+            color: Theme.text;
+            horizontal-alignment: root.centered ? center : left;
+            wrap: word-wrap;
+        }
+        if root.body != "" : Text {
+            text: root.body;
+            font-size: Theme.font-caption;
+            color: Theme.muted;
+            horizontal-alignment: root.centered ? center : left;
+            wrap: word-wrap;
+        }
+        @children
+    }
+}
+
+export component MonoBox inherits Rectangle {
+    in property <string> text;
+    in property <length> box-height: 0px;
+    in property <bool> scrollable: false;
+    in property <bool> single-line: false;
+    in property <string> accessible-name: "";
+
+    height: root.box-height > 0px ? root.box-height : self.preferred-height;
+    border-radius: root.single-line ? Theme.radius-sm : Theme.radius-md;
+    background: Theme.log-bg;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+
+    if root.scrollable : ScrollArea {
+        width: 100%;
+        height: 100%;
+        VerticalLayout {
+            width: 100%;
+            padding: 10px;
+            padding-right: 14px;
+            Text {
+                text: root.text;
+                font-family: Theme.mono-family;
+                font-size: Theme.font-caption;
+                color: Theme.text;
+                wrap: char-wrap;
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.accessible-name != "" ? root.accessible-name : root.text;
+            }
+        }
+    }
+
+    if !root.scrollable : VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: root.single-line ? 6px : 10px;
+        padding-bottom: root.single-line ? 6px : 10px;
+        Text {
+            text: root.text;
+            font-family: Theme.mono-family;
+            font-size: Theme.font-caption;
+            color: Theme.text;
+            wrap: root.single-line ? no-wrap : char-wrap;
+            overflow: root.single-line ? elide : clip;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.accessible-name != "" ? root.accessible-name : root.text;
+        }
+    }
+}
+
+export component DiffStrip inherits Rectangle {
+    in property <string> summary;
+    in property <string> badge: "";
+    in property <int> tone: 0;
+    in property <bool> wrap-text: false;
+    in property <length> pad-left: 10px;
+    in property <length> pad-right: 10px;
+    in property <length> pad-y: 5px;
+
+    border-radius: Theme.radius-md;
+    background: Theme.canvas;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.summary + (root.badge != "" ? (", " + root.badge) : "");
+
+    HorizontalLayout {
+        padding-left: root.pad-left;
+        padding-right: root.pad-right;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        spacing: 8px;
+        alignment: space-between;
+
+        Text {
+            text: root.summary;
+            font-size: Theme.font-caption;
+            font-weight: 500;
+            color: Theme.text;
+            wrap: root.wrap-text ? word-wrap : no-wrap;
+            overflow: root.wrap-text ? clip : elide;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        if root.badge != "" : StatusPill {
+            text: root.badge;
+            tone: root.tone;
+        }
+    }
 }

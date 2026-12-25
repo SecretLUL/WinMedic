@@ -1,22 +1,8 @@
 import { Theme } from "theme.slint";
 import {
-    ArchivedRow,
-    AuditRow,
-    BackupRow,
-    BannerState,
-    EasyState,
-    FindingDetail,
-    FindingItem,
-    FindingsState,
-    HomeState,
-    LogLine,
-    ModalState,
-    ModuleCheckItem,
-    ModuleFilterOption,
-    NotCheckedGroup,
-    SettingRow,
-    SettingsState,
-    ShortcutRow,
+    ArchivedRow, AuditRow, BackupRow, BannerState, EasyState, FindingDetail,
+    FindingItem, FindingsState, HomeState, LogLine, ModalState, ModuleCheckItem,
+    NotCheckedGroup, SettingRow, SettingsState, ShortcutRow,
 } from "types.slint";
 import { TopNavigation, BannerStack, ToastStack, StatusBar } from "shell.slint";
 import { EasyView } from "views/easy.slint";
@@ -25,55 +11,33 @@ import { SettingsView } from "views/settings.slint";
 import { ModalOverlay } from "modals.slint";
 
 export {
-    Theme,
-    ArchivedRow,
-    AuditRow,
-    BackupRow,
-    BannerState,
-    EasyState,
-    FindingDetail,
-    FindingItem,
-    FindingsState,
-    HomeState,
-    LogLine,
-    ModalState,
-    ModuleCheckItem,
-    ModuleFilterOption,
-    NotCheckedGroup,
-    SettingRow,
-    SettingsState,
-    ShortcutRow,
+    Theme, ArchivedRow, AuditRow, BackupRow, BannerState, EasyState, FindingDetail,
+    FindingItem, FindingsState, HomeState, LogLine, ModalState, ModuleCheckItem,
+    NotCheckedGroup, SettingRow, SettingsState, ShortcutRow,
 }
 
 export component MainWindow inherits Window {
     title: "WinMedic";
     icon: @image-url("../assets/logo.png");
-    min-width: 960px;
-    min-height: 640px;
-    preferred-width: 960px;
-    preferred-height: 640px;
+    min-width: 960px; min-height: 640px;
+    preferred-width: 960px; preferred-height: 640px;
     background: Theme.canvas;
     default-font-family: Theme.font-family;
     forward-focus: root-focus;
 
-    // Top-level navigation & shell state
     in property <int> active-tab: 0;
     in property <bool> advanced-mode: false;
     in property <bool> is-busy: false;
     in property <string> status-message: "Ready";
-    // The status message is about a report that was just saved
     in property <bool> report-in-status: false;
     in property <string> version-text: "WinMedic 0.19.0";
     in-out property <bool> text-input-focused: false;
     out property <bool> settings-rail-focused: false;
     in-out property <length> scan-log-scroll-y: 0px;
     in-out property <length> repair-log-scroll-y: 0px;
-
-    // Easy mode's page has the room to say these things in place, where a
-    // toast would cover its buttons.
+    // Easy mode renders restart/crash/not-checked notices inline instead of floating toasts.
     private property <bool> notices-inline: root.active-tab == 0 && !root.advanced-mode;
 
-    // Domain view states
     in property <BannerState> banners;
     in property <EasyState> easy;
     in property <HomeState> home;
@@ -81,10 +45,7 @@ export component MainWindow inherits Window {
     in property <SettingsState> settings;
     in property <ModalState> modals;
 
-    // Keyboard shortcut dispatch (forwarded to Rust gui::keys)
     callback key-pressed(KeyEvent) -> EventResult;
-
-    // Navigation & Shell callbacks
     callback select-tab(int);
     callback toggle-advanced-mode();
     callback export-report();
@@ -100,16 +61,12 @@ export component MainWindow inherits Window {
     callback minimize-not-checked-toast();
     callback minimize-crash-toast();
     callback toggle-notifications();
-
-    // Scan / Repair / Log callbacks
     callback start-scan();
     callback start-repairs();
     callback cancel-operation();
     callback toggle-dry-run();
     callback toggle-log-open();
     callback select-log-kind(int);
-
-    // Findings callbacks
     callback search-changed(string);
     callback toggle-severity-filter(int);
     callback select-module-filter(int);
@@ -119,8 +76,6 @@ export component MainWindow inherits Window {
     callback select-row(int);
     callback toggle-issue(int, int);
     callback archive-issue(int);
-
-    // Settings callbacks
     callback select-settings-page(int);
     callback set-theme(int);
     callback toggle-setting(int);
@@ -133,8 +88,6 @@ export component MainWindow inherits Window {
     callback show-archived-again(string);
     callback request-remove();
     callback open-log-folder();
-
-    // Modal callbacks
     callback confirm-accept();
     callback confirm-dismiss();
     callback crash-send();
@@ -151,67 +104,39 @@ export component MainWindow inherits Window {
     callback setting-input-cancel();
     callback help-close();
 
-    // Imperative focus helpers called by bridge.rs whenever view/stage/modal
-    // transitions destroy or hide a previously focused widget.
     public function focus-root() {
         root.text-input-focused = false;
         root-focus.focus();
     }
-
     public function focus-modal() {
         root.text-input-focused = false;
         modal-overlay.focus-modal();
     }
 
-    // Root keyboard scope wrapping BOTH main content and ModalOverlay so keys
-    // pressed inside modals (including Esc while SettingInput TextInput has
-    // focus) always bubble up to root.key-pressed.
+    // Wrap both views and ModalOverlay so keys pressed inside modals always bubble to key-pressed.
     root-focus := FocusScope {
-        width: 100%;
-        height: 100%;
-
-        init => {
-            self.focus();
-        }
-
-        key-pressed(event) => {
-            root.key-pressed(event)
-        }
+        width: 100%; height: 100%;
+        init => { self.focus(); }
+        key-pressed(event) => { root.key-pressed(event) }
 
         VerticalLayout {
-            x: 0px;
-            y: 0px;
-            width: 100%;
-            height: 100%;
-            spacing: 0px;
+            x: 0px; y: 0px; width: 100%; height: 100%; spacing: 0px;
 
             TopNavigation {
                 vertical-stretch: 0;
-                active-tab: root.active-tab;
-                advanced-mode: root.advanced-mode;
-                is-busy: root.is-busy;
+                active-tab: root.active-tab; advanced-mode: root.advanced-mode; is-busy: root.is-busy;
                 select-tab(tab) => { root.select-tab(tab); }
                 toggle-advanced-mode => { root.toggle-advanced-mode(); }
                 export-report => { root.export-report(); }
                 open-help => { root.open-help(); }
             }
-
-            BannerStack {
-                vertical-stretch: 0;
-                state: root.banners;
-                update-now => { root.update-now(); }
-            }
+            BannerStack { vertical-stretch: 0; state: root.banners; update-now => { root.update-now(); } }
 
             Rectangle {
-                vertical-stretch: 1;
-                background: Theme.canvas;
-                clip: true;
+                vertical-stretch: 1; background: Theme.canvas; clip: true;
 
                 if root.active-tab == 0 && !root.advanced-mode : EasyView {
-                    width: 100%;
-                    height: 100%;
-                    state: root.easy;
-                    banners: root.banners;
+                    width: 100%; height: 100%; state: root.easy; banners: root.banners;
                     start-scan => { root.start-scan(); }
                     start-repairs => { root.start-repairs(); }
                     cancel-operation => { root.cancel-operation(); }
@@ -222,12 +147,8 @@ export component MainWindow inherits Window {
                     dismiss-crash-offer => { root.dismiss-crash-offer(); }
                     copy-for-ai => { root.copy-for-ai(); }
                 }
-
                 if root.active-tab == 0 && root.advanced-mode : HomeView {
-                    width: 100%;
-                    height: 100%;
-                    state: root.home;
-                    findings: root.findings;
+                    width: 100%; height: 100%; state: root.home; findings: root.findings;
                     scan-log-scroll-y <=> root.scan-log-scroll-y;
                     repair-log-scroll-y <=> root.repair-log-scroll-y;
                     start-scan => { root.start-scan(); }
@@ -249,11 +170,8 @@ export component MainWindow inherits Window {
                     toggle-issue(p, i) => { root.toggle-issue(p, i); }
                     archive-issue(i) => { root.archive-issue(i); }
                 }
-
                 if root.active-tab == 1 : SettingsView {
-                    width: 100%;
-                    height: 100%;
-                    state: root.settings;
+                    width: 100%; height: 100%; state: root.settings;
                     rail-focus-changed(f) => { root.settings-rail-focused = f; }
                     select-page(p) => { root.select-settings-page(p); }
                     set-theme(t) => { root.set-theme(t); }
@@ -271,9 +189,7 @@ export component MainWindow inherits Window {
             }
 
             StatusBar {
-                message: root.status-message;
-                version-text: root.version-text;
-                is-busy: root.is-busy;
+                message: root.status-message; version-text: root.version-text; is-busy: root.is-busy;
                 action-text: root.report-in-status ? "Show in folder" : "";
                 action-clicked => { root.open-report-folder(); }
                 notification-total: root.notices-inline ? 0 : root.banners.toast-total-count;
@@ -282,9 +198,6 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Bottom-right VS Code-style floating toasts above StatusBar and below
-        // ModalOverlay; unmounted when no toasts are visible so clicks never hit
-        // an empty overlay.
         if !root.notices-inline && root.banners.toast-total-count > root.banners.toast-minimized-count : ToastStack {
             x: parent.width - self.width - 10px;
             y: parent.height - self.height - 37px;
@@ -300,12 +213,8 @@ export component MainWindow inherits Window {
             minimize-crash => { root.minimize-crash-toast(); }
         }
 
-        // Stacked modal overlays above everything, inside root-focus so Esc
-        // and shortcut keys bubble reliably from any focused modal control.
         modal-overlay := ModalOverlay {
-            width: 100%;
-            height: 100%;
-            state: root.modals;
+            width: 100%; height: 100%; state: root.modals;
             confirm-accept => { root.confirm-accept(); }
             confirm-dismiss => { root.confirm-dismiss(); }
             crash-send => { root.crash-send(); }
