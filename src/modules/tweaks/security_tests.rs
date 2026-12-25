@@ -1,4 +1,4 @@
-use super::tests::{add_healthy_extra_checks, build_preg, reg_output};
+use super::tests::{build_preg, reg_output};
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::registry;
@@ -23,22 +23,12 @@ fn utf16le_reg(text: &str) -> Vec<u8> {
 const DSREGCMD_STANDALONE: &str = "AzureAdJoined : NO\r\nEnterpriseJoined : NO\r\n";
 
 fn healthy_mock() -> MockCommandRunner {
-    let mock = MockCommandRunner::new();
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":12,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    add_healthy_extra_checks(&mock);
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-    mock
+    MockCommandRunner::healthy_pc()
+        .with_override("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE))
+        .with_override(
+            "BcdStore",
+            CmdOutput::ok(r#"{"ok":true,"logical_cpus":12,"elements":[]}"#),
+        )
 }
 
 fn build_module(mock: MockCommandRunner, dir: &Path, auto_backup: bool) -> TweaksModule {
@@ -378,7 +368,7 @@ async fn bcd_scan_uses_wmi_and_falls_back_to_bcdedit_or_reports_not_checked() {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
-    add_healthy_extra_checks(&mock2);
+    mock2.add_healthy_tweaks_extra_checks();
     mock2.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock2.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
@@ -824,7 +814,7 @@ async fn tool_privacy_and_authroot_policies_respect_domain_join_and_repair_clean
             "Get-MpPreference",
             CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
         );
-        add_healthy_extra_checks(mock);
+        mock.add_healthy_tweaks_extra_checks();
         mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
         mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     };
@@ -1100,7 +1090,7 @@ async fn defender_broad_exclusions_scan_raises_warning_advice_only_and_ignores_p
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
     );
-    add_healthy_extra_checks(&mock_safe);
+    mock_safe.add_healthy_tweaks_extra_checks();
     mock_safe.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock_safe.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
     let safe_issues = build_module(mock_safe, dir.path(), false)
@@ -1133,7 +1123,7 @@ async fn desktop_without_wlan_or_bluetooth_hardware_raises_no_false_positives() 
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
-    add_healthy_extra_checks(&mock);
+    mock.add_healthy_tweaks_extra_checks();
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
@@ -1230,7 +1220,7 @@ async fn conditional_services_hardware_query_failure_reports_not_checked() {
         "Get-MpPreference",
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
-    add_healthy_extra_checks(&mock);
+    mock.add_healthy_tweaks_extra_checks();
     mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 
@@ -1389,7 +1379,7 @@ async fn defender_policy_broad_exclusions_and_unprivileged_not_checked() {
         "BcdStore",
         CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
     );
-    add_healthy_extra_checks(&mock2);
+    mock2.add_healthy_tweaks_extra_checks();
     mock2.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
     mock2.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
 

@@ -110,36 +110,13 @@ fn parse_winsxs_distinguishes_unparseable_output_from_zero() {
     assert_eq!(zero.parsed_reclaimable_packages, Some(0));
 }
 
-fn add_healthy_driver_store(mock: &MockCommandRunner) {
-    mock.add_response(
-        "pnputil.exe",
-        CmdOutput::ok(
-            "Published Name:     oem1.inf\r\n\
-             Original Name:      demo.inf\r\n\
-             Provider Name:      Contoso\r\n\
-             Class Name:         System\r\n\
-             Class GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}\r\n\
-             Driver Version:     01/01/2026 1.0.0.0\r\n\
-             Signer Name:        Microsoft Windows Hardware Compatibility Publisher\r\n",
-        ),
-    );
-    mock.add_response(
-        "Win32_PnPSignedDriver",
-        CmdOutput::ok(
-            "oem1.inf|Contoso|{4d36e97d-e325-11ce-bfc1-08002be10318}|1.0.0.0|ROOT\\DEMO\\0000\r\n",
-        ),
-    );
-}
-
 #[tokio::test]
 async fn unparseable_winsxs_output_marks_not_checked_and_preserves_remembered_count() {
     let td = TempDir::new("winsxs_unparseable");
     let paths = CleanerPaths::rooted_at(td.path());
     paths.remember_packages_left(Some(2));
 
-    let mock = MockCommandRunner::new();
-    add_healthy_driver_store(&mock);
-    mock.add_response(
+    let mock = MockCommandRunner::healthy_pc().with_override(
         "AnalyzeComponentStore",
         CmdOutput::ok("Unexpected locale output without English labels\r\n"),
     );
@@ -1168,7 +1145,7 @@ async fn the_analysis_is_read_while_a_restart_is_pending() {
 }
 
 async fn store_steps(mock: MockCommandRunner, dir: &str) -> (Vec<Issue>, Vec<String>, Vec<String>) {
-    add_healthy_driver_store(&mock);
+    mock.add_healthy_driver_store();
     let td = TempDir::new(dir);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ModuleProgress>(1024);
     let module = sandboxed(&td, Arc::new(mock));
@@ -1232,9 +1209,7 @@ fn an_analysis_that_ran_out_of_time_says_how_long_it_was_given() {
 
 #[tokio::test]
 async fn the_next_scan_that_finishes_takes_the_note_back() {
-    let mock = MockCommandRunner::new();
-    add_healthy_driver_store(&mock);
-    mock.add_response(
+    let mock = MockCommandRunner::healthy_pc().with_override(
         "AnalyzeComponentStore",
         CmdOutput::with_output(740, String::from_utf8_lossy(DISM_ELEVATION_REQUIRED), ""),
     );
