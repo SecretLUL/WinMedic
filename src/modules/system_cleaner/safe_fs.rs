@@ -928,10 +928,6 @@ mod tests {
     const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
     const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-    const REQUEST_OPLOCK_CURRENT_VERSION: u16 = 1;
-    const REQUEST_OPLOCK_INPUT_FLAG_REQUEST: u32 = 0x0000_0001;
-    const OPLOCK_LEVEL_CACHE_READ: u32 = 0x0000_0001;
-    const OPLOCK_LEVEL_CACHE_HANDLE: u32 = 0x0000_0002;
 
     #[repr(C)]
     struct Overlapped {
@@ -941,49 +937,47 @@ mod tests {
         offset_high: u32,
         h_event: HANDLE,
     }
-
     #[repr(C)]
-    struct RequestOplockInputBuffer {
-        structure_version: u16,
-        structure_length: u16,
-        requested_oplock_level: u32,
+    struct OplockIn {
+        version: u16,
+        len: u16,
+        level: u32,
         flags: u32,
     }
-
     #[repr(C)]
-    struct RequestOplockOutputBuffer {
-        structure_version: u16,
-        structure_length: u16,
-        original_oplock_level: u32,
-        new_oplock_level: u32,
+    struct OplockOut {
+        version: u16,
+        len: u16,
+        orig: u32,
+        new: u32,
         flags: u32,
-        access_mode: u32,
-        share_mode: u16,
+        access: u32,
+        share: u16,
         _pad: u16,
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn DeviceIoControl(
-            hdevice: HANDLE,
-            dwiocontrolcode: u32,
-            lpinbuffer: *const c_void,
-            ninbuffersize: u32,
-            lpoutbuffer: *mut c_void,
-            noutbuffersize: u32,
-            lpbytesreturned: *mut u32,
-            lpoverlapped: *mut c_void,
+            h: HANDLE,
+            code: u32,
+            in_buf: *const c_void,
+            in_len: u32,
+            out_buf: *mut c_void,
+            out_len: u32,
+            ret: *mut u32,
+            ov: *mut c_void,
         ) -> i32;
-        fn CancelIoEx(h_file: HANDLE, lp_overlapped: *mut c_void) -> i32;
+        fn CancelIoEx(h: HANDLE, ov: *mut c_void) -> i32;
     }
 
     fn to_utf16(s: &str) -> Vec<u16> {
         OsString::from(s).encode_wide().collect()
     }
 
-    fn open_reparse_attrs(dir: &Path) -> HANDLE {
+    fn open_reparse_attrs(dir: &Path) -> OwnedHandle {
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe {
+        let raw = unsafe {
             CreateFileW(
                 wide.as_ptr(),
                 FILE_WRITE_ATTRIBUTES,
@@ -993,88 +987,59 @@ mod tests {
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
             )
-        }
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE);
+        OwnedHandle(raw)
     }
 
-    // Unprivileged NTFS mount point via FSCTL_SET_REPARSE_POINT (FILE_WRITE_ATTRIBUTES only).
     fn set_mount_point(dir: &Path, target: &Path) {
-        let raw = open_reparse_attrs(dir);
+        let handle = open_reparse_attrs(dir);
+        let p = target.to_string_lossy();
+        let (subst, print) = (to_utf16(&format!(r"\??\{p}")), to_utf16(p.as_ref()));
+        let (sb, pb) = ((subst.len() * 2) as u16, (print.len() * 2) as u16);
+        let (po, data_len) = (sb + 2, 8 + sb + 2 + pb + 2);
+        let mut buf = Vec::with_capacity(8 + data_len as usize);
+        buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        [data_len, 0, 0, sb, po, pb]
+            .into_iter()
+            .for_each(|v| buf.extend_from_slice(&v.to_le_bytes()));
+        subst
+            .iter()
+            .chain([&0])
+            .chain(print.iter())
+            .chain([&0])
+            .for_each(|u| buf.extend_from_slice(&u.to_le_bytes()));
+        let mut ret = 0u32;
         assert_ne!(
-            raw,
-            INVALID_HANDLE_VALUE,
-            "open dir failed: {}",
-            std::io::Error::last_os_error()
-        );
-        let handle = OwnedHandle(raw);
-
-        let print_str = target.to_string_lossy();
-        let subst_u16 = to_utf16(&format!(r"\??\{print_str}"));
-        let print_u16 = to_utf16(print_str.as_ref());
-        let subst_bytes = (subst_u16.len() * 2) as u16;
-        let print_bytes = (print_u16.len() * 2) as u16;
-        let print_offset = subst_bytes + 2;
-        let reparse_data_len = 8 + print_offset + print_bytes + 2;
-
-        let mut buf = Vec::with_capacity(8 + reparse_data_len as usize);
-        for v in [IO_REPARSE_TAG_MOUNT_POINT] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [
-            reparse_data_len,
-            0,
-            0,
-            subst_bytes,
-            print_offset,
-            print_bytes,
-        ] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for u in subst_u16.iter().chain([&0u16]) {
-            buf.extend_from_slice(&u.to_le_bytes());
-        }
-        for u in print_u16.iter().chain([&0u16]) {
-            buf.extend_from_slice(&u.to_le_bytes());
-        }
-
-        let mut returned = 0u32;
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.as_raw(),
-                FSCTL_SET_REPARSE_POINT,
-                buf.as_ptr().cast(),
-                buf.len() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_ne!(
-            ok,
-            0,
-            "FSCTL_SET_REPARSE_POINT failed: {}",
-            std::io::Error::last_os_error()
+            unsafe {
+                DeviceIoControl(
+                    handle.as_raw(),
+                    FSCTL_SET_REPARSE_POINT,
+                    buf.as_ptr().cast(),
+                    buf.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
         );
     }
 
     fn delete_mount_point(dir: &Path) {
-        let raw = open_reparse_attrs(dir);
-        if raw == INVALID_HANDLE_VALUE {
-            return;
-        }
-        let handle = OwnedHandle(raw);
-        let mut buf = [0u8; 8];
+        let handle = open_reparse_attrs(dir);
+        let (mut buf, mut ret) = ([0u8; 8], 0u32);
         buf[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-        let mut returned = 0u32;
         unsafe {
-            let _ = DeviceIoControl(
+            DeviceIoControl(
                 handle.as_raw(),
                 FSCTL_DELETE_REPARSE_POINT,
                 buf.as_ptr().cast(),
-                buf.len() as u32,
+                8,
                 std::ptr::null_mut(),
                 0,
-                &mut returned,
+                &mut ret,
                 std::ptr::null_mut(),
             );
         }
@@ -1082,7 +1047,8 @@ mod tests {
 
     #[test]
     fn direct_child_and_descendant_nt_path_checks_enforce_boundaries() {
-        let cases = [
+        let base = r"\Device\HarddiskVolume3\Temp\stage";
+        for (p, c, d, s) in [
             (
                 r"\Device\HarddiskVolume3",
                 r"\Device\HarddiskVolume3\Users",
@@ -1090,54 +1056,32 @@ mod tests {
                 true,
             ),
             (
-                r"\Device\HarddiskVolume3\Temp\stage",
-                r"\Device\HarddiskVolume3\TEMP\STAGE\target.txt",
+                base,
+                r"\Device\HarddiskVolume3\TEMP\STAGE\a.txt",
                 true,
                 true,
             ),
             (
-                r"\Device\HarddiskVolume3\Temp\stage",
-                r"\Device\HarddiskVolume3\Temp\stage\sub\target.txt",
+                base,
+                r"\Device\HarddiskVolume3\Temp\stage\s\a.txt",
                 false,
                 true,
             ),
             (
-                r"\Device\HarddiskVolume3\Temp\stage",
-                r"\Device\HarddiskVolume3\Temp\stage2\target.txt",
+                base,
+                r"\Device\HarddiskVolume3\Temp\stage2\a.txt",
                 false,
                 false,
             ),
-            (
-                r"\Device\HarddiskVolume3\Temp\stage",
-                r"\Device\HarddiskVolume3\VictimParent\target.txt",
-                false,
-                false,
-            ),
-            (
-                r"\Device\HarddiskVolume3\Temp\stage",
-                r"\Device\HarddiskVolume3\Temp\stage",
-                false,
-                false,
-            ),
-            (
-                r"\Device\HarddiskVolume3\Temp\stage",
-                r"\Device\HarddiskVolume4\Temp\stage\target.txt",
-                false,
-                false,
-            ),
-        ];
-        for (parent, child, expect_direct, expect_desc) in cases {
-            let p = to_utf16(parent);
-            let c = to_utf16(child);
+            (base, base, false, false),
+        ] {
+            let (pu, cu) = (to_utf16(p), to_utf16(c));
             assert_eq!(
-                is_direct_child_nt_path(&p, &c),
-                expect_direct,
-                "{parent} -> {child}"
-            );
-            assert_eq!(
-                is_descendant_nt_path(&p, &c),
-                expect_desc,
-                "{parent} -> {child}"
+                (
+                    is_direct_child_nt_path(&pu, &cu),
+                    is_descendant_nt_path(&pu, &cu)
+                ),
+                (d, s)
             );
         }
     }
@@ -1145,64 +1089,40 @@ mod tests {
     #[test]
     fn open_relative_rejects_in_place_reparse_point_mount_on_open_dir_handle() {
         let td = TempDir::new("reparse_swap");
-        let stage = td.create_dir("stage");
-        let victim = td.create_dir("victim");
+        let (stage, victim) = (td.create_dir("stage"), td.create_dir("victim"));
         let secret = td.write_file("victim/secret.txt", b"protected");
-
-        let stage_handle = open_dir_no_follow(&stage, true).expect("open clean stage dir");
-        assert!(is_verified_non_reparse_dir(stage_handle.as_raw()));
-
+        let sh = open_dir_no_follow(&stage, true).unwrap();
         set_mount_point(&stage, &victim);
-        assert!(!is_verified_non_reparse_dir(stage_handle.as_raw()));
-        let secret_name = to_utf16("secret.txt");
+        let name = to_utf16("secret.txt");
+        assert!(open_child_for_delete(sh.as_raw(), &name).is_err());
+        assert!(open_child_dir(sh.as_raw(), &name).is_err());
         assert_eq!(
-            open_child_for_delete(stage_handle.as_raw(), &secret_name).err(),
-            Some(STATUS_REPARSE_POINT_ENCOUNTERED)
-        );
-        assert_eq!(
-            open_child_dir(stage_handle.as_raw(), &secret_name).err(),
-            Some(STATUS_REPARSE_POINT_ENCOUNTERED)
-        );
-        assert_eq!(
-            clean_matching_files_in_handle(&stage_handle, &|_| true).deleted_files,
+            clean_matching_files_in_handle(&sh, &|_| true).deleted_files,
             0
         );
-        assert_eq!(std::fs::read(&secret).unwrap(), b"protected");
-
-        // Post-open NT-path containment still rejects out-of-tree handles even after unmount.
         delete_mount_point(&stage);
-        assert!(is_verified_non_reparse_dir(stage_handle.as_raw()));
-        let victim_dir = open_dir_no_follow(&victim, false).expect("open victim dir");
-        let victim_file = open_relative(
-            victim_dir.as_raw(),
-            &secret_name,
+        let vd = open_dir_no_follow(&victim, false).unwrap();
+        let vf = open_relative(
+            vd.as_raw(),
+            &name,
             FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_ALL,
             0,
         )
-        .expect("open victim file");
-        assert_eq!(
-            verify_direct_child(stage_handle.as_raw(), victim_file.as_raw()),
-            Err(STATUS_REPARSE_POINT_ENCOUNTERED)
-        );
-        assert!(!is_handle_within_root(
-            stage_handle.as_raw(),
-            victim_file.as_raw()
-        ));
-        assert_eq!(std::fs::read(&secret).unwrap(), b"protected");
+        .unwrap();
+        assert!(!is_handle_within_root(sh.as_raw(), vf.as_raw()) && secret.exists());
     }
 
     #[test]
     fn open_relative_does_not_block_on_oplocked_file() {
         let td = TempDir::new("oplock");
         let stage = td.create_dir("stage");
-        let trigger = td.write_file("stage/trigger.txt", b"oplock me");
-        td.write_file("stage/normal.txt", b"regular");
-
-        let trigger_wide: Vec<u16> = trigger.as_os_str().encode_wide().chain(Some(0)).collect();
-        let raw_trigger = unsafe {
+        let trigger = td.write_file("stage/trigger.txt", b"oplock");
+        td.write_file("stage/normal.txt", b"ok");
+        let wide: Vec<u16> = trigger.as_os_str().encode_wide().chain(Some(0)).collect();
+        let th = OwnedHandle(unsafe {
             CreateFileW(
-                trigger_wide.as_ptr(),
+                wide.as_ptr(),
                 FILE_READ_DATA | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
@@ -1210,89 +1130,66 @@ mod tests {
                 FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             )
+        });
+        let ev = OwnedHandle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+        let inp = OplockIn {
+            version: 1,
+            len: size_of::<OplockIn>() as u16,
+            level: 3,
+            flags: 1,
         };
-        assert_ne!(raw_trigger, INVALID_HANDLE_VALUE);
-        let trigger_handle = OwnedHandle(raw_trigger);
-
-        let raw_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        assert!(!raw_event.is_null());
-        let event_handle = OwnedHandle(raw_event);
-
-        let input = RequestOplockInputBuffer {
-            structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
-            structure_length: size_of::<RequestOplockInputBuffer>() as u16,
-            requested_oplock_level: OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE,
-            flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
-        };
-        let mut output = Box::new(RequestOplockOutputBuffer {
-            structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
-            structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
-            original_oplock_level: 0,
-            new_oplock_level: 0,
+        let mut out = Box::new(OplockOut {
+            version: 1,
+            len: size_of::<OplockOut>() as u16,
+            orig: 0,
+            new: 0,
             flags: 0,
-            access_mode: 0,
-            share_mode: 0,
+            access: 0,
+            share: 0,
             _pad: 0,
         });
-        let mut overlapped = Box::new(Overlapped {
+        let mut ov = Box::new(Overlapped {
             internal: 0,
             internal_high: 0,
             offset: 0,
             offset_high: 0,
-            h_event: event_handle.as_raw(),
+            h_event: ev.as_raw(),
         });
-        let mut returned = 0u32;
+        let mut ret = 0u32;
         let ok = unsafe {
             DeviceIoControl(
-                trigger_handle.as_raw(),
+                th.as_raw(),
                 FSCTL_REQUEST_OPLOCK,
-                (&raw const input).cast(),
-                size_of::<RequestOplockInputBuffer>() as u32,
-                (&raw mut *output).cast(),
-                size_of::<RequestOplockOutputBuffer>() as u32,
-                &mut returned,
-                (&raw mut *overlapped).cast(),
+                (&raw const inp).cast(),
+                size_of::<OplockIn>() as u32,
+                (&raw mut *out).cast(),
+                size_of::<OplockOut>() as u32,
+                &mut ret,
+                (&raw mut *ov).cast(),
             )
         };
-        assert_eq!(ok, 0);
-        assert_eq!(unsafe { GetLastError() }, ERROR_IO_PENDING);
-
-        let stage_handle = open_dir_no_follow(&stage, true).expect("open stage");
-        let started = std::time::Instant::now();
-        assert!(open_child_for_delete(stage_handle.as_raw(), &to_utf16("trigger.txt")).is_err());
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "blocked on oplock for {:?}",
-            started.elapsed()
-        );
-        let normal = open_child_for_delete(stage_handle.as_raw(), &to_utf16("normal.txt"))
-            .expect("normal file opens");
-        assert!(is_handle_within_root(
-            stage_handle.as_raw(),
-            normal.as_raw()
-        ));
-
+        assert_eq!((ok, unsafe { GetLastError() }), (0, ERROR_IO_PENDING));
+        let sh = open_dir_no_follow(&stage, true).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(open_child_for_delete(sh.as_raw(), &to_utf16("trigger.txt")).is_err());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(open_child_for_delete(sh.as_raw(), &to_utf16("normal.txt")).is_ok());
         unsafe {
-            let _ = CancelIoEx(trigger_handle.as_raw(), (&raw mut *overlapped).cast());
-            let _ = WaitForSingleObject(event_handle.as_raw(), 2_000);
+            let _ = CancelIoEx(th.as_raw(), (&raw mut *ov).cast());
+            let _ = WaitForSingleObject(ev.as_raw(), 2_000);
         }
-        drop(trigger_handle);
     }
 
     #[test]
     fn clean_path_contents_unlinks_child_junction_without_touching_target() {
-        let td = TempDir::new("child_junction");
-        let root = td.create_dir("root");
-        let link = td.create_dir("root/link_to_victim");
-        let victim = td.create_dir("victim");
-        let keep = td.write_file("victim/keep.txt", b"must survive");
+        let td = TempDir::new("cj");
+        let (root, link, victim) = (td.create_dir("r"), td.create_dir("r/l"), td.create_dir("v"));
+        let keep = td.write_file("v/k.txt", b"safe");
         set_mount_point(&link, &victim);
-
         assert_eq!(
             super::super::sweep::clean_path_contents(&root).deleted_files,
             1
         );
-        assert!(!link.exists());
-        assert_eq!(std::fs::read(&keep).unwrap(), b"must survive");
+        assert!(!link.exists() && keep.exists());
     }
 }

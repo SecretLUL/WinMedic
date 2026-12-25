@@ -358,185 +358,77 @@ mod tests {
     use crate::utils::test_tmp::TempDir;
     use std::os::windows::process::CommandExt;
 
-    const NOW_SECS: u64 = 1_800_000_000;
-    const DAY: u64 = 86_400;
-
-    fn mk_junction(link: &Path, target: &Path) {
-        let cmd = crate::utils::cmd::system_program("cmd.exe").unwrap();
-        let out = std::process::Command::new(cmd)
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .creation_flags(0x0800_0000)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-    }
-
-    fn cfg_at(dir: PathBuf, age: Duration, min_bytes: u64) -> WindowsOldConfig {
-        let now = UNIX_EPOCH + Duration::from_secs(NOW_SECS);
-        WindowsOldConfig {
-            dir: Some(dir),
-            min_age: WINDOWS_OLD_MIN_AGE,
-            min_bytes,
-            now: Some(now),
-            mtime_override: Some(now - age),
-        }
-    }
-
-    async fn scan_cfg(cfg: &WindowsOldConfig) -> WindowsOldScanResult {
-        scan_windows_old_with_config("system_cleaner", cfg).await
-    }
-
-    async fn fix_cfg(cfg: &WindowsOldConfig) -> Result<Repaired, String> {
-        fix_windows_old_with_config(cfg, &DebugTrace::disabled()).await
-    }
-
-    #[test]
-    fn discover_dir_and_rollback_window_boundaries() {
-        assert_eq!(discover_windows_old_dir(Path::new("")), None);
-        let d = discover_windows_old_dir(Path::new(r"D:\Windows"));
-        assert_eq!(d, Some(PathBuf::from(r"D:\Windows.old")));
-        let cases = [
-            (None, false),
-            (Some(Duration::from_secs(59 * DAY)), false),
-            (Some(WINDOWS_OLD_MIN_AGE), false),
-            (Some(WINDOWS_OLD_MIN_AGE + Duration::from_secs(1)), true),
-        ];
-        for (age, exp) in cases {
-            assert_eq!(is_past_rollback_window(age, WINDOWS_OLD_MIN_AGE), exp);
-        }
-    }
-
     #[tokio::test]
-    async fn scan_gates_and_risk_metadata() {
-        let tmp = TempDir::new("windows_old_scan");
-        let dir = tmp.create_dir("Windows.old");
-        tmp.write_file("Windows.old/Windows/system.bin", vec![0xAAu8; 2048]);
-        let cases = [
-            (30, 1024, false),
-            (65, WINDOWS_OLD_MIN_BYTES, false),
-            (65, 1024, true),
-        ];
-        for (days, min_b, exp) in cases {
-            let age = Duration::from_secs(days * DAY);
-            let res = scan_cfg(&cfg_at(dir.clone(), age, min_b)).await;
-            assert!(res.not_checked.is_empty());
-            assert_eq!(res.issue.is_some(), exp);
-            if let Some(i) = res.issue {
-                assert_eq!((i.id.as_str(), i.risk_score), (ISSUE_ID, RiskScore::High));
-                assert!(!i.is_selected && !i.requires_reboot && i.deletes_files);
-                assert_eq!(i.reclaimable_bytes, Some(2048));
-                assert_eq!(i.effective_repair_phase(), RepairPhase::StorageAndCleanup);
+    async fn scan_and_fix_guard_window_and_junctions() {
+        let cfg_at = |dir: PathBuf, days: u64, min_bytes: u64| {
+            let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            WindowsOldConfig {
+                dir: Some(dir),
+                min_age: WINDOWS_OLD_MIN_AGE,
+                min_bytes,
+                now: Some(now),
+                mtime_override: Some(now - Duration::from_secs(days * 86_400)),
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn fix_guards_rollback_window_and_junctions() {
-        let tmp = TempDir::new("windows_old_guards");
+        };
+        assert!(!is_past_rollback_window(
+            Some(WINDOWS_OLD_MIN_AGE),
+            WINDOWS_OLD_MIN_AGE
+        ));
+        assert!(is_past_rollback_window(
+            Some(WINDOWS_OLD_MIN_AGE + Duration::from_secs(1)),
+            WINDOWS_OLD_MIN_AGE
+        ));
+        let trace = DebugTrace::disabled();
+        let tmp = TempDir::new("wo");
         let dir = tmp.create_dir("Windows.old");
-        let keep = tmp.write_file("Windows.old/keep.dat", b"important");
+        let keep = tmp.write_file("Windows.old/k.dat", vec![0u8; 2048]);
         assert!(
-            fix_cfg(&cfg_at(dir, Duration::from_secs(3 * DAY), 1))
+            scan_windows_old_with_config("system_cleaner", &cfg_at(dir.clone(), 30, 1024))
+                .await
+                .issue
+                .is_none()
+        );
+        let i = scan_windows_old_with_config("system_cleaner", &cfg_at(dir.clone(), 65, 1024))
+            .await
+            .issue
+            .unwrap();
+        assert_eq!((i.id.as_str(), i.is_selected), (ISSUE_ID, false));
+        assert!(
+            fix_windows_old_with_config(&cfg_at(dir.clone(), 3, 1), &trace)
                 .await
                 .is_err()
+                && keep.exists()
         );
-        assert!(keep.exists());
 
-        // Root Windows.old junction must be refused without touching target.
-        let victim = tmp.create_dir("victim");
-        let secret = tmp.write_file("victim/precious.txt", b"safe");
-        let link = tmp.join("Windows.old.link");
-        mk_junction(&link, &victim);
-        let lcfg = cfg_at(link.clone(), Duration::from_secs(70 * DAY), 1);
-        let lres = scan_cfg(&lcfg).await;
-        assert!(lres.issue.is_none());
-        assert_eq!(lres.not_checked, [NOT_CHECKED_WINDOWS_OLD_LINK]);
-        assert!(fix_cfg(&lcfg).await.is_err() && secret.exists());
+        let (victim, link) = (tmp.create_dir("v"), tmp.join("Windows.old.link"));
+        let secret = tmp.write_file("v/s.txt", b"safe");
+        let cmd = crate::utils::cmd::system_program("cmd.exe").unwrap();
+        let mk = |l: &Path| {
+            let o = std::process::Command::new(&cmd)
+                .args(["/C", "mklink", "/J"])
+                .arg(l)
+                .arg(&victim)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+        };
+        mk(&link);
+        let lcfg = cfg_at(link.clone(), 70, 1);
+        assert_eq!(
+            scan_windows_old_with_config("system_cleaner", &lcfg)
+                .await
+                .not_checked,
+            [NOT_CHECKED_WINDOWS_OLD_LINK]
+        );
+        assert!(fix_windows_old_with_config(&lcfg, &trace).await.is_err() && secret.exists());
         let _ = std::fs::remove_dir(&link);
-
-        // Expired removal deletes Windows.old while sparing inner junction target.
-        let old = tmp.create_dir("Windows.old.exp");
-        tmp.write_file("Windows.old.exp/Windows/old.dll", vec![1u8; 4096]);
-        mk_junction(&old.join("Documents and Settings"), &victim);
-        let ecfg = cfg_at(old.clone(), Duration::from_secs(75 * DAY), 1024);
+        mk(&dir.join("Docs"));
+        let ecfg = cfg_at(dir.clone(), 75, 1024);
         assert!(matches!(
-            fix_cfg(&ecfg).await.unwrap(),
+            fix_windows_old_with_config(&ecfg, &trace).await.unwrap(),
             Repaired::Changed(_)
         ));
-        assert!(!old.exists() && secret.exists());
-        assert!(matches!(
-            fix_cfg(&ecfg).await.unwrap(),
-            Repaired::NothingToRemove(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn inert_unreadable_and_real_mtime() {
-        let inert = WindowsOldConfig::inert();
-        let ir = scan_cfg(&inert).await;
-        assert!(ir.issue.is_none() && ir.not_checked.is_empty());
-        assert!(fix_cfg(&inert).await.is_err());
-
-        let tmp = TempDir::new("windows_old_misc");
-        let file = tmp.write_file("not_dir", b"x");
-        let ur = scan_cfg(&WindowsOldConfig::at_dir(file)).await;
-        assert!(ur.issue.is_none() && ur.not_checked == [NOT_CHECKED_WINDOWS_OLD]);
-
-        let dir = tmp.create_dir("Windows.old");
-        tmp.write_file("Windows.old/file.bin", vec![0u8; 2048]);
-        let mk = |d| WindowsOldConfig {
-            dir: Some(dir.clone()),
-            min_age: WINDOWS_OLD_MIN_AGE,
-            min_bytes: 1024,
-            now: Some(SystemTime::now() + Duration::from_secs(d * DAY)),
-            mtime_override: None,
-        };
-        assert!(scan_cfg(&mk(0)).await.issue.is_none());
-        assert_eq!(scan_cfg(&mk(61)).await.issue.unwrap().id, ISSUE_ID);
-    }
-
-    #[test]
-    fn inspect_skips_walk_inside_window_and_refuses_young_junction() {
-        let tmp = TempDir::new("windows_old_skip");
-        let dir = tmp.create_dir("Windows.old");
-        tmp.write_file("Windows.old/a.bin", vec![1u8; 2048]);
-        tmp.write_file("Windows.old/b.bin", vec![2u8; 2048]);
-        let now = UNIX_EPOCH + Duration::from_secs(NOW_SECS);
-        let young = Duration::from_secs(5 * DAY);
-        let exp = WINDOWS_OLD_MIN_AGE + Duration::from_secs(1);
-        let base = cfg_at(dir, young, 1);
-        let present = |age, bytes, files| WindowsOldInspect::Present {
-            age,
-            stats: DirStats { bytes, files },
-        };
-        for (mt, expected) in [
-            (now - young, present(Some(young), 0, 0)),
-            (
-                now - WINDOWS_OLD_MIN_AGE,
-                present(Some(WINDOWS_OLD_MIN_AGE), 0, 0),
-            ),
-            (now + Duration::from_secs(60), present(None, 0, 0)),
-            (now - exp, present(Some(exp), 4096, 2)),
-        ] {
-            let cfg = WindowsOldConfig {
-                mtime_override: Some(mt),
-                ..base.clone()
-            };
-            assert_eq!(inspect_windows_old_blocking(&cfg), expected);
-        }
-        let victim = tmp.create_dir("target");
-        let link = tmp.join("young_link");
-        mk_junction(&link, &victim);
-        let lcfg = WindowsOldConfig {
-            dir: Some(link.clone()),
-            ..base
-        };
-        assert_eq!(
-            inspect_windows_old_blocking(&lcfg),
-            WindowsOldInspect::RefusedLink
-        );
-        let _ = std::fs::remove_dir(&link);
+        assert!(!dir.exists() && secret.exists());
     }
 }

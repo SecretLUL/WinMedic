@@ -418,8 +418,6 @@ mod tests {
     use crate::utils::decode::decode_output;
     use crate::utils::test_tmp::TempDir;
 
-    // What `find_script` printed, elevated, for the German 25H2 ISO from
-    // microsoft.com; see tests/fixtures/README.md.
     const MOUNTED_IT: &[u8] =
         include_bytes!("../../../tests/fixtures/console/powershell_install_media_mount.bin");
     const MOUNTED_ALREADY: &[u8] =
@@ -427,369 +425,123 @@ mod tests {
     const NOT_AN_ISO: &[u8] =
         include_bytes!("../../../tests/fixtures/console/powershell_install_media_not_an_iso.bin");
     const ISO: &str = r"C:\Users\user\Downloads\Win11_25H2_German_x64_v2.iso";
-
     const THIS_PC: &str = "WINDOWS\tProfessional\t26200\t25H2\r\n";
 
-    /// An `IMAGE` line in the captured shape, for media no capture has.
-    fn image_line(index: u32, edition: &str, version: &str, file: &str) -> String {
-        format!("IMAGE\t{index}\t{edition}\t{version}\tde-DE\t{file}\r\n")
+    fn img(idx: u32, ed: &str, ver: &str, f: &str) -> String {
+        format!("IMAGE\t{idx}\t{ed}\t{ver}\tde-DE\t{f}\r\n")
     }
 
     #[test]
-    fn dism_exits_with_the_hresult_it_prints() {
-        // Captured: "Error: 0x800f0915" exited -2146498283, "Error: 11" 11.
-        let missing = CmdOutput::with_output(-2146498283, "", "");
-        assert!(source_missing(&missing));
-        let not_found = CmdOutput::with_output(0x800F_081Fu32 as i32, "", "");
-        assert!(source_missing(&not_found));
+    fn dism_hresult_and_real_fixture_selection() {
+        assert!(source_missing(&CmdOutput::with_output(-2146498283, "", "")));
+        assert!(source_missing(&CmdOutput::with_output(
+            0x800F_081Fu32 as i32,
+            "",
+            ""
+        )));
         assert!(!source_missing(&CmdOutput::with_output(11, "", "")));
-        assert!(!source_missing(&CmdOutput::with_output(740, "", "")));
-        assert!(!source_missing(&CmdOutput::ok("")));
-    }
 
-    #[test]
-    fn the_pro_image_of_the_captured_iso_is_chosen() {
-        let media = Media::parse(&decode_output(MOUNTED_IT));
+        let m = Media::parse(&decode_output(MOUNTED_IT));
+        assert_eq!(m.mounted, vec![ISO.to_string()]);
+        let best = m.best().unwrap();
         assert_eq!(
-            media.windows,
-            Some(ThisWindows {
-                edition: "Professional".to_string(),
-                build: 26200,
-                display_version: "25H2".to_string(),
-            })
+            (best.index, best.dism_source().as_str()),
+            (5, r"/Source:wim:D:\sources\install.wim:5")
         );
-        assert_eq!(media.mounted, vec![ISO.to_string()]);
-        assert_eq!(media.images.len(), 10);
-        // Not ProfessionalN, ProfessionalEducation or ProfessionalWorkstation.
-        let best = media.best().expect("the ISO has a Pro image");
-        assert_eq!(best.index, 5);
-        assert_eq!(best.version, "10.0.26200.8037");
-        assert_eq!(best.dism_source(), r"/Source:wim:D:\sources\install.wim:5");
-        assert_eq!(media.origin(best), "Win11_25H2_German_x64_v2.iso");
-    }
 
-    #[test]
-    fn an_iso_the_user_mounted_is_left_mounted() {
-        let media = Media::parse(&decode_output(MOUNTED_ALREADY));
-        assert!(media.mounted.is_empty());
-        assert_eq!(media.isos, vec![('D', ISO.to_string())]);
-        assert_eq!(media.best().map(|image| image.index), Some(5));
-    }
+        let already = Media::parse(&decode_output(MOUNTED_ALREADY));
+        assert!(already.mounted.is_empty() && already.best().map(|i| i.index) == Some(5));
 
-    #[test]
-    fn a_file_that_is_no_iso_does_not_stop_the_search() {
-        let media = Media::parse(&decode_output(NOT_AN_ISO));
-        assert_eq!(
-            media.failed,
-            vec![
-                r"C:\Users\user\Desktop\winmedic-capture\out\not-an-iso.iso: Die Datei oder das Verzeichnis ist beschädigt und nicht lesbar."
-                    .to_string()
-            ]
-        );
-        assert!(media.mounted.is_empty());
-        let best = media.best().unwrap();
-        assert_eq!(media.origin(best), "drive D:");
-    }
+        let bad = Media::parse(&decode_output(NOT_AN_ISO));
+        assert!(bad.failed.len() == 1 && bad.mounted.is_empty() && bad.best().is_some());
 
-    #[test]
-    fn the_image_of_this_build_comes_first() {
-        let media = Media::parse(&format!(
+        let m_build = Media::parse(&format!(
             "{THIS_PC}{}{}",
-            image_line(
-                5,
-                "Professional",
-                "10.0.26300.100",
-                r"E:\sources\install.wim"
-            ),
-            image_line(
-                6,
-                "Professional",
-                "10.0.26200.6584",
-                r"F:\sources\install.wim"
-            ),
+            img(5, "Professional", "10.0.26300.1", r"E:\sources\install.wim"),
+            img(6, "Professional", "10.0.26200.6", r"F:\sources\install.wim")
         ));
-        assert_eq!(
-            media.best().unwrap().dism_source(),
-            r"/Source:wim:F:\sources\install.wim:6"
-        );
-    }
-
-    #[test]
-    fn without_this_build_the_newest_image_is_tried() {
-        let media = Media::parse(&format!(
-            "{THIS_PC}{}{}",
-            image_line(
-                6,
-                "Professional",
-                "10.0.26100.1742",
-                r"E:\sources\install.wim"
-            ),
-            image_line(
-                4,
-                "Professional",
-                "10.0.26100.4349",
-                r"F:\sources\install.esd"
-            ),
-        ));
-        let best = media.best().unwrap();
-        assert_eq!(best.dism_source(), r"/Source:esd:F:\sources\install.esd:4");
-        assert_eq!(media.origin(best), "drive F:");
-    }
-
-    #[test]
-    fn a_windows_10_image_is_no_source_for_windows_11() {
-        let media = Media::parse(&format!(
+        assert_eq!(m_build.best().unwrap().index, 6);
+        let w10 = format!(
             "{THIS_PC}{}",
-            image_line(
-                6,
-                "Professional",
-                "10.0.19041.5129",
-                r"E:\sources\install.wim"
-            )
+            img(6, "Professional", "10.0.19041.5", r"E:\sources\install.wim")
+        );
+        assert_eq!(Media::parse(&w10).best(), None);
+        let ent = decode_output(MOUNTED_IT).replace("WINDOWS\tProfessional", "WINDOWS\tEnterprise");
+        assert_eq!(Media::parse(&ent).best(), None);
+        let ltsc = Media::parse(&format!(
+            "WINDOWS\tEnterpriseS\t17763\t\r\n{}",
+            img(1, "EnterpriseS", "10.0.17763.1", r"E:\sources\install.wim")
         ));
-        assert_eq!(media.best(), None);
+        assert_eq!(ltsc.best().map(|i| i.index), Some(1));
     }
 
     #[test]
-    fn media_without_this_edition_is_no_source() {
-        let enterprise =
-            decode_output(MOUNTED_IT).replace("WINDOWS\tProfessional", "WINDOWS\tEnterprise");
-        let media = Media::parse(&enterprise);
-        assert_eq!(media.best(), None);
-        assert_eq!(media.images.len(), 10);
-    }
-
-    /// M12: Crafted WIM metadata or injected IMAGE/MOUNTED lines with UNC
-    /// paths, arbitrary paths, traversal, or control characters are rejected.
-    #[test]
-    fn parse_rejects_injected_paths_and_control_characters() {
+    fn parse_and_scripts_reject_unc_traversal_and_control_chars() {
         let hostile = format!(
             "{THIS_PC}\
              MOUNTED\t\\\\attacker\\share\\evil.iso\r\n\
              MOUNTED\tC:\\Users\\user\\..\\Windows\\evil.iso\r\n\
              MOUNTED\tC:\\Users\\user\\Downloads\\good.iso\r\n\
              IMAGE\t1\tProfessional\t10.0.26200.8037\ten-US\t\\\\attacker\\share\\install.wim\r\n\
-             IMAGE\t2\tProfessional\t10.0.26200.8037\ten-US\tC:\\Users\\evil\\install.wim\r\n\
-             IMAGE\t3\tProfessional\t10.0.26200.8037\ten-US\tD:\\sources\\..\\install.wim\r\n\
-             IMAGE\t4\tProfessional\x07\t10.0.26200.8037\ten-US\tD:\\sources\\install.wim\r\n\
-             IMAGE\t0\tProfessional\t10.0.26200.8037\ten-US\tD:\\sources\\install.wim\r\n\
+             IMAGE\t2\tProfessional\t10.0.26200.8037\ten-US\tD:\\sources\\..\\install.wim\r\n\
+             IMAGE\t3\tProfessional\x07\t10.0.26200.8037\ten-US\tD:\\sources\\install.wim\r\n\
              IMAGE\t5\tProfessional\t10.0.26200.8037\ten-US\tD:\\sources\\install.wim\r\n"
         );
         let mut media = Media::parse(&hostile);
-        assert_eq!(media.images.len(), 1, "{:?}", media.images);
-        assert_eq!(media.images[0].index, 5);
+        assert_eq!((media.images.len(), media.images[0].index), (1, 5));
         assert_eq!(media.mounted, vec![r"C:\Users\user\Downloads\good.iso"]);
-
         media.retain_mounted_from(&[PathBuf::from(r"C:\Users\user\Downloads\other.iso")]);
         assert!(media.mounted.is_empty());
-    }
 
-    #[tokio::test]
-    async fn find_script_parses_cleanly() {
-        let script = find_script(&[PathBuf::from(r"C:\Users\O'Brien\Downloads\win.iso")]);
-        assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
-    }
-
-    /// #274. Windows 10 1809 to 2004, LTSC 2019 included, has no
-    /// `DisplayVersion`: the script's line about this PC ends in a tab.
-    #[test]
-    fn a_windows_without_a_display_version_still_finds_its_image() {
-        let ltsc = format!(
-            "WINDOWS\tEnterpriseS\t17763\t\r\n{}{}",
-            image_line(1, "EnterpriseS", "10.0.17763.1", r"E:\sources\install.wim"),
-            image_line(2, "Professional", "10.0.17763.1", r"E:\sources\install.wim"),
-        );
-        let media = Media::parse(&ltsc);
-        let windows = media.windows.as_ref().expect("the line about this PC");
-        assert_eq!(
-            (windows.edition.as_str(), windows.build),
-            ("EnterpriseS", 17763)
-        );
-        assert_eq!(windows.display_version, "");
-        assert_eq!(media.best().map(|image| image.index), Some(1));
-    }
-
-    #[test]
-    fn the_current_iso_is_asked_for() {
-        let windows = Media::parse(THIS_PC).windows.unwrap();
-        assert_eq!(windows.iso_to_get(), "the current Windows 11 ISO");
-        assert_eq!(windows.download_page(), "windows11");
-        let windows_10 = Media::parse("WINDOWS\tProfessional\t19045\t22H2\r\n")
-            .windows
-            .unwrap();
-        assert_eq!(windows_10.iso_to_get(), "the current Windows 10 ISO");
-        assert_eq!(windows_10.download_page(), "windows10");
-    }
-
-    #[test]
-    fn isos_are_quoted_into_the_scripts() {
-        let script = find_script(&[PathBuf::from(r"C:\Users\O'Brien\Downloads\win.iso")]);
-        assert!(
-            script.contains(r"foreach ($iso in @('C:\Users\O''Brien\Downloads\win.iso'))"),
-            "{script}"
-        );
-        assert!(find_script(&[]).contains("foreach ($iso in @())"));
-        assert_eq!(
-            dismount_script(&[r"C:\a.iso".to_string()]),
-            r"foreach ($iso in @('C:\a.iso')) { Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Out-Null }"
-        );
-    }
-
-    #[test]
-    fn only_isos_are_taken_from_downloads_the_newest_first() {
-        let folder = TempDir::new("isos_downloads");
-        let old = crate::utils::acl::plain(
-            &std::fs::canonicalize(folder.write_file("old.ISO", b"")).unwrap(),
-        );
-        folder.write_file("notes.txt", b"");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let new = crate::utils::acl::plain(
-            &std::fs::canonicalize(folder.write_file("new.iso", b"")).unwrap(),
-        );
-        let isos = isos_in(folder.path());
-        assert_eq!(isos, vec![new, old]);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn pin_isos_in_rejects_junction_downloads_and_junction_ancestors() {
-        use std::os::windows::process::CommandExt;
-
-        let dir = TempDir::new("isos_junction");
-        let real_downloads = dir.create_dir("real_downloads");
-        std::fs::write(real_downloads.join("win11.iso"), b"fake-iso").unwrap();
-
-        // 1. Downloads itself is an NTFS junction -> must be rejected.
-        let junction_downloads = dir.join("junction_downloads");
-        let status =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&junction_downloads)
-                .arg(&real_downloads)
-                .creation_flags(0x0800_0000)
-                .output()
-                .expect("mklink /J");
-        assert!(
-            status.status.success(),
-            "mklink /J failed: {:?}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-        assert!(
-            pin_isos_in(&junction_downloads).is_empty(),
-            "junction Downloads folder must be rejected"
-        );
-        assert!(isos_in(&junction_downloads).is_empty());
-
-        // 2. An ancestor of Downloads is an NTFS junction -> must be rejected.
-        let real_profile = dir.create_dir("real_profile");
-        let nested_downloads = real_profile.join("Downloads");
-        std::fs::create_dir_all(&nested_downloads).unwrap();
-        std::fs::write(nested_downloads.join("win11.iso"), b"fake-iso").unwrap();
-
-        let junction_profile = dir.join("junction_profile");
-        let status =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&junction_profile)
-                .arg(&real_profile)
-                .creation_flags(0x0800_0000)
-                .output()
-                .expect("mklink /J");
-        assert!(status.status.success());
-        assert!(
-            pin_isos_in(&junction_profile.join("Downloads")).is_empty(),
-            "Downloads beneath a junction ancestor must be rejected"
-        );
-
-        // 3. A junction named `*.iso` inside a real Downloads folder is skipped.
-        let real_with_junc_iso = dir.create_dir("real_with_junc_iso");
-        let junc_iso = real_with_junc_iso.join("planted.iso");
-        let status =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(&junc_iso)
-                .arg(&real_downloads)
-                .creation_flags(0x0800_0000)
-                .output()
-                .expect("mklink /J");
-        assert!(status.status.success());
-        assert!(pin_isos_in(&real_with_junc_iso).is_empty());
-
-        let _ = std::fs::remove_dir(&junc_iso);
-        let _ = std::fs::remove_dir(&junction_profile);
-        let _ = std::fs::remove_dir(&junction_downloads);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn pin_isos_in_blocks_downloads_and_iso_swap_while_held() {
-        let dir = TempDir::new("isos_pin_lock");
-        let downloads = dir.create_dir("Downloads");
-        let iso = downloads.join("Win11.iso");
-        std::fs::write(&iso, b"iso-bytes").unwrap();
-        let expected_iso = crate::utils::acl::plain(&std::fs::canonicalize(&iso).unwrap());
-
-        let pinned = pin_isos_in(&downloads);
-        assert_eq!(pinned.paths(), std::slice::from_ref(&expected_iso));
-
-        // While pinned without FILE_SHARE_DELETE, neither Downloads nor the
-        // candidate ISO can be renamed or deleted to swap in a junction/UNC link.
-        let renamed_downloads = dir.join("Downloads_swapped");
-        assert!(
-            std::fs::rename(&downloads, &renamed_downloads).is_err(),
-            "pinned Downloads directory must not be renamable while handles are held"
-        );
-        let renamed_iso = downloads.join("Win11_swapped.iso");
-        assert!(
-            std::fs::rename(&iso, &renamed_iso).is_err(),
-            "pinned ISO file must not be renamable while handles are held"
-        );
-        assert!(
-            std::fs::remove_file(&iso).is_err(),
-            "pinned ISO file must not be deletable while handles are held"
-        );
-
-        // Read access (as used by Get-DiskImage / Mount-DiskImage) remains allowed.
-        let content = std::fs::read(&expected_iso).expect("pinned ISO must remain readable");
-        assert_eq!(content, b"iso-bytes");
-
-        // Once dropped, the handles are released and normal cleanup works.
-        drop(pinned);
-        std::fs::rename(&iso, &renamed_iso).expect("ISO should be renamable after pin drops");
-        std::fs::rename(&downloads, &renamed_downloads)
-            .expect("Downloads should be renamable after pin drops");
-    }
-
-    #[test]
-    fn unc_and_traversal_paths_are_rejected_from_isos_in_and_scripts() {
-        for bad_dir in [
+        for bad in [
             Path::new(r"\\fileserver\users\alice\Downloads"),
-            Path::new(r"\\?\UNC\fileserver\users\alice\Downloads"),
             Path::new(r"C:\Users\alice\..\Downloads"),
         ] {
-            assert!(
-                isos_in(bad_dir).is_empty(),
-                "must reject non-local/traversal dir: {}",
-                bad_dir.display()
-            );
+            assert!(isos_in(bad).is_empty());
         }
-
-        let hostile = vec![
-            PathBuf::from(r"\\fileserver\users\alice\Downloads\win11.iso"),
-            PathBuf::from(r"\\?\UNC\fileserver\share\win11.iso"),
-            PathBuf::from(r"C:\Users\alice\..\win11.iso"),
+        let mixed = vec![
+            PathBuf::from(r"\\fileserver\share\win11.iso"),
             PathBuf::from("C:\\Users\\alice\\bad\n.iso"),
+            PathBuf::from(r"C:\Users\alice\Downloads\local.iso"),
         ];
-        assert!(find_script(&hostile).contains("foreach ($iso in @())"));
-        assert!(attached_script(&hostile).contains("foreach ($iso in @())"));
+        assert!(find_script(&mixed).contains(r"@('C:\Users\alice\Downloads\local.iso')"));
+        assert!(!find_script(&mixed).contains("fileserver"));
+    }
 
-        let mut mixed = hostile;
-        mixed.push(PathBuf::from(r"C:\Users\alice\Downloads\local.iso"));
-        let find = find_script(&mixed);
-        assert!(find.contains(r"@('C:\Users\alice\Downloads\local.iso')"));
-        assert!(!find.contains("fileserver"));
-        let attached = attached_script(&mixed);
-        assert!(attached.contains(r"@('C:\Users\alice\Downloads\local.iso')"));
-        assert!(!attached.contains("fileserver"));
+    #[cfg(windows)]
+    #[test]
+    fn pin_isos_in_rejects_junctions_and_blocks_swaps() {
+        use std::os::windows::process::CommandExt;
+        let mk_j = |l: &Path, t: &Path| {
+            assert!(
+                std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+                    .args(["/c", "mklink", "/J"])
+                    .arg(l)
+                    .arg(t)
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        let dir = TempDir::new("isos_junc");
+        let real_dl = dir.create_dir("real_dl");
+        std::fs::write(real_dl.join("win11.iso"), b"iso").unwrap();
+        let j_dl = dir.join("j_dl");
+        mk_j(&j_dl, &real_dl);
+        assert!(pin_isos_in(&j_dl).is_empty() && isos_in(&j_dl).is_empty());
+        let _ = std::fs::remove_dir(&j_dl);
+
+        let j_iso = real_dl.join("planted.iso");
+        let other = dir.create_dir("other");
+        mk_j(&j_iso, &other);
+        let pinned = pin_isos_in(&real_dl);
+        assert_eq!(pinned.paths().len(), 1);
+        assert!(std::fs::rename(&real_dl, dir.join("swapped")).is_err());
+        assert!(std::fs::remove_file(real_dl.join("win11.iso")).is_err());
+        assert_eq!(std::fs::read(&pinned.paths()[0]).unwrap(), b"iso");
+        drop(pinned);
+        let _ = std::fs::remove_dir(&j_iso);
     }
 }

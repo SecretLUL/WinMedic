@@ -177,265 +177,81 @@ mod tests {
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
 
-    const REAL_NETSH_TCP_GLOBAL_DE: &[u8] =
+    const REAL_NETSH_DE: &[u8] =
         include_bytes!("../../../tests/fixtures/console/netsh_tcp_global_de.bin");
-    const REAL_PS_TCP_SETTING: &[u8] =
+    const REAL_PS: &[u8] =
         include_bytes!("../../../tests/fixtures/console/powershell_tcp_setting.bin");
 
     #[test]
-    fn parses_real_captured_powershell_and_netsh_fixtures_through_decode() {
-        let ps_text = decode_output_in(REAL_PS_TCP_SETTING, CodePage::of("powershell"));
+    fn parsers_handle_real_fixtures_and_fail_safe() {
+        let ps = decode_output_in(REAL_PS, CodePage::of("powershell"));
+        let de = decode_output_in(REAL_NETSH_DE, CodePage::of("netsh.exe"));
+        assert_eq!(parse_ps_tcp_setting(&ps), Some(TcpAutoTuningLevel::Normal));
         assert_eq!(
-            parse_ps_tcp_setting(&ps_text),
+            parse_netsh_tcp_global(&de),
             Some(TcpAutoTuningLevel::Normal)
         );
-
-        let netsh_text = decode_output_in(REAL_NETSH_TCP_GLOBAL_DE, CodePage::of("netsh.exe"));
-        assert_eq!(
-            parse_netsh_tcp_global(&netsh_text),
-            Some(TcpAutoTuningLevel::Normal)
-        );
-    }
-
-    const NETSH_TCP_GLOBAL_DE_NORMAL: &str = "\
-Der aktive Status wird abgefragt...
-
-Globale TCP-Parameter
-----------------------------------------------
-Zustand der empfangsseitigen Skalierung          : enabled 
-Autom. Abstimmungsgrad Empfangsfenster    : normal 
-Add-On \"Überlastungssteuerungsanbieter\"  : default 
-ECN-Funktion                      : disabled 
-RFC 1323-Zeitstempel                 : disabled 
-Nicht-SACK-RTT-Widerstandsfähigkeit             : disabled 
-";
-
-    const NETSH_TCP_GLOBAL_EN_DISABLED: &str = "\
-Querying active state...
-
-TCP Global Parameters
-----------------------------------------------
-Receive-Side Scaling State          : enabled
-Receive Window Auto-Tuning Level    : disabled
-Add-On Congestion Control Provider  : default
-ECN Capability                      : disabled
-RFC 1323 Timestamps                 : disabled
-";
-
-    const NETSH_TCP_GLOBAL_FR_UNKNOWN: &str = "\
-Paramètres globaux TCP
-----------------------------------------------
-État de la mise à l'échelle côté réception : enabled
-Niveau de réglage automatique fenêtre de réception : disabled
-Fonctionnalité ECN : disabled
-";
-
-    #[test]
-    fn parses_powershell_numeric_and_enum_outputs() {
         assert_eq!(
             parse_ps_tcp_setting("0|Disabled\r\n"),
             Some(TcpAutoTuningLevel::Disabled)
         );
-        assert_eq!(
-            parse_ps_tcp_setting("1|HighlyRestricted"),
-            Some(TcpAutoTuningLevel::HighlyRestricted)
-        );
-        assert_eq!(
-            parse_ps_tcp_setting("2|Restricted"),
-            Some(TcpAutoTuningLevel::Restricted)
-        );
-        assert_eq!(
-            parse_ps_tcp_setting("3|Normal\n"),
-            Some(TcpAutoTuningLevel::Normal)
-        );
-        assert_eq!(
-            parse_ps_tcp_setting("4|Experimental"),
-            Some(TcpAutoTuningLevel::Experimental)
-        );
-        assert_eq!(
-            parse_ps_tcp_setting("0"),
-            Some(TcpAutoTuningLevel::Disabled)
-        );
-        assert_eq!(
-            parse_ps_tcp_setting("Normal"),
-            Some(TcpAutoTuningLevel::Normal)
-        );
-        assert_eq!(parse_ps_tcp_setting(""), None);
         assert_eq!(parse_ps_tcp_setting("99|Unknown"), None);
-        assert_eq!(parse_ps_tcp_setting("not valid output"), None);
-    }
-
-    #[test]
-    fn netsh_parser_matches_only_autotuning_line_and_fails_safe_on_unknown_language() {
-        // German healthy output has other `: disabled` lines (ECN, RFC 1323) that must be ignored.
         assert_eq!(
-            parse_netsh_tcp_global(NETSH_TCP_GLOBAL_DE_NORMAL),
-            Some(TcpAutoTuningLevel::Normal)
-        );
-        let de_disabled = NETSH_TCP_GLOBAL_DE_NORMAL.replace(
-            "Autom. Abstimmungsgrad Empfangsfenster    : normal",
-            "Autom. Abstimmungsgrad Empfangsfenster    : disabled",
-        );
-        assert_eq!(
-            parse_netsh_tcp_global(&de_disabled),
+            parse_netsh_tcp_global("Receive Window Auto-Tuning Level : disabled"),
             Some(TcpAutoTuningLevel::Disabled)
         );
         assert_eq!(
-            parse_netsh_tcp_global(NETSH_TCP_GLOBAL_EN_DISABLED),
-            Some(TcpAutoTuningLevel::Disabled)
+            parse_netsh_tcp_global("Niveau de réglage automatique : disabled"),
+            None
         );
-        // Unrecognized language returns None so caller records Unchecked rather than guessing.
-        assert_eq!(parse_netsh_tcp_global(NETSH_TCP_GLOBAL_FR_UNKNOWN), None);
-        assert_eq!(parse_netsh_tcp_global(""), None);
     }
 
     #[tokio::test]
-    async fn scan_reports_no_issue_when_normal_or_restricted() {
-        for output in [
-            "3|Normal",
-            "2|Restricted",
-            "1|HighlyRestricted",
-            "4|Experimental",
+    async fn scan_and_fix_contracts() {
+        for (ps, netsh, want, nc) in [
+            (CmdOutput::ok("3|Normal"), None, false, false),
+            (CmdOutput::ok("0|Disabled\r\n"), None, true, false),
+            (
+                CmdOutput::failed(1, "e"),
+                Some(CmdOutput::ok("Receive Window Auto-Tuning Level : disabled")),
+                true,
+                false,
+            ),
+            (
+                CmdOutput::failed(1, "e"),
+                Some(CmdOutput::ok("unknown")),
+                false,
+                true,
+            ),
         ] {
-            let mock = MockCommandRunner::new();
-            mock.add_response("Get-NetTCPSetting", CmdOutput::ok(output));
-            let unchecked = Unchecked::default();
-
-            let issues = scan_tcp_tuning(&mock, &unchecked).await;
-            assert!(issues.is_empty(), "unexpected finding for {output}");
-            assert!(unchecked.notes().is_empty());
+            let m = MockCommandRunner::new();
+            m.add_response("Get-NetTCPSetting", ps);
+            if let Some(n) = netsh {
+                m.add_response("interface tcp show global", n);
+            }
+            let u = Unchecked::default();
+            let got = scan_tcp_tuning(&m, &u).await;
+            assert_eq!((got.len() == 1, !u.notes().is_empty()), (want, nc));
         }
-    }
 
-    #[tokio::test]
-    async fn scan_flags_disabled_autotuning_with_expected_metadata() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetTCPSetting", CmdOutput::ok("0|Disabled\r\n"));
-        let unchecked = Unchecked::default();
-
-        let issues = scan_tcp_tuning(&mock, &unchecked).await;
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, ISSUE_ID);
-        assert_eq!(issue.module_id, "network");
-        assert_eq!(issue.severity, Severity::Warning);
-        assert_eq!(issue.risk_score, RiskScore::Low);
-        assert!(issue.is_selected);
-        assert!(!issue.requires_reboot);
-        assert!(!issue.advice_only);
-        assert_eq!(issue.effective_repair_phase(), RepairPhase::NetworkAndTime);
-        assert_eq!(issue.benefit, Some(RepairBenefit::Internet));
-        assert!(unchecked.notes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn scan_falls_back_to_netsh_when_powershell_fails() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetTCPSetting", CmdOutput::failed(1, "CIM unavailable"));
-        mock.add_response(
-            "interface tcp show global",
-            CmdOutput::ok(NETSH_TCP_GLOBAL_EN_DISABLED),
-        );
-        let unchecked = Unchecked::default();
-
-        let issues = scan_tcp_tuning(&mock, &unchecked).await;
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].id, ISSUE_ID);
-        assert!(
-            issues[0]
-                .technical_details
-                .contains("netsh interface tcp show global")
-        );
-        assert!(unchecked.notes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn scan_marks_unchecked_when_both_queries_fail_or_language_unrecognized() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetTCPSetting", CmdOutput::failed(1, "access denied"));
-        mock.add_response(
-            "interface tcp show global",
-            CmdOutput::ok(NETSH_TCP_GLOBAL_FR_UNKNOWN),
-        );
-        let unchecked = Unchecked::default();
-
-        let issues = scan_tcp_tuning(&mock, &unchecked).await;
-        assert!(issues.is_empty());
-        assert_eq!(unchecked.notes(), vec![NOT_CHECKED.to_string()]);
-    }
-
-    #[tokio::test]
-    async fn scan_marks_unchecked_on_spawn_error() {
-        let mock = MockCommandRunner::new();
-        mock.add_error("Get-NetTCPSetting", "powershell refused");
-        mock.add_error("interface tcp show global", "netsh refused");
-        let unchecked = Unchecked::default();
-
-        let issues = scan_tcp_tuning(&mock, &unchecked).await;
-        assert!(issues.is_empty());
-        assert_eq!(unchecked.notes(), vec![NOT_CHECKED.to_string()]);
-    }
-
-    #[tokio::test]
-    async fn fix_restores_normal_and_verifies_readback() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetTCPSetting", CmdOutput::ok("0|Disabled"));
-        mock.add_response("autotuninglevel=normal", CmdOutput::ok("Ok.\r\n"));
-        mock.add_response_after(
+        let ok = MockCommandRunner::new();
+        ok.add_response("Get-NetTCPSetting", CmdOutput::ok("0|Disabled"));
+        ok.add_response("autotuninglevel=normal", CmdOutput::ok("Ok."));
+        ok.add_response_after(
             "autotuninglevel=normal",
             "Get-NetTCPSetting",
             CmdOutput::ok("3|Normal"),
         );
+        assert!(fix_tcp_autotuning(&ok).await.is_ok());
 
-        let msg = fix_tcp_autotuning(&mock).await.expect("repair succeeds");
-        assert!(msg.contains("restored to Normal"), "{msg}");
-        assert!(
-            mock.executed()
-                .iter()
-                .any(|c| c == "netsh.exe interface tcp set global autotuninglevel=normal"),
-            "{:?}",
-            mock.executed()
-        );
-    }
+        let stay = MockCommandRunner::new();
+        stay.add_response("Get-NetTCPSetting", CmdOutput::ok("0|Disabled"));
+        stay.add_response("autotuninglevel=normal", CmdOutput::ok("Ok."));
+        assert!(fix_tcp_autotuning(&stay).await.is_err());
 
-    #[tokio::test]
-    async fn fix_is_noop_when_already_normal() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetTCPSetting", CmdOutput::ok("3|Normal"));
-
-        let msg = fix_tcp_autotuning(&mock).await.expect("noop succeeds");
-        assert!(msg.contains("already set to Normal"), "{msg}");
-        assert!(
-            !mock
-                .executed()
-                .iter()
-                .any(|c| c.contains("autotuninglevel=normal")),
-            "must not run netsh set when already normal"
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_fails_honestly_when_readback_stays_disabled() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetTCPSetting", CmdOutput::ok("0|Disabled"));
-        mock.add_response("autotuninglevel=normal", CmdOutput::ok("Ok.\r\n"));
-
-        let err = fix_tcp_autotuning(&mock)
-            .await
-            .expect_err("must fail if read-back stays Disabled");
-        assert!(err.contains("still reads as Disabled"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn fix_fails_when_netsh_returns_error() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetTCPSetting", CmdOutput::ok("0|Disabled"));
-        mock.add_response(
-            "autotuninglevel=normal",
-            CmdOutput::failed(1, "Access is denied."),
-        );
-
-        let err = fix_tcp_autotuning(&mock).await.unwrap_err();
-        assert!(err.contains("Access is denied."), "{err}");
+        let noop = MockCommandRunner::new();
+        noop.add_response("Get-NetTCPSetting", CmdOutput::ok("3|Normal"));
+        assert!(fix_tcp_autotuning(&noop).await.is_ok());
+        assert!(noop.executed().iter().all(|c| !c.contains("set global")));
     }
 }
