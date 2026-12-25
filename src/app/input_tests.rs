@@ -76,7 +76,6 @@ fn modals_and_overlays_absorb_shortcuts_and_only_accept_own_keys() {
         current_version: "0.1.0".into(),
         latest_version: "0.2.0".into(),
         release_url: "https://example.com".into(),
-        download: None,
     });
     handle_key(&mut a, Key::Char('y'));
     assert!(a.pending_confirm().is_none());

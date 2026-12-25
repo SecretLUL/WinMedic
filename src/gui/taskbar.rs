@@ -78,15 +78,6 @@ impl Progress {
             return Self::Indeterminate;
         }
 
-        if app.is_updating {
-            // The steps around the download take a second or two and have
-            // nothing to measure: an indeterminate bar keeps moving.
-            return match app.update_download_fraction() {
-                Some(fraction) => Self::from_fraction(fraction),
-                None => Self::Indeterminate,
-            };
-        }
-
         Self::None
     }
 }
@@ -330,14 +321,6 @@ mod tests {
         app.safety.is_restoring = true;
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
         app.safety.is_restoring = false;
-
-        app.is_updating = true;
-        assert_eq!(Progress::of(&app), Progress::Indeterminate);
-        app.update.download = Some((4_000_000, 16_000_000));
-        assert_eq!(Progress::of(&app), Progress::Normal(25));
-        app.update.download = Some((4_000_000, 0));
-        assert_eq!(Progress::of(&app), Progress::Indeterminate);
-        // Active scan takes priority over background update download.
         app.scan.is_scanning = true;
         app.scan.overall_progress = 40;
         assert_eq!(Progress::of(&app), Progress::Normal(40));

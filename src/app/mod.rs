@@ -17,7 +17,6 @@
 //! | [`usage`] | First-start/usage consent modal and anonymous usage report assembly |
 //! | [`settings`] | Settings pages, keyboard navigation, and config persistence |
 
-use crate::utils::self_update::{InstalledUpdate, UpdateFailure};
 use crate::utils::updater::UpdateCheckOutcome;
 use std::collections::VecDeque;
 
@@ -75,23 +74,6 @@ pub enum BackgroundEvent {
     UpdateChecked {
         manual: bool,
         outcome: UpdateCheckOutcome,
-    },
-    /// One step of an in-place update, for the status line.
-    UpdateInstallStep(String),
-    /// How much of an in-place update's binary has arrived, of how much;
-    /// `total` is 0 when the release does not say.
-    UpdateDownloaded {
-        received: u64,
-        total: u64,
-    },
-    /// An in-place update finished, one way or the other.
-    ///
-    /// `release_url` travels along so that a failure can still put the user in
-    /// front of the manual download without another lookup.
-    UpdateInstallFinished {
-        version: String,
-        release_url: String,
-        result: Result<InstalledUpdate, UpdateFailure>,
     },
     /// The crash logs, and what Windows logged of WinMedic's crashes, read
     /// as the window starts (#236).

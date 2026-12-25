@@ -23,7 +23,6 @@ use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
 use crate::utils::crash_log;
 use crate::utils::crash_report;
 use crate::utils::event_xml::{EventRecord, read_events};
-use crate::utils::self_update::{self, SelfUpdateService};
 use crate::utils::updater::{self, UpdateCheckOutcome};
 use crate::utils::usage_data;
 use std::future::Future;
@@ -61,9 +60,6 @@ pub trait DesktopHost: Send + Sync {
     /// Restore-point service wired into the diagnostic engine.
     fn restore_point_service(&self) -> RestorePointService;
 
-    /// In-place self-update service.
-    fn self_update_service(&self) -> SelfUpdateService;
-
     // --- Persistence ---
 
     /// Whether this host is currently allowed to persist config, scan state,
@@ -92,9 +88,6 @@ pub trait DesktopHost: Send + Sync {
 
     /// Open WinMedic's crash issue form in the default browser.
     fn open_issue_form(&self, url: &str) -> Result<(), String>;
-
-    /// Start an installed update executable.
-    fn start_installed_update(&self, exe: &Path) -> Result<(), String>;
 
     /// List Windows System Restore points asynchronously.
     fn list_restore_points(&self) -> RestorePointsFuture;
@@ -188,10 +181,6 @@ impl DesktopHost for InertDesktopHost {
         RestorePointService::inert()
     }
 
-    fn self_update_service(&self) -> SelfUpdateService {
-        SelfUpdateService::inert()
-    }
-
     fn persistence_enabled(&self) -> bool {
         false
     }
@@ -215,10 +204,6 @@ impl DesktopHost for InertDesktopHost {
     }
 
     fn open_issue_form(&self, _url: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn start_installed_update(&self, _exe: &Path) -> Result<(), String> {
         Ok(())
     }
 
@@ -314,10 +299,6 @@ impl DesktopHost for RealDesktopHost {
         RestorePointService::real()
     }
 
-    fn self_update_service(&self) -> SelfUpdateService {
-        SelfUpdateService::real()
-    }
-
     fn persistence_enabled(&self) -> bool {
         self.persist.load(Ordering::Acquire)
     }
@@ -359,10 +340,6 @@ impl DesktopHost for RealDesktopHost {
 
     fn open_issue_form(&self, url: &str) -> Result<(), String> {
         crash_report::launch_issue_form(url)
-    }
-
-    fn start_installed_update(&self, exe: &Path) -> Result<(), String> {
-        self_update::start_installed(exe)
     }
 
     fn list_restore_points(&self) -> RestorePointsFuture {
@@ -616,7 +593,6 @@ pub(crate) mod test_support {
         saved_window_geometries: Vec<String>,
         opened_release_urls: Vec<String>,
         opened_issue_urls: Vec<String>,
-        started_updates: Vec<PathBuf>,
         opened_folders: Vec<PathBuf>,
         copied_texts: Vec<String>,
         restart_calls: usize,
@@ -631,7 +607,6 @@ pub(crate) mod test_support {
         reports_dir: PathBuf,
         open_release_result: Result<(), String>,
         open_issue_result: Result<(), String>,
-        start_update_result: Result<(), String>,
         open_folder_result: Result<(), String>,
         clipboard_result: Result<(), String>,
         restart_result: Result<(), String>,
@@ -652,7 +627,6 @@ pub(crate) mod test_support {
                 saved_window_geometries: Vec::new(),
                 opened_release_urls: Vec::new(),
                 opened_issue_urls: Vec::new(),
-                started_updates: Vec::new(),
                 opened_folders: Vec::new(),
                 copied_texts: Vec::new(),
                 restart_calls: 0,
@@ -666,7 +640,6 @@ pub(crate) mod test_support {
                 reports_dir: std::env::temp_dir(),
                 open_release_result: Ok(()),
                 open_issue_result: Ok(()),
-                start_update_result: Ok(()),
                 open_folder_result: Ok(()),
                 clipboard_result: Ok(()),
                 restart_result: Ok(()),
@@ -716,10 +689,6 @@ pub(crate) mod test_support {
             self.state.lock().unwrap().open_issue_result = result;
         }
 
-        pub fn set_start_update_result(&self, result: Result<(), String>) {
-            self.state.lock().unwrap().start_update_result = result;
-        }
-
         pub fn set_clipboard_result(&self, result: Result<(), String>) {
             self.state.lock().unwrap().clipboard_result = result;
         }
@@ -762,8 +731,8 @@ pub(crate) mod test_support {
             self.state.lock().unwrap().saved_scan_states
         }
 
-        pub fn started_updates(&self) -> Vec<PathBuf> {
-            self.state.lock().unwrap().started_updates.clone()
+        pub fn opened_release_urls(&self) -> Vec<String> {
+            self.state.lock().unwrap().opened_release_urls.clone()
         }
 
         pub fn opened_folders(&self) -> Vec<PathBuf> {
@@ -819,10 +788,6 @@ pub(crate) mod test_support {
             RestorePointService::inert()
         }
 
-        fn self_update_service(&self) -> SelfUpdateService {
-            SelfUpdateService::inert()
-        }
-
         fn persistence_enabled(&self) -> bool {
             self.persist.load(Ordering::Acquire)
         }
@@ -870,12 +835,6 @@ pub(crate) mod test_support {
             let mut st = self.state.lock().unwrap();
             st.opened_issue_urls.push(url.to_string());
             st.open_issue_result.clone()
-        }
-
-        fn start_installed_update(&self, exe: &Path) -> Result<(), String> {
-            let mut st = self.state.lock().unwrap();
-            st.started_updates.push(exe.to_path_buf());
-            st.start_update_result.clone()
         }
 
         fn list_restore_points(&self) -> RestorePointsFuture {

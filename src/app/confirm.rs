@@ -8,16 +8,7 @@ use super::{BackgroundEvent, DropGuard};
 use crate::config::AppConfig;
 use crate::safety::reg_backup::BackupKind;
 use crate::utils::self_remove;
-use crate::utils::self_update::{InstallPlan, InstallProgress, UpdateFailure};
-use crate::utils::updater::UpdateDownload;
 use std::sync::Arc;
-
-/// Budget for each transfer an in-place update makes.
-///
-/// Generous compared to the five seconds the *check* gets: this one is moving a
-/// several-megabyte binary over whatever connection the user has, and a timeout
-/// here throws the download away.
-const UPDATE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// An action that needs an explicit yes before it touches the system.
 #[derive(Debug, Clone)]
@@ -32,12 +23,6 @@ pub enum ConfirmRequest {
         current_version: String,
         latest_version: String,
         release_url: String,
-        /// The checksum-backed download for this release, when it has one.
-        ///
-        /// Its presence is what decides whether the dialog offers to install
-        /// the update or only to open the release page: a release WinMedic
-        /// cannot verify is never installed in place.
-        download: Option<UpdateDownload>,
     },
     RestartRequired {
         issues: Vec<String>,
@@ -70,12 +55,7 @@ impl ConfirmRequest {
     pub fn confirm_label(&self) -> &'static str {
         match self {
             ConfirmRequest::Rollback { .. } => "Restore",
-            ConfirmRequest::UpdateAvailable {
-                download: Some(_), ..
-            } => "Download and restart",
-            ConfirmRequest::UpdateAvailable { download: None, .. } => {
-                "Open the release page in a browser"
-            }
+            ConfirmRequest::UpdateAvailable { .. } => "Open download page in browser",
             ConfirmRequest::RestartRequired { .. } => "Restart now",
             ConfirmRequest::Remove => "Remove",
             ConfirmRequest::RepairWithoutRestorePoint { .. } => "Repair without one",
@@ -132,43 +112,18 @@ impl ConfirmRequest {
                 current_version,
                 latest_version,
                 release_url,
-                download,
             } => {
                 let version = |tag: &str| format!("v{}", tag.trim_start_matches(['v', 'V']));
-                let mut body = vec![
+                vec![
                     format!("New version: {}", version(latest_version)),
                     format!("You have: {}", version(current_version)),
                     String::new(),
-                ];
-
-                match download {
-                    // Everything the install will do, before it does any of it.
-                    // Replacing the executable a user runs as Administrator is
-                    // not something to describe as "updating" and leave at that.
-                    Some(download) => body.extend([
-                        format!(
-                            "WinMedic downloads {} from its GitHub release, checks it against \
-                             the SHA256 checksum published with it, and only then replaces \
-                             this program and starts again.",
-                            download.binary_name
-                        ),
-                        String::new(),
-                        "If the checksum does not match, nothing is replaced and the release \
-                         page opens in your browser instead."
-                            .to_string(),
-                    ]),
-                    // No checksum, no in-place install: there would be nothing
-                    // to hold the downloaded bytes to.
-                    None => body.extend([
-                        "This release publishes no checksum. WinMedic cannot verify the \
-                         download, so it does not install it for you."
-                            .to_string(),
-                        String::new(),
-                        format!("Release page: {release_url}"),
-                    ]),
-                }
-
-                body
+                    "WinMedic opens the GitHub release page in your browser so you can \
+                     download the new version."
+                        .to_string(),
+                    String::new(),
+                    format!("Release page: {release_url}"),
+                ]
             }
             // Not "repairs": Windows' own pending restart can be all there is.
             ConfirmRequest::RestartRequired { issues } => {
@@ -332,7 +287,7 @@ impl App {
     /// Not while it works: the removal closes the window, and a repair cut
     /// short there is left half done, a download half written.
     pub fn request_remove(&mut self) {
-        if self.is_busy() || self.is_updating {
+        if self.is_busy() {
             self.status_message =
                 Some("WinMedic is still working. Remove it once that has finished.".to_string());
             return;
@@ -340,31 +295,16 @@ impl App {
         self.open_confirm(ConfirmRequest::Remove);
     }
 
-    /// Close the window and have `main` remove WinMedic once it has closed
-    /// ([`self_remove`]).
-    ///
-    /// The window cannot do it itself: on its way out the desktop front end
-    /// persists `window_geometry.json` into `%ProgramData%\WinMedic`, the very
-    /// folder that has to go.
     fn remove_from_this_pc(&mut self) {
-        // Nothing of this window is written back into folders that are
-        // about to be deleted, and no update is started on the way out.
         self.disable_persistence();
-        self.update.restart_into = None;
-
         self.host.request_removal();
         self.status_message = Some("Removing WinMedic from this PC...".to_string());
         self.should_quit = true;
     }
 
     /// Open the parked update notice as a confirmation dialog.
-    ///
-    /// This is the only path that raises the update modal, so it can never
-    /// intercept a keystroke the user meant for something else.
     pub fn show_update_notice(&mut self) {
-        // Reopening the dialog mid-install would offer to start a second
-        // download onto the same staging file.
-        if self.pending_confirm().is_some() || self.is_updating {
+        if self.pending_confirm().is_some() {
             return;
         }
         let Some(info) = self.available_update.clone() else {
@@ -374,129 +314,7 @@ impl App {
             current_version: info.current_version,
             latest_version: info.latest_version,
             release_url: info.release_url,
-            download: info.download,
         });
-    }
-
-    /// Open the release page because the in-place update did not happen, and
-    /// say why.
-    ///
-    /// Every failure path lands here: a download that never arrived, a checksum
-    /// that did not match, a binary that could not be replaced. The user is left
-    /// with a working WinMedic and the manual route, plus the reason the
-    /// automatic one was abandoned.
-    pub(super) fn fall_back_to_browser(&mut self, release_url: &str, reason: &str) {
-        self.status_message = Some(match self.host.open_release_page(release_url) {
-            Ok(()) => format!(
-                "Update not installed ({}). The release page is open in your browser.",
-                reason
-            ),
-            Err(e) => format!(
-                "Update not installed ({}), and the browser could not be opened either: {}",
-                reason, e
-            ),
-        });
-        // The user has acted on it; stop offering it under [U].
-        self.available_update = None;
-    }
-
-    /// Download, verify and install the release the user just accepted.
-    ///
-    /// Returns immediately: the work runs on the Tokio runtime and reports back
-    /// through [`BackgroundEvent::UpdateInstallStep`] and
-    /// [`BackgroundEvent::UpdateInstallFinished`], so the window keeps drawing
-    /// while a multi-megabyte download is in flight.
-    fn start_update_install(
-        &mut self,
-        version: String,
-        release_url: String,
-        download: UpdateDownload,
-    ) {
-        let plan = match InstallPlan::for_current_exe(download, &version, UPDATE_TRANSFER_TIMEOUT) {
-            Ok(plan) => plan,
-            Err(err) => return self.fall_back_to_browser(&release_url, &err.reason()),
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return self.fall_back_to_browser(&release_url, "there is no runtime to download on");
-        };
-
-        self.is_updating = true;
-        self.update.step = None;
-        self.update.download = None;
-        self.status_message = Some(format!(
-            "Downloading WinMedic v{}...",
-            version.trim_start_matches(['v', 'V'])
-        ));
-
-        // Progress travels on its own channel so the updater never has to
-        // know what a `BackgroundEvent` is; this task is the adapter between
-        // the two.
-        let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<InstallProgress>();
-        let step_bg = self.bg_tx.clone();
-        handle.spawn(async move {
-            while let Some(progress) = step_rx.recv().await {
-                let event = match progress {
-                    InstallProgress::Step(step) => BackgroundEvent::UpdateInstallStep(step),
-                    InstallProgress::Downloaded { received, total } => {
-                        BackgroundEvent::UpdateDownloaded { received, total }
-                    }
-                };
-                if step_bg.send(event).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let service = self.host.self_update_service();
-        let tx = self.bg_tx.clone();
-        handle.spawn(async move {
-            let guard_tx = tx.clone();
-            let guard_version = version.clone();
-            let guard_url = release_url.clone();
-            let guard = DropGuard::new(move || {
-                let _ = guard_tx.send(BackgroundEvent::UpdateInstallFinished {
-                    version: guard_version,
-                    release_url: guard_url,
-                    result: Err(UpdateFailure::Install(
-                        "update task stopped unexpectedly".to_string(),
-                    )),
-                });
-            });
-            let result = service.install(plan, Some(step_tx)).await;
-            let _ = tx.send(BackgroundEvent::UpdateInstallFinished {
-                version,
-                release_url,
-                result,
-            });
-            guard.disarm();
-        });
-    }
-
-    /// Start the installed update and close this window, once nothing is
-    /// running that closing it would cut short.
-    ///
-    /// The download can finish in the middle of a scan, a repair run or a
-    /// registry restore, and ending the process there would leave a repair half
-    /// done. So the restart waits for it; this runs every frame.
-    pub(super) fn restart_into_update_when_idle(&mut self) {
-        if self.should_quit || self.quit_when_repairs_end {
-            self.update.restart_into = None;
-            return;
-        }
-        if self.is_busy() || self.dialog_open() || self.modals.deferred_confirm.is_some() {
-            return;
-        }
-        let Some(exe) = self.update.restart_into.take() else {
-            return;
-        };
-        match self.host.start_installed_update(&exe) {
-            Ok(()) => self.should_quit = true,
-            Err(e) => {
-                self.status_message = Some(format!(
-                    "The update is installed, but it could not be started ({e}). Restart WinMedic to run it."
-                ));
-            }
-        }
     }
 
     /// Execute whatever action the confirmation dialog was asking about.
@@ -538,30 +356,14 @@ impl App {
                     guard.disarm();
                 });
             }
-            ConfirmRequest::UpdateAvailable {
-                latest_version,
-                release_url,
-                download,
-                ..
-            } => {
-                match download {
-                    Some(download) => {
-                        self.start_update_install(latest_version, release_url, download)
-                    }
-                    None => {
-                        // Without a checksum the browser *is* what the button
-                        // offered, so this is not a fallback from a failure.
-                        if let Err(e) = self.host.open_release_page(&release_url) {
-                            self.status_message =
-                                Some(format!("Could not launch a browser: {}", e));
-                        } else {
-                            self.status_message =
-                                Some("Opened the GitHub release page in your browser.".to_string());
-                        }
-                        // The user has acted on it; stop offering it under [U].
-                        self.available_update = None;
-                    }
+            ConfirmRequest::UpdateAvailable { release_url, .. } => {
+                if let Err(e) = self.host.open_release_page(&release_url) {
+                    self.status_message = Some(format!("Could not launch a browser: {e}"));
+                } else {
+                    self.status_message =
+                        Some("Opened the GitHub release page in your browser.".to_string());
                 }
+                self.available_update = None;
                 self.promote_deferred_confirm();
             }
             ConfirmRequest::RestartRequired { .. } => {

@@ -15,7 +15,6 @@ use crate::engine::runner::{
 use crate::engine::scan_diff::{ScanDiff, ScanSnapshot};
 use crate::modules::ModuleStatus;
 use crate::utils::progress::percent;
-use crate::utils::self_update::{InstalledUpdate, UpdateFailure};
 use crate::utils::updater::UpdateCheckOutcome;
 use std::time::Instant;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -33,7 +32,6 @@ impl App {
         self.process_scan_events();
         self.process_repair_events();
         self.process_bg_events();
-        self.restart_into_update_when_idle();
     }
 
     fn module_progress_mut(&mut self, module_id: &str) -> Option<&mut ModuleScanProgress> {
@@ -715,9 +713,7 @@ impl App {
             UpdateCheckOutcome::UpToDate => {
                 if manual {
                     self.update.manual_status = super::ManualUpdateStatus::UpToDate;
-                    if !self.is_updating {
-                        self.available_update = None;
-                    }
+                    self.available_update = None;
                     self.status_message = Some(format!(
                         "WinMedic v{} is up to date.",
                         env!("CARGO_PKG_VERSION")
@@ -731,70 +727,6 @@ impl App {
                 }
             }
         }
-    }
-
-    fn handle_update_install_finished(
-        &mut self,
-        version: String,
-        release_url: String,
-        result: Result<InstalledUpdate, UpdateFailure>,
-    ) {
-        self.is_updating = false;
-        self.update.step = None;
-        self.update.download = None;
-        let version = version.trim_start_matches(['v', 'V']).to_string();
-
-        match result {
-            Ok(installed) => {
-                self.safety.audit_logger.log(
-                    "UPDATE",
-                    "self_update",
-                    &format!("Installed WinMedic v{}", version),
-                    "SUCCESS",
-                    &format!(
-                        "sha256={} | {} | replaced binary parked at {}",
-                        installed.sha256,
-                        installed.signature.summary(),
-                        installed.retired.display()
-                    ),
-                );
-                self.available_update = None;
-                let installed_as = match installed.installed.file_name() {
-                    Some(name) if installed.installed != installed.replaced => {
-                        format!(" as {}", name.to_string_lossy())
-                    }
-                    _ => String::new(),
-                };
-                // A run in flight keeps the window open until it
-                // ends; see `restart_into_update_when_idle`.
-                let restart = if self.quit_when_repairs_end {
-                    "Closing WinMedic as requested."
-                } else if self.is_busy() {
-                    "WinMedic restarts when the current run is finished."
-                } else {
-                    "Restarting..."
-                };
-                let message = format!(
-                    "WinMedic v{version} installed and SHA256-verified{installed_as}. {restart}"
-                );
-                self.status_message = Some(message);
-                if !self.quit_when_repairs_end {
-                    self.update.restart_into = Some(installed.installed);
-                }
-            }
-            Err(err) => {
-                self.safety.audit_logger.log(
-                    "UPDATE",
-                    "self_update",
-                    &format!("Did not install WinMedic v{}", version),
-                    err.kind(),
-                    &err.reason(),
-                );
-                self.fall_back_to_browser(&release_url, &err.reason());
-            }
-        }
-        self.safety.audit_entries = self.safety.audit_logger.recent_history();
-        self.maybe_quit_after_mutation();
     }
 
     fn process_bg_events(&mut self) {
@@ -828,28 +760,6 @@ impl App {
                 }
                 BackgroundEvent::UpdateChecked { manual, outcome } => {
                     self.handle_update_checked(manual, outcome);
-                }
-                BackgroundEvent::UpdateInstallStep(step) => {
-                    // A step that arrives after the run finished would overwrite
-                    // the outcome the user is reading.
-                    if self.is_updating {
-                        self.update.step = Some(step.clone());
-                        self.status_message = Some(step);
-                    }
-                }
-                BackgroundEvent::UpdateDownloaded { received, total } => {
-                    // Like a late step: after the run it would bring back a
-                    // bar for an update that is over.
-                    if self.is_updating {
-                        self.update.download = Some((received, total));
-                    }
-                }
-                BackgroundEvent::UpdateInstallFinished {
-                    version,
-                    release_url,
-                    result,
-                } => {
-                    self.handle_update_install_finished(version, release_url, result);
                 }
                 BackgroundEvent::LegacyRegistrationsRemoved(result) => {
                     self.finish_legacy_clean_up(result);

@@ -72,10 +72,7 @@ impl WinMedicRuntime {
     /// True while a scan, repair, registry restore, restore-point lookup, or
     /// update is actively running and needs 40 ms polling.
     pub fn is_polling_active(&self) -> bool {
-        self.app.is_busy()
-            || self.app.is_updating
-            || self.app.safety.restore_points_loading
-            || self.app.safety.is_restoring
+        self.app.is_busy() || self.app.safety.restore_points_loading || self.app.safety.is_restoring
     }
 
     /// Adaptive polling cadence: `40 ms` while active, `1 s` while idle.
