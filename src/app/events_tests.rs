@@ -8,7 +8,6 @@ use crate::engine::runner::{
 };
 use crate::engine::scan_diff::{SCAN_SNAPSHOT_FILE_NAME, ScanSnapshotStore};
 use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, NotChecked, Repaired};
-use crate::safety::audit::AuditLogger;
 use crate::safety::restore_point::RestorePointService;
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::test_tmp::TempDir;

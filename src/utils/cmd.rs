@@ -465,11 +465,7 @@ pub(crate) enum ChildTempPolicy {
     /// `TEMP`/`TMP` when unelevated, in tests, or when admin-only directories
     /// are unavailable.
     Standard,
-    /// Post-exit uninstall cleanup (`self_remove`): never create
-    /// `%ProgramData%\WinMedic\tmp` (which `delete_folders` has just removed).
-    /// Prefer existing verified admin-only `%SystemRoot%\SystemTemp` (or an
-    /// already-existing verified `%ProgramData%\WinMedic\tmp`), falling back
-    /// to inherited `TEMP`/`TMP` when unelevated, in tests, or unavailable.
+    #[cfg(test)]
     NoCreateAppTmp,
 }
 
@@ -485,6 +481,7 @@ pub(crate) struct ChildEnv {
 impl ChildEnv {
     /// Clear the inherited environment of `cmd` and install only the curated
     /// variables.
+    #[cfg(test)]
     pub(crate) fn apply_std(&self, cmd: &mut std::process::Command) {
         cmd.env_clear();
         for (key, value) in &self.vars {
@@ -731,6 +728,7 @@ fn resolve_child_temp_dir_at(
                     });
                 }
             }
+            #[cfg(test)]
             ChildTempPolicy::NoCreateAppTmp => {
                 if let Some(sys_tmp) = system_temp
                     && let Ok(pinned) = crate::utils::acl::pin_dir(
