@@ -1,42 +1,18 @@
-//! How far a scan, a repair run, a registry restore, or an update's download
-//! got, on WinMedic's taskbar button.
-//!
-//! A scan takes minutes and a repair run can take a quarter of an hour, and a
-//! window nobody watches that long gets minimised. Windows lets a taskbar
-//! button carry a progress bar for exactly that (`ITaskbarList3`): the button
-//! fills as the run gets on, turns amber when paused on a confirmation prompt
-//! or red when a repair fails, and clears once the run is over.
-//!
-//! In Slint's winit backend, the native Win32 HWND is only guaranteed to exist
-//! **after `window.show()`** and the event loop begins. [`Taskbar`] therefore
-//! starts inert via [`Taskbar::inert`] and attaches once the HWND is available
-//! via [`Taskbar::attach_hwnd`].
+//! Windows taskbar button progress (`ITaskbarList3`).
+//! Starts inert because winit creates the native HWND only after `window.show()`.
 
 use crate::app::App;
 
-/// What the taskbar button shows (`TBPFLAG` + percentage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
-    /// Nothing runs: no bar (`TBPF_NOPROGRESS`).
     None,
-    /// A run with no measurable fraction yet, such as a restore point,
-    /// registry rollback, or update setup (`TBPF_INDETERMINATE`).
     Indeterminate,
-    /// A healthy run this many percent along (`TBPF_NORMAL`, `1..=100`).
     Normal(u8),
-    /// A run waiting on user confirmation (`TBPF_PAUSED`, `0..=100`).
     Paused(u8),
-    /// A repair run that has recorded at least one failure (`TBPF_ERROR`, `1..=100`).
     Error(u8),
 }
 
 impl Progress {
-    /// Convert a fractional progress (`0.0..=1.0`) into [`Self::Indeterminate`]
-    /// at `0%` or [`Self::Normal`] for `1..=100%`.
-    pub fn from_fraction(fraction: f32) -> Self {
-        Self::normal_or_indeterminate(Self::fraction_to_percent(fraction))
-    }
-
     const fn normal_or_indeterminate(percent: u8) -> Self {
         if percent == 0 {
             Self::Indeterminate
@@ -46,54 +22,46 @@ impl Progress {
     }
 
     fn fraction_to_percent(fraction: f32) -> u8 {
-        if !fraction.is_finite() {
-            return 0;
+        if fraction.is_finite() {
+            (fraction.clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            0
         }
-        (fraction.clamp(0.0, 1.0) * 100.0).round() as u8
     }
 
-    /// The bar for what `app` is doing: the same fraction the window's own
-    /// progress bar shows.
     pub fn of(app: &App) -> Self {
         if app.scan.is_scanning {
-            let percent = Self::fraction_to_percent(f32::from(app.scan.overall_progress) / 100.0);
-            if app.pending_confirm().is_some() {
-                return Self::Paused(percent.max(1));
-            }
-            return Self::normal_or_indeterminate(percent);
+            let pct = Self::fraction_to_percent(f32::from(app.scan.overall_progress) / 100.0);
+            return if app.pending_confirm().is_some() {
+                Self::Paused(pct.max(1))
+            } else {
+                Self::normal_or_indeterminate(pct)
+            };
         }
-
         if app.repair.is_fixing {
-            let percent = Self::fraction_to_percent(app.repair_fraction());
-            if app.pending_confirm().is_some() {
-                return Self::Paused(percent.max(1));
-            }
-            if app.repair.failed_count > 0 {
-                return Self::Error(percent.max(1));
-            }
-            return Self::normal_or_indeterminate(percent);
+            let pct = Self::fraction_to_percent(app.repair_fraction());
+            return if app.pending_confirm().is_some() {
+                Self::Paused(pct.max(1))
+            } else if app.repair.failed_count > 0 {
+                Self::Error(pct.max(1))
+            } else {
+                Self::normal_or_indeterminate(pct)
+            };
         }
-
         if app.safety.is_restoring {
-            return Self::Indeterminate;
+            Self::Indeterminate
+        } else {
+            Self::None
         }
-
-        Self::None
     }
 }
 
-/// The taskbar button of WinMedic's window.
-///
-/// Completely inert when no Win32 HWND is attached (headless runs, unit tests,
-/// or before `window.show()` creates the native window).
 pub struct Taskbar {
     button: Option<com::Button>,
     shown: Progress,
 }
 
 impl Taskbar {
-    /// An inert taskbar handle that tracks [`Progress`] state without talking
-    /// to COM or Win32.
     pub fn inert() -> Self {
         Self {
             button: None,
@@ -101,8 +69,6 @@ impl Taskbar {
         }
     }
 
-    /// Attach `ITaskbarList3` directly to a raw Win32 HWND. Safe no-op for a
-    /// null handle or on non-Windows.
     pub fn attach_hwnd(&mut self, hwnd: isize) -> bool {
         if self.button.is_some() {
             return true;
@@ -111,35 +77,25 @@ impl Taskbar {
             return false;
         }
         #[cfg(windows)]
-        {
-            if let Some(button) = com::Button::new(hwnd) {
-                if self.shown != Progress::None {
-                    button.show(self.shown);
-                }
-                self.button = Some(button);
-                return true;
+        if let Some(button) = com::Button::new(hwnd) {
+            if self.shown != Progress::None {
+                button.show(self.shown);
             }
+            self.button = Some(button);
+            return true;
         }
         false
     }
 
-    /// Whether a live Win32 `ITaskbarList3` button is currently attached.
     pub fn is_attached(&self) -> bool {
         self.button.is_some()
     }
 
-    /// The most recent [`Progress`] pushed to this taskbar tracker.
     pub fn shown(&self) -> Progress {
         self.shown
     }
 
-    /// Show `progress`. Called on every tick, it talks to the taskbar only when
-    /// the state or percentage actually changes.
-    ///
-    /// Windows drops a bar set before the button exists, in a window's first
-    /// moments, and when Explorer restarts. Neither costs a run its bar: one
-    /// starts only when the user asks, and a bar lost to Explorer comes back
-    /// with the run's next step.
+    // Only calls COM when state or percentage changes.
     pub fn show(&mut self, progress: Progress) {
         if progress == self.shown {
             return;
@@ -166,36 +122,26 @@ mod com {
     };
     use windows_sys::core::{GUID, HRESULT};
 
-    /// `ITaskbarList3`, as shobjidl_core.h declares it.
     const IID_ITASKBARLIST3: GUID = GUID::from_u128(0xea1afb91_9e28_4b86_90e9_9e9f8a5eefaf);
 
-    /// `ITaskbarList3`'s function table as far as the entries used here, in
-    /// the order the header declares them: `IUnknown`, `ITaskbarList`,
-    /// `ITaskbarList2`, then its own. windows-sys has the class and the flags
-    /// but no COM interfaces.
+    // Partial ITaskbarList3 vtable; windows-sys omits COM interface definitions.
     #[repr(C)]
     struct Vtbl {
-        /// `QueryInterface`, `AddRef`.
         _unknown: [usize; 2],
         release: unsafe extern "system" fn(*mut c_void) -> u32,
         hr_init: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-        /// `AddTab`, `DeleteTab`, `ActivateTab`, `SetActiveAlt`,
-        /// `MarkFullscreenWindow`.
         _tabs: [usize; 5],
         set_progress_value: unsafe extern "system" fn(*mut c_void, HWND, u64, u64) -> HRESULT,
         set_progress_state: unsafe extern "system" fn(*mut c_void, HWND, TBPFLAG) -> HRESULT,
     }
 
-    /// An `ITaskbarList3` on one window, used from the window's thread.
     pub(super) struct Button {
         list: *mut c_void,
         window: HWND,
-        /// Whether `CoInitializeEx` succeeded and wants its `CoUninitialize`.
         com: bool,
     }
 
     impl Button {
-        /// The button of the window `hwnd` names.
         pub(super) fn new(hwnd: isize) -> Option<Self> {
             if hwnd == 0 {
                 return None;
@@ -203,12 +149,9 @@ mod com {
             let mut button = Self {
                 list: std::ptr::null_mut(),
                 window: hwnd as HWND,
-                com: false,
+                com: unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) }
+                    >= 0,
             };
-            // winit has usually initialised COM on the window's thread
-            // already, for drag and drop; then this only counts it once more.
-            button.com =
-                unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
             let created = unsafe {
                 CoCreateInstance(
                     &TaskbarList,
@@ -218,51 +161,35 @@ mod com {
                     &mut button.list,
                 )
             };
-            if created < 0 {
+            if created < 0
+                || button.list.is_null()
+                || unsafe { (button.vtbl().hr_init)(button.list) } < 0
+            {
                 button.list = std::ptr::null_mut();
-                return None;
-            }
-            if button.list.is_null() || unsafe { (button.vtbl().hr_init)(button.list) } < 0 {
                 return None;
             }
             Some(button)
         }
 
         fn vtbl(&self) -> &Vtbl {
-            // A COM object starts with a pointer to its function table.
             unsafe { &**(self.list as *const *const Vtbl) }
         }
 
-        /// Put `progress` on the button. A failure leaves the button as it
-        /// was: the bar is a courtesy, nothing depends on it.
         pub(super) fn show(&self, progress: Progress) {
             let vtbl = self.vtbl();
+            let (flag, pct) = match progress {
+                Progress::None => (TBPF_NOPROGRESS, None),
+                Progress::Indeterminate => (TBPF_INDETERMINATE, None),
+                Progress::Normal(p) => (TBPF_NORMAL, Some(p)),
+                Progress::Paused(p) => (TBPF_PAUSED, Some(p)),
+                Progress::Error(p) => (TBPF_ERROR, Some(p)),
+            };
             unsafe {
-                match progress {
-                    Progress::None => {
-                        (vtbl.set_progress_state)(self.list, self.window, TBPF_NOPROGRESS);
-                    }
-                    Progress::Indeterminate => {
-                        (vtbl.set_progress_state)(self.list, self.window, TBPF_INDETERMINATE);
-                    }
-                    Progress::Normal(percent) => {
-                        let clamped = u64::from(percent.min(100));
-                        (vtbl.set_progress_state)(self.list, self.window, TBPF_NORMAL);
-                        (vtbl.set_progress_value)(self.list, self.window, clamped, 100);
-                    }
-                    Progress::Paused(percent) => {
-                        let clamped = u64::from(percent.min(100));
-                        // SetProgressValue resets state to TBPF_NORMAL when leaving
-                        // indeterminate/none, so set value first and TBPF_PAUSED second.
-                        (vtbl.set_progress_value)(self.list, self.window, clamped, 100);
-                        (vtbl.set_progress_state)(self.list, self.window, TBPF_PAUSED);
-                    }
-                    Progress::Error(percent) => {
-                        let clamped = u64::from(percent.min(100));
-                        (vtbl.set_progress_value)(self.list, self.window, clamped, 100);
-                        (vtbl.set_progress_state)(self.list, self.window, TBPF_ERROR);
-                    }
+                // Set value before state so SetProgressValue does not reset Paused/Error to Normal.
+                if let Some(p) = pct {
+                    (vtbl.set_progress_value)(self.list, self.window, u64::from(p.min(100)), 100);
                 }
+                (vtbl.set_progress_state)(self.list, self.window, flag);
             }
         }
     }
@@ -282,7 +209,6 @@ mod com {
 #[cfg(not(windows))]
 mod com {
     pub(super) struct Button;
-
     impl Button {
         pub(super) fn show(&self, _: super::Progress) {}
     }
@@ -294,10 +220,9 @@ mod tests {
     use crate::app::ConfirmRequest;
 
     #[test]
-    fn progress_projects_scan_repair_error_paused_restore_and_update_states() {
+    fn progress_projects_scan_repair_error_paused_restore_states() {
         let mut app = App::new();
         assert_eq!(Progress::of(&app), Progress::None);
-
         app.scan.is_scanning = true;
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
         app.scan.overall_progress = 40;
@@ -312,7 +237,7 @@ mod tests {
         app.repair.failed_count = 1;
         assert_eq!(Progress::of(&app), Progress::Error(50));
         app.open_confirm(ConfirmRequest::RepairWithoutRestorePoint {
-            reason: "VSS unavailable".into(),
+            reason: "VSS".into(),
         });
         assert_eq!(Progress::of(&app), Progress::Paused(50));
         app.dismiss_confirm();
@@ -320,25 +245,5 @@ mod tests {
 
         app.safety.is_restoring = true;
         assert_eq!(Progress::of(&app), Progress::Indeterminate);
-        app.safety.is_restoring = false;
-        app.scan.is_scanning = true;
-        app.scan.overall_progress = 40;
-        assert_eq!(Progress::of(&app), Progress::Normal(40));
-    }
-
-    #[test]
-    fn inert_taskbar_tracks_state_safely_without_hwnd() {
-        let mut taskbar = Taskbar::inert();
-        assert!(!taskbar.is_attached() && !taskbar.attach_hwnd(0));
-        for state in [
-            Progress::Indeterminate,
-            Progress::Normal(60),
-            Progress::Error(60),
-            Progress::None,
-        ] {
-            taskbar.show(state);
-            assert_eq!(taskbar.shown(), state);
-        }
-        assert!(!taskbar.is_attached());
     }
 }

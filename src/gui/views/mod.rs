@@ -1,7 +1,4 @@
-//! View-model builders for the Slint views.
-//!
-//! Each module projects [`crate::app::App`] into its disjoint Slint state
-//! struct.
+//! Disjoint Slint view-model builders for `MainWindow`.
 
 pub mod easy;
 pub mod findings;
