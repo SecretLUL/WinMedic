@@ -1,0 +1,127 @@
+import { Theme } from "../theme.slint";
+
+component IconPath inherits Path {
+    width: 100%;
+    height: 100%;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: Colors.transparent;
+}
+
+// Static vector glyphs without rotate()/scale() transforms for software rendering.
+export component FluentIcon inherits Rectangle {
+    in property <string> kind: "";
+    in property <color> icon-color: Theme.text;
+    in property <length> icon-size: 16px;
+    in property <length> stroke-w: 1.8px;
+
+    width: root.icon-size;
+    height: root.icon-size;
+    background: Colors.transparent;
+
+    if root.kind == "update" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 12 3.6 L 12 15.0 M 7.0 10.6 L 12 15.6 L 17.0 10.6 M 4.5 19.5 L 19.5 19.5";
+    }
+    if root.kind == "caution" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 12 3.2 L 21.4 19.6 L 2.6 19.6 Z M 12 9.2 L 12 14.0 M 12 16.8 L 12 17.0";
+    }
+    if root.kind == "restart" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 19.2 13.0 A 7.3 7.3 0 1 1 17.5 6.8 M 18.8 3.2 L 18.8 7.5 L 14.4 7.5";
+    }
+    if root.kind == "crash" || root.kind == "alert" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 20.5 12 A 8.5 8.5 0 1 1 3.5 12 A 8.5 8.5 0 1 1 20.5 12 Z M 12 7.6 L 12 12.8 M 12 16.2 L 12 16.4";
+    }
+    if root.kind == "info" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 20.5 12 A 8.5 8.5 0 1 1 3.5 12 A 8.5 8.5 0 1 1 20.5 12 Z M 12 7.6 L 12 7.8 M 12 11.2 L 12 16.4";
+    }
+    if root.kind == "info-bare" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 12 6.8 L 12 7.0 M 12 11.2 L 12 17.6";
+    }
+    if root.kind == "monitor" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 3.0 4.5 L 21.0 4.5 L 21.0 15.9 L 3.0 15.9 Z M 12.0 15.9 L 12.0 19.8 M 7.8 19.8 L 16.2 19.8";
+    }
+    if root.kind == "sun" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 16.2 12 A 4.2 4.2 0 1 1 7.8 12 A 4.2 4.2 0 1 1 16.2 12 Z M 12 2.7 L 12 4.8 M 12 19.2 L 12 21.3 M 2.7 12 L 4.8 12 M 19.2 12 L 21.3 12 M 5.4 5.4 L 6.9 6.9 M 17.1 17.1 L 18.6 18.6 M 18.6 5.4 L 17.1 6.9 M 6.9 17.1 L 5.4 18.6";
+    }
+    if root.kind == "moon" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 19.5 14.7 A 7.8 7.8 0 1 1 9.3 4.5 A 6.0 6.0 0 0 0 19.5 14.7 Z";
+    }
+    if root.kind == "close" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 5 5 L 19 19 M 19 5 L 5 19";
+    }
+    if root.kind == "bell" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 18 9 A 6 6 0 1 0 6 9 C 6 15 3.3 17.2 3.3 17.2 L 20.7 17.2 C 20.7 17.2 18 15 18 9 Z M 14.1 20.2 A 2.4 2.4 0 0 1 9.9 20.2";
+    }
+    if root.kind == "chevron-down" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 5 8.5 L 12 15.5 L 19 8.5";
+    }
+    if root.kind == "check" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 4.5 12.6 L 9.6 17.6 L 19.5 6.8";
+    }
+    if root.kind == "search" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 17.4 10.6 A 6.8 6.8 0 1 1 3.8 10.6 A 6.8 6.8 0 1 1 17.4 10.6 Z M 15.6 15.6 L 20.6 20.6";
+    }
+    if root.kind == "shield" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 12 2.5 L 20 5.8 L 20 11.4 C 20 16.6 16.4 20.3 12 21.8 C 7.6 20.3 4 16.6 4 11.4 L 4 5.8 Z";
+    }
+    if root.kind == "shield-cross" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 12 2.5 L 20 5.8 L 20 11.4 C 20 16.6 16.4 20.3 12 21.8 C 7.6 20.3 4 16.6 4 11.4 L 4 5.8 Z M 12 8.2 L 12 15.8 M 8.2 12 L 15.8 12";
+    }
+    if root.kind == "shield-check" : IconPath {
+        stroke: root.icon-color; stroke-width: root.stroke-w;
+        commands: "M 12 2.5 L 20 5.8 L 20 11.4 C 20 16.6 16.4 20.3 12 21.8 C 7.6 20.3 4 16.6 4 11.4 L 4 5.8 Z M 8.5 12.2 L 11.0 14.8 L 15.8 9.6";
+    }
+}
+
+// Tinted rounded badge wrapping a FluentIcon (replaces Easy/Findings status glyphs).
+export component StatusIconBadge inherits Rectangle {
+    in property <string> icon-kind: "info";
+    // 0 = neutral/subtle, 1 = green, 2 = amber, 3 = red, 4 = blue, 5 = accent/info
+    in property <int> tone: 5;
+    in property <length> badge-size: 48px;
+    in property <length> icon-size: 24px;
+    in property <length> radius: 12px;
+    in property <length> stroke-w: 1.9px;
+    in property <string> label: "";
+
+    width: root.badge-size;
+    height: root.badge-size;
+    border-radius: root.radius;
+    border-width: 1px;
+    background: root.tone == 5 ? Theme.info-bg : Theme.tone-bg(root.tone);
+    border-color: root.tone == 5 ? Theme.info-border : Theme.tone-border(root.tone);
+    animate background { duration: Theme.anim-normal; }
+    animate border-color { duration: Theme.anim-normal; }
+
+    accessible-role: image;
+    accessible-label: root.label;
+
+    FluentIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        kind: root.icon-kind;
+        icon-size: root.icon-size;
+        stroke-w: root.stroke-w;
+        icon-color: root.tone == 5 ? Theme.accent : Theme.tone-color(root.tone);
+    }
+}

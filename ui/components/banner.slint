@@ -1,83 +1,38 @@
 import { Theme } from "../theme.slint";
-import { FluentButton } from "button.slint";
+import { FluentButton, IconButton } from "button.slint";
+import { FluentIcon } from "icons.slint";
 
-// Crisp vector status icons rendered via static Slint Paths (zero rotate/scale
-// transforms so the pure-CPU software renderer stays fast and sharp).
-component BannerIcon inherits Rectangle {
-    // "update" | "caution" | "restart" | "crash"
-    in property <string> kind: "update";
-    in property <color> icon-color: Theme.on-accent;
+// Shared gradient + 2px top-highlight surface for UpdateBanner and FluentToast.
+component TonalBannerCard inherits Rectangle {
+    // "info" | "caution" | "subtle"
+    in property <string> tone: "info";
 
-    width: 16px;
-    height: 16px;
-    background: Colors.transparent;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: root.tone == "info" ? Theme.info-border : (root.tone == "caution" ? Theme.caution-border : Theme.border);
+    clip: true;
+    background: root.tone == "info"
+        ? @linear-gradient(90deg, Theme.banner-info-start 0%, Theme.banner-info-mid 55%, Theme.banner-info-end 100%)
+        : (root.tone == "caution"
+            ? @linear-gradient(90deg, Theme.banner-caution-start 0%, Theme.banner-caution-mid 55%, Theme.banner-caution-end 100%)
+            : @linear-gradient(90deg, Theme.banner-subtle-start 0%, Theme.banner-subtle-mid 55%, Theme.banner-subtle-end 100%));
 
-    // Downward download arrow + tray
-    if root.kind == "update" : Path {
-        width: 16px;
-        height: 16px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        stroke: root.icon-color;
-        stroke-width: 1.7px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: Colors.transparent;
-        commands: "M 8 2.4 L 8 10.0 M 4.7 7.1 L 8 10.4 L 11.3 7.1 M 3.0 13.0 L 13.0 13.0";
-    }
-
-    // Warning triangle with exclamation stem + dot
-    if root.kind == "caution" : Path {
-        width: 16px;
-        height: 16px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        stroke: root.icon-color;
-        stroke-width: 1.55px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: Colors.transparent;
-        commands: "M 8 2.1 L 14.3 13.1 L 1.7 13.1 Z M 8 6.1 L 8 9.4 M 8 11.3 L 8 11.4";
-    }
-
-    // Circular restart arrow
-    if root.kind == "restart" : Path {
-        width: 16px;
-        height: 16px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        stroke: root.icon-color;
-        stroke-width: 1.55px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: Colors.transparent;
-        commands: "M 13.0 8.2 A 5.0 5.0 0 1 1 11.5 4.4 M 12.9 2.4 L 12.9 5.3 L 10.0 5.3";
-    }
-
-    // Info / alert circle for crash reports
-    if root.kind == "crash" : Path {
-        width: 16px;
-        height: 16px;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        stroke: root.icon-color;
-        stroke-width: 1.55px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        fill: Colors.transparent;
-        commands: "M 13.8 8 A 5.8 5.8 0 1 1 2.2 8 A 5.8 5.8 0 1 1 13.8 8 Z M 8 5.2 L 8 8.6 M 8 11.0 L 8 11.1";
+    VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            height: 2px;
+            background: root.tone == "info"
+                ? @linear-gradient(90deg, Theme.accent 0%, Colors.transparent 80%)
+                : @linear-gradient(
+                    90deg,
+                    (root.tone == "caution" ? Theme.amber : Theme.muted) 0%,
+                    Colors.transparent 85%
+                );
+        }
+        @children
     }
 }
 
-// Top-of-window Petrol Gradient & Top-Highlight banner dedicated to updates.
 export component UpdateBanner inherits Rectangle {
     in property <string> title;
     in property <string> version-badge: "";
@@ -85,7 +40,6 @@ export component UpdateBanner inherits Rectangle {
     in property <string> primary-label: "";
     in property <string> primary-shortcut: "";
     in property <bool> primary-enabled: true;
-
     callback primary-clicked();
 
     vertical-stretch: 0;
@@ -96,151 +50,65 @@ export component UpdateBanner inherits Rectangle {
     accessible-live-region: polite;
 
     VerticalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 8px;
-        padding-bottom: 4px;
+        padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 4px;
 
-        Rectangle {
-            border-radius: Theme.radius-lg;
-            border-width: 1px;
-            border-color: Theme.info-border;
-            clip: true;
-            background: @linear-gradient(
-                90deg,
-                Theme.banner-info-start 0%,
-                Theme.banner-info-mid 55%,
-                Theme.banner-info-end 100%
-            );
+        TonalBannerCard {
+            tone: "info";
 
-            VerticalLayout {
-                spacing: 0px;
-
-                // Crisp 2px Petrol top-highlight bar
-                Rectangle {
-                    height: 2px;
-                    background: @linear-gradient(
-                        90deg,
-                        Theme.accent 0%,
-                        Colors.transparent 80%
-                    );
-                }
+            HorizontalLayout {
+                padding-left: 14px; padding-right: 14px; padding-top: 9px; padding-bottom: 9px;
+                spacing: 12px; alignment: space-between;
 
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    padding-top: 9px;
-                    padding-bottom: 9px;
-                    spacing: 12px;
-                    alignment: space-between;
-
-                    HorizontalLayout {
-                        spacing: 12px;
-                        horizontal-stretch: 1;
-
-                        // Circular petrol download badge
-                        VerticalLayout {
-                            alignment: center;
-
-                            Rectangle {
-                                width: 32px;
-                                height: 32px;
-                                border-radius: 16px;
-                                background: Theme.accent;
-
-                                BannerIcon {
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    kind: "update";
-                                    icon-color: Theme.on-accent;
-                                }
-                            }
+                    spacing: 12px; horizontal-stretch: 1;
+                    Rectangle {
+                        width: 32px; height: 32px; border-radius: 16px; background: Theme.accent;
+                        y: (parent.height - self.height) / 2;
+                        FluentIcon {
+                            x: 8px; y: 8px; kind: "update"; icon-size: 16px; stroke-w: 1.7px; icon-color: Theme.on-accent;
                         }
-
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-                            alignment: center;
-
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-
-                                Text {
-                                    text: root.title;
-                                    font-family: Theme.font-family;
-                                    font-size: Theme.font-body;
-                                    font-weight: 600;
-                                    color: Theme.text;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-
-                                if root.version-badge != "" : VerticalLayout {
-                                    alignment: center;
-
-                                    Rectangle {
-                                        height: 20px;
-                                        border-radius: Theme.radius-sm;
-                                        background: Theme.icon-info-bg;
-                                        border-width: 1px;
-                                        border-color: Theme.info-border;
-
-                                        HorizontalLayout {
-                                            padding-left: 6px;
-                                            padding-right: 6px;
-                                            alignment: center;
-
-                                            Text {
-                                                text: root.version-badge;
-                                                font-family: Theme.mono-family;
-                                                font-size: Theme.font-caption;
-                                                font-weight: 600;
-                                                color: Theme.accent;
-                                                vertical-alignment: center;
-                                            }
-                                        }
+                    }
+                    VerticalLayout {
+                        spacing: 2px; horizontal-stretch: 1; alignment: center;
+                        HorizontalLayout {
+                            spacing: 8px; alignment: start;
+                            Text {
+                                text: root.title; font-size: Theme.font-body; font-weight: 600;
+                                color: Theme.text; vertical-alignment: center; overflow: elide;
+                            }
+                            if root.version-badge != "" : Rectangle {
+                                height: 20px; border-radius: Theme.radius-sm;
+                                y: (parent.height - self.height) / 2;
+                                background: Theme.icon-info-bg; border-width: 1px; border-color: Theme.info-border;
+                                HorizontalLayout {
+                                    padding-left: 6px; padding-right: 6px; alignment: center;
+                                    Text {
+                                        text: root.version-badge; font-family: Theme.mono-family;
+                                        font-size: Theme.font-caption; font-weight: 600;
+                                        color: Theme.accent; vertical-alignment: center;
                                     }
                                 }
                             }
-
-                            if root.detail != "" : Text {
-                                text: root.detail;
-                                font-family: Theme.font-family;
-                                font-size: Theme.font-caption;
-                                color: Theme.muted;
-                                overflow: elide;
-                            }
                         }
-                    }
-
-                    if root.primary-label != "" : VerticalLayout {
-                        alignment: center;
-
-                        FluentButton {
-                            height: 32px;
-                            text: root.primary-label;
-                            shortcut: root.primary-shortcut;
-                            variant: "primary";
-                            enabled: root.primary-enabled;
-                            clicked => { root.primary-clicked(); }
+                        if root.detail != "" : Text {
+                            text: root.detail; font-size: Theme.font-caption; color: Theme.muted; overflow: elide;
                         }
                     }
                 }
-
-                // Optional download progress slot
-                @children
+                if root.primary-label != "" : FluentButton {
+                    height: 32px; y: (parent.height - self.height) / 2;
+                    text: root.primary-label; shortcut: root.primary-shortcut;
+                    variant: "primary"; enabled: root.primary-enabled;
+                    clicked => { root.primary-clicked(); }
+                }
             }
+            @children
         }
     }
 }
 
-// Bottom-right VS Code-style floating toast pop-up with matching Gradient &
-// 2px Top-Highlight styling, vector status icon, and minimize-to-bell button.
 export component FluentToast inherits Rectangle {
-    // "caution" | "subtle"
     in property <string> tone: "caution";
-    // "caution" | "restart" | "crash"
     in property <string> icon-kind: "caution";
     in property <string> title;
     in property <string> detail: "";
@@ -251,7 +119,6 @@ export component FluentToast inherits Rectangle {
     in property <bool> primary-expanded: false;
     in property <string> secondary-label: "";
     in property <string> minimize-label: "Minimize notification";
-
     callback primary-clicked();
     callback secondary-clicked();
     callback minimize-clicked();
@@ -261,238 +128,75 @@ export component FluentToast inherits Rectangle {
 
     vertical-stretch: 0;
     background: Colors.transparent;
-
     accessible-role: groupbox;
     accessible-label: root.title;
     accessible-description: root.detail;
     accessible-live-region: polite;
 
-    // 3-layer soft feathered drop shadow (CPU-renderer friendly elevation)
-    Rectangle {
-        x: 0px;
-        y: 3px;
-        width: parent.width;
-        height: Math.max(0px, parent.height - 3px);
-        border-radius: 12px;
-        background: Theme.toast-shadow-outer;
-    }
-
-    Rectangle {
-        x: 2px;
-        y: 3px;
-        width: Math.max(0px, parent.width - 4px);
-        height: Math.max(0px, parent.height - 5px);
-        border-radius: 10px;
-        background: Theme.toast-shadow-mid;
-    }
-
-    Rectangle {
-        x: 3px;
-        y: 3px;
-        width: Math.max(0px, parent.width - 6px);
-        height: Math.max(0px, parent.height - 7px);
-        border-radius: 9px;
-        background: Theme.toast-shadow-inner;
-    }
+    // Layered soft drop shadow (deterministic in software renderer).
+    Rectangle { x: 0px; y: 3px; width: parent.width; height: Math.max(0px, parent.height - 3px); border-radius: 12px; background: Theme.toast-shadow-outer; }
+    Rectangle { x: 2px; y: 3px; width: Math.max(0px, parent.width - 4px); height: Math.max(0px, parent.height - 5px); border-radius: 10px; background: Theme.toast-shadow-mid; }
+    Rectangle { x: 3px; y: 3px; width: Math.max(0px, parent.width - 6px); height: Math.max(0px, parent.height - 7px); border-radius: 9px; background: Theme.toast-shadow-inner; }
 
     VerticalLayout {
-        padding-left: 4px;
-        padding-right: 4px;
-        padding-top: 2px;
-        padding-bottom: 7px;
+        padding-left: 4px; padding-right: 4px; padding-top: 2px; padding-bottom: 7px;
 
-        Rectangle {
-            border-radius: Theme.radius-lg;
-            border-width: 1px;
-            border-color: root.is-caution ? Theme.caution-border : Theme.border;
-            clip: true;
-            background: root.is-caution
-                ? @linear-gradient(
-                    90deg,
-                    Theme.banner-caution-start 0%,
-                    Theme.banner-caution-mid 55%,
-                    Theme.banner-caution-end 100%
-                )
-                : @linear-gradient(
-                    90deg,
-                    Theme.banner-subtle-start 0%,
-                    Theme.banner-subtle-mid 55%,
-                    Theme.banner-subtle-end 100%
-                );
+        TonalBannerCard {
+            tone: root.tone;
 
             VerticalLayout {
-                spacing: 0px;
-
-        // Crisp 2px tonal top-highlight bar
-        Rectangle {
-            height: 2px;
-            background: @linear-gradient(
-                90deg,
-                root.accent-color 0%,
-                Colors.transparent 85%
-            );
-        }
-
-        VerticalLayout {
-            padding-left: 12px;
-            padding-right: 10px;
-            padding-top: 10px;
-            padding-bottom: 10px;
-            spacing: 8px;
-
-            // Header row: icon badge + text + minimize (×) button
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: space-between;
+                padding-left: 12px; padding-right: 10px; padding-top: 10px; padding-bottom: 10px; spacing: 8px;
 
                 HorizontalLayout {
-                    spacing: 10px;
-                    horizontal-stretch: 1;
-
-                    VerticalLayout {
-                        alignment: start;
-                        padding-top: 1px;
-
+                    spacing: 10px; alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 10px; horizontal-stretch: 1;
                         Rectangle {
-                            width: 28px;
-                            height: 28px;
-                            border-radius: 14px;
+                            width: 28px; height: 28px; border-radius: 14px; y: 1px;
                             background: root.is-caution ? Theme.icon-caution-bg : Theme.icon-subtle-bg;
                             border-width: 1px;
                             border-color: root.is-caution ? Theme.caution-border : Theme.border;
-
-                            BannerIcon {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                kind: root.icon-kind;
+                            FluentIcon {
+                                x: 6px; y: 6px; kind: root.icon-kind; icon-size: 16px; stroke-w: 1.55px;
                                 icon-color: root.accent-color;
                             }
                         }
+                        VerticalLayout {
+                            spacing: 2px; horizontal-stretch: 1; alignment: center;
+                            Text { text: root.title; font-size: 13px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                            if root.detail != "" : Text { text: root.detail; font-size: Theme.font-caption; color: Theme.muted; wrap: word-wrap; }
+                        }
                     }
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-                        alignment: center;
-
-                        Text {
-                            text: root.title;
-                            font-family: Theme.font-family;
-                            font-size: 13px;
-                            font-weight: 600;
-                            color: Theme.text;
-                            wrap: word-wrap;
-                        }
-
-                        if root.detail != "" : Text {
-                            text: root.detail;
-                            font-family: Theme.font-family;
-                            font-size: Theme.font-caption;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
+                    IconButton {
+                        icon-kind: "close"; icon-size: 10px; btn-size: 24px; y: 0px;
+                        accessible-name: root.minimize-label;
+                        clicked => { root.minimize-clicked(); }
                     }
                 }
 
-                // Compact minimize button (×) -> collapses toast into StatusBar bell
-                VerticalLayout {
-                    alignment: start;
+                @children
 
-                    close-btn := Rectangle {
-                        width: 24px;
-                        height: 24px;
-                        border-radius: Theme.radius-sm;
-                        border-width: close-focus.has-focus && !Theme.modal-open ? 2px : 0px;
-                        border-color: Theme.accent;
-                        background: close-touch.pressed && !Theme.modal-open
-                            ? Theme.subtle
-                            : (close-touch.has-hover && !Theme.modal-open ? Theme.hover : Colors.transparent);
-
-                        animate background { duration: Theme.anim-fast; }
-
-                        close-focus := FocusScope {
-                            enabled: !Theme.modal-open;
-                            accessible-role: button;
-                            accessible-label: root.minimize-label;
-                            accessible-action-default => { root.minimize-clicked(); }
-
-                            key-pressed(event) => {
-                                if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
-                                    root.minimize-clicked();
-                                    accept
-                                } else {
-                                    reject
-                                }
-                            }
+                if root.source-label != "" || root.primary-label != "" || root.secondary-label != "" : HorizontalLayout {
+                    spacing: 8px; alignment: space-between;
+                    Text {
+                        text: root.source-label; font-size: Theme.font-caption; color: Theme.muted;
+                        vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px; alignment: end;
+                        if root.secondary-label != "" : FluentButton {
+                            compact: true; text: root.secondary-label; variant: "subtle";
+                            clicked => { root.secondary-clicked(); }
                         }
-
-                        close-touch := TouchArea {
-                            enabled: !Theme.modal-open;
-                            mouse-cursor: pointer;
-                            clicked => { root.minimize-clicked(); }
-                        }
-
-                        Path {
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            width: 10px;
-                            height: 10px;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 10;
-                            viewbox-height: 10;
-                            stroke: Theme.muted;
-                            stroke-width: 1.5px;
-                            stroke-line-cap: round;
-                            fill: Colors.transparent;
-                            commands: "M 2 2 L 8 8 M 8 2 L 2 8";
+                        if root.primary-label != "" : FluentButton {
+                            compact: true; text: root.primary-label; variant: "secondary";
+                            enabled: root.primary-enabled;
+                            expandable: root.primary-expandable; expanded: root.primary-expanded;
+                            clicked => { root.primary-clicked(); }
                         }
                     }
                 }
             }
-
-            // Optional expandable body (e.g. skipped diagnostic modules)
-            @children
-
-            // Footer row: source label + action buttons
-            if root.source-label != "" || root.primary-label != "" || root.secondary-label != "" : HorizontalLayout {
-                spacing: 8px;
-                alignment: space-between;
-
-                Text {
-                    text: root.source-label;
-                    font-family: Theme.font-family;
-                    font-size: Theme.font-caption;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: end;
-
-                    if root.secondary-label != "" : FluentButton {
-                        compact: true;
-                        text: root.secondary-label;
-                        variant: "subtle";
-                        clicked => { root.secondary-clicked(); }
-                    }
-
-                    if root.primary-label != "" : FluentButton {
-                        compact: true;
-                        text: root.primary-label;
-                        variant: "secondary";
-                        enabled: root.primary-enabled;
-                        expandable: root.primary-expandable;
-                        expanded: root.primary-expanded;
-                        clicked => { root.primary-clicked(); }
-                    }
-                }
-            }
-        }
-        }
         }
     }
 }
