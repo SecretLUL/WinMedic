@@ -56,7 +56,7 @@ pub fn dism_revert_pending_args(t: &OfflineTarget) -> Vec<String> {
 
 pub fn inspect_pending_xml(path: &Path) -> Result<Option<u64>, String> {
     match std::fs::metadata(path) {
-        Ok(m) => Ok(m.is_file().then(|| m.len())),
+        Ok(m) => Ok(m.is_file().then_some(m.len())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("could not inspect {}: {e}", path.display())),
     }

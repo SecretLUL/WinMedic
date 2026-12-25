@@ -368,17 +368,6 @@ impl RegBackupManager {
         }
     }
 
-    /// For tests: a sandbox folder whose anchors are trusted like a test hive
-    /// while read/inspect/restore still enforce the real `Part::File` admin ACL
-    /// check on the `.reg` file.
-    #[cfg(test)]
-    fn checked_file_at(backup_dir: PathBuf) -> Self {
-        Self {
-            check_file_acl: true,
-            ..Self::with_dir(backup_dir)
-        }
-    }
-
     /// For tests: override the maximum accepted `.reg` backup size without
     /// writing a 64 MiB fixture to disk.
     #[cfg(test)]

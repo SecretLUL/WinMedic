@@ -373,6 +373,7 @@ impl SearchIndexModule {
         .max()
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn query_filtered(
         &self,
         dbg: &DebugTrace,

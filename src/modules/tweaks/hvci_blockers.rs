@@ -331,8 +331,9 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                 }
             }
         }
-        if !hit && let Some(ts) = s.logged {
-            if let Some(bi) = blocks
+        if !hit
+            && let Some(ts) = s.logged
+            && let Some(bi) = blocks
                 .iter()
                 .enumerate()
                 .filter_map(|(bi, b)| {
@@ -344,9 +345,8 @@ pub fn parse_hvci_blockers_xml(xml: &str) -> Vec<HvciBlockerDriver> {
                 })
                 .min_by_key(|&(d, bi)| (d, bi))
                 .map(|(_, bi)| bi)
-            {
-                blocks[bi].apply_sig(s);
-            }
+        {
+            blocks[bi].apply_sig(s);
         }
     }
 

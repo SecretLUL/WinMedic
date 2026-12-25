@@ -746,8 +746,6 @@ pub(crate) mod test_support {
         fail_config: Vec<(String, i32)>,
         /// Services where `sc qc` returns a non-zero error.
         fail_qc: Vec<(String, i32)>,
-        /// Services where `sc query` returns a non-zero error.
-        fail_query: Vec<(String, i32)>,
         /// Services where `net start` fails and state stays STOPPED with exit_code.
         refuse_start: Vec<(String, u32)>,
         /// `(service, remaining_pending_queries)` reported as `START_PENDING`
@@ -775,7 +773,6 @@ pub(crate) mod test_support {
                 policy_locked: Vec::new(),
                 fail_config: Vec::new(),
                 fail_qc: Vec::new(),
-                fail_query: Vec::new(),
                 refuse_start: Vec::new(),
                 start_pending: Mutex::new(Vec::new()),
                 dependents: Vec::new(),
@@ -825,12 +822,6 @@ pub(crate) mod test_support {
         /// `sc qc <service>` returns non-zero `exit_code`.
         pub fn fail_qc(mut self, service: &str, exit_code: i32) -> Self {
             self.fail_qc.push((service.to_string(), exit_code));
-            self
-        }
-
-        /// `sc query <service>` returns non-zero `exit_code`.
-        pub fn fail_query(mut self, service: &str, exit_code: i32) -> Self {
-            self.fail_query.push((service.to_string(), exit_code));
             self
         }
 
@@ -996,13 +987,6 @@ pub(crate) mod test_support {
                     )))
                 }
                 ("sc.exe", ["query", service]) => {
-                    if let Some((_, code)) = self
-                        .fail_query
-                        .iter()
-                        .find(|(s, _)| s.eq_ignore_ascii_case(service))
-                    {
-                        return Ok(CmdOutput::failed(*code, "OpenService FAILED"));
-                    }
                     if self.is_missing(service) {
                         return Ok(CmdOutput::failed(
                             super::ERROR_SERVICE_DOES_NOT_EXIST,

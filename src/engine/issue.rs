@@ -225,9 +225,7 @@ impl RepairPhase {
 
     // Within NetworkAndTime: prerequisite services (0) -> network fixes (1) -> clock_offset (2).
     pub(crate) fn intra_phase_rank_for(self, issue: &Issue) -> u8 {
-        if self != Self::NetworkAndTime {
-            0
-        } else if is_network_or_time_service_id(&issue.id) {
+        if self != Self::NetworkAndTime || is_network_or_time_service_id(&issue.id) {
             0
         } else if issue.id.eq_ignore_ascii_case("clock_offset") {
             2

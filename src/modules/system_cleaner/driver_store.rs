@@ -525,8 +525,8 @@ pub fn measure_driver_packages_in_repo(
     let Ok(entries) = std::fs::read_dir(repo_dir) else {
         return sizes;
     };
-    let mut folder_sizes: HashMap<(String, DriverVersion), Vec<(Option<String>, u64)>> =
-        HashMap::new();
+    type DriverFolderSizes = HashMap<(String, DriverVersion), Vec<(Option<String>, u64)>>;
+    let mut folder_sizes: DriverFolderSizes = HashMap::new();
     for entry in entries.flatten() {
         let folder = entry.path();
         let Ok(meta) = folder.symlink_metadata() else {
@@ -901,9 +901,11 @@ pub async fn fix_driver_store_with_seam(
         .map(|i| i.package.published_name.as_str())
         .collect();
     if still_present.is_empty() {
-        let size_note = (freed_bytes > 0)
-            .then(|| format!(", ~{} freed", format_bytes(freed_bytes)))
-            .unwrap_or_default();
+        let size_note = if freed_bytes > 0 {
+            format!(", ~{} freed", format_bytes(freed_bytes))
+        } else {
+            String::new()
+        };
         return Ok(Repaired::Changed(format!(
             "Removed {} superseded OEM driver package(s) ({}{size_note}) — verified via pnputil.",
             confirmed_removed.len(),

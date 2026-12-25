@@ -136,6 +136,7 @@ fn info_len(info: &BY_HANDLE_FILE_INFORMATION) -> u64 {
 }
 
 /// Safely open and unlink a single child file or reparse point; returns `false` on reparse abort.
+#[allow(clippy::too_many_arguments)]
 fn unlink_child(
     root_dir: HANDLE,
     dir: HANDLE,

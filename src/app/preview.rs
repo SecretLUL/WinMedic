@@ -69,7 +69,7 @@ impl Benefit {
 
 impl Pace {
     pub fn of(issue: &Issue) -> Self {
-        issue.pace.unwrap_or_else(|| match issue.id.as_str() {
+        issue.pace.unwrap_or(match issue.id.as_str() {
             "sys_dism_corrupt" | "sys_sfc_corrupt" | "storage_dirty_bit" => Pace::Long,
             "sys_clean_winsxs" => Pace::Minutes,
             _ => Pace::Quick,

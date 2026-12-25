@@ -337,6 +337,7 @@ fn summarize_wake_loops<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advice(
     id: &str,
     module_id: &str,

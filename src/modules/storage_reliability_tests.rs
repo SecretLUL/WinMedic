@@ -86,7 +86,8 @@ fn parses_reliability_fixture_and_thresholds() {
     );
     assert!(res.issues.iter().all(|i| i.advice_only && !i.is_selected));
 
-    let cases: &[(fn(&mut DiskReliability), Option<Severity>)] = &[
+    type ReliabilityCase = (fn(&mut DiskReliability), Option<Severity>);
+    let cases: &[ReliabilityCase] = &[
         (|d| d.wear = Some(79), None),
         (|d| d.wear = Some(80), Some(Severity::Warning)),
         (|d| d.wear = Some(90), Some(Severity::Critical)),

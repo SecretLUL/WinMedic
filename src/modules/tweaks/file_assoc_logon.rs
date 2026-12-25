@@ -44,6 +44,7 @@ async fn read_str(reg: &SafeRegistry, key: &str, name: &str) -> Result<Option<Re
         .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn opt_in_issue(
     id: &'static str,
     title: impl Into<String>,

@@ -117,6 +117,7 @@ fn no_pending_reboot_log(s: &RebootSignals) -> String {
     log
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wu_issue(
     id: impl Into<String>,
     mod_id: &str,

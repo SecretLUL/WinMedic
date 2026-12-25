@@ -250,6 +250,7 @@ pub fn powercfg_indices(output: &str) -> Option<(u32, u32)> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn whea_issue(
     id: &str,
     mod_id: &str,

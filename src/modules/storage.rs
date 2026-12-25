@@ -69,6 +69,7 @@ const DATA_LOSS_ERRORS: &str = "((Provider[@Name='disk'] and (EventID=7 or Event
 const STORAGE_ERROR_DAYS: u64 = 30;
 const STORAGE_ERROR_LIMIT: usize = 20;
 
+#[allow(clippy::too_many_arguments)]
 fn advice(
     id: impl Into<String>,
     module_id: &str,

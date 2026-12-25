@@ -370,6 +370,7 @@ pub async fn read_firewall_snapshot(
 fn names(ps: &[FirewallProfileName]) -> String {
     ps.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ")
 }
+#[allow(clippy::too_many_arguments)]
 fn fw_issue(
     id: &'static str,
     title: String,

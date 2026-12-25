@@ -207,7 +207,8 @@ mod tests {
 
     #[tokio::test]
     async fn can_start_operation_blocks_all_actions_when_busy_or_quitting() {
-        let cases: [(&str, fn(&mut App)); 5] = [
+        type AppMutator = fn(&mut App);
+        let cases: [(&str, AppMutator); 5] = [
             ("scanning", |a| a.scan.is_scanning = true),
             ("fixing", |a| a.repair.is_fixing = true),
             ("restoring", |a| a.safety.is_restoring = true),

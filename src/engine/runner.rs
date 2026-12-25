@@ -2264,7 +2264,7 @@ mod tests {
                         c.fetch_add(1, Ordering::SeqCst);
                     })
                 }))
-                .run_repairs(&mut vec![answered()], opts, tx, tok)
+                .run_repairs(&mut [answered()], opts, tx, tok)
                 .await;
             assert_eq!(c.load(Ordering::SeqCst), want);
         }

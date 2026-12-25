@@ -401,7 +401,8 @@ mod tests {
             82
         );
 
-        let cases: &[(&str, Vec<u8>, fn(&ScanStateLoadError) -> bool)] = &[
+        type LoadErrorCase<'a> = (&'a str, Vec<u8>, fn(&ScanStateLoadError) -> bool);
+        let cases: &[LoadErrorCase<'_>] = &[
             ("corrupt", b"{bad".to_vec(), |e| matches!(e, ScanStateLoadError::Corrupt { .. })),
             ("utf8", vec![0xFF, 0xFE], |e| matches!(e, ScanStateLoadError::Corrupt { .. })),
             ("huge", vec![b' '; (MAX_SCAN_STATE_BYTES as usize) + 16], |e| matches!(e, ScanStateLoadError::Corrupt { .. })),

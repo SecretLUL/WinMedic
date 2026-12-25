@@ -367,7 +367,8 @@ impl CrashAnalysisModule {
         let mut changes = Vec::new();
         // Drivers and programs need a log older than the week to separate first installs from reinstalls.
         type ParseFn = fn(&[EventRecord]) -> Vec<Change>;
-        let sources: [(Option<[&str; 5]>, &str, String, usize, ParseFn); 3] = [
+        type SourceSpec<'a> = (Option<[&'a str; 5]>, &'a str, String, usize, ParseFn);
+        let sources: [SourceSpec<'_>; 3] = [
             (
                 None,
                 "System",
