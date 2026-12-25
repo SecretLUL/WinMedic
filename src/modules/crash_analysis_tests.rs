@@ -447,9 +447,9 @@ async fn not_checked_stale_dumps_and_fix_contracts() {
     );
 
     let fm = MockCommandRunner::new();
-    fm.add_response("Remove-Item", CmdOutput::ok("7|0\r\n"));
+    fm.add_response("Remove-Item", CmdOutput::ok(r#"{"deleted":7,"left":0}"#));
     let fmod = mod_in(sd.path(), fm.clone());
-    let script = fmod.delete_stale_dumps_script();
+    let script = ps_json_script(&fmod.delete_stale_dumps_script());
     fmod.fix("crash_stale_dumps", None).await.unwrap();
     assert!(
         fm.executed()[0].ends_with(&script)
@@ -458,7 +458,8 @@ async fn not_checked_stale_dumps_and_fix_contracts() {
     );
     assert_eq!(crate::utils::cmd::powershell_parse_errors(&script).await, 0);
     for out in [
-        CmdOutput::ok("5|2\r\n"),
+        CmdOutput::ok(r#"{"deleted":5,"left":2}"#),
+        CmdOutput::ok("not json"),
         CmdOutput::with_output(1, "", "denied"),
     ] {
         let m = MockCommandRunner::new();
@@ -493,18 +494,25 @@ async fn stale_dump_script_deletes_only_old_dumps() {
     let dir = TempDir::new("dmp_real");
     wdump(dir.path(), "old.dmp", &dump64(0xD1, b""), 40);
     wdump(dir.path(), "fresh.dmp", &dump64(0xD1, b""), 0);
-    let out = crate::utils::cmd::run_powershell(
-        &mod_in(dir.path(), MockCommandRunner::new()).delete_stale_dumps_script(),
-        Duration::from_secs(60),
-    )
-    .await
-    .unwrap();
+    let script =
+        ps_json_script(&mod_in(dir.path(), MockCommandRunner::new()).delete_stale_dumps_script());
+    let out = crate::utils::cmd::run_powershell(&script, Duration::from_secs(60))
+        .await
+        .unwrap();
     let left: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .flatten()
         .map(|e| e.file_name())
         .collect();
-    assert!(out.success && deleted_and_left(&out.stdout) == Some((1, 0)) && left == ["fresh.dmp"]);
+    assert!(
+        out.success
+            && parse_ps_json::<DumpCleanupResult>(&out.stdout)
+                == Ok(DumpCleanupResult {
+                    deleted: 1,
+                    left: 0
+                })
+            && left == ["fresh.dmp"]
+    );
 }
 
 #[tokio::test]

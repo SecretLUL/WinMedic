@@ -15,7 +15,7 @@ const ETH: &str = "{E9CE66A4-C563-4C8B-B099-1206C25056CE}";
 const WLAN: &str = "{7D6A3B1C-0000-0000-0000-000000000001}";
 const ETH2: &str = "{7D6A3B1C-0000-0000-0000-000000000002}";
 const STATIC: &str = "{11111111-2222-3333-4444-555555555555}";
-const WLAN_OFF: &str = "{7D6A3B1C-0000-0000-0000-000000000001}|Disabled|Down|||WLAN\r\n";
+const WLAN_OFF: &str = r#"{"guid":"{7D6A3B1C-0000-0000-0000-000000000001}","status":"Disabled","admin_status":"Down","dhcp":false,"addresses":[],"name":"WLAN"}"#;
 const NRPT_G: &str = "{A1B2C3D4-1111-2222-3333-444444444444}";
 const NRPT_CORP: &str = "{B2C3D4E5-1111-2222-3333-444444444444}";
 const NRPT_DA: &str = "{C3D4E5F6-1111-2222-3333-444444444444}";
@@ -92,8 +92,14 @@ fn srv_rst() -> CmdOutput {
 fn r_cat() -> String {
     load_fx!("reg_query_winsock_catalog.bin")
 }
+fn ad_json(items: &[&str]) -> String {
+    format!("[{}]", items.join(","))
+}
+fn r_ad_item() -> &'static str {
+    r#"{"guid":"{E9CE66A4-C563-4C8B-B099-1206C25056CE}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["192.168.1.10"],"name":"Ethernet"}"#
+}
 fn r_ad() -> String {
-    load_fx!("powershell_adapters.bin")
+    ad_json(&[r_ad_item()])
 }
 fn r_wh() -> String {
     load_fx!("reg_query_winhttp_direct.bin")
@@ -108,7 +114,10 @@ fn apipa() -> String {
     r_ad().replace("192.168.1.10", "169.254.83.107")
 }
 fn ad_off() -> String {
-    r_ad().replace("|Up|Up|Enabled|192.168.1.10|", "|Disabled|Down|||")
+    r_ad().replace(
+        r#""status":"Up","admin_status":"Up","dhcp":true,"addresses":["192.168.1.10"]"#,
+        r#""status":"Disabled","admin_status":"Down","dhcp":false,"addresses":[]"#,
+    )
 }
 
 fn cat_edit(entry: &str, f: impl Fn(&str) -> String) -> String {
@@ -453,7 +462,7 @@ async fn resolver_and_ps_scripts() {
     for s in [
         server_probe_script("10.0.0.53"),
         reset_dns_script("{A'B}"),
-        ADAPTERS_SCRIPT.into(),
+        crate::utils::cmd::ps_json_script(ADAPTERS_SCRIPT),
         enable_adapter_script("{A'B}"),
         dns_probe_script("dns.google"),
     ] {
@@ -611,50 +620,70 @@ fn adapter_parsers_and_colliding_ids() {
     assert!(
         off[0].switched_off()
             && parse_adapters(&ad_off()).is_empty()
-            && parse_physical_adapters("E|En|1.2.3.4").is_empty()
+            && parse_physical_adapters("not json").is_empty()
     );
-    for (suf, fail, usable) in [
-        ("Disabled|169.254.10.20|E2", false, false),
-        ("Enabled|169.254.1.1,192.168.1.20|W", false, true),
-        ("Enabled||W", false, false),
-        ("Enabled|169.254.1.1|LAN | Dock", true, false),
+    for (item, fail, usable) in [
+        (
+            r#"{"guid":"{A}","status":"Up","admin_status":"Up","dhcp":false,"addresses":["169.254.10.20"],"name":"E2"}"#,
+            false,
+            false,
+        ),
+        (
+            r#"{"guid":"{A}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["169.254.1.1","192.168.1.20"],"name":"W"}"#,
+            false,
+            true,
+        ),
+        (
+            r#"{"guid":"{A}","status":"Up","admin_status":"Up","dhcp":true,"addresses":[],"name":"W"}"#,
+            false,
+            false,
+        ),
+        (
+            r#"{"guid":"{A}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["169.254.1.1"],"name":"LAN | Dock"}"#,
+            true,
+            false,
+        ),
     ] {
-        let a = &parse_adapters(&format!("{{A}}|Up|Up|{suf}"))[0];
+        let a = &parse_adapters(item)[0];
         assert_eq!((a.dhcp_failed(), a.has_usable_address()), (fail, usable));
     }
-    let odd = parse_physical_adapters("{A}|Up|Up|Enabled|169.254.1.1|LAN | Dock").remove(0);
+    let odd = parse_physical_adapters(r#"{"guid":"{A}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["169.254.1.1"],"name":"LAN | Dock"}"#).remove(0);
     assert_eq!(
         (odd.name.as_str(), no_dhcp_issue_id(&odd).as_str()),
         ("LAN | Dock", "net_no_dhcp_a")
     );
     let two = parse_physical_adapters(&format!(
-        "{ETH}|Up|Up|Enabled|192.168.1.10|E 2\r\n{ETH2}|Up|Up|Enabled|169.254.7.7|E-2\r\n"
+        r#"[{{"guid":"{ETH}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["192.168.1.10"],"name":"E 2"}},{{"guid":"{ETH2}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["169.254.7.7"],"name":"E-2"}}]"#
     ));
     assert!(
         no_dhcp_issue_id(&two[0]) != no_dhcp_issue_id(&two[1])
             && adapter_off_issue_id(&two[0]) != adapter_off_issue_id(&two[1])
             && dead_dns_issue_id(&two[0]) != dead_dns_issue_id(&two[1])
     );
-    let cjk =
-        parse_physical_adapters("{1}|Disabled|Down|||以太网\r\n{2}|Disabled|Down|||无线网\r\n");
+    let cjk = parse_physical_adapters(
+        r#"[{"guid":"{1}","status":"Disabled","admin_status":"Down","name":"以太网"},{"guid":"{2}","status":"Disabled","admin_status":"Down","name":"无线网"}]"#,
+    );
     assert_ne!(adapter_off_issue_id(&cjk[0]), adapter_off_issue_id(&cjk[1]));
 }
 
 #[tokio::test]
 async fn adapter_scan_and_repair() {
-    let br = format!(
-        "{}{WLAN_OFF}",
-        r_ad().replace("|Enabled|192.168.1.10|", "|||")
-    );
-    let ad2 = format!("{}{ETH2}|Up|Up|Enabled|169.254.7.7|E2\r\n", r_ad());
-    let w2 = format!("{}{WLAN_OFF}", r_ad());
+    let br = ad_json(&[
+        r#"{"guid":"{E9CE66A4-C563-4C8B-B099-1206C25056CE}","status":"Up","admin_status":"Up","dhcp":false,"addresses":[],"name":"Ethernet"}"#,
+        WLAN_OFF,
+    ]);
+    let ad2 = ad_json(&[
+        r_ad_item(),
+        r#"{"guid":"{7D6A3B1C-0000-0000-0000-000000000002}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["169.254.7.7"],"name":"E2"}"#,
+    ]);
+    let w2 = ad_json(&[r_ad_item(), WLAN_OFF]);
     let (ed, eo, wo, e2d) = (
         id_of("net_no_dhcp", ETH),
         id_of("net_adapter_disabled", ETH),
         id_of("net_adapter_disabled", WLAN),
         id_of("net_no_dhcp", ETH2),
     );
-    let cmd = ps(ADAPTERS_SCRIPT);
+    let cmd = ps(&crate::utils::cmd::ps_json_script(ADAPTERS_SCRIPT));
     let (w, i) = (Severity::Warning, Severity::Info);
     for (o, net, exp) in [
         (ok(r_ad()), Net::On, None),
@@ -701,9 +730,12 @@ async fn adapter_scan_and_repair() {
         m.add_response_after(tr, PHYS, ok(aft));
         m
     };
-    let b2 = format!("{ETH}|Up|Up|Enabled|192.168.1.10|E2\r\n{ETH2}|Disabled|Down|||E-2\r\n");
-    let a2 =
-        format!("{ETH}|Up|Up|Enabled|192.168.1.10|E2\r\n{ETH2}|Up|Up|Enabled|192.168.1.20|E-2\r\n");
+    let b2 = format!(
+        r#"[{{"guid":"{ETH}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["192.168.1.10"],"name":"E2"}},{{"guid":"{ETH2}","status":"Disabled","admin_status":"Down","dhcp":false,"addresses":[],"name":"E-2"}}]"#
+    );
+    let a2 = format!(
+        r#"[{{"guid":"{ETH}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["192.168.1.10"],"name":"E2"}},{{"guid":"{ETH2}","status":"Up","admin_status":"Up","dhcp":true,"addresses":["192.168.1.20"],"name":"E-2"}}]"#
+    );
     for (id, m, eok, mid_cmd) in [
         (
             &ed,
@@ -774,7 +806,9 @@ async fn static_dns_scan_and_repair() {
     }
 
     let (sad, stcp) = (
-        format!("{STATIC}|Up|Up|Disabled|192.168.1.50|Ethernet\r\n"),
+        format!(
+            r#"[{{"guid":"{STATIC}","status":"Up","admin_status":"Up","dhcp":false,"addresses":["192.168.1.50"],"name":"Ethernet"}}]"#
+        ),
         format!(
             "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\{STATIC}\r\n    NameServer    REG_SZ    10.0.0.53\r\n\r\n"
         ),
