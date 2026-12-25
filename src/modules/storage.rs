@@ -4,7 +4,7 @@ use crate::modules::system_cleaner::{
     CleanStats, TEMP_FILE_MIN_AGE, clean_temp_dir, cleanup_result, scan_temp_dir, sweep_blocking,
 };
 use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress, send_progress};
-use crate::utils::cmd::{CommandRunner, SystemCommandRunner, ps_single_quoted};
+use crate::utils::cmd::{CommandRunner, SystemCommandRunner, parse_ps_json, ps_single_quoted};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, read_events, system_log_query};
 use crate::utils::fs_stats::{format_bytes, measure_dirs};
@@ -80,26 +80,12 @@ const OVER_PROVISIONING_HINT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// contiguous for Microsoft's standard shrink-and-recreate procedure.
 const CONTIGUOUS_GAP_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Queries disks (`MSFT_Disk`), partitions (`MSFT_Partition`), and volumes
-/// (`Win32_Volume`) via language-independent numeric enums and GPT GUIDs.
-///
-/// Joining `MSFT_Partition` against `Win32_Volume` by volume device path
-/// (`\\?\Volume{...}\`) reports free space for unmounted system partitions
-/// (including FAT32 ESPs and WinRE) without assigning a drive letter. When a
-/// WinRE partition has less than 250 MB free, the script also calls
-/// `GetSupportedSize` on drive-lettered partitions on that disk (best-effort,
-/// since `GetSupportedSize` requires elevation) so the advice can report
-/// whether the OS partition can actually be shrunk online.
-///
-/// Output format:
-/// - `DISK|disk_number|partition_style|disk_size`
-/// - `PART|disk_number|partition_number|offset|size|drive_letter|gpt_type|free_space|volume_capacity|max_shrink`
-const SPECIAL_PARTITIONS_SCRIPT: &str = "$vols = @{}; Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop | ForEach-Object { if ($_.DeviceID) { $vols[$_.DeviceID.TrimEnd('\\').ToLowerInvariant()] = $_ } }; $disks = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Disk -ErrorAction Stop); $parts = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Partition -ErrorAction Stop); $lowWinReDisks = @{}; foreach ($p in $parts) { if ($p.GptType -and $p.GptType.Equals('{de94bba4-06d1-4d40-a16a-bfd50179d6ac}', [System.StringComparison]::OrdinalIgnoreCase)) { $v = $null; foreach ($ap in @($p.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $isLow = if ($v -and $null -ne $v.FreeSpace) { [int64]$v.FreeSpace -lt 262144000 } else { [int64]$p.Size -gt 0 -and [int64]$p.Size -lt 262144000 }; if ($isLow) { $lowWinReDisks[$p.DiskNumber] = $true } } }; foreach ($d in $disks) { 'DISK|{0}|{1}|{2}' -f $d.Number, $d.PartitionStyle, $d.Size }; foreach ($p in $parts) { $v = $null; foreach ($ap in @($p.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $dl = if ($p.DriveLetter -and [int]$p.DriveLetter -gt 0) { [string]$p.DriveLetter } else { '' }; $shrink = ''; if ($lowWinReDisks.ContainsKey($p.DiskNumber) -and $dl -ne '') { try { $sr = Invoke-CimMethod -InputObject $p -MethodName GetSupportedSize -ErrorAction Stop; if ($null -ne $sr.SizeMin) { $avail = [int64]$p.Size - [int64]$sr.SizeMin; $shrink = if ($avail -gt 0) { $avail } else { 0 } } } catch {} }; 'PART|{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}' -f $p.DiskNumber, $p.PartitionNumber, $p.Offset, $p.Size, $dl, $p.GptType, $(if ($v -and $null -ne $v.FreeSpace) { $v.FreeSpace } else { '' }), $(if ($v -and $null -ne $v.Capacity) { $v.Capacity } else { '' }), $shrink }";
+/// Queries disks, partitions, and unmounted volume free space as JSON.
+/// Runs `GetSupportedSize` only on drive-lettered partitions sharing a disk with a low WinRE partition.
+const SPECIAL_PARTITIONS_SCRIPT: &str = "$vols = @{}; Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop | ForEach-Object { if ($_.DeviceID) { $vols[$_.DeviceID.TrimEnd('\\').ToLowerInvariant()] = $_ } }; $disks = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Disk -ErrorAction Stop); $parts = @(Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_Partition -ErrorAction Stop); $lowWinReDisks = @{}; foreach ($p in $parts) { if ($p.GptType -and $p.GptType.Equals('{de94bba4-06d1-4d40-a16a-bfd50179d6ac}', [System.StringComparison]::OrdinalIgnoreCase)) { $v = $null; foreach ($ap in @($p.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $isLow = if ($v -and $null -ne $v.FreeSpace) { [int64]$v.FreeSpace -lt 262144000 } else { [int64]$p.Size -gt 0 -and [int64]$p.Size -lt 262144000 }; if ($isLow) { $lowWinReDisks[$p.DiskNumber] = $true } } }; [PSCustomObject]@{ disks = @($disks | ForEach-Object { [PSCustomObject]@{ disk_number = [uint32]$_.Number; partition_style = [uint32]$_.PartitionStyle; size_bytes = [uint64]$_.Size } }); partitions = @($parts | ForEach-Object { $v = $null; foreach ($ap in @($_.AccessPaths)) { if ($ap) { $k = $ap.TrimEnd('\\').ToLowerInvariant(); if ($vols.ContainsKey($k)) { $v = $vols[$k]; break } } }; $dl = if ($_.DriveLetter -and [int]$_.DriveLetter -gt 0) { [string]$_.DriveLetter } else { $null }; $shrink = $null; if ($lowWinReDisks.ContainsKey($_.DiskNumber) -and $dl) { try { $sr = Invoke-CimMethod -InputObject $_ -MethodName GetSupportedSize -ErrorAction Stop; if ($null -ne $sr.SizeMin) { $avail = [int64]$_.Size - [int64]$sr.SizeMin; $shrink = if ($avail -gt 0) { [uint64]$avail } else { 0 } } } catch {} }; [PSCustomObject]@{ disk_number = [uint32]$_.DiskNumber; partition_number = [uint32]$_.PartitionNumber; offset_bytes = [uint64]$_.Offset; size_bytes = [uint64]$_.Size; drive_letter = $dl; gpt_type = if ($_.GptType) { [string]$_.GptType } else { $null }; free_bytes = if ($v -and $null -ne $v.FreeSpace) { [uint64]$v.FreeSpace } else { $null }; volume_bytes = if ($v -and $null -ne $v.Capacity) { [uint64]$v.Capacity } else { $null }; max_shrink_bytes = $shrink } }) }";
 
-/// Queries physical disk media and bus types via CIM numeric enums (`MediaType`
-/// 3=HDD, 4=SSD, 5=SCM; `BusType` 17=NVMe) so SSD detection never depends on
-/// display language or product-name heuristics.
-const DISK_MEDIA_SCRIPT: &str = "Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_PhysicalDisk -ErrorAction Stop | ForEach-Object { '{0}|{1}|{2}' -f $_.MediaType, $_.BusType, $_.FriendlyName }";
+/// Queries physical disk media/bus numeric enums (`MediaType` 3=HDD, 4=SSD, 5=SCM; `BusType` 17=NVMe).
+const DISK_MEDIA_SCRIPT: &str = "Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_PhysicalDisk -ErrorAction Stop | ForEach-Object { [PSCustomObject]@{ media_type = [string]$_.MediaType; bus_type = [string]$_.BusType; name = [string]$_.FriendlyName } }";
 
 /// Reads `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\NtfsDisableDeleteNotify`
 /// as a language-independent fallback when `fsutil` does not answer. Missing
@@ -148,37 +134,18 @@ pub fn storage_errors_query() -> Vec<String> {
     )
 }
 
-/// Every physical disk as `serial number|unique id|health|status|name`, e.g.
-/// `0025_38B3_31B2_867A.|eui.002538B331B2867A|Healthy|OK|Samsung SSD 980 PRO
-/// 2TB`. `HealthStatus` and `OperationalStatus` are enum names, the same in
-/// every display language. The name comes last, so one with a `|` in it
-/// still parses.
-const PHYSICAL_DISKS_SCRIPT: &str = "Get-PhysicalDisk -ErrorAction Stop | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.SerialNumber, $_.UniqueId, $_.HealthStatus, $_.OperationalStatus, $_.FriendlyName }";
+/// Every physical disk as JSON; `HealthStatus` and `OperationalStatus` are language-independent enum names.
+const PHYSICAL_DISKS_SCRIPT: &str = "Get-PhysicalDisk -ErrorAction Stop | ForEach-Object { [PSCustomObject]@{ serial = [string]$_.SerialNumber; unique_id = [string]$_.UniqueId; health = [string]$_.HealthStatus; status = [string]$_.OperationalStatus; name = [string]$_.FriendlyName } }";
 
-/// One line of `PHYSICAL_DISKS_SCRIPT`'s output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Physical disk record deserialized from `PHYSICAL_DISKS_SCRIPT`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct PhysicalDisk {
     pub serial: String,
     pub unique_id: String,
     pub health: String,
     pub status: String,
     pub name: String,
-}
-
-pub fn parse_physical_disks(output: &str) -> Vec<PhysicalDisk> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.trim().splitn(5, '|').map(str::trim);
-            Some(PhysicalDisk {
-                serial: fields.next()?.to_string(),
-                unique_id: fields.next()?.to_string(),
-                health: fields.next()?.to_string(),
-                status: fields.next()?.to_string(),
-                name: fields.next()?.to_string(),
-            })
-        })
-        .collect()
 }
 
 impl PhysicalDisk {
@@ -993,13 +960,9 @@ impl StorageModule {
         // start every module asks PowerShell something, and a dying disk is
         // the likeliest to answer late. It used to leave no trace (#266).
         let disks = self
-            .run_cim_query(
-                PHYSICAL_DISKS_SCRIPT,
-                Duration::from_secs(20),
-                "Get-PhysicalDisk",
-            )
-            .await
-            .map(|stdout| parse_physical_disks(&stdout));
+            .runner
+            .ps_json::<Vec<PhysicalDisk>>(PHYSICAL_DISKS_SCRIPT, Duration::from_secs(20))
+            .await;
         match disks {
             Ok(disks) => {
                 for disk in &disks {
@@ -1265,23 +1228,6 @@ impl StorageModule {
         }
     }
 
-    async fn run_cim_query(
-        &self,
-        script: &str,
-        timeout: Duration,
-        label: &str,
-    ) -> Result<String, String> {
-        let out = self.runner.query_powershell(script, timeout).await?;
-        if !out.success {
-            return Err(format!(
-                "{label} failed (exit code {:?}): {}",
-                out.exit_code,
-                out.stderr.lines().next().unwrap_or("").trim()
-            ));
-        }
-        Ok(out.stdout)
-    }
-
     /// Query the real system-drive size (matching `scan()`) and delegate to
     /// [`crate::modules::storage_vss::fix_vss_shadow_storage`].
     async fn fix_vss_shadow_storage(
@@ -1366,37 +1312,32 @@ impl StorageModule {
     }
 
     async fn system_drive_space(&self, _dbg: &DebugTrace) -> Result<SystemDriveSpace, String> {
-        let stdout = self
-            .run_cim_query(
+        let space = self
+            .runner
+            .ps_json::<SystemDriveSpace>(
                 &system_drive_space_script(&self.system_drive),
                 Duration::from_secs(15),
-                "Win32_LogicalDisk",
             )
             .await?;
-        parse_system_drive_space(&stdout)
-            .ok_or_else(|| "Win32_LogicalDisk returned no drive space data".to_string())
+        let drive = drive_of(&space.drive)
+            .ok_or_else(|| "Win32_LogicalDisk returned an invalid drive letter".to_string())?;
+        if space.total_bytes == 0 {
+            return Err("Win32_LogicalDisk returned zero total drive size".to_string());
+        }
+        Ok(SystemDriveSpace { drive, ..space })
     }
 
     async fn partition_layout(&self, _dbg: &DebugTrace) -> Result<PartitionLayout, String> {
-        let stdout = self
-            .run_cim_query(
-                SPECIAL_PARTITIONS_SCRIPT,
-                Duration::from_secs(20),
-                "MSFT_Partition / Win32_Volume query",
-            )
-            .await?;
-        Ok(parse_partition_layout(&stdout))
+        self.runner
+            .ps_json::<RawPartitionLayout>(SPECIAL_PARTITIONS_SCRIPT, Duration::from_secs(20))
+            .await
+            .map(PartitionLayout::from)
     }
 
     async fn disk_media(&self, _dbg: &DebugTrace) -> Result<Vec<DiskMedia>, String> {
-        let stdout = self
-            .run_cim_query(
-                DISK_MEDIA_SCRIPT,
-                Duration::from_secs(20),
-                "MSFT_PhysicalDisk",
-            )
-            .await?;
-        Ok(parse_disk_media(&stdout))
+        self.runner
+            .ps_json(DISK_MEDIA_SCRIPT, Duration::from_secs(20))
+            .await
     }
 
     /// Whether NTFS TRIM (`DisableDeleteNotify`) is disabled (`1`) or enabled
@@ -1438,35 +1379,19 @@ impl StorageModule {
     }
 }
 
-/// Asks WMI for the free and total bytes of `drive` (e.g. `C:`), independent
-/// of where the pagefile lives.
+/// Asks WMI for the free and total bytes of `drive` (e.g. `C:`), independent of pagefile location.
 fn system_drive_space_script(drive: &str) -> String {
     format!(
-        "Get-CimInstance -ClassName Win32_LogicalDisk -Filter \"DeviceID='{drive}'\" -ErrorAction Stop | ForEach-Object {{ '{{0}}|{{1}}|{{2}}' -f $_.DeviceID, $_.FreeSpace, $_.Size }}"
+        "Get-CimInstance -ClassName Win32_LogicalDisk -Filter \"DeviceID='{drive}'\" -ErrorAction Stop | ForEach-Object {{ [PSCustomObject]@{{ drive = [string]$_.DeviceID; free_bytes = [uint64]$_.FreeSpace; total_bytes = [uint64]$_.Size }} }}"
     )
 }
 
 /// Free and total space reported for the Windows system drive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct SystemDriveSpace {
     pub drive: String,
     pub free_bytes: u64,
     pub total_bytes: u64,
-}
-
-/// Parses `C:|free_bytes|total_bytes` from `system_drive_space_script`.
-pub fn parse_system_drive_space(output: &str) -> Option<SystemDriveSpace> {
-    output.lines().find_map(|line| {
-        let mut fields = line.trim().splitn(3, '|').map(str::trim);
-        let drive = drive_of(fields.next()?)?;
-        let free_bytes = fields.next()?.parse::<u64>().ok()?;
-        let total_bytes = fields.next()?.parse::<u64>().ok().filter(|&s| s > 0)?;
-        Some(SystemDriveSpace {
-            drive,
-            free_bytes,
-            total_bytes,
-        })
-    })
 }
 
 /// Advice-only finding when `%SystemDrive%` is low (< 10 GB) or critically low
@@ -1590,135 +1515,99 @@ fn special_kind_from_gpt_type(gpt_type: &str) -> Option<SpecialPartitionKind> {
     }
 }
 
-fn parse_opt_u64(field: Option<&str>) -> Option<u64> {
-    field
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok())
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct RawPartitionLayout {
+    disks: Vec<RawDisk>,
+    partitions: Vec<RawPartition>,
 }
 
-/// Parses both the current tagged output (`DISK|...` and `PART|...`) of
-/// `SPECIAL_PARTITIONS_SCRIPT` and the legacy 6-field special-partition lines
-/// (`disk|partition|gpt_type|partition_size|free_bytes|volume_capacity`).
-pub fn parse_partition_layout(output: &str) -> PartitionLayout {
-    let mut layout = PartitionLayout::default();
+#[derive(Debug, serde::Deserialize)]
+struct RawDisk {
+    disk_number: u32,
+    partition_style: u32,
+    size_bytes: u64,
+}
 
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+#[derive(Debug, serde::Deserialize)]
+struct RawPartition {
+    disk_number: u32,
+    partition_number: u32,
+    offset_bytes: u64,
+    size_bytes: u64,
+    #[serde(default)]
+    drive_letter: Option<String>,
+    #[serde(default)]
+    gpt_type: Option<String>,
+    #[serde(default)]
+    free_bytes: Option<u64>,
+    #[serde(default)]
+    volume_bytes: Option<u64>,
+    #[serde(default)]
+    max_shrink_bytes: Option<u64>,
+}
+
+impl From<RawPartitionLayout> for PartitionLayout {
+    fn from(raw: RawPartitionLayout) -> Self {
+        let disks = raw
+            .disks
+            .into_iter()
+            .map(|d| DiskLayoutDisk {
+                disk_number: d.disk_number,
+                partition_style: match d.partition_style {
+                    1 => DiskPartitionStyle::Mbr,
+                    2 => DiskPartitionStyle::Gpt,
+                    other => DiskPartitionStyle::Unknown(other),
+                },
+                size_bytes: d.size_bytes,
+            })
+            .collect();
+        let mut special = Vec::new();
+        let partitions = raw
+            .partitions
+            .into_iter()
+            .map(|p| {
+                let drive_letter = p
+                    .drive_letter
+                    .as_deref()
+                    .and_then(|s| s.chars().next())
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .map(|c| c.to_ascii_uppercase());
+                let gpt_type = p.gpt_type.filter(|s| !s.is_empty());
+                if let Some(kind) = gpt_type.as_deref().and_then(special_kind_from_gpt_type) {
+                    special.push(SpecialPartition {
+                        disk_number: p.disk_number,
+                        partition_number: p.partition_number,
+                        kind,
+                        partition_bytes: p.size_bytes,
+                        free_bytes: p.free_bytes,
+                        volume_bytes: p.volume_bytes,
+                    });
+                }
+                DiskPartitionEntry {
+                    disk_number: p.disk_number,
+                    partition_number: p.partition_number,
+                    offset_bytes: p.offset_bytes,
+                    size_bytes: p.size_bytes,
+                    drive_letter,
+                    gpt_type,
+                    free_bytes: p.free_bytes,
+                    volume_bytes: p.volume_bytes,
+                    max_shrink_bytes: p.max_shrink_bytes,
+                }
+            })
+            .collect();
+        Self {
+            disks,
+            partitions,
+            special,
         }
-        if let Some(rest) = line.strip_prefix("DISK|") {
-            let mut fields = rest.splitn(3, '|').map(str::trim);
-            let (Some(disk_s), Some(style_s), Some(size_s)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let (Ok(disk_number), Ok(style_num), Ok(size_bytes)) = (
-                disk_s.parse::<u32>(),
-                style_s.parse::<u32>(),
-                size_s.parse::<u64>(),
-            ) else {
-                continue;
-            };
-            let partition_style = match style_num {
-                1 => DiskPartitionStyle::Mbr,
-                2 => DiskPartitionStyle::Gpt,
-                other => DiskPartitionStyle::Unknown(other),
-            };
-            layout.disks.push(DiskLayoutDisk {
-                disk_number,
-                partition_style,
-                size_bytes,
-            });
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("PART|") {
-            let mut fields = rest.splitn(9, '|').map(str::trim);
-            let (Some(disk_s), Some(part_s), Some(offset_s), Some(size_s)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let (Ok(disk_number), Ok(partition_number), Ok(offset_bytes), Ok(size_bytes)) = (
-                disk_s.parse::<u32>(),
-                part_s.parse::<u32>(),
-                offset_s.parse::<u64>(),
-                size_s.parse::<u64>(),
-            ) else {
-                continue;
-            };
-            let drive_letter = fields
-                .next()
-                .and_then(|s| s.chars().next())
-                .filter(|c| c.is_ascii_alphabetic())
-                .map(|c| c.to_ascii_uppercase());
-            let gpt_type = fields
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let free_bytes = parse_opt_u64(fields.next());
-            let volume_bytes = parse_opt_u64(fields.next());
-            let max_shrink_bytes = parse_opt_u64(fields.next());
-
-            if let Some(kind) = gpt_type.as_deref().and_then(special_kind_from_gpt_type) {
-                layout.special.push(SpecialPartition {
-                    disk_number,
-                    partition_number,
-                    kind,
-                    partition_bytes: size_bytes,
-                    free_bytes,
-                    volume_bytes,
-                });
-            }
-
-            layout.partitions.push(DiskPartitionEntry {
-                disk_number,
-                partition_number,
-                offset_bytes,
-                size_bytes,
-                drive_letter,
-                gpt_type,
-                free_bytes,
-                volume_bytes,
-                max_shrink_bytes,
-            });
-            continue;
-        }
-
-        // Legacy 6-field special-partition format:
-        // `disk|partition|gpt_type|partition_size|free_bytes|volume_capacity`
-        let mut fields = line.splitn(6, '|').map(str::trim);
-        let Some(disk_number) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Some(partition_number) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Some(kind) = fields.next().and_then(special_kind_from_gpt_type) else {
-            continue;
-        };
-        let Some(partition_bytes) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
-            continue;
-        };
-        let free_bytes = parse_opt_u64(fields.next());
-        let volume_bytes = parse_opt_u64(fields.next());
-        layout.special.push(SpecialPartition {
-            disk_number,
-            partition_number,
-            kind,
-            partition_bytes,
-            free_bytes,
-            volume_bytes,
-        });
     }
-
-    layout
 }
 
-pub fn parse_special_partitions(output: &str) -> Vec<SpecialPartition> {
-    parse_partition_layout(output).special
+/// Parses JSON emitted by `SPECIAL_PARTITIONS_SCRIPT` into a [`PartitionLayout`].
+pub fn parse_partition_layout(output: &str) -> Result<PartitionLayout, String> {
+    parse_ps_json::<RawPartitionLayout>(output).map(PartitionLayout::from)
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -2291,7 +2180,8 @@ pub fn special_partition_findings_with_layout(
 }
 
 /// Media and bus classification of a physical disk from `DISK_MEDIA_SCRIPT`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct DiskMedia {
     pub media_type: String,
     pub bus_type: String,
@@ -2312,25 +2202,6 @@ impl DiskMedia {
             || bus == "17"
             || bus.eq_ignore_ascii_case("NVMe")
     }
-}
-
-/// Parses `media_type|bus_type|friendly_name` lines from `DISK_MEDIA_SCRIPT`.
-pub fn parse_disk_media(output: &str) -> Vec<DiskMedia> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let mut fields = trimmed.splitn(3, '|').map(str::trim);
-            Some(DiskMedia {
-                media_type: fields.next()?.to_string(),
-                bus_type: fields.next()?.to_string(),
-                name: fields.next()?.to_string(),
-            })
-        })
-        .collect()
 }
 
 /// Parses `fsutil behavior query DisableDeleteNotify` language-independently.
