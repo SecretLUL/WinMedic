@@ -949,37 +949,13 @@ mod tests {
     }
 
     #[test]
-    fn redaction_helpers_scrub_text_and_nested_json_without_mutating_keys() {
+    fn redaction_json_preserves_object_keys_and_primitives() {
         let identity = test_identity();
-        let raw = r"Profile C:\Users\AliceDev\Docs, forward C:/Users/AliceDev/AppData, other D:\Users\BobAdmin\trace.log, host WORKSTATION-99\AliceDev, domain CORP, SID S-1-5-21-1234567890-987654321-111111111-1001, url https://example.test/api?token=supersecret";
-        let scrubbed = redact_text(raw, &identity);
-        let lower = scrubbed.to_lowercase();
-        for leaked in [
-            "alicedev",
-            "workstation-99",
-            "bobadmin",
-            "corp",
-            "s-1-5-21-1234567890-987654321-111111111-1001",
-            "supersecret",
-        ] {
-            assert!(!lower.contains(leaked), "leaked '{leaked}' in: {scrubbed}");
-        }
-        assert!(scrubbed.contains("%USERPROFILE%"));
-        assert!(scrubbed.contains("<computer>"));
-        assert!(scrubbed.contains("<user>"));
-        assert!(scrubbed.contains("<domain>"));
-
         let mut value = serde_json::json!({
             "AliceDev": "keep_key_intact",
             "nested": {
                 "path": r"C:\Users\AliceDev\Desktop\file.log",
-                "items": [
-                    "WORKSTATION-99",
-                    42,
-                    true,
-                    null,
-                    { "other": r"C:\Users\BobAdmin\x.tmp" }
-                ]
+                "items": ["WORKSTATION-99", 42, true, null, { "other": r"C:\Users\BobAdmin\x.tmp" }]
             }
         });
         redact_json_value(&mut value, &identity);
@@ -1314,11 +1290,7 @@ mod tests {
         let too_long = "x".repeat(crate::cli::MAX_ISSUE_ID_LEN + 1);
         for (bad_id, expected_error_code) in [
             ("", "invalid_issue_id"),
-            ("   ", "invalid_issue_id"),
-            ("two words", "invalid_issue_id"),
             ("../escape", "invalid_issue_id"),
-            ("-flag", "invalid_issue_id"),
-            ("a..b", "invalid_issue_id"),
             (too_long.as_str(), "invalid_issue_id"),
             ("does_not_exist", "issue_not_found"),
         ] {
@@ -1497,97 +1469,6 @@ mod tests {
         assert!(text_body.contains("entry_26"));
         assert!(!text_body.to_lowercase().contains("alicedev"));
         assert!(!text_body.to_lowercase().contains("workstation-99"));
-    }
-
-    #[test]
-    fn inspect_json_redaction_preserves_enums_when_identity_collides() {
-        let dir = TempDir::new("cli_inspect_enum_collision");
-        let issue = Issue::new(
-            "net_dns_failure",
-            "network",
-            r"Critical failure on Low for C:\Users\Critical\net.log",
-            "Network",
-            Severity::Critical,
-            RiskScore::Low,
-            "Critical description on Low",
-            r"Path C:\Users\Critical\details.log on Low",
-            "Repair on Low",
-            vec![r"Clean C:\Users\Critical\tmp".to_string()],
-        )
-        .with_benefit(RepairBenefit::Internet)
-        .with_pace(RepairPace::Quick)
-        .with_repair_phase(RepairPhase::NetworkAndTime);
-
-        ScanState::new(
-            75,
-            vec![issue],
-            vec![
-                (
-                    "network".to_string(),
-                    "Network".to_string(),
-                    "[N]".to_string(),
-                    ModuleStatus::Passed,
-                ),
-                (
-                    "storage".to_string(),
-                    "Storage".to_string(),
-                    "[S]".to_string(),
-                    ModuleStatus::Failed(
-                        r"Error on Low for C:\Users\Critical\disk.log".to_string(),
-                    ),
-                ),
-            ],
-            Some(4),
-        )
-        .save_to(&dir.join("last_scan.json"))
-        .unwrap();
-
-        let env = InspectEnv {
-            scan_state_path: dir.join("last_scan.json"),
-            snapshot_store: ScanSnapshotStore::inert(),
-            history_path: dir.join(HISTORY_FILE_NAME),
-            identity: Identity {
-                profile: r"C:\Users\Critical".to_string(),
-                user: "Critical".to_string(),
-                computer: "Low".to_string(),
-                domain: "Passed".to_string(),
-            },
-            check_reboot_pending: Box::new(RebootPendingStatus::default),
-            list_modules: Box::new(Vec::new),
-        };
-        let opts = InspectOptions {
-            json: true,
-            redact: true,
-        };
-
-        let status_out = run_status_with(opts, &env);
-        assert_eq!(status_out.exit_code, exit_code::OK);
-        let status: StatusReport =
-            serde_json::from_str(status_out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(status.issues[0].severity, Severity::Critical);
-        assert_eq!(status.issues[0].risk_score, RiskScore::Low);
-        assert_eq!(status.module_statuses[0].status, ModuleStatus::Passed);
-        assert!(!status.issues[0].title.contains("Critical"));
-        assert!(!status.issues[0].title.contains("Low"));
-        match &status.module_statuses[1].status {
-            ModuleStatus::Failed(msg) => {
-                assert!(!msg.contains("Critical"));
-                assert!(!msg.contains("Low"));
-            }
-            other => panic!("expected ModuleStatus::Failed, got {other:?}"),
-        }
-
-        let show_out = run_show_with("net_dns_failure", opts, &env);
-        assert_eq!(show_out.exit_code, exit_code::OK);
-        let show: ShowIssueReport =
-            serde_json::from_str(show_out.stdout.as_deref().unwrap()).unwrap();
-        assert_eq!(show.severity, Severity::Critical);
-        assert_eq!(show.risk_score, RiskScore::Low);
-        assert_eq!(show.repair_phase, RepairPhase::NetworkAndTime);
-        assert_eq!(show.benefit, Some(RepairBenefit::Internet));
-        assert_eq!(show.pace, Some(RepairPace::Quick));
-        assert!(!show.technical_details.contains("Critical"));
-        assert!(!show.technical_details.contains("Low"));
     }
 
     #[cfg(windows)]

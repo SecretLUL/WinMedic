@@ -921,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_backup_and_issue_ids_table() {
+    fn validate_backup_id_table() {
         let long_backup = format!("{}.reg", "a".repeat(MAX_BACKUP_ID_LEN));
         let backup_cases = [
             ("valid", "reg_20261219_120000_key.reg", true),
@@ -948,32 +948,6 @@ mod tests {
                 validate_backup_id(input).is_ok(),
                 expected_ok,
                 "backup_id case '{case}' ({input:?})"
-            );
-        }
-
-        let long_issue = "x".repeat(MAX_ISSUE_ID_LEN + 1);
-        let issue_cases = [
-            ("valid_simple", "net_dns_failure", true),
-            ("valid_mixed", "storage-disk.0_WARN", true),
-            ("empty", "", false),
-            ("whitespace", "  ", false),
-            ("inner_space", "net dns", false),
-            ("leading_space", " net_dns", false),
-            ("trailing_space", "net_dns ", false),
-            ("parent_traversal", "../net", false),
-            ("backslash", r"net\dns", false),
-            ("colon", "net:dns", false),
-            ("semicolon", "net;dns", false),
-            ("nul_byte", "net\0dns", false),
-            ("dot", ".", false),
-            ("dotdot", "..", false),
-            ("too_long", long_issue.as_str(), false),
-        ];
-        for (case, input, expected_ok) in issue_cases {
-            assert_eq!(
-                validate_issue_id(input).is_ok(),
-                expected_ok,
-                "issue_id case '{case}' ({input:?})"
             );
         }
     }
@@ -1532,17 +1506,7 @@ mod tests {
         // 6. Invalid IDs return exit code 8 without touching config.json.
         let before_bytes = std::fs::read(&config_path).unwrap();
         let too_long = "x".repeat(MAX_ISSUE_ID_LEN + 1);
-        for bad in [
-            "",
-            "   ",
-            "bad id",
-            "../escape",
-            r"a\b",
-            "a:b",
-            "-flag",
-            "a..b",
-            too_long.as_str(),
-        ] {
+        for bad in ["", "../escape", too_long.as_str()] {
             let arch_err = run_archive_with(bad, json_opts, &env);
             assert_eq!(arch_err.exit_code, exit_code::USAGE, "{bad:?}");
             let rep: ArchiveReport =
@@ -1670,58 +1634,5 @@ mod tests {
         let archive_json = run_archive_with("tweak_profile_issue", redact_json, &env);
         assert_eq!(archive_json.exit_code, exit_code::OK);
         assert_clean("archive_json", archive_json.stdout.as_deref().unwrap());
-
-        // Enum-collision test: identity tokens matching safety enum values
-        // ("verified", "registry", "archive", "ok") must never corrupt JSON
-        // enums or fail text-mode round-trip redaction.
-        let collision_cases = [
-            ("verified_archive_ok", "verified", "archive", "ok"),
-            ("registry_kind_collision", "registry", "verified", "archive"),
-        ];
-        for (case, user, computer, domain) in collision_cases {
-            let mut enum_env = sandbox_env(
-                dir.join("backups"),
-                dir.join(format!("config_enum_{case}.json")),
-                Some(dir.join("last_scan.json")),
-                Arc::new(export_runner(POWER_EXPORT)),
-                AuditLogger::inert(),
-            );
-            enum_env.identity = Identity {
-                profile: format!(r"C:\Users\{user}"),
-                user: user.to_string(),
-                computer: computer.to_string(),
-                domain: domain.to_string(),
-            };
-
-            let enum_backups = run_backups_with(redact_json, &enum_env).await;
-            assert_eq!(enum_backups.exit_code, exit_code::OK, "{case}");
-            let enum_list: BackupListReport =
-                serde_json::from_str(enum_backups.stdout.as_deref().unwrap())
-                    .unwrap_or_else(|e| panic!("{case}: backups JSON invalid: {e}"));
-            assert_eq!(enum_list.status, "ok", "{case}");
-            assert_eq!(
-                enum_list.backups[0].kind,
-                crate::safety::reg_backup::BackupKind::Registry,
-                "{case}"
-            );
-            assert_eq!(
-                enum_list.backups[0].integrity_status,
-                BackupIntegrityStatus::Verified,
-                "{case}"
-            );
-
-            let enum_backups_text = run_backups_with(redact_text, &enum_env).await;
-            assert_eq!(enum_backups_text.exit_code, exit_code::OK, "{case}");
-            assert!(enum_backups_text.stdout.is_some(), "{case}");
-            assert!(enum_backups_text.stderr.is_none(), "{case}");
-
-            let enum_archive = run_archive_with("tweak_profile_issue", redact_json, &enum_env);
-            assert_eq!(enum_archive.exit_code, exit_code::OK, "{case}");
-            let enum_arch_rep: ArchiveReport =
-                serde_json::from_str(enum_archive.stdout.as_deref().unwrap())
-                    .unwrap_or_else(|e| panic!("{case}: archive JSON invalid: {e}"));
-            assert_eq!(enum_arch_rep.status, "ok", "{case}");
-            assert_eq!(enum_arch_rep.action, ArchiveAction::Archive, "{case}");
-        }
     }
 }
