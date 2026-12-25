@@ -372,7 +372,11 @@ async fn missing_khronos_keys_are_healthy_but_access_denied_returns_err() {
     );
 }
 
-fn repairable_orphan_store(key: &str, value_name: &str, view: RegView) -> (MockCommandRunner, InMemoryRegistryStore) {
+fn repairable_orphan_store(
+    key: &str,
+    value_name: &str,
+    view: RegView,
+) -> (MockCommandRunner, InMemoryRegistryStore) {
     let mock = MockCommandRunner::new();
     mock.set_devices(vec![ogl::card()]);
     let reg = InMemoryRegistryStore::new();
@@ -386,19 +390,29 @@ async fn repair_backs_up_deletes_and_reads_back_orphaned_icd() {
     let tmp = TempDir::new("vulkan_repair_ok");
     let backups = tmp.path().join("backups");
     let env = make_env(TempVulkanFs::new(tmp.path().join("fs")));
-    let (mock, reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64);
+    let (mock, reg) =
+        repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64);
     let id = orphan_issue_id(VulkanArch::X64, OLD_NV_VK64);
 
-    let res = repair_status(&mock, &reg_for(&reg, Some(&backups)), &env, &id, Some(&backups))
-        .await
-        .unwrap();
+    let res = repair_status(
+        &mock,
+        &reg_for(&reg, Some(&backups)),
+        &env,
+        &id,
+        Some(&backups),
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(&res, Repaired::Changed(msg) if msg.contains("nv-vk64.json") && msg.contains("registry backups")),
         "{res:?}"
     );
     assert_eq!(reg.recorded_exports().len(), 0); // single-value DWORD backup formats directly
     assert_eq!(reg.recorded_deletes().len(), 1);
-    assert_eq!(reg.get_value_sync(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64), None);
+    assert_eq!(
+        reg.get_value_sync(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64),
+        None
+    );
 
     // Verify anchored backup contains the exact deleted DWORD value.
     let records = RegBackupManager::with_dir(backups).list_backups();
@@ -419,7 +433,8 @@ async fn repair_skips_backup_when_disabled_and_aborts_on_backup_failure() {
     let id = orphan_issue_id(VulkanArch::X86, OLD_NV_VK32);
 
     // auto_backup_registry = false -> no backup created, deletion succeeds.
-    let (mock, reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X86, OLD_NV_VK32, RegView::Wow64_32);
+    let (mock, reg) =
+        repairable_orphan_store(VULKAN_DRIVERS_KEY_X86, OLD_NV_VK32, RegView::Wow64_32);
     let msg = repair(&mock, &reg_for(&reg, None), &env, &id, None)
         .await
         .unwrap();
@@ -453,7 +468,8 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     let env = make_env(TempVulkanFs::new(tmp.path().join("fs")));
 
     // 1. Value still reads back after delete -> Err
-    let (stuck_mock, stuck_reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64);
+    let (stuck_mock, stuck_reg) =
+        repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64);
     stuck_reg.make_delete_sticky(VULKAN_DRIVERS_KEY_X64, Some(OLD_NV_VK64), RegView::Wow64_64);
     let err = repair(
         &stuck_mock,
@@ -467,7 +483,8 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     assert!(err.contains("still present"), "{err}");
 
     // 2. Entry actually belongs to active AMD GPU -> refuse to delete
-    let (active_mock, active_reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, AMD_VK64, RegView::Wow64_64);
+    let (active_mock, active_reg) =
+        repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, AMD_VK64, RegView::Wow64_64);
     let err = repair(
         &active_mock,
         &reg_for(&active_reg, None),

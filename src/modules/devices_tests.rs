@@ -1,7 +1,5 @@
 use super::*;
-use crate::modules::opengl_driver::test_support::{
-    ICD, ICD_WOW, KEY, Store, card, pc, repairable,
-};
+use crate::modules::opengl_driver::test_support::{ICD, ICD_WOW, KEY, Store, card, pc, repairable};
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
@@ -102,10 +100,7 @@ async fn scan_d(devs: Vec<Device>) -> Vec<Issue> {
     m.set_devices(devs);
     dm(&m).scan(None).await.unwrap()
 }
-async fn scan_pol(
-    devs: Vec<Device>,
-    store: &InMemoryRegistryStore,
-) -> Vec<Issue> {
+async fn scan_pol(devs: Vec<Device>, store: &InMemoryRegistryStore) -> Vec<Issue> {
     let m = MockCommandRunner::new();
     m.set_devices(devs);
     dm(&m)

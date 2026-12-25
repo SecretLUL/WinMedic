@@ -1076,12 +1076,16 @@ mod tests {
         assert!(
             scan(
                 &mock,
-                &reg_for(&crate::utils::registry::InMemoryRegistryStore::new(), &cfg, None),
+                &reg_for(
+                    &crate::utils::registry::InMemoryRegistryStore::new(),
+                    &cfg,
+                    None
+                ),
                 &cfg,
                 &nc,
             )
-                .await
-                .is_empty()
+            .await
+            .is_empty()
         );
         assert!(nc.notes().is_empty());
 

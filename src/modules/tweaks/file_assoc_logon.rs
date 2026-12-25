@@ -974,7 +974,11 @@ mod tests {
         // HKCU empty-string hijack must be flagged and deleted.
         let hkcu_bak = dir.path().join("hkcu_bak");
         let hkcu = healthy_store();
-        hkcu.insert_default(HKCU_EXEFILE_OPEN_KEY, RegData::Sz(String::new()), RegView::Default);
+        hkcu.insert_default(
+            HKCU_EXEFILE_OPEN_KEY,
+            RegData::Sz(String::new()),
+            RegView::Default,
+        );
         let hkcu_reg = reg_for(&hkcu, &cfg, Some(&hkcu_bak));
         assert_eq!(
             scan(

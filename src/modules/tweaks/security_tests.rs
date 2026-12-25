@@ -616,11 +616,15 @@ async fn temp_profile_ifeo_and_winlogon_shell_scan_and_fix() {
     wl_stale_reg.insert_sz(WINLOGON_KEY, "Shell", "cmd.exe");
     wl_stale_reg.make_write_sticky(WINLOGON_KEY, Some("Shell"), RegView::Default);
     assert!(
-        build_module(MockCommandRunner::new(), &dir.path().join("wl_stale"), false)
-            .with_registry(Arc::new(wl_stale_reg))
-            .fix(WINLOGON_SHELL_ID, None)
-            .await
-            .is_err()
+        build_module(
+            MockCommandRunner::new(),
+            &dir.path().join("wl_stale"),
+            false
+        )
+        .with_registry(Arc::new(wl_stale_reg))
+        .fix(WINLOGON_SHELL_ID, None)
+        .await
+        .is_err()
     );
 }
 

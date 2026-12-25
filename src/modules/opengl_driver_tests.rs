@@ -410,7 +410,10 @@ async fn a_refused_entry_says_what_is_set_already() {
                 data: &RegData,
                 view: RegView,
             ) -> Result<(), String> {
-                if matches!(target, crate::utils::registry::ValueTarget::Named("OpenGLDriverNameWow")) {
+                if matches!(
+                    target,
+                    crate::utils::registry::ValueTarget::Named("OpenGLDriverNameWow")
+                ) {
                     return Err("FEHLER: Zugriff verweigert".to_string());
                 }
                 self.0.set_value(key, target, data, view).await

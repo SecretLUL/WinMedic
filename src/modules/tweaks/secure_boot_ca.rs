@@ -676,7 +676,11 @@ mod tests {
         let bios_store = crate::utils::registry::InMemoryRegistryStore::new();
         bios_store.insert_dword(CONTROL_KEY, "PEFirmwareType", 1);
         let nc = Unchecked::default();
-        assert!(scan(&bios_mock, &reg_for(&bios_store), &nc).await.is_empty());
+        assert!(
+            scan(&bios_mock, &reg_for(&bios_store), &nc)
+                .await
+                .is_empty()
+        );
         assert!(nc.notes().is_empty());
         assert!(
             !bios_mock
@@ -701,7 +705,10 @@ mod tests {
             m.add_response("Confirm-SecureBootUEFI", CmdOutput::ok(ps_json));
             let empty_store = crate::utils::registry::InMemoryRegistryStore::new();
             let nc = Unchecked::default();
-            assert!(scan(&m, &reg_for(&empty_store), &nc).await.is_empty(), "{case}");
+            assert!(
+                scan(&m, &reg_for(&empty_store), &nc).await.is_empty(),
+                "{case}"
+            );
             assert_eq!(
                 nc.notes(),
                 expected_note.into_iter().collect::<Vec<_>>(),

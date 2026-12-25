@@ -396,7 +396,11 @@ async fn fix_restart_uses_runner_for_registry_backup_and_fails_closed() {
 #[tokio::test]
 async fn a_value_that_does_not_change_is_a_failure() {
     let store = reg_store(true, None);
-    store.make_write_sticky(SESSION_POWER_KEY, Some("HiberbootEnabled"), RegView::Default);
+    store.make_write_sticky(
+        SESSION_POWER_KEY,
+        Some("HiberbootEnabled"),
+        RegView::Default,
+    );
     let err = module_with_store(&machine(true), &store, 20)
         .fix("restart_overdue", None)
         .await
@@ -409,7 +413,11 @@ async fn a_value_that_does_not_change_is_a_failure() {
 
 #[tokio::test]
 async fn a_policy_that_forces_fast_startup_is_not_fought() {
-    let mock = machine_with(false, CmdOutput::ok(decode_output(STRIPCHART)), missing_key());
+    let mock = machine_with(
+        false,
+        CmdOutput::ok(decode_output(STRIPCHART)),
+        missing_key(),
+    );
     let store = reg_store(false, Some(1));
     let err = module_with_store(&mock, &store, 20)
         .fix("restart_overdue", None)

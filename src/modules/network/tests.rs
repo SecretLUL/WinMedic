@@ -886,7 +886,9 @@ async fn static_dns_scan_and_repair() {
         store.load_reg_query(&tcp, RegView::Default);
         if v6 {
             store.insert_sz(
-                &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{g}"),
+                &format!(
+                    r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{g}"
+                ),
                 "NameServer",
                 "2001:db8::53",
             );
@@ -1181,13 +1183,21 @@ async fn proxy_and_pac_scan_and_repair() {
                 if matches!(c, Rc::Ref) {
                     store.fail_writes_matching("", "Access is denied.");
                 } else if matches!(c, Rc::Rb) {
-                    store.make_write_sticky(INTERNET_SETTINGS_KEY, Some("ProxyEnable"), RegView::Default);
+                    store.make_write_sticky(
+                        INTERNET_SETTINGS_KEY,
+                        Some("ProxyEnable"),
+                        RegView::Default,
+                    );
                 }
             } else if tr == "delete" {
                 if matches!(c, Rc::Ref) {
                     store.fail_deletes_matching("", "Access is denied.");
                 } else if matches!(c, Rc::Rb) {
-                    store.make_delete_sticky(INTERNET_SETTINGS_KEY, Some("AutoConfigURL"), RegView::Default);
+                    store.make_delete_sticky(
+                        INTERNET_SETTINGS_KEY,
+                        Some("AutoConfigURL"),
+                        RegView::Default,
+                    );
                 }
             }
             let r = NetworkModule::with_runner(Arc::new(m.clone()))
@@ -1206,9 +1216,13 @@ async fn proxy_and_pac_scan_and_repair() {
             };
             let _ = bk;
             match c {
-                Rc::Ok => assert!(exported && mutated && bkp_n(&bd) == 1 && (tr == "reset proxy" || r.is_ok())),
+                Rc::Ok => assert!(
+                    exported && mutated && bkp_n(&bd) == 1 && (tr == "reset proxy" || r.is_ok())
+                ),
                 Rc::Bkp => assert!(r.is_err() && !mutated && bkp_n(&bd) == 0),
-                Rc::NoBkp => assert!(!exported && mutated && bkp_n(&bd) == 0 && (tr == "reset proxy" || r.is_ok())),
+                Rc::NoBkp => assert!(
+                    !exported && mutated && bkp_n(&bd) == 0 && (tr == "reset proxy" || r.is_ok())
+                ),
                 Rc::Rb => assert!(r.is_err() && exported && mutated && bkp_n(&bd) == 1),
                 Rc::Ref => assert!(r.is_err() && exported && bkp_n(&bd) == 1),
                 Rc::NoOp => {}
@@ -1440,7 +1454,9 @@ async fn ncsi_and_not_checked_notes() {
         let recs = RegBackupManager::with_dir(bp).list_backups();
         match c {
             Rc::Ok => {
-                assert!(r.is_ok() && wrote && recs.len() == 1 && recs[0].key_path == NCSI_INTERNET_KEY)
+                assert!(
+                    r.is_ok() && wrote && recs.len() == 1 && recs[0].key_path == NCSI_INTERNET_KEY
+                )
             }
             Rc::Bkp => assert!(r.is_err() && !wrote),
             Rc::NoBkp => assert!(r.is_ok() && wrote && recs.is_empty()),
