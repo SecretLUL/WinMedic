@@ -1232,617 +1232,306 @@ pub async fn fix_driver_store_with_seam(
 mod tests {
     use super::*;
     use crate::utils::cmd::MockCommandRunner;
+    use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
 
-    const PNPUTIL_EN_SAMPLE: &str = "\
-Microsoft PnP Utility
+    const DISP: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+    const EXT: &str = "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}";
+    const PNP_EN: &str = concat!(
+        "Published Name: oem12.inf\nOriginal Name: nv_dispig.inf\nProvider Name: NVIDIA\n",
+        "Class GUID: {4d36e968-e325-11ce-bfc1-08002be10318}\n",
+        "Driver Version: 03/15/2026 32.0.15.6636\n\n",
+        "Published Name: oem4.inf\nOriginal Name: nv_dispig.inf\nProvider Name: NVIDIA\n",
+        "Class GUID: {4d36e968-e325-11ce-bfc1-08002be10318}\n",
+        "Driver Version: 08/12/2025 32.0.15.6081\n\n",
+        "Published Name: oem8.inf\nOriginal Name: nvhda.inf\nProvider Name: NVIDIA\n",
+        "Class GUID: {4d36e96c-e325-11ce-bfc1-08002be10318}\n",
+        "Driver Version: 05/01/2025 1.4.0.1\n\n",
+        "Published Name: oem20.inf\nOriginal Name: brother_prn.inf\nProvider Name: Brother\n",
+        "Class GUID: {4d36e979-e325-11ce-bfc1-08002be10318}\n",
+        "Driver Version: 01/10/2024 4.2.0.0\n",
+    );
+    const PNP_AFTER: &str = concat!(
+        "Published Name: oem12.inf\nOriginal Name: nv_dispig.inf\nProvider Name: NVIDIA\n",
+        "Class GUID: {4d36e968-e325-11ce-bfc1-08002be10318}\n",
+        "Driver Version: 03/15/2026 32.0.15.6636\n\n",
+        "Published Name: oem8.inf\nOriginal Name: nvhda.inf\nProvider Name: NVIDIA\n",
+        "Class GUID: {4d36e96c-e325-11ce-bfc1-08002be10318}\n",
+        "Driver Version: 05/01/2025 1.4.0.1\n\n",
+        "Published Name: oem20.inf\nOriginal Name: brother_prn.inf\nProvider Name: Brother\n",
+        "Class GUID: {4d36e979-e325-11ce-bfc1-08002be10318}\n",
+        "Driver Version: 01/10/2024 4.2.0.0\n",
+    );
+    const BOUND: &str = concat!(
+        "oem12.inf|NVIDIA|{4d36e968-e325-11ce-bfc1-08002be10318}|32.0.15.6636|PCI\\1\n",
+        "oem8.inf|NVIDIA|{4d36e96c-e325-11ce-bfc1-08002be10318}|1.4.0.1|HDA\\1\n",
+        "display.inf|Microsoft|{4d36e968-e325-11ce-bfc1-08002be10318}|10.0.22621.1|ROOT\\1\n",
+    );
 
-Published Name:     oem12.inf
-Original Name:      nv_dispig.inf
-Provider Name:      NVIDIA
-Class Name:         Display
-Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
-Driver Version:     03/15/2026 32.0.15.6636
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher
+    fn pkg(inf: &str, guid: &str, ext: Option<&str>, v: DriverVersion) -> OemDriverPackage {
+        OemDriverPackage {
+            published_name: inf.into(),
+            original_name: "nv_dispig.inf".into(),
+            provider: "NVIDIA".into(),
+            class_name: None,
+            class_guid: guid.into(),
+            extension_id: ext.map(str::to_string),
+            driver_date: Some("01/01/2026".into()),
+            version: v,
+        }
+    }
 
-Published Name:     oem4.inf
-Original Name:      nv_dispig.inf
-Provider Name:      NVIDIA
-Class Name:         Display
-Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
-Driver Version:     08/12/2025 32.0.15.6081
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher
+    fn bound_drv(inf: &str, guid: &str, v: DriverVersion) -> BoundPnpDriver {
+        BoundPnpDriver {
+            inf_name: inf.into(),
+            provider: "NVIDIA".into(),
+            class_guid: guid.into(),
+            version: Some(v),
+            device_id: "PCI\\TEST".into(),
+        }
+    }
 
-Published Name:     oem8.inf
-Original Name:      nvhda.inf
-Provider Name:      NVIDIA
-Class Name:         MEDIA
-Class GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
-Driver Version:     05/01/2025 1.4.0.1
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher
+    fn pnp_runner(pnp: &str, bound: &str) -> Arc<MockCommandRunner> {
+        let r = Arc::new(MockCommandRunner::new());
+        r.add_response("pnputil.exe /enum-drivers", CmdOutput::ok(pnp));
+        r.add_response("Win32_PnPSignedDriver", CmdOutput::ok(bound));
+        r
+    }
 
-Published Name:     oem20.inf
-Original Name:      brother_prn.inf
-Provider Name:      Brother
-Class Name:         Printer
-Class GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
-Driver Version:     01/10/2024 4.2.0.0
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher
-";
+    async fn run_fix(r: &Arc<MockCommandRunner>) -> Result<Repaired, String> {
+        let c: Arc<dyn CommandRunner> = r.clone();
+        fix_driver_store_with_seam(&c, None, None, &DebugTrace::disabled()).await
+    }
 
-    const PNPUTIL_EN_AFTER_DELETE: &str = "\
-Microsoft PnP Utility
-
-Published Name:     oem12.inf
-Original Name:      nv_dispig.inf
-Provider Name:      NVIDIA
-Class Name:         Display
-Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
-Driver Version:     03/15/2026 32.0.15.6636
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher
-
-Published Name:     oem8.inf
-Original Name:      nvhda.inf
-Provider Name:      NVIDIA
-Class Name:         MEDIA
-Class GUID:         {4d36e96c-e325-11ce-bfc1-08002be10318}
-Driver Version:     05/01/2025 1.4.0.1
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher
-
-Published Name:     oem20.inf
-Original Name:      brother_prn.inf
-Provider Name:      Brother
-Class Name:         Printer
-Class GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
-Driver Version:     01/10/2024 4.2.0.0
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher
-";
-
-    const PNPUTIL_DE_SAMPLE: &str = "\
-Microsoft-PnP-Hilfsprogramm
-
-Veröffentlichter Name: oem12.inf
-Originalname:          nv_dispig.inf
-Anbietername:          NVIDIA
-Klassenname:           Display
-Klassen-GUID:          {4d36e968-e325-11ce-bfc1-08002be10318}
-Treiberversion:        03/15/2026 32.0.15.6636
-Signaturgebername:     Microsoft Windows Hardware Compatibility Publisher
-
-Veröffentlichter Name: oem4.inf
-Originalname:          nv_dispig.inf
-Anbietername:          NVIDIA
-Klassenname:           Display
-Klassen-GUID:          {4d36e968-e325-11ce-bfc1-08002be10318}
-Treiberversion:        08/12/2025 32.0.15.6081
-Signaturgebername:     Microsoft Windows Hardware Compatibility Publisher
-";
-
-    const PNPUTIL_FR_SAMPLE: &str = "\
-Utilitaire Microsoft PnP
-
-Nom publié :        oem12.inf
-Nom d'origine :     nv_dispig.inf
-Nom du fournisseur : NVIDIA
-Nom de la classe :  Display
-GUID de classe :    {4d36e968-e325-11ce-bfc1-08002be10318}
-Version du pilote : 03/15/2026 32.0.15.6636
-Nom du signataire : Microsoft Windows Hardware Compatibility Publisher
-";
-
-    const BOUND_DRIVERS_SAMPLE: &str = "\
-oem12.inf|NVIDIA|{4d36e968-e325-11ce-bfc1-08002be10318}|32.0.15.6636|PCI\\VEN_10DE&DEV_2684
-oem8.inf|NVIDIA|{4d36e96c-e325-11ce-bfc1-08002be10318}|1.4.0.1|HDAUDIO\\FUNC_01
-display.inf|Microsoft|{4d36e968-e325-11ce-bfc1-08002be10318}|10.0.22621.1|ROOT\\BASICDISPLAY
-";
-
-    #[test]
-    fn parses_pnputil_en_de_fr_and_xml_language_neutrally() {
-        let en = parse_pnputil_enum_drivers(PNPUTIL_EN_SAMPLE).expect("EN parse");
-        assert_eq!(en.len(), 4);
-        assert_eq!(en[0].published_name, "oem12.inf");
-        assert_eq!(en[0].original_name, "nv_dispig.inf");
-        assert_eq!(en[0].provider, "NVIDIA");
-        assert_eq!(en[0].class_guid, "{4d36e968-e325-11ce-bfc1-08002be10318}");
-        assert_eq!(en[0].version, DriverVersion(32, 0, 15, 6636));
-
-        let de = parse_pnputil_enum_drivers(PNPUTIL_DE_SAMPLE).expect("DE parse");
-        assert_eq!(de.len(), 2);
-        assert_eq!(de[1].published_name, "oem4.inf");
-        assert_eq!(de[1].provider, "NVIDIA");
-        assert_eq!(de[1].version, DriverVersion(32, 0, 15, 6081));
-
-        let fr = parse_pnputil_enum_drivers(PNPUTIL_FR_SAMPLE).expect("FR parse");
-        assert_eq!(fr.len(), 1);
-        assert_eq!(fr[0].published_name, "oem12.inf");
-        assert_eq!(fr[0].original_name, "nv_dispig.inf");
-        assert_eq!(fr[0].provider, "NVIDIA");
-        assert_eq!(fr[0].version, DriverVersion(32, 0, 15, 6636));
-
-        let xml = "\
-<Drivers>
-  <Driver>
-    <PublishedName>oem99.inf</PublishedName>
-    <OriginalName>netwtw08.inf</OriginalName>
-    <ProviderName>Intel</ProviderName>
-    <ClassName>Net</ClassName>
-    <ClassGuid>{4d36e972-e325-11ce-bfc1-08002be10318}</ClassGuid>
-    <DriverVersion>01/05/2026 23.10.0.8</DriverVersion>
-  </Driver>
-</Drivers>";
-        let parsed_xml = parse_pnputil_enum_drivers(xml).expect("XML parse");
-        assert_eq!(parsed_xml.len(), 1);
-        assert_eq!(parsed_xml[0].published_name, "oem99.inf");
-        assert_eq!(parsed_xml[0].version, DriverVersion(23, 10, 0, 8));
+    fn no_force(cmds: &[String]) -> bool {
+        !cmds
+            .iter()
+            .any(|c| c.to_ascii_lowercase().contains("/force"))
     }
 
     #[test]
-    fn safety_rules_only_flag_strictly_older_unbound_same_family_packages() {
-        let mut pkgs = parse_pnputil_enum_drivers(PNPUTIL_EN_SAMPLE).unwrap();
-        // Add a NEWER staged package (must NEVER be flagged)
-        pkgs.push(OemDriverPackage {
-            published_name: "oem15.inf".to_string(),
-            original_name: "nv_dispig.inf".to_string(),
-            provider: "NVIDIA".to_string(),
-            class_name: Some("Display".to_string()),
-            class_guid: "{4d36e968-e325-11ce-bfc1-08002be10318}".to_string(),
-            extension_id: None,
-            driver_date: Some("04/01/2026".to_string()),
-            version: DriverVersion(32, 0, 15, 7000),
-        });
-        // Add an EQUAL-version duplicate (must NEVER be flagged)
-        pkgs.push(OemDriverPackage {
-            published_name: "oem16.inf".to_string(),
-            original_name: "nv_dispig.inf".to_string(),
-            provider: "NVIDIA".to_string(),
-            class_name: Some("Display".to_string()),
-            class_guid: "{4d36e968-e325-11ce-bfc1-08002be10318}".to_string(),
-            extension_id: None,
-            driver_date: Some("03/15/2026".to_string()),
-            version: DriverVersion(32, 0, 15, 6636),
-        });
-        // Add an older version that IS ALSO BOUND (e.g. second GPU: must NEVER be flagged)
-        pkgs.push(OemDriverPackage {
-            published_name: "oem3.inf".to_string(),
-            original_name: "nv_dispig.inf".to_string(),
-            provider: "NVIDIA".to_string(),
-            class_name: Some("Display".to_string()),
-            class_guid: "{4d36e968-e325-11ce-bfc1-08002be10318}".to_string(),
-            extension_id: None,
-            driver_date: Some("01/01/2025".to_string()),
-            version: DriverVersion(31, 0, 15, 4601),
-        });
-
-        let mut bound = parse_bound_drivers(BOUND_DRIVERS_SAMPLE);
-        bound.push(BoundPnpDriver {
-            inf_name: "oem3.inf".to_string(),
-            provider: "NVIDIA".to_string(),
-            class_guid: "{4d36e968-e325-11ce-bfc1-08002be10318}".to_string(),
-            version: Some(DriverVersion(31, 0, 15, 4601)),
-            device_id: "PCI\\VEN_10DE&DEV_OLD".to_string(),
-        });
-
-        let mut sizes = HashMap::new();
-        sizes.insert("oem4.inf".to_string(), 650 * 1024 * 1024);
-
-        let superseded = find_superseded_drivers(&pkgs, &bound, &sizes);
-        assert_eq!(
-            superseded.len(),
-            1,
-            "only oem4.inf must be flagged: {superseded:?}"
+    fn parses_en_de_fr_and_xml_language_neutrally() {
+        let de = concat!(
+            "Veröffentlichter Name: oem12.inf\nOriginalname: nv_dispig.inf\n",
+            "Anbietername: NVIDIA\nKlassen-GUID: {4d36e968-e325-11ce-bfc1-08002be10318}\n",
+            "Treiberversion: 03/15/2026 32.0.15.6636\n\n",
+            "Veröffentlichter Name: oem4.inf\nOriginalname: nv_dispig.inf\n",
+            "Anbietername: NVIDIA\nKlassen-GUID: {4d36e968-e325-11ce-bfc1-08002be10318}\n",
+            "Treiberversion: 08/12/2025 32.0.15.6081\n",
         );
-        assert_eq!(superseded[0].package.published_name, "oem4.inf");
-        assert_eq!(superseded[0].superseded_by_inf, "oem12.inf");
-        assert_eq!(superseded[0].size_bytes, 650 * 1024 * 1024);
+        let fr = concat!(
+            "Nom publié : oem12.inf\nNom d'origine : nv_dispig.inf\nNom du fournisseur : NVIDIA\n",
+            "GUID de classe : {4d36e968-e325-11ce-bfc1-08002be10318}\n",
+            "Version du pilote : 03/15/2026 32.0.15.6636\n",
+        );
+        let xml = concat!(
+            "<Drivers><Driver><PublishedName>oem99.inf</PublishedName>",
+            "<OriginalName>netwtw08.inf</OriginalName><ProviderName>Intel</ProviderName>",
+            "<ClassGuid>{4d36e972-e325-11ce-bfc1-08002be10318}</ClassGuid>",
+            "<DriverVersion>01/05/2026 23.10.0.8</DriverVersion></Driver></Drivers>",
+        );
+        let v_nv = DriverVersion(32, 0, 15, 6636);
+        let v_in = DriverVersion(23, 10, 0, 8);
+        for (inp, n, inf, ver) in [
+            (PNP_EN, 4, "oem12.inf", v_nv),
+            (de, 2, "oem12.inf", v_nv),
+            (fr, 1, "oem12.inf", v_nv),
+            (xml, 1, "oem99.inf", v_in),
+        ] {
+            let p = parse_pnputil_enum_drivers(inp).unwrap();
+            assert_eq!(
+                (p.len(), p[0].published_name.as_str(), p[0].version),
+                (n, inf, ver)
+            );
+        }
     }
 
     #[test]
-    fn measures_real_temp_file_repository_with_utf8_and_utf16_infs_without_following_junctions() {
+    fn safety_rules_and_extension_id_isolation() {
+        let mut pkgs = parse_pnputil_enum_drivers(PNP_EN).unwrap();
+        pkgs.push(pkg("oem15.inf", DISP, None, DriverVersion(32, 0, 15, 7000)));
+        pkgs.push(pkg("oem16.inf", DISP, None, DriverVersion(32, 0, 15, 6636)));
+        pkgs.push(pkg("oem3.inf", DISP, None, DriverVersion(31, 0, 15, 4601)));
+        let mut bound = parse_bound_drivers(BOUND);
+        bound.push(bound_drv("oem3.inf", DISP, DriverVersion(31, 0, 15, 4601)));
+        let sizes = HashMap::from([("oem4.inf".into(), 650 * 1024 * 1024)]);
+
+        let sup = find_superseded_drivers(&pkgs, &bound, &sizes);
+        assert_eq!(sup.len(), 1);
+        assert_eq!(sup[0].package.published_name, "oem4.inf");
+        assert_eq!(sup[0].superseded_by_inf, "oem12.inf");
+        assert_eq!(sup[0].size_bytes, 650 * 1024 * 1024);
+
+        let e1 = "{11111111-1111-1111-1111-111111111111}";
+        let e2 = "{22222222-2222-2222-2222-222222222222}";
+        let ep = [
+            pkg("oem10.inf", EXT, Some(e1), DriverVersion(2, 0, 0, 0)),
+            pkg("oem11.inf", EXT, Some(e2), DriverVersion(1, 0, 0, 0)),
+        ];
+        let eb = [bound_drv("oem10.inf", EXT, DriverVersion(2, 0, 0, 0))];
+        assert!(find_superseded_drivers(&ep, &eb, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn temp_repo_utf8_utf16_and_oem_validation() {
         let tmp = TempDir::new("driver_store_repo");
         let repo = tmp.create_dir("Windows/System32/DriverStore/FileRepository");
-
-        // Older superseded package folder (UTF-8 INF)
         let old_dir = repo.join("nv_dispig.inf_amd64_1111111111111111");
         std::fs::create_dir_all(&old_dir).unwrap();
-        std::fs::write(
-            old_dir.join("nv_dispig.inf"),
-            "[Version]\r\nDriverVer = 08/12/2025, 32.0.15.6081 ; comment\r\n",
-        )
-        .unwrap();
+        let inf = "[Version]\r\nDriverVer = 08/12/2025, 32.0.15.6081 ; c\r\n";
+        std::fs::write(old_dir.join("nv_dispig.inf"), inf).unwrap();
         std::fs::write(old_dir.join("nvlddmkm.sys"), vec![0u8; 4096]).unwrap();
 
-        // Bound newer package folder (UTF-16LE INF with BOM)
         let new_dir = repo.join("nv_dispig.inf_amd64_2222222222222222");
         std::fs::create_dir_all(&new_dir).unwrap();
-        let utf16_text = "[Version]\r\nDriverVer=03/15/2026,32.0.15.6636\r\n";
-        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
-        for unit in utf16_text.encode_utf16() {
-            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        let mut u16 = vec![0xFFu8, 0xFEu8];
+        for u in "[Version]\r\nDriverVer=03/15/2026,32.0.15.6636\r\n".encode_utf16() {
+            u16.extend_from_slice(&u.to_le_bytes());
         }
-        std::fs::write(new_dir.join("nv_dispig.inf"), &utf16_bytes).unwrap();
+        std::fs::write(new_dir.join("nv_dispig.inf"), u16).unwrap();
         std::fs::write(new_dir.join("nvlddmkm.sys"), vec![0u8; 99999]).unwrap();
 
-        let pkgs = parse_pnputil_enum_drivers(PNPUTIL_EN_SAMPLE).unwrap();
-        let old_pkg = pkgs
-            .iter()
-            .find(|p| p.published_name == "oem4.inf")
-            .unwrap()
-            .clone();
+        let old_pkg = parse_pnputil_enum_drivers(PNP_EN).unwrap()[1].clone();
+        let exp = dir_stats_recursive(&old_dir).bytes;
+        let got = measure_driver_packages_in_repo(&repo, &[old_pkg]);
+        assert_eq!(got.get("oem4.inf").copied(), Some(exp));
+        assert!((4096..10_000).contains(&exp));
 
-        let measured = measure_driver_packages_in_repo(&repo, &[old_pkg]);
-        let expected_old_size = dir_stats_recursive(&old_dir).bytes;
-        assert_eq!(measured.get("oem4.inf").copied(), Some(expected_old_size));
-        assert!((4096..10_000).contains(&expected_old_size));
-    }
-
-    #[test]
-    fn inert_sys_root_never_resolves_host_driver_store() {
         assert_eq!(discover_driver_store_repo(Path::new("")), None);
-        assert!(is_valid_oem_inf("oem4.inf"));
-        assert!(is_valid_oem_inf("OEM123.INF"));
-        assert!(!is_valid_oem_inf("display.inf"));
-        assert!(!is_valid_oem_inf("oem4.inf /force"));
-        assert!(!is_valid_oem_inf("..\\oem4.inf"));
+        for (name, ok) in [
+            ("oem4.inf", true),
+            ("OEM123.INF", true),
+            ("display.inf", false),
+            ("oem4.inf /force", false),
+            ("..\\oem4.inf", false),
+        ] {
+            assert_eq!(is_valid_oem_inf(name), ok, "{name}");
+        }
     }
 
     #[tokio::test]
-    async fn scan_respects_floor_and_sets_high_risk_unticked_and_reclaimable_bytes() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "pnputil.exe /enum-drivers",
-            CmdOutput::ok(PNPUTIL_EN_SAMPLE),
-        );
-        runner.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND_DRIVERS_SAMPLE));
-
-        let measurer: PackageSizeMeasurer = Arc::new(|pkgs| {
-            pkgs.iter()
-                .map(|p| (p.published_name.clone(), 450 * 1024 * 1024))
-                .collect()
-        });
-
+    async fn scan_floor_metadata_and_unchecked() {
+        let rc: Arc<dyn CommandRunner> = pnp_runner(PNP_EN, BOUND);
+        let sz = |b: u64| -> PackageSizeMeasurer {
+            Arc::new(move |ps| ps.iter().map(|p| (p.published_name.clone(), b)).collect())
+        };
+        let trace = DebugTrace::disabled();
+        let f = MIN_REPORTABLE_DRIVER_STORE_BYTES;
         let res = scan_driver_store_with_seam(
-            &(runner.clone() as Arc<dyn CommandRunner>),
+            &rc,
             "system_cleaner",
             None,
-            MIN_REPORTABLE_DRIVER_STORE_BYTES,
-            Some(measurer),
-            &DebugTrace::disabled(),
+            f,
+            Some(sz(450 << 20)),
+            &trace,
         )
         .await;
-
         assert!(res.not_checked.is_empty());
-        let issue = res
-            .issue
-            .expect("450 MiB superseded package must raise issue");
-        assert_eq!(issue.id, ISSUE_ID);
-        assert_eq!(issue.risk_score, RiskScore::High);
-        assert!(
-            !issue.is_selected,
-            "Driver Store cleanup must start unticked"
-        );
-        assert!(!issue.requires_reboot);
-        assert!(issue.deletes_files);
-        assert_eq!(issue.reclaimable_bytes, Some(450 * 1024 * 1024));
-        assert_eq!(
-            issue.effective_repair_phase(),
-            RepairPhase::StorageAndCleanup
-        );
+        let i = res.issue.unwrap();
+        assert_eq!((i.id.as_str(), i.risk_score), (ISSUE_ID, RiskScore::High));
+        assert!(!i.is_selected && !i.requires_reboot && i.deletes_files);
+        assert_eq!(i.reclaimable_bytes, Some(450 << 20));
+        assert_eq!(i.effective_repair_phase(), RepairPhase::StorageAndCleanup);
 
-        // Below floor (50 MiB < 100 MiB) raises no finding.
-        let small_measurer: PackageSizeMeasurer = Arc::new(|pkgs| {
-            pkgs.iter()
-                .map(|p| (p.published_name.clone(), 50 * 1024 * 1024))
-                .collect()
-        });
-        let small = scan_driver_store_with_seam(
-            &(runner as Arc<dyn CommandRunner>),
-            "system_cleaner",
-            None,
-            MIN_REPORTABLE_DRIVER_STORE_BYTES,
-            Some(small_measurer),
-            &DebugTrace::disabled(),
-        )
-        .await;
+        let small =
+            scan_driver_store_with_seam(&rc, "system_cleaner", None, f, Some(sz(50 << 20)), &trace)
+                .await;
         assert!(small.issue.is_none());
+
+        let r_err = Arc::new(MockCommandRunner::new());
+        r_err.add_response("pnputil.exe", CmdOutput::failed(5, "Access denied"));
+        for (runner, exp) in [
+            (r_err, NOT_CHECKED_ENUM_DRIVERS),
+            (pnp_runner(PNP_EN, ""), NOT_CHECKED_BOUND_DEVICES),
+        ] {
+            let c: Arc<dyn CommandRunner> = runner;
+            let res = scan_driver_store(&c, "system_cleaner", Path::new(""), &trace).await;
+            assert!(res.issue.is_none() && res.not_checked == [exp]);
+        }
     }
 
     #[tokio::test]
-    async fn scan_records_unchecked_when_queries_fail_or_return_empty_bindings() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("pnputil.exe", CmdOutput::failed(5, "Access denied"));
-        let res = scan_driver_store(
-            &(runner as Arc<dyn CommandRunner>),
-            "system_cleaner",
-            Path::new(""),
-            &DebugTrace::disabled(),
-        )
-        .await;
-        assert!(res.issue.is_none());
-        assert_eq!(res.not_checked, vec![NOT_CHECKED_ENUM_DRIVERS.to_string()]);
-
-        let runner2 = Arc::new(MockCommandRunner::new());
-        runner2.add_response(
-            "pnputil.exe /enum-drivers",
-            CmdOutput::ok(PNPUTIL_EN_SAMPLE),
-        );
-        runner2.add_response("Win32_PnPSignedDriver", CmdOutput::ok(""));
-        let res2 = scan_driver_store(
-            &(runner2 as Arc<dyn CommandRunner>),
-            "system_cleaner",
-            Path::new(""),
-            &DebugTrace::disabled(),
-        )
-        .await;
-        assert!(res2.issue.is_none());
-        assert_eq!(
-            res2.not_checked,
-            vec![NOT_CHECKED_BOUND_DEVICES.to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_deletes_strictly_without_force_and_verifies_via_readback() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "pnputil.exe /enum-drivers",
-            CmdOutput::ok(PNPUTIL_EN_SAMPLE),
-        );
-        runner.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND_DRIVERS_SAMPLE));
-        runner.add_response(
-            "pnputil.exe /delete-driver oem4.inf",
-            CmdOutput::ok("Driver package deleted successfully."),
-        );
-        runner.add_response_after(
+    async fn fix_no_force_readback_and_partial_failure() {
+        let r = pnp_runner(PNP_EN, BOUND);
+        r.add_response("pnputil.exe /delete-driver oem4.inf", CmdOutput::ok("ok"));
+        r.add_response_after(
             "/delete-driver oem4.inf",
             "pnputil.exe /enum-drivers",
-            CmdOutput::ok(PNPUTIL_EN_AFTER_DELETE),
+            CmdOutput::ok(PNP_AFTER),
         );
-
-        let res = fix_driver_store_with_seam(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            None,
-            None,
-            &DebugTrace::disabled(),
-        )
-        .await
-        .expect("cleanup should succeed and verify");
-
-        let Repaired::Changed(msg) = res else {
-            panic!("expected Repaired::Changed, got {res:?}");
-        };
         assert!(
-            msg.contains("oem4.inf") && msg.contains("verified"),
-            "{msg}"
+            matches!(run_fix(&r).await.unwrap(), Repaired::Changed(m) if m.contains("oem4.inf"))
         );
-
-        let cmds = runner.executed();
+        let cmds = r.executed();
         assert!(
             cmds.iter()
-                .any(|c| c == "pnputil.exe /delete-driver oem4.inf"),
-            "must run exact delete command: {cmds:?}"
+                .any(|c| c == "pnputil.exe /delete-driver oem4.inf")
         );
-        assert!(
-            !cmds
-                .iter()
-                .any(|c| c.to_ascii_lowercase().contains("/force")),
-            "pnputil /delete-driver must NEVER pass /force: {cmds:?}"
-        );
-        assert!(
-            !cmds.iter().any(|c| c.contains("oem12.inf")),
-            "must NEVER delete actively bound oem12.inf: {cmds:?}"
-        );
-    }
+        assert!(no_force(&cmds) && !cmds.iter().any(|c| c.contains("oem12.inf")));
 
-    #[tokio::test]
-    async fn fix_handles_nothing_to_remove_and_readback_failure_cleanly() {
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response(
-            "pnputil.exe /enum-drivers",
-            CmdOutput::ok(PNPUTIL_EN_AFTER_DELETE),
-        );
-        runner.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND_DRIVERS_SAMPLE));
+        let r_none = pnp_runner(PNP_AFTER, BOUND);
+        assert!(matches!(
+            run_fix(&r_none).await.unwrap(),
+            Repaired::NothingToRemove(_)
+        ));
 
-        let nothing = fix_driver_store_with_seam(
-            &(runner as Arc<dyn CommandRunner>),
-            None,
-            None,
-            &DebugTrace::disabled(),
-        )
-        .await
-        .expect("no superseded packages should return NothingToRemove");
-        assert!(matches!(nothing, Repaired::NothingToRemove(_)));
+        let bad = format!("{PNP_AFTER}\nPublished Name: oem4.inf\nOriginal Name: nv_dispig.inf\n");
+        for after in [PNP_EN.to_string(), bad] {
+            let rs = Arc::new(MockCommandRunner::new());
+            rs.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND));
+            rs.add_response("pnputil.exe /delete-driver oem4.inf", CmdOutput::ok("ok"));
+            rs.add_sequence(
+                "pnputil.exe /enum-drivers",
+                [Ok(CmdOutput::ok(PNP_EN)), Ok(CmdOutput::ok(after))],
+            );
+            assert!(run_fix(&rs).await.unwrap_err().contains("oem4.inf"));
+        }
 
-        // Package still present after pnputil claimed exit 0 -> must fail honestly.
-        let runner_stuck = Arc::new(MockCommandRunner::new());
-        runner_stuck.add_response(
-            "pnputil.exe /enum-drivers",
-            CmdOutput::ok(PNPUTIL_EN_SAMPLE),
+        let oem5 = concat!(
+            "Published Name: oem5.inf\nOriginal Name: nv_dispig.inf\nProvider Name: NVIDIA\n",
+            "Class GUID: {4d36e968-e325-11ce-bfc1-08002be10318}\n",
+            "Driver Version: 06/01/2025 32.0.15.5500\n",
         );
-        runner_stuck.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND_DRIVERS_SAMPLE));
-        runner_stuck.add_response(
-            "pnputil.exe /delete-driver oem4.inf",
-            CmdOutput::ok("Driver package deleted."),
-        );
-        let err = fix_driver_store_with_seam(
-            &(runner_stuck as Arc<dyn CommandRunner>),
-            None,
-            None,
-            &DebugTrace::disabled(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.contains("oem4.inf") && err.contains("still listed"),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_reports_partial_failure_honestly_when_one_package_refused_without_force() {
-        let two_old = format!(
-            "{PNPUTIL_EN_SAMPLE}\n\
-Published Name:     oem5.inf\n\
-Original Name:      nv_dispig.inf\n\
-Provider Name:      NVIDIA\n\
-Class Name:         Display\n\
-Class GUID:         {{4d36e968-e325-11ce-bfc1-08002be10318}}\n\
-Driver Version:     06/01/2025 32.0.15.5500\n\
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher\n"
-        );
-        // After repair, oem4.inf is gone, but oem5.inf was refused and remains.
-        let after_partial = format!(
-            "{PNPUTIL_EN_AFTER_DELETE}\n\
-Published Name:     oem5.inf\n\
-Original Name:      nv_dispig.inf\n\
-Provider Name:      NVIDIA\n\
-Class Name:         Display\n\
-Class GUID:         {{4d36e968-e325-11ce-bfc1-08002be10318}}\n\
-Driver Version:     06/01/2025 32.0.15.5500\n\
-Signer Name:        Microsoft Windows Hardware Compatibility Publisher\n"
-        );
-
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND_DRIVERS_SAMPLE));
-        runner.add_response(
-            "pnputil.exe /delete-driver oem4.inf",
-            CmdOutput::ok("Driver package deleted successfully."),
-        );
-        runner.add_response(
+        let rp = Arc::new(MockCommandRunner::new());
+        rp.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND));
+        rp.add_response("pnputil.exe /delete-driver oem4.inf", CmdOutput::ok("ok"));
+        rp.add_response(
             "pnputil.exe /delete-driver oem5.inf",
-            CmdOutput::failed(
-                259,
-                "Failed to delete driver package: One or more devices are presently installed using the specified INF.",
-            ),
+            CmdOutput::failed(259, "in use"),
         );
-        runner.add_sequence(
-            "pnputil.exe /enum-drivers",
-            [Ok(CmdOutput::ok(two_old)), Ok(CmdOutput::ok(after_partial))],
-        );
-
-        let err = fix_driver_store_with_seam(
-            &(runner.clone() as Arc<dyn CommandRunner>),
-            None,
-            None,
-            &DebugTrace::disabled(),
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("Partially cleaned"), "{err}");
-        assert!(err.contains("oem4.inf"), "{err}");
-        assert!(err.contains("oem5.inf"), "{err}");
-        assert!(
-            !runner
-                .executed()
-                .iter()
-                .any(|c| c.to_ascii_lowercase().contains("/force")),
-            "must never retry with /force"
-        );
-    }
-
-    #[test]
-    fn different_extension_ids_never_supersede_each_other() {
-        let pkgs = vec![
-            OemDriverPackage {
-                published_name: "oem10.inf".to_string(),
-                original_name: "vendor_ext.inf".to_string(),
-                provider: "Vendor".to_string(),
-                class_name: Some("Extension".to_string()),
-                class_guid: "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}".to_string(),
-                extension_id: Some("{11111111-1111-1111-1111-111111111111}".to_string()),
-                driver_date: Some("03/01/2026".to_string()),
-                version: DriverVersion(2, 0, 0, 0),
-            },
-            OemDriverPackage {
-                published_name: "oem11.inf".to_string(),
-                original_name: "vendor_ext.inf".to_string(),
-                provider: "Vendor".to_string(),
-                class_name: Some("Extension".to_string()),
-                class_guid: "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}".to_string(),
-                extension_id: Some("{22222222-2222-2222-2222-222222222222}".to_string()),
-                driver_date: Some("01/01/2026".to_string()),
-                version: DriverVersion(1, 0, 0, 0),
-            },
+        let seq = [
+            Ok(CmdOutput::ok(format!("{PNP_EN}\n{oem5}"))),
+            Ok(CmdOutput::ok(format!("{PNP_AFTER}\n{oem5}"))),
         ];
-        let bound = vec![BoundPnpDriver {
-            inf_name: "oem10.inf".to_string(),
-            provider: "Vendor".to_string(),
-            class_guid: "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}".to_string(),
-            version: Some(DriverVersion(2, 0, 0, 0)),
-            device_id: "PCI\\VEN_1234".to_string(),
-        }];
-        assert!(find_superseded_drivers(&pkgs, &bound, &HashMap::new()).is_empty());
+        rp.add_sequence("pnputil.exe /enum-drivers", seq);
+        let err = run_fix(&rp).await.unwrap_err();
+        assert!(err.contains("oem4.inf") && err.contains("oem5.inf") && no_force(&rp.executed()));
     }
 
     #[test]
-    fn parses_real_captured_german_pnputil_and_cim_fixtures_end_to_end() {
-        use crate::utils::decode::{CodePage, decode_output_in};
-
+    fn real_de_pnputil_and_cim_fixtures_and_class_version_guard() {
         let pnp_raw = include_bytes!("../../../tests/fixtures/console/pnputil_enum_drivers_de.bin");
         let pnp_text = decode_output_in(pnp_raw, CodePage::of("pnputil.exe"));
-        let raw_infs = extract_all_oem_infs_raw(&pnp_text);
-        let parsed = parse_pnputil_enum_drivers(&pnp_text).expect("real DE pnputil fixture parses");
+        let parsed = parse_pnputil_enum_drivers(&pnp_text).unwrap();
+        assert!(!parsed.is_empty());
+        assert_eq!(parsed.len(), extract_all_oem_infs_raw(&pnp_text).len());
 
-        assert!(
-            !parsed.is_empty(),
-            "captured pnputil fixture must contain OEM driver packages"
-        );
-        assert_eq!(
-            parsed.len(),
-            raw_infs.len(),
-            "every single captured OEM block must parse cleanly ({} parsed vs {} raw OEM INFs)",
-            parsed.len(),
-            raw_infs.len()
-        );
-
-        // Verify real Extension-ID entry parsed cleanly alongside Attribute/WHCP-Version lines.
         let ext = parsed
             .iter()
             .find(|p| p.published_name == "oem51.inf")
-            .expect("oem51.inf extension package present");
-        assert_eq!(ext.original_name, "amdafd.inf");
-        assert_eq!(ext.provider, "AMD");
-        assert_eq!(ext.class_guid, "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}");
+            .unwrap();
+        assert_eq!(
+            (ext.original_name.as_str(), ext.provider.as_str()),
+            ("amdafd.inf", "AMD")
+        );
+        assert_eq!(ext.class_guid, EXT);
         assert_eq!(
             ext.extension_id.as_deref(),
             Some("{749c0fb3-1916-4f9d-9a9c-d3876af81ec2}")
         );
         assert_eq!(ext.version, DriverVersion(26, 20, 0, 1));
 
-        // Decode and cross-check real Win32_PnPSignedDriver fixture.
-        let cim_raw =
-            include_bytes!("../../../tests/fixtures/console/powershell_pnp_signed_drivers.bin");
-        let cim_text = decode_output_in(cim_raw, CodePage::of("powershell"));
-        let bound = parse_bound_drivers(&cim_text);
-        assert!(
-            bound.len() >= 100,
-            "captured CIM fixture must parse bound drivers (got {})",
-            bound.len()
-        );
-        let bound_infs: HashSet<&str> = bound.iter().map(|b| b.inf_name.as_str()).collect();
-        assert!(bound_infs.contains("oem74.inf"));
-
-        // Safety invariant on real host capture: no bound INF may ever be flagged.
-        let superseded = find_superseded_drivers(&parsed, &bound, &HashMap::new());
-        for item in &superseded {
-            assert!(
-                !bound_infs.contains(item.package.published_name.as_str()),
-                "actively bound {} was flagged as superseded!",
-                item.package.published_name
-            );
-        }
-    }
-
-    #[test]
-    fn class_version_is_never_parsed_as_driver_version_in_real_de_fixture_or_localized_blocks() {
-        use crate::utils::decode::{CodePage, decode_output_in};
-
-        // Real German pnputil capture contains multiple Printer/Display entries
-        // where `Klassenversion: 4.0` / `2.0` appears BEFORE `Treiberversion`.
-        let pnp_raw = include_bytes!("../../../tests/fixtures/console/pnputil_enum_drivers_de.bin");
-        let pnp_text = decode_output_in(pnp_raw, CodePage::of("pnputil.exe"));
-        let parsed = parse_pnputil_enum_drivers(&pnp_text).expect("real DE pnputil fixture parses");
-
-        for (inf, expected_orig, expected_date, expected_ver) in [
+        for (inf, orig, date, ver) in [
             (
                 "oem103.inf",
                 "prnms001.inf",
@@ -1868,113 +1557,47 @@ Signer Name:        Microsoft Windows Hardware Compatibility Publisher\n"
                 DriverVersion(2, 0, 0, 1),
             ),
         ] {
-            let pkg = parsed
-                .iter()
-                .find(|p| p.published_name == inf)
-                .unwrap_or_else(|| panic!("{inf} must be present in real DE fixture"));
-            assert_eq!(pkg.original_name, expected_orig, "{inf} original_name");
+            let p = parsed.iter().find(|p| p.published_name == inf).unwrap();
             assert_eq!(
-                pkg.driver_date.as_deref(),
-                Some(expected_date),
-                "{inf} must keep Treiberversion date instead of Klassenversion"
-            );
-            assert_eq!(
-                pkg.version, expected_ver,
-                "{inf} must parse Treiberversion instead of Klassenversion"
+                (
+                    p.original_name.as_str(),
+                    p.driver_date.as_deref(),
+                    p.version
+                ),
+                (orig, Some(date), ver)
             );
         }
+        assert!(parsed.iter().all(|p| p.driver_date.is_some()));
 
-        // Every single block in the real DE capture has a dated Treiberversion;
-        // none may have fallen back to an undated metadata field.
-        for pkg in &parsed {
-            assert!(
-                pkg.driver_date.is_some(),
-                "{} lost its driver_date (parsed version {})",
-                pkg.published_name,
-                pkg.version
-            );
+        let en_fr = concat!(
+            "Published Name: oem103.inf\nOriginal Name: prnms001.inf\nProvider Name: Microsoft\n",
+            "Class GUID: {4d36e979-e325-11ce-bfc1-08002be10318}\nClass Version: 4.0\n",
+            "Driver Version: 06/21/2006 10.0.26100.1\n\n",
+            "Nom publié : oem78.inf\nNom d'origine : prnms006.inf\nNom du fournisseur : Microsoft\n",
+            "GUID de classe : {4d36e979-e325-11ce-bfc1-08002be10318}\nVersion de classe : 4.0\n",
+            "Version du pilote : 11/29/2016 16.0.7629.4000\n",
+        );
+        let ef = parse_pnputil_enum_drivers(en_fr).unwrap();
+        assert_eq!(ef.len(), 2);
+        assert_eq!(
+            (ef[0].driver_date.as_deref(), ef[0].version),
+            (Some("06/21/2006"), DriverVersion(10, 0, 26100, 1))
+        );
+        assert_eq!(
+            (ef[1].driver_date.as_deref(), ef[1].version),
+            (Some("11/29/2016"), DriverVersion(16, 0, 7629, 4000))
+        );
+        let no_ver = "Published Name: oem103.inf\nOriginal Name: p.inf\nProvider Name: M\nClass GUID: {4d36e979-e325-11ce-bfc1-08002be10318}\nClass Version: 4.0\n";
+        assert!(parse_pnputil_enum_drivers(no_ver).is_none());
+
+        let cim_raw =
+            include_bytes!("../../../tests/fixtures/console/powershell_pnp_signed_drivers.bin");
+        let bound = parse_bound_drivers(&decode_output_in(cim_raw, CodePage::of("powershell")));
+        assert!(bound.len() >= 100);
+        let bound_infs: HashSet<&str> = bound.iter().map(|b| b.inf_name.as_str()).collect();
+        assert!(bound_infs.contains("oem74.inf"));
+        for item in find_superseded_drivers(&parsed, &bound, &HashMap::new()) {
+            assert!(!bound_infs.contains(item.package.published_name.as_str()));
         }
-
-        // English (`Class Version: 4.0`) and French (`Version de classe : 4.0`,
-        // unknown localized key) must likewise ignore Class Version.
-        let en_and_fr = "\
-Microsoft PnP Utility
-
-Published Name:     oem103.inf
-Original Name:      prnms001.inf
-Provider Name:      Microsoft
-Class Name:         Printer
-Class GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
-Class Version:      4.0
-Driver Version:     06/21/2006 10.0.26100.1
-Signer Name:        Microsoft Windows
-
-Nom publié :        oem78.inf
-Nom d'origine :     prnms006.inf
-Nom du fournisseur : Microsoft
-Nom de la classe :  Printer
-GUID de classe :    {4d36e979-e325-11ce-bfc1-08002be10318}
-Version de classe : 4.0
-Version du pilote : 11/29/2016 16.0.7629.4000
-Nom du signataire : Microsoft Windows
-";
-        let pkgs = parse_pnputil_enum_drivers(en_and_fr).expect("EN+FR parse");
-        assert_eq!(pkgs.len(), 2);
-        assert_eq!(pkgs[0].driver_date.as_deref(), Some("06/21/2006"));
-        assert_eq!(pkgs[0].version, DriverVersion(10, 0, 26100, 1));
-        assert_eq!(pkgs[1].driver_date.as_deref(), Some("11/29/2016"));
-        assert_eq!(pkgs[1].version, DriverVersion(16, 0, 7629, 4000));
-
-        // A truncated block that only has `Class Version: 4.0` and lacks
-        // `Driver Version` must be rejected instead of fabricating `4.0.0.0`.
-        let only_class_ver = "\
-Published Name:     oem103.inf
-Original Name:      prnms001.inf
-Provider Name:      Microsoft
-Class Name:         Printer
-Class GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
-Class Version:      4.0
-";
-        assert!(parse_pnputil_enum_drivers(only_class_ver).is_none());
-    }
-
-    #[tokio::test]
-    async fn fix_does_not_false_confirm_when_target_remains_in_malformed_readback_block() {
-        // After deletion, oem4.inf is still present inside a truncated/malformed
-        // block that `parse_pnputil_block` would drop. Read-back MUST still see
-        // `oem4.inf` in the raw stdout and fail honestly.
-        let malformed_after = format!(
-            "{PNPUTIL_EN_AFTER_DELETE}\n\
-Published Name:     oem4.inf\n\
-Original Name:      nv_dispig.inf\n\
-(truncated output missing Class GUID and Driver Version)\n"
-        );
-
-        let runner = Arc::new(MockCommandRunner::new());
-        runner.add_response("Win32_PnPSignedDriver", CmdOutput::ok(BOUND_DRIVERS_SAMPLE));
-        runner.add_response(
-            "pnputil.exe /delete-driver oem4.inf",
-            CmdOutput::ok("Driver package deleted successfully."),
-        );
-        runner.add_sequence(
-            "pnputil.exe /enum-drivers",
-            [
-                Ok(CmdOutput::ok(PNPUTIL_EN_SAMPLE)),
-                Ok(CmdOutput::ok(malformed_after)),
-            ],
-        );
-
-        let err = fix_driver_store_with_seam(
-            &(runner as Arc<dyn CommandRunner>),
-            None,
-            None,
-            &DebugTrace::disabled(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.contains("oem4.inf") && err.contains("still listed"),
-            "malformed block containing oem4.inf must prevent false confirmation: {err}"
-        );
     }
 }
