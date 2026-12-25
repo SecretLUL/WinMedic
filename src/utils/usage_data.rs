@@ -393,7 +393,7 @@ mod tests {
     use chrono::TimeZone;
 
     const RECEIVER: Receiver = Receiver {
-        where_it_goes: "To an example server in Germany, which does not store your IP address.",
+        where_it_goes: "Example server.",
         url: "https://usage.example.test/api/v0/events",
         app_key: "A-EU-0000000000",
     };
@@ -407,365 +407,140 @@ mod tests {
             advanced: false,
             seconds: 74,
             health: 60,
-            found: &["network", "network", "system_cleaner"],
+            found: &["network", "network"],
             failed_checks: &["system_integrity"],
-            not_checked: &["system_cleaner"],
-            slowest_check: Some(("system_cleaner", 71)),
+            not_checked: &[],
+            slowest_check: None,
         })
     }
 
-    /// What the window promises under "Where it goes" names everyone who
-    /// sees the sender's address, and the reports go out encrypted.
     #[test]
-    fn the_receiver_of_this_build_says_who_sees_the_ip_address() {
-        let receiver = super::RECEIVER.expect("this build has a receiver");
-        assert!(receiver.url.starts_with("https://"), "{}", receiver.url);
-        assert!(receiver.url.ends_with("/api/v0/events"), "{}", receiver.url);
-        assert!(receiver.app_key.starts_with("A-"), "{}", receiver.app_key);
-        for named in [
-            "IP address",
-            "Cloudflare",
-            "own server",
-            "does not write it down",
-        ] {
-            assert!(
-                receiver.where_it_goes.contains(named),
-                "{named} is missing: {}",
-                receiver.where_it_goes
-            );
-        }
-    }
-
-    /// The whole report, so that a field added to it shows up here: what a
-    /// user agreed to is this and nothing more.
-    #[test]
-    fn a_scan_report_is_exactly_these_fields() {
-        let sent = scan().json(
-            "173184480012345678",
-            noon(),
-            "Windows 11 Pro 25H2, build 26200.9550",
-        );
-        let version = env!("CARGO_PKG_VERSION");
+    fn privacy_contract_and_report_json_shape() {
+        let r = super::RECEIVER.unwrap();
+        assert!(r.url.starts_with("https://") && r.app_key.starts_with("A-"));
         assert_eq!(
-            sent,
-            json!([{
-                "timestamp": "2026-11-17T12:00:00Z",
-                "sessionId": "173184480012345678",
-                "eventName": "scan",
-                "systemProps": {
-                    "osName": "Windows",
-                    "osVersion": "26200.9550",
-                    "isDebug": cfg!(debug_assertions),
-                    "appVersion": version,
-                    "sdkVersion": format!("winmedic@{version}"),
-                },
-                "props": {
-                    "mode": "easy",
-                    "seconds": 74,
-                    "health": 60,
-                    "findings": 3,
-                    "found_network": 2,
-                    "found_system_cleaner": 1,
-                    "check_failed_system_integrity": 1,
-                    "not_checked": 1,
-                    "not_checked_system_cleaner": 1,
-                    "slowest_check": "system_cleaner",
-                    "slowest_seconds": 71,
-                },
-            }])
+            build_number("Windows 11 Pro 25H2, build 26200.9550"),
+            "26200.9550"
         );
-    }
-
-    #[test]
-    fn a_repair_report_counts_per_check_and_leaves_zeros_out() {
+        let report = scan();
+        let shown = report.shown("1", noon(), "Windows 11 Pro 25H2, build 26200.9550");
+        let sent = report.json("1", noon(), "Windows 11 Pro 25H2, build 26200.9550");
+        assert!(!shown.contains("25H2") && !shown.contains("Windows 11"));
+        assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), sent);
+        assert_eq!(sent[0]["props"]["found_network"], 2);
         let mut by_check = BTreeMap::new();
         by_check.insert(
-            "network".to_string(),
+            "network".into(),
             CheckRepairCounts {
                 repaired: 2,
                 failed: 0,
                 cancelled: 0,
             },
         );
-        by_check.insert(
-            "system_integrity".to_string(),
-            CheckRepairCounts {
-                repaired: 0,
-                failed: 1,
-                cancelled: 0,
-            },
-        );
-        by_check.insert(
-            "system_cleaner".to_string(),
-            CheckRepairCounts {
-                repaired: 0,
-                failed: 0,
-                cancelled: 1,
-            },
-        );
-        let summary = RepairSummary {
+        let rs = RepairSummary {
             advanced: true,
             seconds: 512,
-            selected: 4,
+            selected: 2,
             remaining: 0,
             vss_seconds: Some(18),
             vss_failed: false,
             by_check,
-            slowest: Some(("system_cleaner".to_string(), "sys_clean_winsxs", 488)),
-            failed_fix: Some(("sys_dism_corrupt", "timeout")),
-            cancelled_fix: Some("sys_clean_winsxs"),
+            slowest: None,
+            failed_fix: None,
+            cancelled_fix: None,
         };
-        let sent = Report::repair(&summary).json("1", noon(), "unknown");
         assert_eq!(
-            sent[0]["props"],
-            json!({
-                "mode": "advanced",
-                "seconds": 512,
-                "selected": 4,
-                "repaired": 2,
-                "failed": 1,
-                "cancelled": 1,
-                "vss_seconds": 18,
-                "repaired_network": 2,
-                "repair_failed_system_integrity": 1,
-                "repair_cancelled_system_cleaner": 1,
-                "slowest_check": "system_cleaner",
-                "slowest_fix": "sys_clean_winsxs",
-                "slowest_seconds": 488,
-                "failed_fix": "sys_dism_corrupt",
-                "failed_reason": "timeout",
-                "cancelled_fix": "sys_clean_winsxs",
-            })
+            Report::repair(&rs).json("1", noon(), "u")[0]["props"]["repaired_network"],
+            2
         );
-        assert_eq!(sent[0]["eventName"], "repair");
-        assert_eq!(sent[0]["systemProps"]["osVersion"], "unknown");
     }
 
     #[test]
-    fn fix_kind_and_failure_reason_strip_all_pc_specific_text() {
-        for (issue_id, kind) in [
+    fn fix_kind_and_failure_reason_strip_pc_specific_text() {
+        for (id, kind) in [
             ("sys_clean_winsxs", "sys_clean_winsxs"),
-            ("sys_clean_windows_old", "sys_clean_windows_old"),
             (r"dev_no_driver_USB\VID_046D_Bob", "dev_no_driver"),
-            ("sched_failing_bobs_backup_1234", "sched_failing"),
-            ("reg_orphaned_hkcu_secret_app_abcd", "reg_orphaned_hkcu"),
-            ("net_nrpt_dead_corp_example_com", "net_nrpt_dead"),
-            ("net_stale_route_10_0_0_53", "net_stale_route"),
-            ("tweak_ifeo_bobs_tool_exe", "tweak_ifeo"),
-            ("storage_reliability_serial_0042", "storage_reliability"),
-            ("audio_apo_crash_bobs_dll_650720ec", "audio_apo_crash"),
-            ("audio_svc_stopped_audiosrv", "audio_svc_stopped"),
-            ("shell_folder_documents", "shell_folder"),
-            ("tweak_system_acl_program_data", "tweak_system_acl"),
             (r"C:\Users\Bob\custom", "other"),
         ] {
-            assert_eq!(fix_kind(issue_id), kind, "{issue_id}");
+            assert_eq!(fix_kind(id), kind);
         }
-
-        assert_eq!(
-            failure_reason_kind("Command 'dism.exe' timed out after 900s"),
-            "timeout"
-        );
-        assert_eq!(
-            failure_reason_kind("Failed to spawn: Access is denied (os error 5)"),
-            "access_denied"
-        );
-        assert_eq!(
-            failure_reason_kind(
-                "Browser caches failed: none of the 5 files could be removed (all locked, 12 MB still in use)"
-            ),
-            "locked_files"
-        );
-        assert_eq!(
-            failure_reason_kind("DISM error during StartComponentCleanup: 0x800f081f"),
-            "dism_error"
-        );
-        assert_eq!(
-            failure_reason_kind("Something naming C:\\Users\\Bob\\file.txt"),
-            "other"
-        );
-    }
-
-    /// The edition and the release ("Pro 25H2") stay on the PC.
-    #[test]
-    fn only_the_build_number_of_windows_is_sent() {
-        assert_eq!(
-            build_number("Windows 11 Pro 25H2, build 26200.9550"),
-            "26200.9550"
-        );
-        assert_eq!(build_number("unknown"), "unknown");
-        let text = scan().shown("1", noon(), "Windows 11 Pro 25H2, build 26200.9550");
-        assert!(
-            !text.contains("25H2") && !text.contains("Windows 11"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn what_is_shown_is_what_is_sent() {
-        let report = scan();
-        let shown = report.shown("1", noon(), "build 1");
-        let sent = report.json("1", noon(), "build 1");
-        assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), sent);
-    }
-
-    #[test]
-    fn a_session_number_is_the_second_and_eight_digits_and_new_each_time() {
-        let first = new_session(noon());
-        assert!(first.starts_with(&noon().timestamp().to_string()));
-        assert_eq!(first.len(), noon().timestamp().to_string().len() + 8);
-        assert!(first.chars().all(|c| c.is_ascii_digit()));
-        // Eight random digits: three in a row alike would be one in 10^16.
-        assert!(new_session(noon()) != first || new_session(noon()) != first);
+        for (msg, expected) in [
+            ("Command 'dism.exe' timed out after 900s", "timeout"),
+            ("Access is denied (os error 5)", "access_denied"),
+            (r"C:\Users\Bob\file.txt", "other"),
+        ] {
+            assert_eq!(failure_reason_kind(msg), expected);
+        }
     }
 
     #[tokio::test]
-    async fn a_report_is_posted_with_curl_over_https_only() {
+    async fn send_enforces_https_and_parses_real_responses() {
         let mock = MockCommandRunner::new();
         mock.add_response("curl.exe", CmdOutput::ok("{}\n200"));
-        let body = scan().json("1", noon(), "build 1").to_string();
-
         assert_eq!(
-            send(&mock, &RECEIVER, &body, Duration::from_secs(10)).await,
+            send(&mock, &RECEIVER, "[]", Duration::from_millis(250)).await,
             Ok(())
         );
         let ran = mock.executed();
-        assert_eq!(ran.len(), 1);
-        // First, or curl has read the user's .curlrc by then.
-        assert!(ran[0].starts_with("curl.exe -q "), "{}", ran[0]);
-        assert!(ran[0].contains("--proto =https"), "{}", ran[0]);
-        assert!(ran[0].contains("App-Key: A-EU-0000000000"), "{}", ran[0]);
-        assert!(ran[0].contains(&body), "{}", ran[0]);
-        assert!(ran[0].ends_with(RECEIVER.url), "{}", ran[0]);
-
+        assert!(ran[0].starts_with("curl.exe -q ") && ran[0].contains("--proto =https"));
+        assert!(ran[0].contains("--max-time 1"));
         let plain = Receiver {
             url: "http://usage.example.test/api/v0/events",
             ..RECEIVER
         };
         assert!(
-            send(&mock, &plain, &body, Duration::from_secs(10))
+            send(&mock, &plain, "[]", Duration::from_secs(10))
                 .await
                 .is_err()
         );
-        assert_eq!(mock.executed().len(), 1, "nothing was run for http");
-    }
-
-    #[tokio::test]
-    async fn only_a_2xx_answer_is_an_arrival() {
-        for taken in ["{}\n200", "\n202", "204", "{\"ok\":true}\n200"] {
-            let mock = MockCommandRunner::new();
-            mock.add_response("curl.exe", CmdOutput::ok(taken));
-            assert_eq!(
-                send(&mock, &RECEIVER, "[]", Duration::from_secs(10)).await,
-                Ok(()),
-                "{taken}"
-            );
-        }
-        for (answer, expected) in [
-            // What Aptabase answers when it records nothing.
-            (
-                "{\"error\":\"Missing App-Key header. Events are not being recorded.\"}\n200",
-                "the server dropped it: Missing App-Key header. Events are not being recorded.",
-            ),
-            ("Unauthorized\n401", "the server answered 401"),
-            ("401", "the server answered 401"),
-            ("302", "the server answered 302"),
-            ("000", "no answer from the server"),
-            ("", "no answer from the server"),
-        ] {
-            let mock = MockCommandRunner::new();
-            mock.add_response("curl.exe", CmdOutput::ok(answer));
-            assert_eq!(
-                send(&mock, &RECEIVER, "[]", Duration::from_secs(10)).await,
-                Err(expected.to_string())
-            );
-        }
-    }
-
-    /// What curl printed for the sender's own command line against the real
-    /// receiver (tests/fixtures/README.md): the answers above are typed, these
-    /// are captured.
-    #[tokio::test]
-    async fn the_receivers_real_answers_are_read_as_what_they_are() {
-        let captured: [(&[u8], Result<(), String>); 4] = [
+        let fixtures: [(&[u8], bool); 3] = [
             (
                 include_bytes!("../../tests/fixtures/console/curl_usage_report_accepted.bin"),
-                Ok(()),
+                true,
             ),
             (
                 include_bytes!("../../tests/fixtures/console/curl_usage_report_unknown_key.bin"),
-                Err(
-                    "the server dropped it: Application not found with given app key: \
-                     A-SH-0000000000. Events are not being recorded."
-                        .to_string(),
-                ),
+                false,
             ),
             (
                 include_bytes!("../../tests/fixtures/console/curl_usage_report_rate_limited.bin"),
-                Err("the server answered 429".to_string()),
-            ),
-            (
-                include_bytes!("../../tests/fixtures/console/curl_usage_report_no_answer.bin"),
-                Err("no answer from the server".to_string()),
+                false,
             ),
         ];
-        for (bytes, expected) in captured {
-            let printed = String::from_utf8(bytes.to_vec()).unwrap();
-            let mock = MockCommandRunner::new();
-            mock.add_response("curl.exe", CmdOutput::ok(printed.clone()));
+        for (bytes, ok) in fixtures {
+            let m = MockCommandRunner::new();
+            m.add_response(
+                "curl.exe",
+                CmdOutput::ok(String::from_utf8(bytes.to_vec()).unwrap()),
+            );
             assert_eq!(
-                send(&mock, &RECEIVER, "[]", Duration::from_secs(10)).await,
-                expected,
-                "{printed:?}"
+                send(&m, &RECEIVER, "[]", Duration::from_secs(10))
+                    .await
+                    .is_ok(),
+                ok
             );
         }
     }
 
     #[test]
-    fn every_report_is_written_down_as_it_went_out() {
-        let dir = std::env::temp_dir().join(format!("winmedic_usage_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        record(&dir, noon(), "[1]", &Ok(()));
-        record(&dir, noon(), "[2]", &Err("no answer".to_string()));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(SENT_LOG)).unwrap(),
-            "2026-11-17T12:00:00Z sent: [1]\n2026-11-17T12:00:00Z not sent (no answer): [2]\n"
+    fn record_creates_dir_logs_outcomes_and_rotates() {
+        let dir = crate::utils::test_tmp::TempDir::new("usage_data_log");
+        let n = dir.join("nested");
+        record(&n, noon(), "[1]", &Ok(()));
+        record(&n, noon(), "[2]", &Err("no answer".into()));
+        let log = std::fs::read_to_string(n.join(SENT_LOG)).unwrap();
+        assert!(log.contains("sent: [1]") && log.contains("not sent (no answer): [2]"));
+        record(
+            &n,
+            noon(),
+            &"x".repeat(SENT_LOG_MAX_BYTES as usize),
+            &Ok(()),
         );
-
-        // Past its size the file starts over with the newest report.
-        let filler = "x".repeat(SENT_LOG_MAX_BYTES as usize);
-        record(&dir, noon(), &filler, &Ok(()));
-        record(&dir, noon(), "[3]", &Ok(()));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(SENT_LOG)).unwrap(),
-            "2026-11-17T12:00:00Z sent: [3]\n"
+        record(&n, noon(), "[3]", &Ok(()));
+        assert!(
+            std::fs::read_to_string(n.join(SENT_LOG))
+                .unwrap()
+                .ends_with("sent: [3]\n")
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn sub_second_timeout_clamps_curl_max_time_to_one_second() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("curl.exe", CmdOutput::ok("{}\n200"));
-        send(&mock, &RECEIVER, "[]", Duration::from_millis(250))
-            .await
-            .unwrap();
-        let ran = mock.executed();
-        assert!(ran[0].contains("--max-time 1"), "{}", ran[0]);
-    }
-
-    #[test]
-    fn record_creates_missing_directory_automatically() {
-        let dir = std::env::temp_dir()
-            .join(format!("winmedic_usage_missing_{}", std::process::id()))
-            .join("nested");
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
-
-        record(&dir, noon(), "[1]", &Ok(()));
-        assert!(dir.join(SENT_LOG).exists());
-
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

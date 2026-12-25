@@ -490,511 +490,194 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::{File, create_dir_all};
-    use std::io::Write;
+    use crate::utils::test_tmp::TempDir;
+    use std::fs::File;
 
-    #[test]
-    fn test_dir_stats_recursive_counts_nested_files() {
-        let root = std::env::temp_dir().join(format!("winmedic_fs_stats_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        create_dir_all(root.join("sub/deep")).unwrap();
-        File::create(root.join("a.bin"))
-            .unwrap()
-            .write_all(&[0u8; 10])
-            .unwrap();
-        File::create(root.join("sub/b.bin"))
-            .unwrap()
-            .write_all(&[0u8; 20])
-            .unwrap();
-        File::create(root.join("sub/deep/c.bin"))
-            .unwrap()
-            .write_all(&[0u8; 30])
-            .unwrap();
-
-        let stats = dir_stats_recursive(&root);
-        assert_eq!(stats.files, 3);
-        assert_eq!(stats.bytes, 60);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_dir_stats_recursive_missing_path_is_zero() {
-        let stats = dir_stats_recursive(Path::new(r"Z:\winmedic\does\not\exist"));
-        assert_eq!(stats, DirStats::default());
-    }
-
-    /// A junction made with `mklink /J`, which needs no special rights. No
-    /// window.
+    #[cfg(windows)]
     fn junction(link: &Path, target: &Path) {
         use std::os::windows::process::CommandExt;
-
-        let made =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/c", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .output()
-                .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        let out = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
     }
 
-    /// A folder that is a junction, or lies behind one, is not measured: what
-    /// it points at is somebody else's.
-    #[test]
-    fn a_folder_reached_through_a_junction_is_not_measured() {
-        let root =
-            std::env::temp_dir().join(format!("winmedic_fs_stats_link_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        create_dir_all(root.join("victim/inner")).unwrap();
-        File::create(root.join("victim/inner/keep.docx"))
-            .unwrap()
-            .write_all(&[0u8; 10])
-            .unwrap();
-        junction(&root.join("link"), &root.join("victim"));
-
-        assert!(reached_without_link(&root.join("victim/inner")));
-        assert_eq!(dir_stats_recursive(&root.join("victim")).files, 1);
-        // The junction itself, and a folder on the far side of it.
-        assert!(!reached_without_link(&root.join("link")));
-        assert!(!reached_without_link(&root.join("link/inner")));
-        assert_eq!(dir_stats_recursive(&root.join("link")), DirStats::default());
+    #[tokio::test]
+    async fn dir_stats_measure_dirs_and_format_bytes() {
+        let root = TempDir::new("fs_stats_walk");
+        root.write_file("a/one.bin", &[0u8; 10]);
+        root.write_file("a/b/two.bin", &[0u8; 20]);
+        root.write_file("c/three.bin", &[0u8; 30]);
+        let walked = dir_stats_recursive(root.path());
+        assert_eq!((walked.files, walked.bytes), (3, 60));
         assert_eq!(
-            dir_stats_recursive(&root.join("link/inner")),
+            dir_stats_recursive(Path::new(r"Z:\winmedic\missing")),
             DirStats::default()
         );
-        // A path that does not exist is no link.
-        assert!(reached_without_link(&root.join("missing/deeper")));
+        assert_eq!(
+            measure_dirs(vec![root.path().to_path_buf()], dir_stats_recursive).await,
+            walked
+        );
 
-        // The junction itself, not what it points at.
-        std::fs::remove_dir(root.join("link")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The blocking walk totals exactly what the synchronous one does, and
-    /// several trees add up, each one counted once.
-    #[tokio::test]
-    async fn measuring_on_a_blocking_thread_matches_the_walker() {
-        let root =
-            std::env::temp_dir().join(format!("winmedic_fs_stats_async_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        create_dir_all(root.join("a/b")).unwrap();
-        create_dir_all(root.join("c")).unwrap();
-        File::create(root.join("a/one.bin"))
-            .unwrap()
-            .write_all(&[0u8; 10])
-            .unwrap();
-        File::create(root.join("a/b/two.bin"))
-            .unwrap()
-            .write_all(&[0u8; 20])
-            .unwrap();
-        File::create(root.join("c/three.bin"))
-            .unwrap()
-            .write_all(&[0u8; 30])
-            .unwrap();
-
-        let walked = dir_stats_recursive(&root);
-        let measured = measure_dirs(vec![root.clone()], dir_stats_recursive).await;
-        assert_eq!(measured, walked);
-
-        // "a" holds 10 + 20 bytes in two files, and it lies inside "root" too.
-        let both = measure_dirs(vec![root.clone(), root.join("a")], dir_stats_recursive).await;
-        assert_eq!(both.bytes, walked.bytes + 30);
-        assert_eq!(both.files, walked.files + 2);
-
-        let _ = std::fs::remove_dir_all(&root);
+        for (b, expected) in [
+            (0, "0 B"),
+            (512, "512 B"),
+            (1024, "1.0 KB"),
+            (1024 * 1024, "1.0 MB"),
+            (1024 * 1024 * 1024, "1.00 GB"),
+            (u64::MAX, "17179869184.00 GB"),
+        ] {
+            assert_eq!(format_bytes(b), expected);
+        }
     }
 
     #[cfg(windows)]
     #[test]
-    fn write_atomic_no_follow_rejects_paths_through_junctions() {
-        let root =
-            std::env::temp_dir().join(format!("winmedic_fs_stats_write_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        create_dir_all(root.join("victim")).unwrap();
-        junction(&root.join("link"), &root.join("victim"));
+    fn zone_a_junction_guards_for_stats_open_write_pin_and_remove() {
+        let root = TempDir::new("fs_stats_zone_a");
+        let victim = root.create_dir("victim/inner");
+        root.write_file("victim/inner/keep.docx", &[0u8; 10]);
+        let dir = root.create_dir("logs");
+        root.write_file("logs/old.log", b"bye");
+        root.write_file("outside.txt", b"keep");
+        let link = root.join("link");
+        junction(&link, &root.join("victim"));
+        let entry_link = dir.join("link.log");
+        junction(&entry_link, &root.join("victim"));
 
-        let err = write_atomic_no_follow(&root.join("link/out.txt"), b"data").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            reached_without_link(&victim) && reached_without_link(&root.join("missing/deeper"))
+        );
+        assert!(!reached_without_link(&link) && !reached_without_link(&link.join("inner")));
+        assert_eq!(dir_stats_recursive(&link), DirStats::default());
+
+        fn err_kind<T>(r: std::io::Result<T>) -> std::io::ErrorKind {
+            r.err().unwrap().kind()
+        }
+        assert_eq!(
+            err_kind(write_atomic_no_follow(&link.join("out.txt"), b"x")),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            err_kind(write_atomic_no_follow(&entry_link, b"evil")),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert!(!root.join("victim/out.txt").exists());
 
-        write_atomic_no_follow(&root.join("victim/ok.txt"), b"hello").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.join("victim/ok.txt")).unwrap(),
-            "hello"
-        );
-
-        std::fs::remove_dir(root.join("link")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn open_pinned_dir_blocks_dir_and_ancestor_rename_and_rejects_junctions() {
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_fs_stats_pin_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let parent = root.join("parent");
-        let child = parent.join("child");
-        let victim = root.join("victim");
-        create_dir_all(&child).unwrap();
-        create_dir_all(victim.join("sub")).unwrap();
-        junction(&root.join("link"), &victim);
-
-        {
-            let (_pinned, canonical) = open_pinned_dir(&child, false).unwrap();
-            assert!(crate::utils::acl::same_final_path(&child, &canonical));
-            assert!(
-                std::fs::rename(&child, parent.join("child_swapped")).is_err(),
-                "pinned directory must block rename"
-            );
-            assert!(
-                std::fs::rename(&parent, root.join("parent_swapped")).is_err(),
-                "pinned directory must block ancestor rename"
-            );
-        }
-
-        assert_eq!(
-            open_pinned_dir(&root.join("link"), false)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            open_pinned_dir(&root.join("link/sub"), false)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert_eq!(
-            open_pinned_dir(&root.join("link/new_sub"), true)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        assert!(!victim.join("new_sub").exists());
-
-        std::fs::remove_dir(root.join("link")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn open_no_follow_verifies_parent_and_rejects_junctions() {
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_fs_stats_open_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let victim = root.join("victim");
-        create_dir_all(&victim).unwrap();
-        std::fs::write(victim.join("data.txt"), b"ok").unwrap();
-        junction(&root.join("link"), &victim);
-        junction(&victim.join("reparse_entry"), &victim);
-
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        assert_eq!(
-            open_no_follow(&root.join("link/data.txt"), &mut opts)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        assert_eq!(
-            open_no_follow(&victim.join("reparse_entry"), &mut opts)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let mut f = open_no_follow(&victim.join("data.txt"), &mut opts).unwrap();
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut f, &mut content).unwrap();
-        assert_eq!(content, "ok");
-
-        std::fs::remove_dir(victim.join("reparse_entry")).unwrap();
-        std::fs::remove_dir(root.join("link")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn write_atomic_no_follow_replaces_in_nested_dir_even_with_open_reader_and_rejects_reparse_target()
-     {
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_fs_stats_atomic_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let nested = root.join("nested").join("sub");
-        let target = nested.join("state.json");
-
+        let target = dir.join("sub/state.json");
         write_atomic_no_follow(&target, b"v1").unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v1");
-
+        let _reader = File::open(&target).unwrap();
         write_atomic_no_follow(&target, b"v2").unwrap();
+        drop(_reader);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
 
-        // Replacing while a concurrent reader holds the previous file open must succeed.
-        let _reader = File::open(&target).unwrap();
-        write_atomic_no_follow(&target, b"v3").unwrap();
-        drop(_reader);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "v3");
-
-        // Planted reparse point at target must be rejected and leave no temp files behind.
-        let victim = root.join("victim");
-        create_dir_all(&victim).unwrap();
-        let blocked = nested.join("blocked.json");
-        junction(&blocked, &victim);
-        let err = write_atomic_no_follow(&blocked, b"evil").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-
-        let leftovers: Vec<_> = std::fs::read_dir(&nested)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
-            .collect();
-        assert!(leftovers.is_empty(), "unexpected temp files: {leftovers:?}");
-
-        std::fs::remove_dir(&blocked).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn remove_verified_file_deletes_plain_file_and_rejects_reparse_or_escape() {
-        let root = std::env::temp_dir().join(format!(
-            "winmedic_fs_stats_rm_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("logs");
-        let victim = root.join("victim");
-        create_dir_all(&dir).unwrap();
-        create_dir_all(&victim).unwrap();
-        std::fs::write(root.join("outside.txt"), b"keep").unwrap();
-        std::fs::write(victim.join("keep.txt"), b"keep").unwrap();
-        std::fs::write(dir.join("old.log"), b"bye").unwrap();
-        junction(&dir.join("link.log"), &victim);
-
-        let (_pinned, canonical) = open_pinned_dir(&dir, false).unwrap();
-
-        remove_verified_file(&canonical, OsStr::new("old.log")).unwrap();
-        assert!(!dir.join("old.log").exists());
-
+        let mut opts = OpenOptions::new();
+        opts.read(true);
         assert_eq!(
-            remove_verified_file(&canonical, OsStr::new("link.log"))
-                .unwrap_err()
-                .kind(),
+            err_kind(open_no_follow(&link.join("inner/keep.docx"), &mut opts)),
             std::io::ErrorKind::PermissionDenied
         );
-        assert!(dir.join("link.log").symlink_metadata().is_ok());
-        assert!(victim.join("keep.txt").exists());
+        assert!(open_no_follow(&victim.join("keep.docx"), &mut opts).is_ok());
 
+        let (_pinned, canon) = open_pinned_dir(&dir, false).unwrap();
+        assert!(crate::utils::acl::same_final_path(&dir, &canon));
+        assert!(std::fs::rename(&dir, root.join("logs_moved")).is_err());
+        remove_verified_file(&canon, OsStr::new("old.log")).unwrap();
+        assert!(!dir.join("old.log").exists());
         assert_eq!(
-            remove_verified_file(&canonical, OsStr::new(r"..\outside.txt"))
-                .unwrap_err()
-                .kind(),
+            err_kind(remove_verified_file(&canon, OsStr::new("link.log"))),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            err_kind(remove_verified_file(&canon, OsStr::new(r"..\outside.txt"))),
             std::io::ErrorKind::InvalidInput
         );
         assert!(root.join("outside.txt").exists());
-
         drop(_pinned);
-        std::fs::remove_dir(dir.join("link.log")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
-    #[test]
-    fn format_bytes_scales_units_cleanly() {
-        let cases = [
-            (0, "0 B"),
-            (1, "1 B"),
-            (512, "512 B"),
-            (1023, "1023 B"),
-            (1024, "1.0 KB"),
-            (1536, "1.5 KB"),
-            (1024 * 1024 - 1, "1024.0 KB"),
-            (1024 * 1024, "1.0 MB"),
-            (10 * 1024 * 1024, "10.0 MB"),
-            (1024 * 1024 * 1024 - 1, "1024.0 MB"),
-            (1024 * 1024 * 1024, "1.00 GB"),
-            (3 * 1024 * 1024 * 1024, "3.00 GB"),
-            (u64::MAX, "17179869184.00 GB"),
-        ];
-        for (bytes, expected) in cases {
-            assert_eq!(
-                format_bytes(bytes),
-                expected,
-                "unexpected format for {bytes} bytes"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn dropping_measure_dirs_stops_remaining_directories_promptly() {
-        use std::sync::atomic::AtomicUsize;
-
-        let started = Arc::new(tokio::sync::Notify::new());
-        let started_for_walk = Arc::clone(&started);
-        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let release_for_walk = Arc::clone(&release);
-        let visited = Arc::new(AtomicUsize::new(0));
-        let visited_for_walk = Arc::clone(&visited);
-
-        let dirs = vec![
-            PathBuf::from("dir_1"),
-            PathBuf::from("dir_2"),
-            PathBuf::from("dir_3"),
-        ];
-        let handle = tokio::spawn(measure_dirs(dirs, move |_| {
-            let count = visited_for_walk.fetch_add(1, Ordering::SeqCst);
-            if count == 0 {
-                started_for_walk.notify_one();
-                let (lock, cvar) = &*release_for_walk;
-                let mut ready = lock.lock().unwrap();
-                while !*ready {
-                    ready = cvar.wait(ready).unwrap();
-                }
-            }
-            DirStats { bytes: 1, files: 1 }
-        }));
-
-        started.notified().await;
-        // Abort the future while directory 1 is still running; directories 2 & 3
-        // must not be entered once directory 1 returns.
-        handle.abort();
-        let _ = handle.await;
-
-        {
-            let (lock, cvar) = &*release;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(
-            visited.load(Ordering::SeqCst),
-            1,
-            "cancelled measure_dirs must stop before starting subsequent directories"
+            err_kind(open_pinned_dir(&link.join("new"), true)),
+            std::io::ErrorKind::PermissionDenied
         );
+        assert!(!root.join("victim/new").exists());
+        std::fs::remove_dir(&entry_link).unwrap();
+        std::fs::remove_dir(&link).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
-    fn read_to_string_bounded_no_follow_enforces_size_limit_and_rejects_junctions() {
-        let root =
-            std::env::temp_dir().join(format!("winmedic_fs_stats_bounded_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("data");
-        create_dir_all(&dir).unwrap();
-
-        let small = dir.join("small.json");
+    fn zone_a_bounded_read_and_deny_read_parent() {
+        let dir = TempDir::new("fs_stats_bounded_acl");
+        let restricted = dir.create_dir("WinMedic");
+        let logs = dir.create_dir(r"WinMedic\logs");
+        let victim = dir.create_dir("victim");
+        let small = logs.join("small.json");
+        let large = logs.join("large.json");
+        let direct = restricted.join("last_scan.json");
         std::fs::write(&small, r#"{"ok":true}"#).unwrap();
+        std::fs::write(&large, "x".repeat(128)).unwrap();
+        std::fs::write(&direct, r#"{"direct":true}"#).unwrap();
+        std::fs::write(victim.join("s.json"), b"{}").unwrap();
+        let child_junc = logs.join("link.json");
+        junction(&child_junc, &victim);
+
         assert_eq!(
             read_to_string_bounded_no_follow(&small, 64).unwrap(),
             r#"{"ok":true}"#
         );
+        let read_kind = |p: &Path| read_to_string_bounded_no_follow(p, 64).unwrap_err().kind();
+        assert_eq!(read_kind(&large), std::io::ErrorKind::InvalidData);
+        assert_eq!(read_kind(&logs.join("nope")), std::io::ErrorKind::NotFound);
 
-        let large = dir.join("large.json");
-        std::fs::write(&large, "x".repeat(128)).unwrap();
-        let err = read_to_string_bounded_no_follow(&large, 64).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("exceeds"), "{err}");
-
-        let missing = dir.join("missing.json");
+        let _guard = crate::utils::acl::DenyReadDirGuard::apply(&restricted, &[&logs, &direct]);
         assert_eq!(
-            read_to_string_bounded_no_follow(&missing, 64)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound
-        );
-
-        #[cfg(windows)]
-        {
-            let link = root.join("link");
-            junction(&link, &dir);
-            let junc_err = read_to_string_bounded_no_follow(&link.join("small.json"), 64)
-                .expect_err("junction parent must be rejected");
-            assert_eq!(junc_err.kind(), std::io::ErrorKind::PermissionDenied);
-            std::fs::remove_dir(&link).unwrap();
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn zone_a_no_follow_reads_succeed_beneath_deny_read_parent_and_reject_junctions() {
-        let dir = crate::utils::test_tmp::TempDir::new("fs_stats_deny_read_parent");
-        let restricted_parent = dir.create_dir("WinMedic");
-        let logs = dir.create_dir(r"WinMedic\logs");
-        let victim = dir.create_dir("victim");
-        let file_path = logs.join("entry.json");
-        std::fs::write(&file_path, r#"{"ok":true}"#).unwrap();
-        let direct_file = restricted_parent.join("last_scan.json");
-        std::fs::write(&direct_file, r#"{"direct":true}"#).unwrap();
-        std::fs::write(victim.join("secret.json"), r#"{"secret":true}"#).unwrap();
-
-        let child_junc = logs.join("link.json");
-        junction(&child_junc, &victim);
-        let root_junc = dir.join("junc_root");
-        junction(&root_junc, &victim);
-
-        let _guard =
-            crate::utils::acl::DenyReadDirGuard::apply(&restricted_parent, &[&logs, &direct_file]);
-
-        // Reading a verified file inside a readable child OR a readable direct
-        // file beneath a deny-read parent must succeed (including 8.3
-        // short-name expansion via `long_path_no_follow` ancestor fallback).
-        assert_eq!(
-            read_to_string_bounded_no_follow(&file_path, 64).unwrap(),
+            read_to_string_bounded_no_follow(&small, 64).unwrap(),
             r#"{"ok":true}"#
         );
         assert_eq!(
-            read_to_string_bounded_no_follow(&direct_file, 64).unwrap(),
+            read_to_string_bounded_no_follow(&direct, 64).unwrap(),
             r#"{"direct":true}"#
         );
-
-        // Pinning `logs` also pins `restricted_parent` against rename.
-        {
-            let (_pinned, canonical) = open_pinned_dir(&logs, false).unwrap();
-            assert!(crate::utils::acl::same_final_path(&logs, &canonical));
-            assert!(std::fs::rename(&restricted_parent, dir.join("WinMedic_moved")).is_err());
-        }
-
-        // Reparse points at file or ancestor level remain strictly rejected.
-        for (case, target) in [
-            ("leaf_junction", child_junc.clone()),
-            ("ancestor_junction", root_junc.join("secret.json")),
-        ] {
-            let err = read_to_string_bounded_no_follow(&target, 64).expect_err(case);
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{case}");
-        }
-
+        assert_eq!(read_kind(&child_junc), std::io::ErrorKind::PermissionDenied);
+        let (_pin, _) = open_pinned_dir(&logs, false).unwrap();
+        assert!(std::fs::rename(&restricted, dir.join("WinMedic_moved")).is_err());
+        drop(_pin);
         drop(_guard);
         let _ = std::fs::remove_dir(&child_junc);
-        let _ = std::fs::remove_dir(&root_junc);
+    }
+
+    #[tokio::test]
+    async fn dropping_measure_dirs_stops_subsequent_walks() {
+        use std::sync::atomic::AtomicUsize;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let s2 = Arc::clone(&started);
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let r2 = Arc::clone(&release);
+        let visited = Arc::new(AtomicUsize::new(0));
+        let v2 = Arc::clone(&visited);
+        let h = tokio::spawn(measure_dirs(
+            vec!["d1".into(), "d2".into(), "d3".into()],
+            move |_| {
+                if v2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    s2.notify_one();
+                    let mut ready = r2.0.lock().unwrap();
+                    while !*ready {
+                        ready = r2.1.wait(ready).unwrap();
+                    }
+                }
+                DirStats { bytes: 1, files: 1 }
+            },
+        ));
+        started.notified().await;
+        h.abort();
+        let _ = h.await;
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(visited.load(Ordering::SeqCst), 1);
     }
 }

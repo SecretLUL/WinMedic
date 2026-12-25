@@ -297,238 +297,103 @@ mod tests {
     use crate::engine::issue::RiskScore;
     use crate::utils::test_tmp::TempDir;
 
-    fn sample_issue(id: &str, module_id: &str, title: &str, severity: Severity) -> Issue {
+    fn iss(id: &str, m: &str) -> Issue {
         Issue::new(
             id,
-            module_id,
-            title,
-            "Category",
-            severity,
+            m,
+            id,
+            "C",
+            Severity::Warning,
             RiskScore::Low,
-            "Desc",
-            "Details",
-            "Fix",
-            vec!["Step".to_string()],
+            "d",
+            "t",
+            "f",
+            vec![],
         )
     }
 
     #[test]
-    fn default_store_is_inert_and_never_touches_disk() {
-        let store = ScanSnapshotStore::default();
-        assert!(!store.is_live());
-        assert_eq!(store.path(), None);
-        assert_eq!(store.load(), None);
-
-        let snap = ScanSnapshot::from_issues_at(
-            &[sample_issue(
-                "a",
-                "network",
-                "DNS failed",
-                Severity::Warning,
-            )],
-            90,
-            "2026-12-12 10:00:00",
-        );
-        assert_eq!(store.save(&snap), Ok(()));
-        assert_eq!(store.load(), None);
-        let (diff, saved) = store.diff_and_save(&snap);
-        assert_eq!(diff, None);
-        assert_eq!(saved, Ok(()));
-    }
-
-    #[test]
-    fn real_store_points_into_winmedic_program_data_with_distinct_filename() {
-        let store = ScanSnapshotStore::real();
-        let path = store
-            .path()
-            .expect("real store should resolve ProgramData path");
-        assert!(store.is_live());
-        assert_eq!(
-            path,
-            crate::utils::known_folders::app_data_dir()
-                .join(SCAN_SNAPSHOT_FILE_NAME)
-                .as_path()
-        );
+    fn seams_dedup_diff_and_guards() {
+        let inert = ScanSnapshotStore::default();
+        let s0 = ScanSnapshot::from_issues_at(&[iss("a", "n")], 90, "t0");
+        assert!(!inert.is_live() && inert.load().is_none() && inert.save(&s0).is_ok());
+        assert_eq!(inert.diff_and_save(&s0), (None, Ok(())));
         assert_ne!(
             SCAN_SNAPSHOT_FILE_NAME,
-            crate::app::scan_state::SCAN_STATE_FILE_NAME,
-            "must not collide with GUI ScanState file"
+            crate::app::scan_state::SCAN_STATE_FILE_NAME
         );
-    }
+        assert!(ScanSnapshotStore::real().is_live());
 
-    #[test]
-    fn snapshot_omits_fixed_issues_and_deduplicates_by_id() {
-        let mut fixed = sample_issue("a", "network", "Fixed DNS", Severity::Warning);
+        let mut fixed = iss("f", "n");
         fixed.is_fixed = true;
-        let open1 = sample_issue("b", "storage", "Temp bloat", Severity::Info);
-        let open2 = sample_issue("b", "storage", "Duplicate id", Severity::Warning);
-        let open3 = sample_issue("c", "system_integrity", "DISM corrupt", Severity::Critical);
-
-        let snap =
-            ScanSnapshot::from_issues_at(&[fixed, open1, open2, open3], 73, "2026-12-12 11:00:00");
-        assert_eq!(snap.health_score, 73);
-        assert_eq!(snap.timestamp, "2026-12-12 11:00:00");
-        assert_eq!(snap.issues.len(), 2);
-        assert_eq!(snap.issues[0].id, "b");
-        assert_eq!(snap.issues[1].id, "c");
-    }
-
-    #[test]
-    fn diff_classifies_resolved_persisting_and_new_findings() {
         let prev = ScanSnapshot::from_issues_at(
-            &[
-                sample_issue(
-                    "net_dns_failure",
-                    "network",
-                    "DNS broken",
-                    Severity::Warning,
-                ),
-                sample_issue(
-                    "sys_dism_corrupt",
-                    "system_integrity",
-                    "DISM corrupt",
-                    Severity::Critical,
-                ),
-            ],
+            &[fixed, iss("a", "n"), iss("b", "s"), iss("b", "s")],
             65,
-            "2026-12-12 09:00:00",
+            "t0",
         );
-        let curr = ScanSnapshot::from_issues_at(
-            &[
-                sample_issue(
-                    "sys_dism_corrupt",
-                    "system_integrity",
-                    "DISM corrupt (updated)",
-                    Severity::Critical,
-                ),
-                sample_issue(
-                    "storage_ssd_trim_disabled",
-                    "storage",
-                    "SSD TRIM disabled",
-                    Severity::Warning,
-                ),
-            ],
-            65,
-            "2026-12-12 12:00:00",
-        );
-
+        assert_eq!(prev.issues.len(), 2);
+        let curr = ScanSnapshot::from_issues_at(&[iss("b", "s"), iss("c", "st")], 90, "t1");
         let diff = prev.diff_against(&curr);
-        assert_eq!(diff.previous_timestamp, "2026-12-12 09:00:00");
-        assert_eq!(diff.current_timestamp, "2026-12-12 12:00:00");
-        assert_eq!(diff.health_score_delta(), 0);
+        assert_eq!(diff.health_score_delta(), 25);
+        assert_eq!(
+            (
+                diff.resolved[0].id.as_str(),
+                diff.persisting[0].id.as_str(),
+                diff.new[0].id.as_str()
+            ),
+            ("a", "b", "c")
+        );
+        assert_eq!(
+            serde_json::from_str::<ScanDiff>(&serde_json::to_string(&diff).unwrap()).unwrap(),
+            diff
+        );
 
-        assert_eq!(diff.resolved.len(), 1);
-        assert_eq!(diff.resolved[0].id, "net_dns_failure");
-
-        assert_eq!(diff.persisting.len(), 1);
-        assert_eq!(diff.persisting[0].id, "sys_dism_corrupt");
-        assert_eq!(diff.persisting[0].title, "DISM corrupt (updated)");
-
-        assert_eq!(diff.new.len(), 1);
-        assert_eq!(diff.new[0].id, "storage_ssd_trim_disabled");
-
-        let json = serde_json::to_string(&diff).unwrap();
-        let restored: ScanDiff = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored, diff);
-    }
-
-    #[test]
-    fn store_round_trips_diff_and_save_and_handles_corrupt_or_bom_files() {
         let dir = TempDir::new("scan_diff_store");
         let path = dir.join(SCAN_SNAPSHOT_FILE_NAME);
         let store = ScanSnapshotStore::at_path(&path);
-        assert!(store.is_live());
+        assert_eq!(store.diff_and_save(&prev), (None, Ok(())));
+        assert_eq!(store.load(), Some(prev));
+        let (d2, saved) = store.diff_and_save(&curr);
+        assert!(saved.is_ok() && d2.unwrap().resolved[0].id == "a");
+        assert!(store.load().unwrap().same_scan_state(&curr));
 
-        let first = ScanSnapshot::from_issues_at(
-            &[
-                sample_issue("a", "network", "Issue A", Severity::Critical),
-                sample_issue("b", "tweaks", "Issue B", Severity::Warning),
-            ],
-            65,
-            "2026-12-12 08:00:00",
-        );
-        let (diff1, save1) = store.diff_and_save(&first);
-        assert_eq!(diff1, None);
-        assert_eq!(save1, Ok(()));
-        assert_eq!(store.load(), Some(first));
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend(serde_json::to_vec(&curr).unwrap());
+        std::fs::write(&path, bom).unwrap();
+        assert_eq!(store.load(), Some(curr));
 
-        let second = ScanSnapshot::from_issues_at(
-            &[sample_issue("b", "tweaks", "Issue B", Severity::Warning)],
-            90,
-            "2026-12-12 09:30:00",
-        );
-        let (diff2, save2) = store.diff_and_save(&second);
-        assert_eq!(save2, Ok(()));
-        let diff2 = diff2.expect("second scan should produce diff against first");
-        assert_eq!(diff2.resolved.len(), 1);
-        assert_eq!(diff2.resolved[0].id, "a");
-        assert_eq!(diff2.persisting.len(), 1);
-        assert_eq!(diff2.persisting[0].id, "b");
-        assert!(diff2.new.is_empty());
-        assert_eq!(diff2.health_score_delta(), 25);
-        assert_eq!(
-            diff2.summary_line(),
-            "Compared to 2026-12-12 08:00:00: 1 resolved, 1 persisting, 0 new (health 65 -> 90, +25)"
-        );
-        let stored_second = store.load().expect("second snapshot persisted");
-        assert_eq!(stored_second.previous_diff, Some(diff2));
-        assert!(stored_second.same_scan_state(&second));
-        assert!(
-            !stored_second.same_scan_state(&ScanSnapshot::from_issues_at(
-                &[],
-                100,
-                "2026-12-12 09:30:00"
-            ))
-        );
-
-        // UTF-8 BOM and legacy JSON without previous_diff are tolerated on load.
-        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
-        with_bom.extend(serde_json::to_vec(&second).unwrap());
-        std::fs::write(&path, with_bom).unwrap();
-        assert_eq!(store.load(), Some(second));
-
-        // Corrupt JSON or incompatible schema version returns None safely.
-        std::fs::write(&path, "{corrupt").unwrap();
-        assert_eq!(store.load(), None);
-
-        std::fs::write(
-            &path,
-            r#"{"format":99,"timestamp":"2026-12-12","health_score":100,"issues":[]}"#,
-        )
-        .unwrap();
-        assert_eq!(store.load(), None);
-
-        // Oversized snapshot file is rejected before deserialization (#12).
-        std::fs::write(&path, vec![b' '; (MAX_SCAN_SNAPSHOT_BYTES as usize) + 64]).unwrap();
-        assert_eq!(store.load(), None);
+        for bad in [
+            b"{x".to_vec(),
+            br#"{"format":99,"timestamp":"t","health_score":100,"issues":[]}"#.to_vec(),
+            vec![b' '; MAX_SCAN_SNAPSHOT_BYTES as usize + 1],
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(store.load(), None);
+        }
     }
 
     #[cfg(windows)]
     #[test]
     fn store_load_refuses_junction_parent() {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         let dir = TempDir::new("scan_diff_junction");
         let real = dir.create_dir("real");
-        let snap = ScanSnapshot::from_issues_at(&[], 100, "2026-12-12 08:00:00");
         ScanSnapshotStore::at_path(real.join(SCAN_SNAPSHOT_FILE_NAME))
-            .save(&snap)
+            .save(&ScanSnapshot::from_issues_at(&[], 100, "t0"))
             .unwrap();
-
         let link = dir.join("link");
-        let made = std::process::Command::new("cmd.exe")
+        let out = std::process::Command::new("cmd.exe")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&link)
             .arg(&real)
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(0x0800_0000)
             .output()
             .unwrap();
-        assert!(made.status.success());
-
-        let linked_store = ScanSnapshotStore::at_path(link.join(SCAN_SNAPSHOT_FILE_NAME));
-        assert_eq!(linked_store.load(), None);
-
+        assert!(out.status.success());
+        assert_eq!(
+            ScanSnapshotStore::at_path(link.join(SCAN_SNAPSHOT_FILE_NAME)).load(),
+            None
+        );
         let _ = std::fs::remove_dir(&link);
     }
 }

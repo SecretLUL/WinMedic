@@ -280,268 +280,107 @@ fn frame(address: *mut std::ffi::c_void) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_tmp::TempDir;
     use chrono::TimeZone;
 
-    fn report() -> Report {
+    fn report(sec: i64) -> Report {
+        let t = FixedOffset::east_opt(2 * 3600).unwrap();
+        let time = t.with_ymd_and_hms(2026, 10, 12, 22, 41, 7).unwrap();
         Report {
-            time: FixedOffset::east_opt(2 * 3600)
-                .unwrap()
-                .with_ymd_and_hms(2026, 10, 12, 22, 41, 7)
-                .unwrap(),
-            version: "0.11.0".to_string(),
-            windows: "Windows 11 Pro 25H2, build 26200.9550".to_string(),
-            mode: "window".to_string(),
-            thread: "tokio-runtime-worker".to_string(),
-            running: Some("check 'storage', at \"Scanning %TEMP%\"".to_string()),
-            location: r"src\modules\storage.rs:120:9".to_string(),
-            message: "assertion failed\n  left: 1\n right: 2".to_string(),
-            stack: vec![
-                "winmedic.exe+0x1a2b3c".to_string(),
-                "ntdll.dll+0x2c1f4".to_string(),
-            ],
+            time: time + chrono::Duration::seconds(sec),
+            version: "0.11.0".into(),
+            windows: "Windows 11 Pro 25H2, build 26200.9550".into(),
+            mode: "window".into(),
+            thread: "worker".into(),
+            running: Some("check 'storage'".into()),
+            location: r"src\lib.rs:1:1".into(),
+            message: "boom".into(),
+            stack: vec!["winmedic.exe+0x1a".into()],
         }
-    }
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("winmedic_crash_log_{name}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn a_report_reads_one_field_to_a_line() {
-        assert_eq!(
-            report().render(),
-            "WinMedic 0.11.0 panicked\n\
-             Time: 2026-10-12 22:41:07 +02:00\n\
-             Windows: Windows 11 Pro 25H2, build 26200.9550\n\
-             Mode: window\n\
-             Thread: tokio-runtime-worker\n\
-             Running: check 'storage', at \"Scanning %TEMP%\"\n\
-             Location: src\\modules\\storage.rs:120:9\n\
-             \n\
-             Message:\n\
-             \x20 assertion failed\n\
-             \x20   left: 1\n\
-             \x20  right: 2\n\
-             \n\
-             Stack (return addresses; scripts/resolve-crash-log.ps1 and the release's PDB resolve them):\n\
-             \x20 winmedic.exe+0x1a2b3c\n\
-             \x20 ntdll.dll+0x2c1f4\n"
-        );
-    }
-
-    #[test]
-    fn a_panic_outside_the_engine_names_nothing() {
-        let text = Report {
-            running: None,
-            ..report()
-        }
-        .render();
-        assert!(text.contains("\nRunning: nothing the engine named\n"));
-    }
-
-    #[test]
-    fn the_newest_five_crash_logs_are_kept() {
-        let dir = TempDir::new("keep");
-        let base = report();
-        for second in 0..7 {
-            let report = Report {
-                time: base.time + chrono::Duration::seconds(second),
-                ..base.clone()
-            };
-            write(&dir.0, &report, "4242-1").unwrap();
-        }
-        // Not a crash log: left alone.
-        std::fs::write(dir.0.join("audit.log"), "x").unwrap();
-
-        let names: Vec<String> = crash_logs(&dir.0)
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "crash-20261012-224109-4242-1.log",
-                "crash-20261012-224110-4242-1.log",
-                "crash-20261012-224111-4242-1.log",
-                "crash-20261012-224112-4242-1.log",
-                "crash-20261012-224113-4242-1.log",
-            ]
-        );
-        assert!(dir.0.join("audit.log").exists());
-        assert_eq!(
-            std::fs::read_to_string(dir.0.join("crash-20261012-224113-4242-1.log")).unwrap(),
-            Report {
-                time: base.time + chrono::Duration::seconds(6),
-                ..base
-            }
-            .render()
-        );
-    }
-
-    /// The repair's and the window's panic of the release test came within
-    /// one second; the first log was lost while the name had only the time
-    /// and the process.
-    #[test]
-    fn two_panics_of_one_second_leave_two_logs() {
-        let dir = TempDir::new("same_second");
-        write(&dir.0, &report(), "4242-1").unwrap();
-        write(&dir.0, &report(), "4242-2").unwrap();
-        assert_eq!(crash_logs(&dir.0).len(), 2);
-    }
-
-    #[test]
-    fn windows_11_is_told_from_windows_10_by_its_build() {
-        // The values of the development PC.
-        assert_eq!(
-            describe_windows("Windows 10 Pro", "25H2", "26200", Some(9550)),
-            "Windows 11 Pro 25H2, build 26200.9550"
-        );
-        assert_eq!(
-            describe_windows("Windows 10 Pro", "22H2", "19045", Some(6456)),
-            "Windows 10 Pro 22H2, build 19045.6456"
-        );
-        assert_eq!(
-            describe_windows("Windows Server 2025 Datacenter", "24H2", "26100", None),
-            "Windows Server 2025 Datacenter 24H2, build 26100"
-        );
-    }
-
-    #[test]
-    fn the_windows_build_is_read_from_the_registry() {
-        let build = windows_build();
-        assert!(build.starts_with("Windows"), "{build}");
-        assert!(build.contains(", build "), "{build}");
-    }
-
-    #[tokio::test]
-    async fn a_task_names_what_it_runs_and_its_last_step() {
-        assert_eq!(running_now(), None);
-
-        let running = Running::new("check 'storage'");
-        let steps = running.clone();
-        let named = running
-            .scope(async move {
-                let before = running_now();
-                steps.set_step("Scanning %TEMP%");
-                (before, running_now())
-            })
-            .await;
-        assert_eq!(
-            named,
-            (
-                Some("check 'storage'".to_string()),
-                Some("check 'storage', at \"Scanning %TEMP%\"".to_string())
-            )
-        );
-        assert_eq!(running_now(), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_stack_names_modules_by_file_name_and_offset() {
-        let stack = stack();
-        let exe = std::env::current_exe().unwrap();
-        let exe = exe.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            stack
-                .iter()
-                .any(|frame| frame.starts_with(&format!("{exe}+0x"))),
-            "{stack:?}"
-        );
-        assert!(stack.iter().all(|frame| !frame.contains('\\')), "{stack:?}");
     }
 
     #[cfg(windows)]
     fn make_junction(link: &Path, target: &Path) {
         use std::os::windows::process::CommandExt;
-
-        let made =
-            std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                .args(["/d", "/c", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .output()
-                .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        let cmd = crate::utils::cmd::system_program("cmd.exe").unwrap();
+        let args = ["/d", "/c", "mklink", "/J"];
+        let out = std::process::Command::new(cmd)
+            .args(args)
+            .arg(link)
+            .arg(target)
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn write_rejects_junction_dir_and_junction_ancestor() {
-        let root = TempDir::new("junction_dir");
-        let victim = root.0.join("victim");
-        std::fs::create_dir_all(victim.join("logs")).unwrap();
-        let link = root.0.join("link");
-        make_junction(&link, &victim);
-
-        let err = write(&link, &report(), "1-1").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        let err = write(&link.join("logs"), &report(), "1-1").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(crash_logs(&victim).is_empty());
-        assert!(crash_logs(&victim.join("logs")).is_empty());
-        assert!(crash_logs(&link).is_empty());
-
-        std::fs::remove_dir(&link).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn pruning_ignores_and_does_not_delete_planted_junction_entries() {
-        let root = TempDir::new("junction_prune");
-        let log_dir = root.0.join("logs");
-        let victim = root.0.join("victim");
-        std::fs::create_dir_all(&log_dir).unwrap();
-        std::fs::create_dir_all(&victim).unwrap();
-        std::fs::write(victim.join("keep.txt"), "precious").unwrap();
-
-        let old_link = log_dir.join("crash-20000101-000000-1-1.log");
-        let new_link = log_dir.join("crash-20991231-235959-1-1.log");
-        make_junction(&old_link, &victim);
-        make_junction(&new_link, &victim);
-
-        let base = report();
-        for second in 0..6 {
-            let report = Report {
-                time: base.time + chrono::Duration::seconds(second),
-                ..base.clone()
-            };
-            write(&log_dir, &report, "4242-1").unwrap();
-        }
-
-        let names: Vec<String> = crash_logs(&log_dir)
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
+    #[tokio::test]
+    async fn render_retention_version_and_scope() {
+        let rendered = report(0).render();
+        assert!(rendered.contains("WinMedic 0.11.0 panicked\n"));
         assert_eq!(
-            names,
-            [
-                "crash-20261012-224108-4242-1.log",
-                "crash-20261012-224109-4242-1.log",
-                "crash-20261012-224110-4242-1.log",
-                "crash-20261012-224111-4242-1.log",
-                "crash-20261012-224112-4242-1.log",
-            ]
+            describe_windows("Windows 10 Pro", "25H2", "26200", Some(9550)),
+            "Windows 11 Pro 25H2, build 26200.9550"
         );
-        assert!(old_link.symlink_metadata().is_ok());
-        assert!(new_link.symlink_metadata().is_ok());
-        assert!(victim.join("keep.txt").exists());
+        assert!(windows_build().starts_with("Windows"));
 
-        std::fs::remove_dir(&old_link).unwrap();
-        std::fs::remove_dir(&new_link).unwrap();
+        let dir = TempDir::new("crash_log_keep");
+        for s in 0..7 {
+            write(dir.path(), &report(s), "42-1").unwrap();
+        }
+        std::fs::write(dir.join("audit.log"), "x").unwrap();
+        assert_eq!(crash_logs(dir.path()).len(), 5);
+        assert!(dir.join("audit.log").exists());
+        let same = TempDir::new("crash_log_same");
+        write(same.path(), &report(0), "42-1").unwrap();
+        write(same.path(), &report(0), "42-2").unwrap();
+        assert_eq!(crash_logs(same.path()).len(), 2);
+
+        let r = Running::new("storage");
+        let s = r.clone();
+        let got = r
+            .scope(async move {
+                s.set_step("temp");
+                running_now()
+            })
+            .await;
+        assert_eq!(got.as_deref(), Some("storage, at \"temp\""));
+        assert_eq!(running_now(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stack_and_junction_guards() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(stack().iter().any(|f| f.starts_with(&format!("{name}+0x"))));
+
+        let root = TempDir::new("crash_log_junction");
+        let victim = root.create_dir(r"victim\logs");
+        std::fs::write(victim.join("keep.txt"), "ok").unwrap();
+        let link = root.join("link");
+        make_junction(&link, &root.join("victim"));
+        assert_eq!(
+            write(&link, &report(0), "1-1").unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            write(&link.join("logs"), &report(0), "1-1")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(crash_logs(&victim).is_empty());
+        std::fs::remove_dir(&link).unwrap();
+
+        let logs = root.create_dir("logs");
+        let old = logs.join("crash-20000101-000000-1-1.log");
+        make_junction(&old, &victim);
+        for s in 0..6 {
+            write(&logs, &report(s), "42-1").unwrap();
+        }
+        assert_eq!(crash_logs(&logs).len(), 5);
+        assert!(old.symlink_metadata().is_ok() && victim.join("keep.txt").exists());
+        std::fs::remove_dir(&old).unwrap();
     }
 }

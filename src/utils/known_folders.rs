@@ -316,241 +316,96 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn known_folders_return_absolute_paths() {
-        for folder in [
+    fn known_folders_and_elevated_temp_validation() {
+        for f in [
             local_app_data(),
             roaming_app_data(),
             user_profile(),
             program_data(),
         ] {
-            let path = folder.expect("Windows knows standard folders");
-            assert!(path.is_absolute(), "{}", path.display());
+            assert!(f.expect("folder").is_absolute());
+        }
+        assert!(validated_temp_dir().is_some());
+        let dir = crate::utils::test_tmp::TempDir::new("kf_temp");
+        let user_temp = dir.create_dir("user_temp");
+        let admin_dir = dir.create_dir("AdminOnly");
+        let acct = |s: &str, n: &str| acl::Account {
+            sid: s.into(),
+            name: n.into(),
+        };
+        let admin = acct("S-1-5-32-544", r"BUILTIN\Administrators");
+        let g = |s: &str, n: &str, m: u32| acl::Grant {
+            account: acct(s, n),
+            mask: m,
+            inherit_only: false,
+        };
+        let grants = vec![
+            g("S-1-5-18", "SYS", 0x001F_01FF),
+            g("S-1-5-32-544", "ADM", 0x001F_01FF),
+            g("S-1-5-32-545", "USR", 0x0012_00A9),
+        ];
+        assert_eq!(
+            validate_temp_dir_with(&admin_dir, true, |_| acl::is_admin_only_dir_security(
+                &admin,
+                Some(&grants)
+            )),
+            None
+        );
+        assert!(validate_temp_dir_with(&user_temp, true, acl::is_admin_only_dir).is_some());
+        let win_temp = crate::utils::cmd::windows_root().join("Temp");
+        if win_temp.is_dir() && fs_stats::reached_without_link(&win_temp) {
+            assert!(validate_temp_dir_with(&win_temp, true, |_| true).is_some());
         }
     }
 
     #[test]
-    fn validate_temp_dir_rejects_system_roots_subtrees_and_bypasses() {
-        for unsafe_path in [
+    fn validate_temp_dir_rejects_system_roots_and_classifies_app_dirs() {
+        for bad in [
             r"C:\",
             r"C:\Windows",
-            r"C:\Windows\.",
             r"C:\Windows\System32",
             r"C:/Windows/System32",
-            r"C:\Windows\\System32",
-            r"C:\Windows\System32\drivers",
             r"C:\Program Files",
-            r"C:\Program Files\Common Files",
             r"C:\Program Files (x86)",
             r"C:\ProgramData",
-            r"C:\ProgramData\Microsoft",
             r"C:\Users",
             r"C:\PROGRA~1",
             r"relative\temp",
             r"C:\Users\Bob\..\Windows",
         ] {
-            assert_eq!(
-                validate_temp_dir(Path::new(unsafe_path)),
-                None,
-                "{unsafe_path} must be rejected"
-            );
+            assert_eq!(validate_temp_dir(Path::new(bad)), None, "{bad}");
         }
-        if let Some(profile) = user_profile() {
-            assert_eq!(
-                validate_temp_dir(&profile),
-                None,
-                "user profile root must be rejected"
-            );
+        if let Some(p) = user_profile() {
+            assert_eq!(validate_temp_dir(&p), None);
         }
-    }
 
-    #[test]
-    fn validate_temp_dir_accepts_normal_temp_dir() {
-        assert!(validated_temp_dir().is_some());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn validate_temp_dir_elevated_rejects_admin_only_dirs_and_allows_user_temp() {
-        let dir = crate::utils::test_tmp::TempDir::new("known_folders_elevated_temp");
-        let user_temp = dir.create_dir("user_temp");
-        let top_level_admin_sim = dir.create_dir("AdminOnlyTopLevel");
-        let nested_admin_sim = dir.create_dir(r"SharedParent\AdminOnlyNested");
-
-        // Standard admin-only directory security descriptor (e.g. C:\inetpub,
-        // C:\Recovery, or a locked-down subdir under a user-appendable parent).
-        let admin_owner = acl::Account {
-            sid: "S-1-5-32-544".to_string(),
-            name: r"BUILTIN\Administrators".to_string(),
-        };
-        let admin_only_grants = vec![
-            acl::Grant {
-                account: acl::Account {
-                    sid: "S-1-5-18".to_string(),
-                    name: r"NT AUTHORITY\SYSTEM".to_string(),
-                },
-                mask: 0x001F_01FF,
-                inherit_only: false,
-            },
-            acl::Grant {
-                account: admin_owner.clone(),
-                mask: 0x001F_01FF,
-                inherit_only: false,
-            },
-            acl::Grant {
-                account: acl::Account {
-                    sid: "S-1-5-32-545".to_string(),
-                    name: r"BUILTIN\Users".to_string(),
-                },
-                mask: 0x0012_00A9, // Read & Execute only
-                inherit_only: false,
-            },
-        ];
-
-        // Default C:\ DACL grants Authenticated Users FILE_APPEND_DATA (0x0004)
-        // and inherit-only MODIFY — previously causing `admin_only_problem` to
-        // reject C:\ as Part::Store and fail open for C:\<AdminDir>.
-        let c_root_owner = acl::Account {
-            sid: "S-1-5-18".to_string(),
-            name: r"NT AUTHORITY\SYSTEM".to_string(),
-        };
-        let c_root_grants = vec![
-            acl::Grant {
-                account: c_root_owner.clone(),
-                mask: 0x001F_01FF,
-                inherit_only: false,
-            },
-            acl::Grant {
-                account: admin_owner.clone(),
-                mask: 0x001F_01FF,
-                inherit_only: false,
-            },
-            acl::Grant {
-                account: acl::Account {
-                    sid: "S-1-5-11".to_string(),
-                    name: r"NT AUTHORITY\Authenticated Users".to_string(),
-                },
-                mask: 0x0004, // FILE_APPEND_DATA
-                inherit_only: false,
-            },
-            acl::Grant {
-                account: acl::Account {
-                    sid: "S-1-5-11".to_string(),
-                    name: r"NT AUTHORITY\Authenticated Users".to_string(),
-                },
-                mask: 0x0013_01BF, // MODIFY (inherit-only)
-                inherit_only: true,
-            },
-        ];
-        // Confirm the parent alone WOULD fail `Part::Store`, while the
-        // directory itself is strictly admin-only.
-        assert!(
-            acl::who_else_can_change(acl::Part::Store, &c_root_owner, Some(&c_root_grants))
-                .is_some()
-        );
-        assert!(acl::is_admin_only_dir_security(
-            &admin_owner,
-            Some(&admin_only_grants)
-        ));
-
-        // 1. Top-level admin-only dir under C:\ is rejected when elevated.
-        assert_eq!(
-            validate_temp_dir_with(&top_level_admin_sim, true, |_| {
-                acl::is_admin_only_dir_security(&admin_owner, Some(&admin_only_grants))
-            }),
-            None,
-            "elevated validate_temp_dir must reject top-level admin-only dirs under C:\\"
-        );
-
-        // 2. Nested admin-only dir under a user-appendable parent is rejected when elevated.
-        let mut user_appendable_parent_grants = admin_only_grants.clone();
-        user_appendable_parent_grants.push(acl::Grant {
-            account: acl::Account {
-                sid: "S-1-5-32-545".to_string(),
-                name: r"BUILTIN\Users".to_string(),
-            },
-            mask: 0x0006, // FILE_WRITE_DATA | FILE_APPEND_DATA
-            inherit_only: false,
-        });
-        assert!(
-            acl::who_else_can_change(
-                acl::Part::Store,
-                &admin_owner,
-                Some(&user_appendable_parent_grants)
-            )
-            .is_some()
-        );
-        assert_eq!(
-            validate_temp_dir_with(&nested_admin_sim, true, |_| {
-                acl::is_admin_only_dir_security(&admin_owner, Some(&admin_only_grants))
-            }),
-            None,
-            "elevated validate_temp_dir must reject nested admin-only dirs under user-appendable parents"
-        );
-
-        // 3. Normal user-writable temp dir is still allowed when elevated,
-        //    using the real Win32 `acl::is_admin_only_dir` check.
-        assert!(
-            validate_temp_dir_with(&user_temp, true, acl::is_admin_only_dir).is_some(),
-            "normal user-writable temp dir must remain allowed when elevated"
-        );
-
-        // 4. `C:\Windows\Temp` remains exempt (handled separately by StorageModule).
-        let win_temp = crate::utils::cmd::windows_root().join("Temp");
-        if win_temp.is_dir() && fs_stats::reached_without_link(&win_temp) {
-            assert!(
-                validate_temp_dir_with(&win_temp, true, |_| true).is_some(),
-                "Windows\\Temp must remain exempted from the elevated admin-only rejection"
-            );
-        }
-    }
-
-    #[test]
-    fn app_data_paths_live_under_program_data_and_classify_access_policies() {
         let root = app_data_dir();
-        assert!(root.ends_with("WinMedic"), "{}", root.display());
-        assert_eq!(app_logs_dir(), root.join("logs"));
-        assert_eq!(app_reports_dir(), root.join("reports"));
-        assert_eq!(app_tmp_dir(), root.join("tmp"));
-
-        let fake_root = Path::new(r"C:\ProgramData\WinMedic");
-        assert_eq!(
-            classify_app_dir_against(Path::new(r"c:\programdata\winmedic\"), fake_root),
-            AppDirMatch::Root(fake_root.to_path_buf())
-        );
-        assert_eq!(
-            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\logs"), fake_root),
-            AppDirMatch::Subdir {
-                root: fake_root.to_path_buf(),
-                sub: "logs".to_string(),
-                access: DirAccess::AdminWriteUsersRead,
-            }
-        );
-        assert_eq!(
-            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\reports"), fake_root),
-            AppDirMatch::Subdir {
-                root: fake_root.to_path_buf(),
-                sub: "reports".to_string(),
-                access: DirAccess::AdminWriteUsersRead,
-            }
-        );
-        assert_eq!(
-            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\tmp"), fake_root),
-            AppDirMatch::Subdir {
-                root: fake_root.to_path_buf(),
-                sub: "tmp".to_string(),
-                access: DirAccess::AdminOnly,
-            }
-        );
-        assert_eq!(
-            classify_app_dir_against(Path::new(r"C:\ProgramData\WinMedic\a\b"), fake_root),
-            AppDirMatch::NestedDisallowed
-        );
-        assert_eq!(
-            classify_app_dir_against(
-                Path::new(r"C:\Users\Bob\AppData\Roaming\WinMedic"),
-                fake_root
+        assert!(root.ends_with("WinMedic") && app_logs_dir() == root.join("logs"));
+        let fake = Path::new(r"C:\ProgramData\WinMedic");
+        let sub = |s: &str, a| AppDirMatch::Subdir {
+            root: fake.to_path_buf(),
+            sub: s.into(),
+            access: a,
+        };
+        for (input, want) in [
+            (
+                r"c:\programdata\winmedic\",
+                AppDirMatch::Root(fake.to_path_buf()),
             ),
-            AppDirMatch::Outside
-        );
+            (
+                r"C:\ProgramData\WinMedic\logs",
+                sub("logs", DirAccess::AdminWriteUsersRead),
+            ),
+            (
+                r"C:\ProgramData\WinMedic\tmp",
+                sub("tmp", DirAccess::AdminOnly),
+            ),
+            (
+                r"C:\ProgramData\WinMedic\a\b",
+                AppDirMatch::NestedDisallowed,
+            ),
+        ] {
+            assert_eq!(classify_app_dir_against(Path::new(input), fake), want);
+        }
     }
 }

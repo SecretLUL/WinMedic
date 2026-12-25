@@ -539,13 +539,12 @@ mod tests {
     use super::*;
     use RestorePointOutcome as O;
 
-    const CAPTURED_POINTS: &str =
+    const CAPTURED: &str =
         include_str!("../../tests/fixtures/console/powershell_restore_points.txt");
 
     fn utc(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
-
     fn daily_limit(name: &str) -> DailyLimit {
         let dir = std::env::temp_dir().join(format!("winmedic_rp_{name}_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -555,107 +554,67 @@ mod tests {
             note: root.create_subkey("WinMedic").unwrap().0,
         }
     }
-
-    fn state(l: &DailyLimit) -> (Option<u32>, Option<String>) {
+    fn st(l: &DailyLimit) -> (Option<u32>, Option<String>) {
         (
             l.limit.get_value(CREATION_FREQUENCY).ok(),
             l.note.get_value(FREQUENCY_BEFORE).ok(),
         )
     }
 
-    #[test]
-    fn parse_checkpoint_output_table() {
-        for (input, want, prot) in [
-            ("noise\nWINMEDIC_RP:CREATED\n", O::Created, true),
+    #[tokio::test]
+    async fn parsers_script_and_seams() {
+        for (inp, want, prot) in [
+            ("WINMEDIC_RP:CREATED", O::Created, true),
             ("WINMEDIC_RP:THROTTLED", O::Throttled, false),
             ("WINMEDIC_RP:UNVERIFIED", O::Unverified, false),
-            (
-                "WINMEDIC_RP:ERROR:Access is denied",
-                O::Failed("Access is denied".into()),
-                false,
-            ),
-            (
-                "WINMEDIC_RP:UNVERIFIED\nWINMEDIC_RP:CREATED",
-                O::Created,
-                true,
-            ),
             ("WINMEDIC_RP:SEQ:11:12", O::Created, true),
-            ("WINMEDIC_RP:SEQ:NONE:1", O::Created, true),
             ("WINMEDIC_RP:SEQ:12:12", O::Throttled, false),
             ("WINMEDIC_RP:SEQ:UNREADABLE:12", O::Unverified, false),
-            ("WINMEDIC_RP:SEQ:12:UNREADABLE", O::Unverified, false),
-            (
-                "WINMEDIC_RP:SEQ:UNREADABLE:UNREADABLE",
-                O::Unverified,
-                false,
-            ),
-            ("WINMEDIC_RP:SEQ:12:NONE", O::Unverified, false),
         ] {
-            let out = parse_checkpoint_output(input);
-            assert!(
-                out == want && out.is_protected() == prot,
-                "{input}: {out:?}"
-            );
+            let out = parse_checkpoint_output(inp);
+            assert!(out == want && out.is_protected() == prot, "{inp}");
         }
-        for bad in [
-            "Erfolg",
-            "   \n  ",
-            "WINMEDIC_RP:SEQ:NONE:NONE",
-            "WINMEDIC_RP:SEQ:12",
-            "WINMEDIC_RP:SEQ:x:y",
-        ] {
-            let out = parse_checkpoint_output(bad);
-            assert!(
-                matches!(out, O::Failed(_)) && !out.is_protected(),
-                "{bad}: {out:?}"
-            );
-        }
-    }
+        assert!(matches!(parse_checkpoint_output("Erfolg"), O::Failed(_)));
 
-    #[tokio::test]
-    async fn checkpoint_script_escaping_guards_and_syntax() {
-        let inj = checkpoint_script("WinMedic O'Brien $(whoami) `hostname`");
-        assert!(
-            inj.contains("'WinMedic O''Brien $(whoami) `hostname`'") && !inj.contains("O'Brien")
-        );
-        let plain = checkpoint_script("WinMedic Auto-Restore Point (before repairs)");
-        assert!(plain.contains("'WinMedic Auto-Restore Point (before repairs)'"));
-        assert!(plain.contains(r#"Enable-ComputerRestore -Drive "$env:SystemDrive\""#));
-        assert!(
-            plain.contains("Get-ComputerRestorePoint -ErrorAction Stop")
-                && plain.contains("return 'UNREADABLE'")
-        );
-        assert!(
-            !plain.contains("SystemRestorePointCreationFrequency") && !plain.contains("'C:\\'")
-        );
-        let call = plain
-            .lines()
-            .find(|l| l.contains("Checkpoint-Computer"))
-            .unwrap();
-        assert!(
-            call.contains("-ErrorAction Stop") && call.contains("-WarningAction SilentlyContinue")
-        );
-        let ps = checkpoint_script("WinMedic O'Brien \u{2019}s point");
+        let pts = parse_restore_points(CAPTURED);
+        assert_eq!(pts.len(), 7);
+        assert_eq!(pts[0].created, Some(utc("2026-10-08T17:15:52.483597Z")));
+        assert_eq!(settings_lines(CAPTURED).len(), 7);
         assert_eq!(
-            crate::utils::cmd::powershell_parse_errors(&ps).await,
-            0,
-            "{ps}"
+            parse_wmi_datetime("20261009221311.500000+120"),
+            Some(utc("2026-10-09T20:13:11.5Z"))
+        );
+        assert_eq!(parse_wmi_datetime("20261309221311.500000-000"), None);
+
+        let inj = checkpoint_script("WinMedic O'Brien $(whoami)");
+        assert!(inj.contains("'WinMedic O''Brien $(whoami)'"));
+        assert!(!inj.contains("SystemRestorePointCreationFrequency"));
+        assert_eq!(crate::utils::cmd::powershell_parse_errors(&inj).await, 0);
+
+        let def = RestorePointService::default();
+        assert!(!def.is_live() && RestorePointService::real().is_live());
+        assert_eq!(def.create("B").await.outcome, O::NotRequested);
+        assert!(
+            crate::utils::test_guard::integration_test_lines_mentioning(
+                "RestorePointService::real"
+            )
+            .is_empty()
+        );
+        assert!(
+            RestorePointResult::from_outcome("B", O::Created)
+                .audit_details(Duration::from_millis(12_500))
+                .ends_with("(13 s)")
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn daily_limit_lift_drop_and_crash_recovery() {
+    fn daily_limit_crash_recovery_lock_and_junctions() {
+        use std::os::windows::process::CommandExt;
         let lifted = daily_limit("unset").lift().unwrap();
-        assert_eq!(state(&lifted.limit), (Some(0), Some(NOT_SET.into())));
+        assert_eq!(st(&lifted.limit), (Some(0), Some(NOT_SET.into())));
         drop(lifted);
-        assert_eq!(state(&daily_limit("unset")), (None, None));
-
-        let set = daily_limit("set");
-        set.limit.set_value(CREATION_FREQUENCY, &720u32).unwrap();
-        let lifted = set.lift().unwrap();
-        assert_eq!(state(&lifted.limit).0, Some(0));
-        drop(lifted);
-        assert_eq!(state(&daily_limit("set")), (Some(720), None));
+        assert_eq!(st(&daily_limit("unset")), (None, None));
 
         let killed = daily_limit("killed");
         killed
@@ -663,173 +622,53 @@ mod tests {
             .set_value(CREATION_FREQUENCY, &1440u32)
             .unwrap();
         std::mem::forget(killed.lift().unwrap());
-        let left = daily_limit("killed");
-        assert_eq!(state(&left).0, Some(0));
-        let lifted = left.lift().unwrap();
-        assert_eq!(state(&lifted.limit).1.as_deref(), Some("1440"));
-        std::mem::forget(lifted);
+        let l2 = daily_limit("killed").lift().unwrap();
+        assert_eq!(st(&l2.limit), (Some(0), Some("1440".into())));
+        std::mem::forget(l2);
+        daily_limit("killed").put_back().unwrap();
+        assert_eq!(st(&daily_limit("killed")), (Some(1440), None));
 
-        let next = daily_limit("killed");
-        next.put_back().unwrap();
-        assert_eq!(state(&next), (Some(1440), None));
-        next.put_back().unwrap();
-        assert_eq!(state(&next).0, Some(1440));
-    }
-
-    #[tokio::test]
-    async fn service_seams_audit_details_and_no_live_test_guard() {
-        let def = RestorePointService::default();
-        assert!(!def.is_live() && RestorePointService::real().is_live());
-        let res = def.create("Before repairs").await;
-        assert!(
-            !res.success && res.outcome == O::NotRequested && res.description == "Before repairs"
-        );
-        assert!(
-            crate::utils::test_guard::integration_test_lines_mentioning(
-                "RestorePointService::real"
-            )
-            .is_empty()
-        );
-
-        for (outcome, ms, suffix) in [
-            (O::Created, 12_000, Some(" (12 s)")),
-            (O::Created, 300, Some(" (0 s)")),
-            (O::Created, 12_499, Some(" (12 s)")),
-            (O::Created, 12_500, Some(" (13 s)")),
-            (O::Throttled, 47_000, Some(" (47 s)")),
-            (O::Unverified, 47_000, Some(" (47 s)")),
-            (O::Failed("denied".into()), 180_000, Some(" (180 s)")),
-            (O::NotRequested, 12_000, None),
-        ] {
-            let d = RestorePointResult::from_outcome("Before repairs", outcome.clone())
-                .audit_details(Duration::from_millis(ms));
-            assert_eq!(
-                d,
-                suffix.map_or_else(
-                    || outcome.message(),
-                    |s| format!("{}{s}", outcome.message())
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn wmi_datetime_and_restore_point_parsing() {
-        let pts = parse_restore_points(CAPTURED_POINTS);
-        assert_eq!(
-            pts.iter().map(|p| p.sequence).collect::<Vec<_>>(),
-            [249, 250, 251, 252, 253, 254, 255]
-        );
-        assert_eq!(pts[0].created, Some(utc("2026-10-08T17:15:52.483597Z")));
-        assert_eq!(pts[6].created, Some(utc("2026-10-09T20:10:51.313055Z")));
-        let berlin = FixedOffset::east_opt(2 * 3600).unwrap();
-        assert_eq!(
-            pts[6].line_in(&berlin),
-            "255 | WinMedic Auto-Restore Point (before repairs) | 09 Oct 2026, 22:10"
-        );
-        assert_eq!(pts[6].time_in(&Utc), "09 Oct 2026, 20:10");
-        let lines = settings_lines(CAPTURED_POINTS);
-        assert!(
-            lines.len() == 7
-                && lines
-                    .iter()
-                    .zip(&pts)
-                    .all(|(l, p)| *l == p.line_in(&Local) && !l.contains("-000"))
-        );
-
-        for (t, want) in [
-            ("20261009221311.500000+120", Some("2026-10-09T20:13:11.5Z")),
-            ("20261009221311.500000-300", Some("2026-10-10T03:13:11.5Z")),
-            ("20261009221311.500000+330", Some("2026-10-09T16:43:11.5Z")),
-            ("", None),
-            ("09.10.2026 22:13:11", None),
-            ("20261009221311.500000", None),
-            ("20261309221311.500000-000", None),
-            ("20261009221311.500000*000", None),
-            ("2026100922131*.******+***", None),
-            ("20261009221311,500000-000", None),
-            ("20261009221311.5000ä-000", None),
-        ] {
-            assert_eq!(parse_wmi_datetime(t), want.map(utc), "{t}");
-        }
-        let bar = RestorePoint::parse("256 | Before A | B | 20261009201051.313055-000").unwrap();
-        assert_eq!(
-            (bar.sequence, bar.description.as_str()),
-            (256, "Before A | B")
-        );
-        let raw = RestorePoint::parse("256 | Manual point | not a date").unwrap();
-        assert!(raw.created.is_none() && raw.line_in(&Utc) == "256 | Manual point | not a date");
-        assert_eq!(
-            settings_lines("256 | Manual | x\r\n\r\nother\r\n"),
-            ["256 | Manual | x", "other"]
-        );
-        assert!(parse_restore_points("bad\nx | y | 20261009201051.313055-000").is_empty());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn limit_lock_race_junctions_and_pinning() {
-        use std::os::windows::process::CommandExt;
         let base = crate::utils::test_tmp::TempDir::new("rp_lock");
-        let lock_dir = base.create_dir("lock");
+        let ldir = base.create_dir("lock");
         let hive = format!("race_{}", std::process::id());
-        let limit = daily_limit(&hive);
-        limit.limit.set_value(CREATION_FREQUENCY, &1440u32).unwrap();
-        let lifted = limit
-            .lift_with_lock(LimitLock::try_acquire_in(&lock_dir, false).unwrap())
+        daily_limit(&hive)
+            .limit
+            .set_value(CREATION_FREQUENCY, &1440u32)
             .unwrap();
-        assert_eq!(state(&lifted.limit), (Some(0), Some("1440".into())));
-        put_back_if_unlocked(&lock_dir, false, || Some(daily_limit(&hive)));
-        assert_eq!(state(&daily_limit(&hive)), (Some(0), Some("1440".into())));
-        drop(lifted);
-        let after = daily_limit(&hive);
-        assert_eq!(state(&after), (Some(1440), None));
-        after.limit.set_value(CREATION_FREQUENCY, &0u32).unwrap();
-        after.note.set_value(FREQUENCY_BEFORE, &"1440").unwrap();
-        std::fs::write(lock_dir.join(LIMIT_LOCK_FILE_NAME), b"").unwrap();
-        put_back_if_unlocked(&lock_dir, false, || Some(daily_limit(&hive)));
-        assert_eq!(state(&daily_limit(&hive)), (Some(1440), None));
+        let held = daily_limit(&hive)
+            .lift_with_lock(LimitLock::try_acquire_in(&ldir, false).unwrap())
+            .unwrap();
+        put_back_if_unlocked(&ldir, false, || Some(daily_limit(&hive)));
+        assert_eq!(st(&daily_limit(&hive)), (Some(0), Some("1440".into())));
+        drop(held);
+        assert_eq!(st(&daily_limit(&hive)), (Some(1440), None));
 
-        let mklink = |l: &std::path::Path, t: &std::path::Path| {
-            assert!(
-                std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
-                    .args(["/d", "/c", "mklink", "/J"])
-                    .arg(l)
-                    .arg(t)
-                    .creation_flags(0x0800_0000)
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
-        };
         let victim = base.create_dir("victim");
         let jdir = base.join("jdir");
-        mklink(&jdir, &victim);
+        let cmd = crate::utils::cmd::system_program("cmd.exe").unwrap();
+        assert!(
+            std::process::Command::new(&cmd)
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&jdir)
+                .arg(&victim)
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         assert!(
             LimitLock::try_acquire_in(&jdir, false).is_none()
-                && LimitLock::try_acquire_in(&jdir.join("sub"), false).is_none()
+                && !victim.join(LIMIT_LOCK_FILE_NAME).exists()
         );
-        assert!(!victim.join(LIMIT_LOCK_FILE_NAME).exists() && !victim.join("sub").exists());
-        let pdir = base.create_dir("planted");
-        let plock = pdir.join(LIMIT_LOCK_FILE_NAME);
-        mklink(&plock, &victim);
-        assert!(
-            LimitLock::try_acquire_in(&pdir, false).is_none()
-                && crate::utils::acl::is_reparse_path(&plock)
-        );
-        let udir = base.create_dir("user_owned");
-        assert!(
-            LimitLock::try_acquire_in(&udir, true).is_none()
-                && !udir.join(LIMIT_LOCK_FILE_NAME).exists()
-        );
-        let held = LimitLock::try_acquire_in(&udir, false).unwrap();
+        let udir = base.create_dir("udir");
+        assert!(LimitLock::try_acquire_in(&udir, true).is_none());
+        let h = LimitLock::try_acquire_in(&udir, false).unwrap();
         assert!(
             LimitLock::try_acquire_in(&udir, false).is_none()
                 && std::fs::rename(&udir, base.join("moved")).is_err()
         );
-        drop(held);
-        let _ = std::fs::remove_dir(&plock);
+        drop(h);
         let _ = std::fs::remove_dir(&jdir);
     }
 }

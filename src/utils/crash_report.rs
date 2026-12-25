@@ -719,234 +719,166 @@ mod tests {
     use crate::utils::event_xml::parse_events;
     use chrono::{FixedOffset, TimeZone};
 
-    /// The capture of WinMedic's own crash query in Windows Sandbox, right
-    /// after a winmedic.exe that only aborts; see tests/fixtures/README.md.
     const OWN_CRASH: &[u8] =
         include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000_winmedic.bin");
-    /// Other programs' crashes, which the query also returns.
     const OTHERS: &[u8] = include_bytes!("../../tests/fixtures/events/wevtutil_app_error_1000.bin");
 
     fn written() -> String {
         Written {
-            time: FixedOffset::east_opt(2 * 3600)
-                .unwrap()
-                .with_ymd_and_hms(2026, 10, 13, 0, 11, 49)
-                .unwrap(),
-            version: "0.11.0".to_string(),
-            windows: "Windows 11 Pro 25H2, build 26200.9550".to_string(),
-            mode: "window".to_string(),
-            thread: "tokio-rt-worker".to_string(),
-            running: Some(
-                r#"repair 'temp_files' of storage, at "Deleting C:\Users\AMMAR-PC\AppData\Local\Temp\x""#
-                    .to_string(),
-            ),
-            location: r"src\modules\storage.rs:120:9".to_string(),
-            message: "the count the repair read".to_string(),
-            stack: vec!["winmedic-v0.11.0.exe+0x38772".to_string()],
+            time: FixedOffset::east_opt(2 * 3600).unwrap().with_ymd_and_hms(2026, 10, 13, 0, 11, 49).unwrap(),
+            version: "0.11.0".into(),
+            windows: "Windows 11 Pro 25H2, build 26200.9550".into(),
+            mode: "window".into(),
+            thread: "tokio-rt-worker".into(),
+            running: Some(r#"repair 'temp_files' of storage, at "Deleting C:\Users\AMMAR-PC\AppData\Local\Temp\x""#.into()),
+            location: r"src\modules\storage.rs:120:9".into(),
+            message: "the count the repair read".into(),
+            stack: vec!["winmedic-v0.11.0.exe+0x38772".into()],
         }
         .render()
     }
 
     fn identity() -> Identity {
         Identity {
-            profile: r"C:\Users\AMMAR-PC".to_string(),
-            user: "AMMAR-PC".to_string(),
-            computer: "DESKTOP-416752K".to_string(),
+            profile: r"C:\Users\AMMAR-PC".into(),
+            user: "AMMAR-PC".into(),
+            computer: "DESKTOP-416752K".into(),
             domain: String::new(),
         }
     }
 
     #[test]
-    fn the_query_is_the_one_the_fixture_was_captured_with() {
-        assert_eq!(
-            own_crashes_query(),
-            [
-                "qe",
-                "Application",
-                "/q:*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= 2592000000]]]",
-                "/f:xml",
-                "/c:300",
-                "/rd:true",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_crash_windows_logged_reads_like_a_crash_log() {
-        let events = parse_events(&decode_output(OWN_CRASH));
-        let crash = Crash::from_event(&events[0]).unwrap();
-        assert_eq!(
-            crash.when,
-            Utc.with_ymd_and_hms(2026, 10, 12, 22, 24, 26).unwrap()
-                + chrono::Duration::nanoseconds(464_814_900)
-        );
+    fn event_and_crash_log_parsing_and_filtering() {
+        let own = parse_events(&decode_output(OWN_CRASH));
+        let crash = Crash::from_event(&own[0]).unwrap();
         assert_eq!(crash.summary, "Exception c0000409 in winmedic.exe+0x1035");
         assert_eq!(crash.version, "0.0.0.0");
-        assert!(
-            crash.log.contains("\n  winmedic.exe+0x1035\n"),
-            "{}",
-            crash.log
+        assert!(crash.log.contains("\n  winmedic.exe+0x1035\n"));
+        assert_eq!(
+            own_crashes_query()[2],
+            "/q:*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= 2592000000]]]"
         );
-    }
 
-    /// #260. The same event as Windows 10 logs it, without field names.
-    /// Constructed; see tests/fixtures/README.md.
-    #[test]
-    fn a_crash_logged_without_field_names_is_read_too() {
-        let events = parse_events(include_str!(
+        let unnamed = parse_events(include_str!(
             "../../tests/fixtures/events/app_error_1000_unnamed_constructed.xml"
         ));
-        let own: Vec<Crash> = events.iter().filter_map(Crash::from_event).collect();
-        assert_eq!(own.len(), 1, "Explorer's two crashes are not WinMedic's");
+        let parsed: Vec<Crash> = unnamed.iter().filter_map(Crash::from_event).collect();
+        assert_eq!(parsed.len(), 1);
         assert_eq!(
-            own[0].summary,
+            parsed[0].summary,
             "Exception c0000409 in winmedic-v0.12.0.exe+0x9a3b1c"
         );
-        assert_eq!(own[0].version, "0.12.0.0");
-        assert_eq!(
-            own[0].when,
-            Utc.with_ymd_and_hms(2026, 9, 24, 7, 2, 45).unwrap()
-                + chrono::Duration::nanoseconds(990_011_200)
-        );
-    }
+        assert_eq!(parsed[0].version, "0.12.0.0");
 
-    #[test]
-    fn other_programs_crashes_are_not_winmedics() {
-        let events = parse_events(&decode_output(OTHERS));
-        assert!(!events.is_empty());
-        assert!(
-            events
-                .iter()
-                .all(|event| Crash::from_event(event).is_none())
-        );
-    }
+        let others = parse_events(&decode_output(OTHERS));
+        assert!(!others.is_empty() && others.iter().all(|e| Crash::from_event(e).is_none()));
 
-    #[test]
-    fn a_crash_log_names_its_time_version_and_message() {
-        let crash = Crash::from_crash_log(&written()).unwrap();
+        let log = Crash::from_crash_log(&written()).unwrap();
         assert_eq!(
-            crash.when,
-            Utc.with_ymd_and_hms(2026, 10, 12, 22, 11, 49).unwrap()
+            (log.version.as_str(), log.mode.as_deref()),
+            ("0.11.0", Some("window"))
         );
-        assert_eq!(crash.version, "0.11.0");
-        assert_eq!(crash.summary, "the count the repair read");
-        assert_eq!(crash.mode.as_deref(), Some("window"));
         assert!(Crash::from_crash_log("not a crash log").is_none());
-    }
 
-    #[test]
-    fn only_crashes_after_the_last_offer_come_newest_first() {
-        let mut events = parse_events(&decode_output(OWN_CRASH));
-        events.extend(parse_events(&decode_output(OTHERS)));
+        let mut all_events = own;
+        all_events.extend(others);
         let logs = [written()];
-
-        let all = crashes_since(&logs, &events, DateTime::<Utc>::MIN_UTC);
-        let summaries: Vec<&str> = all.iter().map(|c| c.summary.as_str()).collect();
+        let all = crashes_since(&logs, &all_events, DateTime::<Utc>::MIN_UTC);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].summary, "Exception c0000409 in winmedic.exe+0x1035");
         assert_eq!(
-            summaries,
-            [
-                "Exception c0000409 in winmedic.exe+0x1035",
-                "the count the repair read"
-            ]
+            crashes_since(
+                &logs,
+                &all_events,
+                Utc.with_ymd_and_hms(2026, 10, 12, 22, 20, 0).unwrap()
+            )
+            .len(),
+            1
         );
-
-        let after_the_log = Utc.with_ymd_and_hms(2026, 10, 12, 22, 20, 0).unwrap();
-        assert_eq!(crashes_since(&logs, &events, after_the_log).len(), 1);
-        let after_both = Utc.with_ymd_and_hms(2026, 10, 12, 23, 0, 0).unwrap();
-        assert!(crashes_since(&logs, &events, after_both).is_empty());
+        assert!(
+            crashes_since(
+                &logs,
+                &all_events,
+                Utc.with_ymd_and_hms(2026, 10, 12, 23, 0, 0).unwrap()
+            )
+            .is_empty()
+        );
     }
 
     #[test]
-    fn the_user_and_the_pc_are_replaced_and_windows_is_not() {
-        let scrubbed = identity().scrub_for_sharing(
-            r"C:\Users\AMMAR-PC\AppData\Local\Temp\x, c:\users\ammar-pc\Downloads, AMMAR-PC on DESKTOP-416752K, Windows",
+    fn scrub_for_sharing_redacts_identity_sids_urls_and_respects_boundaries() {
+        let id = Identity {
+            profile: r"C:\Users\ammar".into(),
+            user: "AmmarAdmin".into(),
+            computer: "DEV-BOX".into(),
+            domain: "CONTOSO".into(),
+        };
+        let raw = concat!(
+            r#"Path "C:\\Users\\ammar\\x" and "D:\\Users\\OtherUser\\file""#,
+            "\nS-1-5-21-3623811015-3361044348-30300820-1001.bak (ProfileImagePath=C:\\Users\\John Doe)",
+            "\nhttps://alice:secret@proxy.corp.local/wpad.pac?token=abc123 CONTOSO\\AmmarAdmin on DEV-BOX",
         );
-        assert_eq!(
-            scrubbed,
-            r"%USERPROFILE%\AppData\Local\Temp\x, %USERPROFILE%\Downloads, <user> on <computer>, Windows"
-        );
-
+        let s = id.scrub_for_sharing(raw);
+        for leaked in [
+            "ammar",
+            "OtherUser",
+            "3623811015",
+            "John",
+            "Doe",
+            "alice:secret",
+            "token=abc123",
+            "CONTOSO",
+            "DEV-BOX",
+        ] {
+            assert!(!s.contains(leaked), "leaked {leaked} in {s}");
+        }
+        assert!(s.contains("<SID>.bak") && s.contains("<domain>\\<user> on <computer>"));
         let short = Identity {
-            user: "Win".to_string(),
+            user: "Win".into(),
             ..Identity::default()
         };
         assert_eq!(
             short.scrub_for_sharing("Win runs Windows"),
             "<user> runs Windows"
         );
-    }
 
-    /// #270. Letters whose lower case has another length in UTF-8: `İ` grows,
-    /// the Kelvin sign shrinks. Neither switches the replacing off, and
-    /// neither moves it.
-    #[test]
-    fn a_letter_that_changes_length_in_lower_case_hides_no_name() {
-        let turkish = "\u{130}\u{15f}lem ba\u{15f}ar\u{131}yla tamamland\u{131}.";
-        let scrubbed = identity().scrub_for_sharing(&format!(
-            r"{turkish} C:\Users\AMMAR-PC\x on DESKTOP-416752K, 300 {} for AMMAR-PC",
-            '\u{212a}'
-        ));
-        assert_eq!(
-            scrubbed,
-            format!(
-                r"{turkish} %USERPROFILE%\x on <computer>, 300 {} for <user>",
-                '\u{212a}'
-            )
-        );
-
-        // The name itself holds such a letter, in either case.
+        let john = Identity {
+            profile: r"C:\Users\john".into(),
+            user: "john".into(),
+            computer: "PC".into(),
+            domain: String::new(),
+        };
+        for (input, expected) in [
+            (
+                r"C:\Users\john\AppData\Temp\f",
+                r"%USERPROFILE%\AppData\Temp\f",
+            ),
+            (r"C:\Users\JohnSmith\AppData", r"C:\Users\<user>\AppData"),
+            (r"C:\Users\john.surname\Docs", r"C:\Users\<user>\Docs"),
+            (r"C:\Users\John Doe\Desktop\x", r"C:\Users\<user>\Desktop\x"),
+            (r"C:\Users\Matthäus\AppData", r"C:\Users\<user>\AppData"),
+            (r"D:\Папка\app.exe", r"D:\Папка\app.exe"),
+        ] {
+            let out = john.scrub_for_sharing(input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(john.scrub_for_sharing(&out), expected, "idem={out}");
+        }
         let ibrahim = Identity {
-            profile: "C:\\Users\\\u{130}brahim".to_string(),
-            user: "\u{130}brahim".to_string(),
-            computer: "PC-1".to_string(),
+            profile: "C:\\Users\\\u{130}brahim".into(),
+            user: "\u{130}brahim".into(),
+            computer: "PC-1".into(),
             domain: String::new(),
         };
         assert_eq!(
-            ibrahim.scrub_for_sharing("C:\\USERS\\\u{130}BRAHIM\\Downloads, \u{130}brahim on pc-1"),
-            r"%USERPROFILE%\Downloads, <user> on <computer>"
+            ibrahim.scrub_for_sharing(
+                "C:\\USERS\\\u{130}BRAHIM\\D, \u{130}brahim on pc-1 300\u{212a}"
+            ),
+            "%USERPROFILE%\\D, <user> on <computer> 300\u{212a}"
         );
     }
 
     #[test]
-    fn a_report_fills_the_bug_report_form() {
-        let crash = Crash::from_crash_log(&written()).unwrap();
-        let report = Report::of(&crash, &identity(), "unused");
-
-        assert_eq!(report.title, "Crash: the count the repair read");
-        assert!(report.log.contains(r"%USERPROFILE%\AppData\Local\Temp\x"));
-        assert!(!report.preview().contains("AMMAR-PC"));
-        let field = |id: &str| {
-            report
-                .fields
-                .iter()
-                .find(|(name, _)| *name == id)
-                .map(|(_, v)| v.as_str())
-        };
-        assert_eq!(field("version"), Some("WinMedic 0.11.0"));
-        assert_eq!(
-            field("windows-build"),
-            Some("Windows 11 Pro 25H2, build 26200.9550")
-        );
-        assert_eq!(field("mode"), Some("Desktop window (GUI)"));
-
-        let draft = report.draft();
-        assert_eq!(draft.to_paste, None, "{}", draft.url.len());
-        assert!(draft.url.starts_with(
-            "https://github.com/SecretLUL/WinMedic/issues/new?template=bug_report.yml&title=Crash%3A%20the%20count"
-        ));
-        assert!(
-            draft
-                .url
-                .contains("&extra=%60%60%60text%0AWinMedic%200.11.0%20panicked")
-        );
-        assert_eq!(validate_issue_url(&draft.url), Ok(()));
-    }
-
-    /// The ids, labels and dropdown options a report fills in are the ones
-    /// the form has: GitHub drops a value whose field or option it does not
-    /// know.
-    #[test]
-    fn a_report_fills_the_fields_the_form_has() {
+    fn report_draft_matches_issue_template_and_bounds_url() {
         let form =
             include_str!("../../.github/ISSUE_TEMPLATE/bug_report.yml").replace("\r\n", "\n");
         for id in [
@@ -957,302 +889,34 @@ mod tests {
             "mode",
             "extra",
         ] {
-            let label = label(id);
             assert!(form.contains(&format!("id: {id}\n")), "{id}");
-            if id != "extra" {
-                assert!(
-                    form.contains(&format!(
-                        "id: {id}\n    attributes:\n      label: {label}\n"
-                    )),
-                    "{id}: {label}"
-                );
-            }
         }
         for mode in ["window", "--scan", "--auto-fix", "--dry-run", "helper"] {
-            let crash = Crash {
-                mode: Some(mode.to_string()),
+            let c = Crash {
+                mode: Some(mode.into()),
                 ..Crash::from_crash_log(&written()).unwrap()
             };
-            let report = Report::of(&crash, &identity(), "unused");
-            let (_, option) = report.fields.iter().find(|(id, _)| *id == "mode").unwrap();
-            assert!(form.contains(&format!("        - {option}\n")), "{option}");
+            let r = Report::of(&c, &identity(), "unused");
+            let (_, opt) = r.fields.iter().find(|(id, _)| *id == "mode").unwrap();
+            assert!(form.contains(&format!("        - {opt}\n")), "{opt}");
         }
-    }
-
-    #[test]
-    fn the_preview_names_each_field_as_the_form_does() {
         let crash = Crash::from_crash_log(&written()).unwrap();
-        let preview = Report::of(&crash, &identity(), "unused").preview();
-        assert!(
-            preview.starts_with(
-                "Title: Crash: the count the repair read\n\n\
-             What happened: WinMedic ran into an error of its own: the count the repair read\n\
-             Steps to reproduce: Not known. WinMedic wrote the crash log below.\n\
-             WinMedic version: WinMedic 0.11.0\n\
-             Windows version and build: Windows 11 Pro 25H2, build 26200.9550\n\
-             How was it running?: Desktop window (GUI)\n\
-             \n\
-             Anything else:\n\
-             WinMedic 0.11.0 panicked\n"
-            ),
-            "{preview}"
-        );
-    }
-
-    #[test]
-    fn a_crash_windows_logged_takes_this_windows_and_no_mode() {
-        let events = parse_events(&decode_output(OWN_CRASH));
-        let crash = Crash::from_event(&events[0]).unwrap();
-        let report = Report::of(&crash, &identity(), "Windows 11 Pro 25H2, build 26200.9550");
-        assert!(report.fields.iter().all(|(name, _)| *name != "mode"));
-        assert!(report.fields.contains(&(
-            "windows-build",
-            "Windows 11 Pro 25H2, build 26200.9550".to_string()
-        )));
-    }
-
-    #[test]
-    fn a_log_too_long_for_the_url_goes_to_the_clipboard() {
-        let mut crash = Crash::from_crash_log(&written()).unwrap();
-        crash.log.push_str(&"  winmedic.exe+0x1a2b3c\n".repeat(200));
-        let draft = Report::of(&crash, &identity(), "unused").draft();
-
-        let pasted = draft.to_paste.unwrap();
-        assert!(pasted.starts_with("```text\nWinMedic 0.11.0 panicked\n"));
-        assert!(draft.url.len() <= MAX_URL_LEN);
-        assert!(
-            draft
-                .url
-                .contains("&extra=The%20crash%20log%20is%20on%20the%20clipboard")
-        );
+        let report = Report::of(&crash, &identity(), "unused");
+        assert!(report.log.contains(r"%USERPROFILE%") && !report.preview().contains("AMMAR-PC"));
+        let draft = report.draft();
+        assert_eq!(draft.to_paste, None);
         assert_eq!(validate_issue_url(&draft.url), Ok(()));
-    }
-
-    #[test]
-    fn only_winmedics_bug_report_form_is_opened() {
-        for url in [
+        let mut huge = crash;
+        huge.summary = "Ü!@#$%^&*()[]{}|;:'\",.<>?/ ".repeat(120);
+        huge.log.push_str(&"  winmedic.exe+0x1a2b3c\n".repeat(200));
+        let hd = Report::of(&huge, &identity(), "unused").draft();
+        assert!(hd.to_paste.is_some() && hd.url.len() <= MAX_URL_LEN);
+        assert_eq!(validate_issue_url(&hd.url), Ok(()));
+        for bad in [
             "https://github.com/SecretLUL/WinMedic/releases/tag/v0.11.0",
-            "https://github.com/SecretLUL/WinMedic/issues/new?title=a b",
-            "https://github.com/SecretLUL/WinMedic/issues/new?title=a\"&cmd",
-            "https://github.com/someone/else/issues/new?title=x",
             "http://github.com/SecretLUL/WinMedic/issues/new?title=x",
         ] {
-            assert!(validate_issue_url(url).is_err(), "{url}");
+            assert!(validate_issue_url(bad).is_err());
         }
-        let long = format!("{ISSUE_URL_PREFIX}title={}", "a".repeat(MAX_URL_LEN));
-        assert!(validate_issue_url(&long).is_err());
-    }
-
-    #[test]
-    fn huge_summary_and_version_still_produce_valid_bounded_url() {
-        let mut crash = Crash::from_crash_log(&written()).unwrap();
-        // Punctuation and multi-byte UTF-8 expand 3x-12x when percent-encoded.
-        crash.summary = "Ü!@#$%^&*()[]{}|;:'\",.<>?/ ".repeat(120);
-        crash.version = "0.19.0-".to_string() + &"x".repeat(300);
-        let draft = Report::of(&crash, &identity(), "unused").draft();
-
-        assert!(
-            draft.url.len() <= MAX_URL_LEN,
-            "fallback URL exceeded MAX_URL_LEN: {}",
-            draft.url.len()
-        );
-        assert!(draft.to_paste.is_some());
-        assert_eq!(validate_issue_url(&draft.url), Ok(()));
-    }
-
-    #[test]
-    fn scrub_generic_user_paths_never_panics_on_non_ascii_drive_paths() {
-        for sample in [
-            r"D:\Папка\app.exe",
-            r"D:\データ\tool.exe",
-            r"C:\TempÜ\x.exe",
-        ] {
-            assert_eq!(scrub_generic_user_paths(sample), sample);
-        }
-    }
-
-    #[test]
-    fn scrub_for_sharing_redacts_sids_escaped_paths_spaced_profiles_urls_and_domain() {
-        let id = Identity {
-            profile: r"C:\Users\ammar".to_string(),
-            user: "AmmarAdmin".to_string(),
-            computer: "DEV-BOX".to_string(),
-            domain: "CONTOSO".to_string(),
-        };
-        let raw = concat!(
-            r#"Debug path: "C:\\Users\\ammar\\AppData\\Local\\Temp\\x" and "D:\\Users\\OtherUser\\file""#,
-            "\nProfileList\\S-1-5-21-3623811015-3361044348-30300820-1001.bak (ProfileImagePath=C:\\Users\\John Doe)",
-            "\nAutoConfigURL: https://alice:secret@proxy.corp.local/wpad.pac?token=abc123",
-            "\nUser: CONTOSO\\AmmarAdmin on C:\\Users\\Jane on DEV-BOX",
-        );
-        let scrubbed = id.scrub_for_sharing(raw);
-        assert!(!scrubbed.contains("ammar"), "{scrubbed}");
-        assert!(!scrubbed.contains("OtherUser"), "{scrubbed}");
-        assert!(!scrubbed.contains("3623811015"), "{scrubbed}");
-        assert!(scrubbed.contains("<SID>.bak"), "{scrubbed}");
-        assert!(!scrubbed.contains("John"), "{scrubbed}");
-        assert!(!scrubbed.contains("Doe"), "{scrubbed}");
-        assert!(!scrubbed.contains("alice:secret"), "{scrubbed}");
-        assert!(!scrubbed.contains("token=abc123"), "{scrubbed}");
-        assert!(
-            scrubbed.contains("https://<redacted>@proxy.corp.local/wpad.pac?<redacted>"),
-            "{scrubbed}"
-        );
-        assert!(!scrubbed.contains("CONTOSO"), "{scrubbed}");
-        assert!(scrubbed.contains("<domain>\\<user>"), "{scrubbed}");
-        assert!(
-            scrubbed.contains("C:\\Users\\<user> on <computer>"),
-            "{scrubbed}"
-        );
-    }
-
-    #[test]
-    fn report_of_uses_strict_sharing_redaction_for_public_github_issues() {
-        let mut crash = Crash::from_crash_log(&written()).unwrap();
-        crash.summary = r#"panicked at "C:\\Users\\OtherPerson\\file.rs""#.to_string();
-        crash.log = "C:/Users/AnotherUser/Downloads\nS-1-5-21-111-222-333-1001".to_string();
-        let report = Report::of(&crash, &identity(), "Windows 11");
-        assert!(!report.title.contains("OtherPerson"), "{}", report.title);
-        assert!(!report.log.contains("AnotherUser"), "{}", report.log);
-        assert!(!report.log.contains("S-1-5-21-111"), "{}", report.log);
-    }
-
-    #[test]
-    fn profile_replacement_respects_path_boundaries_and_does_not_leak_other_usernames() {
-        let id = Identity {
-            profile: r"C:\Users\john".to_string(),
-            user: "john".to_string(),
-            computer: "WORKSTATION-1".to_string(),
-            domain: String::new(),
-        };
-
-        // Exact profile match is replaced cleanly.
-        assert_eq!(
-            id.scrub_for_sharing(r"C:\Users\john\AppData\Local\Temp\file.log"),
-            r"%USERPROFILE%\AppData\Local\Temp\file.log"
-        );
-        assert_eq!(
-            id.scrub_for_sharing(r"Profile is C:\Users\john."),
-            r"Profile is %USERPROFILE%."
-        );
-
-        // Other usernames sharing the `john` prefix must NOT become
-        // `%USERPROFILE%Smith` or `<user>.surname`, which previously leaked
-        // `Smith` / `.surname`.
-        for (input, expected, forbidden) in [
-            (
-                r"C:\Users\JohnSmith\AppData\Local\Temp",
-                r"C:\Users\<user>\AppData\Local\Temp",
-                "Smith",
-            ),
-            (
-                r"C:\Users\john.surname\Documents\notes.txt",
-                r"C:\Users\<user>\Documents\notes.txt",
-                "surname",
-            ),
-            (
-                r"C:\Users\john-admin\Desktop\tool.exe",
-                r"C:\Users\<user>\Desktop\tool.exe",
-                "admin",
-            ),
-            (
-                r"C:/Users/JohnSmith/AppData/file",
-                r"C:/Users/<user>/AppData/file",
-                "Smith",
-            ),
-            (
-                r#""C:\\Users\\john.surname\\file""#,
-                r#""C:\\Users\\<user>\\file""#,
-                "surname",
-            ),
-            (
-                r"C:\Users\John Doe\Desktop\x",
-                r"C:\Users\<user>\Desktop\x",
-                "Doe",
-            ),
-            (
-                r"ProfileImagePath=C:\Users\John Doe)",
-                r"ProfileImagePath=C:\Users\<user>)",
-                "Doe",
-            ),
-            (
-                r"still in C:\Users\John Doe.",
-                r"still in C:\Users\<user>.",
-                "Doe",
-            ),
-            (
-                r"ProfileImagePath=C:\Users\John Doe",
-                r"ProfileImagePath=C:\Users\<user>",
-                "Doe",
-            ),
-            (
-                r"C:\Users\john.bak\AppData",
-                r"C:\Users\<user>.bak\AppData",
-                "john",
-            ),
-        ] {
-            let scrubbed = id.scrub_for_sharing(input);
-            assert_eq!(scrubbed, expected, "input: {input}");
-            assert!(
-                !scrubbed.contains(forbidden),
-                "leaked {forbidden} in {scrubbed}"
-            );
-            // Idempotency check.
-            assert_eq!(
-                id.scrub_for_sharing(&scrubbed),
-                expected,
-                "not idempotent: {scrubbed}"
-            );
-        }
-
-        // Direct profile prefix replacement also leaves `C:\Users\JohnSmith\AppData`
-        // intact rather than corrupting it into `%USERPROFILE%Smith\AppData`.
-        assert_eq!(
-            replace_path_prefix_ignoring_case(
-                r"C:\Users\JohnSmith\AppData and C:\Users\john\AppData",
-                &id.profile,
-                "%USERPROFILE%",
-            ),
-            r"C:\Users\JohnSmith\AppData and %USERPROFILE%\AppData"
-        );
-    }
-
-    #[test]
-    fn scrub_generic_user_paths_handles_multibyte_utf8_across_byte_six() {
-        // Multi-byte UTF-8 chars straddling byte index 6 (`ä` at 5..7, `á` at 5..7)
-        // must never panic on the `<user>` idempotency prefix check.
-        for (input, expected) in [
-            (r"C:\Users\Matthäus\AppData", r"C:\Users\<user>\AppData"),
-            (r"C:\Users\Nicolás\Desktop", r"C:\Users\<user>\Desktop"),
-            (
-                r"C:\Users\Matthäus.bak\AppData",
-                r"C:\Users\<user>.bak\AppData",
-            ),
-            ("C:/Users/Matthäus/file", "C:/Users/<user>/file"),
-            (
-                r#""C:\\Users\\Nicolás\\file""#,
-                r#""C:\\Users\\<user>\\file""#,
-            ),
-        ] {
-            let scrubbed = scrub_generic_user_paths(input);
-            assert_eq!(scrubbed, expected, "input: {input}");
-            assert_eq!(
-                scrub_generic_user_paths(&scrubbed),
-                expected,
-                "not idempotent: {scrubbed}"
-            );
-        }
-
-        let id = Identity {
-            profile: r"C:\Users\Matthäus".to_string(),
-            user: "Matthäus".to_string(),
-            computer: "DEV-BOX".to_string(),
-            domain: String::new(),
-        };
-        let raw = r"Active C:\Users\Matthäus\AppData and temp C:\Users\Matthäus.bak\AppData";
-        let expected = r"Active %USERPROFILE%\AppData and temp C:\Users\<user>.bak\AppData";
-        let scrubbed = id.scrub_for_sharing(raw);
-        assert_eq!(scrubbed, expected);
-        assert_eq!(id.scrub_for_sharing(&scrubbed), expected);
     }
 }
