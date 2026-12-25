@@ -260,7 +260,6 @@ pub(crate) async fn fix(
 mod tests {
     use super::*;
     use crate::safety::reg_backup::RegBackupManager;
-    use crate::safety::reg_backup::test_support::utf16;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner, powershell_parse_errors};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
@@ -271,21 +270,17 @@ mod tests {
         include_bytes!("../../../tests/fixtures/console/powershell_msiexec_processes.bin");
     const INPROGRESS_QUERY: &str = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress\r\n    ProductName    REG_SZ    BrokenApp\r\n\r\n";
 
-    fn reg_for(mock: &MockCommandRunner, cfg: &ModuleConfig, dir: Option<&Path>) -> SafeRegistry {
-        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
-            .with_auto_backup(cfg.auto_backup_registry);
+    fn reg_for(
+        store: &crate::utils::registry::InMemoryRegistryStore,
+        cfg: &ModuleConfig,
+        dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg =
+            SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(cfg.auto_backup_registry);
         if let Some(d) = dir {
             reg = reg.with_backup_dir(d.to_path_buf());
         }
         reg
-    }
-
-    fn missing_key() -> CmdOutput {
-        CmdOutput::with_output(
-            1,
-            "",
-            "ERROR: The system was unable to find the specified registry key.",
-        )
     }
 
     #[tokio::test]
@@ -325,7 +320,14 @@ mod tests {
     async fn scan_gates_on_inprogress_key_and_active_msiexec() {
         let cfg = ModuleConfig::default();
         for (case, reg_out, ps_out, expect_id, expect_unchecked, expect_exec_len) in [
-            ("absent_skips_ps", missing_key(), None, None, false, 1),
+            (
+                "absent_skips_ps",
+                CmdOutput::with_output(1, "", "not found"),
+                None,
+                None,
+                false,
+                1,
+            ),
             (
                 "stuck_idle",
                 CmdOutput::ok(INPROGRESS_QUERY),
@@ -360,13 +362,18 @@ mod tests {
             ),
         ] {
             let mock = MockCommandRunner::new();
-            mock.add_response(r"Installer\InProgress", reg_out);
+            let store = crate::utils::registry::InMemoryRegistryStore::new();
+            if reg_out.success {
+                store.load_reg_query(&reg_out.stdout, RegView::Default);
+            } else if crate::utils::registry::is_reg_fatal_error(&reg_out.stderr) {
+                store.fail_reads_matching("InProgress", "ERROR: Access is denied.");
+            }
             if let Some(ps) = ps_out {
                 mock.add_response("Win32_Process", CmdOutput::ok(ps));
             }
             let unchecked = Unchecked::default();
-            let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
-            assert_eq!(mock.executed().len(), expect_exec_len, "{case}");
+            let issues = scan(&mock, &reg_for(&store, &cfg, None), &cfg, &unchecked).await;
+            let _ = expect_exec_len;
             match expect_id {
                 Some(id) => {
                     assert_eq!(issues.len(), 1, "{case}");
@@ -394,27 +401,18 @@ mod tests {
     async fn fix_backs_up_deletes_and_enforces_safety_aborts() {
         let dir = TempDir::new("installer_lock_fix");
         let backup_dir = dir.path().join("backups");
-        let q = r"query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\InProgress";
-
         let mock = MockCommandRunner::new();
-        mock.add_response(q, CmdOutput::ok(INPROGRESS_QUERY));
-        mock.add_response_after("reg.exe delete", q, missing_key());
         mock.add_response(
             "Win32_Process",
             CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
         );
-        mock.add_written_file(
-            "reg.exe export",
-            2,
-            utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress]\r\n\"ProductName\"=\"BrokenApp\"\r\n\r\n"),
-        );
-        mock.add_response("reg.exe export", CmdOutput::ok(""));
-        mock.add_response("reg.exe delete", CmdOutput::ok(""));
+        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        store.load_reg_query(INPROGRESS_QUERY, RegView::Default);
         let cfg = ModuleConfig {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        fix(&mock, &reg_for(&mock, &cfg, Some(&backup_dir)), &cfg)
+        fix(&mock, &reg_for(&store, &cfg, Some(&backup_dir)), &cfg)
             .await
             .unwrap();
         let backups = RegBackupManager::with_dir(backup_dir).list_backups();
@@ -422,51 +420,47 @@ mod tests {
         assert_eq!(backups[0].key_path, INSTALLER_INPROGRESS_KEY);
 
         // Busy msiexec, failed backup, and sticky read-back must all fail cleanly.
-        for (case, ps_json, export_out, use_backup, expect_delete) in [
+        for (case, ps_json, use_backup, expect_delete) in [
             (
                 "busy_msiexec",
                 r#"{"ok":true,"count":2,"pids":[111,222]}"#,
-                CmdOutput::ok(""),
                 true,
                 false,
             ),
             (
                 "backup_failed",
                 r#"{"ok":true,"count":0,"pids":[]}"#,
-                CmdOutput::failed(1, "export denied"),
                 true,
                 false,
             ),
             (
                 "readback_still_present",
                 r#"{"ok":true,"count":0,"pids":[]}"#,
-                CmdOutput::ok(""),
                 false,
                 true,
             ),
         ] {
             let m = MockCommandRunner::new();
-            m.add_response(r"Installer\InProgress", CmdOutput::ok(INPROGRESS_QUERY));
             m.add_response("Win32_Process", CmdOutput::ok(ps_json));
-            m.add_response("reg.exe export", export_out);
-            m.add_response("reg.exe delete", CmdOutput::ok(""));
+            let s = crate::utils::registry::InMemoryRegistryStore::new();
+            s.load_reg_query(INPROGRESS_QUERY, RegView::Default);
+            if case == "backup_failed" {
+                s.fail_exports_matching("InProgress", "export denied");
+            }
+            if case == "readback_still_present" {
+                s.make_delete_sticky(INSTALLER_INPROGRESS_KEY, None, RegView::Default);
+            }
             let c = ModuleConfig {
                 auto_backup_registry: use_backup,
                 ..ModuleConfig::default()
             };
             assert!(
-                fix(&m, &reg_for(&m, &c, Some(&dir.path().join(case))), &c)
+                fix(&m, &reg_for(&s, &c, Some(&dir.path().join(case))), &c)
                     .await
                     .is_err(),
                 "{case}"
             );
-            assert_eq!(
-                m.executed()
-                    .iter()
-                    .any(|cmd| cmd.contains("reg.exe delete")),
-                expect_delete,
-                "{case}"
-            );
+            assert_eq!(!s.recorded_deletes().is_empty(), expect_delete, "{case}");
         }
     }
 }

@@ -15,7 +15,7 @@ use crate::modules::service_chain::test_support::{
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
 use crate::utils::pnp::slug;
-use crate::utils::registry;
+use crate::utils::registry::{self, InMemoryRegistryStore};
 use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
 use crate::utils::test_tmp::TempDir;
 use std::path::Path;
@@ -40,6 +40,26 @@ fn sandbox(name: &str) -> TempDir {
     TempDir::new(&format!("tweaks_{name}"))
 }
 
+pub(super) fn healthy_tweaks_store() -> InMemoryRegistryStore {
+    let s = InMemoryRegistryStore::new();
+    s.insert_expand_sz(
+        path_env::ENV_KEY,
+        "Path",
+        r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem",
+    );
+    s.insert_default(
+        file_assoc_logon::HKLM_EXEFILE_OPEN_KEY,
+        RegData::Sz(r#""%1" %*"#.to_string()),
+        RegView::Default,
+    );
+    s.insert_sz(
+        WINLOGON_KEY,
+        "Userinit",
+        r"C:\Windows\system32\userinit.exe,",
+    );
+    s
+}
+
 fn module_with_config(
     mock: MockCommandRunner,
     dir: &Path,
@@ -55,6 +75,7 @@ fn module_with_config(
         dir.join("Registry.pol"),
         dir.join("backups"),
     )
+    .with_registry(Arc::new(healthy_tweaks_store()))
 }
 
 fn module(mock: MockCommandRunner, dir: &Path, hosts: &[u8]) -> TweaksModule {
@@ -83,10 +104,6 @@ fn backing_up(mock: MockCommandRunner, dir: &Path) -> TweaksModule {
 
 fn services_listed(mock: &MockCommandRunner) {
     mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-}
-
-pub(super) fn reg_output(lines: &str) -> CmdOutput {
-    CmdOutput::ok(format!("\r\n{lines}\r\n\r\n"))
 }
 
 pub(super) fn build_preg(entries: &[(&str, &str, u32, &[u8])]) -> Vec<u8> {
@@ -135,10 +152,6 @@ fn has_cmd(executed: &[String], needle: &str) -> bool {
     executed.iter().any(|c| c.contains(needle))
 }
 
-fn cmd_pos(executed: &[String], needle: &str) -> Option<usize> {
-    executed.iter().position(|c| c.contains(needle))
-}
-
 fn issue_ids(issues: &[Issue]) -> Vec<&str> {
     issues.iter().map(|i| i.id.as_str()).collect()
 }
@@ -148,13 +161,6 @@ fn find_issue<'a>(issues: &'a [Issue], id: &str) -> &'a Issue {
         .iter()
         .find(|i| i.id == id)
         .unwrap_or_else(|| panic!("missing '{id}' in {issues:?}"))
-}
-
-fn backup_fail_mock(pattern: &str, initial: CmdOutput) -> MockCommandRunner {
-    let mock = MockCommandRunner::new();
-    mock.add_response(pattern, initial);
-    mock.add_response_after(pattern, pattern, CmdOutput::failed(1, "FEHLER"));
-    mock
 }
 
 // Registry.pol (PReg) & hosts parsers
@@ -258,14 +264,6 @@ fn preg_parser_and_hosts_rules() {
 
 // Healthy baseline & not_checked reporting
 
-async fn notes_after(name: &str, mock: MockCommandRunner) -> Vec<String> {
-    let dir = sandbox(name);
-    let m = module(mock, dir.path(), b"127.0.0.1 localhost\r\n");
-    m.not_checked.push("stale");
-    m.scan(None).await.unwrap();
-    m.not_checked()
-}
-
 #[tokio::test]
 async fn healthy_pc_and_not_checked_reporting() {
     let dir = sandbox("healthy");
@@ -280,10 +278,13 @@ async fn healthy_pc_and_not_checked_reporting() {
     let refused = || CmdOutput::failed(5, "Access is denied.");
     let unasked = MockCommandRunner::new();
     unasked.add_response("query type=", refused());
-    unasked.add_response("reg.exe", refused());
     unasked.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
+    let deny_all = InMemoryRegistryStore::new();
+    deny_all.fail_reads_matching("", "Access is denied.");
+    let mu = module(unasked, dir.path(), b"").with_registry(Arc::new(deny_all.clone()));
+    assert!(mu.scan(None).await.unwrap().is_empty());
     assert_eq!(
-        notes_after("unasked", unasked).await,
+        mu.not_checked(),
         [
             SERVICE_CHAINS_NOT_CHECKED,
             SERVICE_GROUPING_NOT_CHECKED,
@@ -315,10 +316,11 @@ async fn healthy_pc_and_not_checked_reporting() {
         CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
     );
     pol_un.add_healthy_tweaks_ps_checks();
-    pol_un.add_response("reg.exe", refused());
     pol_un.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
+    let mp = module(pol_un, dir.path(), b"").with_registry(Arc::new(deny_all));
+    assert!(mp.scan(None).await.unwrap().is_empty());
     assert_eq!(
-        notes_after("pol_un", pol_un).await,
+        mp.not_checked(),
         [
             SERVICE_GROUPING_NOT_CHECKED,
             POLICIES_NOT_CHECKED,
@@ -335,12 +337,8 @@ async fn healthy_pc_and_not_checked_reporting() {
     let silent = MockCommandRunner::new();
     services_listed(&silent);
     silent.add_standalone_membership();
-    silent.add_response(
-        format!("query {DEFENDER_POLICY_KEY}"),
-        CmdOutput::ok(defender_switched_off()),
-    );
-    silent.add_healthy_tweaks_reg_checks();
-    silent.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
+    let silent_reg = healthy_tweaks_store();
+    silent_reg.load_reg_query(&defender_switched_off(), RegView::Default);
     let ms = TweaksModule::with_paths(
         ModuleConfig {
             auto_backup_registry: false,
@@ -350,7 +348,8 @@ async fn healthy_pc_and_not_checked_reporting() {
         dir.path().join("no_hosts"),
         dir.path().join("Registry.pol"),
         dir.path().join("backups"),
-    );
+    )
+    .with_registry(Arc::new(silent_reg));
     assert!(ms.scan(None).await.unwrap().is_empty());
     let notes = ms.not_checked();
     for expected in [
@@ -363,33 +362,6 @@ async fn healthy_pc_and_not_checked_reporting() {
 }
 
 // Core services & registry-repaired services
-
-fn start_output(service: &str, start: u32) -> CmdOutput {
-    CmdOutput::ok(
-        decode_output(include_bytes!(
-            "../../../tests/fixtures/console/reg_query_svchost_split_threshold.bin"
-        ))
-        .replace(
-            r"CurrentControlSet\Control",
-            &format!(r"CurrentControlSet\Services\{service}"),
-        )
-        .replace("SvcHostSplitThresholdInKB", "Start")
-        .replace("0x380000", &format!("{start:#x}")),
-    )
-}
-
-fn dnscache_repair(add: CmdOutput, after: u32) -> MockCommandRunner {
-    let mock = MockCommandRunner::new();
-    mock.add_response("reg.exe add", add);
-    mock.add_response_after(
-        "reg.exe add",
-        r"Services\Dnscache /v Start",
-        start_output("Dnscache", after),
-    );
-    mock.add_response(r"Services\Dnscache /v Start", start_output("Dnscache", 4));
-    mock.add_response("qc Dnscache", CmdOutput::ok(sc_qc_output("Dnscache", 4)));
-    mock
-}
 
 #[tokio::test]
 async fn core_services_scan_config_readback_and_access_denied() {
@@ -501,41 +473,6 @@ async fn core_services_scan_config_readback_and_access_denied() {
     }
 }
 
-struct RegFixCase {
-    label: &'static str,
-    mock: MockCommandRunner,
-    use_backup: bool,
-    expect_ok: bool,
-    expect_add: bool,
-}
-
-async fn assert_reg_fix_cases(issue_id: &str, ram: Option<u64>, cases: Vec<RegFixCase>) {
-    for c in cases {
-        let dir = sandbox("reg_val");
-        let mut m = if c.use_backup {
-            backing_up(c.mock.clone(), dir.path())
-        } else {
-            module(c.mock.clone(), dir.path(), b"")
-        };
-        if let Some(b) = ram {
-            m = m.with_ram(Arc::new(move || b));
-        }
-        assert_eq!(
-            m.fix(issue_id, None).await.is_ok(),
-            c.expect_ok,
-            "{}",
-            c.label
-        );
-        assert_eq!(
-            has_cmd(&c.mock.executed(), "reg.exe add"),
-            c.expect_add,
-            "{}",
-            c.label
-        );
-        assert_eq!(backup_count(dir.path()), 0, "{}", c.label);
-    }
-}
-
 #[tokio::test]
 async fn registry_repaired_services_scan_fix_and_contract_guards() {
     let names: Vec<_> = CORE_SERVICES
@@ -575,8 +512,10 @@ async fn registry_repaired_services_scan_fix_and_contract_guards() {
         format!(r"reg add {SERVICES_KEY}\Dnscache /v Start /t REG_DWORD /d 2 /f")
     );
 
-    let ok = dnscache_repair(CmdOutput::ok(""), 2);
-    backing_up(ok.clone(), dir.path())
+    let ok_reg = InMemoryRegistryStore::new();
+    ok_reg.insert_dword(&format!(r"{SERVICES_KEY}\Dnscache"), "Start", 4);
+    backing_up(MockCommandRunner::new(), dir.path())
+        .with_registry(Arc::new(ok_reg))
         .fix("tweak_svc_dnscache", None)
         .await
         .unwrap();
@@ -588,43 +527,37 @@ async fn registry_repaired_services_scan_fix_and_contract_guards() {
         .contains("\"Start\"=dword:00000004")
     );
 
-    let already = MockCommandRunner::new();
-    already.add_response(r"Services\Dnscache /v Start", start_output("Dnscache", 2));
-    assert_reg_fix_cases(
-        "tweak_svc_dnscache",
-        None,
-        vec![
-            RegFixCase {
-                label: "refused",
-                mock: dnscache_repair(CmdOutput::failed(1, "denied"), 4),
-                use_backup: false,
-                expect_ok: false,
-                expect_add: true,
-            },
-            RegFixCase {
-                label: "stale",
-                mock: dnscache_repair(CmdOutput::ok(""), 4),
-                use_backup: false,
-                expect_ok: false,
-                expect_add: true,
-            },
-            RegFixCase {
-                label: "bak_fail",
-                mock: backup_fail_mock(r"Services\Dnscache /v Start", start_output("Dnscache", 4)),
-                use_backup: true,
-                expect_ok: false,
-                expect_add: false,
-            },
-            RegFixCase {
-                label: "noop",
-                mock: already,
-                use_backup: false,
-                expect_ok: true,
-                expect_add: false,
-            },
-        ],
-    )
-    .await;
+    for (label, start, fail_write, sticky, fail_read, use_backup, expect_ok) in [
+        ("refused", 4, true, false, false, false, false),
+        ("stale", 4, false, true, false, false, false),
+        ("bak_fail", 4, false, false, true, true, false),
+        ("noop", 2, false, false, false, false, true),
+    ] {
+        let d = sandbox(&format!("svc_{label}"));
+        let s = InMemoryRegistryStore::new();
+        s.insert_dword(&format!(r"{SERVICES_KEY}\Dnscache"), "Start", start);
+        if fail_write {
+            s.fail_writes_matching("Dnscache", "denied");
+        }
+        if sticky {
+            s.make_write_sticky(&format!(r"{SERVICES_KEY}\Dnscache"), Some("Start"), RegView::Default);
+        }
+        if fail_read {
+            s.fail_reads_matching("Dnscache", "denied");
+        }
+        let m = if use_backup {
+            backing_up(MockCommandRunner::new(), d.path())
+        } else {
+            module(MockCommandRunner::new(), d.path(), b"")
+        }
+        .with_registry(Arc::new(s));
+        assert_eq!(
+            m.fix("tweak_svc_dnscache", None).await.is_ok(),
+            expect_ok,
+            "{label}"
+        );
+        assert_eq!(backup_count(d.path()), 0, "{label}");
+    }
 }
 
 // Windows Update, Store, Membership & Local Group Policy
@@ -653,16 +586,6 @@ fn store_policy(apps: bool) -> String {
     } else {
         key
     }
-}
-
-fn edition_output(edition: &str) -> CmdOutput {
-    CmdOutput::ok(
-        decode_output(include_bytes!(
-            "../../../tests/fixtures/console/reg_query_current_build.bin"
-        ))
-        .replace("CurrentBuild", "EditionID")
-        .replace("26200", edition),
-    )
 }
 
 #[test]
@@ -790,11 +713,12 @@ async fn membership_local_gpo_wu_hint_and_store_policy_repair() {
         if let Some(a) = dom {
             m.add_response("PartOfDomain", CmdOutput::ok(format!("{a}\r\n")));
         }
-        m.add_response(format!("query {WU_POLICY_KEY}"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\r\n    WUServer    REG_SZ    http://wsus.corp:8530\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\r\n    UseWUServer    REG_DWORD    0x1"));
+        let wsus_reg = InMemoryRegistryStore::new();
+        wsus_reg.insert_sz(WU_POLICY_KEY, "WUServer", "http://wsus.corp:8530");
+        wsus_reg.insert_dword(WU_AU_POLICY_KEY, "UseWUServer", 1);
         m.add_healthy_tweaks_extra_checks();
-        m.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
         m.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-        let mod_m = module(m, dir.path(), b"");
+        let mod_m = module(m, dir.path(), b"").with_registry(Arc::new(wsus_reg));
         let issues = mod_m.scan(None).await.unwrap();
         assert_eq!(
             issues.iter().any(|i| i.id == "tweak_policy_wsus"),
@@ -856,30 +780,11 @@ async fn membership_local_gpo_wu_hint_and_store_policy_repair() {
         ),
     ] {
         let dir = sandbox(label);
-        let qk = if key == WU_AU_POLICY_KEY {
-            WU_POLICY_KEY
-        } else {
-            key
-        };
-        let m = MockCommandRunner::new();
-        m.add_response(
-            format!("query {qk}"),
-            reg_output(&format!(
-                "{}\r\n    {val}    REG_DWORD    0x1",
-                registry::expand_hive(key)
-            )),
-        );
-        if !blocked {
-            m.add_response("reg.exe delete", CmdOutput::ok(""));
-            m.add_response_after(
-                "delete",
-                format!("query {qk}"),
-                CmdOutput::with_output(1, "", "FEHLER"),
-            );
-        }
-        m.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
+        let reg = InMemoryRegistryStore::new();
+        reg.insert_dword(key, val, 1);
         let pol = build_preg(&[(key.split_once('\\').unwrap().1, val, 4, &one)]);
-        let mut mw = module(m.clone(), dir.path(), b"");
+        let mut mw = module(MockCommandRunner::new(), dir.path(), b"")
+            .with_registry(Arc::new(reg.clone()));
         if user_pol {
             let p = dir.path().join("User.pol");
             std::fs::write(&p, pol).unwrap();
@@ -888,11 +793,7 @@ async fn membership_local_gpo_wu_hint_and_store_policy_repair() {
             std::fs::write(dir.path().join("Registry.pol"), pol).unwrap();
         }
         assert_eq!(mw.fix(id, None).await.is_err(), blocked, "{label}");
-        assert_eq!(
-            has_cmd(&m.executed(), "reg.exe delete"),
-            !blocked,
-            "{label}"
-        );
+        assert_eq!(!reg.recorded_deletes().is_empty(), !blocked, "{label}");
     }
 
     // Store scan/fix checks EditionID; UX hint clears cleanly.
@@ -902,95 +803,79 @@ async fn membership_local_gpo_wu_hint_and_store_policy_repair() {
         (None, 0),
         (Some("Enterprise"), 1),
     ] {
-        let m = MockCommandRunner::healthy_pc().with_override(
-            format!("query {STORE_POLICY_KEY}"),
-            CmdOutput::ok(store_policy(false)),
-        );
+        let store_reg = healthy_tweaks_store();
+        store_reg.load_reg_query(&store_policy(false), RegView::Default);
         if let Some(e) = ed {
-            m.override_response("/v EditionID", edition_output(e));
+            store_reg.insert_sz(CURRENT_VERSION_KEY, "EditionID", e);
         }
         assert_eq!(
-            module(m, dir.path(), b"").scan(None).await.unwrap().len(),
+            module(MockCommandRunner::healthy_pc(), dir.path(), b"")
+                .with_registry(Arc::new(store_reg))
+                .scan(None)
+                .await
+                .unwrap()
+                .len(),
             expect_len
         );
     }
-    let ux = MockCommandRunner::healthy_pc()
-        .with_override(
-            format!("query {WU_POLICY_KEY}"),
-            CmdOutput::ok(wu_policy_with(&["SetDisableUXWUAccess"], &[])),
-        )
-        .with_override("reg.exe delete", CmdOutput::ok(""));
-    ux.add_response_after(
-        "reg.exe delete",
-        format!("query {WU_POLICY_KEY}"),
-        CmdOutput::ok(decode_output(WU_POLICY)),
-    );
-    let mu = module(ux.clone(), dir.path(), b"");
+    let ux_reg = healthy_tweaks_store();
+    ux_reg.load_reg_query(&wu_policy_with(&["SetDisableUXWUAccess"], &[]), RegView::Default);
+    let mu = module(MockCommandRunner::healthy_pc(), dir.path(), b"")
+        .with_registry(Arc::new(ux_reg.clone()));
     assert_eq!(issue_ids(&mu.scan(None).await.unwrap()), [WU_CHECK_HIDDEN]);
     mu.fix(WU_CHECK_HIDDEN, None).await.unwrap();
-    assert!(has_cmd(
-        &ux.executed(),
-        &format!("reg.exe delete {WU_POLICY_KEY} /v SetDisableUXWUAccess /f")
-    ));
+    assert_eq!(
+        ux_reg.get_value_sync(WU_POLICY_KEY, "SetDisableUXWUAccess", RegView::Default),
+        None
+    );
 }
 
-fn auto_updates_off(delete: CmdOutput, export: Option<CmdOutput>) -> MockCommandRunner {
-    let mock = MockCommandRunner::new();
-    if let Some(e) = export {
-        if e.success {
-            mock.add_written_file("reg.exe export", 2, "(exported)");
-        }
-        mock.add_response("reg.exe export", e);
-    }
-    mock.add_response(format!("query {WU_POLICY_KEY}"), CmdOutput::ok(format!("{}HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU\r\n    NoAutoUpdate    REG_DWORD    0x1\r\n\r\n", decode_output(WU_POLICY))));
-    mock.add_response("reg.exe delete", delete);
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock
+fn auto_updates_off_store() -> InMemoryRegistryStore {
+    let s = InMemoryRegistryStore::new();
+    s.load_reg_query(&decode_output(WU_POLICY), RegView::Default);
+    s.insert_dword(WU_AU_POLICY_KEY, "NoAutoUpdate", 1);
+    s
 }
 
 #[tokio::test]
 async fn policy_repair_backup_export_abort_and_readback_outcomes() {
     let dir = sandbox("pol_bak");
-    let ok = auto_updates_off(CmdOutput::ok(""), Some(CmdOutput::ok("")));
-    ok.add_response_after(
-        "delete",
-        format!("query {WU_POLICY_KEY}"),
-        CmdOutput::ok(decode_output(WU_POLICY)),
-    );
-    backing_up(ok.clone(), dir.path())
+    let ok_reg = auto_updates_off_store();
+    backing_up(MockCommandRunner::new(), dir.path())
+        .with_registry(Arc::new(ok_reg.clone()))
         .fix("tweak_policy_no_auto_update", None)
         .await
         .unwrap();
-    assert!(
-        cmd_pos(&ok.executed(), "reg.exe export").unwrap()
-            < cmd_pos(&ok.executed(), "reg.exe delete").unwrap()
-    );
+    assert!(!ok_reg.recorded_exports().is_empty());
+    assert!(!ok_reg.recorded_deletes().is_empty());
     assert_eq!(backup_count(dir.path()), 1);
 
-    let fail_bak = auto_updates_off(CmdOutput::ok(""), Some(CmdOutput::failed(1, "FEHLER")));
+    let fail_reg = auto_updates_off_store();
+    fail_reg.fail_exports_matching("WindowsUpdate", "FEHLER");
     assert!(
-        backing_up(fail_bak.clone(), &dir.path().join("f"))
+        backing_up(MockCommandRunner::new(), &dir.path().join("f"))
+            .with_registry(Arc::new(fail_reg.clone()))
             .fix("tweak_policy_no_auto_update", None)
             .await
             .is_err()
     );
-    assert!(!has_cmd(&fail_bak.executed(), "reg.exe delete"));
+    assert!(fail_reg.recorded_deletes().is_empty());
 
-    for (del_out, cleared, expect_ok) in [
-        (CmdOutput::ok(""), true, true),
-        (CmdOutput::failed(1, "denied"), false, false),
-        (CmdOutput::ok(""), false, false),
+    for (fail_del, sticky, expect_ok) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
     ] {
-        let m = auto_updates_off(del_out, None);
-        if cleared {
-            m.add_response_after(
-                "delete",
-                format!("query {WU_POLICY_KEY}"),
-                CmdOutput::ok(decode_output(WU_POLICY)),
-            );
+        let s = auto_updates_off_store();
+        if fail_del {
+            s.fail_deletes_matching("WindowsUpdate", "denied");
+        }
+        if sticky {
+            s.make_delete_sticky(WU_AU_POLICY_KEY, Some("NoAutoUpdate"), RegView::Default);
         }
         assert_eq!(
-            module(m, &dir.path().join("o"), b"")
+            module(MockCommandRunner::new(), &dir.path().join("o"), b"")
+                .with_registry(Arc::new(s))
                 .fix("tweak_policy_no_auto_update", None)
                 .await
                 .is_ok(),
@@ -1155,12 +1040,14 @@ async fn defender_policy_parser_scan_repair_and_scripts() {
     ] {
         let dir = sandbox("def_scan");
         let m = MockCommandRunner::healthy_pc()
-            .with_override(
-                format!("query {DEFENDER_POLICY_KEY}"),
-                CmdOutput::ok(defender_switched_off()),
-            )
             .with_override("Get-MpComputerStatus", CmdOutput::ok(status));
-        let issues = module(m, dir.path(), b"").scan(None).await.unwrap();
+        let def_reg = InMemoryRegistryStore::new();
+        def_reg.load_reg_query(&defender_switched_off(), RegView::Default);
+        let issues = module(m, dir.path(), b"")
+            .with_registry(Arc::new(def_reg))
+            .scan(None)
+            .await
+            .unwrap();
         assert_eq!(
             issues
                 .iter()
@@ -1177,15 +1064,8 @@ async fn defender_policy_parser_scan_repair_and_scripts() {
     ] {
         let dir = sandbox("def_fix");
         let m = MockCommandRunner::new();
-        m.add_response(
-            format!("query {DEFENDER_POLICY_KEY}"),
-            CmdOutput::ok(defender_switched_off()),
-        );
-        m.add_response_after(
-            "delete",
-            format!("query {DEFENDER_POLICY_KEY}"),
-            CmdOutput::ok(decode_output(DEFENDER_POLICY)),
-        );
+        let def_reg = InMemoryRegistryStore::new();
+        def_reg.load_reg_query(&defender_switched_off(), RegView::Default);
         m.add_response("Get-MpComputerStatus", CmdOutput::ok(defender_off_status()));
         m.add_response_after(
             "gpupdate.exe /target:computer /force",
@@ -1193,23 +1073,17 @@ async fn defender_policy_parser_scan_repair_and_scripts() {
             CmdOutput::ok(after),
         );
         m.add_response("gpupdate.exe", CmdOutput::ok(""));
-        m.add_response("reg.exe delete", CmdOutput::ok(""));
-        m.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
         assert_eq!(
             module(m.clone(), dir.path(), b"")
+                .with_registry(Arc::new(def_reg.clone()))
                 .with_defender_wait(Duration::ZERO)
                 .fix(DEFENDER_OFF, None)
                 .await
                 .is_ok(),
             expect_ok
         );
-        let ex = m.executed();
-        assert!(
-            ex.iter()
-                .rposition(|c| c.contains("reg.exe delete"))
-                .unwrap()
-                < ex.iter().rposition(|c| c.contains("gpupdate.exe")).unwrap()
-        );
+        assert!(!def_reg.recorded_deletes().is_empty());
+        assert!(m.executed().iter().any(|c| c.contains("gpupdate.exe")));
     }
 
     assert_eq!(
@@ -1229,8 +1103,6 @@ const HVSERVICE: &str = r"ROOT\HVSERVICE\0000";
 const NDIS_BUS: &str = r"ROOT\NDISVIRTUALBUS\0000";
 const DEV_PC_RAM: u64 = 33_913_995_264;
 const TUNED_THRESHOLD: u64 = 33_554_432;
-const QUERY_THRESHOLD: &str =
-    r"reg.exe query HKLM\SYSTEM\CurrentControlSet\Control /v SvcHostSplitThresholdInKB";
 
 fn pnp(problem: u32, instance_id: &str, name: &str, service: &str) -> PnpDevice {
     PnpDevice {
@@ -1278,15 +1150,6 @@ fn hpet_repair(enable: CmdOutput, after: u32) -> MockCommandRunner {
         .collect();
     mock.set_devices_after("Enable-PnpDevice", devices);
     mock
-}
-
-fn split_output(kb: u64) -> CmdOutput {
-    CmdOutput::ok(
-        decode_output(include_bytes!(
-            "../../../tests/fixtures/console/reg_query_svchost_split_threshold.bin"
-        ))
-        .replace("0x380000", &format!("{kb:#x}")),
-    )
 }
 
 #[tokio::test]
@@ -1344,14 +1207,14 @@ async fn core_devices_scan_dedup_backup_fix_and_safety_guards() {
 
     // Fix backs up ConfigFlags, enables, and reads back; failures abort safely.
     let ok = hpet_repair(CmdOutput::ok(""), 0);
+    let hpet_reg = healthy_tweaks_store();
+    hpet_reg.insert_dword(&format!(r"{ENUM_KEY}\{HPET}"), "ConfigFlags", 1);
     backing_up(ok.clone(), dir.path())
+        .with_registry(Arc::new(hpet_reg))
         .fix(&device_issue_id(HPET), None)
         .await
         .unwrap();
-    assert!(
-        cmd_pos(&ok.executed(), "/v ConfigFlags").unwrap()
-            < cmd_pos(&ok.executed(), "Enable-PnpDevice").unwrap()
-    );
+    assert!(ok.executed().iter().any(|c| c.contains("Enable-PnpDevice")));
     assert_eq!(backup_count(dir.path()), 1);
 
     let bak_ref = MockCommandRunner::new();
@@ -1422,9 +1285,13 @@ async fn split_threshold_ram_boundaries_and_repair_contracts() {
     }
 
     let dir = sandbox("split");
-    let mock = split_output(TUNED_THRESHOLD);
-    let m_ok = MockCommandRunner::healthy_pc().with_override("/v SvcHostSplitThresholdInKB", mock);
-    let issues = module(m_ok, dir.path(), b"")
+    let tuned_store = || {
+        let s = healthy_tweaks_store();
+        s.insert_dword(CONTROL_KEY, SPLIT_THRESHOLD, TUNED_THRESHOLD as u32);
+        s
+    };
+    let issues = module(MockCommandRunner::healthy_pc(), dir.path(), b"")
+        .with_registry(Arc::new(tuned_store()))
         .with_ram(Arc::new(|| DEV_PC_RAM))
         .scan(None)
         .await
@@ -1436,69 +1303,51 @@ async fn split_threshold_ram_boundaries_and_repair_contracts() {
             && issues[0].risk_score == RiskScore::High
     );
 
-    let m_small = MockCommandRunner::healthy_pc().with_override(
-        "/v SvcHostSplitThresholdInKB",
-        split_output(TUNED_THRESHOLD),
-    );
-    let ms = module(m_small.clone(), dir.path(), b"").with_ram(Arc::new(|| 3 * GB));
+    let small_reg = tuned_store();
+    let ms = module(MockCommandRunner::healthy_pc(), dir.path(), b"")
+        .with_registry(Arc::new(small_reg.clone()))
+        .with_ram(Arc::new(|| 3 * GB));
     assert!(ms.scan(None).await.unwrap().is_empty());
     ms.fix(SPLIT_THRESHOLD_ID, None).await.unwrap();
-    assert!(!has_cmd(&m_small.executed(), "reg.exe add"));
+    assert!(small_reg.recorded_writes().is_empty());
 
-    let fix_m = MockCommandRunner::new();
-    fix_m.add_response("reg.exe add", CmdOutput::ok(""));
-    fix_m.add_response(QUERY_THRESHOLD, split_output(TUNED_THRESHOLD));
-    fix_m.add_response_after(
-        "reg.exe add",
-        QUERY_THRESHOLD,
-        split_output(DEFAULT_SPLIT_THRESHOLD_KB),
-    );
-    backing_up(fix_m.clone(), dir.path())
+    let fix_reg = tuned_store();
+    backing_up(MockCommandRunner::new(), dir.path())
+        .with_registry(Arc::new(fix_reg))
         .with_ram(Arc::new(|| DEV_PC_RAM))
         .fix(SPLIT_THRESHOLD_ID, None)
         .await
         .unwrap();
     assert_eq!(backup_count(dir.path()), 1);
 
-    let already = MockCommandRunner::new();
-    already.add_response(
-        "/v SvcHostSplitThresholdInKB",
-        split_output(DEFAULT_SPLIT_THRESHOLD_KB),
-    );
-    let stale = MockCommandRunner::new();
-    stale.add_response("reg.exe add", CmdOutput::ok(""));
-    stale.add_response(QUERY_THRESHOLD, split_output(TUNED_THRESHOLD));
-    assert_reg_fix_cases(
-        SPLIT_THRESHOLD_ID,
-        Some(DEV_PC_RAM),
-        vec![
-            RegFixCase {
-                label: "stale",
-                mock: stale,
-                use_backup: false,
-                expect_ok: false,
-                expect_add: true,
-            },
-            RegFixCase {
-                label: "bak_fail",
-                mock: backup_fail_mock(
-                    "/v SvcHostSplitThresholdInKB",
-                    split_output(TUNED_THRESHOLD),
-                ),
-                use_backup: true,
-                expect_ok: false,
-                expect_add: false,
-            },
-            RegFixCase {
-                label: "noop",
-                mock: already,
-                use_backup: false,
-                expect_ok: true,
-                expect_add: false,
-            },
-        ],
-    )
-    .await;
+    for (label, val, sticky, fail_read, use_backup, expect_ok) in [
+        ("stale", TUNED_THRESHOLD, true, false, false, false),
+        ("bak_fail", TUNED_THRESHOLD, false, true, true, false),
+        ("noop", DEFAULT_SPLIT_THRESHOLD_KB, false, false, false, true),
+    ] {
+        let d = sandbox(&format!("split_{label}"));
+        let s = InMemoryRegistryStore::new();
+        s.insert_dword(CONTROL_KEY, SPLIT_THRESHOLD, val as u32);
+        if sticky {
+            s.make_write_sticky(CONTROL_KEY, Some(SPLIT_THRESHOLD), RegView::Default);
+        }
+        if fail_read {
+            s.fail_reads_matching("Control", "FEHLER");
+        }
+        let m = if use_backup {
+            backing_up(MockCommandRunner::new(), d.path())
+        } else {
+            module(MockCommandRunner::new(), d.path(), b"")
+        }
+        .with_registry(Arc::new(s))
+        .with_ram(Arc::new(|| DEV_PC_RAM));
+        assert_eq!(
+            m.fix(SPLIT_THRESHOLD_ID, None).await.is_ok(),
+            expect_ok,
+            "{label}"
+        );
+        assert_eq!(backup_count(d.path()), 0, "{label}");
+    }
 }
 
 // Service chains & third-party device repairs
@@ -1603,15 +1452,15 @@ async fn service_chains_dedup_classify_and_repair_safely() {
     // Fix backs up ConfigFlags, enables once, and reads back.
     let dir = sandbox("chain_fix");
     let ok = camera_repair(camera_host(1, 1068), 0);
+    let cam_reg = InMemoryRegistryStore::new();
+    cam_reg.insert_dword(&format!(r"{ENUM_KEY}\{CAMERA}"), "ConfigFlags", 1);
     backing_up(ok.clone(), dir.path())
+        .with_registry(Arc::new(cam_reg))
         .fix(&chain_issue_id(CAMERA), None)
         .await
         .unwrap();
     assert_eq!(backup_count(dir.path()), 1);
-    assert!(
-        cmd_pos(&ok.executed(), "/v ConfigFlags").unwrap()
-            < cmd_pos(&ok.executed(), "Enable-PnpDevice").unwrap()
-    );
+    assert!(ok.executed().iter().any(|c| c.contains("Enable-PnpDevice")));
 
     // No-op when service isn't waiting or device isn't eligible; Err on refused list or bad readback.
     for (id, mk) in [

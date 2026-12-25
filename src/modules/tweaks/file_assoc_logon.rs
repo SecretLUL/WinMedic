@@ -784,8 +784,6 @@ pub(crate) async fn fix(
 mod tests {
     use super::*;
     use crate::safety::reg_backup::RegBackupManager;
-    use crate::safety::reg_backup::test_support::utf16;
-    use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::system_info::DRIVE_FIXED;
     use crate::utils::test_tmp::TempDir;
@@ -798,49 +796,30 @@ mod tests {
     const REG_WINLOGON_USERINIT_REAL: &[u8] =
         include_bytes!("../../../tests/fixtures/console/reg_query_winlogon_userinit.bin");
 
-    fn reg_for(mock: &MockCommandRunner, cfg: &ModuleConfig, dir: Option<&Path>) -> SafeRegistry {
-        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
-            .with_auto_backup(cfg.auto_backup_registry);
+    fn reg_for(
+        store: &crate::utils::registry::InMemoryRegistryStore,
+        cfg: &ModuleConfig,
+        dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg =
+            SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(cfg.auto_backup_registry);
         if let Some(d) = dir {
             reg = reg.with_backup_dir(d.to_path_buf());
         }
         reg
     }
 
-    fn reg_missing() -> CmdOutput {
-        CmdOutput::with_output(
-            1,
-            "",
-            "ERROR: The system was unable to find the specified registry key or value.",
-        )
-    }
-
-    fn reg_val(key: &str, name: &str, data: &str) -> CmdOutput {
-        CmdOutput::ok(format!(
-            "\r\n{key}\r\n    {name}    REG_SZ    {data}\r\n\r\n"
-        ))
-    }
-
-    fn healthy_mock() -> MockCommandRunner {
-        let m = MockCommandRunner::new();
-        m.add_response(LNK_USERCHOICE_KEY, reg_missing());
-        m.add_response(
-            HKLM_EXEFILE_OPEN_KEY,
-            CmdOutput::ok(decode_output_in(
-                REG_EXEFILE_OPEN_REAL,
-                CodePage::of("reg.exe"),
-            )),
+    fn healthy_store() -> crate::utils::registry::InMemoryRegistryStore {
+        let s = crate::utils::registry::InMemoryRegistryStore::new();
+        s.load_reg_query(
+            &decode_output_in(REG_EXEFILE_OPEN_REAL, CodePage::of("reg.exe")),
+            RegView::Default,
         );
-        m.add_response(HKCU_EXEFILE_OPEN_KEY, reg_missing());
-        m.add_response(
-            "/v Userinit",
-            CmdOutput::ok(decode_output_in(
-                REG_WINLOGON_USERINIT_REAL,
-                CodePage::of("reg.exe"),
-            )),
+        s.load_reg_query(
+            &decode_output_in(REG_WINLOGON_USERINIT_REAL, CodePage::of("reg.exe")),
+            RegView::Default,
         );
-        m.add_response("/v AppInit_DLLs", reg_missing());
-        m
+        s
     }
 
     #[test]
@@ -916,7 +895,7 @@ mod tests {
         let win = PathBuf::from(r"C:\Windows");
         let cfg = ModuleConfig::default();
 
-        let h = healthy_mock();
+        let h = healthy_store();
         let nc = Unchecked::default();
         assert!(
             scan(&reg_for(&h, &cfg, None), &cfg, &win, &|_| DRIVE_FIXED, &nc)
@@ -926,36 +905,28 @@ mod tests {
         assert!(nc.notes().is_empty());
 
         let dir = TempDir::new("file_assoc_scan_all");
-        let m = MockCommandRunner::new();
-        m.add_response(LNK_USERCHOICE_KEY, reg_val(r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.lnk\UserChoice", "ProgId", r"Applications\notepad.exe"));
-        m.add_response(
+        let s = crate::utils::registry::InMemoryRegistryStore::new();
+        s.insert_sz(LNK_USERCHOICE_KEY, "ProgId", r"Applications\notepad.exe");
+        s.insert_default(
             HKLM_EXEFILE_OPEN_KEY,
-            reg_val(
-                r"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\exefile\shell\open\command",
-                "(Default)",
-                r#"notepad.exe "%1""#,
-            ),
+            RegData::Sz(r#"notepad.exe "%1""#.to_string()),
+            RegView::Default,
         );
-        m.add_response(HKCU_EXEFILE_OPEN_KEY, reg_missing());
-        m.add_response(
-            "/v Userinit",
-            reg_val(
-                r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                "Userinit",
-                "",
-            ),
+        s.insert_sz(WINLOGON_KEY, "Userinit", "");
+        s.insert_value(
+            APPINIT_KEY,
+            "AppInit_DLLs",
+            RegData::Sz(dir.path().join("dead_native.dll").display().to_string()),
+            RegView::Wow64_64,
         );
-        m.add_response(
-            format!("{APPINIT_KEY} /v AppInit_DLLs"),
-            reg_val(
-                r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
-                "AppInit_DLLs",
-                &dir.path().join("dead_native.dll").display().to_string(),
-            ),
+        s.insert_value(
+            APPINIT_WOW64_KEY,
+            "AppInit_DLLs",
+            RegData::Sz(dir.path().join("dead_wow64.dll").display().to_string()),
+            RegView::Wow64_32,
         );
-        m.add_response(format!("{APPINIT_WOW64_KEY} /v AppInit_DLLs"), reg_val(r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows", "AppInit_DLLs", &dir.path().join("dead_wow64.dll").display().to_string()));
         let nc = Unchecked::default();
-        let issues = scan(&reg_for(&m, &cfg, None), &cfg, &win, &|_| DRIVE_FIXED, &nc).await;
+        let issues = scan(&reg_for(&s, &cfg, None), &cfg, &win, &|_| DRIVE_FIXED, &nc).await;
         assert!(nc.notes().is_empty() && issues.len() == 5);
         for i in &issues {
             assert_eq!(
@@ -979,8 +950,8 @@ mod tests {
             "ERROR: Registry editing has been disabled by your administrator.",
             "FEHLER: Das Bearbeiten der Registrierung wurde durch den Administrator deaktiviert.",
         ] {
-            let denied = MockCommandRunner::new();
-            denied.add_response("reg.exe", CmdOutput::with_output(1, "", err_msg));
+            let denied = crate::utils::registry::InMemoryRegistryStore::new();
+            denied.fail_reads_matching("", err_msg);
             let reg = reg_for(&denied, &cfg, None);
             assert!(read_exefile_open_state(&reg).await.is_err());
             let nc = Unchecked::default();
@@ -1002,28 +973,8 @@ mod tests {
 
         // HKCU empty-string hijack must be flagged and deleted.
         let hkcu_bak = dir.path().join("hkcu_bak");
-        let hkcu = healthy_mock();
-        hkcu.override_response(
-            format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"),
-            reg_val(
-                r"HKEY_CURRENT_USER\SOFTWARE\Classes\exefile\shell\open\command",
-                "(Standard)",
-                "",
-            ),
-        );
-        hkcu.add_response_after(
-            "reg.exe delete",
-            format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"),
-            reg_missing(),
-        );
-        hkcu.add_response_after(
-            "reg.exe delete",
-            format!("query {HKCU_EXEFILE_OPEN_KEY}"),
-            reg_missing(),
-        );
-        hkcu.override_response("reg.exe export", CmdOutput::ok(""));
-        hkcu.add_written_file("reg.exe export", 2, utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\SOFTWARE\\Classes\\exefile\\shell\\open\\command]\r\n@=\"\"\r\n\r\n"));
-        hkcu.override_response("reg.exe delete", CmdOutput::ok(""));
+        let hkcu = healthy_store();
+        hkcu.insert_default(HKCU_EXEFILE_OPEN_KEY, RegData::Sz(String::new()), RegView::Default);
         let hkcu_reg = reg_for(&hkcu, &cfg, Some(&hkcu_bak));
         assert_eq!(
             scan(
@@ -1040,11 +991,7 @@ mod tests {
         fix(EXEFILE_OPEN_ID, &hkcu_reg, &cfg, &win, &|_| DRIVE_FIXED)
             .await
             .unwrap();
-        assert!(
-            hkcu.executed()
-                .iter()
-                .any(|c| c.contains(&format!("reg.exe delete {HKCU_EXEFILE_OPEN_KEY} /f")))
-        );
+        assert!(!hkcu.key_exists_sync(HKCU_EXEFILE_OPEN_KEY, RegView::Default));
         assert_eq!(RegBackupManager::with_dir(hkcu_bak).list_backups().len(), 1);
 
         // .lnk UserChoice, HKLM exefile, Winlogon Userinit, and AppInit_DLLs.
@@ -1059,90 +1006,31 @@ mod tests {
         let after_ai = format!("{},Z:\\Net\\keep.dll", good_dll.display());
         let drives = |c: char| if c == 'Z' { 4 } else { DRIVE_FIXED };
 
-        for (case, id, query, before, after, op, export_body) in [
-            (
-                "lnk",
-                LNK_USERCHOICE_ID,
-                format!("query {LNK_USERCHOICE_KEY}"),
-                reg_val(
-                    r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.lnk\UserChoice",
-                    "ProgId",
-                    "txtfile",
-                ),
-                reg_missing(),
-                "reg.exe delete",
-                "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.lnk\\UserChoice]\r\n\"ProgId\"=\"txtfile\"\r\n",
-            ),
-            (
-                "hklm_exe",
-                EXEFILE_OPEN_ID,
-                format!("query {HKLM_EXEFILE_OPEN_KEY} /ve"),
-                reg_val(
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\exefile\shell\open\command",
-                    "(Default)",
-                    r#"bad.exe "%1""#,
-                ),
-                reg_val(
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\exefile\shell\open\command",
-                    "(Default)",
-                    EXEFILE_DEFAULT_CMD,
-                ),
-                "reg.exe add",
-                "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\exefile\\shell\\open\\command]\r\n@=\"bad.exe \\\"%1\\\"\"\r\n",
-            ),
-            (
-                "userinit",
-                WINLOGON_USERINIT_ID,
-                "/v Userinit".to_string(),
-                reg_val(
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                    "Userinit",
-                    r"C:\Bad\hijack.exe,",
-                ),
-                reg_val(
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                    "Userinit",
-                    r"C:\Windows\system32\userinit.exe,",
-                ),
-                "reg.exe add",
-                "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon]\r\n\"Userinit\"=\"C:\\\\Bad\\\\hijack.exe,\"\r\n",
-            ),
-            (
-                "appinit",
-                APPINIT_DLLS_ID,
-                "/v AppInit_DLLs".to_string(),
-                reg_val(
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
-                    "AppInit_DLLs",
-                    &before_ai,
-                ),
-                reg_val(
-                    r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
-                    "AppInit_DLLs",
-                    &after_ai,
-                ),
-                "reg.exe add",
-                &format!(
-                    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows]\r\n\"AppInit_DLLs\"=\"{}\"\r\n",
-                    before_ai.replace('\\', r"\\")
-                ),
-            ),
+        for (case, id) in [
+            ("lnk", LNK_USERCHOICE_ID),
+            ("hklm_exe", EXEFILE_OPEN_ID),
+            ("userinit", WINLOGON_USERINIT_ID),
+            ("appinit", APPINIT_DLLS_ID),
         ] {
             let bak = dir.path().join(case);
-            let m = MockCommandRunner::new();
-            m.add_response(&query, before);
-            m.add_response_after(op, &query, after);
-            m.add_response(format!("query {HKCU_EXEFILE_OPEN_KEY} /ve"), reg_missing());
-            m.add_written_file(
-                "reg.exe export",
-                2,
-                utf16(&format!(
-                    "Windows Registry Editor Version 5.00\r\n\r\n{export_body}\r\n"
-                )),
-            );
-            m.add_response("reg.exe export", CmdOutput::ok(""));
-            m.add_response(op, CmdOutput::ok(""));
-            fix(id, &reg_for(&m, &cfg, Some(&bak)), &cfg, &win, &drives)
+            let s = crate::utils::registry::InMemoryRegistryStore::new();
+            match case {
+                "lnk" => s.insert_sz(LNK_USERCHOICE_KEY, "ProgId", "txtfile"),
+                "hklm_exe" => s.insert_default(
+                    HKLM_EXEFILE_OPEN_KEY,
+                    RegData::Sz(r#"bad.exe "%1""#.to_string()),
+                    RegView::Default,
+                ),
+                "userinit" => s.insert_sz(WINLOGON_KEY, "Userinit", r"C:\Bad\hijack.exe,"),
+                "appinit" => s.insert_value(
+                    APPINIT_KEY,
+                    "AppInit_DLLs",
+                    RegData::Sz(before_ai.clone()),
+                    RegView::Wow64_64,
+                ),
+                _ => unreachable!(),
+            }
+            fix(id, &reg_for(&s, &cfg, Some(&bak)), &cfg, &win, &drives)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1151,29 +1039,15 @@ mod tests {
                 "{case}"
             );
             if case == "appinit" {
-                let add = m
-                    .executed()
-                    .into_iter()
-                    .find(|c| c.contains("reg.exe add"))
-                    .unwrap();
-                assert!(
-                    add.contains(&after_ai) && !add.contains("dead.dll"),
-                    "{add}"
-                );
+                let val = s.get_value_sync(APPINIT_KEY, "AppInit_DLLs", RegView::Wow64_64);
+                assert_eq!(val, Some(RegData::Sz(after_ai.clone())));
             }
         }
 
         // Stale Userinit read-back must fail honestly.
-        let stale = MockCommandRunner::new();
-        stale.add_response(
-            "/v Userinit",
-            reg_val(
-                r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                "Userinit",
-                r"C:\Bad\hijack.exe,",
-            ),
-        );
-        stale.add_response("reg.exe add", CmdOutput::ok(""));
+        let stale = crate::utils::registry::InMemoryRegistryStore::new();
+        stale.insert_sz(WINLOGON_KEY, "Userinit", r"C:\Bad\hijack.exe,");
+        stale.make_write_sticky(WINLOGON_KEY, Some("Userinit"), RegView::Default);
         let no_bak = ModuleConfig {
             auto_backup_registry: false,
             ..ModuleConfig::default()

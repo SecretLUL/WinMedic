@@ -98,8 +98,8 @@ use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::pnp::{PnpDevice, Remedy, meaning, remedy};
 use crate::utils::registry::{
-    BackupSpec, DeleteValueOp, RegData, RegKeyValues, RegValue, RegView, RegistryError,
-    RegistryStore, SafeRegistry, SetValueOp, WindowsRegistryStore,
+    BackupSpec, DeleteValueOp, InMemoryRegistryStore, RegData, RegKeyValues, RegValue, RegView,
+    RegistryError, RegistryStore, SafeRegistry, SetValueOp, WindowsRegistryStore,
 };
 use crate::utils::service::{
     self, EnableError, EnableStartOutcome, SERVICE_DISABLED, StartAfterEnable,
@@ -212,8 +212,7 @@ impl TweaksModule {
         backup_dir: PathBuf,
     ) -> Self {
         let user_policy_path = local_policy_path.with_file_name("UserRegistry.pol");
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             config,
             runner,
@@ -379,15 +378,8 @@ impl TweaksModule {
         parse_entra_joined(&out.stdout)
     }
 
-    /// Read active `DisableRegistryTools` values directly via [`SafeRegistry`]
-    /// when backed by a direct-API store (live Win32 or `InMemoryRegistryStore`),
-    /// bypassing `reg.exe`. Returns `None` on runner-only mock stores.
-    async fn read_disable_regedit_direct(
-        &self,
-    ) -> Option<Result<Vec<(&'static str, u32)>, String>> {
-        if !self.registry.supports_direct_api() {
-            return None;
-        }
+    /// Read active `DisableRegistryTools` values directly via [`SafeRegistry`].
+    async fn read_disable_regedit_direct(&self) -> Result<Vec<(&'static str, u32)>, String> {
         let safe = self.safe_registry();
         let mut active = Vec::new();
         for key in [HKCU_SYSTEM_POLICY_KEY, HKLM_SYSTEM_POLICY_KEY] {
@@ -397,10 +389,10 @@ impl TweaksModule {
             {
                 Ok(Some(val)) if val != 0 => active.push((key, val)),
                 Ok(_) => {}
-                Err(e) => return Some(Err(e.to_string())),
+                Err(e) => return Err(e.to_string()),
             }
         }
-        Some(Ok(active))
+        Ok(active)
     }
 
     async fn query_reg_policy_hits(&self) -> Result<Vec<PolicyHit>, String> {
@@ -442,30 +434,22 @@ impl TweaksModule {
         let mut hits = Vec::new();
         let mut error = None;
 
-        // Check `DisableRegistryTools` directly via Win32 first so that when
-        // it blocks `reg.exe`, WinMedic still surfaces `tweak_policy_disable_regedit`
-        // for one-click repair instead of silently failing the entire policy scan.
-        let direct_checked = if let Some(direct_res) = self.read_disable_regedit_direct().await {
-            match direct_res {
-                Ok(active) => {
-                    let keys: Vec<&'static str> = active.into_iter().map(|(k, _)| k).collect();
-                    if let Some(hit) = disable_regedit_policy_hit(&keys) {
-                        hits.push(hit);
-                    }
-                }
-                Err(e) => {
-                    error = Some(e);
+        match self.read_disable_regedit_direct().await {
+            Ok(active) => {
+                let keys: Vec<&'static str> = active.into_iter().map(|(k, _)| k).collect();
+                if let Some(hit) = disable_regedit_policy_hit(&keys) {
+                    hits.push(hit);
                 }
             }
-            true
-        } else {
-            false
-        };
+            Err(e) => {
+                error = Some(e);
+            }
+        }
 
         match self.query_reg_policy_hits().await {
             Ok(reg_hits) => {
                 for hit in reg_hits {
-                    if direct_checked && hit.id == POLICY_DISABLE_REGEDIT_ID {
+                    if hit.id == POLICY_DISABLE_REGEDIT_ID {
                         continue;
                     }
                     hits.push(hit);
@@ -533,11 +517,7 @@ impl TweaksModule {
     /// `reg.exe`, which refuses both `reg export` and `reg delete` while
     /// `DisableRegistryTools` is active).
     async fn fix_disable_regedit_direct(&self) -> Result<String, String> {
-        let active = self
-            .read_disable_regedit_direct()
-            .await
-            .transpose()?
-            .unwrap_or_default();
+        let active = self.read_disable_regedit_direct().await?;
         if active.is_empty() {
             return Err("The policy is no longer set - nothing to change.".to_string());
         }
@@ -596,7 +576,7 @@ impl TweaksModule {
     }
 
     async fn fix_policy(&self, issue_id: &str) -> Result<String, String> {
-        if issue_id == POLICY_DISABLE_REGEDIT_ID && self.registry.supports_direct_api() {
+        if issue_id == POLICY_DISABLE_REGEDIT_ID {
             return self.fix_disable_regedit_direct().await;
         }
 

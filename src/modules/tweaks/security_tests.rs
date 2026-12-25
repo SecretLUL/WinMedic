@@ -1,6 +1,5 @@
-use super::tests::{build_preg, reg_output};
+use super::tests::build_preg;
 use super::*;
-use crate::safety::reg_backup::test_support::utf16;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::registry::{InMemoryRegistryStore, RegView};
 use crate::utils::service::test_support::sc_qc_output;
@@ -37,6 +36,7 @@ fn build_module(mock: MockCommandRunner, dir: &Path, auto_backup: bool) -> Tweak
         dir.join("Registry.pol"),
         dir.join("backups"),
     )
+    .with_registry(Arc::new(super::tests::healthy_tweaks_store()))
     .with_drive_type(Arc::new(|_| DRIVE_FIXED))
     .with_cpu_count(Arc::new(|| 12))
     .with_windows_root(PathBuf::from(r"C:\Windows"))
@@ -515,13 +515,21 @@ async fn temp_profile_ifeo_and_winlogon_shell_scan_and_fix() {
     let missing = dir.path().join("deleted_blocker.exe");
 
     let profile_dump = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1-2-3-1001\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\TEMP.PC\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1-2-3-1001.bak\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\Alice";
-    let m = healthy_mock()
-        .with_override(format!("query {PROFILE_LIST_KEY}"), reg_output(profile_dump))
-        .with_override(format!("query {} /v Debugger", ifeo_key("taskmgr.exe")), reg_output(&format!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe\r\n    Debugger    REG_SZ    \"{}\" /t", existing.display())))
-        .with_override(format!("query {} /v Debugger", ifeo_key("cmd.exe")), reg_output(&format!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\cmd.exe\r\n    Debugger    REG_SZ    \"{}\"", missing.display())))
-        .with_override(format!("query {WINLOGON_KEY} /v Shell"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    explorer.exe, C:\\evil\\backdoor.exe"));
+    let reg = InMemoryRegistryStore::new();
+    reg.load_reg_query(profile_dump, RegView::Default);
+    reg.insert_sz(
+        &ifeo_key("taskmgr.exe"),
+        "Debugger",
+        format!("\"{}\" /t", existing.display()),
+    );
+    reg.insert_sz(
+        &ifeo_key("cmd.exe"),
+        "Debugger",
+        format!("\"{}\"", missing.display()),
+    );
+    reg.insert_sz(WINLOGON_KEY, "Shell", r"explorer.exe, C:\evil\backdoor.exe");
 
-    let module = build_module(m, dir.path(), true);
+    let module = build_module(healthy_mock(), dir.path(), true).with_registry(Arc::new(reg));
     let issues = module.scan(None).await.unwrap();
     let tp = issues.iter().find(|i| i.id == TEMP_PROFILE_ID).unwrap();
     assert!(tp.advice_only && !tp.is_selected && !tp.is_repairable());
@@ -556,28 +564,10 @@ async fn temp_profile_ifeo_and_winlogon_shell_scan_and_fix() {
 
     // IFEO backup + delete + readback; backup fail abort; existing exe refusal.
     let key = ifeo_key("cmd.exe");
-    let full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\cmd.exe";
-    let hit = reg_output(&format!(
-        "{full}\r\n    Debugger    REG_SZ    \"{}\"",
-        missing.display()
-    ));
-    let fx = MockCommandRunner::new();
-    fx.add_response(format!("query {key} /v Debugger"), hit.clone());
-    fx.add_written_file(
-        "reg.exe export",
-        2,
-        utf16(&format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n[{full}]\r\n\"Debugger\"=\"x\"\r\n"
-        )),
-    );
-    fx.add_response("reg.exe export", CmdOutput::ok(""));
-    fx.add_response(format!("delete {key} /v Debugger /f"), CmdOutput::ok(""));
-    fx.add_response_after(
-        format!("delete {key} /v Debugger /f"),
-        format!("query {key} /v Debugger"),
-        CmdOutput::with_output(1, "", "FEHLER"),
-    );
-    build_module(fx, &dir.path().join("ifeo_ok"), true)
+    let fx_reg = InMemoryRegistryStore::new();
+    fx_reg.insert_sz(&key, "Debugger", format!("\"{}\"", missing.display()));
+    build_module(MockCommandRunner::new(), &dir.path().join("ifeo_ok"), true)
+        .with_registry(Arc::new(fx_reg))
         .fix(&ifeo_issue_id("cmd.exe"), None)
         .await
         .unwrap();
@@ -586,61 +576,34 @@ async fn temp_profile_ifeo_and_winlogon_shell_scan_and_fix() {
         key
     );
 
-    let ab = MockCommandRunner::new();
-    ab.add_response(format!("query {key} /v Debugger"), hit.clone());
-    ab.add_response("reg.exe export", CmdOutput::failed(1, "denied"));
+    let ab_reg = InMemoryRegistryStore::new();
+    ab_reg.insert_sz(&key, "Debugger", format!("\"{}\"", missing.display()));
+    ab_reg.fail_exports_matching("cmd.exe", "denied");
     assert!(
-        build_module(ab.clone(), &dir.path().join("ifeo_ab"), true)
+        build_module(MockCommandRunner::new(), &dir.path().join("ifeo_ab"), true)
+            .with_registry(Arc::new(ab_reg.clone()))
             .fix(&ifeo_issue_id("cmd.exe"), None)
             .await
             .is_err()
     );
-    assert!(!ab.executed().iter().any(|c| c.contains("reg.exe delete")));
+    assert!(ab_reg.recorded_deletes().is_empty());
 
-    let ex_dbg = MockCommandRunner::new();
-    ex_dbg.add_response(
-        format!("query {key} /v Debugger"),
-        reg_output(&format!(
-            "{full}\r\n    Debugger    REG_SZ    \"{}\"",
-            existing.display()
-        )),
-    );
+    let ex_reg = InMemoryRegistryStore::new();
+    ex_reg.insert_sz(&key, "Debugger", format!("\"{}\"", existing.display()));
     assert!(
-        build_module(ex_dbg.clone(), &dir.path().join("ifeo_ex"), false)
+        build_module(MockCommandRunner::new(), &dir.path().join("ifeo_ex"), false)
+            .with_registry(Arc::new(ex_reg.clone()))
             .fix(&ifeo_issue_id("cmd.exe"), None)
             .await
             .is_err()
     );
-    assert!(
-        !ex_dbg
-            .executed()
-            .iter()
-            .any(|c| c.contains("reg.exe delete"))
-    );
+    assert!(ex_reg.recorded_deletes().is_empty());
 
     // Winlogon\Shell restore + backup; stale readback fails.
-    let wl_full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
-    let bad_sh = reg_output(&format!("{wl_full}\r\n    Shell    REG_SZ    cmd.exe"));
-    let wl = MockCommandRunner::new();
-    wl.add_response(format!("query {WINLOGON_KEY} /v Shell"), bad_sh.clone());
-    wl.add_written_file(
-        "reg.exe export",
-        2,
-        utf16(&format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n[{wl_full}]\r\n\"Shell\"=\"cmd.exe\"\r\n"
-        )),
-    );
-    wl.add_response("reg.exe export", CmdOutput::ok(""));
-    wl.add_response(
-        format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
-        CmdOutput::ok(""),
-    );
-    wl.add_response_after(
-        format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
-        format!("query {WINLOGON_KEY} /v Shell"),
-        reg_output(&format!("{wl_full}\r\n    Shell    REG_SZ    explorer.exe")),
-    );
-    build_module(wl, &dir.path().join("wl_ok"), true)
+    let wl_reg = InMemoryRegistryStore::new();
+    wl_reg.insert_sz(WINLOGON_KEY, "Shell", "cmd.exe");
+    build_module(MockCommandRunner::new(), &dir.path().join("wl_ok"), true)
+        .with_registry(Arc::new(wl_reg))
         .fix(WINLOGON_SHELL_ID, None)
         .await
         .unwrap();
@@ -649,14 +612,12 @@ async fn temp_profile_ifeo_and_winlogon_shell_scan_and_fix() {
         WINLOGON_KEY
     );
 
-    let wl_stale = MockCommandRunner::new();
-    wl_stale.add_response(format!("query {WINLOGON_KEY} /v Shell"), bad_sh);
-    wl_stale.add_response(
-        format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
-        CmdOutput::ok(""),
-    );
+    let wl_stale_reg = InMemoryRegistryStore::new();
+    wl_stale_reg.insert_sz(WINLOGON_KEY, "Shell", "cmd.exe");
+    wl_stale_reg.make_write_sticky(WINLOGON_KEY, Some("Shell"), RegView::Default);
     assert!(
-        build_module(wl_stale, &dir.path().join("wl_stale"), false)
+        build_module(MockCommandRunner::new(), &dir.path().join("wl_stale"), false)
+            .with_registry(Arc::new(wl_stale_reg))
             .fix(WINLOGON_SHELL_ID, None)
             .await
             .is_err()
@@ -666,13 +627,18 @@ async fn temp_profile_ifeo_and_winlogon_shell_scan_and_fix() {
 #[tokio::test]
 async fn policies_tls12_defender_and_wireless_respect_guards() {
     let dir = sandbox("pol_tls_def");
-    let setup_pol = |m: MockCommandRunner| {
-        m.with_override(format!("query {HKCU_SYSTEM_POLICY_KEY}"), reg_output("HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableTaskMgr    REG_DWORD    0x1\r\n    DisableRegistryTools    REG_DWORD    0x2"))
-            .with_override(format!("query {HKLM_WINDOWS_SYSTEM_POLICY_KEY}"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\System\r\n    DisableCMD    REG_DWORD    0x1"))
-            .with_override(format!("query {APP_PRIVACY_POLICY_KEY}"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy\r\n    LetAppsAccessMicrophone    REG_DWORD    0x2\r\n    LetAppsAccessCamera    REG_DWORD    0x1"))
-            .with_override(format!("query {AUTH_ROOT_POLICY_KEY}"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\SystemCertificates\\AuthRoot\r\n    DisableRootAutoUpdate    REG_DWORD    0x1"))
+    let pol_store = || {
+        let s = super::tests::healthy_tweaks_store();
+        s.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableTaskMgr", 1);
+        s.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2);
+        s.insert_dword(HKLM_WINDOWS_SYSTEM_POLICY_KEY, "DisableCMD", 1);
+        s.insert_dword(APP_PRIVACY_POLICY_KEY, "LetAppsAccessMicrophone", 2);
+        s.insert_dword(APP_PRIVACY_POLICY_KEY, "LetAppsAccessCamera", 1);
+        s.insert_dword(AUTH_ROOT_POLICY_KEY, "DisableRootAutoUpdate", 1);
+        s
     };
-    let ids: Vec<_> = build_module(setup_pol(healthy_mock()), dir.path(), false)
+    let ids: Vec<_> = build_module(healthy_mock(), dir.path(), false)
+        .with_registry(Arc::new(pol_store()))
         .scan(None)
         .await
         .unwrap()
@@ -691,10 +657,11 @@ async fn policies_tls12_defender_and_wireless_respect_guards() {
     assert!(!ids.iter().any(|x| x == POLICY_APP_PRIVACY_CAMERA_ID));
     assert!(
         build_module(
-            setup_pol(healthy_mock()).with_override("PartOfDomain", CmdOutput::ok("True\r\n")),
+            healthy_mock().with_override("PartOfDomain", CmdOutput::ok("True\r\n")),
             dir.path(),
             false
         )
+        .with_registry(Arc::new(pol_store()))
         .scan(None)
         .await
         .unwrap()
@@ -702,38 +669,26 @@ async fn policies_tls12_defender_and_wireless_respect_guards() {
     );
 
     // TLS 1.2 detect + backup + fix + readback + backup abort.
-    let tls_key = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client";
-    let tls_off = reg_output(&format!(
-        "{tls_key}\r\n    Enabled    REG_DWORD    0x0\r\n    DisabledByDefault    REG_DWORD    0x1"
-    ));
-    let tls_on = reg_output(&format!(
-        "{tls_key}\r\n    Enabled    REG_DWORD    0x1\r\n    DisabledByDefault    REG_DWORD    0x0"
-    ));
-    let ti = build_module(
-        healthy_mock().with_override(format!("query {TLS12_CLIENT_KEY}"), tls_off.clone()),
-        dir.path(),
-        true,
-    )
-    .scan(None)
-    .await
-    .unwrap();
+    let tls_store = || {
+        let s = InMemoryRegistryStore::new();
+        s.insert_dword(TLS12_CLIENT_KEY, "Enabled", 0);
+        s.insert_dword(TLS12_CLIENT_KEY, "DisabledByDefault", 1);
+        s
+    };
+    let ti = build_module(healthy_mock(), dir.path(), true)
+        .with_registry(Arc::new(tls_store()))
+        .scan(None)
+        .await
+        .unwrap();
     let t = ti.iter().find(|i| i.id == TLS12_DISABLED_ID).unwrap();
     assert_eq!(
         (t.severity, t.risk_score, t.requires_reboot, t.is_selected),
         (Severity::Critical, RiskScore::High, true, false)
     );
 
-    let tfix = MockCommandRunner::new();
-    tfix.add_response(format!("query {TLS12_CLIENT_KEY}"), tls_off.clone());
-    tfix.add_written_file("reg.exe export", 2, utf16(&format!("Windows Registry Editor Version 5.00\r\n\r\n[{tls_key}]\r\n\"Enabled\"=dword:00000000\r\n")));
-    tfix.add_response("reg.exe export", CmdOutput::ok(""));
-    tfix.add_response("reg.exe add", CmdOutput::ok(""));
-    tfix.add_response_after(
-        "DisabledByDefault /t REG_DWORD /d 0",
-        format!("query {TLS12_CLIENT_KEY}"),
-        tls_on,
-    );
-    build_module(tfix, &dir.path().join("tls_ok"), true)
+    let tfix_reg = tls_store();
+    build_module(MockCommandRunner::new(), &dir.path().join("tls_ok"), true)
+        .with_registry(Arc::new(tfix_reg))
         .fix(TLS12_DISABLED_ID, None)
         .await
         .unwrap();
@@ -744,16 +699,16 @@ async fn policies_tls12_defender_and_wireless_respect_guards() {
         1
     );
 
-    let tab = MockCommandRunner::new();
-    tab.add_response(format!("query {TLS12_CLIENT_KEY}"), tls_off);
-    tab.add_response("reg.exe export", CmdOutput::failed(1, "denied"));
+    let tab_reg = tls_store();
+    tab_reg.fail_exports_matching("TLS 1.2", "denied");
     assert!(
-        build_module(tab.clone(), &dir.path().join("tls_ab"), true)
+        build_module(MockCommandRunner::new(), &dir.path().join("tls_ab"), true)
+            .with_registry(Arc::new(tab_reg.clone()))
             .fix(TLS12_DISABLED_ID, None)
             .await
             .is_err()
     );
-    assert!(!tab.executed().iter().any(|c| c.contains("reg.exe add")));
+    assert!(tab_reg.recorded_writes().is_empty());
 
     // Defender exclusions: broad PS, policy fallback, unpriv not_checked.
     let def_i = build_module(healthy_mock().with_override("Get-MpPreference", CmdOutput::ok(r#"{"ok":true,"paths":["C:\\Users\\Alice\\Projects","C:\\"],"extensions":[".obj",".exe"]}"#)), dir.path(), false).scan(None).await.unwrap();
@@ -769,13 +724,24 @@ async fn policies_tls12_defender_and_wireless_respect_guards() {
             && d.technical_details.contains(".exe")
             && !d.technical_details.contains("Projects")
     );
+    let def_reg = InMemoryRegistryStore::new();
+    def_reg.insert_sz(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths",
+        r"D:\",
+        "0",
+    );
     let def_pol = build_module(
-        healthy_mock()
-            .with_override("Get-MpPreference", CmdOutput::ok(r#"{"ok":false,"error":"requires_admin"}"#))
-            .with_override(r"query HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions", reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths\r\n    D:\\    REG_SZ    0")),
+        healthy_mock().with_override(
+            "Get-MpPreference",
+            CmdOutput::ok(r#"{"ok":false,"error":"requires_admin"}"#),
+        ),
         dir.path(),
         false,
-    ).scan(None).await.unwrap();
+    )
+    .with_registry(Arc::new(def_reg))
+    .scan(None)
+    .await
+    .unwrap();
     assert!(
         def_pol
             .iter()

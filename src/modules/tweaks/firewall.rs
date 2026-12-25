@@ -1014,7 +1014,6 @@ async fn fix_outbound_lockout(
 mod tests {
     use super::*;
     use crate::safety::reg_backup::RegBackupManager;
-    use crate::safety::reg_backup::test_support::utf16;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
@@ -1028,9 +1027,13 @@ mod tests {
     const FW_DISABLED_3P: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"False","default_outbound":"Allow"},{"name":"Private","enabled":"False","default_outbound":"Allow"},{"name":"Public","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[{"state":266240,"guid":"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}","name":"ESET Firewall"}]}"#;
     const FW_OUTBOUND_BLOCK: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_outbound":"Block"},{"name":"Private","enabled":"True","default_outbound":"Block"},{"name":"Public","enabled":"True","default_outbound":"Block"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
 
-    fn reg_for(mock: &MockCommandRunner, cfg: &ModuleConfig, dir: Option<&Path>) -> SafeRegistry {
-        let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
-            .with_auto_backup(cfg.auto_backup_registry);
+    fn reg_for(
+        store: &crate::utils::registry::InMemoryRegistryStore,
+        cfg: &ModuleConfig,
+        dir: Option<&Path>,
+    ) -> SafeRegistry {
+        let mut reg =
+            SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(cfg.auto_backup_registry);
         if let Some(d) = dir {
             reg = reg.with_backup_dir(d.to_path_buf());
         }
@@ -1071,7 +1074,12 @@ mod tests {
         let cfg = ModuleConfig::default();
         let nc = Unchecked::default();
         assert!(
-            scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &nc)
+            scan(
+                &mock,
+                &reg_for(&crate::utils::registry::InMemoryRegistryStore::new(), &cfg, None),
+                &cfg,
+                &nc,
+            )
                 .await
                 .is_empty()
         );
@@ -1180,14 +1188,15 @@ mod tests {
         ] {
             let mock = MockCommandRunner::new();
             mock.add_response("Get-NetFirewallProfile", ps_out);
+            let store = crate::utils::registry::InMemoryRegistryStore::new();
             if case == "reg_fallback" {
-                mock.add_response(
-                    format!("query {FIREWALL_POLICY_KEY} /s"),
-                    CmdOutput::ok("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile\r\n    EnableFirewall    REG_DWORD    0x1\r\n    DefaultOutboundAction    REG_DWORD    0x1\r\n"),
+                store.load_reg_query(
+                    "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile\r\n    EnableFirewall    REG_DWORD    0x1\r\n    DefaultOutboundAction    REG_DWORD    0x1\r\n",
+                    RegView::Default,
                 );
             }
             let nc = Unchecked::default();
-            let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &nc).await;
+            let issues = scan(&mock, &reg_for(&store, &cfg, None), &cfg, &nc).await;
             match expect {
                 Some((id, sev)) => {
                     assert_eq!(issues.len(), 1, "{case}");
@@ -1217,11 +1226,8 @@ mod tests {
         let after = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_outbound":"Allow"},{"name":"Private","enabled":"True","default_outbound":"Allow"},{"name":"Public","enabled":"True","default_outbound":"Allow"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#;
 
         let mock = mpssvc_mock(before, SERVICE_RUNNING);
-        mock.add_written_file(format!("reg.exe export {PUBLIC_PROFILE_KEY}"), 2, utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile]\r\n\"EnableFirewall\"=dword:00000000\r\n"));
-        mock.add_response(
-            format!("reg.exe export {PUBLIC_PROFILE_KEY}"),
-            CmdOutput::ok(""),
-        );
+        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        store.insert_dword(PUBLIC_PROFILE_KEY, "EnableFirewall", 0);
         mock.add_response("Set-NetFirewallProfile", CmdOutput::ok(""));
         mock.add_response_after(
             "Set-NetFirewallProfile",
@@ -1234,7 +1240,7 @@ mod tests {
         };
         fix(
             &mock,
-            &reg_for(&mock, &cfg, Some(&pub_bak)),
+            &reg_for(&store, &cfg, Some(&pub_bak)),
             &cfg,
             FIREWALL_PROFILES_DISABLED_ID,
         )
@@ -1249,12 +1255,9 @@ mod tests {
         let ob_before = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"True","default_outbound":"Block"},{"name":"Public","enabled":"True","default_outbound":"Block"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
         let ob_after = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"True","default_outbound":"Allow"},{"name":"Public","enabled":"True","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
         let m_out = mpssvc_mock(ob_before, SERVICE_RUNNING);
-        for (key, sub) in [
-            (PRIVATE_PROFILE_KEY, "StandardProfile"),
-            (PUBLIC_PROFILE_KEY, "PublicProfile"),
-        ] {
-            m_out.add_written_file(format!("reg.exe export {key}"), 2, utf16(&format!("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\{sub}]\r\n\"DefaultOutboundAction\"=dword:00000001\r\n")));
-            m_out.add_response(format!("reg.exe export {key}"), CmdOutput::ok(""));
+        let store_out = crate::utils::registry::InMemoryRegistryStore::new();
+        for key in [PRIVATE_PROFILE_KEY, PUBLIC_PROFILE_KEY] {
+            store_out.insert_dword(key, "DefaultOutboundAction", 1);
         }
         m_out.add_response("Set-NetFirewallProfile", CmdOutput::ok(""));
         m_out.add_response_after(
@@ -1264,7 +1267,7 @@ mod tests {
         );
         fix(
             &m_out,
-            &reg_for(&m_out, &cfg, Some(&out_bak)),
+            &reg_for(&store_out, &cfg, Some(&out_bak)),
             &cfg,
             FIREWALL_BLOCK_OUTBOUND_ID,
         )
@@ -1322,10 +1325,9 @@ mod tests {
             ),
         ] {
             let m = mpssvc_mock(ps_json, svc_state);
-            m.add_response(
-                format!("reg.exe export {PRIVATE_PROFILE_KEY}"),
-                CmdOutput::failed(1, "Access denied"),
-            );
+            let store = crate::utils::registry::InMemoryRegistryStore::new();
+            store.insert_dword(PRIVATE_PROFILE_KEY, "EnableFirewall", 0);
+            store.fail_exports_matching("StandardProfile", "Access denied");
             m.add_response("Set-NetFirewallProfile", CmdOutput::ok(""));
             let cfg = ModuleConfig {
                 auto_backup_registry: auto_bak,
@@ -1335,7 +1337,7 @@ mod tests {
             assert!(
                 fix(
                     &m,
-                    &reg_for(&m, &cfg, Some(&dir.path().join(case))),
+                    &reg_for(&store, &cfg, Some(&dir.path().join(case))),
                     &cfg,
                     FIREWALL_PROFILES_DISABLED_ID
                 )
