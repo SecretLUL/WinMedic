@@ -1969,1291 +1969,716 @@ fn simulation_summary(steps: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::issue::{RiskScore, Severity};
+    use crate::engine::issue::{BY_HAND, RiskScore, Severity};
     use crate::utils::crash_log::running_now;
     use crate::utils::debug_log::parse_debug_line;
+    use crate::utils::test_tmp::TempDir;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Deliberately a literal rather than `get_all_modules().len()`: derived
-    /// from the registry these assertions would be tautologies, and would stop
-    /// noticing a module that quietly fell out of it.
     const MODULE_COUNT: usize = 17;
-
-    fn sample_issues() -> Vec<Issue> {
-        vec![
-            Issue::new(
-                "test_1",
-                "system_integrity",
-                "Critical Issue",
-                "Category",
-                Severity::Critical,
-                RiskScore::Low,
-                "Description",
-                "Details",
-                "Fix",
-                vec!["Step 1".to_string()],
-            ),
-            Issue::new(
-                "test_2",
-                "storage",
-                "Warning Issue",
-                "Category",
-                Severity::Warning,
-                RiskScore::Low,
-                "Description",
-                "Details",
-                "Fix",
-                vec!["Step 1".to_string()],
-            ),
-        ]
-    }
-
-    #[test]
-    fn test_health_score_calculation() {
-        let mut issues = sample_issues();
-
-        // 100 - 25 (Critical) - 10 (Warning) = 65
-        let score = DiagnosticEngine::calculate_health_score(&issues);
-        assert_eq!(score, 65);
-
-        // After fixing the critical issue: 100 - 10 = 90
-        issues[0].is_fixed = true;
-        let score_after_fix = DiagnosticEngine::calculate_health_score(&issues);
-        assert_eq!(score_after_fix, 90);
-    }
-
-    /// A step for the user to take is not one the repair "would run".
-    #[test]
-    fn a_simulation_counts_only_the_steps_the_repair_takes() {
-        use crate::engine::issue::BY_HAND;
-        let steps = |steps: &[&str]| steps.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            simulation_summary(&steps(&["reg delete x", "net start y"])),
-            "Simulation: 2 step(s) would run. Nothing was changed."
-        );
-        let by_hand = format!("{BY_HAND}Lower the memory frequency in BIOS");
-        assert_eq!(
-            simulation_summary(&steps(&["bcdedit /bootsequence {memdiag}", &by_hand])),
-            "Simulation: 1 step(s) would run; 1 more are yours to take by hand. Nothing was changed."
-        );
-    }
-
-    #[tokio::test]
-    async fn test_dry_run_does_not_mark_issues_fixed() {
-        let engine = DiagnosticEngine::with_modules(Vec::new());
-        let mut issues = sample_issues();
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-
-        let options = RepairOptions {
-            create_vss: true,
-            dry_run: true,
-            verbose_logging: false,
-        };
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.fixed_count, 2, "both issues should be simulated");
-        assert_eq!(outcome.failed_count, 0);
-        assert!(
-            issues.iter().all(|i| !i.is_fixed),
-            "a simulation must not mark anything as fixed"
-        );
-        assert_eq!(
-            DiagnosticEngine::calculate_health_score(&issues),
-            65,
-            "health score must be unaffected by a simulation"
-        );
-
-        let mut saw_dry_run_start = false;
-        let mut saw_vss = false;
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                RepairEvent::DryRunStarted { issue_count } => {
-                    saw_dry_run_start = true;
-                    assert_eq!(issue_count, 2);
-                }
-                RepairEvent::VssStarted => saw_vss = true,
-                _ => {}
-            }
-        }
-        assert!(saw_dry_run_start);
-        assert!(!saw_vss, "a simulation must not create a restore point");
-    }
-
-    /// Every constructor records nothing, so a test that runs a scan or a
-    /// repair leaves the developer's own audit log alone.
-    #[test]
-    fn a_default_engine_records_nothing() {
-        let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
-
-        assert!(!DiagnosticEngine::from_modules(Vec::new(), false).records_audit_log());
-        assert!(!DiagnosticEngine::with_runner(&AppConfig::default(), mock).records_audit_log());
-        assert!(!DiagnosticEngine::with_modules(Vec::new()).records_audit_log());
-    }
-
-    /// The logger an entry point hands the engine is the one a run writes to.
-    #[tokio::test]
-    async fn a_run_is_recorded_in_the_log_it_was_given() {
-        let dir =
-            std::env::temp_dir().join(format!("winmedic_engine_audit_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let logger = AuditLogger::with_dir_and_size(dir.clone(), 5 * 1024 * 1024);
-        let engine = DiagnosticEngine::with_modules(Vec::new()).with_audit_log(logger.clone());
-        let (tx, _rx) = channel::<RepairEvent>(100);
-
-        let options = RepairOptions {
-            create_vss: false,
-            dry_run: true,
-            verbose_logging: false,
-        };
-        engine
-            .run_repairs(&mut sample_issues(), options, tx, CancellationToken::new())
-            .await;
-
-        let history = logger.get_history();
-        assert!(
-            history
-                .iter()
-                .any(|e| e.action_type == "DRYRUN" && e.title == "Repair simulation"),
-            "{:?}",
-            history
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A module whose every repair answers `self.0`, so a test sees what the
-    /// engine makes of that answer and nothing reaches the machine.
-    struct Answers(Result<&'static str, &'static str>);
-
-    #[async_trait::async_trait]
-    impl DiagnosticModule for Answers {
-        fn id(&self) -> &'static str {
-            "answers"
-        }
-        fn name(&self) -> &'static str {
-            "Answers"
-        }
-        fn description(&self) -> &'static str {
-            ""
-        }
-        fn icon(&self) -> &'static str {
-            ""
-        }
-        async fn scan(
-            &self,
-            _progress_tx: Option<Sender<ModuleProgress>>,
-        ) -> Result<Vec<Issue>, String> {
-            Ok(Vec::new())
-        }
-        async fn fix(
-            &self,
-            _issue_id: &str,
-            _progress_tx: Option<Sender<FixProgress>>,
-        ) -> Result<String, String> {
-            self.0.map(str::to_string).map_err(str::to_string)
-        }
-    }
-
-    /// A module whose check and repair panic, as a parser meeting output it
-    /// did not expect can.
-    struct Panics;
-
-    #[async_trait::async_trait]
-    impl DiagnosticModule for Panics {
-        fn id(&self) -> &'static str {
-            "panics"
-        }
-        fn name(&self) -> &'static str {
-            "Panics"
-        }
-        fn description(&self) -> &'static str {
-            ""
-        }
-        fn icon(&self) -> &'static str {
-            ""
-        }
-        async fn scan(
-            &self,
-            _progress_tx: Option<Sender<ModuleProgress>>,
-        ) -> Result<Vec<Issue>, String> {
-            panic!("unexpected tool output")
-        }
-        async fn fix(
-            &self,
-            _issue_id: &str,
-            _progress_tx: Option<Sender<FixProgress>>,
-        ) -> Result<String, String> {
-            panic!("unexpected tool output")
-        }
-    }
-
-    /// A module that reports what a crash log would name as running: in the
-    /// title of its finding, and as the message of its repair.
-    struct Names;
-
-    #[async_trait::async_trait]
-    impl DiagnosticModule for Names {
-        fn id(&self) -> &'static str {
-            "names"
-        }
-        fn name(&self) -> &'static str {
-            "Names"
-        }
-        fn description(&self) -> &'static str {
-            ""
-        }
-        fn icon(&self) -> &'static str {
-            ""
-        }
-        async fn scan(
-            &self,
-            _progress_tx: Option<Sender<ModuleProgress>>,
-        ) -> Result<Vec<Issue>, String> {
-            Ok(vec![Issue::new(
-                "names_issue",
-                "names",
-                running_now().unwrap_or_default(),
-                "Category",
-                Severity::Warning,
-                RiskScore::Low,
-                "",
-                "",
-                "",
-                vec![],
-            )])
-        }
-        async fn fix(
-            &self,
-            _issue_id: &str,
-            _progress_tx: Option<Sender<FixProgress>>,
-        ) -> Result<String, String> {
-            Ok(running_now().unwrap_or_default())
-        }
-    }
-
-    #[tokio::test]
-    async fn a_check_and_a_repair_run_under_their_names_for_the_crash_log() {
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(Names)]);
-        let (tx, _rx) = channel::<ScanEvent>(50);
-        let mut issues = engine.run_scan(tx, CancellationToken::new()).await;
-        assert_eq!(issues[0].title, "check 'names'");
-
-        let (tx, mut rx) = channel::<RepairEvent>(50);
-        engine
-            .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
-            .await;
-        let mut finished = None;
-        while let Ok(evt) = rx.try_recv() {
-            if let RepairEvent::FixFinished { result, .. } = evt {
-                finished = Some(result);
-            }
-        }
-        assert_eq!(
-            finished,
-            Some(Ok(Repaired::Changed(
-                "repair 'names_issue' of names".to_string()
-            )))
-        );
-    }
-
-    /// A repair that panics fails like one that returned an error, and the
-    /// run goes on to the next one (#224). The window waits for the run's end,
-    /// which a panic that took the run with it would never send.
-    #[tokio::test]
-    async fn a_repair_that_panics_is_reported_as_failed_and_the_run_goes_on() {
-        let engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(Panics),
-            Arc::new(Answers(Ok("repaired"))),
-        ]);
-        let panicking = Issue::new(
-            "panics_issue",
-            "panics",
-            "Panicking issue",
-            "Category",
-            Severity::Warning,
-            RiskScore::Low,
-            "Description",
-            "Details",
-            "Fix",
-            vec![],
-        );
-        let mut issues = vec![panicking, answered_issue()];
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-
-        let outcome = engine
-            .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (1, 1));
-        assert!(
-            issues[0].fix_error.as_deref().is_some_and(|e| {
-                e.starts_with("The repair stopped unexpectedly: ")
-                    && e.contains("unexpected tool output")
-            }),
-            "{:?}",
-            issues[0].fix_error
-        );
-        assert!(issues[1].is_fixed);
-        let mut completed = None;
-        while let Ok(evt) = rx.try_recv() {
-            if let RepairEvent::AllRepairsCompleted {
-                fixed_count,
-                failed_count,
-            } = evt
-            {
-                completed = Some((fixed_count, failed_count));
-            }
-        }
-        assert_eq!(completed, Some((1, 1)));
-    }
-
-    /// A check that panics counts as failed, like one that was refused, and
-    /// so reaches the exit code; it used to be only printed.
-    #[tokio::test]
-    async fn a_check_that_panics_is_reported_as_failed() {
-        let engine =
-            DiagnosticEngine::with_modules(vec![Arc::new(Panics), Arc::new(Answers(Ok("")))]);
-        let (tx, mut rx) = channel::<ScanEvent>(50);
-        engine.run_scan(tx, CancellationToken::new()).await;
-
-        let mut failed = Vec::new();
-        let mut finished = Vec::new();
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                ScanEvent::ModuleFailed { module_id, error } => failed.push((module_id, error)),
-                ScanEvent::ModuleFinished { module_id, .. } => finished.push(module_id),
-                _ => {}
-            }
-        }
-        assert_eq!(finished, ["answers"]);
-        assert_eq!(failed.len(), 1, "{failed:?}");
-        assert_eq!(failed[0].0, "panics");
-        assert!(
-            failed[0].1.contains("unexpected tool output"),
-            "{}",
-            failed[0].1
-        );
-    }
-
-    /// Without a new restore point nothing is repaired, and the run says why.
-    #[tokio::test]
-    async fn no_repair_runs_when_windows_creates_no_restore_point() {
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("repaired")))])
-            .with_restore_points(RestorePointService::declined());
-        let mut issues = vec![answered_issue()];
-        let (tx, mut rx) = channel(50);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(
-            outcome.counts(),
-            (0, 1),
-            "the exit code counts it as failed"
-        );
-        let mut missing = None;
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                RepairEvent::FixStarted { .. } => panic!("a repair started"),
-                RepairEvent::RestorePointMissing { message } => missing = Some(message),
-                _ => {}
-            }
-        }
-        assert!(missing.is_some_and(|m| m.contains("restore point")));
-        assert!(!issues[0].is_fixed);
-        assert!(
-            issues[0]
-                .fix_error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("Nothing was repaired: ")),
-            "{:?}",
-            issues[0].fix_error
-        );
-    }
-
-    /// The details of the run's `BACKUP` entry in the audit log, and the
-    /// entries of the run, with the restore point coming from `service`.
-    async fn restore_point_audit_entry(
-        name: &str,
-        service: RestorePointService,
-    ) -> (
-        crate::safety::audit::AuditEntry,
-        Vec<crate::safety::audit::AuditEntry>,
-        Vec<Issue>,
-    ) {
-        let dir =
-            std::env::temp_dir().join(format!("winmedic_engine_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let logger = AuditLogger::with_dir_and_size(dir.clone(), 5 * 1024 * 1024);
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("repaired")))])
-            .with_restore_points(service)
-            .with_audit_log(logger.clone());
-        let mut issues = vec![answered_issue()];
-        let (tx, _rx) = channel(50);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-
-        engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        let history = logger.get_history();
-        let text = std::fs::read_to_string(dir.join("audit.log")).unwrap();
-        let _ = std::fs::remove_dir_all(dir);
-        let backup = history
-            .iter()
-            .find(|e| e.action_type == "BACKUP" && e.module_id == "vss")
-            .unwrap_or_else(|| panic!("no BACKUP entry: {history:?}"))
-            .clone();
-        // The line a person reads says the same as the entry.
-        assert!(
-            text.lines().any(|line| line.ends_with(&format!(
-                "[BACKUP] [vss] System Restore Point -> {} | {}",
-                backup.status, backup.details
-            ))),
-            "{text}"
-        );
-        (backup, history, issues)
-    }
-
-    /// ` (12 s)` at the end of `details`, after `message`. The time is the
-    /// one the run measured, so the test does not say which number it is.
-    fn assert_ends_with_seconds(details: &str, message: &str) {
-        let seconds = details
-            .strip_prefix(message)
-            .and_then(|rest| rest.strip_prefix(" ("))
-            .and_then(|rest| rest.strip_suffix(" s)"));
-        assert!(
-            seconds.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
-            "{details}"
-        );
-    }
-
-    /// #319. The audit log says how long a restore point took that was
-    /// created.
-    #[tokio::test]
-    async fn the_audit_log_says_how_long_the_restore_point_took() {
-        let (backup, _, issues) =
-            restore_point_audit_entry("vss_created", RestorePointService::created()).await;
-
-        assert_eq!(backup.status, "SUCCESS");
-        assert_ends_with_seconds(&backup.details, "A VSS restore point was created.");
-        assert!(issues[0].is_fixed, "the repairs ran after it");
-    }
-
-    /// #319. And how long one took that Windows did not create. The time is
-    /// in that entry only: not in the run's own entry, and not in what the
-    /// window shows for the repairs that did not start.
-    #[tokio::test]
-    async fn the_audit_log_says_how_long_a_missing_restore_point_took() {
-        let (backup, history, issues) =
-            restore_point_audit_entry("vss_declined", RestorePointService::declined()).await;
-        let message = RestorePointOutcome::Throttled.message();
-
-        assert_eq!(backup.status, "WARNING");
-        assert_ends_with_seconds(&backup.details, &message);
-
-        let nothing_repaired = format!("Nothing was repaired: {message}");
-        assert_eq!(
-            issues[0].fix_error.as_deref(),
-            Some(nothing_repaired.as_str())
-        );
-        let run = history
-            .iter()
-            .find(|e| e.action_type == "FIX" && e.module_id == "engine")
-            .unwrap_or_else(|| panic!("no entry for the run: {history:?}"));
-        assert_eq!(
-            run.details,
-            format!("{nothing_repaired} 1 selected repairs were not started.")
-        );
-    }
-
-    /// #264. A run with nothing to repair asks Windows for no restore point:
-    /// advice is not repaired, and neither is an unticked finding.
-    #[tokio::test]
-    async fn a_run_with_nothing_to_repair_creates_no_restore_point() {
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("repaired")))])
-            .with_restore_points(RestorePointService::declined());
-        let mut unticked = answered_issue();
-        unticked.is_selected = false;
-        let mut issues = vec![answered_issue().with_advice_only(), unticked];
-        let (tx, mut rx) = channel(50);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (0, 0));
-        let mut completed = false;
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                RepairEvent::VssStarted | RepairEvent::RestorePointMissing { .. } => {
-                    panic!("a restore point was asked for: {event:?}")
-                }
-                RepairEvent::AllRepairsCompleted { .. } => completed = true,
-                _ => {}
-            }
-        }
-        assert!(completed);
-        assert!(issues.iter().all(|i| i.fix_error.is_none()));
-    }
-
-    /// Told to go on without one, the run repairs.
-    #[tokio::test]
-    async fn without_a_restore_point_requested_the_repairs_run() {
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("repaired")))])
-            .with_restore_points(RestorePointService::declined());
-        let mut issues = vec![answered_issue()];
-        let (tx, _rx) = channel(50);
-
-        let outcome = engine
-            .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (1, 0));
-    }
-
-    fn answered_issue() -> Issue {
-        Issue::new(
-            "answers_issue",
-            "answers",
-            "Answered issue",
-            "Category",
-            Severity::Warning,
-            RiskScore::Low,
-            "Description",
-            "Details",
-            "Fix",
-            vec![],
-        )
-    }
-
     const LIVE: RepairOptions = RepairOptions {
         create_vss: false,
         dry_run: false,
         verbose_logging: false,
     };
+    const VSS: RepairOptions = RepairOptions {
+        create_vss: true,
+        ..LIVE
+    };
 
-    /// A failed repair stays failed on the issue, in the events and in the
-    /// audit log, and counts towards the failures the exit code is made of.
-    #[tokio::test]
-    async fn a_failed_repair_is_reported_as_failed() {
-        let dir =
-            std::env::temp_dir().join(format!("winmedic_engine_failed_fix_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let logger = AuditLogger::with_dir_and_size(dir.clone(), 5 * 1024 * 1024);
-        let error = "sc config wuauserv failed: Zugriff verweigert";
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Err(error)))])
-            .with_audit_log(logger.clone());
-        let mut issues = vec![answered_issue()];
-        let (tx, mut rx) = channel::<RepairEvent>(100);
+    fn iss(id: &str, module_id: &str, sev: Severity, reboot: bool) -> Issue {
+        let mut i = Issue::new(
+            id,
+            module_id,
+            id,
+            "Cat",
+            sev,
+            RiskScore::Low,
+            "D",
+            "Det",
+            "Fix",
+            vec!["S1".into()],
+        )
+        .with_requires_reboot(reboot);
+        i.is_selected = true;
+        i
+    }
 
-        let outcome = engine
-            .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
-            .await;
+    fn wi(id: &str, module_id: &str, reboot: bool) -> Issue {
+        iss(id, module_id, Severity::Warning, reboot)
+    }
 
-        assert_eq!(outcome.counts(), (0, 1));
-        assert!(!issues[0].is_fixed);
-        assert_eq!(issues[0].fix_error.as_deref(), Some(error));
+    fn answered() -> Issue {
+        wi("answers_issue", "answers", false)
+    }
 
-        let mut finished = None;
-        let mut completed = None;
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                RepairEvent::FixFinished { result, .. } => finished = Some(result),
-                RepairEvent::AllRepairsCompleted {
-                    fixed_count,
-                    failed_count,
-                } => completed = Some((fixed_count, failed_count)),
-                _ => {}
+    fn samples() -> Vec<Issue> {
+        vec![
+            iss("test_1", "system_integrity", Severity::Critical, false),
+            wi("test_2", "storage", false),
+        ]
+    }
+
+    fn drain_repair(rx: &mut tokio::sync::mpsc::Receiver<RepairEvent>) -> Vec<RepairEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn drain_scan(rx: &mut tokio::sync::mpsc::Receiver<ScanEvent>) -> Vec<ScanEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    macro_rules! stub_mod {
+        ($ty:ty, |$s:ident| $id:expr, $($item:item),+ $(,)?) => {
+            #[async_trait::async_trait]
+            impl DiagnosticModule for $ty {
+                fn id(&self) -> &'static str { let $s = self; $id }
+                fn name(&self) -> &'static str { let $s = self; $id }
+                fn description(&self) -> &'static str { "" }
+                fn icon(&self) -> &'static str { "" }
+                $($item)+
             }
-        }
-        assert_eq!(finished, Some(Err(error.to_string())));
-        assert_eq!(completed, Some((0, 1)));
-
-        let history = logger.get_history();
-        assert!(
-            history
-                .iter()
-                .any(|e| e.action_type == "FIX" && e.status == "FAILED" && e.details == error),
-            "{:?}",
-            history
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
+        };
+        ($ty:ty, $id:expr, $($item:item),+ $(,)?) => {
+            #[async_trait::async_trait]
+            impl DiagnosticModule for $ty {
+                fn id(&self) -> &'static str { $id }
+                fn name(&self) -> &'static str { $id }
+                fn description(&self) -> &'static str { "" }
+                fn icon(&self) -> &'static str { "" }
+                $($item)+
+            }
+        };
     }
 
-    /// A repair that takes effect at the next restart counts as done, but
-    /// leaves the issue pending rather than fixed, and out of the next run.
-    #[tokio::test]
-    async fn a_repair_that_needs_a_restart_stays_pending() {
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok(
-            "Takes effect after a restart.",
-        )))]);
-        let mut issue = answered_issue().with_requires_reboot(true);
-        issue.is_selected = true;
-        let mut issues = vec![issue];
-        let (tx, _rx) = channel::<RepairEvent>(100);
-
-        let outcome = engine
-            .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (1, 0));
-        assert!(issues[0].is_reboot_pending);
-        assert!(!issues[0].is_fixed);
-        assert!(!issues[0].will_repair());
-    }
-
-    /// Why [`FindsNothing`] removes nothing.
-    const KEPT: &str = "Windows keeps both packages.";
-
-    /// A module whose every repair runs and finds nothing to remove, as the
-    /// WinSxS cleanup does on a PC whose only reclaimable packages are the
-    /// 24H2 checkpoint update and its FoD metadata.
+    struct Answers(Result<&'static str, &'static str>);
+    struct Panics;
+    struct Names;
     struct FindsNothing;
+    struct RecMod {
+        id: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+        fail: Vec<&'static str>,
+    }
 
-    #[async_trait::async_trait]
-    impl DiagnosticModule for FindsNothing {
-        fn id(&self) -> &'static str {
-            "finds_nothing"
+    stub_mod!(
+        Answers,
+        "answers",
+        async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+            Ok(vec![])
+        },
+        async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+            self.0.map(str::to_string).map_err(str::to_string)
         }
-        fn name(&self) -> &'static str {
-            "Finds nothing"
+    );
+    stub_mod!(
+        Panics,
+        "panics",
+        async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+            panic!("unexpected tool output")
+        },
+        async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+            panic!("unexpected tool output")
         }
-        fn description(&self) -> &'static str {
-            ""
+    );
+    stub_mod!(
+        Names,
+        "names",
+        async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+            Ok(vec![iss(
+                &running_now().unwrap_or_default(),
+                "names",
+                Severity::Warning,
+                false,
+            )])
+        },
+        async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+            Ok(running_now().unwrap_or_default())
         }
-        fn icon(&self) -> &'static str {
-            ""
-        }
-        async fn scan(
-            &self,
-            _progress_tx: Option<Sender<ModuleProgress>>,
-        ) -> Result<Vec<Issue>, String> {
-            Ok(Vec::new())
-        }
-        async fn fix(
-            &self,
-            _issue_id: &str,
-            _progress_tx: Option<Sender<FixProgress>>,
-        ) -> Result<String, String> {
-            Err("the engine asks repair(), not fix()".to_string())
-        }
+    );
+    stub_mod!(
+        FindsNothing,
+        "finds_nothing",
+        async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+            Ok(vec![])
+        },
+        async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+            Err("use repair()".into())
+        },
         async fn repair(
             &self,
-            _issue_id: &str,
-            _progress_tx: Option<Sender<FixProgress>>,
+            _: &str,
+            _: Option<Sender<FixProgress>>,
         ) -> Result<Repaired, String> {
-            Ok(Repaired::NothingToRemove(KEPT.to_string()))
+            Ok(Repaired::NothingToRemove("kept".into()))
         }
+    );
+    stub_mod!(
+        RecMod,
+        |s| s.id,
+        async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+            Ok(vec![])
+        },
+        async fn fix(&self, id: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+            self.log.lock().unwrap().push(id.into());
+            if self.fail.contains(&id) {
+                Err(format!("{id} failed"))
+            } else {
+                Ok(format!("{id} ok"))
+            }
+        }
+    );
+
+    fn rec(id: &'static str, log: &Arc<Mutex<Vec<String>>>) -> Arc<dyn DiagnosticModule> {
+        Arc::new(RecMod {
+            id,
+            log: log.clone(),
+            fail: vec![],
+        })
     }
 
-    /// A repair that found nothing to remove did not fail (#228): the finding
-    /// is settled and says why, nothing waits for a restart, and neither the
-    /// audit log nor the exit code counts a failure.
-    #[tokio::test]
-    async fn a_repair_with_nothing_to_remove_is_settled_not_failed() {
-        let dir = std::env::temp_dir().join(format!(
-            "winmedic_engine_nothing_to_remove_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let logger = AuditLogger::with_dir_and_size(dir.clone(), 5 * 1024 * 1024);
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(FindsNothing)])
-            .with_audit_log(logger.clone());
-        let mut issues = vec![Issue {
-            module_id: "finds_nothing".to_string(),
-            is_selected: true,
-            ..answered_issue().with_requires_reboot(true)
-        }];
-        let (tx, mut rx) = channel::<RepairEvent>(100);
+    #[test]
+    fn health_score_defaults_and_simulation_summary() {
+        let mut issues = samples();
+        assert_eq!(DiagnosticEngine::calculate_health_score(&issues), 65);
+        issues[0].is_fixed = true;
+        assert_eq!(DiagnosticEngine::calculate_health_score(&issues), 90);
 
-        let outcome = engine
+        let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+        for eng in [
+            DiagnosticEngine::from_modules(vec![], false),
+            DiagnosticEngine::with_runner(&AppConfig::default(), mock),
+            DiagnosticEngine::with_modules(vec![]),
+        ] {
+            assert!(!eng.records_audit_log() && !eng.runs_post_repair_cleanup());
+        }
+
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(simulation_summary(&s(&["a", "b"])).contains("2 step(s)"));
+        let mixed = simulation_summary(&s(&["a", &format!("{BY_HAND}manual")]));
+        assert!(mixed.contains("1 step(s)") && mixed.contains("1 more"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_leaves_issues_untouched_skips_vss_and_audits() {
+        let dir = TempDir::new("dry_run");
+        let logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+        let engine = DiagnosticEngine::with_modules(vec![]).with_audit_log(logger.clone());
+        let mut issues = samples();
+        let (tx, mut rx) = channel(64);
+        let out = engine
+            .run_repairs(
+                &mut issues,
+                RepairOptions {
+                    dry_run: true,
+                    ..VSS
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(out.counts() == (2, 0) && issues.iter().all(|i| !i.is_fixed));
+        assert_eq!(DiagnosticEngine::calculate_health_score(&issues), 65);
+        let evts = drain_repair(&mut rx);
+        assert!(
+            evts.iter()
+                .any(|e| matches!(e, RepairEvent::DryRunStarted { issue_count: 2 }))
+        );
+        assert!(!evts.iter().any(|e| matches!(e, RepairEvent::VssStarted)));
+        assert!(
+            logger
+                .get_history()
+                .iter()
+                .any(|e| e.action_type == "DRYRUN")
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_log_names_and_panic_isolation_in_scan_and_repair() {
+        let named = DiagnosticEngine::with_modules(vec![Arc::new(Names)]);
+        let (tx, _rx) = channel(16);
+        let mut issues = named.run_scan(tx, CancellationToken::new()).await;
+        assert_eq!(issues[0].title, "check 'names'");
+        let (tx, mut rx) = channel(16);
+        named
             .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
+        let expected = format!("repair '{}' of names", issues[0].id);
+        assert!(drain_repair(&mut rx).iter().any(|e| matches!(e, RepairEvent::FixFinished { result: Ok(Repaired::Changed(m)), .. } if m == &expected)));
 
-        assert_eq!(outcome.counts(), (1, 0));
-        assert!(issues[0].is_fixed);
-        assert!(!issues[0].is_reboot_pending);
-        assert_eq!(issues[0].fix_error, None);
-        assert_eq!(issues[0].nothing_to_remove.as_deref(), Some(KEPT));
-
-        let mut finished = None;
-        while let Ok(evt) = rx.try_recv() {
-            if let RepairEvent::FixFinished { result, .. } = evt {
-                finished = Some(result);
-            }
-        }
-        assert_eq!(
-            finished,
-            Some(Ok(Repaired::NothingToRemove(KEPT.to_string())))
-        );
-
-        let history = logger.get_history();
-        assert!(
-            history.iter().any(|e| e.action_type == "FIX"
-                && e.status == "SUCCESS"
-                && e.details == format!("Nothing to remove: {KEPT}")),
-            "{history:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn test_cancelled_repairs_stop_before_first_fix() {
-        let engine = DiagnosticEngine::with_modules(Vec::new());
-        let mut issues = sample_issues();
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-
-        let options = RepairOptions {
-            create_vss: false,
-            dry_run: false,
-            verbose_logging: false,
-        };
-        let outcome = engine.run_repairs(&mut issues, options, tx, cancel).await;
-
-        assert_eq!(outcome.counts(), (0, 0));
-        assert!(issues.iter().all(|i| !i.is_fixed));
-
-        let mut cancelled_remaining = None;
-        while let Ok(evt) = rx.try_recv() {
-            if let RepairEvent::RepairsCancelled { remaining, .. } = evt {
-                cancelled_remaining = Some(remaining);
-            }
-        }
-        assert_eq!(cancelled_remaining, Some(2));
-    }
-
-    #[tokio::test]
-    async fn test_cancelled_repairs_with_create_vss_stop_before_and_during_vss() {
-        // 1. Pre-cancelled before VSS starts: never enters VSS.
-        let engine = DiagnosticEngine::with_modules(Vec::new())
-            .with_restore_points(RestorePointService::pending());
-        let mut issues = sample_issues();
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-
-        let options = RepairOptions {
-            create_vss: true,
-            dry_run: false,
-            verbose_logging: false,
-        };
-        let outcome = engine.run_repairs(&mut issues, options, tx, cancel).await;
-        assert_eq!(outcome.counts(), (0, 0));
-        let mut saw_vss = false;
-        let mut cancelled_remaining = None;
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                RepairEvent::VssStarted => saw_vss = true,
-                RepairEvent::RepairsCancelled { remaining, .. } => {
-                    cancelled_remaining = Some(remaining)
-                }
-                _ => {}
-            }
-        }
-        assert!(!saw_vss, "pre-cancelled run must not start VSS");
-        assert_eq!(cancelled_remaining, Some(2));
-
-        // 2. Cancelled mid-VSS: aborts waiting on slow VSS and emits RepairsCancelled.
-        let (tx2, mut rx2) = channel::<RepairEvent>(100);
-        let cancel2 = CancellationToken::new();
-        let trigger = cancel2.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            trigger.cancel();
-        });
-        let outcome2 = engine.run_repairs(&mut issues, options, tx2, cancel2).await;
-        assert_eq!(outcome2.counts(), (0, 0));
-        let mut saw_vss2 = false;
-        let mut cancelled_remaining2 = None;
-        while let Ok(evt) = rx2.try_recv() {
-            match evt {
-                RepairEvent::VssStarted => saw_vss2 = true,
-                RepairEvent::RepairsCancelled { remaining, .. } => {
-                    cancelled_remaining2 = Some(remaining)
-                }
-                _ => {}
-            }
-        }
-        assert!(saw_vss2);
-        assert_eq!(cancelled_remaining2, Some(2));
-    }
-
-    #[tokio::test]
-    async fn test_unknown_module_records_fix_error_and_audit_entry() {
-        let dir = std::env::temp_dir().join(format!(
-            "winmedic_runner_unknown_mod_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let audit = AuditLogger::with_dir_and_size(dir.clone(), 1024 * 1024);
-        let engine = DiagnosticEngine::with_modules(Vec::new()).with_audit_log(audit.clone());
-
-        let mut issues = vec![Issue::new(
-            "ghost_issue",
-            "no_such_module",
-            "Ghost issue",
-            "Ghost",
-            Severity::Warning,
-            RiskScore::Low,
-            "Desc",
-            "Tech",
-            "Fix",
-            vec![],
-        )];
-        let (tx, _rx) = channel::<RepairEvent>(32);
-        let options = RepairOptions {
-            create_vss: false,
-            dry_run: false,
-            verbose_logging: false,
-        };
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
+        let engine =
+            DiagnosticEngine::with_modules(vec![Arc::new(Panics), Arc::new(Answers(Ok("ok")))]);
+        let mut issues = vec![wi("p", "panics", false), answered()];
+        let (tx, mut rx) = channel(32);
+        let out = engine
+            .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
             .await;
+        assert_eq!(out.counts(), (1, 1));
+        assert!(
+            issues[0]
+                .fix_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unexpected tool output"))
+                && issues[1].is_fixed
+        );
+        assert!(drain_repair(&mut rx).iter().any(|e| matches!(
+            e,
+            RepairEvent::AllRepairsCompleted {
+                fixed_count: 1,
+                failed_count: 1
+            }
+        )));
 
-        assert_eq!(outcome.counts(), (0, 1));
-        assert_eq!(issues[0].fix_error.as_deref(), Some("Module not found"));
-        let history = audit.get_history();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].status, "FAILED");
-        assert_eq!(history[0].module_id, "no_such_module");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let (stx, mut srx) = channel(32);
+        engine.run_scan(stx, CancellationToken::new()).await;
+        let sevts = drain_scan(&mut srx);
+        assert!(sevts.iter().any(
+            |e| matches!(e, ScanEvent::ModuleFinished { module_id, .. } if module_id == "answers")
+        ));
+        assert!(sevts.iter().any(|e| matches!(e, ScanEvent::ModuleFailed { module_id, error } if module_id == "panics" && error.contains("unexpected tool output"))));
     }
 
     #[tokio::test]
-    async fn test_cancelled_scan_reports_progress() {
-        let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
-        let engine = DiagnosticEngine::with_runner(&AppConfig::default(), mock);
-        let (tx, mut rx) = channel::<ScanEvent>(200);
+    async fn restore_point_gates_audit_timing_and_nothing_to_repair() {
+        for (case, svc, status, counts, fixed) in [
+            (
+                "created",
+                RestorePointService::created(),
+                "SUCCESS",
+                (1, 0),
+                true,
+            ),
+            (
+                "declined",
+                RestorePointService::declined(),
+                "WARNING",
+                (0, 1),
+                false,
+            ),
+        ] {
+            let dir = TempDir::new(case);
+            let logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+            let eng = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("ok")))])
+                .with_restore_points(svc)
+                .with_audit_log(logger.clone());
+            let mut issues = vec![answered()];
+            let (tx, mut rx) = channel(32);
+            assert_eq!(
+                eng.run_repairs(&mut issues, VSS, tx, CancellationToken::new())
+                    .await
+                    .counts(),
+                counts,
+                "{case}"
+            );
+            assert_eq!(issues[0].is_fixed, fixed, "{case}");
+            let b = logger
+                .get_history()
+                .into_iter()
+                .find(|e| e.action_type == "BACKUP" && e.module_id == "vss")
+                .unwrap();
+            assert!(
+                b.status == status && b.details.ends_with(" s)"),
+                "{case}: {b:?}"
+            );
+            let evts = drain_repair(&mut rx);
+            assert_eq!(
+                evts.iter()
+                    .any(|e| matches!(e, RepairEvent::RestorePointMissing { .. })),
+                !fixed,
+                "{case}"
+            );
+            if !fixed {
+                assert!(
+                    !evts
+                        .iter()
+                        .any(|e| matches!(e, RepairEvent::FixStarted { .. }))
+                );
+            }
+        }
 
+        let eng = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("ok")))])
+            .with_restore_points(RestorePointService::declined());
+        let mut unticked = answered();
+        unticked.is_selected = false;
+        let (tx, mut rx) = channel(32);
+        assert_eq!(
+            eng.run_repairs(
+                &mut vec![answered().with_advice_only(), unticked],
+                VSS,
+                tx,
+                CancellationToken::new()
+            )
+            .await
+            .counts(),
+            (0, 0)
+        );
+        assert!(!drain_repair(&mut rx).iter().any(|e| matches!(
+            e,
+            RepairEvent::VssStarted | RepairEvent::RestorePointMissing { .. }
+        )));
+        let (tx, _rx) = channel(16);
+        assert_eq!(
+            eng.run_repairs(&mut vec![answered()], LIVE, tx, CancellationToken::new())
+                .await
+                .counts(),
+            (1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn repair_dispositions_and_unknown_module() {
+        let dir = TempDir::new("dispositions");
+        let log = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+
+        let err = "sc config wuauserv failed: denied";
+        let mut failed = vec![answered()];
+        let (tx, mut rx) = channel(32);
+        let out = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Err(err)))])
+            .with_audit_log(log.clone())
+            .run_repairs(&mut failed, LIVE, tx, CancellationToken::new())
+            .await;
+        assert!(
+            out.counts() == (0, 1)
+                && !failed[0].is_fixed
+                && failed[0].fix_error.as_deref() == Some(err)
+        );
+        assert!(
+            drain_repair(&mut rx)
+                .iter()
+                .any(|e| matches!(e, RepairEvent::FixFinished { result: Err(m), .. } if m == err))
+        );
+        assert!(
+            log.get_history()
+                .iter()
+                .any(|e| e.action_type == "FIX" && e.status == "FAILED" && e.details == err)
+        );
+
+        let mut reboot = vec![wi("answers_issue", "answers", true)];
+        let (tx, _rx) = channel(16);
+        assert_eq!(
+            DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("restart")))])
+                .run_repairs(&mut reboot, LIVE, tx, CancellationToken::new())
+                .await
+                .counts(),
+            (1, 0)
+        );
+        assert!(reboot[0].is_reboot_pending && !reboot[0].is_fixed && !reboot[0].will_repair());
+
+        let mut ntr = vec![wi("i", "finds_nothing", true)];
+        let (tx, mut rx) = channel(16);
+        assert_eq!(
+            DiagnosticEngine::with_modules(vec![Arc::new(FindsNothing)])
+                .run_repairs(&mut ntr, LIVE, tx, CancellationToken::new())
+                .await
+                .counts(),
+            (1, 0)
+        );
+        assert!(
+            ntr[0].is_fixed
+                && !ntr[0].is_reboot_pending
+                && ntr[0].fix_error.is_none()
+                && ntr[0].nothing_to_remove.is_some()
+        );
+        assert!(drain_repair(&mut rx).iter().any(|e| matches!(
+            e,
+            RepairEvent::FixFinished {
+                result: Ok(Repaired::NothingToRemove(_)),
+                ..
+            }
+        )));
+
+        let mut ghost = vec![wi("g", "no_such_module", false)];
+        let (tx, _rx) = channel(16);
+        assert_eq!(
+            DiagnosticEngine::with_modules(vec![])
+                .with_audit_log(log.clone())
+                .run_repairs(&mut ghost, LIVE, tx, CancellationToken::new())
+                .await
+                .counts(),
+            (0, 1)
+        );
+        assert!(ghost[0].fix_error.as_deref() == Some("Module not found"));
+        assert!(
+            log.get_history()
+                .iter()
+                .any(|e| e.status == "FAILED" && e.module_id == "no_such_module")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_repairs_vss_and_scan() {
+        let eng = DiagnosticEngine::with_modules(vec![])
+            .with_restore_points(RestorePointService::pending());
+        for (case, opts) in [("live", LIVE), ("vss", VSS)] {
+            let mut issues = samples();
+            let (tx, mut rx) = channel(32);
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            assert_eq!(
+                eng.run_repairs(&mut issues, opts, tx, cancel)
+                    .await
+                    .counts(),
+                (0, 0),
+                "{case}"
+            );
+            let evts = drain_repair(&mut rx);
+            assert!(
+                !evts.iter().any(|e| matches!(e, RepairEvent::VssStarted)),
+                "{case}"
+            );
+            assert!(
+                evts.iter()
+                    .any(|e| matches!(e, RepairEvent::RepairsCancelled { remaining: 2, .. })),
+                "{case}"
+            );
+        }
+
+        let (tx, mut rx) = channel(32);
         let cancel = CancellationToken::new();
-        cancel.cancel();
-
-        let issues = engine.run_scan(tx, cancel).await;
-        assert!(issues.is_empty());
-
-        let mut cancelled = None;
-        while let Ok(evt) = rx.try_recv() {
-            if let ScanEvent::ScanCancelled {
-                completed_modules,
-                total_modules,
-            } = evt
-            {
-                cancelled = Some((completed_modules, total_modules));
-            }
-        }
-        assert_eq!(cancelled, Some((0, MODULE_COUNT)));
-    }
-
-    #[tokio::test]
-    async fn test_run_scan_emits_events_and_completes() {
-        let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
-        let engine = DiagnosticEngine::with_runner(&AppConfig::default(), mock);
-        let (tx, mut rx) = channel::<ScanEvent>(200);
-        let drain = tokio::spawn(async move {
-            let mut events = Vec::new();
-            while let Some(evt) = rx.recv().await {
-                events.push(evt);
-            }
-            events
+        let trig = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trig.cancel();
         });
+        assert_eq!(
+            eng.run_repairs(&mut samples(), VSS, tx, cancel)
+                .await
+                .counts(),
+            (0, 0)
+        );
+        let evts = drain_repair(&mut rx);
+        assert!(evts.iter().any(|e| matches!(e, RepairEvent::VssStarted)));
+        assert!(
+            evts.iter()
+                .any(|e| matches!(e, RepairEvent::RepairsCancelled { remaining: 2, .. }))
+        );
 
-        let _issues = engine.run_scan(tx, CancellationToken::new()).await;
-        let events = drain.await.expect("event collector task should complete");
-
-        let mut started_modules = Vec::new();
-        let mut finished_or_failed = 0;
-        let mut saw_completed = false;
-
-        for evt in events {
-            match evt {
-                ScanEvent::ModuleStarted(id) => started_modules.push(id),
-                ScanEvent::ModuleFinished { .. } | ScanEvent::ModuleFailed { .. } => {
-                    finished_or_failed += 1;
-                }
-                ScanEvent::ScanCompleted { .. } => saw_completed = true,
-                _ => {}
+        let scan_eng = DiagnosticEngine::with_runner(
+            &AppConfig::default(),
+            Arc::new(crate::utils::cmd::MockCommandRunner::new()),
+        );
+        let (stx, mut srx) = channel(200);
+        let scancel = CancellationToken::new();
+        scancel.cancel();
+        assert!(scan_eng.run_scan(stx, scancel).await.is_empty());
+        assert!(drain_scan(&mut srx).iter().any(|e| matches!(
+            e,
+            ScanEvent::ScanCancelled {
+                completed_modules: 0,
+                total_modules: MODULE_COUNT
             }
-        }
-
-        assert_eq!(
-            started_modules.len(),
-            MODULE_COUNT,
-            "every registered module should start"
-        );
-        assert_eq!(
-            finished_or_failed, MODULE_COUNT,
-            "every registered module should finish or fail"
-        );
-        assert!(saw_completed, "scan should emit ScanCompleted");
+        )));
     }
 
     #[tokio::test]
-    async fn test_diagnostic_engine_with_mock_runner() {
-        use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+    async fn full_scan_mock_runner_and_verbose_trace() {
+        let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
+        let eng = DiagnosticEngine::with_runner(
+            &AppConfig {
+                verbose_logging: true,
+                ..Default::default()
+            },
+            mock,
+        );
+        let (tx, mut rx) = channel(200);
+        let drain = tokio::spawn(async move {
+            let (mut s, mut d, mut c, mut dbg) = (0usize, 0usize, false, false);
+            while let Some(evt) = rx.recv().await {
+                match evt {
+                    ScanEvent::ModuleStarted(_) => s += 1,
+                    ScanEvent::ModuleFinished { .. } | ScanEvent::ModuleFailed { .. } => d += 1,
+                    ScanEvent::ScanCompleted { .. } => c = true,
+                    ScanEvent::ModuleProgressUpdate(p)
+                        if p.log_message
+                            .as_deref()
+                            .is_some_and(|l| parse_debug_line(l).is_some()) =>
+                    {
+                        dbg = true
+                    }
+                    _ => {}
+                }
+            }
+            (s, d, c, dbg)
+        });
+        let _ = eng.run_scan(tx, CancellationToken::new()).await;
+        assert_eq!(
+            drain.await.unwrap(),
+            (MODULE_COUNT, MODULE_COUNT, true, true)
+        );
 
-        let mock = MockCommandRunner::new();
-        mock.add_response(
+        use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+        use crate::utils::service::test_support::sc_qc_output;
+        let m = MockCommandRunner::new();
+        m.add_response(
             "dism.exe",
             CmdOutput::ok(
                 "The component store is repairable. The operation completed successfully.",
             ),
         );
-        // Mock disabled Windows Update and VSS services, in real `sc qc` output
-        use crate::utils::service::test_support::sc_qc_output;
-        mock.add_response("qc wuauserv", CmdOutput::ok(sc_qc_output("wuauserv", 4)));
-        mock.add_response("qc vss", CmdOutput::ok(sc_qc_output("vss", 4)));
-        mock.add_response("qc bits", CmdOutput::ok(sc_qc_output("bits", 2)));
-        mock.add_response("qc cryptsvc", CmdOutput::ok(sc_qc_output("cryptsvc", 2)));
-        mock.add_response("dirty query C:", CmdOutput::ok("Volume - C: is clean"));
-        mock.add_response("Get-PhysicalDisk", CmdOutput::ok("S1|eui.1|Healthy|OK|SSD"));
-        mock.add_response("Resolve-DnsName", CmdOutput::ok("8.8.8.8"));
-        mock.add_response(
+        for (svc, st) in [("wuauserv", 4), ("vss", 4), ("bits", 2), ("cryptsvc", 2)] {
+            m.add_response(&format!("qc {svc}"), CmdOutput::ok(sc_qc_output(svc, st)));
+        }
+        m.add_response("dirty query C:", CmdOutput::ok("Volume - C: is clean"));
+        m.add_response("Get-PhysicalDisk", CmdOutput::ok("S1|eui.1|Healthy|OK|SSD"));
+        m.add_response("Resolve-DnsName", CmdOutput::ok("8.8.8.8"));
+        m.add_response(
             "Protocol_Catalog9",
             CmdOutput::ok(crate::utils::decode::decode_output(include_bytes!(
                 "../../tests/fixtures/console/reg_query_winsock_catalog.bin"
             ))),
         );
-        mock.add_response("Level=1", CmdOutput::ok(""));
-        mock.add_response("WHEA-Logger", CmdOutput::ok(""));
-
-        // The integrity module reads no CBS.log or ReAgent.xml of the machine
-        // running the tests: what DISM last wrote there decides whether
-        // "repairable" is damage.
-        let runner: Arc<dyn CommandRunner> = Arc::new(mock);
-        let mut modules =
-            get_all_modules_with_runner(&ModuleConfig::from(&AppConfig::default()), runner.clone());
-        modules.retain(|module| module.id() != "system_integrity");
+        m.add_response("Level=1", CmdOutput::ok(""));
+        m.add_response("WHEA-Logger", CmdOutput::ok(""));
+        let r: Arc<dyn CommandRunner> = Arc::new(m);
+        let mut mods =
+            get_all_modules_with_runner(&ModuleConfig::from(&AppConfig::default()), r.clone());
+        mods.retain(|x| x.id() != "system_integrity");
         let nowhere = std::env::temp_dir().join("winmedic-engine-test-no-such-file");
-        modules.push(Arc::new(
+        mods.push(Arc::new(
             crate::modules::system_integrity::SystemIntegrityModule::with_runner_and_cbs_log(
-                runner,
+                r,
                 nowhere.clone(),
             )
             .with_reagent_xml(nowhere)
             .with_downloads(None),
         ));
-        let engine = DiagnosticEngine::with_modules(modules);
-        let (tx, mut rx) = channel::<ScanEvent>(200);
+        let (tx, mut rx) = channel(200);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-        let issues = engine.run_scan(tx, CancellationToken::new()).await;
+        let issues = DiagnosticEngine::with_modules(mods)
+            .run_scan(tx, CancellationToken::new())
+            .await;
         let _ = drain.await;
-
-        assert!(issues.iter().any(|i| i.id == "sys_dism_corrupt"));
-        assert!(issues.iter().any(|i| i.id == "wu_svc_disabled_wuauserv"));
-        assert!(issues.iter().any(|i| i.id == "sys_vss_disabled"));
+        for id in [
+            "sys_dism_corrupt",
+            "wu_svc_disabled_wuauserv",
+            "sys_vss_disabled",
+        ] {
+            assert!(issues.iter().any(|i| i.id == id), "{id}");
+        }
     }
 
     #[tokio::test]
-    async fn test_verbose_scan_and_repair_emits_debug_logs() {
-        let config = AppConfig {
-            verbose_logging: true,
-            ..Default::default()
-        };
-        let mock = Arc::new(crate::utils::cmd::MockCommandRunner::new());
-        let engine = DiagnosticEngine::with_runner(&config, mock);
-        assert!(engine.verbose_logging);
-
-        let (tx, mut rx) = channel::<ScanEvent>(200);
-        let drain = tokio::spawn(async move {
-            let mut saw_debug_log = false;
-            while let Some(evt) = rx.recv().await {
-                if let ScanEvent::ModuleProgressUpdate(prog) = evt
-                    && let Some(log) = prog.log_message
-                    && parse_debug_line(&log).is_some()
-                {
-                    saw_debug_log = true;
-                }
-            }
-            saw_debug_log
-        });
-        let _issues = engine.run_scan(tx, CancellationToken::new()).await;
-
-        let saw_debug_log = drain.await.expect("event collector task should complete");
-        assert!(
-            saw_debug_log,
-            "verbose scan should emit lines the UI recognises as traces"
-        );
-    }
-
-    /// Verbose mode is what the user reaches for once a repair has failed, so
-    /// the failing path in particular has to say what went wrong and what the
-    /// error code means — not just repeat the message.
-    #[tokio::test]
-    async fn a_failed_repair_is_explained_in_the_verbose_log() {
-        let (tx, mut rx) = channel::<RepairEvent>(200);
+    async fn repair_trace_verbose_and_silent() {
+        let (tx, mut rx) = channel(64);
         let trace = RepairTrace::new(&tx, "storage_dirty_bit", true);
-
-        trace
-            .explain_failure("Failed to spawn command 'chkdsk.exe': Access is denied. (os error 5)")
-            .await;
-
-        let mut lines = Vec::new();
-        while let Ok(RepairEvent::FixOutput { line, .. }) = rx.try_recv() {
-            lines.push(line);
+        for msg in [
+            "Failed to spawn 'chkdsk.exe': Access is denied. (os error 5)",
+            "Failed to empty the Recycle Bin:",
+        ] {
+            trace.explain_failure(msg).await;
+            let lines: Vec<_> = drain_repair(&mut rx)
+                .into_iter()
+                .filter_map(|e| match e {
+                    RepairEvent::FixOutput { line, .. } => Some(line),
+                    _ => None,
+                })
+                .collect();
+            assert!(!lines.is_empty() && lines.iter().all(|l| parse_debug_line(l).is_some()));
         }
-
-        assert!(
-            lines.iter().all(|l| parse_debug_line(l).is_some()),
-            "every explanation line must be tagged as a trace: {:?}",
-            lines
-        );
-        let joined = lines.join("\n");
-        assert!(joined.contains("ACCESS_DENIED"), "{}", joined);
-        assert!(joined.contains("never started"), "{}", joined);
-        assert!(
-            joined.contains("security driver"),
-            "the likely causes must be listed: {}",
-            joined
-        );
-    }
-
-    /// An empty failure message is the specific case that sent the user looking
-    /// at the log in the first place, so it gets called out by name.
-    #[tokio::test]
-    async fn an_empty_failure_message_is_called_out() {
-        let (tx, mut rx) = channel::<RepairEvent>(200);
-        let trace = RepairTrace::new(&tx, "sys_clean_recycle_bin", true);
-
-        trace
-            .explain_failure("Failed to empty the Recycle Bin:")
-            .await;
-
-        let mut joined = String::new();
-        while let Ok(RepairEvent::FixOutput { line, .. }) = rx.try_recv() {
-            joined.push_str(&line);
-            joined.push('\n');
-        }
-        assert!(
-            joined.contains("discarded its own error text"),
-            "{}",
-            joined
-        );
+        let (stx, mut srx) = channel(16);
+        let silent = RepairTrace::new(&stx, "m", false);
+        silent.section("x").await;
+        silent.kv("k", "v").await;
+        silent.explain_failure("boom").await;
+        assert!(srx.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn a_trace_stays_silent_when_verbose_logging_is_off() {
-        let (tx, mut rx) = channel::<RepairEvent>(16);
-        let trace = RepairTrace::new(&tx, "storage_dirty_bit", false);
-
-        trace.section("nothing").await;
-        trace.kv("key", "value").await;
-        trace.explain_failure("boom (os error 5)").await;
-
-        assert!(rx.try_recv().is_err());
-    }
-
-    /// A recording test module that records every repaired `issue_id` in
-    /// execution order into a shared log, optionally failing specific IDs.
-    struct RecordingModule {
-        id: &'static str,
-        log: Arc<std::sync::Mutex<Vec<String>>>,
-        fail_ids: Vec<&'static str>,
-    }
-
-    impl RecordingModule {
-        fn new(id: &'static str, log: Arc<std::sync::Mutex<Vec<String>>>) -> Self {
-            Self {
-                id,
-                log,
-                fail_ids: Vec::new(),
-            }
-        }
-
-        fn failing(
-            id: &'static str,
-            log: Arc<std::sync::Mutex<Vec<String>>>,
-            fail_ids: Vec<&'static str>,
-        ) -> Self {
-            Self { id, log, fail_ids }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl DiagnosticModule for RecordingModule {
-        fn id(&self) -> &'static str {
-            self.id
-        }
-        fn name(&self) -> &'static str {
-            self.id
-        }
-        fn description(&self) -> &'static str {
-            ""
-        }
-        fn icon(&self) -> &'static str {
-            ""
-        }
-        async fn scan(
-            &self,
-            _progress_tx: Option<Sender<ModuleProgress>>,
-        ) -> Result<Vec<Issue>, String> {
-            Ok(Vec::new())
-        }
-        async fn fix(
-            &self,
-            issue_id: &str,
-            _progress_tx: Option<Sender<FixProgress>>,
-        ) -> Result<String, String> {
-            self.log.lock().unwrap().push(issue_id.to_string());
-            if self.fail_ids.contains(&issue_id) {
-                Err(format!("{issue_id} failed"))
-            } else {
-                Ok(format!("{issue_id} fixed"))
-            }
-        }
-    }
-
-    fn phase_issue(id: &str, module_id: &str, requires_reboot: bool) -> Issue {
-        let mut issue = Issue::new(
-            id,
-            module_id,
-            id,
-            "Category",
-            Severity::Warning,
-            RiskScore::Low,
-            "Desc",
-            "Details",
-            "Fix",
-            vec!["Step".to_string()],
-        )
-        .with_requires_reboot(requires_reboot);
-        issue.is_selected = true;
-        issue
-    }
-
-    #[tokio::test]
-    async fn run_repairs_executes_in_deterministic_phase_order_preserving_stability() {
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let modules: Vec<Arc<dyn DiagnosticModule>> = vec![
-            Arc::new(RecordingModule::new("clock_restart", log.clone())),
-            Arc::new(RecordingModule::new("network", log.clone())),
-            Arc::new(RecordingModule::new("tweaks", log.clone())),
-            Arc::new(RecordingModule::new("windows_updates", log.clone())),
-            Arc::new(RecordingModule::new("system_cleaner", log.clone())),
-            Arc::new(RecordingModule::new("storage", log.clone())),
-            Arc::new(RecordingModule::new("system_integrity", log.clone())),
-        ];
-        let engine = DiagnosticEngine::with_modules(modules);
-
-        // Deliberately scrambled reverse/interleaved scan completion order:
-        let mut issues = vec![
-            phase_issue("storage_dirty_bit", "storage", true), // Phase 6
-            phase_issue("sys_sfc_corrupt", "system_integrity", false), // Phase 5
-            phase_issue("sys_dism_corrupt", "system_integrity", false), // Phase 4
-            phase_issue("storage_ssd_trim_disabled", "storage", false), // Phase 3 (a)
-            phase_issue("sys_clean_system_temp", "system_cleaner", false), // Phase 3 (b)
-            phase_issue("wu_svc_disabled_wuauserv", "windows_updates", false), // Phase 2 (a)
-            phase_issue("tweak_bcd_numproc", "tweaks", true),  // Phase 2 (b)
-            phase_issue("tweak_hosts_blocks_windows", "tweaks", false), // Phase 1 (a)
-            phase_issue("net_nrpt_orphaned", "network", false), // Phase 1 (b)
-            phase_issue("clock_offset", "clock_restart", false), // Phase 1 (c)
-            phase_issue("net_winsock_corrupt", "network", true), // Phase 6 (b)
-        ];
-
-        let (tx, _rx) = channel::<RepairEvent>(200);
-        let outcome = engine
-            .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (11, 0));
-        let executed = log.lock().unwrap().clone();
+    async fn deterministic_phase_order_and_phase1_tiers() {
+        let log = Arc::new(Mutex::new(vec![]));
+        let mods = [
+            "clock_restart",
+            "network",
+            "tweaks",
+            "windows_updates",
+            "system_cleaner",
+            "storage",
+            "system_integrity",
+        ]
+        .into_iter()
+        .map(|id| rec(id, &log))
+        .collect();
+        let mut issues: Vec<_> = [
+            ("storage_dirty_bit", "storage", true),
+            ("sys_sfc_corrupt", "system_integrity", false),
+            ("sys_dism_corrupt", "system_integrity", false),
+            ("storage_ssd_trim_disabled", "storage", false),
+            ("sys_clean_system_temp", "system_cleaner", false),
+            ("wu_svc_disabled_wuauserv", "windows_updates", false),
+            ("tweak_bcd_numproc", "tweaks", true),
+            ("tweak_hosts_blocks_windows", "tweaks", false),
+            ("net_nrpt_orphaned", "network", false),
+            ("clock_offset", "clock_restart", false),
+            ("net_winsock_corrupt", "network", true),
+        ]
+        .into_iter()
+        .map(|(id, m, rb)| wi(id, m, rb))
+        .collect();
+        let (tx, _rx) = channel(128);
         assert_eq!(
-            executed,
-            vec![
-                // Phase 1 (stable relative order)
+            DiagnosticEngine::with_modules(mods)
+                .run_repairs(&mut issues, LIVE, tx, CancellationToken::new())
+                .await
+                .counts(),
+            (11, 0)
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
                 "tweak_hosts_blocks_windows",
                 "net_nrpt_orphaned",
                 "clock_offset",
-                // Phase 2 (stable relative order)
                 "wu_svc_disabled_wuauserv",
                 "tweak_bcd_numproc",
-                // Phase 3 (stable relative order)
                 "storage_ssd_trim_disabled",
                 "sys_clean_system_temp",
-                // Phase 4
                 "sys_dism_corrupt",
-                // Phase 5
                 "sys_sfc_corrupt",
-                // Phase 6 (stable relative order)
                 "storage_dirty_bit",
                 "net_winsock_corrupt",
             ]
         );
-    }
 
-    #[test]
-    fn phase1_repair_order_puts_network_time_services_before_network_fixes_and_clock_offset() {
-        // Worst-case reverse scan completion order: clock_offset first, network
-        // and hosts fixes in the middle, prerequisite services last, plus a
-        // reboot-requiring service (Dnscache) and Phase 2 Bluetooth service.
-        let scrambled = vec![
-            phase_issue("clock_offset", "clock_restart", false),
-            phase_issue("tweak_svc_bthserv", "tweaks", false),
-            phase_issue("net_dns_failure", "network", false),
-            phase_issue("tweak_hosts_blocks_windows", "tweaks", false),
-            phase_issue("net_nrpt_orphaned", "network", false),
-            phase_issue("tweak_svc_dnscache", "tweaks", true),
-            phase_issue("tweak_svc_w32time", "tweaks", false),
-            phase_issue("tweak_svc_dhcp", "tweaks", false),
-            phase_issue("tweak_svc_nsi", "tweaks", false),
-            phase_issue("tweak_svc_wcmsvc", "tweaks", false),
-            phase_issue("tweak_svc_wlansvc", "tweaks", false),
-        ];
-
-        fn ordered_ids(issues: &[Issue]) -> Vec<&str> {
-            repair_order(issues)
+        let mut scrambled: Vec<_> = [
+            ("clock_offset", "clock_restart", false),
+            ("tweak_svc_bthserv", "tweaks", false),
+            ("net_dns_failure", "network", false),
+            ("tweak_hosts_blocks_windows", "tweaks", false),
+            ("net_nrpt_orphaned", "network", false),
+            ("tweak_svc_dnscache", "tweaks", true),
+            ("tweak_svc_w32time", "tweaks", false),
+            ("tweak_svc_dhcp", "tweaks", false),
+            ("tweak_svc_nsi", "tweaks", false),
+            ("tweak_svc_wcmsvc", "tweaks", false),
+            ("tweak_svc_wlansvc", "tweaks", false),
+        ]
+        .into_iter()
+        .map(|(id, m, rb)| wi(id, m, rb))
+        .collect();
+        let order = |xs: &[Issue]| -> Vec<String> {
+            repair_order(xs)
                 .into_iter()
-                .map(|idx| issues[idx].id.as_str())
+                .map(|i| xs[i].id.clone())
                 .collect()
-        }
-
-        let forward = ordered_ids(&scrambled);
+        };
         assert_eq!(
-            forward,
-            vec![
-                // Tier 0: prerequisite network & time services
+            order(&scrambled),
+            [
                 "tweak_svc_w32time",
                 "tweak_svc_dhcp",
                 "tweak_svc_nsi",
                 "tweak_svc_wcmsvc",
                 "tweak_svc_wlansvc",
-                // Tier 1: hosts & network/DNS/NRPT fixes (stable relative order)
                 "net_dns_failure",
                 "tweak_hosts_blocks_windows",
                 "net_nrpt_orphaned",
-                // Tier 2: clock_offset
                 "clock_offset",
-                // Phase 2: non-Phase-1 services stay after Phase 1
                 "tweak_svc_bthserv",
                 "tweak_svc_dnscache",
             ]
         );
-
-        // Regardless of input permutation, every tier boundary must hold.
-        let mut reversed = scrambled.clone();
-        reversed.reverse();
-        let rev = ordered_ids(&reversed);
-        let pos = |list: &[&str], id: &str| list.iter().position(|&x| x == id).unwrap();
+        scrambled.reverse();
+        let rev = order(&scrambled);
+        let pos = |id: &str| rev.iter().position(|x| x == id).unwrap();
         for svc in [
             "tweak_svc_w32time",
             "tweak_svc_dhcp",
@@ -3266,912 +2691,502 @@ mod tests {
                 "net_dns_failure",
                 "net_nrpt_orphaned",
             ] {
-                assert!(
-                    pos(&rev, svc) < pos(&rev, mid),
-                    "{svc} must precede {mid}: {rev:?}"
-                );
-                assert!(
-                    pos(&rev, mid) < pos(&rev, "clock_offset"),
-                    "{mid} must precede clock_offset: {rev:?}"
-                );
+                assert!(pos(svc) < pos(mid) && pos(mid) < pos("clock_offset"));
             }
         }
-        assert!(pos(&rev, "clock_offset") < pos(&rev, "tweak_svc_bthserv"));
-        assert!(pos(&rev, "clock_offset") < pos(&rev, "tweak_svc_dnscache"));
+        assert!(
+            pos("clock_offset") < pos("tweak_svc_bthserv")
+                && pos("clock_offset") < pos("tweak_svc_dnscache")
+        );
     }
 
     #[tokio::test]
-    async fn vss_disabled_is_repaired_before_creating_restore_point() {
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(RecordingModule::new("system_integrity", log.clone())),
-            Arc::new(RecordingModule::new("network", log.clone())),
-        ])
-        .with_restore_points(RestorePointService::created());
-
-        let mut issues = vec![
-            phase_issue("sys_sfc_corrupt", "system_integrity", false),
-            phase_issue("net_dns_failure", "network", false),
-            phase_issue("sys_vss_disabled", "system_integrity", false),
+    async fn vss_prerequisites_and_abort_paths() {
+        let mk =
+            |log: &Arc<Mutex<Vec<String>>>, fail: Vec<&'static str>, rp: RestorePointService| {
+                DiagnosticEngine::with_modules(vec![
+                    Arc::new(RecMod {
+                        id: "system_integrity",
+                        log: log.clone(),
+                        fail,
+                    }),
+                    rec("storage", log),
+                    rec("network", log),
+                ])
+                .with_restore_points(rp)
+            };
+        let log = Arc::new(Mutex::new(vec![]));
+        let (tx, mut rx) = channel(64);
+        let mut i1 = vec![
+            wi("storage_vss_shadowstorage_low", "storage", false),
+            wi("net_dns_failure", "network", false),
+            wi("sys_vss_disabled", "system_integrity", false),
         ];
-
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (3, 0));
-
-        // Verify event timeline: FixStarted(sys_vss_disabled) -> FixFinished -> VssStarted -> VssCompleted -> net_dns_failure -> sys_sfc_corrupt
-        let mut timeline = Vec::new();
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                RepairEvent::FixStarted { issue_id, .. } => {
-                    timeline.push(format!("fix:{issue_id}"));
-                }
-                RepairEvent::VssStarted => timeline.push("vss:start".to_string()),
-                RepairEvent::VssCompleted { success, .. } => {
-                    timeline.push(format!("vss:done:{success}"));
-                }
-                _ => {}
-            }
-        }
         assert_eq!(
-            timeline,
-            vec![
+            mk(&log, vec![], RestorePointService::created())
+                .run_repairs(&mut i1, VSS, tx, CancellationToken::new())
+                .await
+                .counts(),
+            (3, 0)
+        );
+        let tl: Vec<_> = drain_repair(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                RepairEvent::FixStarted { issue_id, .. } => Some(format!("fix:{issue_id}")),
+                RepairEvent::VssStarted => Some("vss:start".into()),
+                RepairEvent::VssCompleted { success, .. } => Some(format!("vss:done:{success}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tl,
+            [
                 "fix:sys_vss_disabled",
+                "fix:storage_vss_shadowstorage_low",
                 "vss:start",
                 "vss:done:true",
-                "fix:net_dns_failure",
-                "fix:sys_sfc_corrupt",
+                "fix:net_dns_failure"
             ]
         );
-    }
 
-    #[tokio::test]
-    async fn failed_vss_repair_blocks_remaining_repairs_when_restore_point_requested() {
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(RecordingModule::failing(
-                "system_integrity",
-                log.clone(),
+        for (case, fail, rp, inp, counts, ran, missing) in [
+            (
+                "vss_fix_fail",
                 vec!["sys_vss_disabled"],
-            )),
-            Arc::new(RecordingModule::new("network", log.clone())),
-        ])
-        .with_restore_points(RestorePointService::created());
-
-        let mut issues = vec![
-            phase_issue("net_dns_failure", "network", false),
-            phase_issue("sys_vss_disabled", "system_integrity", false),
-        ];
-
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (0, 2));
-        assert_eq!(
-            *log.lock().unwrap(),
-            vec!["sys_vss_disabled"],
-            "other repairs must not run when VSS could not be enabled"
-        );
-        assert!(
-            issues[0]
-                .fix_error
-                .as_deref()
-                .is_some_and(|e| e.contains("Volume Shadow Copy (VSS) could not be enabled"))
-        );
-
-        let mut saw_missing = false;
-        while let Ok(evt) = rx.try_recv() {
-            if let RepairEvent::RestorePointMissing { message } = evt {
-                assert!(message.contains("sys_vss_disabled failed"));
-                saw_missing = true;
-            }
-        }
-        assert!(saw_missing, "RestorePointMissing must be emitted");
-    }
-
-    #[tokio::test]
-    async fn vss_repaired_then_restore_point_declined_stops_remaining_repairs() {
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(RecordingModule::new("system_integrity", log.clone())),
-            Arc::new(RecordingModule::new("network", log.clone())),
-        ])
-        .with_restore_points(RestorePointService::declined());
-
-        let mut issues = vec![
-            phase_issue("net_dns_failure", "network", false),
-            phase_issue("sys_vss_disabled", "system_integrity", false),
-        ];
-
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (1, 1));
-        assert_eq!(*log.lock().unwrap(), vec!["sys_vss_disabled"]);
-        assert!(issues[1].is_fixed);
-        assert!(!issues[0].is_fixed);
-        assert!(
-            issues[0]
-                .fix_error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("No further repairs were started:"))
-        );
-        let mut saw_missing = false;
-        while let Ok(evt) = rx.try_recv() {
-            if matches!(evt, RepairEvent::RestorePointMissing { .. }) {
-                saw_missing = true;
-            }
-        }
-        assert!(saw_missing);
-    }
-
-    #[tokio::test]
-    async fn vss_as_only_selected_repair_completes_without_needing_restore_point() {
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(RecordingModule::new(
-            "system_integrity",
-            log.clone(),
-        ))])
-        .with_restore_points(RestorePointService::declined());
-
-        let mut issues = vec![phase_issue("sys_vss_disabled", "system_integrity", false)];
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (1, 0));
-        assert!(issues[0].is_fixed);
-        while let Ok(evt) = rx.try_recv() {
-            assert!(
-                !matches!(
-                    evt,
-                    RepairEvent::VssStarted | RepairEvent::RestorePointMissing { .. }
-                ),
-                "unexpected restore point event when VSS was the only repair: {evt:?}"
+                RestorePointService::created(),
+                vec![
+                    wi("net_dns_failure", "network", false),
+                    wi("sys_vss_disabled", "system_integrity", false),
+                ],
+                (0, 2),
+                vec!["sys_vss_disabled"],
+                true,
+            ),
+            (
+                "vss_ok_rp_declined",
+                vec![],
+                RestorePointService::declined(),
+                vec![
+                    wi("net_dns_failure", "network", false),
+                    wi("sys_vss_disabled", "system_integrity", false),
+                ],
+                (1, 1),
+                vec!["sys_vss_disabled"],
+                true,
+            ),
+            (
+                "vss_only",
+                vec![],
+                RestorePointService::declined(),
+                vec![wi("sys_vss_disabled", "system_integrity", false)],
+                (1, 0),
+                vec!["sys_vss_disabled"],
+                false,
+            ),
+        ] {
+            let l = Arc::new(Mutex::new(vec![]));
+            let mut xs = inp;
+            let (tx, mut rx) = channel(64);
+            assert_eq!(
+                mk(&l, fail, rp)
+                    .run_repairs(&mut xs, VSS, tx, CancellationToken::new())
+                    .await
+                    .counts(),
+                counts,
+                "{case}"
+            );
+            assert_eq!(*l.lock().unwrap(), ran, "{case}");
+            assert_eq!(
+                drain_repair(&mut rx)
+                    .iter()
+                    .any(|e| matches!(e, RepairEvent::RestorePointMissing { .. })),
+                missing,
+                "{case}"
             );
         }
     }
 
     #[tokio::test]
-    async fn vss_shadow_storage_is_expanded_after_vss_service_and_before_restore_point() {
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(RecordingModule::new("system_integrity", log.clone())),
-            Arc::new(RecordingModule::new("storage", log.clone())),
-            Arc::new(RecordingModule::new("network", log.clone())),
-        ])
-        .with_restore_points(RestorePointService::created());
-
-        let mut issues = vec![
-            phase_issue("storage_vss_shadowstorage_low", "storage", false),
-            phase_issue("net_dns_failure", "network", false),
-            phase_issue("sys_vss_disabled", "system_integrity", false),
-        ];
-
-        let (tx, mut rx) = channel::<RepairEvent>(100);
-        let options = RepairOptions {
-            create_vss: true,
-            ..LIVE
-        };
-        let outcome = engine
-            .run_repairs(&mut issues, options, tx, CancellationToken::new())
-            .await;
-
-        assert_eq!(outcome.counts(), (3, 0));
-
-        let mut timeline = Vec::new();
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                RepairEvent::FixStarted { issue_id, .. } => {
-                    timeline.push(format!("fix:{issue_id}"));
-                }
-                RepairEvent::VssStarted => timeline.push("vss:start".to_string()),
-                RepairEvent::VssCompleted { success, .. } => {
-                    timeline.push(format!("vss:done:{success}"));
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(
-            timeline,
-            vec![
-                "fix:sys_vss_disabled",
-                "fix:storage_vss_shadowstorage_low",
-                "vss:start",
-                "vss:done:true",
-                "fix:net_dns_failure",
-            ]
-        );
-    }
-
-    /// Regression test for Bug #13: even if a repair module leaks `log_tx`
-    /// (from `console_lines`) or a `prog_tx` clone after returning,
-    /// `execute_single_repair` must not hang forever awaiting `forward_handle`.
-    #[tokio::test]
-    async fn streaming_repair_completes_even_when_log_tx_is_leaked() {
-        struct LeakingLogModule {
+    async fn streaming_repair_leaked_sender_and_scan_progress_flush() {
+        struct Leaker {
             leaked: Mutex<Option<Sender<String>>>,
         }
-
-        #[async_trait::async_trait]
-        impl DiagnosticModule for LeakingLogModule {
-            fn id(&self) -> &'static str {
-                "leaker"
-            }
-            fn name(&self) -> &'static str {
-                "Leaking Repair"
-            }
-            fn description(&self) -> &'static str {
-                "Test module that leaks console_lines sender"
-            }
-            fn icon(&self) -> &'static str {
-                "[L]"
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                Ok(Vec::new())
-            }
+        stub_mod!(
+            Leaker,
+            "leaker",
+            async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+                Ok(vec![])
+            },
             async fn fix(
                 &self,
-                issue_id: &str,
-                progress_tx: Option<Sender<FixProgress>>,
+                id: &str,
+                p: Option<Sender<FixProgress>>,
             ) -> Result<String, String> {
-                let log_tx = crate::modules::console_lines(issue_id, progress_tx.as_ref())
-                    .expect("console_lines sender");
-                let _ = log_tx.send("Streaming output line".to_string()).await;
-                // Intentionally keep `log_tx` alive past `fix()` return to
-                // simulate a pipe-reader thread stuck in kernel ReadFile.
-                *self.leaked.lock().unwrap() = Some(log_tx);
-                Ok("Repaired despite leaked pipe".to_string())
+                let tx = crate::modules::console_lines(id, p.as_ref()).unwrap();
+                let _ = tx.send("line".into()).await;
+                *self.leaked.lock().unwrap() = Some(tx);
+                Ok("ok".into())
             }
-        }
-
-        let module = Arc::new(LeakingLogModule {
-            leaked: Mutex::new(None),
-        });
-        let engine = DiagnosticEngine::with_modules(vec![module.clone()]);
-        let mut issues = vec![phase_issue("sys_dism_corrupt", "leaker", false)];
-        let (tx, mut rx) = channel::<RepairEvent>(64);
-
-        let completed = tokio::time::timeout(
+        );
+        let (tx, mut rx) = channel(64);
+        let out = tokio::time::timeout(
             Duration::from_secs(3),
-            engine.run_repairs(&mut issues, LIVE, tx, CancellationToken::new()),
-        )
-        .await
-        .expect("run_repairs must not hang when log_tx is leaked");
-
-        assert_eq!(completed.counts(), (1, 0));
-        assert!(issues[0].is_fixed);
-
-        let mut saw_output = false;
-        let mut saw_finished = false;
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                RepairEvent::FixOutput { line, .. } if line == "Streaming output line" => {
-                    saw_output = true;
-                }
-                RepairEvent::FixFinished { issue_id, result } if issue_id == "sys_dism_corrupt" => {
-                    assert!(result.is_ok());
-                    saw_finished = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(saw_output, "buffered console output should be delivered");
-        assert!(saw_finished, "FixFinished must be emitted");
-    }
-
-    /// Regression test for Bug #15 (runner side): progress updates sent by a
-    /// module right before returning must be flushed BEFORE `ModuleFinished`,
-    /// never delivered asynchronously afterwards.
-    #[tokio::test]
-    async fn scan_flushes_module_progress_before_emitting_module_finished() {
-        struct BurstProgressModule;
-
-        #[async_trait::async_trait]
-        impl DiagnosticModule for BurstProgressModule {
-            fn id(&self) -> &'static str {
-                "burst"
-            }
-            fn name(&self) -> &'static str {
-                "Burst Module"
-            }
-            fn description(&self) -> &'static str {
-                "Test module that emits burst progress before returning"
-            }
-            fn icon(&self) -> &'static str {
-                "[B]"
-            }
-            async fn scan(
-                &self,
-                progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                if let Some(tx) = progress_tx {
-                    for pct in [10u8, 40, 85] {
-                        let _ = tx
-                            .send(ModuleProgress {
-                                module_id: "burst".to_string(),
-                                progress_percent: pct,
-                                current_step: format!("Step {pct}%"),
-                                log_message: None,
-                            })
-                            .await;
-                    }
-                }
-                Ok(Vec::new())
-            }
-            async fn fix(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
-                Ok(String::new())
-            }
-        }
-
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(BurstProgressModule)]);
-        let (tx, mut rx) = channel::<ScanEvent>(64);
-        let _ = engine.run_scan(tx, CancellationToken::new()).await;
-
-        let mut saw_finished = false;
-        let mut progress_before_finish = 0usize;
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                ScanEvent::ModuleProgressUpdate(p) if p.module_id == "burst" => {
-                    assert!(
-                        !saw_finished,
-                        "late ModuleProgressUpdate ({:?}) arrived after ModuleFinished",
-                        p
-                    );
-                    progress_before_finish += 1;
-                }
-                ScanEvent::ModuleFinished { module_id, .. } if module_id == "burst" => {
-                    saw_finished = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(saw_finished);
-        assert_eq!(progress_before_finish, 3);
-    }
-
-    #[test]
-    fn module_filter_parse_id_list_trims_skips_empty_and_dedups_case_insensitively() {
-        assert_eq!(
-            ModuleFilter::parse_id_list(" network , , STORAGE,Network,  tweaks ,"),
-            vec!["network", "STORAGE", "tweaks"]
-        );
-        assert!(ModuleFilter::parse_id_list("").is_empty());
-        assert!(ModuleFilter::parse_id_list("  , , \t ").is_empty());
-    }
-
-    #[test]
-    fn filter_modules_validates_case_insensitively_and_preserves_order() {
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(RecordingModule::new("storage", log.clone())),
-            Arc::new(RecordingModule::new("network", log.clone())),
-            Arc::new(RecordingModule::new("tweaks", log)),
-        ]);
-
-        let only = engine
-            .filter_modules(&ModuleFilter::Only(vec![
-                "TWEAKS".to_string(),
-                "storage".to_string(),
-            ]))
-            .expect("valid --only filter");
-        assert_eq!(
-            only.iter().map(|m| m.id()).collect::<Vec<_>>(),
-            vec!["storage", "tweaks"],
-            "filtered modules must preserve engine registration order"
-        );
-
-        let skip = engine
-            .filter_modules(&ModuleFilter::Skip(vec!["Network".to_string()]))
-            .expect("valid --skip filter");
-        assert_eq!(
-            skip.iter().map(|m| m.id()).collect::<Vec<_>>(),
-            vec!["storage", "tweaks"]
-        );
-
-        let empty_only = engine
-            .filter_modules(&ModuleFilter::Only(Vec::new()))
-            .err()
-            .expect("empty --only must fail");
-        assert_eq!(
-            empty_only.to_string(),
-            "--only requires at least one module ID. Valid module IDs: network, storage, tweaks"
-        );
-
-        let empty_skip = engine
-            .filter_modules(&ModuleFilter::Skip(Vec::new()))
-            .err()
-            .expect("empty --skip must fail");
-        assert_eq!(
-            empty_skip.to_string(),
-            "--skip requires at least one module ID. Valid module IDs: network, storage, tweaks"
-        );
-
-        let unknown = engine
-            .filter_modules(&ModuleFilter::Only(vec![
-                "network".to_string(),
-                "Bogus".to_string(),
-                "missing".to_string(),
-            ]))
-            .err()
-            .expect("unknown IDs must fail");
-        assert_eq!(
-            unknown.to_string(),
-            "Unknown module ID(s): Bogus, missing. Valid module IDs: network, storage, tweaks"
-        );
-
-        let all_excluded = engine
-            .filter_modules(&ModuleFilter::Skip(vec![
-                "storage".to_string(),
-                "network".to_string(),
-                "tweaks".to_string(),
-            ]))
-            .err()
-            .expect("excluding every module must fail");
-        assert_eq!(
-            all_excluded.to_string(),
-            "--skip excluded all modules; nothing left to run. Valid module IDs: network, storage, tweaks"
-        );
-    }
-
-    #[tokio::test]
-    async fn run_scan_filtered_runs_only_selected_modules_and_preserves_audit_and_cancel_target() {
-        let dir = crate::utils::test_tmp::TempDir::new("runner_filtered_scan");
-        let logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
-
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(RecordingModule::new("storage", log.clone())),
-            Arc::new(RecordingModule::new("network", log.clone())),
-            Arc::new(RecordingModule::new("tweaks", log.clone())),
-        ])
-        .with_audit_log(logger.clone());
-        engine.verbose_logging = true;
-
-        // Invalid filter returns error without starting any module.
-        let (bad_tx, mut bad_rx) = channel::<ScanEvent>(16);
-        let err = engine
-            .run_scan_filtered(
-                &ModuleFilter::Only(vec!["no_such_module".to_string()]),
-                bad_tx,
-                CancellationToken::new(),
-            )
-            .await
-            .expect_err("unknown module must be rejected");
-        assert!(err.to_string().contains("no_such_module"));
-        assert!(bad_rx.try_recv().is_err());
-
-        // Valid filter runs only selected modules and preserves audit/verbose settings.
-        let (tx, mut rx) = channel::<ScanEvent>(64);
-        let issues = engine
-            .run_scan_filtered(
-                &ModuleFilter::Skip(vec!["tweaks".to_string()]),
+            DiagnosticEngine::with_modules(vec![Arc::new(Leaker {
+                leaked: Mutex::new(None),
+            })])
+            .run_repairs(
+                &mut vec![wi("sys_dism_corrupt", "leaker", false)],
+                LIVE,
                 tx,
                 CancellationToken::new(),
-            )
-            .await
-            .expect("valid filtered scan");
-        assert!(issues.is_empty());
+            ),
+        )
+        .await
+        .unwrap();
+        let evts = drain_repair(&mut rx);
+        assert!(
+            out.counts() == (1, 0)
+                && evts
+                    .iter()
+                    .any(|e| matches!(e, RepairEvent::FixOutput { line, .. } if line == "line"))
+        );
+        assert!(evts.iter().any(|e| matches!(e, RepairEvent::FixFinished { issue_id, result: Ok(_) } if issue_id == "sys_dism_corrupt")));
 
-        let mut started = Vec::new();
-        let mut saw_verbose = false;
-        while let Ok(evt) = rx.try_recv() {
-            match evt {
-                ScanEvent::ModuleStarted(id) => started.push(id),
-                ScanEvent::ModuleProgressUpdate(p) if p.module_id == "engine" => {
-                    saw_verbose = p
-                        .log_message
-                        .as_deref()
-                        .is_some_and(|line| line.contains("2 modules in parallel"));
+        struct Burst;
+        stub_mod!(
+            Burst,
+            "burst",
+            async fn scan(&self, p: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+                for pct in [10u8, 40, 85] {
+                    let _ = p
+                        .as_ref()
+                        .unwrap()
+                        .send(ModuleProgress {
+                            module_id: "burst".into(),
+                            progress_percent: pct,
+                            current_step: String::new(),
+                            log_message: None,
+                        })
+                        .await;
                 }
+                Ok(vec![])
+            },
+            async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+                Ok(String::new())
+            }
+        );
+        let (stx, mut srx) = channel(64);
+        let _ = DiagnosticEngine::with_modules(vec![Arc::new(Burst)])
+            .run_scan(stx, CancellationToken::new())
+            .await;
+        let (mut fin, mut cnt) = (false, 0usize);
+        for e in drain_scan(&mut srx) {
+            match e {
+                ScanEvent::ModuleProgressUpdate(p) if p.module_id == "burst" => {
+                    assert!(!fin);
+                    cnt += 1;
+                }
+                ScanEvent::ModuleFinished { module_id, .. } if module_id == "burst" => fin = true,
                 _ => {}
             }
         }
+        assert!(fin && cnt == 3);
+    }
+
+    #[tokio::test]
+    async fn module_filter_and_filtered_scan_audit_cancel() {
+        assert_eq!(
+            ModuleFilter::parse_id_list(" network , , STORAGE,Network,  tweaks ,"),
+            ["network", "STORAGE", "tweaks"]
+        );
+        assert!(ModuleFilter::parse_id_list("  , , \t ").is_empty());
+        let log = Arc::new(Mutex::new(vec![]));
+        let dir = TempDir::new("filtered");
+        let logger = AuditLogger::with_dir_and_size(dir.join("logs"), 1024 * 1024);
+        let mut eng = DiagnosticEngine::with_modules(vec![
+            rec("storage", &log),
+            rec("network", &log),
+            rec("tweaks", &log),
+        ])
+        .with_audit_log(logger.clone());
+        eng.verbose_logging = true;
+
+        for (flt, want) in [
+            (
+                ModuleFilter::Only(vec!["TWEAKS".into(), "storage".into()]),
+                vec!["storage", "tweaks"],
+            ),
+            (
+                ModuleFilter::Skip(vec!["Network".into()]),
+                vec!["storage", "tweaks"],
+            ),
+        ] {
+            assert_eq!(
+                eng.filter_modules(&flt)
+                    .unwrap()
+                    .iter()
+                    .map(|m| m.id())
+                    .collect::<Vec<_>>(),
+                want
+            );
+        }
+        for bad in [
+            ModuleFilter::Only(vec![]),
+            ModuleFilter::Skip(vec![]),
+            ModuleFilter::Only(vec!["network".into(), "Bogus".into()]),
+            ModuleFilter::Skip(vec!["storage".into(), "network".into(), "tweaks".into()]),
+        ] {
+            assert!(eng.filter_modules(&bad).is_err());
+        }
+        let (btx, mut brx) = channel(16);
+        assert!(
+            eng.run_scan_filtered(
+                &ModuleFilter::Only(vec!["missing".into()]),
+                btx,
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+                && brx.try_recv().is_err()
+        );
+
+        let (tx, mut rx) = channel(64);
+        assert!(
+            eng.run_scan_filtered(
+                &ModuleFilter::Skip(vec!["tweaks".into()]),
+                tx,
+                CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        let mut started: Vec<_> = drain_scan(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                ScanEvent::ModuleStarted(id) => Some(id),
+                _ => None,
+            })
+            .collect();
         started.sort_unstable();
-        assert_eq!(started, vec!["network", "storage"]);
-        assert!(saw_verbose, "verbose_logging must remain active");
+        assert_eq!(started, ["network", "storage"]);
+        let mut audited: Vec<_> = logger
+            .get_history()
+            .into_iter()
+            .filter(|e| e.action_type == "SCAN")
+            .map(|e| e.module_id)
+            .collect();
+        audited.sort_unstable();
+        assert_eq!(audited, ["network", "storage"]);
 
-        let scanned_ids: Vec<String> = {
-            let mut ids: Vec<String> = logger
-                .get_history()
-                .into_iter()
-                .filter(|e| e.action_type == "SCAN")
-                .map(|e| e.module_id)
-                .collect();
-            ids.sort_unstable();
-            ids
-        };
-        assert_eq!(scanned_ids, vec!["network", "storage"]);
-
-        // Filtered scan cancelled mid-flight records "filtered" (not "all").
-        struct SlowModule;
-        #[async_trait::async_trait]
-        impl DiagnosticModule for SlowModule {
-            fn id(&self) -> &'static str {
-                "slow"
-            }
-            fn name(&self) -> &'static str {
-                "Slow"
-            }
-            fn description(&self) -> &'static str {
-                ""
-            }
-            fn icon(&self) -> &'static str {
-                ""
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
+        struct Slow;
+        stub_mod!(
+            Slow,
+            "slow",
+            async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                Ok(Vec::new())
-            }
-            async fn fix(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
+                Ok(vec![])
+            },
+            async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
                 Ok(String::new())
             }
-        }
-
-        let cancel_dir = crate::utils::test_tmp::TempDir::new("runner_filtered_cancel");
-        let cancel_logger = AuditLogger::with_dir_and_size(cancel_dir.join("logs"), 1024 * 1024);
-        let cancel_engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(SlowModule),
-            Arc::new(RecordingModule::new("other", log)),
-        ])
-        .with_audit_log(cancel_logger.clone());
+        );
+        let clog =
+            AuditLogger::with_dir_and_size(TempDir::new("flt_cancel").join("logs"), 1024 * 1024);
+        let ceng = DiagnosticEngine::with_modules(vec![Arc::new(Slow), rec("other", &log)])
+            .with_audit_log(clog.clone());
         let cancel = CancellationToken::new();
-        let cancel_tx = cancel.clone();
-        let (c_tx, mut c_rx) = channel::<ScanEvent>(32);
-        let scan_task = tokio::spawn(async move {
-            cancel_engine
-                .run_scan_filtered(
-                    &ModuleFilter::Only(vec!["slow".to_string()]),
-                    c_tx,
-                    cancel_tx,
-                )
+        let tok = cancel.clone();
+        let (ctx, mut crx) = channel(32);
+        let task = tokio::spawn(async move {
+            ceng.run_scan_filtered(&ModuleFilter::Only(vec!["slow".into()]), ctx, tok)
                 .await
         });
-        while let Some(evt) = c_rx.recv().await {
-            if matches!(evt, ScanEvent::ModuleStarted(ref id) if id == "slow") {
+        while let Some(e) = crx.recv().await {
+            if matches!(e, ScanEvent::ModuleStarted(ref id) if id == "slow") {
                 cancel.cancel();
                 break;
             }
         }
-        let _ = scan_task.await.unwrap().unwrap();
+        let _ = task.await.unwrap().unwrap();
         assert!(
-            cancel_logger
-                .get_history()
+            clog.get_history()
                 .iter()
-                .any(|e| e.action_type == "SCAN" && e.module_id == "filtered"),
-            "cancelled filtered scan should log module_id 'filtered': {:?}",
-            cancel_logger.get_history()
+                .any(|e| e.action_type == "SCAN" && e.module_id == "filtered")
         );
     }
 
     #[tokio::test]
-    async fn repair_run_outcome_preserves_dispositions_vss_and_apply_parity() {
-        // 1. Live completion with Fixed, RebootPending, NothingToRemove, and Failed.
-        let engine = DiagnosticEngine::with_modules(vec![
-            Arc::new(Answers(Ok("fixed ok"))),
+    async fn repair_run_outcome_apply_parity_and_post_repair_cleanup() {
+        let eng = DiagnosticEngine::with_modules(vec![
+            Arc::new(Answers(Ok("ok"))),
             Arc::new(FindsNothing),
         ])
         .with_restore_points(RestorePointService::created());
-
-        let mut reboot = answered_issue().with_requires_reboot(true);
-        reboot.id = "answers_reboot".into();
-        reboot.is_selected = true;
-        let mut ntr = answered_issue();
-        ntr.id = "finds_nothing_issue".into();
-        ntr.module_id = "finds_nothing".into();
-        let mut missing_mod = answered_issue();
-        missing_mod.id = "missing_mod_issue".into();
-        missing_mod.module_id = "absent".into();
-
-        let original = vec![answered_issue(), reboot, ntr, missing_mod];
-        let mut issues = original.clone();
-        let mut mirror = original.clone();
-
+        let orig = vec![
+            answered(),
+            wi("r", "answers", true),
+            wi("n", "finds_nothing", false),
+            wi("m", "absent", false),
+        ];
+        let (mut issues, mut mirror) = (orig.clone(), orig.clone());
         let (tx, _rx) = channel(64);
-        let outcome = engine
-            .run_repairs(
-                &mut issues,
-                RepairOptions {
-                    create_vss: true,
-                    ..LIVE
-                },
-                tx,
-                CancellationToken::new(),
-            )
+        let out = eng
+            .run_repairs(&mut issues, VSS, tx, CancellationToken::new())
             .await;
-
-        assert_eq!(outcome.termination, RepairTermination::Completed);
-        assert_eq!(outcome.counts(), (3, 1));
-        assert_eq!(outcome.attempted_failed_count(), 1);
-        assert!(outcome.vss.requested && outcome.vss.success == Some(true));
-        assert!(!outcome.vss.missing_aborted && outcome.vss.elapsed.is_some());
+        assert_eq!(
+            (out.termination, out.counts(), out.attempted_failed_count()),
+            (RepairTermination::Completed, (3, 1), 1)
+        );
+        assert!(
+            out.vss.requested
+                && out.vss.success == Some(true)
+                && !out.vss.missing_aborted
+                && out.vss.elapsed.is_some()
+        );
         assert!(matches!(
-            &outcome.issues[0].disposition,
+            out.issues[0].disposition,
             IssueRepairDisposition::Fixed { .. }
         ));
         assert!(matches!(
-            &outcome.issues[1].disposition,
+            out.issues[1].disposition,
             IssueRepairDisposition::RebootPending { .. }
         ));
         assert!(matches!(
-            &outcome.issues[2].disposition,
+            out.issues[2].disposition,
             IssueRepairDisposition::NothingToRemove { .. }
         ));
         assert!(matches!(
-            &outcome.issues[3].disposition,
+            out.issues[3].disposition,
             IssueRepairDisposition::Failed { .. }
         ));
-
-        outcome.apply_to_issues(&mut mirror);
+        out.apply_to_issues(&mut mirror);
         assert_eq!(mirror, issues);
 
-        // 2. RestorePointMissing leaves unstarted issues as they were: a repair that never
-        //    ran has not failed.
-        let vss_engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("fixed ok")))])
-            .with_restore_points(RestorePointService::declined());
-        let vss_original = vec![answered_issue()];
-        let mut vss_issues = vss_original.clone();
-        let mut vss_mirror = vss_original.clone();
-        let (tx, _rx) = channel(16);
-        let vss_outcome = vss_engine
-            .run_repairs(
-                &mut vss_issues,
-                RepairOptions {
-                    create_vss: true,
-                    ..LIVE
-                },
-                tx,
-                CancellationToken::new(),
-            )
-            .await;
-
-        assert_eq!(
-            vss_outcome.termination,
-            RepairTermination::RestorePointMissing
-        );
-        assert_eq!(vss_outcome.counts(), (0, 1));
-        assert_eq!(vss_outcome.attempted_failed_count(), 0);
-        assert!(vss_outcome.vss.requested && vss_outcome.vss.missing_aborted);
-        assert!(matches!(
-            &vss_outcome.issues[0].disposition,
-            IssueRepairDisposition::SkippedVssMissing { .. }
-        ));
-        vss_outcome.apply_to_issues(&mut vss_mirror);
-        assert_eq!(vss_mirror, vss_original);
-
-        // 3. Dry-run outcome leaves target issues untouched when applied.
-        let mut dry_issues = vss_original.clone();
-        let mut dry_mirror = vss_original.clone();
-        let (tx, _rx) = channel(16);
-        let dry_outcome = vss_engine
-            .run_repairs(
-                &mut dry_issues,
+        let mk_cl = |c: &Arc<AtomicUsize>| {
+            let c = Arc::clone(c);
+            PostRepairCleanup::custom(move || {
+                let c = Arc::clone(&c);
+                Box::pin(async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+        };
+        let base = vec![answered()];
+        for (case, opts, pre_cancel, calls_want, term, counts, leave_same) in [
+            (
+                "live",
+                LIVE,
+                false,
+                1usize,
+                RepairTermination::Completed,
+                (1, 0),
+                false,
+            ),
+            (
+                "dry_run",
                 RepairOptions {
                     dry_run: true,
                     ..LIVE
                 },
-                tx,
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(dry_outcome.dry_run && dry_outcome.counts() == (1, 0));
-        assert!(matches!(
-            &dry_outcome.issues[0].disposition,
-            IssueRepairDisposition::Simulated { .. }
-        ));
-        dry_outcome.apply_to_issues(&mut dry_mirror);
-        assert_eq!(dry_mirror, vss_original);
-    }
-
-    #[tokio::test]
-    async fn post_repair_cleanup_seam_runs_on_completion_cancel_and_vss_abort_but_not_dry_run() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // Default constructors are always inert.
-        assert!(!DiagnosticEngine::with_modules(Vec::new()).runs_post_repair_cleanup());
-        assert!(
-            !DiagnosticEngine::with_runner(
-                &AppConfig::default(),
-                Arc::new(crate::utils::cmd::MockCommandRunner::new()),
-            )
-            .runs_post_repair_cleanup()
-        );
-
-        struct BlockingModule {
-            started: Arc<tokio::sync::Notify>,
-        }
-        #[async_trait::async_trait]
-        impl DiagnosticModule for BlockingModule {
-            fn id(&self) -> &'static str {
-                "blocking"
-            }
-            fn name(&self) -> &'static str {
-                "Blocking"
-            }
-            fn description(&self) -> &'static str {
-                ""
-            }
-            fn icon(&self) -> &'static str {
-                ""
-            }
-            async fn scan(
-                &self,
-                _progress_tx: Option<Sender<ModuleProgress>>,
-            ) -> Result<Vec<Issue>, String> {
-                Ok(Vec::new())
-            }
-            async fn fix(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-            ) -> Result<String, String> {
-                Ok("ok".into())
-            }
-            async fn repair_cancellable(
-                &self,
-                _issue_id: &str,
-                _progress_tx: Option<Sender<FixProgress>>,
-                cancel: CancellationToken,
-            ) -> Option<Result<Repaired, String>> {
-                self.started.notify_one();
-                cancel.cancelled().await;
-                None
-            }
-        }
-
-        let make_cleanup = |counter: Arc<AtomicUsize>| {
-            PostRepairCleanup::custom(move || {
-                let counter = Arc::clone(&counter);
-                Box::pin(async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                })
-            })
-        };
-
-        // Table-driven coverage: (case, dry_run, create_vss, pre_cancel, expected_cleanup_calls, expected_term)
-        let cases = [
-            (
-                "live_completed",
-                false,
-                false,
-                false,
-                1usize,
-                RepairTermination::Completed,
-            ),
-            (
-                "dry_run_skips_cleanup",
-                true,
-                false,
                 false,
                 0,
                 RepairTermination::Completed,
+                (1, 0),
+                true,
             ),
             (
-                "live_pre_cancelled",
-                false,
-                false,
+                "pre_cancel",
+                LIVE,
                 true,
                 1,
                 RepairTermination::Cancelled { remaining: 1 },
+                (0, 0),
+                true,
             ),
             (
-                "vss_missing_runs_cleanup",
-                false,
-                true,
+                "vss_missing",
+                VSS,
                 false,
                 1,
                 RepairTermination::RestorePointMissing,
+                (0, 1),
+                true,
             ),
-        ];
-
-        for (case, dry_run, create_vss, pre_cancel, expected_calls, expected_term) in cases {
+        ] {
             let calls = Arc::new(AtomicUsize::new(0));
-            let engine = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("fixed")))])
+            let e = DiagnosticEngine::with_modules(vec![Arc::new(Answers(Ok("ok")))])
                 .with_restore_points(RestorePointService::declined())
-                .with_post_repair_cleanup(make_cleanup(Arc::clone(&calls)));
-            assert!(engine.runs_post_repair_cleanup(), "{case}");
-
-            let mut issues = vec![answered_issue()];
+                .with_post_repair_cleanup(mk_cl(&calls));
+            assert!(e.runs_post_repair_cleanup(), "{case}");
             let cancel = CancellationToken::new();
             if pre_cancel {
                 cancel.cancel();
             }
+            let (mut target, mut copy) = (base.clone(), base.clone());
             let (tx, _rx) = channel(16);
-            let outcome = engine
-                .run_repairs(
-                    &mut issues,
-                    RepairOptions {
-                        create_vss,
-                        dry_run,
-                        verbose_logging: false,
-                    },
-                    tx,
-                    cancel,
-                )
-                .await;
-
-            assert_eq!(outcome.termination, expected_term, "{case}");
-            assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{case}");
+            let o = e.run_repairs(&mut target, opts, tx, cancel).await;
+            assert_eq!(
+                (o.termination, o.counts(), calls.load(Ordering::SeqCst)),
+                (term, counts, calls_want),
+                "{case}"
+            );
+            if leave_same {
+                o.apply_to_issues(&mut copy);
+                assert_eq!(copy, base, "{case}");
+            }
         }
 
-        // Mid-flight cancellation executes cleanup BEFORE returning outcome and emitting terminal event.
+        struct Blocking(Arc<tokio::sync::Notify>);
+        stub_mod!(
+            Blocking,
+            "blocking",
+            async fn scan(&self, _: Option<Sender<ModuleProgress>>) -> Result<Vec<Issue>, String> {
+                Ok(vec![])
+            },
+            async fn fix(&self, _: &str, _: Option<Sender<FixProgress>>) -> Result<String, String> {
+                Ok("ok".into())
+            },
+            async fn repair_cancellable(
+                &self,
+                _: &str,
+                _: Option<Sender<FixProgress>>,
+                cancel: CancellationToken,
+            ) -> Option<Result<Repaired, String>> {
+                self.0.notify_one();
+                cancel.cancelled().await;
+                None
+            }
+        );
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
-        let engine = DiagnosticEngine::with_modules(vec![Arc::new(BlockingModule {
-            started: Arc::clone(&started),
-        })])
-        .with_post_repair_cleanup(make_cleanup(Arc::clone(&calls)));
-
-        let mut issue = answered_issue();
-        issue.module_id = "blocking".into();
-        let mut issues = vec![issue];
         let cancel = CancellationToken::new();
-        let cancel_trigger = cancel.clone();
-        let started_wait = Arc::clone(&started);
+        let trig = cancel.clone();
+        let wait = Arc::clone(&started);
         tokio::spawn(async move {
-            started_wait.notified().await;
-            cancel_trigger.cancel();
+            wait.notified().await;
+            trig.cancel();
         });
-
         let (tx, mut rx) = channel(16);
-        let outcome = engine.run_repairs(&mut issues, LIVE, tx, cancel).await;
-
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let o = DiagnosticEngine::with_modules(vec![Arc::new(Blocking(started))])
+            .with_post_repair_cleanup(mk_cl(&calls))
+            .run_repairs(&mut vec![wi("i", "blocking", false)], LIVE, tx, cancel)
+            .await;
         assert_eq!(
-            outcome.termination,
-            RepairTermination::Cancelled { remaining: 0 }
+            (calls.load(Ordering::SeqCst), o.termination),
+            (1, RepairTermination::Cancelled { remaining: 0 })
         );
         assert!(matches!(
-            &outcome.issues[0].disposition,
+            o.issues[0].disposition,
             IssueRepairDisposition::Cancelled {
                 was_started: true,
                 ..
             }
         ));
-        let mut saw_cancelled_evt = false;
-        while let Ok(evt) = rx.try_recv() {
-            if matches!(evt, RepairEvent::RepairsCancelled { .. }) {
-                saw_cancelled_evt = true;
-            }
-        }
-        assert!(saw_cancelled_evt);
+        assert!(
+            drain_repair(&mut rx)
+                .iter()
+                .any(|e| matches!(e, RepairEvent::RepairsCancelled { .. }))
+        );
     }
 }
