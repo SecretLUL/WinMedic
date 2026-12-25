@@ -1,21 +1,4 @@
-//! Application state and behaviour for the interactive front end.
-//!
-//! | Module | Responsibility |
-//! | --- | --- |
-//! | [`state`] | The [`App`] struct, sub-state containers, construction, log buffers, report export |
-//! | [`host`] | Stateful, inert-by-default [`DesktopHost`] OS port |
-//! | [`scan_state`] | Persistence and reload migration of `last_scan.json` |
-//! | [`archive`] | Archived findings: filtered out on ingest and restored from Settings |
-//! | [`input`] | Toolkit-neutral key dispatch |
-//! | [`run_control`] | Starting, cancelling, and simulating scans and repairs |
-//! | [`events`] | Non-blocking draining of scan, repair, and background channels into state |
-//! | [`filters`] | Severity/module filtering, live search, and triage selection |
-//! | [`preview`] | Repair impact forecast (space, benefits, pace) for Easy mode |
-//! | [`safety`] | Registry backups, restore points, and rollback requests |
-//! | [`confirm`] | Confirmation modal, self-update install/restart, and self-removal |
-//! | [`crash_offer`] | Post-crash banner offer and crash report preview/export |
-//! | [`usage`] | First-start/usage consent modal and anonymous usage report assembly |
-//! | [`settings`] | Settings pages, keyboard navigation, and config persistence |
+//! Application state, background events, and toolkit-neutral interactions.
 
 use crate::utils::updater::UpdateCheckOutcome;
 use std::collections::VecDeque;
@@ -49,21 +32,11 @@ pub use state::{
     UsageConsentState, UsageState,
 };
 
-/// Maximum number of log lines kept in memory for scan and repair terminal buffers.
 pub const MAX_LOG_LINES: usize = 2000;
-
-/// Number of views in the main navigation.
 pub const TAB_COUNT: usize = 2;
-
-/// Scan, review, and repair — unified on one page so the header always shows
-/// current machine state and the single next action that makes sense.
 pub const TAB_HOME: usize = 0;
-/// Settings and safety surface — configuration, audit log, registry backups,
-/// VSS restore points, and `[U]` rollback.
 pub const TAB_SETTINGS: usize = 1;
 
-/// Results of short-lived background tasks that are not part of a scan or a
-/// repair run (restore point lookups, registry rollbacks, update checks).
 #[derive(Debug, Clone)]
 pub enum BackgroundEvent {
     RestorePointsLoaded(Vec<String>),
@@ -75,21 +48,14 @@ pub enum BackgroundEvent {
         manual: bool,
         outcome: UpdateCheckOutcome,
     },
-    /// The crash logs, and what Windows logged of WinMedic's crashes, read
-    /// as the window starts (#236).
     CrashesFound {
         logs: Vec<String>,
         events: Vec<crate::utils::event_xml::EventRecord>,
     },
-    /// What an earlier version registered with Windows was looked for as the
-    /// window started: whether a background scan task was removed.
     LegacyRegistrationsRemoved(Result<bool, String>),
 }
 
-/// Runs a fallback closure on drop unless disarmed.
-///
-/// Used around spawned background tasks so a panic or task abort still emits
-/// a terminal [`BackgroundEvent`] and never leaves UI busy flags wedged.
+/// Runs a fallback closure on drop unless disarmed so panics never wedge busy flags.
 pub(super) struct DropGuard<F: FnOnce()> {
     on_drop: Option<F>,
 }
@@ -114,10 +80,54 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
     }
 }
 
-/// Append to a log buffer, evicting the oldest line once it is full.
 fn push_bounded_log(buffer: &mut VecDeque<String>, line: impl Into<String>) {
     if buffer.len() >= MAX_LOG_LINES {
         buffer.pop_front();
     }
     buffer.push_back(line.into());
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use crate::engine::issue::{Issue, RiskScore, Severity};
+    use crate::safety::reg_backup::{BackupKind, BackupRecord};
+
+    pub(crate) fn test_issue(id: &str, module: &str, severity: Severity) -> Issue {
+        Issue::new(
+            id,
+            module,
+            format!("Title {id}"),
+            "Category",
+            severity,
+            RiskScore::Low,
+            "description",
+            "details",
+            "fix",
+            vec![],
+        )
+    }
+
+    pub(crate) fn test_backup(id: &str, kind: BackupKind) -> BackupRecord {
+        BackupRecord {
+            id: id.into(),
+            timestamp: "2026-01-01 12:00:00".into(),
+            description: format!("backup {id}"),
+            key_path: format!(r"HKCU\Test\{id}"),
+            file_path: format!(r"C:\backups\{id}.reg"),
+            kind,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn make_junction(link: &std::path::Path, target: &std::path::Path) {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new(crate::utils::cmd::system_program("cmd.exe").unwrap())
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
 }

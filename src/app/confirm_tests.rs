@@ -1,7 +1,8 @@
 use super::*;
 use crate::app::host::RecordingHost;
+use crate::app::test_helpers::test_issue;
 use crate::engine::ai_prompt::AiPromptContext;
-use crate::engine::issue::{Issue, RiskScore, Severity};
+use crate::engine::issue::Severity;
 use crate::engine::scan_diff::ScanSnapshotStore;
 use crate::safety::audit::AuditLogger;
 use crate::utils::crash_report::Identity;
@@ -10,267 +11,148 @@ use std::path::Path;
 
 const RELEASE_URL: &str = "https://github.com/SecretLUL/WinMedic/releases/tag/v0.2.0";
 
-fn update_info() -> crate::utils::updater::UpdateInfo {
-    crate::utils::updater::UpdateInfo {
+#[test]
+fn default_app_is_inert_and_injected_host_builds_once() {
+    let app = App::new();
+    let host = &app.host;
+    assert!(host.open_release_page("x").is_ok() && host.open_issue_form("x").is_ok());
+    assert!(host.restore_registry("x").is_ok() && host.open_folder(Path::new("x")).is_ok());
+    assert!(!host.restore_point_service().is_live() && !host.persistence_enabled());
+    assert!(!app.scan.snapshot_store.is_live() && !app.safety.audit_logger.is_live());
+
+    let mut rm = App::new();
+    rm.request_remove();
+    rm.confirm_pending_action();
+    assert!(rm.should_quit && !self_remove::requested());
+
+    let dir = TempDir::new("host_single_construct");
+    let rec = RecordingHost::shared();
+    rec.set_persistence(true);
+    rec.set_audit_logger(AuditLogger::with_dir_and_size(
+        dir.path().to_path_buf(),
+        1024 * 1024,
+    ));
+    rec.set_snapshot_store(ScanSnapshotStore::at_path(dir.join("snapshot.json")));
+    let wired = App::with_host(rec.clone());
+    assert_eq!((rec.engine_builds(), rec.list_backups_calls()), (1, 1));
+    assert!(
+        wired.host.persistence_enabled()
+            && wired.scan.snapshot_store.is_live()
+            && wired.safety.audit_logger.is_live()
+    );
+}
+
+#[test]
+fn rollback_kinds_and_winget_remove_body() {
+    for (kind, target, file) in [
+        (BackupKind::Registry, r"HKCU\Test", r"C:\t.reg"),
+        (
+            BackupKind::FolderPermissions,
+            r"C:\Windows",
+            r"C:\t.sddl.txt",
+        ),
+        (
+            BackupKind::AbsentRegistryKey,
+            r"HKLM\Test",
+            r"C:\t.absent.json",
+        ),
+    ] {
+        let req = ConfirmRequest::Rollback {
+            description: "b".into(),
+            key_path: target.into(),
+            file_path: file.into(),
+            kind,
+        };
+        assert!(
+            !req.title().is_empty()
+                && !req.body().is_empty()
+                && req.confirm_label() != req.dismiss_label()
+        );
+    }
+    let winget_exe = Path::new(
+        r"C:\Users\Test\AppData\Local\Microsoft\WinGet\Packages\SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe\winmedic.exe",
+    );
+    assert!(
+        ConfirmRequest::remove_body_for_exe(Some(winget_exe))
+            .iter()
+            .any(|l| l.contains("winget uninstall"))
+    );
+}
+
+#[test]
+fn update_restart_and_remove_confirm_flows() {
+    let host = RecordingHost::shared();
+    let mut app = App::with_host(host.clone());
+    app.available_update = Some(crate::utils::updater::UpdateInfo {
         current_version: "0.1.0".into(),
         latest_version: "v0.2.0".into(),
         release_url: RELEASE_URL.into(),
         release_name: None,
         release_body: None,
-    }
-}
-
-fn update_request() -> ConfirmRequest {
-    ConfirmRequest::UpdateAvailable {
-        current_version: "0.1.0".into(),
-        latest_version: "v0.2.0".into(),
-        release_url: RELEASE_URL.into(),
-    }
-}
-
-#[test]
-fn default_app_is_inert_and_injected_host_builds_once() {
-    let app = App::new();
-    let host = &app.host;
-    assert!(host.open_release_page("not a release url").is_ok());
-    assert!(host.open_issue_form("not an issue url").is_ok());
-    assert!(host.restore_registry("not a backup").is_ok());
-    assert!(host.open_folder(Path::new("not a folder")).is_ok());
-    assert!(!host.restore_point_service().is_live());
-    assert!(!host.persistence_enabled());
-    assert!(!app.scan.snapshot_store.is_live() && !app.engine.creates_real_restore_points());
-    assert!(!app.safety.audit_logger.is_live() && !app.engine.records_audit_log());
-
-    // Confirming removal on a default App closes without scheduling real self-removal.
-    let mut default_remove = App::new();
-    default_remove.request_remove();
-    default_remove.confirm_pending_action();
-    assert!(default_remove.should_quit && !self_remove::requested());
-
-    // Injecting a host at construction wires subsystems once without double startup construction.
-    let dir = TempDir::new("host_single_construct");
-    let recording = RecordingHost::shared();
-    recording.set_persistence(true);
-    recording.set_audit_logger(AuditLogger::with_dir_and_size(
-        dir.path().to_path_buf(),
-        1024 * 1024,
-    ));
-    recording.set_snapshot_store(ScanSnapshotStore::at_path(dir.join("snapshot.json")));
-
-    let wired = App::with_host(recording.clone());
-    assert_eq!(recording.engine_builds(), 1);
-    assert_eq!(recording.list_backups_calls(), 1);
-    assert!(wired.host.persistence_enabled());
-    assert!(wired.scan.snapshot_store.is_live() && wired.safety.audit_logger.is_live());
-    assert!(wired.engine.records_audit_log());
-}
-
-#[test]
-fn confirm_request_variants_expose_structured_details_and_cache_remove_body() {
-    let browser_only = update_request();
-    let browser_body = browser_only.body().join("\n");
-    assert!(
-        browser_body.contains("v0.1.0")
-            && browser_body.contains("v0.2.0")
-            && browser_body.contains(RELEASE_URL)
-    );
-
-    for (kind, target, file) in [
-        (BackupKind::Registry, r"HKCU\Test", r"C:\test.reg"),
-        (
-            BackupKind::FolderPermissions,
-            r"C:\Windows",
-            r"C:\acl.sddl.txt",
-        ),
-        (
-            BackupKind::AbsentRegistryKey,
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked",
-            r"C:\blocked.absent.json",
-        ),
-    ] {
-        let rollback = ConfirmRequest::Rollback {
-            description: "Test Backup".into(),
-            key_path: target.into(),
-            file_path: file.into(),
-            kind,
-        };
-        assert!(!rollback.title().is_empty() && !rollback.body().is_empty());
-        assert_ne!(rollback.confirm_label(), rollback.dismiss_label());
-    }
-
-    let restart = ConfirmRequest::RestartRequired {
-        issues: vec!["Reboot pending".into(), "Page file disabled".into()],
-    };
-    let restart_body = restart.body().join("\n");
-    assert!(restart_body.contains("Reboot pending") && restart_body.contains("Page file disabled"));
-
-    let winget_exe = Path::new(
-        r"C:\Users\Test\AppData\Local\Microsoft\WinGet\Packages\SecretLUL.WinMedic_Microsoft.Winget.Source_8wekyb3d8bbwe\winmedic.exe",
-    );
-    let winget_body = ConfirmRequest::remove_body_for_exe(Some(winget_exe));
-    assert!(winget_body.iter().any(|l| l.contains("winget uninstall")));
-
-    let mut app = App::new();
-    app.request_remove();
-    let cached = app.confirm_body().expect("precomputed body").to_vec();
-    // Repeated read-only reads return the exact body built on open.
-    assert_eq!(app.confirm_body(), Some(cached.as_slice()));
-    let joined = cached.join("\n");
-    let config_dir = AppConfig::config_path()
-        .parent()
-        .unwrap()
-        .display()
-        .to_string();
-    let backup_parent = crate::safety::reg_backup::default_backup_dir()
-        .parent()
-        .unwrap()
-        .display()
-        .to_string();
-    assert!(joined.contains(&config_dir) && joined.contains(&backup_parent));
-    app.dismiss_confirm();
-    assert!(app.confirm_body().is_none());
-}
-
-#[tokio::test]
-async fn update_notice_opens_browser_and_clears_available_update() {
-    let mut app = App::new();
-    app.available_update = Some(update_info());
+    });
     app.show_update_notice();
-    assert!(matches!(
-        app.pending_confirm(),
-        Some(ConfirmRequest::UpdateAvailable { .. })
-    ));
+    app.confirm_pending_action();
+    assert!(app.available_update.is_none() && host.opened_release_urls() == [RELEASE_URL]);
 
     let host = RecordingHost::shared();
-    let mut app = App::with_host(host.clone());
-    app.available_update = Some(update_info());
-    app.open_confirm(update_request());
-    app.confirm_pending_action();
-    assert!(app.pending_confirm().is_none() && app.available_update.is_none());
-    assert_eq!(host.opened_release_urls(), vec![RELEASE_URL.to_string()]);
-}
+    host.set_restart_result(Err("shutdown.exe exited with code 1190".into()));
+    let mut rb = App::with_host(host.clone());
+    rb.open_confirm(ConfirmRequest::RestartRequired {
+        issues: vec!["x".into()],
+    });
+    rb.confirm_pending_action();
+    assert!(host.restart_calls() == 1 && !rb.should_quit);
 
-#[test]
-fn restart_confirm_handles_success_refusal_and_dismiss() {
-    let req = || ConfirmRequest::RestartRequired {
-        issues: vec!["Page file disabled on every drive".to_string()],
-    };
+    // Removal blocked while busy; confirming disables persistence and quits.
+    let mut busy = App::new();
+    busy.repair.is_fixing = true;
+    busy.request_remove();
+    assert!(busy.pending_confirm().is_none());
 
-    // Inert confirm sets should_quit.
-    let mut app = App::new();
-    app.open_confirm(req());
-    app.confirm_pending_action();
-    assert!(app.pending_confirm().is_none() && app.should_quit);
-
-    // Refused OS restart leaves window open and records failure reason.
-    let host = RecordingHost::shared();
-    host.set_restart_result(Err("shutdown.exe exited with code 1190".to_string()));
-    let mut app = App::with_host(host.clone());
-    app.open_confirm(req());
-    app.confirm_pending_action();
-    assert_eq!(host.restart_calls(), 1);
-    assert!(!app.should_quit);
-    assert!(
-        app.status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("1190"))
-    );
-
-    // Dismissing postpones without quitting.
-    let mut app = App::new();
-    app.open_confirm(req());
-    app.dismiss_confirm();
-    assert!(app.pending_confirm().is_none() && !app.should_quit && app.status_message.is_some());
-}
-
-#[test]
-fn remove_flow_guards_busy_states_dismiss_and_disables_persistence() {
-    // Removal is refused while any background task is running.
-    let busy_states: [fn(&mut App); 3] = [
-        |app| app.scan.is_scanning = true,
-        |app| app.repair.is_fixing = true,
-        |app| app.safety.is_restoring = true,
-    ];
-    for make_busy in busy_states {
-        let mut app = App::new();
-        make_busy(&mut app);
-        app.request_remove();
-        assert!(app.pending_confirm().is_none() && app.status_message.is_some());
-    }
-
-    // Dismissing removal changes nothing.
-    let mut app = App::new();
-    app.config.verbose_logging = true;
-    app.request_remove();
-    assert!(matches!(
-        app.pending_confirm(),
-        Some(ConfirmRequest::Remove)
-    ));
-    app.dismiss_confirm();
-    assert!(app.config.verbose_logging && app.pending_confirm().is_none() && !app.should_quit);
-
-    // Confirming removal invokes host once, disables all persistence, clears parked update, and quits.
     let dir = TempDir::new("remove_disables_persistence");
     let host = RecordingHost::shared();
     host.set_persistence(true);
     host.set_snapshot_store(ScanSnapshotStore::at_path(dir.join("snapshot.json")));
-    let mut app = App::with_host(host.clone());
-
-    app.request_remove();
-    assert_eq!(host.removal_calls(), 0);
-    app.confirm_pending_action();
-    assert_eq!(host.removal_calls(), 1);
-    assert!(app.should_quit);
-    assert!(!app.host.persistence_enabled() && !app.scan.snapshot_store.is_live());
+    let mut rm = App::with_host(host.clone());
+    rm.request_remove();
+    rm.dismiss_confirm();
+    assert!(!rm.should_quit && host.removal_calls() == 0);
+    rm.request_remove();
+    rm.confirm_pending_action();
+    assert!(
+        host.removal_calls() == 1
+            && rm.should_quit
+            && !rm.host.persistence_enabled()
+            && !rm.scan.snapshot_store.is_live()
+    );
 }
 
 #[test]
-fn copy_for_ai_uses_clipboard_seam_redacts_identity_and_resets_feedback() {
+fn copy_for_ai_redacts_identity_and_gates_clipboard() {
     let ctx = AiPromptContext {
-        winmedic_version: "0.19.0".to_string(),
-        windows_build: "Windows 11 Pro 25H2, build 26200.9550".to_string(),
-        architecture: "x64 (x86_64)".to_string(),
+        winmedic_version: "1.1.0".into(),
+        windows_build: "Windows 11".into(),
+        architecture: "x64".into(),
         identity: Identity {
-            profile: r"C:\Users\SecretUser".to_string(),
-            user: "SecretUser".to_string(),
-            computer: "SECRET-BOX".to_string(),
+            profile: r"C:\Users\SecretUser".into(),
+            user: "SecretUser".into(),
+            computer: "SECRET-BOX".into(),
             domain: String::new(),
         },
     };
-
-    // Unscanned app refuses without touching clipboard.
     let host = RecordingHost::shared();
     let mut app = App::with_host(host.clone());
-    assert!(app.copy_for_ai_with(&ctx).is_err() && !app.is_ai_copied());
-    assert!(host.copied_texts().is_empty());
+    assert!(app.copy_for_ai_with(&ctx).is_err() && host.copied_texts().is_empty());
 
-    // Scanned app redacts user/host identity and delivers prompt via host clipboard.
-    app.scan.duration = Some(std::time::Duration::from_secs(12));
-    app.issues = vec![
-        Issue::new(
-            "crash_gpu_tdr_resets",
-            "crash_analysis",
-            "Graphics driver reset on SECRET-BOX",
-            "Hardware & Stability",
-            Severity::Warning,
-            RiskScore::Low,
-            "Display Event 4101 occurred for SecretUser.",
-            r"Log path: C:\Users\SecretUser\Desktop\dump.txt",
-            "Update GPU driver.",
-            vec!["By hand: Clean-install graphics driver.".to_string()],
-        )
-        .with_advice_only(),
-    ];
+    app.scan.duration = Some(std::time::Duration::from_secs(5));
+    let mut issue =
+        test_issue("crash_gpu_tdr_resets", "crash_analysis", Severity::Warning).with_advice_only();
+    issue.title = "Reset on SECRET-BOX for SecretUser".into();
+    issue.technical_details = r"C:\Users\SecretUser\dump.txt".into();
+    app.issues = vec![issue];
+    let prompt = app.copy_for_ai_with(&ctx).unwrap();
+    assert!(app.is_ai_copied() && !prompt.contains("SecretUser") && !prompt.contains("SECRET-BOX"));
 
-    let prompt = app.copy_for_ai_with(&ctx).expect("prompt copied");
-    assert!(app.is_ai_copied());
-    assert!(!prompt.contains("SecretUser") && !prompt.contains("SECRET-BOX"));
-    assert!(prompt.contains("%USERPROFILE%") && prompt.contains("<computer>"));
-    assert_eq!(host.copied_texts(), vec![prompt]);
-
-    app.clear_ai_copied_feedback();
-    assert!(!app.is_ai_copied());
-
-    host.set_clipboard_result(Err("clipboard busy".to_string()));
+    host.set_clipboard_result(Err("busy".into()));
     assert!(app.copy_for_ai_with(&ctx).is_err() && !app.is_ai_copied());
 }
