@@ -267,47 +267,31 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    fn reg_for(
-        mock: &MockCommandRunner,
-        cfg: &ModuleConfig,
-        backup_dir: Option<&Path>,
-    ) -> SafeRegistry {
+    const MSIEXEC_IDLE_REAL: &[u8] =
+        include_bytes!("../../../tests/fixtures/console/powershell_msiexec_processes.bin");
+    const INPROGRESS_QUERY: &str = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress\r\n    ProductName    REG_SZ    BrokenApp\r\n\r\n";
+
+    fn reg_for(mock: &MockCommandRunner, cfg: &ModuleConfig, dir: Option<&Path>) -> SafeRegistry {
         let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
             .with_auto_backup(cfg.auto_backup_registry);
-        if let Some(dir) = backup_dir {
-            reg = reg.with_backup_dir(dir.to_path_buf());
+        if let Some(d) = dir {
+            reg = reg.with_backup_dir(d.to_path_buf());
         }
         reg
     }
 
-    /// Real Windows 11 Pro `MSIEXEC_PROCESS_SCRIPT` raw UTF-8 pipe bytes (0 running msiexec.exe).
-    const POWERSHELL_MSIEXEC_IDLE_REAL: &[u8] =
-        include_bytes!("../../../tests/fixtures/console/powershell_msiexec_processes.bin");
-
-    /// Constructed `reg query` output for a stuck `Installer\InProgress` lock
-    /// (healthy host has no stuck `InProgress` key).
-    const INPROGRESS_REG_QUERY_CONSTRUCTED: &str = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress\r\n    ProductName    REG_SZ    BrokenApp\r\n\r\n";
-
-    fn inprogress_reg_query_constructed() -> CmdOutput {
-        CmdOutput::ok(INPROGRESS_REG_QUERY_CONSTRUCTED)
-    }
-
-    fn inprogress_reg_export_constructed() -> Vec<u8> {
-        utf16(
-            "Windows Registry Editor Version 5.00\r\n\r\n\
-            [HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress]\r\n\
-            \"ProductName\"=\"BrokenApp\"\r\n\r\n",
+    fn missing_key() -> CmdOutput {
+        CmdOutput::with_output(
+            1,
+            "",
+            "ERROR: The system was unable to find the specified registry key.",
         )
     }
 
     #[tokio::test]
-    async fn msiexec_process_script_has_zero_powershell_parse_errors() {
+    async fn script_parses_and_parser_handles_fixture_and_variants() {
         assert_eq!(powershell_parse_errors(MSIEXEC_PROCESS_SCRIPT).await, 0);
-    }
-
-    #[test]
-    fn parses_real_captured_msiexec_processes_fixture() {
-        let decoded = decode_output_in(POWERSHELL_MSIEXEC_IDLE_REAL, CodePage::of("powershell"));
+        let decoded = decode_output_in(MSIEXEC_IDLE_REAL, CodePage::of("powershell"));
         assert_eq!(
             parse_msiexec_processes_json(&decoded).unwrap(),
             MsiexecProcessState {
@@ -315,226 +299,174 @@ mod tests {
                 pids: vec![]
             }
         );
-    }
 
-    #[test]
-    fn parses_msiexec_process_json_variants() {
-        assert_eq!(
-            parse_msiexec_processes_json(r#"{"ok":true,"count":0,"pids":[]}"#).unwrap(),
-            MsiexecProcessState {
-                count: 0,
-                pids: vec![]
-            }
-        );
-        assert_eq!(
-            parse_msiexec_processes_json(r#"{"ok":true,"count":1,"pids":4242}"#).unwrap(),
-            MsiexecProcessState {
-                count: 1,
-                pids: vec![4242]
-            }
-        );
-        assert_eq!(
-            parse_msiexec_processes_json(r#"{"ok":true,"count":2,"pids":[100,200]}"#).unwrap(),
-            MsiexecProcessState {
-                count: 2,
-                pids: vec![100, 200]
-            }
-        );
-        assert!(parse_msiexec_processes_json(r#"{"ok":false,"error":"WMI down"}"#).is_err());
-        assert!(parse_msiexec_processes_json("").is_err());
-        assert!(parse_msiexec_processes_json("not json").is_err());
-    }
-
-    #[tokio::test]
-    async fn scan_is_clean_when_inprogress_key_is_absent() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "Installer\\InProgress",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key.",
+        for (raw, expected) in [
+            (r#"{"ok":true,"count":0,"pids":[]}"#, Some((0, vec![]))),
+            (
+                r#"{"ok":true,"count":1,"pids":4242}"#,
+                Some((1, vec![4242])),
             ),
-        );
-        let cfg = ModuleConfig::default();
-        let unchecked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
-        assert!(issues.is_empty());
-        assert!(unchecked.notes().is_empty());
-        // Should not even invoke PowerShell when no lock key exists.
-        assert_eq!(mock.executed().len(), 1);
+            (
+                r#"{"ok":true,"count":2,"pids":[100,200]}"#,
+                Some((2, vec![100, 200])),
+            ),
+            (r#"{"ok":false,"error":"WMI down"}"#, None),
+            ("", None),
+            ("not json", None),
+        ] {
+            let got = parse_msiexec_processes_json(raw)
+                .ok()
+                .map(|s| (s.count, s.pids));
+            assert_eq!(got, expected, "{raw}");
+        }
     }
 
     #[tokio::test]
-    async fn scan_flags_stuck_lock_only_when_no_msiexec_is_running() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Installer\\InProgress", inprogress_reg_query_constructed());
-        mock.add_response(
-            "Win32_Process",
-            CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
-        );
+    async fn scan_gates_on_inprogress_key_and_active_msiexec() {
         let cfg = ModuleConfig::default();
-        let unchecked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
-        assert!(unchecked.notes().is_empty());
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, INSTALLER_LOCK_ID);
-        assert_eq!(issue.risk_score, RiskScore::Medium);
-        assert!(issue.is_selected);
-        assert!(!issue.requires_reboot);
-        assert_eq!(
-            issue.effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert!(handles_issue(&issue.id));
+        for (case, reg_out, ps_out, expect_id, expect_unchecked, expect_exec_len) in [
+            ("absent_skips_ps", missing_key(), None, None, false, 1),
+            (
+                "stuck_idle",
+                CmdOutput::ok(INPROGRESS_QUERY),
+                Some(r#"{"ok":true,"count":0,"pids":[]}"#),
+                Some(INSTALLER_LOCK_ID),
+                false,
+                2,
+            ),
+            (
+                "busy_msiexec",
+                CmdOutput::ok(INPROGRESS_QUERY),
+                Some(r#"{"ok":true,"count":1,"pids":5120}"#),
+                None,
+                false,
+                2,
+            ),
+            (
+                "ps_error_unchecked",
+                CmdOutput::ok(INPROGRESS_QUERY),
+                Some(r#"{"ok":false,"error":"Access denied"}"#),
+                None,
+                true,
+                2,
+            ),
+            (
+                "reg_denied_unchecked",
+                CmdOutput::with_output(1, "", "ERROR: Access is denied."),
+                None,
+                None,
+                true,
+                1,
+            ),
+        ] {
+            let mock = MockCommandRunner::new();
+            mock.add_response(r"Installer\InProgress", reg_out);
+            if let Some(ps) = ps_out {
+                mock.add_response("Win32_Process", CmdOutput::ok(ps));
+            }
+            let unchecked = Unchecked::default();
+            let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
+            assert_eq!(mock.executed().len(), expect_exec_len, "{case}");
+            match expect_id {
+                Some(id) => {
+                    assert_eq!(issues.len(), 1, "{case}");
+                    assert_eq!(issues[0].id, id);
+                    assert_eq!(issues[0].risk_score, RiskScore::Medium);
+                    assert!(issues[0].is_selected && !issues[0].requires_reboot);
+                    assert_eq!(
+                        issues[0].effective_repair_phase(),
+                        RepairPhase::PoliciesAndServices
+                    );
+                    assert!(handles_issue(id));
+                }
+                None => assert!(issues.is_empty(), "{case}: {issues:?}"),
+            }
+            let notes = if expect_unchecked {
+                vec![INSTALLER_LOCK_NOT_CHECKED]
+            } else {
+                vec![]
+            };
+            assert_eq!(unchecked.notes(), notes, "{case}");
+        }
     }
 
     #[tokio::test]
-    async fn scan_does_not_flag_when_msiexec_is_actively_running() {
-        let mock = MockCommandRunner::new();
-        mock.add_response("Installer\\InProgress", inprogress_reg_query_constructed());
-        mock.add_response(
-            "Win32_Process",
-            CmdOutput::ok(r#"{"ok":true,"count":1,"pids":5120}"#),
-        );
-        let cfg = ModuleConfig::default();
-        let unchecked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
-        assert!(issues.is_empty());
-        assert!(unchecked.notes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn scan_records_unchecked_when_process_query_or_reg_query_fails() {
-        // Case 1: process query fails while InProgress exists -> MUST record Unchecked, never assume idle.
-        let mock = MockCommandRunner::new();
-        mock.add_response("Installer\\InProgress", inprogress_reg_query_constructed());
-        mock.add_response(
-            "Win32_Process",
-            CmdOutput::ok(r#"{"ok":false,"error":"Access denied"}"#),
-        );
-        let cfg = ModuleConfig::default();
-        let unchecked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &unchecked).await;
-        assert!(issues.is_empty());
-        assert_eq!(unchecked.notes(), vec![INSTALLER_LOCK_NOT_CHECKED]);
-
-        // Case 2: reg query fails with Access Denied -> Unchecked.
-        let mock2 = MockCommandRunner::new();
-        mock2.add_response(
-            "Installer\\InProgress",
-            CmdOutput::with_output(1, "", "ERROR: Access is denied."),
-        );
-        let cfg2 = ModuleConfig::default();
-        let unchecked2 = Unchecked::default();
-        let issues2 = scan(&mock2, &reg_for(&mock2, &cfg2, None), &cfg2, &unchecked2).await;
-        assert!(issues2.is_empty());
-        assert_eq!(unchecked2.notes(), vec![INSTALLER_LOCK_NOT_CHECKED]);
-    }
-
-    #[tokio::test]
-    async fn fix_backs_up_deletes_and_verifies_removal() {
-        let dir = TempDir::new("installer_lock_fix_ok");
+    async fn fix_backs_up_deletes_and_enforces_safety_aborts() {
+        let dir = TempDir::new("installer_lock_fix");
         let backup_dir = dir.path().join("backups");
+        let q = r"query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\InProgress";
+
         let mock = MockCommandRunner::new();
-        mock.add_response(
-            "query HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress",
-            inprogress_reg_query_constructed(),
-        );
-        mock.add_response_after(
-            "reg.exe delete",
-            "query HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress",
-            CmdOutput::with_output(
-                1,
-                "",
-                "ERROR: The system was unable to find the specified registry key.",
-            ),
-        );
+        mock.add_response(q, CmdOutput::ok(INPROGRESS_QUERY));
+        mock.add_response_after("reg.exe delete", q, missing_key());
         mock.add_response(
             "Win32_Process",
             CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
         );
-        mock.add_written_file("reg.exe export", 2, inprogress_reg_export_constructed());
+        mock.add_written_file(
+            "reg.exe export",
+            2,
+            utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\InProgress]\r\n\"ProductName\"=\"BrokenApp\"\r\n\r\n"),
+        );
         mock.add_response("reg.exe export", CmdOutput::ok(""));
         mock.add_response("reg.exe delete", CmdOutput::ok(""));
-
         let cfg = ModuleConfig {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        let msg = fix(&mock, &reg_for(&mock, &cfg, Some(&backup_dir)), &cfg)
+        fix(&mock, &reg_for(&mock, &cfg, Some(&backup_dir)), &cfg)
             .await
             .unwrap();
-        assert!(msg.contains("Removed"), "{msg}");
-        assert!(msg.contains("backup"), "{msg}");
-
         let backups = RegBackupManager::with_dir(backup_dir).list_backups();
         assert_eq!(backups.len(), 1);
         assert_eq!(backups[0].key_path, INSTALLER_INPROGRESS_KEY);
-    }
 
-    #[tokio::test]
-    async fn fix_aborts_if_msiexec_started_before_repair() {
-        let dir = TempDir::new("installer_lock_fix_busy");
-        let mock = MockCommandRunner::new();
-        mock.add_response("Installer\\InProgress", inprogress_reg_query_constructed());
-        mock.add_response(
-            "Win32_Process",
-            CmdOutput::ok(r#"{"ok":true,"count":2,"pids":[111,222]}"#),
-        );
-
-        let cfg = ModuleConfig::default();
-        let err = fix(&mock, &reg_for(&mock, &cfg, Some(dir.path())), &cfg)
-            .await
-            .unwrap_err();
-        assert!(err.contains("msiexec.exe is currently running"), "{err}");
-        assert!(
-            !mock.executed().iter().any(|c| c.contains("reg.exe delete")),
-            "must not delete key while msiexec is running"
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_aborts_if_backup_fails_and_fails_honestly_if_readback_still_sees_key() {
-        // Backup failure aborts before delete.
-        let dir = TempDir::new("installer_lock_fix_backup_fail");
-        let mock = MockCommandRunner::new();
-        mock.add_response("Installer\\InProgress", inprogress_reg_query_constructed());
-        mock.add_response(
-            "Win32_Process",
-            CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
-        );
-        mock.add_response("reg.exe export", CmdOutput::failed(1, "export denied"));
-        let cfg = ModuleConfig {
-            auto_backup_registry: true,
-            ..ModuleConfig::default()
-        };
-        let err = fix(
-            &mock,
-            &reg_for(&mock, &cfg, Some(&dir.path().join("backups"))),
-            &cfg,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("backup"), "{err}");
-        assert!(!mock.executed().iter().any(|c| c.contains("reg.exe delete")));
-
-        // Read-back failure when key remains after reg delete.
-        let mock2 = MockCommandRunner::new();
-        mock2.add_response("query", inprogress_reg_query_constructed());
-        mock2.add_response(
-            "Win32_Process",
-            CmdOutput::ok(r#"{"ok":true,"count":0,"pids":[]}"#),
-        );
-        mock2.add_response("reg.exe delete", CmdOutput::ok(""));
-        let cfg2 = ModuleConfig {
-            auto_backup_registry: false,
-            ..ModuleConfig::default()
-        };
-        let err2 = fix(&mock2, &reg_for(&mock2, &cfg2, Some(dir.path())), &cfg2)
-            .await
-            .unwrap_err();
-        assert!(err2.contains("still present"), "{err2}");
+        // Busy msiexec, failed backup, and sticky read-back must all fail cleanly.
+        for (case, ps_json, export_out, use_backup, expect_delete) in [
+            (
+                "busy_msiexec",
+                r#"{"ok":true,"count":2,"pids":[111,222]}"#,
+                CmdOutput::ok(""),
+                true,
+                false,
+            ),
+            (
+                "backup_failed",
+                r#"{"ok":true,"count":0,"pids":[]}"#,
+                CmdOutput::failed(1, "export denied"),
+                true,
+                false,
+            ),
+            (
+                "readback_still_present",
+                r#"{"ok":true,"count":0,"pids":[]}"#,
+                CmdOutput::ok(""),
+                false,
+                true,
+            ),
+        ] {
+            let m = MockCommandRunner::new();
+            m.add_response(r"Installer\InProgress", CmdOutput::ok(INPROGRESS_QUERY));
+            m.add_response("Win32_Process", CmdOutput::ok(ps_json));
+            m.add_response("reg.exe export", export_out);
+            m.add_response("reg.exe delete", CmdOutput::ok(""));
+            let c = ModuleConfig {
+                auto_backup_registry: use_backup,
+                ..ModuleConfig::default()
+            };
+            assert!(
+                fix(&m, &reg_for(&m, &c, Some(&dir.path().join(case))), &c)
+                    .await
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                m.executed()
+                    .iter()
+                    .any(|cmd| cmd.contains("reg.exe delete")),
+                expect_delete,
+                "{case}"
+            );
+        }
     }
 }

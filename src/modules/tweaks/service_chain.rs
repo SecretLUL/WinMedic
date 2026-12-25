@@ -459,9 +459,6 @@ pub(crate) mod test_support {
     use crate::utils::decode::decode_output;
     use crate::utils::service::test_support::sc_query_list;
 
-    // `sc qc` on the development PC, 2026-10-09, as Windows sets these up:
-    // CmService depends on rpcss, vmcompute and hvhost, HvHost on the
-    // driver hvservice, vmcompute on rpcss and three drivers.
     pub const QC_CMSERVICE: &[u8] =
         include_bytes!("../../../tests/fixtures/console/sc_qc_cmservice.bin");
     pub const QC_HVHOST: &[u8] = include_bytes!("../../../tests/fixtures/console/sc_qc_hvhost.bin");
@@ -471,10 +468,6 @@ pub(crate) mod test_support {
         include_bytes!("../../../tests/fixtures/console/sc_qc_vmcompute.bin");
     pub const QC_MISSING: &[u8] =
         include_bytes!("../../../tests/fixtures/console/sc_qc_not_installed_de.bin");
-
-    // Windows Sandbox (26100.9974, German) on 2026-11-13, for #141: W32Time
-    // made to depend on the driver cdfs, which Windows ships switched off
-    // there, and asked to start. `sc start` failed with 1068.
     const QC_DRIVER_OFF: &[u8] =
         include_bytes!("../../../tests/fixtures/console/sc_qc_driver_disabled.bin");
     const QUERY_DRIVER_OFF: &[u8] =
@@ -484,19 +477,14 @@ pub(crate) mod test_support {
     pub const QUERY_WAITS_FOR_DRIVER: &[u8] =
         include_bytes!("../../../tests/fixtures/console/sc_query_depends_on_disabled_driver.bin");
 
-    /// `sc qc cdfs` there: a file system driver, `START_TYPE` 4.
     pub fn qc_driver_off() -> String {
         decode_output(QC_DRIVER_OFF)
     }
 
-    /// `sc query cdfs` there: stopped.
     pub fn query_driver_off() -> String {
         decode_output(QUERY_DRIVER_OFF)
     }
 
-    /// The sandbox's services as far as the chain goes: W32Time stopped
-    /// with `exit_code` (1068 after the failed start, 1077 before it) and
-    /// depending on cdfs, for which `sc` prints `qc_cdfs` and `query_cdfs`.
     pub fn waits_for_driver(
         exit_code: u32,
         qc_cdfs: String,
@@ -521,12 +509,10 @@ pub(crate) mod test_support {
         mock
     }
 
-    /// The sandbox as captured: W32Time waits for the switched-off cdfs.
     pub fn waits_for_a_switched_off_driver() -> MockCommandRunner {
         waits_for_driver(1068, qc_driver_off(), query_driver_off())
     }
 
-    /// The captured `sc qc` of HvHost as `name`, depending on `on`.
     pub fn depends_on(name: &str, on: &[&str]) -> CmdOutput {
         CmdOutput::ok(decode_output(QC_HVHOST).replace("HvHost", name).replace(
             "DEPENDENCIES       : hvservice",
@@ -537,8 +523,6 @@ pub(crate) mod test_support {
         ))
     }
 
-    /// `services` as `sc query` lists them, with the captured `sc qc` of
-    /// CmService, HvHost, vmcompute and their drivers.
     pub fn listing(services: &[(&str, &str, u32, u32)]) -> MockCommandRunner {
         let mock = MockCommandRunner::new();
         mock.add_response(
@@ -553,19 +537,17 @@ pub(crate) mod test_support {
             );
         }
         mock.add_response("qc vmcompute", CmdOutput::ok(decode_output(QC_VMCOMPUTE)));
-        mock.add_response("qc hvservice", CmdOutput::ok(decode_output(QC_HVSERVICE)));
-        // vmcompute's drivers: the captured `sc qc` of a driver, renamed.
+        let hv = decode_output(QC_HVSERVICE);
+        mock.add_response("qc hvservice", CmdOutput::ok(hv.clone()));
         for name in ["wcifs", "hvsocketcontrol", "condrv"] {
             mock.add_response(
                 format!("qc {name}"),
-                CmdOutput::ok(decode_output(QC_HVSERVICE).replace("hvservice", name)),
+                CmdOutput::ok(hv.replace("hvservice", name)),
             );
         }
         mock
     }
 
-    /// The services as they were on the development PC on 2026-10-08:
-    /// CmService could not start because HvHost stopped with `hvhost_exit`.
     pub fn dev_pc_services(hvhost_exit: u32) -> MockCommandRunner {
         listing(&[
             ("ALG", "Gatewaydienst auf Anwendungsebene", 1, 1077),

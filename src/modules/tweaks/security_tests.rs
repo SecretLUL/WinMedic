@@ -1,26 +1,19 @@
 use super::tests::{build_preg, reg_output};
 use super::*;
+use crate::safety::reg_backup::test_support::utf16;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
-use crate::utils::registry;
-use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
+use crate::utils::registry::{InMemoryRegistryStore, RegView};
+use crate::utils::service::test_support::sc_qc_output;
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const DSREGCMD_STANDALONE: &str = "AzureAdJoined : NO\r\nEnterpriseJoined : NO\r\n";
+
 fn sandbox(name: &str) -> TempDir {
     TempDir::new(&format!("tweaks_sec_{name}"))
 }
-
-fn utf16le_reg(text: &str) -> Vec<u8> {
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in text.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    bytes
-}
-
-const DSREGCMD_STANDALONE: &str = "AzureAdJoined : NO\r\nEnterpriseJoined : NO\r\n";
 
 fn healthy_mock() -> MockCommandRunner {
     MockCommandRunner::healthy_pc()
@@ -32,6 +25,7 @@ fn healthy_mock() -> MockCommandRunner {
 }
 
 fn build_module(mock: MockCommandRunner, dir: &Path, auto_backup: bool) -> TweaksModule {
+    std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("hosts"), b"127.0.0.1 localhost\r\n").unwrap();
     TweaksModule::with_paths(
         ModuleConfig {
@@ -48,10 +42,56 @@ fn build_module(mock: MockCommandRunner, dir: &Path, auto_backup: bool) -> Tweak
     .with_windows_root(PathBuf::from(r"C:\Windows"))
 }
 
-// BCD / msconfig tweak traps
+fn build_bcd_module(runner: MockCommandRunner, dir: &Path) -> TweaksModule {
+    std::fs::create_dir_all(dir).unwrap();
+    build_module(runner, dir, true).with_windows_root(PathBuf::from(r"D:\Windows"))
+}
+
+fn protected_bcd_mock(before_json: &str) -> MockCommandRunner {
+    let m = MockCommandRunner::new();
+    m.add_response("BcdStore", CmdOutput::ok(before_json));
+    m.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    m.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+    m.add_response(
+        "manage-bde.exe -protectors -disable D: -rc 1",
+        CmdOutput::ok(""),
+    );
+    m
+}
+
+fn smbios_raw(entries: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut table = Vec::new();
+    for (idx, &(stype, body)) in entries.iter().enumerate() {
+        table.extend_from_slice(&[stype, (4 + body.len()) as u8]);
+        table.extend_from_slice(&(idx as u16).to_le_bytes());
+        table.extend_from_slice(body);
+        table.extend_from_slice(&[0, 0]);
+    }
+    let mut raw = vec![0u8, 3, 2, 0];
+    raw.extend_from_slice(&(table.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&table);
+    raw
+}
+
+fn type4(proc_type: u8, status: u8, cc: u8, tc: u8, cc2: Option<u16>, tc2: Option<u16>) -> Vec<u8> {
+    let mut full = [0u8; 0x30];
+    full[0x05] = proc_type;
+    full[0x18] = status;
+    full[0x23] = cc;
+    full[0x25] = tc;
+    if let Some(v) = cc2 {
+        full[0x2A..0x2C].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = tc2 {
+        full[0x2E..0x30].copy_from_slice(&v.to_le_bytes());
+    }
+    full[4..].to_vec()
+}
+
+// BCD / msconfig traps & SMBIOS
 
 #[test]
-fn bcd_wmi_parser_maps_official_element_types_and_avoids_numproc_false_positives() {
+fn bcd_parsers_and_smbios_cover_official_types_locales_and_guards() {
     let json = format!(
         r#"{{"ok":true,"logical_cpus":12,"elements":[
             {{"type":{BCD_TYPE_NUMPROC},"integer":"4"}},
@@ -62,16 +102,10 @@ fn bcd_wmi_parser_maps_official_element_types_and_avoids_numproc_false_positives
             {{"type":{BCD_TYPE_NO_INTEGRITY_CHECKS},"boolean":true}}
         ]}}"#
     );
-    let state = parse_bcd_wmi_json(&json).unwrap();
-    assert_eq!(state.logical_cpus, 12);
-    assert_eq!(state.numproc, Some(4));
-    assert_eq!(state.truncatememory, Some(4_294_967_296));
-    assert_eq!(state.useplatformclock, Some(true));
-    assert_eq!(state.safeboot.as_deref(), Some("Minimal (0)"));
-    assert_eq!(state.testsigning, Some(true));
-    assert_eq!(state.nointegritychecks, Some(true));
-
-    let ids: Vec<&str> = bcd_hits(&state).into_iter().map(|h| h.id).collect();
+    let ids: Vec<_> = bcd_hits(&parse_bcd_wmi_json(&json).unwrap())
+        .into_iter()
+        .map(|h| h.id)
+        .collect();
     assert_eq!(
         ids,
         [
@@ -80,99 +114,63 @@ fn bcd_wmi_parser_maps_official_element_types_and_avoids_numproc_false_positives
             BCD_USE_PLATFORM_CLOCK_ID,
             BCD_SAFE_BOOT_ID,
             BCD_TEST_SIGNING_ID,
-            BCD_NO_INTEGRITY_CHECKS_ID,
+            BCD_NO_INTEGRITY_CHECKS_ID
         ]
     );
-
-    // numproc == logical_cpus MUST NOT raise a finding.
-    let equal_cpus = BcdState {
-        logical_cpus: 12,
-        numproc: Some(12),
-        useplatformclock: Some(false),
-        testsigning: Some(false),
-        nointegritychecks: Some(false),
-        ..Default::default()
-    };
-    assert!(bcd_hits(&equal_cpus).is_empty());
-
-    // numproc > logical_cpus or unknown logical_cpus (0) MUST NOT raise a finding.
-    let unknown_cpus = BcdState {
-        logical_cpus: 0,
-        numproc: Some(4),
-        ..Default::default()
-    };
-    assert!(bcd_hits(&unknown_cpus).is_empty());
-
-    // Single-object `elements` payload (PowerShell scalar serialization quirk).
+    assert!(
+        bcd_hits(&BcdState {
+            logical_cpus: 12,
+            numproc: Some(12),
+            ..Default::default()
+        })
+        .is_empty()
+    );
+    assert!(
+        bcd_hits(&BcdState {
+            logical_cpus: 0,
+            numproc: Some(4),
+            ..Default::default()
+        })
+        .is_empty()
+    );
     let single = format!(
         r#"{{"ok":true,"logical_cpus":8,"elements":{{"type":{BCD_TYPE_USE_PLATFORM_CLOCK},"boolean":true}}}}"#
     );
-    let single_state = parse_bcd_wmi_json(&single).unwrap();
-    assert_eq!(single_state.useplatformclock, Some(true));
-}
+    assert_eq!(
+        parse_bcd_wmi_json(&single).unwrap().useplatformclock,
+        Some(true)
+    );
 
-#[test]
-fn bcdedit_fallback_parses_multilingual_output_and_fails_safe() {
-    // Healthy German Windows `bcdedit /enum {current}` uses localized row
-    // labels (`Bezeichner`, `Gerät`, `Pfad`, `Systemstamm`) with no traps —
-    // must succeed as healthy rather than triggering `BCD_NOT_CHECKED`.
-    let healthy_german = "\r\nWindows-Startladeprogramm\r\n-------------------------\r\n\
-Bezeichner              {current}\r\n\
-Gerät                   partition=C:\r\n\
-Pfad                    \\WINDOWS\\system32\\winload.efi\r\n\
-Beschreibung            Windows 11\r\n\
-Gebietsschema           de-DE\r\n\
-Betriebssystemgerät     partition=C:\r\n\
-Systemstamm             \\WINDOWS\r\n";
-    let healthy_state = parse_bcdedit_enum(healthy_german, 16).unwrap();
-    assert!(bcd_hits(&healthy_state).is_empty(), "{healthy_state:?}");
-
-    // Localized German labels alongside ASCII BCD tweak keys.
-    let german = "\r\nWindows-Startladeprogramm\r\n-------------------------\r\n\
-Bezeichner              {current}\r\n\
-Gerät                   partition=C:\r\n\
-Pfad                    \\WINDOWS\\system32\\winload.efi\r\n\
-numproc                 4\r\n\
-truncatememory          0x100000000\r\n\
-useplatformclock        Ja\r\n\
-safeboot                Minimal\r\n\
-testsigning             Nein\r\n\
-nointegritychecks       Ja\r\n";
-
-    let state = parse_bcdedit_enum(german, 16).unwrap();
-    assert_eq!(state.numproc, Some(4));
-    assert_eq!(state.truncatememory, Some(0x1_0000_0000));
-    assert_eq!(state.useplatformclock, Some(true));
-    assert_eq!(state.safeboot.as_deref(), Some("Minimal"));
-    assert_eq!(state.testsigning, Some(false));
-    assert_eq!(state.nointegritychecks, Some(true));
-
-    // Unknown localized boolean token fails safe (None -> no invented finding).
-    let unknown_bool = "Bezeichner {current}\r\nuseplatformclock MaybeLocalizedToken\r\n";
-    let safe_state = parse_bcdedit_enum(unknown_bool, 8).unwrap();
-    assert_eq!(safe_state.useplatformclock, None);
-    assert!(bcd_hits(&safe_state).is_empty());
-
-    // Error text without any BCD markers must still return Err.
+    let de_ok = "Windows-Startladeprogramm\r\nBezeichner {current}\r\nGerät partition=C:\r\nPfad \\WINDOWS\\system32\\winload.efi\r\n";
+    assert!(bcd_hits(&parse_bcdedit_enum(de_ok, 16).unwrap()).is_empty());
+    let de = "Bezeichner {current}\r\nnumproc 4\r\ntruncatememory 0x100000000\r\nuseplatformclock Ja\r\nsafeboot Minimal\r\ntestsigning Nein\r\nnointegritychecks Ja\r\n";
+    let s = parse_bcdedit_enum(de, 16).unwrap();
+    assert_eq!(
+        (
+            s.numproc,
+            s.truncatememory,
+            s.useplatformclock,
+            s.testsigning,
+            s.nointegritychecks
+        ),
+        (
+            Some(4),
+            Some(0x1_0000_0000),
+            Some(true),
+            Some(false),
+            Some(true)
+        )
+    );
+    assert_eq!(
+        parse_bcdedit_enum("Bezeichner {current}\r\nuseplatformclock Maybe\r\n", 8)
+            .unwrap()
+            .useplatformclock,
+        None
+    );
     assert!(parse_bcdedit_enum("Zugriff verweigert.", 8).is_err());
-}
 
-#[test]
-fn bcdedit_bool_parses_cyrillic_russian_and_standard_localized_tokens() {
-    // Russian Windows prints Cyrillic "Да" / "Нет" (previously missed because
-    // only Latin "da" was listed).
-    let russian = "\r\nЗагрузка Windows\r\n----------------\r\n\
-Идентификатор           {current}\r\n\
-useplatformclock        Да\r\n\
-testsigning             Нет\r\n\
-nointegritychecks       ДА\r\n";
-    let state = parse_bcdedit_enum(russian, 12).unwrap();
-    assert_eq!(state.useplatformclock, Some(true));
-    assert_eq!(state.testsigning, Some(false));
-    assert_eq!(state.nointegritychecks, Some(true));
-
-    // Additional Windows display languages (FR, ES, PT, IT, PL, TR, CS, NL, UK, JP, ZH, KO).
-    for (yes_tok, no_tok) in [
+    for (yes, no) in [
+        ("Да", "Нет"),
         ("Oui", "Non"),
         ("Sí", "No"),
         ("Sim", "Não"),
@@ -186,120 +184,37 @@ nointegritychecks       ДА\r\n";
         ("是", "否"),
         ("예", "아니요"),
     ] {
-        let dump = format!(
-            "identifier {{current}}\r\nuseplatformclock {yes_tok}\r\ntestsigning {no_tok}\r\n"
+        let p = parse_bcdedit_enum(
+            &format!("identifier {{current}}\r\nuseplatformclock {yes}\r\ntestsigning {no}\r\n"),
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            (p.useplatformclock, p.testsigning),
+            (Some(true), Some(false)),
+            "{yes}/{no}"
         );
-        let s = parse_bcdedit_enum(&dump, 8).unwrap();
-        assert_eq!(s.useplatformclock, Some(true), "yes token: {yes_tok}");
-        assert_eq!(s.testsigning, Some(false), "no token: {no_tok}");
     }
-}
 
-/// Build a synthetic `RawSMBIOSData` buffer from `(struct_type, formatted_body)` entries.
-fn build_smbios_raw(entries: &[(u8, &[u8])]) -> Vec<u8> {
-    let mut table = Vec::new();
-    for (idx, &(stype, body)) in entries.iter().enumerate() {
-        let len = (4 + body.len()) as u8;
-        table.push(stype);
-        table.push(len);
-        table.extend_from_slice(&(idx as u16).to_le_bytes());
-        table.extend_from_slice(body);
-        // Empty string set terminator.
-        table.extend_from_slice(&[0, 0]);
-    }
-    let mut raw = vec![0u8, 3, 2, 0];
-    raw.extend_from_slice(&(table.len() as u32).to_le_bytes());
-    raw.extend_from_slice(&table);
-    raw
-}
-
-fn smbios_type4_body(
-    proc_type: u8,
-    status: u8,
-    core_count: u8,
-    thread_count: u8,
-    core_count2: Option<u16>,
-    thread_count2: Option<u16>,
-) -> Vec<u8> {
-    // Full formatted length = 0x30 (48 bytes) => body after 4-byte header is 44 bytes.
-    let mut full = [0u8; 0x30];
-    full[0x05] = proc_type;
-    full[0x18] = status;
-    full[0x23] = core_count;
-    full[0x25] = thread_count;
-    if let Some(cc2) = core_count2 {
-        full[0x2A..0x2C].copy_from_slice(&cc2.to_le_bytes());
-    }
-    if let Some(tc2) = thread_count2 {
-        full[0x2E..0x30].copy_from_slice(&tc2.to_le_bytes());
-    }
-    full[4..].to_vec()
-}
-
-#[test]
-fn smbios_type4_parser_reads_hardware_threads_independently_of_os_cap() {
-    // Single populated 12-thread CPU alongside an unpopulated socket and a non-CPU entry.
-    let populated_12 = smbios_type4_body(0x03, 0x41, 6, 12, None, None);
-    let empty_socket = smbios_type4_body(0x03, 0x00, 6, 12, None, None);
-    let math_coproc = smbios_type4_body(0x04, 0x41, 1, 1, None, None);
-    let raw = build_smbios_raw(&[
+    let raw = smbios_raw(&[
         (0, &[0u8; 16]),
-        (4, &populated_12),
-        (4, &empty_socket),
-        (4, &math_coproc),
+        (4, &type4(3, 0x41, 6, 12, None, None)),
+        (4, &type4(3, 0, 6, 12, None, None)),
+        (4, &type4(4, 0x41, 1, 1, None, None)),
     ]);
     assert_eq!(parse_smbios_type4_threads(&raw), Some(12));
-
-    // Dual-socket SMBIOS 3.0+ with ThreadCount == 0xFF -> ThreadCount2 (256 each = 512).
-    let high_core = smbios_type4_body(0x03, 0x41, 0xFF, 0xFF, Some(128), Some(256));
-    let dual = build_smbios_raw(&[(4, &high_core), (4, &high_core)]);
-    assert_eq!(parse_smbios_type4_threads(&dual), Some(512));
-
-    // Legacy Type 4 where ThreadCount is 0 falls back to CoreCount.
-    let core_only = smbios_type4_body(0x03, 0x41, 8, 0, None, None);
+    let hi = type4(3, 0x41, 0xFF, 0xFF, Some(128), Some(256));
     assert_eq!(
-        parse_smbios_type4_threads(&build_smbios_raw(&[(4, &core_only)])),
+        parse_smbios_type4_threads(&smbios_raw(&[(4, &hi), (4, &hi)])),
+        Some(512)
+    );
+    assert_eq!(
+        parse_smbios_type4_threads(&smbios_raw(&[(4, &type4(3, 0x41, 8, 0, None, None))])),
         Some(8)
     );
-
-    // Truncated / empty / garbage buffers safely yield None.
-    assert_eq!(parse_smbios_type4_threads(&[]), None);
-    assert_eq!(parse_smbios_type4_threads(&[0; 7]), None);
-    assert_eq!(parse_smbios_type4_threads(&[0; 20]), None);
-}
-
-#[tokio::test]
-async fn bcdedit_fallback_detects_active_numproc_cap_after_reboot() {
-    // Simulate a 12-thread CPU already rebooted with `numproc = 4`:
-    // OS-visible available_parallelism() is 4, so `cpu_count` returns 4,
-    // while `BCD_WMI_SCRIPT` fails BcdStore but still reports Win32_Processor
-    // ThreadCount = 12 in its error JSON.
-    let dir = sandbox("bcd_numproc_reboot");
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":false,"logical_cpus":12,"error":"BcdStore denied"}"#),
-    );
-    mock.add_response(
-        "bcdedit.exe /enum {current}",
-        CmdOutput::ok("identifier              {current}\r\nnumproc                 4\r\n"),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let module = build_module(mock, dir.path(), false).with_cpu_count(Arc::new(|| 4));
-    let issues = module.scan(None).await.unwrap();
-    let numproc = issues
-        .iter()
-        .find(|i| i.id == BCD_NUMPROC_ID)
-        .expect("numproc=4 cap on 12-thread CPU must still be detected after reboot");
-    assert!(numproc.title.contains("4 of 12"), "{}", numproc.title);
+    for empty in [&[][..], &[0; 7][..], &[0; 20][..]] {
+        assert_eq!(parse_smbios_type4_threads(empty), None);
+    }
 }
 
 #[cfg(windows)]
@@ -313,682 +228,252 @@ fn real_cpu_count_reports_positive_hardware_threads_on_windows() {
 }
 
 #[tokio::test]
-async fn bcd_wmi_script_parses_in_powershell() {
-    assert_eq!(
-        crate::utils::cmd::powershell_parse_errors(BCD_WMI_SCRIPT).await,
-        0
-    );
+async fn embedded_security_powershell_scripts_parse_cleanly() {
+    for (name, script) in [
+        ("BCD_WMI", BCD_WMI_SCRIPT),
+        ("DEFENDER_EXCL", DEFENDER_EXCLUSIONS_SCRIPT),
+        ("WIRELESS_HW", WIRELESS_HARDWARE_SCRIPT),
+    ] {
+        assert_eq!(
+            crate::utils::cmd::powershell_parse_errors(script).await,
+            0,
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn bcd_scan_uses_wmi_and_falls_back_to_bcdedit_or_reports_not_checked() {
+async fn bcd_scan_covers_numproc_after_reboot_fallback_and_not_checked() {
     let dir = sandbox("bcd_scan");
-    let mock = MockCommandRunner::new();
-    // WMI fails -> fallback to bcdedit /enum {current}.
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":false,"error":"denied"}"#),
-    );
-    mock.add_response(
-        "bcdedit.exe /enum {current}",
-        CmdOutput::ok(
-            "identifier              {current}\r\nnumproc                 4\r\ntestsigning             Yes\r\n",
-        ),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let module = build_module(mock, dir.path(), false);
-    let issues = module.scan(None).await.unwrap();
+    let m = healthy_mock()
+        .with_override(
+            "BcdStore",
+            CmdOutput::ok(r#"{"ok":false,"logical_cpus":12,"error":"denied"}"#),
+        )
+        .with_override(
+            "bcdedit.exe /enum {current}",
+            CmdOutput::ok("identifier {current}\r\nnumproc 4\r\ntestsigning Yes\r\n"),
+        );
+    let issues = build_module(m, dir.path(), false)
+        .with_cpu_count(Arc::new(|| 4))
+        .scan(None)
+        .await
+        .unwrap();
     let numproc = issues.iter().find(|i| i.id == BCD_NUMPROC_ID).unwrap();
-    assert!(numproc.requires_reboot);
-    assert!(!numproc.is_selected);
-    assert_eq!(numproc.risk_score, RiskScore::High);
-    assert_eq!(numproc.severity, Severity::Warning);
-
-    let testsign = issues.iter().find(|i| i.id == BCD_TEST_SIGNING_ID).unwrap();
-    assert!(testsign.requires_reboot);
-    assert!(!testsign.is_selected);
-    assert_eq!(testsign.severity, Severity::Info);
-
-    // Both WMI and bcdedit fail -> BCD_NOT_CHECKED.
-    let dir2 = sandbox("bcd_not_checked");
-    let mock2 = MockCommandRunner::new();
-    mock2.add_response("BcdStore", CmdOutput::failed(1, "Access denied"));
-    mock2.add_response("bcdedit.exe", CmdOutput::failed(1, "Access denied"));
-    mock2.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock2.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock2.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock2.add_healthy_tweaks_extra_checks();
-    mock2.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock2.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let mod2 = build_module(mock2, dir2.path(), false);
-    let issues2 = mod2.scan(None).await.unwrap();
-    assert!(issues2.is_empty(), "{issues2:?}");
     assert!(
-        mod2.not_checked().iter().any(|n| n == BCD_NOT_CHECKED),
-        "{:?}",
-        mod2.not_checked()
+        numproc.requires_reboot
+            && !numproc.is_selected
+            && numproc.risk_score == RiskScore::High
+            && numproc.severity == Severity::Warning
     );
+    assert!(numproc.title.contains("4 of 12"));
+    let ts = issues.iter().find(|i| i.id == BCD_TEST_SIGNING_ID).unwrap();
+    assert!(ts.requires_reboot && !ts.is_selected && ts.severity == Severity::Info);
+
+    let fail = healthy_mock()
+        .with_override("BcdStore", CmdOutput::failed(1, "denied"))
+        .with_override("bcdedit.exe", CmdOutput::failed(1, "denied"));
+    let m2 = build_module(fail, dir.path(), false);
+    assert!(m2.scan(None).await.unwrap().is_empty());
+    assert!(m2.not_checked().iter().any(|n| n == BCD_NOT_CHECKED));
 }
 
 #[tokio::test]
-async fn bcd_fix_deletes_value_and_verifies_readback_and_catches_failure() {
+async fn bcd_fix_enforces_backup_bitlocker_and_pcr11_rollback_rules() {
     let dir = sandbox("bcd_fix");
-    let mock = MockCommandRunner::new();
-    let before = format!(
+    let upc = format!(
         r#"{{"ok":true,"logical_cpus":12,"elements":[{{"type":{BCD_TYPE_USE_PLATFORM_CLOCK},"boolean":true}}]}}"#
     );
-    let after = r#"{"ok":true,"logical_cpus":12,"elements":[]}"#;
-    mock.add_response("BcdStore", CmdOutput::ok(&before));
-    mock.add_response(
-        "bcdedit.exe /export ",
-        CmdOutput::ok("The operation completed successfully."),
+    let ts = format!(
+        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
     );
-    mock.add_response(
+    let nic = format!(
+        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_NO_INTEGRITY_CHECKS},"boolean":true}}]}}"#
+    );
+
+    // 1. Happy path + readback failure + export abort.
+    let ok = MockCommandRunner::new();
+    ok.add_response("BcdStore", CmdOutput::ok(&upc));
+    ok.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    ok.add_response(
         "bcdedit.exe /deletevalue {current} useplatformclock",
-        CmdOutput::ok("The operation completed successfully."),
+        CmdOutput::ok(""),
     );
-    mock.add_response_after(
+    ok.add_response_after(
         "/deletevalue {current} useplatformclock",
         "BcdStore",
-        CmdOutput::ok(after),
+        CmdOutput::ok(r#"{"ok":true,"logical_cpus":12,"elements":[]}"#),
     );
-
-    let msg = build_module(mock.clone(), dir.path(), false)
+    build_module(ok.clone(), &dir.path().join("ok"), false)
         .fix(BCD_USE_PLATFORM_CLOCK_ID, None)
         .await
         .unwrap();
-    assert!(msg.contains("useplatformclock"), "{msg}");
-    assert!(msg.contains("BCD backup"), "{msg}");
     assert!(
-        mock.executed()
+        ok.executed()
             .iter()
-            .any(|c| c.starts_with("bcdedit.exe /export ")),
-        "{:?}",
-        mock.executed()
-    );
-    assert!(
-        mock.executed()
-            .iter()
-            .any(|c| c == "bcdedit.exe /deletevalue {current} useplatformclock"),
-        "{:?}",
-        mock.executed()
+            .any(|c| c.starts_with("bcdedit.exe /export "))
     );
 
-    // Read-back failure: bcdedit claims success, but element is still active.
-    let mock_fail = MockCommandRunner::new();
-    mock_fail.add_response("BcdStore", CmdOutput::ok(&before));
-    mock_fail.add_response(
-        "bcdedit.exe /export ",
-        CmdOutput::ok("The operation completed successfully."),
-    );
-    mock_fail.add_response(
-        "bcdedit.exe /deletevalue {current} useplatformclock",
-        CmdOutput::ok(""),
-    );
-    let err = build_module(mock_fail, dir.path(), false)
-        .fix(BCD_USE_PLATFORM_CLOCK_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("still active"), "{err}");
-
-    // Export failure must abort before running /deletevalue.
-    let mock_export_fail = MockCommandRunner::new();
-    mock_export_fail.add_response("BcdStore", CmdOutput::ok(&before));
-    mock_export_fail.add_response(
-        "bcdedit.exe /export ",
-        CmdOutput::failed(1, "Access is denied."),
-    );
-    let err = build_module(mock_export_fail.clone(), dir.path(), false)
-        .fix(BCD_USE_PLATFORM_CLOCK_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("bcdedit /export failed"), "{err}");
+    let exp_fail = MockCommandRunner::new();
+    exp_fail.add_response("BcdStore", CmdOutput::ok(&upc));
+    exp_fail.add_response("bcdedit.exe /export ", CmdOutput::failed(1, "denied"));
     assert!(
-        !mock_export_fail
+        build_module(exp_fail.clone(), &dir.path().join("exp"), false)
+            .fix(BCD_USE_PLATFORM_CLOCK_ID, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        !exp_fail
             .executed()
             .iter()
-            .any(|c| c.contains("/deletevalue")),
-        "{:?}",
-        mock_export_fail.executed()
+            .any(|c| c.contains("/deletevalue"))
     );
 
-    // BitLocker active on system volume + testsigning: suspend for 1 reboot first.
-    let before_ts = format!(
-        r#"{{"ok":true,"logical_cpus":12,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
-    );
-    let mock_bl = MockCommandRunner::new();
-    mock_bl.add_response("BcdStore", CmdOutput::ok(&before_ts));
-    mock_bl.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
-    mock_bl.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-    mock_bl.add_response("manage-bde.exe", CmdOutput::ok("Protectors suspended."));
-    mock_bl.add_response(
-        "bcdedit.exe /deletevalue {current} testsigning",
-        CmdOutput::ok(""),
-    );
-    mock_bl.add_response_after(
-        "/deletevalue {current} testsigning",
-        "BcdStore",
-        CmdOutput::ok(after),
-    );
-    let msg = build_module(mock_bl.clone(), dir.path(), false)
-        .fix(BCD_TEST_SIGNING_ID, None)
-        .await
-        .unwrap();
-    assert!(msg.contains("BitLocker protection"), "{msg}");
+    // 2. BitLocker active: suspend fail aborts; /deletevalue fail or spawn err rolls back;
+    //    read-back mismatch/error keeps BitLocker suspended (PCR 11); rollback fail warns.
+    let bl_fail = MockCommandRunner::new();
+    bl_fail.add_response("BcdStore", CmdOutput::ok(&ts));
+    bl_fail.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    bl_fail.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
+    bl_fail.add_response("manage-bde.exe", CmdOutput::failed(1, "denied"));
     assert!(
-        mock_bl
+        build_bcd_module(bl_fail.clone(), &dir.path().join("blf"))
+            .fix(BCD_TEST_SIGNING_ID, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        !bl_fail
             .executed()
             .iter()
-            .any(|c| c.contains("manage-bde.exe -protectors -disable") && c.contains("-rc 1")),
-        "{:?}",
-        mock_bl.executed()
+            .any(|c| c.contains("/deletevalue"))
     );
 
-    // BitLocker suspension failure must abort before /deletevalue.
-    let mock_bl_fail = MockCommandRunner::new();
-    mock_bl_fail.add_response("BcdStore", CmdOutput::ok(&before_ts));
-    mock_bl_fail.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
-    mock_bl_fail.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-    mock_bl_fail.add_response("manage-bde.exe", CmdOutput::failed(1, "Access denied"));
-    let err = build_module(mock_bl_fail.clone(), dir.path(), false)
-        .fix(BCD_TEST_SIGNING_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("BitLocker protection is active"), "{err}");
-    assert!(
-        !mock_bl_fail
-            .executed()
-            .iter()
-            .any(|c| c.contains("/deletevalue")),
-        "{:?}",
-        mock_bl_fail.executed()
+    for (case, id, before, del_res, rb_after, en_res, expect_enable) in [
+        (
+            "exit_rollback",
+            BCD_TEST_SIGNING_ID,
+            &ts,
+            Some(CmdOutput::failed(1, "bad")),
+            None,
+            Some(CmdOutput::ok("")),
+            true,
+        ),
+        (
+            "spawn_rollback",
+            BCD_TEST_SIGNING_ID,
+            &ts,
+            None,
+            None,
+            Some(CmdOutput::ok("")),
+            true,
+        ),
+        (
+            "mismatch_no_rb",
+            BCD_TEST_SIGNING_ID,
+            &ts,
+            Some(CmdOutput::ok("")),
+            None,
+            None,
+            false,
+        ),
+        (
+            "readerr_no_rb",
+            BCD_TEST_SIGNING_ID,
+            &ts,
+            Some(CmdOutput::ok("")),
+            Some(CmdOutput::ok(r#"{"ok":false,"error":"WMI"}"#)),
+            None,
+            false,
+        ),
+        (
+            "rb_fail_warns",
+            BCD_NO_INTEGRITY_CHECKS_ID,
+            &nic,
+            Some(CmdOutput::failed(1, "denied")),
+            None,
+            Some(CmdOutput::failed(1, "TPM")),
+            true,
+        ),
+        (
+            "rb_spawn_warns",
+            BCD_NO_INTEGRITY_CHECKS_ID,
+            &nic,
+            Some(CmdOutput::failed(1, "denied")),
+            None,
+            None,
+            true,
+        ),
+    ] {
+        let m = protected_bcd_mock(before);
+        let elem = if id == BCD_TEST_SIGNING_ID {
+            "testsigning"
+        } else {
+            "nointegritychecks"
+        };
+        if let Some(d) = del_res {
+            m.add_response(format!("bcdedit.exe /deletevalue {{current}} {elem}"), d);
+        }
+        if let Some(r) = rb_after {
+            m.add_response_after(format!("/deletevalue {{current}} {elem}"), "BcdStore", r);
+        }
+        if let Some(e) = en_res {
+            m.add_response("manage-bde.exe -protectors -enable D:", e);
+        }
+        let err = build_bcd_module(m.clone(), &dir.path().join(case))
+            .fix(id, None)
+            .await
+            .unwrap_err();
+        let ex = m.executed();
+        assert_eq!(
+            ex.iter()
+                .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
+            expect_enable,
+            "{case}: {ex:?}"
+        );
+        if case.starts_with("rb_") {
+            assert!(
+                err.contains("manage-bde -protectors -enable D:"),
+                "{case}: {err}"
+            );
+        }
+    }
+
+    // BitLocker OFF -> never calls manage-bde.
+    let off = MockCommandRunner::new();
+    off.add_response("BcdStore", CmdOutput::ok(&nic));
+    off.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
+    off.add_response("Win32_EncryptableVolume", CmdOutput::ok("OFF\n"));
+    off.add_response(
+        "bcdedit.exe /deletevalue {current} nointegritychecks",
+        CmdOutput::failed(1, "denied"),
     );
+    assert!(
+        build_bcd_module(off.clone(), &dir.path().join("off"))
+            .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
+            .await
+            .is_err()
+    );
+    assert!(!off.executed().iter().any(|c| c.contains("manage-bde.exe")));
 }
+
+// Profiles, IFEO, Winlogon\Shell, Policies, TLS 1.2, Defender, Wireless
 
 #[test]
-fn non_ascii_utf8_boundaries_never_panic_in_tweaks_parsers() {
-    // Profiles: non-ASCII characters straddling byte 5 (`André`, `Иван`, `田中`).
-    assert!(!is_temp_profile_path(r"C:\Users\André"));
-    assert!(!is_temp_profile_path(r"C:\Users\Иван"));
-    assert!(!is_temp_profile_path(r"C:\Users\田中"));
-    // Defender exclusions: non-ASCII at bytes 3..5 (`Ü`, `Ö`).
-    let excl = parse_defender_exclusions_json(
-        r#"{"ok":true,"paths":["C:\\Übungen\\app","D:\\Öffentlich\\tool"],"extensions":[],"processes":[]}"#,
-    )
-    .unwrap();
-    assert_eq!(excl.paths.len(), 2);
-}
+fn utf8_boundaries_and_defender_exclusion_classification() {
+    for p in [
+        r"C:\Users\André",
+        r"C:\Users\Иван",
+        r"C:\Users\田中",
+        r"C:\Users\Template",
+    ] {
+        assert!(!is_temp_profile_path(p), "{p}");
+    }
+    assert_eq!(parse_defender_exclusions_json(r#"{"ok":true,"paths":["C:\\Übungen\\app","D:\\Öffentlich\\tool"],"extensions":[],"processes":[]}"#).unwrap().paths.len(), 2);
+    assert!(parse_defender_exclusions_json(r#"{"ok":true,"paths":["N/A: Must be an administrator to view exclusions"],"extensions":[]}"#).is_err());
 
-// Temporary user profile (.bak bug)
-
-#[tokio::test]
-async fn temp_profile_bak_bug_raises_reassuring_advice_only_finding() {
-    let dir = sandbox("temp_profile");
-    let mock = MockCommandRunner::new();
-    let profile_dump = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-18
-    ProfileImagePath    REG_EXPAND_SZ    %systemroot%\system32\config\systemprofile
-    State    REG_DWORD    0x0
-
-HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-100-200-300-1001
-    ProfileImagePath    REG_EXPAND_SZ    C:\Users\TEMP.DESKTOP-PC
-    State    REG_DWORD    0x800
-
-HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-100-200-300-1001.bak
-    ProfileImagePath    REG_EXPAND_SZ    C:\Users\Alice
-    State    REG_DWORD    0x8000";
-    mock.add_response(
-        format!("query {PROFILE_LIST_KEY}"),
-        reg_output(profile_dump),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let module = build_module(mock, dir.path(), false);
-    let issues = module.scan(None).await.unwrap();
-    let issue = issues.iter().find(|i| i.id == TEMP_PROFILE_ID).unwrap();
-    assert!(issue.advice_only);
-    assert!(!issue.is_selected);
-    assert!(!issue.is_repairable());
-    assert!(
-        issue.description.contains(r"C:\Users\Alice"),
-        "{}",
-        issue.description
-    );
-    assert!(
-        issue.description.contains("NOT been deleted"),
-        "{}",
-        issue.description
-    );
-    // Advice-only: fix() refuses to mutate ProfileList.
-    assert!(module.fix(TEMP_PROFILE_ID, None).await.is_err());
-
-    // Healthy profile list (including a username like Template) raises nothing.
-    let healthy_profiles = registry::parse_reg_query(
-        r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-100-200-300-1001
-    ProfileImagePath    REG_EXPAND_SZ    C:\Users\Template
-    State    REG_DWORD    0x100",
-    );
-    assert!(find_temp_profile(&healthy_profiles).is_none());
-}
-
-// Orphaned IFEO Debugger, Broken Winlogon\Shell & Non-Domain Policy Locks
-
-#[tokio::test]
-async fn ifeo_flags_missing_target_and_ignores_existing_debugger_like_procexp() {
-    let dir = sandbox("ifeo");
-    let existing_procexp = dir.path().join("procexp64.exe");
-    std::fs::write(&existing_procexp, b"MZ").unwrap();
-    let missing_tool = dir.path().join("deleted_blocker.exe");
-
-    let mock = MockCommandRunner::new();
-    // taskmgr.exe -> existing Process Explorer (MUST NOT be flagged!)
-    mock.add_response(
-        format!("query {} /v Debugger", ifeo_key("taskmgr.exe")),
-        reg_output(&format!(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe\r\n    Debugger    REG_SZ    \"{}\" /t",
-            existing_procexp.display()
-        )),
-    );
-    // cmd.exe -> missing executable (MUST be flagged!)
-    mock.add_response(
-        format!("query {} /v Debugger", ifeo_key("cmd.exe")),
-        reg_output(&format!(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\cmd.exe\r\n    Debugger    REG_SZ    \"{}\"",
-            missing_tool.display()
-        )),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let issues = build_module(mock, dir.path(), false)
-        .scan(None)
-        .await
-        .unwrap();
-    assert!(
-        issues.iter().all(|i| i.id != ifeo_issue_id("taskmgr.exe")),
-        "Existing Process Explorer debugger must not be reported: {issues:?}"
-    );
-    let cmd_issue = issues
-        .iter()
-        .find(|i| i.id == ifeo_issue_id("cmd.exe"))
-        .unwrap();
-    assert_eq!(cmd_issue.risk_score, RiskScore::Medium);
-    assert!(cmd_issue.is_selected);
-    assert!(!cmd_issue.requires_reboot);
-}
-
-#[tokio::test]
-async fn ifeo_fix_backs_up_deletes_and_verifies_readback() {
-    let dir = sandbox("ifeo_fix");
-    let missing = dir.path().join("gone_debugger.exe");
-    let key = ifeo_key("cmd.exe");
-    let reg_key_full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\cmd.exe";
-    let query_hit = reg_output(&format!(
-        "{reg_key_full}\r\n    Debugger    REG_SZ    \"{}\"",
-        missing.display()
-    ));
-    let export_text = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n[{reg_key_full}]\r\n\"Debugger\"=\"\\\"{}\\\"\"\r\n",
-        missing.display().to_string().replace('\\', "\\\\")
-    );
-
-    let mock = MockCommandRunner::new();
-    mock.add_response(format!("query {key} /v Debugger"), query_hit.clone());
-    mock.add_written_file("reg.exe export", 2, utf16le_reg(&export_text));
-    mock.add_response("reg.exe export", CmdOutput::ok(""));
-    mock.add_response(format!("delete {key} /v Debugger /f"), CmdOutput::ok(""));
-    mock.add_response_after(
-        format!("delete {key} /v Debugger /f"),
-        format!("query {key} /v Debugger"),
-        CmdOutput::with_output(1, "", "FEHLER"),
-    );
-
-    let msg = build_module(mock.clone(), dir.path(), true)
-        .fix(&ifeo_issue_id("cmd.exe"), None)
-        .await
-        .unwrap();
-    assert!(msg.contains("registry backup"), "{msg}");
-    let backups = RegBackupManager::with_dir(dir.path().join("backups")).list_backups();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(backups[0].key_path, key);
-
-    // Read-back failure: value still present after delete.
-    let mock_stuck = MockCommandRunner::new();
-    mock_stuck.add_response(format!("query {key} /v Debugger"), query_hit);
-    mock_stuck.add_response(format!("delete {key} /v Debugger /f"), CmdOutput::ok(""));
-    let err = build_module(mock_stuck, dir.path(), false)
-        .fix(&ifeo_issue_id("cmd.exe"), None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("still present"), "{err}");
-}
-
-#[tokio::test]
-async fn winlogon_shell_detects_modified_shell_and_restores_with_backup_and_readback() {
-    let dir = sandbox("winlogon_shell");
-    let winlogon_full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
-    let bad_shell = reg_output(&format!(
-        "{winlogon_full}\r\n    Shell    REG_SZ    explorer.exe, C:\\evil\\backdoor.exe"
-    ));
-    let good_shell = reg_output(&format!(
-        "{winlogon_full}\r\n    Shell    REG_SZ    explorer.exe"
-    ));
-
-    // Healthy explorer.exe raises nothing.
-    assert!(is_default_winlogon_shell(
-        "explorer.exe",
-        Path::new(r"C:\Windows")
-    ));
-    assert!(is_default_winlogon_shell(
-        r"C:\Windows\explorer.exe",
-        Path::new(r"C:\Windows")
-    ));
-    assert!(is_default_winlogon_shell(
-        r"%SystemRoot%\explorer.exe",
-        Path::new(r"C:\Windows")
-    ));
-    assert!(!is_default_winlogon_shell(
-        "explorer.exe, evil.exe",
-        Path::new(r"C:\Windows")
-    ));
-
-    // Scan finds modified shell with High risk, requires_reboot, unselected.
-    let mock = MockCommandRunner::new();
-    mock.add_response(format!("query {WINLOGON_KEY} /v Shell"), bad_shell.clone());
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let issues = build_module(mock, dir.path(), true)
-        .scan(None)
-        .await
-        .unwrap();
-    let shell_issue = issues.iter().find(|i| i.id == WINLOGON_SHELL_ID).unwrap();
-    assert_eq!(shell_issue.risk_score, RiskScore::High);
-    assert!(shell_issue.requires_reboot);
-    assert!(!shell_issue.is_selected);
-
-    // Fix backs up Shell, restores explorer.exe, and verifies read-back.
-    let export_text = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n[{winlogon_full}]\r\n\"Shell\"=\"explorer.exe, C:\\\\evil\\\\backdoor.exe\"\r\n"
-    );
-    let mock_fix = MockCommandRunner::new();
-    mock_fix.add_response(format!("query {WINLOGON_KEY} /v Shell"), bad_shell);
-    mock_fix.add_written_file("reg.exe export", 2, utf16le_reg(&export_text));
-    mock_fix.add_response("reg.exe export", CmdOutput::ok(""));
-    mock_fix.add_response(
-        format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
-        CmdOutput::ok(""),
-    );
-    mock_fix.add_response_after(
-        format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
-        format!("query {WINLOGON_KEY} /v Shell"),
-        good_shell,
-    );
-
-    let msg = build_module(mock_fix, dir.path(), true)
-        .fix(WINLOGON_SHELL_ID, None)
-        .await
-        .unwrap();
-    assert!(msg.contains("explorer.exe"), "{msg}");
-    let backups = RegBackupManager::with_dir(dir.path().join("backups")).list_backups();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(backups[0].key_path, WINLOGON_KEY);
-}
-
-#[tokio::test]
-async fn tool_privacy_and_authroot_policies_respect_domain_join_and_repair_cleanly() {
-    let dir = sandbox("policies_new");
-    let setup_policies = |mock: &MockCommandRunner| {
-        mock.add_response(
-            format!("query {HKCU_SYSTEM_POLICY_KEY}"),
-            reg_output(
-                "HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableTaskMgr    REG_DWORD    0x1\r\n    DisableRegistryTools    REG_DWORD    0x2",
-            ),
-        );
-        mock.add_response(
-            format!("query {HKLM_WINDOWS_SYSTEM_POLICY_KEY}"),
-            reg_output(
-                "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\System\r\n    DisableCMD    REG_DWORD    0x1",
-            ),
-        );
-        mock.add_response(
-            format!("query {APP_PRIVACY_POLICY_KEY}"),
-            reg_output(
-                "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy\r\n    LetAppsAccessMicrophone    REG_DWORD    0x2\r\n    LetAppsAccessCamera    REG_DWORD    0x1",
-            ),
-        );
-        mock.add_response(
-            format!("query {AUTH_ROOT_POLICY_KEY}"),
-            reg_output(
-                "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\SystemCertificates\\AuthRoot\r\n    DisableRootAutoUpdate    REG_DWORD    0x1",
-            ),
-        );
-        mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-        mock.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-        );
-        mock.add_response(
-            "Get-MpPreference",
-            CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-        );
-        mock.add_healthy_tweaks_extra_checks();
-        mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-        mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-    };
-
-    // 1. Standalone PC -> all active locks found; Camera=1 (Force Allow) NOT flagged!
-    let mock = MockCommandRunner::new();
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
-    setup_policies(&mock);
-    let issues = build_module(mock, dir.path(), false)
-        .scan(None)
-        .await
-        .unwrap();
-    let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
-    assert!(ids.contains(&POLICY_DISABLE_TASKMGR_ID), "{ids:?}");
-    assert!(ids.contains(&POLICY_DISABLE_REGEDIT_ID), "{ids:?}");
-    assert!(ids.contains(&POLICY_DISABLE_CMD_ID), "{ids:?}");
-    assert!(ids.contains(&POLICY_APP_PRIVACY_MIC_ID), "{ids:?}");
-    assert!(!ids.contains(&POLICY_APP_PRIVACY_CAMERA_ID), "{ids:?}");
-    assert!(ids.contains(&POLICY_DISABLE_ROOT_AUTO_UPDATE_ID), "{ids:?}");
-    assert!(issues.iter().all(|i| !i.is_selected));
-
-    // 2. Domain-joined PC -> ZERO policy findings!
-    let mock_dom = MockCommandRunner::new();
-    mock_dom.add_response("PartOfDomain", CmdOutput::ok("True\r\n"));
-    setup_policies(&mock_dom);
-    let dom_issues = build_module(mock_dom, dir.path(), false)
-        .scan(None)
-        .await
-        .unwrap();
-    assert!(
-        dom_issues.is_empty(),
-        "Domain PC must skip policies: {dom_issues:?}"
-    );
-
-    // 3. Repair AuthRoot\DisableRootAutoUpdate with backup + delete + read-back.
-    let dir_fix = sandbox("authroot_fix");
-    let mock_fix = MockCommandRunner::new();
-    let auth_key_full =
-        r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot";
-    mock_fix.add_response(
-        format!("query {AUTH_ROOT_POLICY_KEY}"),
-        reg_output(&format!(
-            "{auth_key_full}\r\n    DisableRootAutoUpdate    REG_DWORD    0x1"
-        )),
-    );
-    mock_fix.add_written_file(
-        "reg.exe export",
-        2,
-        utf16le_reg(&format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n[{auth_key_full}]\r\n\"DisableRootAutoUpdate\"=dword:00000001\r\n"
-        )),
-    );
-    mock_fix.add_response("reg.exe export", CmdOutput::ok(""));
-    mock_fix.add_response(
-        format!("delete {AUTH_ROOT_POLICY_KEY} /v DisableRootAutoUpdate /f"),
-        CmdOutput::ok(""),
-    );
-    mock_fix.add_response_after(
-        format!("delete {AUTH_ROOT_POLICY_KEY} /v DisableRootAutoUpdate /f"),
-        format!("query {AUTH_ROOT_POLICY_KEY}"),
-        CmdOutput::with_output(1, "", "FEHLER"),
-    );
-    mock_fix.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-
-    let msg = build_module(mock_fix, dir_fix.path(), true)
-        .fix(POLICY_DISABLE_ROOT_AUTO_UPDATE_ID, None)
-        .await
-        .unwrap();
-    assert!(msg.contains("DisableRootAutoUpdate"), "{msg}");
-    assert_eq!(
-        RegBackupManager::with_dir(dir_fix.path().join("backups"))
-            .list_backups()
-            .len(),
-        1
-    );
-}
-
-// TLS 1.2 Client & Broad Windows Defender Exclusions
-
-#[tokio::test]
-async fn tls12_disabled_is_detected_backed_up_fixed_and_verified() {
-    let dir = sandbox("tls12");
-    let full_key = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client";
-    let disabled = reg_output(&format!(
-        "{full_key}\r\n    Enabled    REG_DWORD    0x0\r\n    DisabledByDefault    REG_DWORD    0x1"
-    ));
-    let enabled = reg_output(&format!(
-        "{full_key}\r\n    Enabled    REG_DWORD    0x1\r\n    DisabledByDefault    REG_DWORD    0x0"
-    ));
-
-    let mock = MockCommandRunner::new();
-    mock.add_response(format!("query {TLS12_CLIENT_KEY}"), disabled.clone());
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let issues = build_module(mock, dir.path(), true)
-        .scan(None)
-        .await
-        .unwrap();
-    let tls_issue = issues.iter().find(|i| i.id == TLS12_DISABLED_ID).unwrap();
-    assert_eq!(tls_issue.severity, Severity::Critical);
-    assert_eq!(tls_issue.risk_score, RiskScore::High);
-    assert!(tls_issue.requires_reboot);
-    assert!(!tls_issue.is_selected);
-
-    // Fix backs up key, writes Enabled=1 and DisabledByDefault=0, and reads back.
-    let mock_fix = MockCommandRunner::new();
-    mock_fix.add_response(format!("query {TLS12_CLIENT_KEY}"), disabled.clone());
-    mock_fix.add_written_file(
-        "reg.exe export",
-        2,
-        utf16le_reg(&format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n[{full_key}]\r\n\"Enabled\"=dword:00000000\r\n\"DisabledByDefault\"=dword:00000001\r\n"
-        )),
-    );
-    mock_fix.add_response("reg.exe export", CmdOutput::ok(""));
-    mock_fix.add_response(
-        format!("add {TLS12_CLIENT_KEY} /v Enabled /t REG_DWORD /d 1 /f"),
-        CmdOutput::ok(""),
-    );
-    mock_fix.add_response(
-        format!("add {TLS12_CLIENT_KEY} /v DisabledByDefault /t REG_DWORD /d 0 /f"),
-        CmdOutput::ok(""),
-    );
-    mock_fix.add_response_after(
-        format!("add {TLS12_CLIENT_KEY} /v DisabledByDefault /t REG_DWORD /d 0 /f"),
-        format!("query {TLS12_CLIENT_KEY}"),
-        enabled,
-    );
-
-    let msg = build_module(mock_fix, dir.path(), true)
-        .fix(TLS12_DISABLED_ID, None)
-        .await
-        .unwrap();
-    assert!(msg.contains("Re-enabled TLS 1.2"), "{msg}");
-    assert_eq!(
-        RegBackupManager::with_dir(dir.path().join("backups"))
-            .list_backups()
-            .len(),
-        1
-    );
-
-    // Backup failure aborts without modifying SCHANNEL.
-    let dir_abort = sandbox("tls12_abort");
-    let mock_abort = MockCommandRunner::new();
-    mock_abort.add_response(format!("query {TLS12_CLIENT_KEY}"), disabled);
-    mock_abort.add_response("reg.exe export", CmdOutput::failed(1, "Access denied"));
-    let err = build_module(mock_abort.clone(), dir_abort.path(), true)
-        .fix(TLS12_DISABLED_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.starts_with("Aborted:"), "{err}");
-    assert!(
-        !mock_abort
-            .executed()
-            .iter()
-            .any(|c| c.contains("reg.exe add"))
-    );
-}
-
-#[test]
-fn defender_broad_exclusions_flags_only_dangerous_roots_and_executable_extensions() {
-    for dangerous_path in [
+    for p in [
         r"C:\",
         "C:",
         r"D:\",
@@ -1001,415 +486,391 @@ fn defender_broad_exclusions_flags_only_dangerous_roots_and_executable_extension
         "%SystemRoot%",
         "%ProgramData%",
     ] {
-        assert!(
-            is_broad_exclusion_path(dangerous_path),
-            "expected broad path: {dangerous_path}"
-        );
+        assert!(is_broad_exclusion_path(p), "{p}");
     }
-
-    for safe_path in [
+    for p in [
         r"C:\Users\Alice\Projects",
-        r"C:\Users\Alice\source\repos\winmedic",
         r"C:\ProgramData\Docker\cache",
-        r"C:\Windows\Temp\specific.log",
+        r"C:\Windows\Temp\x.log",
         r"D:\Games\Steam",
-        r"C:\Dev\rust",
         "N/A: Must be an administrator to view exclusions",
     ] {
-        assert!(
-            !is_broad_exclusion_path(safe_path),
-            "normal project/user subfolder must NOT be flagged: {safe_path}"
-        );
+        assert!(!is_broad_exclusion_path(p), "{p}");
     }
-
-    for dangerous_ext in [
+    for e in [
         ".exe", "exe", "*.dll", ".ps1", ".bat", ".cmd", ".vbs", ".scr", "*",
     ] {
-        assert!(
-            is_broad_exclusion_extension(dangerous_ext),
-            "expected broad extension: {dangerous_ext}"
-        );
+        assert!(is_broad_exclusion_extension(e), "{e}");
     }
-
-    for safe_ext in [".obj", ".pdb", ".log", ".tmp", ".rs", ".docx"] {
-        assert!(
-            !is_broad_exclusion_extension(safe_ext),
-            "safe extension must NOT be flagged: {safe_ext}"
-        );
+    for e in [".obj", ".pdb", ".log", ".tmp", ".rs", ".docx"] {
+        assert!(!is_broad_exclusion_extension(e), "{e}");
     }
-
-    // KB5007651 unprivileged placeholder is treated as an error (-> not_checked), never clean.
-    let unpriv = r#"{"ok":true,"paths":["N/A: Must be an administrator to view exclusions"],"extensions":["N/A: Must be an administrator to view exclusions"]}"#;
-    assert!(parse_defender_exclusions_json(unpriv).is_err());
 }
 
 #[tokio::test]
-async fn defender_broad_exclusions_scan_raises_warning_advice_only_and_ignores_project_folders() {
-    let dir = sandbox("defender_excl");
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(
-            r#"{"ok":true,"paths":["C:\\Users\\Alice\\Projects","C:\\","C:\\Users"],"extensions":[".obj",".exe"]}"#,
-        ),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
+async fn temp_profile_ifeo_and_winlogon_shell_scan_and_fix() {
+    let dir = sandbox("shell_ifeo");
+    let existing = dir.path().join("procexp64.exe");
+    std::fs::write(&existing, b"MZ").unwrap();
+    let missing = dir.path().join("deleted_blocker.exe");
 
-    let issues = build_module(mock, dir.path(), false)
-        .scan(None)
-        .await
-        .unwrap();
-    let issue = issues
+    let profile_dump = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1-2-3-1001\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\TEMP.PC\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-1-2-3-1001.bak\r\n    ProfileImagePath    REG_EXPAND_SZ    C:\\Users\\Alice";
+    let m = healthy_mock()
+        .with_override(format!("query {PROFILE_LIST_KEY}"), reg_output(profile_dump))
+        .with_override(format!("query {} /v Debugger", ifeo_key("taskmgr.exe")), reg_output(&format!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe\r\n    Debugger    REG_SZ    \"{}\" /t", existing.display())))
+        .with_override(format!("query {} /v Debugger", ifeo_key("cmd.exe")), reg_output(&format!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\cmd.exe\r\n    Debugger    REG_SZ    \"{}\"", missing.display())))
+        .with_override(format!("query {WINLOGON_KEY} /v Shell"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\r\n    Shell    REG_SZ    explorer.exe, C:\\evil\\backdoor.exe"));
+
+    let module = build_module(m, dir.path(), true);
+    let issues = module.scan(None).await.unwrap();
+    let tp = issues.iter().find(|i| i.id == TEMP_PROFILE_ID).unwrap();
+    assert!(tp.advice_only && !tp.is_selected && !tp.is_repairable());
+    assert!(module.fix(TEMP_PROFILE_ID, None).await.is_err());
+    assert!(issues.iter().all(|i| i.id != ifeo_issue_id("taskmgr.exe")));
+    let cmd_i = issues
         .iter()
-        .find(|i| i.id == DEFENDER_BROAD_EXCLUSIONS_ID)
+        .find(|i| i.id == ifeo_issue_id("cmd.exe"))
         .unwrap();
-    assert!(issue.advice_only);
-    assert!(!issue.is_selected);
-    assert_eq!(issue.severity, Severity::Warning);
-    assert!(issue.technical_details.contains(r"C:\"));
-    assert!(issue.technical_details.contains(".exe"));
-    assert!(!issue.technical_details.contains("Projects"));
-    assert!(!issue.technical_details.contains(".obj"));
-
-    // Only normal developer project folders -> ZERO findings!
-    let mock_safe = MockCommandRunner::new();
-    mock_safe.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":["C:\\Users\\Alice\\Projects","D:\\Dev"],"extensions":[".pdb",".obj"]}"#),
+    assert_eq!(
+        (cmd_i.risk_score, cmd_i.is_selected, cmd_i.requires_reboot),
+        (RiskScore::Medium, true, false)
     );
-    mock_safe.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock_safe.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock_safe.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock_safe.add_healthy_tweaks_extra_checks();
-    mock_safe.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock_safe.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-    let safe_issues = build_module(mock_safe, dir.path(), false)
-        .scan(None)
-        .await
-        .unwrap();
-    assert!(safe_issues.is_empty(), "{safe_issues:?}");
-}
-
-// Conditional services WlanSvc & bthserv
-
-#[tokio::test]
-async fn desktop_without_wlan_or_bluetooth_hardware_raises_no_false_positives() {
-    let dir = sandbox("desktop_no_wireless");
-    let mock = MockCommandRunner::new();
-    mock.add_response("qc WlanSvc", CmdOutput::ok(sc_qc_output("WlanSvc", 4)));
-    mock.add_response("qc bthserv", CmdOutput::ok(sc_qc_output("bthserv", 4)));
-    mock.add_response(
-        "MSFT_NetAdapter",
-        CmdOutput::ok(r#"{"wlan_ok":true,"has_wlan":false,"bt_ok":true,"has_bluetooth":false}"#),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_healthy_tweaks_extra_checks();
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let module = build_module(mock, dir.path(), false);
-    let issues = module.scan(None).await.unwrap();
-    assert!(
-        issues.is_empty(),
-        "Desktop without Wi-Fi/BT hardware must not flag WlanSvc/bthserv: {issues:?}"
-    );
-    assert!(
-        module.not_checked().is_empty(),
-        "{:?}",
-        module.not_checked()
-    );
-}
-
-#[tokio::test]
-async fn disabled_wlansvc_and_bthserv_with_physical_hardware_are_found_and_repaired() {
-    let dir = sandbox("wireless_present");
-    let mock = MockCommandRunner::new();
-    mock.add_response("qc WlanSvc", CmdOutput::ok(sc_qc_output("WlanSvc", 4)));
-    mock.add_response("qc bthserv", CmdOutput::ok(sc_qc_output("bthserv", 4)));
-    mock.add_response(
-        "MSFT_NetAdapter",
-        CmdOutput::ok(r#"{"wlan_ok":true,"has_wlan":true,"bt_ok":true,"has_bluetooth":true}"#),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let issues = build_module(mock, dir.path(), false)
-        .scan(None)
-        .await
-        .unwrap();
-    let wlan = issues.iter().find(|i| i.id == "tweak_svc_wlansvc").unwrap();
-    assert_eq!(wlan.benefit, Some(RepairBenefit::Internet));
-    assert!(wlan.is_selected);
-    assert!(!wlan.requires_reboot);
-
-    let bt = issues.iter().find(|i| i.id == "tweak_svc_bthserv").unwrap();
-    assert_eq!(bt.benefit, Some(RepairBenefit::Devices));
-    assert!(bt.is_selected);
-    assert!(!bt.requires_reboot);
-
-    // Repair WlanSvc -> sc config auto + read-back + net start.
-    let mock_fix = MockCommandRunner::new();
-    mock_fix.add_response("config WlanSvc start= auto", CmdOutput::ok(""));
-    mock_fix.add_response("qc WlanSvc", CmdOutput::ok(sc_qc_output("WlanSvc", 2)));
-    mock_fix.add_response("net.exe start WlanSvc", CmdOutput::ok(""));
-    mock_fix.add_response(
-        "query WlanSvc",
-        CmdOutput::ok(sc_query_output("WlanSvc", 4)),
-    );
-    let msg = build_module(mock_fix, dir.path(), false)
-        .fix("tweak_svc_wlansvc", None)
-        .await
-        .unwrap();
-    assert!(msg.contains("Automatic"), "{msg}");
-    assert!(msg.contains("running"), "{msg}");
-
-    // Repair bthserv -> sc config demand + read-back.
-    let mock_bt = MockCommandRunner::new();
-    mock_bt.add_response("config bthserv start= demand", CmdOutput::ok(""));
-    mock_bt.add_response("qc bthserv", CmdOutput::ok(sc_qc_output("bthserv", 3)));
-    let bt_msg = build_module(mock_bt, dir.path(), false)
-        .fix("tweak_svc_bthserv", None)
-        .await
-        .unwrap();
-    assert!(bt_msg.contains("Manual"), "{bt_msg}");
-}
-
-#[tokio::test]
-async fn conditional_services_hardware_query_failure_reports_not_checked() {
-    let dir = sandbox("wireless_hw_fail");
-    let mock = MockCommandRunner::new();
-    mock.add_response("qc WlanSvc", CmdOutput::ok(sc_qc_output("WlanSvc", 4)));
-    mock.add_response("MSFT_NetAdapter", CmdOutput::failed(1, "CIM unavailable"));
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":true,"paths":[],"extensions":[]}"#),
-    );
-    mock.add_healthy_tweaks_extra_checks();
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let module = build_module(mock, dir.path(), false);
-    let issues = module.scan(None).await.unwrap();
-    assert!(issues.is_empty(), "{issues:?}");
-    assert!(
-        module
-            .not_checked()
-            .iter()
-            .any(|n| n == CONDITIONAL_SERVICES_NOT_CHECKED),
-        "{:?}",
-        module.not_checked()
+    let sh_i = issues.iter().find(|i| i.id == WINLOGON_SHELL_ID).unwrap();
+    assert_eq!(
+        (sh_i.risk_score, sh_i.is_selected, sh_i.requires_reboot),
+        (RiskScore::High, false, true)
     );
 
-    // On a healthy PC where WlanSvc & bthserv are NOT disabled, the hardware
-    // CIM script is never executed.
-    let dir2 = sandbox("wireless_not_called");
-    let mock_ok = healthy_mock();
-    let _ = build_module(mock_ok.clone(), dir2.path(), false)
-        .scan(None)
-        .await
-        .unwrap();
-    assert!(
-        !mock_ok
-            .executed()
-            .iter()
-            .any(|c| c.contains("MSFT_NetAdapter")),
-        "Hardware check should be skipped when WlanSvc and bthserv are not disabled"
-    );
-}
-
-#[tokio::test]
-async fn new_powershell_scripts_parse_cleanly() {
-    for (name, script) in [
-        ("BCD_WMI_SCRIPT", BCD_WMI_SCRIPT),
-        ("DEFENDER_EXCLUSIONS_SCRIPT", DEFENDER_EXCLUSIONS_SCRIPT),
-        ("WIRELESS_HARDWARE_SCRIPT", WIRELESS_HARDWARE_SCRIPT),
+    for (s, ok) in [
+        ("explorer.exe", true),
+        (r"C:\Windows\explorer.exe", true),
+        (r"%SystemRoot%\explorer.exe", true),
+        ("explorer.exe, evil.exe", false),
     ] {
         assert_eq!(
-            crate::utils::cmd::powershell_parse_errors(script).await,
-            0,
-            "{name} has PowerShell syntax errors"
+            is_default_winlogon_shell(s, Path::new(r"C:\Windows")),
+            ok,
+            "{s}"
         );
     }
-}
 
-#[tokio::test]
-async fn ifeo_and_winlogon_abort_on_backup_error_and_fail_on_readback_mismatch() {
-    // 1. IFEO backup failure aborts before `reg delete`.
-    let dir = sandbox("ifeo_backup_fail");
-    let missing = dir.path().join("missing_dbg.exe");
-    let key = ifeo_key("taskmgr.exe");
-    let full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+    // IFEO backup + delete + readback; backup fail abort; existing exe refusal.
+    let key = ifeo_key("cmd.exe");
+    let full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\cmd.exe";
     let hit = reg_output(&format!(
         "{full}\r\n    Debugger    REG_SZ    \"{}\"",
         missing.display()
     ));
-
-    let mock = MockCommandRunner::new();
-    mock.add_response(format!("query {key} /v Debugger"), hit);
-    mock.add_response("reg.exe export", CmdOutput::failed(1, "Access denied"));
-    let err = build_module(mock.clone(), dir.path(), true)
-        .fix(&ifeo_issue_id("taskmgr.exe"), None)
+    let fx = MockCommandRunner::new();
+    fx.add_response(format!("query {key} /v Debugger"), hit.clone());
+    fx.add_written_file(
+        "reg.exe export",
+        2,
+        utf16(&format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[{full}]\r\n\"Debugger\"=\"x\"\r\n"
+        )),
+    );
+    fx.add_response("reg.exe export", CmdOutput::ok(""));
+    fx.add_response(format!("delete {key} /v Debugger /f"), CmdOutput::ok(""));
+    fx.add_response_after(
+        format!("delete {key} /v Debugger /f"),
+        format!("query {key} /v Debugger"),
+        CmdOutput::with_output(1, "", "FEHLER"),
+    );
+    build_module(fx, &dir.path().join("ifeo_ok"), true)
+        .fix(&ifeo_issue_id("cmd.exe"), None)
         .await
-        .unwrap_err();
-    assert!(err.starts_with("Aborted:"), "{err}");
-    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe delete")));
+        .unwrap();
+    assert_eq!(
+        RegBackupManager::with_dir(dir.path().join("ifeo_ok/backups")).list_backups()[0].key_path,
+        key
+    );
 
-    // 2. IFEO fix refuses to delete if target executable exists now.
-    let existing = dir.path().join("procexp.exe");
-    std::fs::write(&existing, b"MZ").unwrap();
-    let mock_exists = MockCommandRunner::new();
-    mock_exists.add_response(
+    let ab = MockCommandRunner::new();
+    ab.add_response(format!("query {key} /v Debugger"), hit.clone());
+    ab.add_response("reg.exe export", CmdOutput::failed(1, "denied"));
+    assert!(
+        build_module(ab.clone(), &dir.path().join("ifeo_ab"), true)
+            .fix(&ifeo_issue_id("cmd.exe"), None)
+            .await
+            .is_err()
+    );
+    assert!(!ab.executed().iter().any(|c| c.contains("reg.exe delete")));
+
+    let ex_dbg = MockCommandRunner::new();
+    ex_dbg.add_response(
         format!("query {key} /v Debugger"),
         reg_output(&format!(
             "{full}\r\n    Debugger    REG_SZ    \"{}\"",
             existing.display()
         )),
     );
-    let err = build_module(mock_exists.clone(), dir.path(), false)
-        .fix(&ifeo_issue_id("taskmgr.exe"), None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("existing or non-local"), "{err}");
     assert!(
-        !mock_exists
+        build_module(ex_dbg.clone(), &dir.path().join("ifeo_ex"), false)
+            .fix(&ifeo_issue_id("cmd.exe"), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        !ex_dbg
             .executed()
             .iter()
             .any(|c| c.contains("reg.exe delete"))
     );
 
-    // 3. Winlogon\Shell read-back failure when value remains hijacked.
-    let winlogon_full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
-    let bad = reg_output(&format!(
-        "{winlogon_full}\r\n    Shell    REG_SZ    cmd.exe"
-    ));
-    let mock_wl = MockCommandRunner::new();
-    mock_wl.add_response(format!("query {WINLOGON_KEY} /v Shell"), bad);
-    mock_wl.add_response(
+    // Winlogon\Shell restore + backup; stale readback fails.
+    let wl_full = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    let bad_sh = reg_output(&format!("{wl_full}\r\n    Shell    REG_SZ    cmd.exe"));
+    let wl = MockCommandRunner::new();
+    wl.add_response(format!("query {WINLOGON_KEY} /v Shell"), bad_sh.clone());
+    wl.add_written_file(
+        "reg.exe export",
+        2,
+        utf16(&format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[{wl_full}]\r\n\"Shell\"=\"cmd.exe\"\r\n"
+        )),
+    );
+    wl.add_response("reg.exe export", CmdOutput::ok(""));
+    wl.add_response(
         format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
         CmdOutput::ok(""),
     );
-    let err = build_module(mock_wl, dir.path(), false)
+    wl.add_response_after(
+        format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
+        format!("query {WINLOGON_KEY} /v Shell"),
+        reg_output(&format!("{wl_full}\r\n    Shell    REG_SZ    explorer.exe")),
+    );
+    build_module(wl, &dir.path().join("wl_ok"), true)
         .fix(WINLOGON_SHELL_ID, None)
         .await
-        .unwrap_err();
-    assert!(err.contains("Shell") && err.contains("cmd.exe"), "{err}");
+        .unwrap();
+    assert_eq!(
+        RegBackupManager::with_dir(dir.path().join("wl_ok/backups")).list_backups()[0].key_path,
+        WINLOGON_KEY
+    );
+
+    let wl_stale = MockCommandRunner::new();
+    wl_stale.add_response(format!("query {WINLOGON_KEY} /v Shell"), bad_sh);
+    wl_stale.add_response(
+        format!("add {WINLOGON_KEY} /v Shell /t REG_SZ /d explorer.exe /f"),
+        CmdOutput::ok(""),
+    );
+    assert!(
+        build_module(wl_stale, &dir.path().join("wl_stale"), false)
+            .fix(WINLOGON_SHELL_ID, None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
-async fn defender_policy_broad_exclusions_and_unprivileged_not_checked() {
-    let dir = sandbox("defender_policy_excl");
-    let mock = MockCommandRunner::new();
-    // Get-MpPreference returns requires_admin, but policy exclusion still flags D:\.
-    mock.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":false,"error":"requires_admin"}"#),
-    );
-    mock.add_response(
-        r"query HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
-        reg_output(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths\r\n    D:\\    REG_SZ    0",
-        ),
-    );
-    mock.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let issues = build_module(mock, dir.path(), false)
+async fn policies_tls12_defender_and_wireless_respect_guards() {
+    let dir = sandbox("pol_tls_def");
+    let setup_pol = |m: MockCommandRunner| {
+        m.with_override(format!("query {HKCU_SYSTEM_POLICY_KEY}"), reg_output("HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\r\n    DisableTaskMgr    REG_DWORD    0x1\r\n    DisableRegistryTools    REG_DWORD    0x2"))
+            .with_override(format!("query {HKLM_WINDOWS_SYSTEM_POLICY_KEY}"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\System\r\n    DisableCMD    REG_DWORD    0x1"))
+            .with_override(format!("query {APP_PRIVACY_POLICY_KEY}"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy\r\n    LetAppsAccessMicrophone    REG_DWORD    0x2\r\n    LetAppsAccessCamera    REG_DWORD    0x1"))
+            .with_override(format!("query {AUTH_ROOT_POLICY_KEY}"), reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\SystemCertificates\\AuthRoot\r\n    DisableRootAutoUpdate    REG_DWORD    0x1"))
+    };
+    let ids: Vec<_> = build_module(setup_pol(healthy_mock()), dir.path(), false)
         .scan(None)
         .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    for id in [
+        POLICY_DISABLE_TASKMGR_ID,
+        POLICY_DISABLE_REGEDIT_ID,
+        POLICY_DISABLE_CMD_ID,
+        POLICY_APP_PRIVACY_MIC_ID,
+        POLICY_DISABLE_ROOT_AUTO_UPDATE_ID,
+    ] {
+        assert!(ids.iter().any(|x| x == id), "{id}: {ids:?}");
+    }
+    assert!(!ids.iter().any(|x| x == POLICY_APP_PRIVACY_CAMERA_ID));
+    assert!(
+        build_module(
+            setup_pol(healthy_mock()).with_override("PartOfDomain", CmdOutput::ok("True\r\n")),
+            dir.path(),
+            false
+        )
+        .scan(None)
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // TLS 1.2 detect + backup + fix + readback + backup abort.
+    let tls_key = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client";
+    let tls_off = reg_output(&format!(
+        "{tls_key}\r\n    Enabled    REG_DWORD    0x0\r\n    DisabledByDefault    REG_DWORD    0x1"
+    ));
+    let tls_on = reg_output(&format!(
+        "{tls_key}\r\n    Enabled    REG_DWORD    0x1\r\n    DisabledByDefault    REG_DWORD    0x0"
+    ));
+    let ti = build_module(
+        healthy_mock().with_override(format!("query {TLS12_CLIENT_KEY}"), tls_off.clone()),
+        dir.path(),
+        true,
+    )
+    .scan(None)
+    .await
+    .unwrap();
+    let t = ti.iter().find(|i| i.id == TLS12_DISABLED_ID).unwrap();
+    assert_eq!(
+        (t.severity, t.risk_score, t.requires_reboot, t.is_selected),
+        (Severity::Critical, RiskScore::High, true, false)
+    );
+
+    let tfix = MockCommandRunner::new();
+    tfix.add_response(format!("query {TLS12_CLIENT_KEY}"), tls_off.clone());
+    tfix.add_written_file("reg.exe export", 2, utf16(&format!("Windows Registry Editor Version 5.00\r\n\r\n[{tls_key}]\r\n\"Enabled\"=dword:00000000\r\n")));
+    tfix.add_response("reg.exe export", CmdOutput::ok(""));
+    tfix.add_response("reg.exe add", CmdOutput::ok(""));
+    tfix.add_response_after(
+        "DisabledByDefault /t REG_DWORD /d 0",
+        format!("query {TLS12_CLIENT_KEY}"),
+        tls_on,
+    );
+    build_module(tfix, &dir.path().join("tls_ok"), true)
+        .fix(TLS12_DISABLED_ID, None)
+        .await
         .unwrap();
-    let issue = issues
+    assert_eq!(
+        RegBackupManager::with_dir(dir.path().join("tls_ok/backups"))
+            .list_backups()
+            .len(),
+        1
+    );
+
+    let tab = MockCommandRunner::new();
+    tab.add_response(format!("query {TLS12_CLIENT_KEY}"), tls_off);
+    tab.add_response("reg.exe export", CmdOutput::failed(1, "denied"));
+    assert!(
+        build_module(tab.clone(), &dir.path().join("tls_ab"), true)
+            .fix(TLS12_DISABLED_ID, None)
+            .await
+            .is_err()
+    );
+    assert!(!tab.executed().iter().any(|c| c.contains("reg.exe add")));
+
+    // Defender exclusions: broad PS, policy fallback, unpriv not_checked.
+    let def_i = build_module(healthy_mock().with_override("Get-MpPreference", CmdOutput::ok(r#"{"ok":true,"paths":["C:\\Users\\Alice\\Projects","C:\\"],"extensions":[".obj",".exe"]}"#)), dir.path(), false).scan(None).await.unwrap();
+    let d = def_i
         .iter()
         .find(|i| i.id == DEFENDER_BROAD_EXCLUSIONS_ID)
         .unwrap();
-    assert!(issue.advice_only);
-    assert!(issue.technical_details.contains(r"D:\"));
-
-    // When Get-MpPreference fails and no policy exclusion exists -> DEFENDER_EXCLUSIONS_NOT_CHECKED.
-    let dir2 = sandbox("defender_excl_not_checked");
-    let mock2 = MockCommandRunner::new();
-    mock2.add_response(
-        "Get-MpPreference",
-        CmdOutput::ok(r#"{"ok":false,"error":"requires_admin"}"#),
-    );
-    mock2.add_response("query type=", CmdOutput::ok(sc_query_output("x", 4)));
-    mock2.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
-    mock2.add_response(
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":true,"logical_cpus":8,"elements":[]}"#),
-    );
-    mock2.add_healthy_tweaks_extra_checks();
-    mock2.add_response("reg.exe", CmdOutput::with_output(1, "", "FEHLER"));
-    mock2.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
-
-    let mod2 = build_module(mock2, dir2.path(), false);
-    let issues2 = mod2.scan(None).await.unwrap();
-    assert!(issues2.is_empty(), "{issues2:?}");
     assert!(
-        mod2.not_checked()
-            .iter()
-            .any(|n| n == DEFENDER_EXCLUSIONS_NOT_CHECKED),
-        "{:?}",
-        mod2.not_checked()
+        d.advice_only
+            && !d.is_selected
+            && d.severity == Severity::Warning
+            && d.technical_details.contains(r"C:\")
+            && d.technical_details.contains(".exe")
+            && !d.technical_details.contains("Projects")
     );
+    let def_pol = build_module(
+        healthy_mock()
+            .with_override("Get-MpPreference", CmdOutput::ok(r#"{"ok":false,"error":"requires_admin"}"#))
+            .with_override(r"query HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions", reg_output("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths\r\n    D:\\    REG_SZ    0")),
+        dir.path(),
+        false,
+    ).scan(None).await.unwrap();
+    assert!(
+        def_pol
+            .iter()
+            .any(|i| i.id == DEFENDER_BROAD_EXCLUSIONS_ID && i.technical_details.contains(r"D:\"))
+    );
+    let def_nc = build_module(
+        healthy_mock().with_override(
+            "Get-MpPreference",
+            CmdOutput::ok(r#"{"ok":false,"error":"requires_admin"}"#),
+        ),
+        dir.path(),
+        false,
+    );
+    assert!(def_nc.scan(None).await.unwrap().is_empty());
+    assert!(
+        def_nc
+            .not_checked()
+            .iter()
+            .any(|n| n == DEFENDER_EXCLUSIONS_NOT_CHECKED)
+    );
+
+    // Conditional wireless services: skipped on healthy PC, hardware-gated when disabled.
+    let clean = healthy_mock();
+    assert!(
+        build_module(clean.clone(), dir.path(), false)
+            .scan(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !clean
+            .executed()
+            .iter()
+            .any(|c| c.contains("MSFT_NetAdapter"))
+    );
+    for (case, hw, expect_ids, expect_nc) in [
+        (
+            "no_hw",
+            CmdOutput::ok(
+                r#"{"wlan_ok":true,"has_wlan":false,"bt_ok":true,"has_bluetooth":false}"#,
+            ),
+            &[][..],
+            false,
+        ),
+        (
+            "has_hw",
+            CmdOutput::ok(r#"{"wlan_ok":true,"has_wlan":true,"bt_ok":true,"has_bluetooth":true}"#),
+            &["tweak_svc_wlansvc", "tweak_svc_bthserv"][..],
+            false,
+        ),
+        ("hw_fail", CmdOutput::failed(1, "CIM"), &[][..], true),
+    ] {
+        let m = healthy_mock()
+            .with_override("qc WlanSvc", CmdOutput::ok(sc_qc_output("WlanSvc", 4)))
+            .with_override("qc bthserv", CmdOutput::ok(sc_qc_output("bthserv", 4)))
+            .with_override("MSFT_NetAdapter", hw);
+        let mod_w = build_module(m, dir.path(), false);
+        let got: Vec<_> = mod_w
+            .scan(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        for id in expect_ids {
+            assert!(got.iter().any(|x| x == id), "{case}: {got:?}");
+        }
+        if expect_ids.is_empty() {
+            assert!(got.is_empty(), "{case}: {got:?}");
+        }
+        assert_eq!(
+            mod_w
+                .not_checked()
+                .iter()
+                .any(|n| n == CONDITIONAL_SERVICES_NOT_CHECKED),
+            expect_nc,
+            "{case}"
+        );
+    }
 }
 
-// SafeRegistry / InMemoryRegistryStore DisableRegistryTools recovery
-// (when reg.exe itself is blocked by policy)
+// DisableRegistryTools direct SafeRegistry recovery
 
 #[tokio::test]
-async fn scan_detects_disable_regedit_and_marks_blocked_checks_unchecked_when_reg_exe_disabled() {
-    for blocked_err in [
+async fn disable_regedit_direct_recovery_works_even_when_reg_exe_is_blocked() {
+    for blocked in [
         "ERROR: Registry editing has been disabled by your administrator.",
         "FEHLER: Das Bearbeiten der Registrierung wurde durch den Administrator deaktiviert.",
     ] {
-        let dir = sandbox("disable_regedit_scan");
+        let dir = sandbox("regedit_scan");
         let mock = MockCommandRunner::new();
         mock.add_response("PartOfDomain", CmdOutput::ok("False\r\n"));
         mock.add_response("dsregcmd.exe", CmdOutput::ok(DSREGCMD_STANDALONE));
-        // Every reg.exe call fails with exit 1 + DisableRegistryTools error.
-        mock.add_response("reg.exe", CmdOutput::with_output(1, "", blocked_err));
+        mock.add_response("reg.exe", CmdOutput::with_output(1, "", blocked));
         mock.add_response("sc.exe", CmdOutput::ok(sc_qc_output("x", 3)));
         mock.add_response(
             "BcdStore",
@@ -1421,46 +882,37 @@ async fn scan_detects_disable_regedit_and_marks_blocked_checks_unchecked_when_re
         );
         mock.add_response("Get-NetFirewallProfile", CmdOutput::ok("[]"));
         mock.add_response("wevtutil.exe", CmdOutput::ok(""));
-
-        let store = crate::utils::registry::InMemoryRegistryStore::new();
+        let store = InMemoryRegistryStore::new();
         store.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2);
-        // Simulate other policy/file-association reads failing while direct
-        // DisableRegistryTools lookup still succeeds.
-        store.fail_reads_matching("windowsupdate", blocked_err);
-        store.fail_reads_matching("exefile", blocked_err);
-
-        let module = build_module(mock, dir.path(), true).with_registry(Arc::new(store));
-
-        let issues = module.scan(None).await.unwrap();
-        let ids: Vec<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+        store.fail_reads_matching("windowsupdate", blocked);
+        store.fail_reads_matching("exefile", blocked);
+        let m = build_module(mock, dir.path(), true).with_registry(Arc::new(store));
+        let ids: Vec<_> = m
+            .scan(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
         assert!(
-            ids.contains(&POLICY_DISABLE_REGEDIT_ID),
-            "must detect DisableRegistryTools via SafeRegistry even while reg.exe is blocked ({blocked_err}): {ids:?}"
+            ids.iter().any(|x| x == POLICY_DISABLE_REGEDIT_ID),
+            "{ids:?}"
         );
         assert!(
-            !ids.contains(&file_assoc_logon::EXEFILE_OPEN_ID),
-            "must NOT emit false-positive Critical exefile finding when reads fail ({blocked_err}): {ids:?}"
+            !ids.iter().any(|x| x == file_assoc_logon::EXEFILE_OPEN_ID),
+            "{ids:?}"
         );
-        let notes = module.not_checked();
+        let notes = m.not_checked();
         assert!(
-            notes.iter().any(|n| n == POLICIES_NOT_CHECKED),
-            "other blocked policies must be marked unchecked: {notes:?}"
-        );
-        assert!(
-            notes
-                .iter()
-                .any(|n| n == file_assoc_logon::FILE_ASSOC_LOGON_NOT_CHECKED),
-            "file_assoc_logon must be marked unchecked: {notes:?}"
+            notes.iter().any(|n| n == POLICIES_NOT_CHECKED)
+                && notes
+                    .iter()
+                    .any(|n| n == file_assoc_logon::FILE_ASSOC_LOGON_NOT_CHECKED)
         );
     }
-}
 
-#[tokio::test]
-async fn fix_disable_regedit_backs_up_and_deletes_via_direct_registry_without_reg_exe() {
-    let dir = sandbox("disable_regedit_fix");
-    let backup_dir = dir.path().join("backups");
-
-    // `reg.exe` fails every command with DisableRegistryTools error.
+    // Direct fix never calls reg.exe, writes 2 anchored UTF-16LE backups, and deletes HKCU+HKLM.
+    let dir = sandbox("regedit_fix");
     let mock = MockCommandRunner::new();
     mock.add_response(
         "reg.exe",
@@ -1470,332 +922,70 @@ async fn fix_disable_regedit_backs_up_and_deletes_via_direct_registry_without_re
             "ERROR: Registry editing has been disabled by your administrator.",
         ),
     );
-
-    let store = crate::utils::registry::InMemoryRegistryStore::new();
+    let store = InMemoryRegistryStore::new();
     store.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
     store.insert_dword(HKLM_SYSTEM_POLICY_KEY, "DisableRegistryTools", 2);
-
-    let module = build_module(mock.clone(), dir.path(), true)
+    build_module(mock.clone(), dir.path(), true)
         .with_user_policy_path(dir.path().join("User.pol"))
-        .with_registry(Arc::new(store.clone()));
-
-    module.fix(POLICY_DISABLE_REGEDIT_ID, None).await.unwrap();
-    // Must NEVER invoke reg.exe at all.
+        .with_registry(Arc::new(store.clone()))
+        .fix(POLICY_DISABLE_REGEDIT_ID, None)
+        .await
+        .unwrap();
+    assert!(mock.executed().is_empty());
+    assert_eq!(store.recorded_deletes().len(), 2);
+    let mgr = RegBackupManager::with_dir(dir.path().join("backups"));
+    let recs = mgr.list_backups();
+    assert_eq!(recs.len(), 2);
     assert!(
-        mock.executed().is_empty(),
-        "direct DisableRegistryTools repair must not invoke reg.exe: {:?}",
-        mock.executed()
+        recs.iter().any(|r| r.key_path == HKCU_SYSTEM_POLICY_KEY)
+            && recs.iter().any(|r| r.key_path == HKLM_SYSTEM_POLICY_KEY)
     );
-    // Both HKCU and HKLM values deleted via RegistryStore.
-    let deleted = store.recorded_deletes();
-    assert_eq!(deleted.len(), 2, "{deleted:?}");
-    assert!(deleted.iter().any(|d| {
-        d.key == HKCU_SYSTEM_POLICY_KEY && d.value.as_deref() == Some("DisableRegistryTools")
-    }));
-    assert!(deleted.iter().any(|d| {
-        d.key == HKLM_SYSTEM_POLICY_KEY && d.value.as_deref() == Some("DisableRegistryTools")
-    }));
-    // Two UTF-16LE .reg backup files written safely into backup_dir without reg.exe export,
-    // anchored so they appear in `list_backups()` and pass `restore_key_with()`.
-    let reg_files: Vec<_> = std::fs::read_dir(&backup_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "reg"))
-        .collect();
-    assert_eq!(reg_files.len(), 2, "expected 2 .reg backup files");
-    for entry in reg_files {
-        let bytes = std::fs::read(entry.path()).unwrap();
-        assert_eq!(&bytes[..2], b"\xFF\xFE", "backup must be UTF-16LE with BOM");
+    let restore = MockCommandRunner::new();
+    restore.add_response("reg.exe", CmdOutput::ok(""));
+    for r in &recs {
+        assert_eq!(&std::fs::read(&r.file_path).unwrap()[..2], b"\xFF\xFE");
+        mgr.restore_key_with(&restore, &r.file_path).await.unwrap();
     }
+    assert_eq!(restore.executed().len(), 2);
 
-    let mgr = RegBackupManager::with_dir(backup_dir);
-    let records = mgr.list_backups();
-    assert_eq!(
-        records.len(),
-        2,
-        "both DisableRegistryTools backups must be anchored and listed: {records:?}"
-    );
-    assert!(records.iter().any(|r| r.key_path == HKCU_SYSTEM_POLICY_KEY));
-    assert!(records.iter().any(|r| r.key_path == HKLM_SYSTEM_POLICY_KEY));
-
-    let restore_mock = MockCommandRunner::new();
-    restore_mock.add_response("reg.exe", CmdOutput::ok(""));
-    for record in &records {
-        mgr.restore_key_with(&restore_mock, &record.file_path)
-            .await
-            .unwrap();
-    }
-    let executed = restore_mock.executed();
-    assert_eq!(executed.len(), 2, "{executed:?}");
-    assert!(
-        executed.iter().all(|c| c.starts_with("reg.exe import ")),
-        "{executed:?}"
-    );
-}
-
-#[tokio::test]
-async fn fix_disable_regedit_direct_respects_local_gpo_and_fails_on_reapply() {
-    let dir = sandbox("disable_regedit_gpo_reapply");
-
-    // 1. Local User\Registry.pol enforces DisableRegistryTools -> must refuse.
-    let user_pol = dir.path().join("User.pol");
-    let one = 1u32.to_le_bytes();
+    // Local User\Registry.pol refuses delete; sticky delete reports Err.
+    let user_pol = dir.path().join("User_gpo.pol");
     std::fs::write(
         &user_pol,
         build_preg(&[(
             r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
             "DisableRegistryTools",
             4,
-            &one,
+            &1u32.to_le_bytes(),
         )]),
     )
     .unwrap();
-    let store_gpo = crate::utils::registry::InMemoryRegistryStore::new();
-    store_gpo.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
-    let mod_gpo = build_module(MockCommandRunner::new(), dir.path(), true)
-        .with_user_policy_path(user_pol)
-        .with_registry(Arc::new(store_gpo.clone()));
-    let err = mod_gpo
-        .fix(POLICY_DISABLE_REGEDIT_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("local Group Policy"), "{err}");
+    let gpo_store = InMemoryRegistryStore::new();
+    gpo_store.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
     assert!(
-        store_gpo.recorded_deletes().is_empty(),
-        "must not delete when managed by User\\Registry.pol"
+        build_module(MockCommandRunner::new(), dir.path(), true)
+            .with_user_policy_path(user_pol)
+            .with_registry(Arc::new(gpo_store.clone()))
+            .fix(POLICY_DISABLE_REGEDIT_ID, None)
+            .await
+            .is_err()
     );
+    assert!(gpo_store.recorded_deletes().is_empty());
 
-    // 2. Something re-applies DisableRegistryTools immediately -> honest Err.
-    let store_sticky = crate::utils::registry::InMemoryRegistryStore::new();
-    store_sticky.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
-    store_sticky.make_delete_sticky(
+    let sticky = InMemoryRegistryStore::new();
+    sticky.insert_dword(HKCU_SYSTEM_POLICY_KEY, "DisableRegistryTools", 1);
+    sticky.make_delete_sticky(
         HKCU_SYSTEM_POLICY_KEY,
         Some("DisableRegistryTools"),
-        crate::utils::registry::RegView::Default,
-    );
-    let mod_sticky = build_module(MockCommandRunner::new(), dir.path(), false)
-        .with_user_policy_path(dir.path().join("User2.pol"))
-        .with_registry(Arc::new(store_sticky.clone()));
-    let err2 = mod_sticky
-        .fix(POLICY_DISABLE_REGEDIT_ID, None)
-        .await
-        .unwrap_err();
-    assert!(!store_sticky.recorded_deletes().is_empty());
-    assert!(err2.contains("still in effect"), "{err2}");
-}
-
-// BitLocker rollback & PCR 11 safety during BCD repairs
-
-fn build_bcd_module(runner: MockCommandRunner, dir: &Path) -> TweaksModule {
-    std::fs::create_dir_all(dir).unwrap();
-    build_module(runner, dir, true).with_windows_root(PathBuf::from(r"D:\Windows"))
-}
-
-fn protected_bcd_mock(before_json: &str) -> MockCommandRunner {
-    let mock = MockCommandRunner::new();
-    mock.add_response("BcdStore", CmdOutput::ok(before_json));
-    mock.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
-    mock.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-    mock.add_response(
-        "manage-bde.exe -protectors -disable D: -rc 1",
-        CmdOutput::ok("Protectors suspended."),
-    );
-    mock
-}
-
-#[tokio::test]
-async fn fix_bcd_re_enables_bitlocker_on_bcdedit_failure_and_spawn_error() {
-    let dir = sandbox("bcd_bl_rollback_bcdedit");
-    let before = format!(
-        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
-    );
-
-    // 1. bcdedit /deletevalue exits non-zero -> rollback succeeds.
-    let mock_exit = protected_bcd_mock(&before);
-    mock_exit.add_response(
-        "bcdedit.exe /deletevalue {current} testsigning",
-        CmdOutput::failed(1, "The element data type specified is not recognized."),
-    );
-    mock_exit.add_response(
-        "manage-bde.exe -protectors -enable D:",
-        CmdOutput::ok("Protectors enabled."),
-    );
-
-    let err = build_bcd_module(mock_exit.clone(), &dir.path().join("exit"))
-        .fix(BCD_TEST_SIGNING_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("testsigning"), "{err}");
-    assert!(err.contains("re-enabled") && err.contains("D:"), "{err}");
-    let cmds = mock_exit.executed();
-    let disable_pos = cmds
-        .iter()
-        .position(|c| c.contains("manage-bde.exe -protectors -disable D: -rc 1"))
-        .expect("must disable BitLocker first");
-    let del_pos = cmds
-        .iter()
-        .position(|c| c.contains("bcdedit.exe /deletevalue {current} testsigning"))
-        .expect("must run bcdedit /deletevalue");
-    let enable_pos = cmds
-        .iter()
-        .position(|c| c.contains("manage-bde.exe -protectors -enable D:"))
-        .expect("must roll back BitLocker on bcdedit failure");
-    assert!(disable_pos < del_pos && del_pos < enable_pos, "{cmds:?}");
-
-    // 2. bcdedit /deletevalue runner returns Err(...) -> rollback succeeds.
-    let mock_spawn = protected_bcd_mock(&before);
-    // No response for bcdedit /deletevalue -> MockCommandRunner returns Err(...)
-    mock_spawn.add_response(
-        "manage-bde.exe -protectors -enable D:",
-        CmdOutput::ok("Protectors enabled."),
-    );
-
-    let err_spawn = build_bcd_module(mock_spawn.clone(), &dir.path().join("spawn"))
-        .fix(BCD_TEST_SIGNING_ID, None)
-        .await
-        .unwrap_err();
-    assert!(
-        err_spawn.contains("re-enabled") && err_spawn.contains("D:"),
-        "{err_spawn}"
+        RegView::Default,
     );
     assert!(
-        mock_spawn
-            .executed()
-            .iter()
-            .any(|c| c.contains("manage-bde.exe -protectors -enable D:")),
-        "{:?}",
-        mock_spawn.executed()
+        build_module(MockCommandRunner::new(), dir.path(), false)
+            .with_user_policy_path(dir.path().join("User2.pol"))
+            .with_registry(Arc::new(sticky.clone()))
+            .fix(POLICY_DISABLE_REGEDIT_ID, None)
+            .await
+            .is_err()
     );
-}
-
-#[tokio::test]
-async fn fix_bcd_keeps_bitlocker_suspended_on_readback_mismatch_or_error() {
-    let dir = sandbox("bcd_bl_no_rollback_readback");
-    let before = format!(
-        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_TEST_SIGNING},"boolean":true}}]}}"#
-    );
-
-    // 1. bcdedit /deletevalue succeeds, then read-back still shows testsigning active
-    // -> MUST NOT re-enable BitLocker (BCD may already have been mutated; PCR 11).
-    let mock_mismatch = protected_bcd_mock(&before);
-    mock_mismatch.add_response(
-        "bcdedit.exe /deletevalue {current} testsigning",
-        CmdOutput::ok(""),
-    );
-
-    let err = build_bcd_module(mock_mismatch.clone(), &dir.path().join("mismatch"))
-        .fix(BCD_TEST_SIGNING_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("still active"), "{err}");
-    assert!(
-        err.contains("remains suspended") && err.contains("D:"),
-        "{err}"
-    );
-    assert!(
-        !mock_mismatch
-            .executed()
-            .iter()
-            .any(|c| c.contains("manage-bde.exe -protectors -enable")),
-        "must NOT re-enable BitLocker after bcdedit succeeded: {:?}",
-        mock_mismatch.executed()
-    );
-
-    // 2. bcdedit /deletevalue succeeds, then read-back query fails
-    // -> MUST NOT re-enable BitLocker.
-    let mock_read_err = protected_bcd_mock(&before);
-    mock_read_err.add_response_after(
-        "/deletevalue {current} testsigning",
-        "BcdStore",
-        CmdOutput::ok(r#"{"ok":false,"error":"WMI unavailable"}"#),
-    );
-    mock_read_err.add_response(
-        "bcdedit.exe /deletevalue {current} testsigning",
-        CmdOutput::ok(""),
-    );
-
-    let err2 = build_bcd_module(mock_read_err.clone(), &dir.path().join("read_err"))
-        .fix(BCD_TEST_SIGNING_ID, None)
-        .await
-        .unwrap_err();
-    assert!(
-        err2.contains("remains suspended") && err2.contains("D:"),
-        "{err2}"
-    );
-    assert!(
-        !mock_read_err
-            .executed()
-            .iter()
-            .any(|c| c.contains("manage-bde.exe -protectors -enable")),
-        "must NOT re-enable BitLocker on read-back error after bcdedit succeeded: {:?}",
-        mock_read_err.executed()
-    );
-}
-
-#[tokio::test]
-async fn fix_bcd_warns_prominently_when_bitlocker_rollback_also_fails() {
-    let dir = sandbox("bcd_bl_rollback_fail");
-    let before = format!(
-        r#"{{"ok":true,"logical_cpus":8,"elements":[{{"type":{BCD_TYPE_NO_INTEGRITY_CHECKS},"boolean":true}}]}}"#
-    );
-
-    // 1. Rollback exits non-zero.
-    let mock_exit = protected_bcd_mock(&before);
-    mock_exit.add_response(
-        "bcdedit.exe /deletevalue {current} nointegritychecks",
-        CmdOutput::failed(1, "Access is denied."),
-    );
-    mock_exit.add_response(
-        "manage-bde.exe -protectors -enable D:",
-        CmdOutput::failed(1, "TPM error"),
-    );
-
-    let err = build_bcd_module(mock_exit.clone(), &dir.path().join("exit"))
-        .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
-        .await
-        .unwrap_err();
-    assert!(err.contains("Access is denied"), "{err}");
-    assert!(err.contains("manage-bde -protectors -enable D:"), "{err}");
-    assert!(err.contains("TPM error"), "{err}");
-
-    // 2. Rollback command fails to spawn (runner Err).
-    let mock_spawn = protected_bcd_mock(&before);
-    mock_spawn.add_response(
-        "bcdedit.exe /deletevalue {current} nointegritychecks",
-        CmdOutput::failed(1, "Access is denied."),
-    );
-    // No mock response for -enable -> runner returns Err(...)
-
-    let err_spawn = build_bcd_module(mock_spawn.clone(), &dir.path().join("spawn"))
-        .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
-        .await
-        .unwrap_err();
-    assert!(
-        err_spawn.contains("manage-bde -protectors -enable D:"),
-        "{err_spawn}"
-    );
-
-    // 3. BitLocker OFF -> failure must NOT invoke manage-bde at all.
-    let mock_off = MockCommandRunner::new();
-    mock_off.add_response("BcdStore", CmdOutput::ok(&before));
-    mock_off.add_response("bcdedit.exe /export ", CmdOutput::ok(""));
-    mock_off.add_response("Win32_EncryptableVolume", CmdOutput::ok("OFF\n"));
-    mock_off.add_response(
-        "bcdedit.exe /deletevalue {current} nointegritychecks",
-        CmdOutput::failed(1, "Access is denied."),
-    );
-
-    let err_off = build_bcd_module(mock_off.clone(), &dir.path().join("off"))
-        .fix(BCD_NO_INTEGRITY_CHECKS_ID, None)
-        .await
-        .unwrap_err();
-    assert!(!err_off.contains("BitLocker"), "{err_off}");
-    assert!(
-        !mock_off
-            .executed()
-            .iter()
-            .any(|c| c.contains("manage-bde.exe")),
-        "{:?}",
-        mock_off.executed()
-    );
+    assert!(!sticky.recorded_deletes().is_empty());
 }

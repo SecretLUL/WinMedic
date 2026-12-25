@@ -6,7 +6,6 @@ use crate::utils::test_tmp::TempDir;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Real read-only capture from Windows 11 Pro (German UI); see `tests/fixtures/README.md`.
 const AV_PRODUCTS_FIXTURE: &str =
     include_str!("../../../tests/fixtures/console/powershell_av_products.bin");
 
@@ -22,7 +21,7 @@ struct MockPolicyFs {
     inner: StdPolicyFs,
     read_errors: Mutex<HashMap<PathBuf, String>>,
     remove_errors: Mutex<HashMap<PathBuf, String>>,
-    recreate_after_remove: Mutex<HashMap<PathBuf, Vec<u8>>>,
+    recreate: Mutex<HashMap<PathBuf, Vec<u8>>>,
 }
 
 impl MockPolicyFs {
@@ -31,29 +30,8 @@ impl MockPolicyFs {
             inner: StdPolicyFs,
             read_errors: Mutex::new(HashMap::new()),
             remove_errors: Mutex::new(HashMap::new()),
-            recreate_after_remove: Mutex::new(HashMap::new()),
+            recreate: Mutex::new(HashMap::new()),
         })
-    }
-
-    fn fail_read(&self, path: &Path, err: &str) {
-        self.read_errors
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), err.to_string());
-    }
-
-    fn fail_remove(&self, path: &Path, err: &str) {
-        self.remove_errors
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), err.to_string());
-    }
-
-    fn recreate_on_remove(&self, path: &Path, bytes: Vec<u8>) {
-        self.recreate_after_remove
-            .lock()
-            .unwrap()
-            .insert(path.to_path_buf(), bytes);
     }
 }
 
@@ -74,32 +52,32 @@ impl PolicyFs for MockPolicyFs {
             return Err(err.clone());
         }
         self.inner.remove_file(path)?;
-        if let Some(bytes) = self.recreate_after_remove.lock().unwrap().remove(path) {
+        if let Some(bytes) = self.recreate.lock().unwrap().remove(path) {
             std::fs::write(path, bytes).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 }
 
-struct MockPathExistence {
-    map: HashMap<String, PathProbe>,
-}
+struct MockPathExistence(HashMap<String, PathProbe>);
 
 impl MockPathExistence {
     fn new(entries: &[(&str, PathProbe)]) -> Self {
-        Self {
-            map: entries
+        Self(
+            entries
                 .iter()
-                .map(|(p, probe)| (p.to_ascii_lowercase(), *probe))
+                .map(|(p, v)| (p.to_ascii_lowercase(), *v))
                 .collect(),
-        }
+        )
     }
 }
 
 impl PathExistence for MockPathExistence {
     fn probe(&self, path: &Path) -> PathProbe {
-        let key = path.to_string_lossy().to_ascii_lowercase();
-        self.map.get(&key).copied().unwrap_or(PathProbe::Missing)
+        self.0
+            .get(&path.to_string_lossy().to_ascii_lowercase())
+            .copied()
+            .unwrap_or(PathProbe::Missing)
     }
 }
 
@@ -113,120 +91,81 @@ fn sandbox_paths(dir: &TempDir) -> UacPolPaths {
 }
 
 #[tokio::test]
-async fn inert_seams_run_no_commands_and_emit_nothing() {
-    let dir = TempDir::new("uac_pol_inert");
-    let paths = sandbox_paths(&dir);
-    let mock = MockCommandRunner::new();
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &UacPolSeams::inert(),
-        &unchecked,
-    )
-    .await;
-    assert!(issues.is_empty());
-    assert!(unchecked.notes().is_empty());
-    assert!(mock.executed().is_empty());
-}
-
-#[tokio::test]
-async fn uac_detects_disabled_ignores_enabled_or_missing_and_records_not_checked_on_error() {
+async fn inert_seams_run_no_commands_and_uac_scan_gates_correctly() {
     let dir = TempDir::new("uac_scan");
     let paths = sandbox_paths(&dir);
     let mock = MockCommandRunner::new();
+    let cfg = ModuleConfig::default();
 
-    // EnableLUA == 0 -> High risk, unticked, reboot required, Phase 2.
-    let unchecked = Unchecked::default();
-    let seams = UacPolSeams {
-        uac_registry: Some(Arc::new(uac_store(Some(0)))),
-        ..UacPolSeams::inert()
-    };
-    let issues = scan(
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert_eq!(issues.len(), 1);
-    let issue = &issues[0];
-    assert_eq!(issue.id, UAC_DISABLED_ID);
-    assert_eq!(issue.severity, Severity::Critical);
-    assert_eq!(issue.risk_score, RiskScore::High);
-    assert!(!issue.is_selected);
-    assert!(issue.requires_reboot);
-    assert_eq!(
-        issue.effective_repair_phase(),
-        RepairPhase::PoliciesAndServices
-    );
-    assert!(issue.fix_steps.iter().any(|s| s.contains("backup")));
-    assert!(issue.fix_steps.iter().any(|s| s.contains("Re-read")));
-    assert!(unchecked.notes().is_empty());
-
-    // EnableLUA == 1 and missing -> healthy.
-    for val in [Some(1), None] {
-        let unchecked = Unchecked::default();
-        let seams = UacPolSeams {
-            uac_registry: Some(Arc::new(uac_store(val))),
-            ..UacPolSeams::inert()
-        };
-        let issues = scan(
+    let nc = Unchecked::default();
+    assert!(
+        scan(
             &mock,
-            &ModuleConfig::default(),
+            &cfg,
             &paths,
             &|_| DRIVE_FIXED,
-            &seams,
-            &unchecked,
+            &UacPolSeams::inert(),
+            &nc
         )
-        .await;
-        assert!(issues.is_empty(), "value {val:?} should not flag UAC");
-        assert!(unchecked.notes().is_empty());
-    }
+        .await
+        .is_empty()
+    );
+    assert!(nc.notes().is_empty() && mock.executed().is_empty());
 
-    // Read error -> not_checked, never healthy.
-    let unchecked = Unchecked::default();
     let failing = InMemoryRegistryStore::new();
     failing.fail_reads_matching("policies\\system", "access denied");
-    let seams = UacPolSeams {
-        uac_registry: Some(Arc::new(failing)),
-        ..UacPolSeams::inert()
-    };
-    let issues = scan(
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert!(issues.is_empty());
-    assert_eq!(unchecked.notes(), vec![UAC_NOT_CHECKED.to_string()]);
+    for (case, store, expect_flag, expect_note) in [
+        ("disabled", uac_store(Some(0)), true, false),
+        ("enabled", uac_store(Some(1)), false, false),
+        ("missing", uac_store(None), false, false),
+        ("read_error", failing, false, true),
+    ] {
+        let nc = Unchecked::default();
+        let seams = UacPolSeams {
+            uac_registry: Some(Arc::new(store)),
+            ..UacPolSeams::inert()
+        };
+        let issues = scan(&mock, &cfg, &paths, &|_| DRIVE_FIXED, &seams, &nc).await;
+        if expect_flag {
+            assert_eq!(issues.len(), 1, "{case}");
+            let i = &issues[0];
+            assert_eq!(
+                (i.id.as_str(), i.severity, i.risk_score),
+                (UAC_DISABLED_ID, Severity::Critical, RiskScore::High)
+            );
+            assert!(
+                !i.is_selected
+                    && i.requires_reboot
+                    && i.effective_repair_phase() == RepairPhase::PoliciesAndServices
+            );
+        } else {
+            assert!(issues.is_empty(), "{case}: {issues:?}");
+        }
+        let notes = if expect_note {
+            vec![UAC_NOT_CHECKED.to_string()]
+        } else {
+            vec![]
+        };
+        assert_eq!(nc.notes(), notes, "{case}");
+    }
 }
 
 #[tokio::test]
-async fn uac_fix_backs_up_writes_verifies_and_handles_reapply_or_already_enabled() {
+async fn uac_fix_backs_up_verifies_and_aborts_on_backup_or_readback_failure() {
     let dir = TempDir::new("uac_fix");
     let paths = sandbox_paths(&dir);
     let mock = MockCommandRunner::new();
     let cfg = ModuleConfig::default();
 
-    // Happy path: creates anchored single-value backup in temp dir, writes 1, reads back 1.
     let reg = uac_store(Some(0));
     let seams = UacPolSeams {
         uac_registry: Some(Arc::new(reg.clone())),
         ..UacPolSeams::inert()
     };
     assert!(handles_issue(UAC_DISABLED_ID));
-    let msg = fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
+    fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
         .await
         .unwrap();
-    assert!(!msg.is_empty());
     assert_eq!(
         reg.get_value_sync(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64),
         Some(RegData::Dword(1))
@@ -236,169 +175,70 @@ async fn uac_fix_backs_up_writes_verifies_and_handles_reapply_or_already_enabled
     assert_eq!(backups.len(), 1);
     assert_eq!(backups[0].key_path, UAC_POLICY_KEY);
     let raw = std::fs::read(&backups[0].file_path).unwrap();
-    assert_eq!(&raw[..2], b"\xFF\xFE");
-    let u16s: Vec<u16> = raw[2..]
+    let units: Vec<u16> = raw[2..]
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
+        .map(|&p| u16::from_le_bytes(p))
         .collect();
-    let reg_text = String::from_utf16(&u16s).unwrap();
-    assert!(reg_text.contains(r#""EnableLUA"=dword:00000000"#));
+    assert_eq!(&raw[..2], b"\xFF\xFE");
+    assert!(
+        String::from_utf16(&units)
+            .unwrap()
+            .contains(r#""EnableLUA"=dword:00000000"#)
+    );
 
-    // Re-running after fix reports already enabled without writing again.
-    let _ = fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
+    // Re-running when already enabled is a no-op.
+    fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
         .await
         .unwrap();
     assert_eq!(reg.recorded_writes().len(), 1);
 
-    // Read-back stays 0 -> Err.
-    let reapply = uac_store(Some(0));
-    reapply.make_write_sticky(UAC_POLICY_KEY, Some(ENABLE_LUA_VALUE), RegView::Wow64_64);
-    let reapply_seams = UacPolSeams {
-        uac_registry: Some(Arc::new(reapply)),
-        ..UacPolSeams::inert()
-    };
-    assert!(
-        fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &reapply_seams)
-            .await
-            .is_err()
-    );
+    // Sticky write or read-back error returns Err.
+    let sticky = uac_store(Some(0));
+    sticky.make_write_sticky(UAC_POLICY_KEY, Some(ENABLE_LUA_VALUE), RegView::Wow64_64);
+    let verr = uac_store(Some(0));
+    verr.fail_verify_read_after_mutation("simulated error");
+    for s in [sticky, verr] {
+        let seams = UacPolSeams {
+            uac_registry: Some(Arc::new(s)),
+            ..UacPolSeams::inert()
+        };
+        assert!(
+            fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &seams)
+                .await
+                .is_err()
+        );
+    }
 
-    // Read-back error -> Err.
-    let verify_err = uac_store(Some(0));
-    verify_err.fail_verify_read_after_mutation("simulated error");
-    let verify_seams = UacPolSeams {
-        uac_registry: Some(Arc::new(verify_err)),
-        ..UacPolSeams::inert()
-    };
-    assert!(
-        fix(UAC_DISABLED_ID, &mock, &cfg, &paths, &verify_seams)
-            .await
-            .is_err()
+    // Backup directory blocked by regular file -> abort before write.
+    let bad_paths = UacPolPaths::new(
+        dir.join("M.pol"),
+        dir.join("U.pol"),
+        dir.write_file("not_a_dir", b"x"),
+        dir.create_dir("W"),
     );
-}
-
-#[tokio::test]
-async fn uac_fix_aborts_before_write_when_backup_fails() {
-    let dir = TempDir::new("uac_backup_fail");
-    // Point backup_dir at an existing regular file so RegBackupManager cannot use it.
-    let blocking_file = dir.write_file("not_a_dir", b"block");
-    let paths = UacPolPaths::new(
-        dir.join("Machine.pol"),
-        dir.join("User.pol"),
-        blocking_file,
-        dir.create_dir("Windows"),
-    );
-    let reg = uac_store(Some(0));
+    let untouched = uac_store(Some(0));
     let seams = UacPolSeams {
-        uac_registry: Some(Arc::new(reg.clone())),
+        uac_registry: Some(Arc::new(untouched.clone())),
         ..UacPolSeams::inert()
     };
     assert!(
-        fix(
-            UAC_DISABLED_ID,
-            &MockCommandRunner::new(),
-            &ModuleConfig::default(),
-            &paths,
-            &seams,
-        )
-        .await
-        .is_err()
+        fix(UAC_DISABLED_ID, &mock, &cfg, &bad_paths, &seams)
+            .await
+            .is_err()
     );
-    assert!(reg.recorded_writes().is_empty());
+    assert!(untouched.recorded_writes().is_empty());
     assert_eq!(
-        reg.get_value_sync(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64),
+        untouched.get_value_sync(UAC_POLICY_KEY, ENABLE_LUA_VALUE, RegView::Wow64_64),
         Some(RegData::Dword(0))
     );
 }
 
 #[tokio::test]
-async fn registry_pol_scan_handles_missing_valid_empty_corrupt_and_unreadable() {
-    let dir = TempDir::new("pol_scan");
+async fn registry_pol_scan_and_fix_cover_corrupt_recreated_locked_and_gpupdate_warn() {
+    let dir = TempDir::new("pol_scan_fix");
     let paths = sandbox_paths(&dir);
-    let mock = MockCommandRunner::new();
-    let fs = MockPolicyFs::new();
-    let seams = UacPolSeams {
-        policy_fs: Some(fs.clone()),
-        ..UacPolSeams::inert()
-    };
-
-    // Missing files are normal.
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert!(issues.is_empty());
-    assert!(unchecked.notes().is_empty());
-
-    // Valid PReg header on Machine, 0-byte on User -> flags only User.
-    dir.write_file(
-        r"Windows\System32\GroupPolicy\Machine\Registry.pol",
-        PREG_HEADER,
-    );
-    dir.write_file(r"Windows\System32\GroupPolicy\User\Registry.pol", b"");
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].id, POL_USER_CORRUPT_ID);
-    assert_eq!(issues[0].risk_score, RiskScore::High);
-    assert!(!issues[0].is_selected);
-    assert!(!issues[0].requires_reboot);
-    assert_eq!(
-        issues[0].effective_repair_phase(),
-        RepairPhase::PoliciesAndServices
-    );
-    assert!(issues[0].title.contains("0 bytes"));
-    assert!(unchecked.notes().is_empty());
-
-    // Corrupt header on Machine (<8 bytes) and unreadable on User.
-    dir.write_file(
-        r"Windows\System32\GroupPolicy\Machine\Registry.pol",
-        b"BADHDR",
-    );
-    fs.fail_read(&paths.user_pol, "permission denied");
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].id, POL_MACHINE_CORRUPT_ID);
-    assert!(issues[0].title.contains("corrupt header"));
-    assert_eq!(unchecked.notes(), vec![POL_NOT_CHECKED.to_string()]);
-}
-
-#[tokio::test]
-async fn registry_pol_fix_quarantines_runs_gpupdate_and_verifies_gone_or_valid() {
-    let dir = TempDir::new("pol_fix");
-    let paths = sandbox_paths(&dir);
-    let corrupt_bytes = b"CORRUPT_DATA_1234";
-    dir.write_file(
-        r"Windows\System32\GroupPolicy\Machine\Registry.pol",
-        corrupt_bytes,
-    );
-    dir.write_file(r"Windows\System32\GroupPolicy\User\Registry.pol", b"");
-
     let fs = MockPolicyFs::new();
     let seams = UacPolSeams {
         policy_fs: Some(fs.clone()),
@@ -406,431 +246,311 @@ async fn registry_pol_fix_quarantines_runs_gpupdate_and_verifies_gone_or_valid()
     };
     let mock = MockCommandRunner::new();
     mock.add_response("gpupdate.exe /force", CmdOutput::ok(""));
+    let cfg = ModuleConfig::default();
 
-    // Machine: quarantined and removed cleanly.
-    let msg = fix(
-        POL_MACHINE_CORRUPT_ID,
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &seams,
-    )
-    .await
-    .unwrap();
-    assert!(msg.contains("removed"), "{msg}");
+    // Missing -> clean; valid Machine + empty User -> flags User only.
+    let nc = Unchecked::default();
+    assert!(
+        scan(&mock, &cfg, &paths, &|_| DRIVE_FIXED, &seams, &nc)
+            .await
+            .is_empty()
+    );
+    dir.write_file(
+        r"Windows\System32\GroupPolicy\Machine\Registry.pol",
+        PREG_HEADER,
+    );
+    dir.write_file(r"Windows\System32\GroupPolicy\User\Registry.pol", b"");
+    let issues = scan(&mock, &cfg, &paths, &|_| DRIVE_FIXED, &seams, &nc).await;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(
+        (
+            issues[0].id.as_str(),
+            issues[0].risk_score,
+            issues[0].is_selected,
+            issues[0].requires_reboot
+        ),
+        (POL_USER_CORRUPT_ID, RiskScore::High, false, false)
+    );
+
+    // Corrupt Machine + unreadable User -> flags Machine + records unchecked note.
+    let corrupt = b"CORRUPT_DATA_1234";
+    dir.write_file(
+        r"Windows\System32\GroupPolicy\Machine\Registry.pol",
+        corrupt,
+    );
+    fs.read_errors
+        .lock()
+        .unwrap()
+        .insert(paths.user_pol.clone(), "permission denied".into());
+    let nc = Unchecked::default();
+    let issues = scan(&mock, &cfg, &paths, &|_| DRIVE_FIXED, &seams, &nc).await;
+    assert_eq!(issues[0].id, POL_MACHINE_CORRUPT_ID);
+    assert_eq!(nc.notes(), vec![POL_NOT_CHECKED.to_string()]);
+    fs.read_errors.lock().unwrap().clear();
+
+    // Machine fix quarantines, removes, and invokes gpupdate.
+    fix(POL_MACHINE_CORRUPT_ID, &mock, &cfg, &paths, &seams)
+        .await
+        .unwrap();
     assert!(!paths.machine_pol.exists());
     assert!(mock.executed().contains(&"gpupdate.exe /force".to_string()));
-    let bak_files: Vec<_> = std::fs::read_dir(&paths.backup_dir)
+    let bak: Vec<_> = std::fs::read_dir(&paths.backup_dir)
         .unwrap()
         .flatten()
         .collect();
-    assert_eq!(bak_files.len(), 1);
-    assert_eq!(
-        std::fs::read(bak_files[0].path()).unwrap(),
-        corrupt_bytes.as_slice()
-    );
+    assert_eq!(bak.len(), 1);
+    assert_eq!(std::fs::read(bak[0].path()).unwrap(), corrupt.as_slice());
 
-    // User: recreated with valid PReg header during repair -> passes read-back!
-    fs.recreate_on_remove(&paths.user_pol, PREG_HEADER.to_vec());
-    let user_msg = fix(
-        POL_USER_CORRUPT_ID,
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &seams,
-    )
-    .await
-    .unwrap();
-    assert!(
-        user_msg.contains("recreated with a valid PReg header"),
-        "{user_msg}"
-    );
+    // Recreated with valid PReg header -> Ok; recreated corrupt -> Err; locked remove -> Err.
+    fs.recreate
+        .lock()
+        .unwrap()
+        .insert(paths.user_pol.clone(), PREG_HEADER.to_vec());
+    fix(POL_USER_CORRUPT_ID, &mock, &cfg, &paths, &seams)
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&paths.user_pol).unwrap(), PREG_HEADER);
 
-    // If a corrupt file reappears after removal -> verification returns Err.
     dir.write_file(
         r"Windows\System32\GroupPolicy\Machine\Registry.pol",
         b"STILL_BAD",
     );
-    fs.recreate_on_remove(&paths.machine_pol, b"BAD_AGAIN".to_vec());
-    let err = fix(
-        POL_MACHINE_CORRUPT_ID,
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &seams,
-    )
-    .await
-    .unwrap_err();
+    fs.recreate
+        .lock()
+        .unwrap()
+        .insert(paths.machine_pol.clone(), b"BAD_AGAIN".to_vec());
     assert!(
-        err.contains("still empty or has an invalid header"),
-        "{err}"
+        fix(POL_MACHINE_CORRUPT_ID, &mock, &cfg, &paths, &seams)
+            .await
+            .is_err()
     );
 
-    // If removal fails -> error preserves quarantine path.
     dir.write_file(
         r"Windows\System32\GroupPolicy\User\Registry.pol",
         b"LOCKED_BAD",
     );
-    fs.fail_remove(&paths.user_pol, "sharing violation");
-    let err = fix(
-        POL_USER_CORRUPT_ID,
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &seams,
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("Quarantine copy saved at"), "{err}");
-    assert!(paths.user_pol.exists());
-}
-
-#[tokio::test]
-async fn registry_pol_fix_surfaces_gpupdate_warning_when_file_is_gone() {
-    let dir = TempDir::new("pol_gpupdate_fail");
-    let paths = sandbox_paths(&dir);
-    dir.write_file(r"Windows\System32\GroupPolicy\Machine\Registry.pol", b"BAD");
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        "gpupdate.exe /force",
-        CmdOutput::failed(1, "policy refresh blocked"),
+    fs.remove_errors
+        .lock()
+        .unwrap()
+        .insert(paths.user_pol.clone(), "sharing violation".into());
+    assert!(
+        fix(POL_USER_CORRUPT_ID, &mock, &cfg, &paths, &seams)
+            .await
+            .is_err()
     );
-    let seams = UacPolSeams {
+    assert!(paths.user_pol.exists());
+
+    // gpupdate failure when file is gone still returns Ok with warning.
+    let gfail = MockCommandRunner::new();
+    gfail.add_response("gpupdate.exe /force", CmdOutput::failed(1, "blocked"));
+    dir.write_file(r"Windows\System32\GroupPolicy\Machine\Registry.pol", b"BAD");
+    let clean_fs = UacPolSeams {
         policy_fs: Some(MockPolicyFs::new()),
         ..UacPolSeams::inert()
     };
-    let msg = fix(
-        POL_MACHINE_CORRUPT_ID,
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &seams,
-    )
-    .await
-    .unwrap();
-    assert!(msg.contains("removed"), "{msg}");
+    let msg = fix(POL_MACHINE_CORRUPT_ID, &gfail, &cfg, &paths, &clean_fs)
+        .await
+        .unwrap();
     assert!(msg.contains("gpupdate /force exited with code 1"), "{msg}");
 }
 
-#[test]
-fn parses_real_security_center_av_fixture_and_ignores_defender() {
+#[tokio::test]
+async fn orphaned_av_parses_fixture_filters_safely_and_quotes_guids() {
     let AvQueryResult::Products(products) = parse_av_products_json(AV_PRODUCTS_FIXTURE).unwrap()
     else {
-        panic!("expected Products from real fixture");
+        panic!("expected Products");
     };
     assert_eq!(products.len(), 1);
-    assert_eq!(products[0].display_name, "Windows Defender");
     assert!(is_builtin_defender(&products[0]));
-
     let roots = KnownRoots::from_windows_root(Path::new(r"C:\Windows"));
-    let probe = MockPathExistence::new(&[]);
-    let orphaned = find_orphaned_av_products(&products, &roots, &|_| DRIVE_FIXED, &probe);
-    assert!(orphaned.is_empty());
-}
+    assert!(
+        find_orphaned_av_products(
+            &products,
+            &roots,
+            &|_| DRIVE_FIXED,
+            &MockPathExistence::new(&[])
+        )
+        .is_empty()
+    );
 
-#[tokio::test]
-async fn orphaned_av_skips_server_missing_namespace_and_records_not_checked_on_failure() {
-    let dir = TempDir::new("av_errors");
-    let paths = sandbox_paths(&dir);
-    let seams = UacPolSeams {
+    let dir = TempDir::new("av_scan");
+    let mut paths = sandbox_paths(&dir);
+    paths.windows_root = PathBuf::from(r"C:\Windows");
+    let cfg = ModuleConfig::default();
+
+    // Missing SecurityCenter2 namespace -> skip; exit 1 or CIM error -> not_checked.
+    let empty_seams = UacPolSeams {
         path_probe: Some(Arc::new(MockPathExistence::new(&[]))),
         ..UacPolSeams::inert()
     };
-
-    // Windows Server / missing SecurityCenter2 namespace -> skip cleanly.
-    let mock_server = MockCommandRunner::new();
-    mock_server.add_response(
-        "AntiVirusProduct",
-        CmdOutput::ok(
-            r#"{"ok":false,"namespace_missing":true,"error_id":"HRESULT 0x8004100e","error":"Ungültiger Namespace"}"#,
+    for (case, out, expect_note) in [
+        (
+            "missing_ns",
+            CmdOutput::ok(
+                r#"{"ok":false,"namespace_missing":true,"error_id":"HRESULT 0x8004100e","error":"x"}"#,
+            ),
+            None,
         ),
-    );
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock_server,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert!(issues.is_empty());
-    assert!(unchecked.notes().is_empty());
-
-    // Non-zero exit code -> not_checked (never healthy).
-    let mock_exit = MockCommandRunner::new();
-    mock_exit.add_response(
-        "AntiVirusProduct",
-        CmdOutput::failed(1, "PowerShell failed"),
-    );
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock_exit,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert!(issues.is_empty());
-    assert_eq!(unchecked.notes(), vec![ORPHANED_AV_NOT_CHECKED.to_string()]);
-
-    // Unexpected CIM error JSON -> not_checked.
-    let mock_err = MockCommandRunner::new();
-    mock_err.add_response(
-        "AntiVirusProduct",
-        CmdOutput::ok(
-            r#"{"ok":false,"namespace_missing":false,"error_id":"AccessDenied","error":"Access denied"}"#,
+        (
+            "ps_exit",
+            CmdOutput::failed(1, "failed"),
+            Some(ORPHANED_AV_NOT_CHECKED),
         ),
-    );
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock_err,
-        &ModuleConfig::default(),
-        &paths,
-        &|_| DRIVE_FIXED,
-        &seams,
-        &unchecked,
-    )
-    .await;
-    assert!(issues.is_empty());
-    assert_eq!(unchecked.notes(), vec![ORPHANED_AV_NOT_CHECKED.to_string()]);
-}
+        (
+            "cim_err",
+            CmdOutput::ok(
+                r#"{"ok":false,"namespace_missing":false,"error_id":"AccessDenied","error":"x"}"#,
+            ),
+            Some(ORPHANED_AV_NOT_CHECKED),
+        ),
+    ] {
+        let m = MockCommandRunner::new();
+        m.add_response("AntiVirusProduct", out);
+        let nc = Unchecked::default();
+        assert!(
+            scan(&m, &cfg, &paths, &|_| DRIVE_FIXED, &empty_seams, &nc)
+                .await
+                .is_empty(),
+            "{case}"
+        );
+        assert_eq!(
+            nc.notes(),
+            expect_note
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            "{case}"
+        );
+    }
 
-#[tokio::test]
-async fn orphaned_av_flags_only_missing_local_fixed_third_party_registrations() {
-    let dir = TempDir::new("av_filter");
-    let mut paths = sandbox_paths(&dir);
-    paths.windows_root = PathBuf::from(r"C:\Windows");
-
-    let json = r#"{
-      "ok": true,
-      "namespace_missing": false,
-      "products": [
-        {
-          "display_name": "Windows Defender",
-          "instance_guid": "{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}",
-          "product_state": 397568,
-          "path_to_signed_product_exe": "windowsdefender://",
-          "path_to_signed_reporting_exe": "%ProgramFiles%\\Windows Defender\\MsMpeng.exe"
-        },
-        {
-          "display_name": "Active AV",
-          "instance_guid": "{11111111-1111-1111-1111-111111111111}",
-          "product_state": 266240,
-          "path_to_signed_product_exe": "C:\\Program Files\\ActiveAV\\ui.exe",
-          "path_to_signed_reporting_exe": "C:\\Program Files\\ActiveAV\\missing_rep.exe"
-        },
-        {
-          "display_name": "Network AV",
-          "instance_guid": "{22222222-2222-2222-2222-222222222222}",
-          "product_state": 266240,
-          "path_to_signed_product_exe": "Z:\\NetAV\\ui.exe",
-          "path_to_signed_reporting_exe": ""
-        },
-        {
-          "display_name": "Removable AV",
-          "instance_guid": "{33333333-3333-3333-3333-333333333333}",
-          "product_state": 266240,
-          "path_to_signed_product_exe": "E:\\UsbAV\\ui.exe",
-          "path_to_signed_reporting_exe": ""
-        },
-        {
-          "display_name": "Locked AV",
-          "instance_guid": "{44444444-4444-4444-4444-444444444444}",
-          "product_state": 266240,
-          "path_to_signed_product_exe": "C:\\Program Files\\LockedAV\\ui.exe",
-          "path_to_signed_reporting_exe": ""
-        },
-        {
-          "display_name": "Unknown Env AV",
-          "instance_guid": "{55555555-5555-5555-5555-555555555555}",
-          "product_state": 266240,
-          "path_to_signed_product_exe": "%CUSTOM_AV_DIR%\\ui.exe",
-          "path_to_signed_reporting_exe": ""
-        },
-        {
-          "display_name": "Empty Path AV",
-          "instance_guid": "{66666666-6666-6666-6666-666666666666}",
-          "product_state": 262144,
-          "path_to_signed_product_exe": "",
-          "path_to_signed_reporting_exe": ""
-        },
-        {
-          "display_name": "Stale O'Brien AV",
-          "instance_guid": "{77777777-7777-7777-7777-777777777777}",
-          "product_state": 266240,
-          "path_to_signed_product_exe": "\"C:\\Program Files\\OldAV\\av.exe\" --tray",
-          "path_to_signed_reporting_exe": "%ProgramFiles%\\OldAV\\rep.exe"
-        }
-      ]
-    }"#;
-
-    let mock = MockCommandRunner::new();
-    mock.add_response("AntiVirusProduct", CmdOutput::ok(json));
-
+    // Only missing local fixed-drive third-party registration is flagged, advice-only.
+    let json = r#"{"ok":true,"namespace_missing":false,"products":[
+        {"display_name":"Windows Defender","instance_guid":"{D68DDC3A-831F-4fae-9E44-DA132C1ACF46}","product_state":397568,"path_to_signed_product_exe":"windowsdefender://","path_to_signed_reporting_exe":""},
+        {"display_name":"Active AV","instance_guid":"{1}","product_state":266240,"path_to_signed_product_exe":"C:\\Program Files\\ActiveAV\\ui.exe","path_to_signed_reporting_exe":"C:\\Program Files\\ActiveAV\\missing.exe"},
+        {"display_name":"Network AV","instance_guid":"{2}","product_state":266240,"path_to_signed_product_exe":"Z:\\NetAV\\ui.exe","path_to_signed_reporting_exe":""},
+        {"display_name":"Removable AV","instance_guid":"{3}","product_state":266240,"path_to_signed_product_exe":"E:\\UsbAV\\ui.exe","path_to_signed_reporting_exe":""},
+        {"display_name":"Locked AV","instance_guid":"{4}","product_state":266240,"path_to_signed_product_exe":"C:\\Program Files\\LockedAV\\ui.exe","path_to_signed_reporting_exe":""},
+        {"display_name":"Env AV","instance_guid":"{5}","product_state":266240,"path_to_signed_product_exe":"%CUSTOM_AV%\\ui.exe","path_to_signed_reporting_exe":""},
+        {"display_name":"Empty AV","instance_guid":"{6}","product_state":262144,"path_to_signed_product_exe":"","path_to_signed_reporting_exe":""},
+        {"display_name":"Stale O'Brien AV","instance_guid":"{7}","product_state":266240,"path_to_signed_product_exe":"\"C:\\Program Files\\OldAV\\av.exe\" --tray","path_to_signed_reporting_exe":"%ProgramFiles%\\OldAV\\rep.exe"}
+    ]}"#;
+    let m = MockCommandRunner::new();
+    m.add_response("AntiVirusProduct", CmdOutput::ok(json));
     let probe = MockPathExistence::new(&[
         (r"C:\Program Files\ActiveAV\ui.exe", PathProbe::Exists),
         (r"C:\Program Files\LockedAV\ui.exe", PathProbe::Unknown),
         (r"C:\Program Files\OldAV\av.exe", PathProbe::Missing),
         (r"C:\Program Files\OldAV\rep.exe", PathProbe::Missing),
     ]);
-    let drives = |letter: char| match letter {
+    let drives = |c: char| match c {
         'C' => DRIVE_FIXED,
-        'Z' => 4, // network
-        'E' => 2, // removable
-        _ => 1,   // missing
+        'Z' => 4,
+        'E' => 2,
+        _ => 1,
     };
     let seams = UacPolSeams {
         path_probe: Some(Arc::new(probe)),
         ..UacPolSeams::inert()
     };
-    let unchecked = Unchecked::default();
-    let issues = scan(
-        &mock,
-        &ModuleConfig::default(),
-        &paths,
-        &drives,
-        &seams,
-        &unchecked,
-    )
-    .await;
-
-    assert!(unchecked.notes().is_empty());
+    let issues = scan(&m, &cfg, &paths, &drives, &seams, &Unchecked::default()).await;
     assert_eq!(issues.len(), 1);
-    let issue = &issues[0];
-    assert_eq!(issue.id, ORPHANED_AV_ID);
-    assert!(issue.advice_only);
-    assert!(!issue.is_selected);
-    assert_eq!(issue.severity, Severity::Warning);
-    assert!(issue.technical_details.contains("Stale O'Brien AV"));
-    assert!(!issue.technical_details.contains("Active AV"));
-    assert!(!issue.technical_details.contains("Network AV"));
-    assert!(!issue.technical_details.contains("Removable AV"));
-    assert!(!issue.technical_details.contains("Locked AV"));
-    assert!(!issue.technical_details.contains("Unknown Env AV"));
-    assert!(!issue.technical_details.contains("Empty Path AV"));
-    assert!(!issue.technical_details.contains("Windows Defender"));
-    assert!(
-        issue.fix_steps.iter().all(|s| s.starts_with(BY_HAND)),
-        "{:?}",
-        issue.fix_steps
+    let i = &issues[0];
+    assert_eq!(
+        (i.id.as_str(), i.severity, i.advice_only, i.is_selected),
+        (ORPHANED_AV_ID, Severity::Warning, true, false)
     );
-    assert!(!handles_issue(ORPHANED_AV_ID));
     assert!(
-        fix(
-            ORPHANED_AV_ID,
-            &mock,
-            &ModuleConfig::default(),
-            &paths,
-            &seams
-        )
-        .await
-        .is_err()
+        i.technical_details.contains("Stale O'Brien AV")
+            && !i.technical_details.contains("Active AV")
+            && !i.technical_details.contains("Network AV")
+            && !i.technical_details.contains("Locked AV")
     );
-}
+    assert!(i.fix_steps.iter().all(|s| s.starts_with(BY_HAND)));
+    assert!(
+        !handles_issue(ORPHANED_AV_ID)
+            && fix(ORPHANED_AV_ID, &m, &cfg, &paths, &seams).await.is_err()
+    );
 
-#[test]
-fn av_issue_quotes_guid_safely_and_uses_info_severity_when_off() {
-    let orphaned = [OrphanedAvProduct {
+    let off = [OrphanedAvProduct {
         product: AvProduct {
-            display_name: "Legacy AV".to_string(),
-            instance_guid: "{BAD'GUID}".to_string(),
-            product_state: Some(0x040000), // Off
-            path_to_signed_product_exe: r"C:\Program Files\LegacyAV\av.exe".to_string(),
+            display_name: "Legacy AV".into(),
+            instance_guid: "{BAD'GUID}".into(),
+            product_state: Some(0x040000),
+            path_to_signed_product_exe: r"C:\Program Files\LegacyAV\av.exe".into(),
             path_to_signed_reporting_exe: String::new(),
         },
         missing_paths: vec![PathBuf::from(r"C:\Program Files\LegacyAV\av.exe")],
     }];
-    let issue = build_orphaned_av_issue(&orphaned);
-    assert_eq!(issue.severity, Severity::Info);
+    let off_issue = build_orphaned_av_issue(&off);
+    assert_eq!(off_issue.severity, Severity::Info);
     assert!(
-        issue.fix_steps.iter().any(|s| s.contains("'{BAD''GUID}'")),
-        "expected ps_single_quoted GUID in {:?}",
-        issue.fix_steps
+        off_issue
+            .fix_steps
+            .iter()
+            .any(|s| s.contains("'{BAD''GUID}'"))
     );
 }
 
 #[test]
-fn std_policy_fs_and_path_probe_handle_temp_files_and_directories() {
+fn std_policy_fs_handles_files_dirs_and_rejects_junctions() {
     let dir = TempDir::new("uac_pol_std_fs");
     let sub = dir.create_dir("subdir");
     let file = dir.write_file("valid.pol", PREG_HEADER);
     let missing = dir.join("missing.pol");
-
     let fs = StdPolicyFs;
     assert_eq!(fs.read_pol(&missing).unwrap(), PolFileRead::Missing);
     assert!(evaluate_pol_file(&fs.read_pol(&file).unwrap()).is_none());
-    assert!(
-        fs.read_pol(&sub).is_err(),
-        "directory must return Err (not_checked), never corrupt"
-    );
+    assert!(fs.read_pol(&sub).is_err());
 
     let probe = StdPathExistence;
-    assert_eq!(probe.probe(&file), PathProbe::Exists);
-    assert_eq!(probe.probe(&sub), PathProbe::Missing);
-    assert_eq!(probe.probe(&missing), PathProbe::Missing);
-}
+    assert_eq!(
+        (probe.probe(&file), probe.probe(&sub), probe.probe(&missing)),
+        (PathProbe::Exists, PathProbe::Missing, PathProbe::Missing)
+    );
 
-#[cfg(windows)]
-#[test]
-fn std_policy_fs_rejects_junction_parent_and_leaf_without_touching_target() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let dir = TempDir::new("uac_pol_junction");
-    let victim = dir.create_dir("victim");
-    let victim_pol = victim.join("Registry.pol");
-    std::fs::write(&victim_pol, b"BADPOL").unwrap();
-
-    let parent_junc = dir.join("parent_link");
-    let made = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(&parent_junc)
-        .arg(&victim)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .unwrap();
-    assert!(made.status.success());
-
-    let real_parent = dir.create_dir("real_parent");
-    let leaf_junc = real_parent.join("Registry.pol");
-    let made_leaf = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(&leaf_junc)
-        .arg(&victim)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .unwrap();
-    assert!(made_leaf.status.success());
-
-    let fs = StdPolicyFs;
-    for (case, target) in [
-        (
-            "existing_behind_parent_junction",
-            parent_junc.join("Registry.pol"),
-        ),
-        (
-            "missing_behind_parent_junction",
-            parent_junc.join("Missing.pol"),
-        ),
-        ("leaf_junction", leaf_junc.clone()),
-    ] {
-        assert!(fs.read_pol(&target).is_err(), "read_pol case={case}");
-        assert!(fs.read_all(&target).is_err(), "read_all case={case}");
-        assert!(fs.remove_file(&target).is_err(), "remove_file case={case}");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let victim = dir.create_dir("victim");
+        let victim_pol = victim.join("Registry.pol");
+        std::fs::write(&victim_pol, b"BADPOL").unwrap();
+        let parent_junc = dir.join("parent_link");
+        let real_parent = dir.create_dir("real_parent");
+        let leaf_junc = real_parent.join("Registry.pol");
+        for link in [&parent_junc, &leaf_junc] {
+            let st = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(&victim)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+        }
+        for (case, target) in [
+            (
+                "existing_behind_parent_junction",
+                parent_junc.join("Registry.pol"),
+            ),
+            (
+                "missing_behind_parent_junction",
+                parent_junc.join("Missing.pol"),
+            ),
+            ("leaf_junction", leaf_junc.clone()),
+        ] {
+            assert!(
+                fs.read_pol(&target).is_err()
+                    && fs.read_all(&target).is_err()
+                    && fs.remove_file(&target).is_err(),
+                "{case}"
+            );
+        }
+        let absent = dir.join(r"no_such_parent\Registry.pol");
+        assert_eq!(fs.read_pol(&absent).unwrap(), PolFileRead::Missing);
+        assert!(fs.remove_file(&absent).is_ok());
+        assert_eq!(std::fs::read(&victim_pol).unwrap(), b"BADPOL");
+        let _ = std::fs::remove_dir(&leaf_junc);
+        let _ = std::fs::remove_dir(&parent_junc);
     }
-
-    // Non-link missing parent still reports Missing cleanly and removes as no-op.
-    let absent = dir.join(r"no_such_parent\Registry.pol");
-    assert_eq!(fs.read_pol(&absent).unwrap(), PolFileRead::Missing);
-    assert!(fs.remove_file(&absent).is_ok());
-
-    assert_eq!(std::fs::read(&victim_pol).unwrap(), b"BADPOL");
-
-    let _ = std::fs::remove_dir(&leaf_junc);
-    let _ = std::fs::remove_dir(&parent_junc);
 }

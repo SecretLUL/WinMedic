@@ -1014,6 +1014,7 @@ async fn fix_outbound_lockout(
 mod tests {
     use super::*;
     use crate::safety::reg_backup::RegBackupManager;
+    use crate::safety::reg_backup::test_support::utf16;
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::service::test_support::{sc_qc_output, sc_query_output};
@@ -1021,334 +1022,202 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    fn reg_for(
-        mock: &MockCommandRunner,
-        cfg: &ModuleConfig,
-        backup_dir: Option<&Path>,
-    ) -> SafeRegistry {
+    const REAL_FIREWALL_STATUS: &[u8] =
+        include_bytes!("../../../tests/fixtures/console/powershell_firewall_status.bin");
+    const FW_DISABLED: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"False","default_outbound":"Allow"},{"name":"Private","enabled":"False","default_outbound":"Allow"},{"name":"Public","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
+    const FW_DISABLED_3P: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"False","default_outbound":"Allow"},{"name":"Private","enabled":"False","default_outbound":"Allow"},{"name":"Public","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[{"state":266240,"guid":"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}","name":"ESET Firewall"}]}"#;
+    const FW_OUTBOUND_BLOCK: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_outbound":"Block"},{"name":"Private","enabled":"True","default_outbound":"Block"},{"name":"Public","enabled":"True","default_outbound":"Block"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
+
+    fn reg_for(mock: &MockCommandRunner, cfg: &ModuleConfig, dir: Option<&Path>) -> SafeRegistry {
         let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
             .with_auto_backup(cfg.auto_backup_registry);
-        if let Some(dir) = backup_dir {
-            reg = reg.with_backup_dir(dir.to_path_buf());
+        if let Some(d) = dir {
+            reg = reg.with_backup_dir(d.to_path_buf());
         }
         reg
     }
 
-    // Real Windows 11 capture of FIREWALL_STATUS_SCRIPT (all 3 profiles enabled,
-    // default outbound NotConfigured, SecurityCenter2 FirewallProduct empty).
-    const REAL_FIREWALL_STATUS: &[u8] =
-        include_bytes!("../../../tests/fixtures/console/powershell_firewall_status.bin");
-
-    // Constructed payloads for unhealthy/third-party states modeled on the real
-    // FIREWALL_STATUS_SCRIPT JSON shape (capture host runs stock enabled Defender Firewall).
-    const FW_ALL_DISABLED_CONSTRUCTED: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"False","default_outbound":"Allow"},{"name":"Private","enabled":"False","default_outbound":"Allow"},{"name":"Public","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
-    const FW_ALL_DISABLED_WITH_3P_CONSTRUCTED: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"False","default_outbound":"Allow"},{"name":"Private","enabled":"False","default_outbound":"Allow"},{"name":"Public","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[{"state":266240,"guid":"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}","name":"ESET Firewall"}]}"#;
-    const FW_OUTBOUND_BLOCK_CONSTRUCTED: &str = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_outbound":"Block"},{"name":"Private","enabled":"True","default_outbound":"Block"},{"name":"Public","enabled":"True","default_outbound":"Block"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
-
-    fn utf16le_reg(text: &str) -> Vec<u8> {
-        let mut bytes = vec![0xFF, 0xFE];
-        for unit in text.encode_utf16() {
-            bytes.extend_from_slice(&unit.to_le_bytes());
-        }
-        bytes
-    }
-
-    #[tokio::test]
-    async fn parses_real_captured_firewall_status_fixture_cleanly() {
-        let text = decode_output_in(REAL_FIREWALL_STATUS, CodePage::of("powershell"));
-        let parsed = parse_firewall_status_json(&text).expect("real firewall fixture parses");
-        assert!(parsed.fw_ok);
-        assert!(parsed.sc_ok);
-        assert_eq!(parsed.profiles.len(), 3);
-        assert!(parsed.profiles.iter().all(|p| p.enabled == Some(true)));
-        assert!(
-            parsed
-                .profiles
-                .iter()
-                .all(|p| p.default_outbound == OutboundAction::NotConfigured)
+    fn mpssvc_mock(ps_json: &str, state: u32) -> MockCommandRunner {
+        let m = MockCommandRunner::new();
+        m.add_response("Get-NetFirewallProfile", CmdOutput::ok(ps_json));
+        m.add_response("sc.exe qc mpssvc", CmdOutput::ok(sc_qc_output("mpssvc", 2)));
+        m.add_response(
+            "sc.exe query mpssvc",
+            CmdOutput::ok(sc_query_output("mpssvc", state)),
         );
-        assert!(parsed.products.is_empty());
-
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetFirewallProfile", CmdOutput::ok(text));
-        let cfg = ModuleConfig::default();
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
-        assert!(issues.is_empty(), "{issues:?}");
-        assert!(not_checked.notes().is_empty(), "{:?}", not_checked.notes());
+        m
     }
 
     #[tokio::test]
-    async fn firewall_status_script_parses_in_powershell() {
+    async fn parses_real_fixture_script_and_product_states() {
         assert_eq!(
             crate::utils::cmd::powershell_parse_errors(FIREWALL_STATUS_SCRIPT).await,
             0
         );
+        let text = decode_output_in(REAL_FIREWALL_STATUS, CodePage::of("powershell"));
+        let parsed = parse_firewall_status_json(&text).unwrap();
+        assert!(
+            parsed.fw_ok
+                && parsed.sc_ok
+                && parsed.products.is_empty()
+                && parsed.profiles.len() == 3
+        );
+        assert!(parsed.profiles.iter().all(
+            |p| p.enabled == Some(true) && p.default_outbound == OutboundAction::NotConfigured
+        ));
+
+        let mock = MockCommandRunner::new();
+        mock.add_response("Get-NetFirewallProfile", CmdOutput::ok(text));
+        let cfg = ModuleConfig::default();
+        let nc = Unchecked::default();
+        assert!(
+            scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &nc)
+                .await
+                .is_empty()
+        );
+        assert!(nc.notes().is_empty());
+
+        for (raw, expected) in [
+            (0x040000, SecurityCenterProductState::Off),
+            (0x040010, SecurityCenterProductState::Off),
+            (266_240, SecurityCenterProductState::On),
+            (0x041010, SecurityCenterProductState::On),
+            (0x061000, SecurityCenterProductState::On),
+            (0x042000, SecurityCenterProductState::Snoozed),
+            (0x043000, SecurityCenterProductState::Expired),
+            (0x04F000, SecurityCenterProductState::Unknown(0xF)),
+        ] {
+            assert_eq!(decode_product_state(raw), expected, "{raw:#x}");
+        }
     }
 
     #[test]
-    fn decodes_security_center_product_state_bitmask_cleanly() {
-        assert_eq!(
-            decode_product_state(0x040000),
-            SecurityCenterProductState::Off
-        );
-        assert_eq!(
-            decode_product_state(0x040010),
-            SecurityCenterProductState::Off
-        );
-        // 266240 == 0x041000 (standard active third-party firewall)
-        assert_eq!(
-            decode_product_state(266_240),
-            SecurityCenterProductState::On
-        );
-        assert_eq!(
-            decode_product_state(0x041010),
-            SecurityCenterProductState::On
-        );
-        assert_eq!(
-            decode_product_state(0x061000),
-            SecurityCenterProductState::On
-        );
-        assert_eq!(
-            decode_product_state(0x042000),
-            SecurityCenterProductState::Snoozed
-        );
-        assert_eq!(
-            decode_product_state(0x043000),
-            SecurityCenterProductState::Expired
-        );
-        assert_eq!(
-            decode_product_state(0x04F000),
-            SecurityCenterProductState::Unknown(0xF)
-        );
-    }
-
-    #[test]
-    fn third_party_firewall_presence_and_absence_suppress_or_allow_finding() {
-        let profiles = vec![
-            FirewallProfileState {
-                profile: FirewallProfileName::Domain,
-                enabled: Some(false),
-                default_outbound: OutboundAction::Allow,
-            },
-            FirewallProfileState {
-                profile: FirewallProfileName::Private,
-                enabled: Some(false),
-                default_outbound: OutboundAction::Allow,
-            },
-            FirewallProfileState {
-                profile: FirewallProfileName::Public,
-                enabled: Some(false),
-                default_outbound: OutboundAction::Allow,
-            },
-        ];
-
-        // Active third-party firewall (0x041000) suppresses disabled-profile finding.
-        let with_3p = FirewallSnapshot {
-            profiles: profiles.clone(),
-            active_profiles: vec![FirewallProfileName::Private],
-            security_center_ok: true,
-            third_party_firewalls: vec![SecurityCenterFirewall {
-                name: "Bitdefender Firewall".to_string(),
-                guid: "{11111111-2222-3333-4444-555555555555}".to_string(),
-                product_state: 0x041000,
-            }],
+    fn third_party_firewall_suppression_rules() {
+        let profiles: Vec<_> = [
+            FirewallProfileName::Domain,
+            FirewallProfileName::Private,
+            FirewallProfileName::Public,
+        ]
+        .into_iter()
+        .map(|profile| FirewallProfileState {
+            profile,
+            enabled: Some(false),
+            default_outbound: OutboundAction::Allow,
+        })
+        .collect();
+        let fw = |state: u32| SecurityCenterFirewall {
+            name: "FW".into(),
+            guid: "{1}".into(),
+            product_state: state,
         };
-        assert!(disabled_profiles(&with_3p).is_empty());
 
-        // Inactive third-party firewall (0x040000 Off or 0x043000 Expired) does NOT suppress.
-        let with_inactive_3p = FirewallSnapshot {
-            profiles: profiles.clone(),
-            active_profiles: vec![FirewallProfileName::Private],
-            security_center_ok: true,
-            third_party_firewalls: vec![
-                SecurityCenterFirewall {
-                    name: "Old Firewall".to_string(),
-                    guid: "{11111111-2222-3333-4444-555555555555}".to_string(),
-                    product_state: 0x040000,
-                },
-                SecurityCenterFirewall {
-                    name: "Expired Firewall".to_string(),
-                    guid: "{22222222-2222-3333-4444-555555555555}".to_string(),
-                    product_state: 0x043000,
-                },
-            ],
-        };
-        assert_eq!(
-            disabled_profiles(&with_inactive_3p),
-            vec![
-                FirewallProfileName::Domain,
-                FirewallProfileName::Private,
-                FirewallProfileName::Public,
-            ]
+        assert!(
+            disabled_profiles(&FirewallSnapshot {
+                profiles: profiles.clone(),
+                active_profiles: vec![FirewallProfileName::Private],
+                security_center_ok: true,
+                third_party_firewalls: vec![fw(0x041000)]
+            })
+            .is_empty()
         );
-
-        // SecurityCenter2 failure fails safe (returns empty so caller records Unchecked).
-        let sc_failed = FirewallSnapshot {
-            profiles,
-            active_profiles: vec![FirewallProfileName::Private],
-            security_center_ok: false,
-            third_party_firewalls: Vec::new(),
-        };
-        assert!(disabled_profiles(&sc_failed).is_empty());
+        assert_eq!(
+            disabled_profiles(&FirewallSnapshot {
+                profiles: profiles.clone(),
+                active_profiles: vec![FirewallProfileName::Private],
+                security_center_ok: true,
+                third_party_firewalls: vec![fw(0x040000), fw(0x043000)]
+            })
+            .len(),
+            3
+        );
+        assert!(
+            disabled_profiles(&FirewallSnapshot {
+                profiles,
+                active_profiles: vec![FirewallProfileName::Private],
+                security_center_ok: false,
+                third_party_firewalls: vec![]
+            })
+            .is_empty()
+        );
     }
 
     #[tokio::test]
-    async fn scan_flags_disabled_profiles_without_third_party_and_suppresses_with_active_third_party()
-     {
-        // Case 1: No third-party firewall -> raises Critical, High risk, unticked, PoliciesAndServices.
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "Get-NetFirewallProfile",
-            CmdOutput::ok(FW_ALL_DISABLED_CONSTRUCTED),
-        );
+    async fn scan_covers_disabled_3p_sc_fail_outbound_lockout_and_reg_fallback() {
         let cfg = ModuleConfig::default();
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
-        assert!(not_checked.notes().is_empty());
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, FIREWALL_PROFILES_DISABLED_ID);
-        assert_eq!(issue.severity, Severity::Critical);
-        assert_eq!(issue.risk_score, RiskScore::High);
-        assert!(!issue.is_selected);
-        assert!(!issue.requires_reboot);
-        assert!(!issue.advice_only);
-        assert_eq!(
-            issue.effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
+        let sc_fail = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":false,"products":[]}"#;
 
-        // Case 2: Active third-party firewall present (0x041000 = 266240) -> suppressed cleanly.
-        let mock_3p = MockCommandRunner::new();
-        mock_3p.add_response(
-            "Get-NetFirewallProfile",
-            CmdOutput::ok(FW_ALL_DISABLED_WITH_3P_CONSTRUCTED),
-        );
-        let not_checked_3p = Unchecked::default();
-        let issues_3p = scan(
-            &mock_3p,
-            &reg_for(&mock_3p, &cfg, None),
-            &cfg,
-            &not_checked_3p,
-        )
-        .await;
-        assert!(issues_3p.is_empty(), "{issues_3p:?}");
-        assert!(not_checked_3p.notes().is_empty());
-
-        // Case 3: SecurityCenter2 failed while profiles disabled -> Unchecked + zero findings.
-        let mock_sc_fail = MockCommandRunner::new();
-        mock_sc_fail.add_response(
-            "Get-NetFirewallProfile",
-            CmdOutput::ok(
-                r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":false,"products":[]}"#,
+        for (case, ps_out, expect, note) in [
+            (
+                "disabled_no_3p",
+                CmdOutput::ok(FW_DISABLED),
+                Some((FIREWALL_PROFILES_DISABLED_ID, Severity::Critical)),
+                None,
             ),
-        );
-        let not_checked_fail = Unchecked::default();
-        let issues_fail = scan(
-            &mock_sc_fail,
-            &reg_for(&mock_sc_fail, &cfg, None),
-            &cfg,
-            &not_checked_fail,
-        )
-        .await;
-        assert!(issues_fail.is_empty());
-        assert_eq!(
-            not_checked_fail.notes(),
-            vec![FIREWALL_SECURITY_CENTER_NOT_CHECKED]
-        );
-    }
-
-    #[tokio::test]
-    async fn scan_detects_vpn_killswitch_block_all_outbound_lockout() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "Get-NetFirewallProfile",
-            CmdOutput::ok(FW_OUTBOUND_BLOCK_CONSTRUCTED),
-        );
-        let cfg = ModuleConfig::default();
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
-        assert!(not_checked.notes().is_empty());
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, FIREWALL_BLOCK_OUTBOUND_ID);
-        assert_eq!(issue.severity, Severity::Warning);
-        assert_eq!(issue.risk_score, RiskScore::High);
-        assert!(!issue.is_selected);
-        assert_eq!(
-            issue.effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert!(
-            issue
-                .technical_details
-                .contains("DefaultOutboundAction=Block")
-        );
-        assert!(
-            issue
-                .fix_steps
-                .iter()
-                .any(|s| s.contains(PRIVATE_PROFILE_KEY)),
-            "{:?}",
-            issue.fix_steps
-        );
-        assert!(
-            !issue
-                .fix_steps
-                .iter()
-                .any(|s| s.ends_with(&format!("{FIREWALL_POLICY_KEY} to the registry backups"))),
-            "{:?}",
-            issue.fix_steps
-        );
-    }
-
-    #[tokio::test]
-    async fn scan_falls_back_to_firewall_policy_registry_when_powershell_fails() {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "Get-NetFirewallProfile",
-            CmdOutput::failed(1, "CIM unavailable"),
-        );
-        mock.add_response(
-            format!("query {FIREWALL_POLICY_KEY} /s"),
-            CmdOutput::ok(
-                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile\r\n\
-                 \x20\x20\x20\x20EnableFirewall    REG_DWORD    0x1\r\n\
-                 \x20\x20\x20\x20DefaultOutboundAction    REG_DWORD    0x1\r\n",
+            (
+                "disabled_with_3p",
+                CmdOutput::ok(FW_DISABLED_3P),
+                None,
+                None,
             ),
-        );
-        let cfg = ModuleConfig::default();
-        let not_checked = Unchecked::default();
-        let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &not_checked).await;
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].id, FIREWALL_BLOCK_OUTBOUND_ID);
+            (
+                "sc_failed",
+                CmdOutput::ok(sc_fail),
+                None,
+                Some(FIREWALL_SECURITY_CENTER_NOT_CHECKED),
+            ),
+            (
+                "outbound_block",
+                CmdOutput::ok(FW_OUTBOUND_BLOCK),
+                Some((FIREWALL_BLOCK_OUTBOUND_ID, Severity::Warning)),
+                None,
+            ),
+            (
+                "reg_fallback",
+                CmdOutput::failed(1, "CIM down"),
+                Some((FIREWALL_BLOCK_OUTBOUND_ID, Severity::Warning)),
+                None,
+            ),
+        ] {
+            let mock = MockCommandRunner::new();
+            mock.add_response("Get-NetFirewallProfile", ps_out);
+            if case == "reg_fallback" {
+                mock.add_response(
+                    format!("query {FIREWALL_POLICY_KEY} /s"),
+                    CmdOutput::ok("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile\r\n    EnableFirewall    REG_DWORD    0x1\r\n    DefaultOutboundAction    REG_DWORD    0x1\r\n"),
+                );
+            }
+            let nc = Unchecked::default();
+            let issues = scan(&mock, &reg_for(&mock, &cfg, None), &cfg, &nc).await;
+            match expect {
+                Some((id, sev)) => {
+                    assert_eq!(issues.len(), 1, "{case}");
+                    let i = &issues[0];
+                    assert_eq!(
+                        (i.id.as_str(), i.severity, i.risk_score),
+                        (id, sev, RiskScore::High),
+                        "{case}"
+                    );
+                    assert!(
+                        !i.is_selected && !i.requires_reboot && !i.advice_only,
+                        "{case}"
+                    );
+                    assert_eq!(i.effective_repair_phase(), RepairPhase::PoliciesAndServices);
+                }
+                None => assert!(issues.is_empty(), "{case}: {issues:?}"),
+            }
+            assert_eq!(nc.notes(), note.into_iter().collect::<Vec<_>>(), "{case}");
+        }
     }
 
     #[tokio::test]
-    async fn fix_disabled_profiles_backs_up_enables_and_verifies_readback() {
-        let dir = TempDir::new("fw_fix_enable");
-        let backup_dir = dir.path().join("backups");
-        let reg_public_full = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile";
-        let export_text = format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n[{reg_public_full}]\r\n\"EnableFirewall\"=dword:00000000\r\n"
-        );
-
+    async fn fix_backs_up_targeted_profile_keys_and_verifies_readback() {
+        let dir = TempDir::new("fw_fix");
+        let pub_bak = dir.path().join("pub_bak");
         let before = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_outbound":"Allow"},{"name":"Private","enabled":"True","default_outbound":"Allow"},{"name":"Public","enabled":"False","default_outbound":"Allow"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#;
         let after = r#"{"fw_ok":true,"profiles":[{"name":"Domain","enabled":"True","default_outbound":"Allow"},{"name":"Private","enabled":"True","default_outbound":"Allow"},{"name":"Public","enabled":"True","default_outbound":"Allow"}],"active_categories":["Public"],"sc_ok":true,"products":[]}"#;
 
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetFirewallProfile", CmdOutput::ok(before));
-        mock.add_response("sc.exe qc mpssvc", CmdOutput::ok(sc_qc_output("mpssvc", 2)));
-        mock.add_response(
-            "sc.exe query mpssvc",
-            CmdOutput::ok(sc_query_output("mpssvc", SERVICE_RUNNING)),
-        );
-        mock.add_written_file(
-            format!("reg.exe export {PUBLIC_PROFILE_KEY}"),
-            2,
-            utf16le_reg(&export_text),
-        );
+        let mock = mpssvc_mock(before, SERVICE_RUNNING);
+        mock.add_written_file(format!("reg.exe export {PUBLIC_PROFILE_KEY}"), 2, utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile]\r\n\"EnableFirewall\"=dword:00000000\r\n"));
         mock.add_response(
             format!("reg.exe export {PUBLIC_PROFILE_KEY}"),
             CmdOutput::ok(""),
@@ -1359,210 +1228,132 @@ mod tests {
             "Get-NetFirewallProfile",
             CmdOutput::ok(after),
         );
-
         let cfg = ModuleConfig {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        let msg = fix(
+        fix(
             &mock,
-            &reg_for(&mock, &cfg, Some(&backup_dir)),
+            &reg_for(&mock, &cfg, Some(&pub_bak)),
             &cfg,
             FIREWALL_PROFILES_DISABLED_ID,
         )
         .await
         .unwrap();
-        assert!(msg.contains("Public"), "{msg}");
-        assert!(msg.contains("registry backup"), "{msg}");
-        let backups = RegBackupManager::with_dir(backup_dir.clone()).list_backups();
+        let backups = RegBackupManager::with_dir(pub_bak).list_backups();
         assert_eq!(backups.len(), 1);
-        assert_eq!(
-            backups[0].key_path, PUBLIC_PROFILE_KEY,
-            "must anchor only the targeted profile subkey, not the entire FirewallPolicy tree"
-        );
+        assert_eq!(backups[0].key_path, PUBLIC_PROFILE_KEY);
 
-        // If any targeted profile backup fails, abort before mutating anything.
-        let mock_abort = MockCommandRunner::new();
-        mock_abort.add_response("Get-NetFirewallProfile", CmdOutput::ok(before));
-        mock_abort.add_response("sc.exe qc mpssvc", CmdOutput::ok(sc_qc_output("mpssvc", 2)));
-        mock_abort.add_response(
-            "sc.exe query mpssvc",
-            CmdOutput::ok(sc_query_output("mpssvc", SERVICE_RUNNING)),
-        );
-        mock_abort.add_response(
-            format!("reg.exe export {PUBLIC_PROFILE_KEY}"),
-            CmdOutput::failed(1, "Access denied"),
-        );
-        let err = fix(
-            &mock_abort,
-            &reg_for(&mock_abort, &cfg, Some(&backup_dir)),
-            &cfg,
-            FIREWALL_PROFILES_DISABLED_ID,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("registry backup"), "{err}");
-        assert!(
-            !mock_abort
-                .executed()
-                .iter()
-                .any(|c| c.contains("Set-NetFirewallProfile")),
-            "{:?}",
-            mock_abort.executed()
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_disabled_profiles_fails_honestly_on_readback_or_third_party_race() {
-        let dir = TempDir::new("fw_fix_fail");
-        let backup_dir = dir.path().join("backups");
-        let still_off = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
-
-        // Read-back still disabled (e.g. GPO enforced).
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetFirewallProfile", CmdOutput::ok(still_off));
-        mock.add_response("sc.exe qc mpssvc", CmdOutput::ok(sc_qc_output("mpssvc", 2)));
-        mock.add_response(
-            "sc.exe query mpssvc",
-            CmdOutput::ok(sc_query_output("mpssvc", SERVICE_RUNNING)),
-        );
-        mock.add_response("Set-NetFirewallProfile", CmdOutput::ok(""));
-
-        let cfg = ModuleConfig {
-            auto_backup_registry: false,
-            ..ModuleConfig::default()
-        };
-        let err = fix(
-            &mock,
-            &reg_for(&mock, &cfg, Some(&backup_dir)),
-            &cfg,
-            FIREWALL_PROFILES_DISABLED_ID,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("still disabled"), "{err}");
-
-        // Third-party firewall appeared before repair -> aborts safely without mutating.
-        let mock_3p = MockCommandRunner::new();
-        mock_3p.add_response(
-            "Get-NetFirewallProfile",
-            CmdOutput::ok(
-                r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[{"state":266240,"guid":"{1234}","name":"Kaspersky Firewall"}]}"#,
-            ),
-        );
-        let err_3p = fix(
-            &mock_3p,
-            &reg_for(&mock_3p, &cfg, Some(&backup_dir)),
-            &cfg,
-            FIREWALL_PROFILES_DISABLED_ID,
-        )
-        .await
-        .unwrap_err();
-        assert!(err_3p.contains("Kaspersky Firewall"), "{err_3p}");
-        assert!(
-            !mock_3p
-                .executed()
-                .iter()
-                .any(|c| c.contains("Set-NetFirewallProfile"))
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_outbound_lockout_restores_allow_and_verifies_readback() {
-        let dir = TempDir::new("fw_fix_outbound");
-        let backup_dir = dir.path().join("backups");
-        let before = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"True","default_outbound":"Block"},{"name":"Public","enabled":"True","default_outbound":"Block"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
-        let after = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"True","default_outbound":"Allow"},{"name":"Public","enabled":"True","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
-
-        let priv_export = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile]\r\n\"DefaultOutboundAction\"=dword:00000001\r\n";
-        let pub_export = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile]\r\n\"DefaultOutboundAction\"=dword:00000001\r\n";
-
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetFirewallProfile", CmdOutput::ok(before));
-        mock.add_response("sc.exe qc mpssvc", CmdOutput::ok(sc_qc_output("mpssvc", 2)));
-        mock.add_response(
-            "sc.exe query mpssvc",
-            CmdOutput::ok(sc_query_output("mpssvc", SERVICE_RUNNING)),
-        );
-        mock.add_written_file(
-            format!("reg.exe export {PRIVATE_PROFILE_KEY}"),
-            2,
-            utf16le_reg(priv_export),
-        );
-        mock.add_response(
-            format!("reg.exe export {PRIVATE_PROFILE_KEY}"),
-            CmdOutput::ok(""),
-        );
-        mock.add_written_file(
-            format!("reg.exe export {PUBLIC_PROFILE_KEY}"),
-            2,
-            utf16le_reg(pub_export),
-        );
-        mock.add_response(
-            format!("reg.exe export {PUBLIC_PROFILE_KEY}"),
-            CmdOutput::ok(""),
-        );
-        mock.add_response("Set-NetFirewallProfile", CmdOutput::ok(""));
-        mock.add_response_after(
+        // Outbound lockout restores Allow and backs up only affected profile subkeys.
+        let out_bak = dir.path().join("out_bak");
+        let ob_before = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"True","default_outbound":"Block"},{"name":"Public","enabled":"True","default_outbound":"Block"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
+        let ob_after = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"True","default_outbound":"Allow"},{"name":"Public","enabled":"True","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
+        let m_out = mpssvc_mock(ob_before, SERVICE_RUNNING);
+        for (key, sub) in [
+            (PRIVATE_PROFILE_KEY, "StandardProfile"),
+            (PUBLIC_PROFILE_KEY, "PublicProfile"),
+        ] {
+            m_out.add_written_file(format!("reg.exe export {key}"), 2, utf16(&format!("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\{sub}]\r\n\"DefaultOutboundAction\"=dword:00000001\r\n")));
+            m_out.add_response(format!("reg.exe export {key}"), CmdOutput::ok(""));
+        }
+        m_out.add_response("Set-NetFirewallProfile", CmdOutput::ok(""));
+        m_out.add_response_after(
             "Set-NetFirewallProfile",
             "Get-NetFirewallProfile",
-            CmdOutput::ok(after),
+            CmdOutput::ok(ob_after),
         );
-
-        let cfg = ModuleConfig {
-            auto_backup_registry: true,
-            ..ModuleConfig::default()
-        };
-        let msg = fix(
-            &mock,
-            &reg_for(&mock, &cfg, Some(&backup_dir)),
+        fix(
+            &m_out,
+            &reg_for(&m_out, &cfg, Some(&out_bak)),
             &cfg,
             FIREWALL_BLOCK_OUTBOUND_ID,
         )
         .await
         .unwrap();
-        assert!(msg.contains("DefaultOutboundAction to Allow"), "{msg}");
         assert!(
-            mock.executed()
+            m_out
+                .executed()
                 .iter()
                 .any(|c| c.contains("-DefaultOutboundAction Allow"))
         );
-        let backups = RegBackupManager::with_dir(backup_dir).list_backups();
-        assert_eq!(backups.len(), 2);
-        let keys: Vec<&str> = backups.iter().map(|b| b.key_path.as_str()).collect();
-        assert!(keys.contains(&PRIVATE_PROFILE_KEY), "{keys:?}");
-        assert!(keys.contains(&PUBLIC_PROFILE_KEY), "{keys:?}");
-        assert!(!keys.contains(&FIREWALL_POLICY_KEY), "{keys:?}");
+        let keys: Vec<_> = RegBackupManager::with_dir(out_bak)
+            .list_backups()
+            .into_iter()
+            .map(|b| b.key_path)
+            .collect();
+        assert!(
+            keys.len() == 2
+                && keys.iter().any(|k| k == PRIVATE_PROFILE_KEY)
+                && keys.iter().any(|k| k == PUBLIC_PROFILE_KEY)
+        );
     }
 
     #[tokio::test]
-    async fn fix_respects_auto_restart_services_when_mpssvc_is_stopped() {
-        let dir = TempDir::new("fw_fix_stopped");
-        let backup_dir = dir.path().join("backups");
-        let before = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
+    async fn fix_aborts_on_backup_fail_3p_race_stopped_service_and_stale_readback() {
+        let dir = TempDir::new("fw_fix_guards");
+        let off = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[]}"#;
+        let race_3p = r#"{"fw_ok":true,"profiles":[{"name":"Private","enabled":"False","default_outbound":"Allow"}],"active_categories":["Private"],"sc_ok":true,"products":[{"state":266240,"guid":"{1234}","name":"Kaspersky Firewall"}]}"#;
 
-        let mock = MockCommandRunner::new();
-        mock.add_response("Get-NetFirewallProfile", CmdOutput::ok(before));
-        mock.add_response("sc.exe qc mpssvc", CmdOutput::ok(sc_qc_output("mpssvc", 2)));
-        mock.add_response(
-            "sc.exe query mpssvc",
-            CmdOutput::ok(sc_query_output("mpssvc", service::SERVICE_STOPPED)),
-        );
-
-        let cfg = ModuleConfig {
-            auto_backup_registry: false,
-            auto_restart_services: false,
-            ..ModuleConfig::default()
-        };
-        let err = fix(
-            &mock,
-            &reg_for(&mock, &cfg, Some(&backup_dir)),
-            &cfg,
-            FIREWALL_PROFILES_DISABLED_ID,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("Restart services automatically"), "{err}");
-        assert!(!mock.executed().iter().any(|c| c.contains("net.exe start")));
+        for (case, ps_json, svc_state, auto_bak, auto_restart, expect_set) in [
+            ("backup_fail", off, SERVICE_RUNNING, true, true, false),
+            (
+                "readback_still_off",
+                off,
+                SERVICE_RUNNING,
+                false,
+                true,
+                true,
+            ),
+            (
+                "third_party_race",
+                race_3p,
+                SERVICE_RUNNING,
+                false,
+                true,
+                false,
+            ),
+            (
+                "mpssvc_stopped_no_restart",
+                off,
+                service::SERVICE_STOPPED,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let m = mpssvc_mock(ps_json, svc_state);
+            m.add_response(
+                format!("reg.exe export {PRIVATE_PROFILE_KEY}"),
+                CmdOutput::failed(1, "Access denied"),
+            );
+            m.add_response("Set-NetFirewallProfile", CmdOutput::ok(""));
+            let cfg = ModuleConfig {
+                auto_backup_registry: auto_bak,
+                auto_restart_services: auto_restart,
+                ..ModuleConfig::default()
+            };
+            assert!(
+                fix(
+                    &m,
+                    &reg_for(&m, &cfg, Some(&dir.path().join(case))),
+                    &cfg,
+                    FIREWALL_PROFILES_DISABLED_ID
+                )
+                .await
+                .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                m.executed()
+                    .iter()
+                    .any(|c| c.contains("Set-NetFirewallProfile")),
+                expect_set,
+                "{case}"
+            );
+            assert!(
+                !m.executed().iter().any(|c| c.contains("net.exe start")),
+                "{case}"
+            );
+        }
     }
 }

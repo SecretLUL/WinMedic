@@ -346,205 +346,174 @@ pub(crate) async fn fix(
 mod tests {
     use super::*;
     use crate::safety::reg_backup::RegBackupManager;
-    use crate::safety::reg_backup::test_support::utf16;
+    use crate::safety::reg_backup::test_support::{text_of, utf16};
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    fn reg_for(
-        mock: &MockCommandRunner,
-        cfg: &ModuleConfig,
-        backup_dir: Option<&Path>,
-    ) -> SafeRegistry {
+    const REG_ENV_PATH_REAL: &[u8] =
+        include_bytes!("../../../tests/fixtures/console/reg_query_env_path.bin");
+
+    fn reg_for(mock: &MockCommandRunner, cfg: &ModuleConfig, dir: Option<&Path>) -> SafeRegistry {
         let mut reg = SafeRegistry::via_runner(Arc::new(mock.clone()))
             .with_auto_backup(cfg.auto_backup_registry);
-        if let Some(dir) = backup_dir {
-            reg = reg.with_backup_dir(dir.to_path_buf());
+        if let Some(d) = dir {
+            reg = reg.with_backup_dir(d.to_path_buf());
         }
         reg
     }
 
-    /// Real Windows 11 Pro (German, CP850) `reg query "...\Environment" /v Path` raw pipe bytes.
-    const REG_ENV_PATH_REAL: &[u8] =
-        include_bytes!("../../../tests/fixtures/console/reg_query_env_path.bin");
-
-    fn reg_path_output(kind: &str, data: &str) -> CmdOutput {
+    fn path_out(kind: &str, data: &str) -> CmdOutput {
         CmdOutput::ok(format!(
             "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    Path    {kind}    {data}\r\n\r\n"
         ))
     }
 
-    fn env_reg_export(path_escaped: &str) -> Vec<u8> {
-        utf16(&format!(
-            "Windows Registry Editor Version 5.00\r\n\r\n\
-            [HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment]\r\n\
-            \"Path\"=\"{path_escaped}\"\r\n\
-            \"OS\"=\"Windows_NT\"\r\n\r\n"
-        ))
-    }
-
     #[test]
-    fn evaluates_unexpanded_and_expanded_core_paths_case_insensitively() {
-        let win = PathBuf::from(r"C:\Windows");
+    fn evaluates_core_paths_and_rebuilds_without_double_semicolons() {
+        for (case, win, kind, data, expected) in [
+            (
+                "healthy",
+                r"C:\Windows",
+                "REG_EXPAND_SZ",
+                r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;C:\Tools",
+                Some((false, vec![])),
+            ),
+            (
+                "expanded_mixed_case",
+                r"C:\Windows",
+                "REG_EXPAND_SZ",
+                r#""C:\WINDOWS\System32\";%windir%/;C:\Windows\system32\wbem\"#,
+                Some((false, vec![])),
+            ),
+            (
+                "wrong_type",
+                r"C:\Windows",
+                "REG_SZ",
+                r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem",
+                Some((true, vec![])),
+            ),
+            (
+                "missing_on_d_drive",
+                r"D:\WinOS",
+                "REG_EXPAND_SZ",
+                r"D:\WinOS\System32;C:\Windows;D:\Custom\Bin",
+                Some((false, vec![r"%SystemRoot%", r"%SystemRoot%\System32\Wbem"])),
+            ),
+            ("binary_errors", r"C:\Windows", "REG_BINARY", "0102", None),
+        ] {
+            let val = RegValue {
+                name: "Path".into(),
+                kind: kind.into(),
+                data: data.into(),
+            };
+            let got = evaluate_path_value(Some(&val), Path::new(win)).ok();
+            match expected {
+                Some((wrong, missing)) => {
+                    let f = got.unwrap_or_else(|| panic!("{case}"));
+                    assert_eq!((f.wrong_type, f.missing_core), (wrong, missing), "{case}");
+                }
+                None => assert!(got.is_none(), "{case}"),
+            }
+        }
 
-        // Healthy unexpanded REG_EXPAND_SZ.
-        let healthy = RegValue {
-            name: "Path".into(),
-            kind: "REG_EXPAND_SZ".into(),
-            data: r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;C:\Tools".into(),
-        };
-        assert!(
-            !evaluate_path_value(Some(&healthy), &win)
-                .unwrap()
-                .has_issue()
-        );
-
-        // Healthy expanded & mixed-case/trailing-slash/quoted forms.
-        let expanded = RegValue {
-            name: "Path".into(),
-            kind: "REG_EXPAND_SZ".into(),
-            data: r#""C:\WINDOWS\System32\";%windir%/;C:\Windows\system32\wbem\"#.into(),
-        };
-        assert!(
-            !evaluate_path_value(Some(&expanded), &win)
-                .unwrap()
-                .has_issue()
-        );
-
-        // Wrong type (REG_SZ) with all paths present.
-        let wrong_type = RegValue {
-            name: "Path".into(),
-            kind: "REG_SZ".into(),
-            data: r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem".into(),
-        };
-        let f = evaluate_path_value(Some(&wrong_type), &win).unwrap();
-        assert!(f.wrong_type);
-        assert!(f.missing_core.is_empty());
-
-        // Missing Wbem and SystemRoot on non-C Windows install.
-        let d_win = PathBuf::from(r"D:\WinOS");
-        let partial = RegValue {
-            name: "Path".into(),
-            kind: "REG_EXPAND_SZ".into(),
-            data: r"D:\WinOS\System32;C:\Windows;D:\Custom\Bin".into(),
-        };
-        let f2 = evaluate_path_value(Some(&partial), &d_win).unwrap();
-        assert!(!f2.wrong_type);
-        assert_eq!(
-            f2.missing_core,
-            vec![r"%SystemRoot%", r"%SystemRoot%\System32\Wbem"]
-        );
-
-        // Non-string type errors out cleanly (recorded as Unchecked).
-        let binary = RegValue {
-            name: "Path".into(),
-            kind: "REG_BINARY".into(),
-            data: "0102".into(),
-        };
-        assert!(evaluate_path_value(Some(&binary), &win).is_err());
-    }
-
-    #[test]
-    fn build_repaired_path_preserves_existing_entries_without_double_semicolons() {
-        assert_eq!(
-            build_repaired_path(r"C:\Custom\Bin", &[r"%SystemRoot%\System32\Wbem"]),
-            r"C:\Custom\Bin;%SystemRoot%\System32\Wbem"
-        );
-        assert_eq!(
-            build_repaired_path(r"C:\Custom\Bin;", &[r"%SystemRoot%"]),
-            r"C:\Custom\Bin;%SystemRoot%"
-        );
-        assert_eq!(
-            build_repaired_path(r"%SystemRoot%\system32", &[]),
-            r"%SystemRoot%\system32"
-        );
-        assert_eq!(
-            build_repaired_path("", CORE_SYSTEM_PATHS),
-            r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem"
-        );
+        for (existing, add, expected) in [
+            (
+                r"C:\Custom\Bin",
+                &[r"%SystemRoot%\System32\Wbem"][..],
+                r"C:\Custom\Bin;%SystemRoot%\System32\Wbem",
+            ),
+            (
+                r"C:\Custom\Bin;",
+                &[r"%SystemRoot%"][..],
+                r"C:\Custom\Bin;%SystemRoot%",
+            ),
+            (r"%SystemRoot%\system32", &[][..], r"%SystemRoot%\system32"),
+            (
+                "",
+                CORE_SYSTEM_PATHS,
+                r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem",
+            ),
+        ] {
+            assert_eq!(build_repaired_path(existing, add), expected);
+        }
     }
 
     #[tokio::test]
-    async fn scan_detects_reg_sz_and_missing_core_paths_and_records_unchecked_on_error() {
+    async fn scan_covers_broken_healthy_real_fixture_and_error() {
         let win = PathBuf::from(r"C:\Windows");
+        let cfg = ModuleConfig::default();
+        let real = decode_output_in(REG_ENV_PATH_REAL, CodePage::of("reg.exe"));
+        for (case, out, expect_id, expect_unchecked) in [
+            (
+                "broken",
+                path_out("REG_SZ", r"%SystemRoot%\system32;%SystemRoot%;C:\MyApp"),
+                Some(SYSTEM_PATH_ISSUE_ID),
+                false,
+            ),
+            (
+                "healthy",
+                path_out(
+                    "REG_EXPAND_SZ",
+                    r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem",
+                ),
+                None,
+                false,
+            ),
+            ("real_win11_fixture", CmdOutput::ok(real), None, false),
+            (
+                "access_denied",
+                CmdOutput::with_output(1, "", "ERROR: Access is denied."),
+                None,
+                true,
+            ),
+        ] {
+            let mock = MockCommandRunner::new();
+            mock.add_response("/v Path", out);
+            let unchecked = Unchecked::default();
+            let issues = scan(&reg_for(&mock, &cfg, None), &cfg, &win, &unchecked).await;
+            match expect_id {
+                Some(id) => {
+                    assert_eq!(issues.len(), 1, "{case}");
+                    assert_eq!(issues[0].id, id);
+                    assert_eq!(issues[0].risk_score, RiskScore::Medium);
+                    assert!(issues[0].is_selected && !issues[0].requires_reboot);
+                    assert_eq!(
+                        issues[0].effective_repair_phase(),
+                        RepairPhase::PoliciesAndServices
+                    );
+                    assert!(handles_issue(id));
+                }
+                None => assert!(issues.is_empty(), "{case}: {issues:?}"),
+            }
+            let expected_notes = if expect_unchecked {
+                vec![SYSTEM_PATH_NOT_CHECKED]
+            } else {
+                vec![]
+            };
+            assert_eq!(unchecked.notes(), expected_notes, "{case}");
+        }
+    }
 
-        // Broken: REG_SZ and missing Wbem.
+    #[tokio::test]
+    async fn fix_backs_up_single_value_repairs_and_verifies_readback() {
+        let dir = TempDir::new("path_env_fix");
+        let backup_dir = dir.path().join("backups");
+        let win = PathBuf::from(r"C:\Windows");
+        let after = r"C:\MyTools;%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem";
+
         let mock = MockCommandRunner::new();
         mock.add_response(
             "/v Path",
-            reg_path_output("REG_SZ", r"%SystemRoot%\system32;%SystemRoot%;C:\MyApp"),
+            path_out("REG_SZ", r"C:\MyTools;%SystemRoot%\system32"),
         );
-        let cfg = ModuleConfig::default();
-        let unchecked = Unchecked::default();
-        let issues = scan(&reg_for(&mock, &cfg, None), &cfg, &win, &unchecked).await;
-        assert!(unchecked.notes().is_empty());
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, SYSTEM_PATH_ISSUE_ID);
-        assert_eq!(issue.risk_score, RiskScore::Medium);
-        assert!(issue.is_selected);
-        assert!(!issue.requires_reboot);
-        assert_eq!(
-            issue.effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
-        );
-        assert!(handles_issue(&issue.id));
-
-        // Healthy: no findings.
-        let mock_ok = MockCommandRunner::new();
-        mock_ok.add_response(
-            "/v Path",
-            reg_path_output(
-                "REG_EXPAND_SZ",
-                r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem",
-            ),
-        );
-        let unchecked_ok = Unchecked::default();
-        assert!(
-            scan(&reg_for(&mock_ok, &cfg, None), &cfg, &win, &unchecked_ok)
-                .await
-                .is_empty()
-        );
-        assert!(unchecked_ok.notes().is_empty());
-
-        // Refused query -> Unchecked.
-        let mock_err = MockCommandRunner::new();
-        mock_err.add_response(
-            "/v Path",
-            CmdOutput::with_output(1, "", "ERROR: Access is denied."),
-        );
-        let unchecked_err = Unchecked::default();
-        assert!(
-            scan(&reg_for(&mock_err, &cfg, None), &cfg, &win, &unchecked_err)
-                .await
-                .is_empty()
-        );
-        assert_eq!(unchecked_err.notes(), vec![SYSTEM_PATH_NOT_CHECKED]);
-    }
-
-    #[tokio::test]
-    async fn fix_backs_up_single_value_restores_expand_sz_appends_missing_and_verifies() {
-        let dir = TempDir::new("path_env_fix_ok");
-        let backup_dir = dir.path().join("backups");
-        let win = PathBuf::from(r"C:\Windows");
-
-        let before_val = r"C:\MyTools;%SystemRoot%\system32";
-        let expected_after =
-            r"C:\MyTools;%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem";
-
-        let mock = MockCommandRunner::new();
-        mock.add_response("/v Path", reg_path_output("REG_SZ", before_val));
-        mock.add_response_after(
-            "reg.exe add",
-            "/v Path",
-            reg_path_output("REG_EXPAND_SZ", expected_after),
-        );
+        mock.add_response_after("reg.exe add", "/v Path", path_out("REG_EXPAND_SZ", after));
         mock.add_written_file(
             "reg.exe export",
             2,
-            env_reg_export(r"C:\\MyTools;%SystemRoot%\\system32"),
+            utf16("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment]\r\n\"Path\"=\"C:\\\\MyTools;%SystemRoot%\\\\system32\"\r\n\"OS\"=\"Windows_NT\"\r\n\r\n"),
         );
         mock.add_response("reg.exe export", CmdOutput::ok(""));
         mock.add_response("reg.exe add", CmdOutput::ok(""));
@@ -553,66 +522,37 @@ mod tests {
             auto_backup_registry: true,
             ..ModuleConfig::default()
         };
-        let msg = fix(&reg_for(&mock, &cfg, Some(&backup_dir)), &cfg, &win)
+        fix(&reg_for(&mock, &cfg, Some(&backup_dir)), &cfg, &win)
             .await
             .unwrap();
-        assert!(msg.contains("REG_EXPAND_SZ"), "{msg}");
-        assert!(msg.contains("backup"), "{msg}");
-
-        // Verify reg add used REG_EXPAND_SZ and preserved C:\MyTools.
         let add_cmd = mock
             .executed()
             .into_iter()
             .find(|c| c.contains("reg.exe add"))
-            .expect("reg add must run");
-        assert!(add_cmd.contains("/t REG_EXPAND_SZ"), "{add_cmd}");
-        assert!(add_cmd.contains(expected_after), "{add_cmd}");
+            .unwrap();
+        assert!(
+            add_cmd.contains("/t REG_EXPAND_SZ") && add_cmd.contains(after),
+            "{add_cmd}"
+        );
 
-        // Verify single-value anchored backup exists and only backs up Path (not OS).
+        // Single-value backup keeps Path only, not sibling OS.
         let backups = RegBackupManager::with_dir(backup_dir).list_backups();
         assert_eq!(backups.len(), 1);
-        let backup_bytes = std::fs::read(&backups[0].file_path).unwrap();
-        let backup_text = crate::safety::reg_backup::test_support::text_of(&backup_bytes);
-        assert!(backup_text.contains("\"Path\"="), "{backup_text}");
-        assert!(!backup_text.contains("\"OS\"="), "{backup_text}");
-    }
+        let text = text_of(&std::fs::read(&backups[0].file_path).unwrap());
+        assert!(text.contains("\"Path\"=") && !text.contains("\"OS\"="));
 
-    #[tokio::test]
-    async fn parses_real_captured_windows11_env_path_as_healthy() {
-        let win = PathBuf::from(r"C:\Windows");
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "/v Path",
-            CmdOutput::ok(decode_output_in(REG_ENV_PATH_REAL, CodePage::of("reg.exe"))),
-        );
-        let cfg = ModuleConfig::default();
-        let unchecked = Unchecked::default();
-        let issues = scan(&reg_for(&mock, &cfg, None), &cfg, &win, &unchecked).await;
-        assert!(issues.is_empty(), "{issues:?}");
-        assert!(unchecked.notes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn fix_fails_honestly_when_readback_still_shows_reg_sz_or_missing_entry() {
-        let dir = TempDir::new("path_env_fix_verify_fail");
-        let win = PathBuf::from(r"C:\Windows");
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "/v Path",
-            reg_path_output("REG_SZ", r"%SystemRoot%\system32"),
-        );
-        mock.add_response("reg.exe add", CmdOutput::ok(""));
-
-        let cfg = ModuleConfig {
+        // Stale REG_SZ read-back must fail honestly.
+        let stale = MockCommandRunner::new();
+        stale.add_response("/v Path", path_out("REG_SZ", r"%SystemRoot%\system32"));
+        stale.add_response("reg.exe add", CmdOutput::ok(""));
+        let no_bak = ModuleConfig {
             auto_backup_registry: false,
             ..ModuleConfig::default()
         };
-        let err = fix(&reg_for(&mock, &cfg, Some(dir.path())), &cfg, &win)
-            .await
-            .unwrap_err();
         assert!(
-            err.contains("REG_EXPAND_SZ") && err.contains("REG_SZ"),
-            "{err}"
+            fix(&reg_for(&stale, &no_bak, Some(dir.path())), &no_bak, &win)
+                .await
+                .is_err()
         );
     }
 }

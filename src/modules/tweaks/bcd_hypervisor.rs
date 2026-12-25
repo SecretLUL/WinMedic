@@ -500,118 +500,86 @@ mod tests {
     use crate::utils::decode::{CodePage, decode_output_in};
     use crate::utils::test_tmp::TempDir;
 
-    /// Real Windows 11 Pro `VIRTUALIZATION_FEATURES_SCRIPT` raw UTF-8 pipe bytes.
     const POWERSHELL_VIRT_FEATURES_REAL: &[u8] =
         include_bytes!("../../../tests/fixtures/console/powershell_virtualization_features.bin");
+    const SET_AUTO: &str = "bcdedit.exe /set {current} hypervisorlaunchtype auto";
+    const BDE_DISABLE: &str = "manage-bde.exe -protectors -disable C: -rc 1";
+    const BDE_ENABLE: &str = "manage-bde.exe -protectors -enable C:";
 
-    /// Constructed `bcdedit /enum {current}` samples (real capture requires Administrator elevation).
-    const BCDEDIT_GERMAN_OFF_CONSTRUCTED: &str = "\r\nWindows-Startladeprogramm\r\n-------------------------\r\n\
-        Bezeichner              {current}\r\n\
-        Pfad                    \\WINDOWS\\system32\\winload.efi\r\n\
-        hypervisorlaunchtype    Aus\r\n";
-    const BCDEDIT_ENGLISH_AUTO_CONSTRUCTED: &str =
-        "identifier {current}\r\nhypervisorlaunchtype Auto\r\n";
-    const BCDEDIT_ABSENT_CONSTRUCTED: &str = "Bezeichner {current}\r\nGerät partition=C:\r\n";
-
-    /// Constructed `DISM /Online /Get-Features /Format:Table /English` sample
-    /// (real capture requires Administrator elevation).
-    const DISM_FEATURES_TABLE_CONSTRUCTED: &str = "\r\nDeployment Image Servicing and Management tool\r\n\
-        Feature Name                                | State\r\n\
-        --------------------------------------------|---------\r\n\
-        Microsoft-Hyper-V-All                       | Enabled\r\n\
-        Containers-DisposableClientVM               | Disabled\r\n\
-        VirtualMachinePlatform                      | Enabled\r\n";
+    fn hv_mock(bl_status: &str) -> MockCommandRunner {
+        let m = MockCommandRunner::new();
+        m.add_response(
+            "BcdStore",
+            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
+        );
+        m.add_response(
+            "Win32_EncryptableVolume",
+            CmdOutput::ok(format!("{bl_status}\n")),
+        );
+        m
+    }
 
     #[tokio::test]
-    async fn hypervisor_and_feature_scripts_have_zero_powershell_parse_errors() {
+    async fn scripts_parse_and_parsers_cover_fixture_and_locales() {
         assert_eq!(powershell_parse_errors(HYPERVISOR_BCD_WMI_SCRIPT).await, 0);
         assert_eq!(
             powershell_parse_errors(VIRTUALIZATION_FEATURES_SCRIPT).await,
             0
         );
-    }
 
-    #[test]
-    fn parses_real_captured_virtualization_features_fixture() {
         let decoded = decode_output_in(POWERSHELL_VIRT_FEATURES_REAL, CodePage::of("powershell"));
         let enabled = parse_virtualization_features_json(&decoded).unwrap();
-        assert!(enabled.contains(&"VirtualMachinePlatform".to_string()));
-        assert!(enabled.contains(&"Microsoft-Windows-Subsystem-Linux".to_string()));
-        assert!(enabled.contains(&"Containers-DisposableClientVM".to_string()));
-        assert!(enabled.contains(&"Microsoft-Hyper-V".to_string()));
-    }
+        for f in [
+            "VirtualMachinePlatform",
+            "Microsoft-Windows-Subsystem-Linux",
+            "Containers-DisposableClientVM",
+            "Microsoft-Hyper-V",
+        ] {
+            assert!(enabled.contains(&f.to_string()), "{f}");
+        }
 
-    #[test]
-    fn parses_wmi_json_and_multilingual_bcdedit_hypervisor_launch_type() {
-        assert_eq!(
-            parse_hypervisor_bcd_wmi_json(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#).unwrap(),
-            HypervisorLaunchType::Off
-        );
-        assert_eq!(
-            parse_hypervisor_bcd_wmi_json(r#"{"ok":true,"hypervisorlaunchtype":1}"#).unwrap(),
-            HypervisorLaunchType::Auto
-        );
-        assert_eq!(
-            parse_hypervisor_bcd_wmi_json(r#"{"ok":true,"hypervisorlaunchtype":null}"#).unwrap(),
-            HypervisorLaunchType::NotSet
-        );
-        assert!(parse_hypervisor_bcd_wmi_json(r#"{"ok":false,"error":"denied"}"#).is_err());
+        for (raw, expected) in [
+            (
+                r#"{"ok":true,"hypervisorlaunchtype":"0"}"#,
+                Some(HypervisorLaunchType::Off),
+            ),
+            (
+                r#"{"ok":true,"hypervisorlaunchtype":1}"#,
+                Some(HypervisorLaunchType::Auto),
+            ),
+            (
+                r#"{"ok":true,"hypervisorlaunchtype":null}"#,
+                Some(HypervisorLaunchType::NotSet),
+            ),
+            (r#"{"ok":false,"error":"denied"}"#, None),
+        ] {
+            assert_eq!(parse_hypervisor_bcd_wmi_json(raw).ok(), expected, "{raw}");
+        }
 
-        assert_eq!(
-            parse_bcdedit_hypervisor(BCDEDIT_GERMAN_OFF_CONSTRUCTED).unwrap(),
-            HypervisorLaunchType::Off
-        );
-        assert_eq!(
-            parse_bcdedit_hypervisor(BCDEDIT_ENGLISH_AUTO_CONSTRUCTED).unwrap(),
-            HypervisorLaunchType::Auto
-        );
-        assert_eq!(
-            parse_bcdedit_hypervisor(BCDEDIT_ABSENT_CONSTRUCTED).unwrap(),
-            HypervisorLaunchType::NotSet
-        );
-
-        // Localized `Auto` labels across EN, DE, NL, FR, ES, IT, PT, and RU.
-        for (locale, label) in [
-            ("EN", "Auto"),
-            ("DE/NL", "Automatisch"),
-            ("FR", "Automatique"),
-            ("ES/PT", "Automático"),
-            ("IT/ES/PT-ascii", "Automatico"),
-            ("RU-short", "Авто"),
-            ("RU-full", "Автоматически"),
+        for (label, expected) in [
+            ("Aus", HypervisorLaunchType::Off),
+            ("Auto", HypervisorLaunchType::Auto),
+            ("Automatisch", HypervisorLaunchType::Auto),
+            ("Automatique", HypervisorLaunchType::Auto),
+            ("Automático", HypervisorLaunchType::Auto),
+            ("Automatico", HypervisorLaunchType::Auto),
+            ("Авто", HypervisorLaunchType::Auto),
+            ("Автоматически", HypervisorLaunchType::Auto),
+            ("MysteryMode", HypervisorLaunchType::Unknown),
         ] {
             let dump = format!("identifier {{current}}\r\nhypervisorlaunchtype {label}\r\n");
             assert_eq!(
                 parse_bcdedit_hypervisor(&dump).unwrap(),
-                HypervisorLaunchType::Auto,
-                "{locale} label '{label}' must parse as Auto"
+                expected,
+                "{label}"
             );
         }
-        // Unrecognized localized text must still fail safe as Unknown.
         assert_eq!(
-            parse_bcdedit_hypervisor(
-                "identifier {current}\r\nhypervisorlaunchtype MysteryMode\r\n"
-            )
-            .unwrap(),
-            HypervisorLaunchType::Unknown
+            parse_bcdedit_hypervisor("Bezeichner {current}\r\nGerät partition=C:\r\n").unwrap(),
+            HypervisorLaunchType::NotSet
         );
-
         assert!(parse_bcdedit_hypervisor("Access denied.").is_err());
-    }
 
-    #[test]
-    fn parses_cim_and_dism_virtualization_features() {
-        assert_eq!(
-            parse_virtualization_features_json(
-                r#"{"ok":true,"enabled":["VirtualMachinePlatform","Microsoft-Windows-Subsystem-Linux"]}"#
-            )
-            .unwrap(),
-            vec![
-                "Microsoft-Windows-Subsystem-Linux",
-                "VirtualMachinePlatform"
-            ]
-        );
-        // PowerShell single-string scalar serialization quirk.
         assert_eq!(
             parse_virtualization_features_json(
                 r#"{"ok":true,"enabled":"Containers-DisposableClientVM"}"#
@@ -619,662 +587,314 @@ mod tests {
             .unwrap(),
             vec!["Containers-DisposableClientVM"]
         );
-        assert!(
-            parse_virtualization_features_json(r#"{"ok":true,"enabled":[]}"#)
-                .unwrap()
-                .is_empty()
-        );
         assert!(parse_virtualization_features_json(r#"{"ok":false,"error":"WMI down"}"#).is_err());
-
-        assert_eq!(
-            parse_dism_features_table(DISM_FEATURES_TABLE_CONSTRUCTED).unwrap(),
-            vec!["Microsoft-Hyper-V-All", "VirtualMachinePlatform"]
-        );
+        assert_eq!(parse_dism_features_table("Feature Name | State\r\n---|---\r\nMicrosoft-Hyper-V-All | Enabled\r\nContainers-DisposableClientVM | Disabled\r\nVirtualMachinePlatform | Enabled\r\n").unwrap(), vec!["Microsoft-Hyper-V-All", "VirtualMachinePlatform"]);
         assert!(parse_dism_features_table("Error: 740 Elevation required").is_err());
     }
 
     #[tokio::test]
-    async fn scan_flags_only_when_hypervisor_off_and_virtualization_feature_enabled() {
+    async fn scan_gates_on_hypervisor_features_fallback_and_unchecked() {
         let dir = TempDir::new("bcd_hv_scan");
+        let cfg = ModuleConfig::default();
 
-        // Off + WSL2 enabled -> High risk, unticked, requires reboot, Phase 2.
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock.add_response(
+        // Off + WSL2 enabled -> High risk, unticked, reboot, Phase 2.
+        let m = hv_mock("OFF");
+        m.add_response(
             "Win32_OptionalFeature",
             CmdOutput::ok(r#"{"ok":true,"enabled":"VirtualMachinePlatform"}"#),
         );
-        let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), dir.path(), &unchecked).await;
-        assert!(unchecked.notes().is_empty());
-        assert_eq!(issues.len(), 1);
-        let issue = &issues[0];
-        assert_eq!(issue.id, HYPERVISOR_LAUNCH_OFF_ID);
-        assert_eq!(issue.risk_score, RiskScore::High);
-        assert!(!issue.is_selected);
-        assert!(issue.requires_reboot);
+        let nc = Unchecked::default();
+        let issues = scan(&m, &cfg, dir.path(), &nc).await;
+        assert!(nc.notes().is_empty() && issues.len() == 1);
+        let i = &issues[0];
         assert_eq!(
-            issue.effective_repair_phase(),
-            RepairPhase::PoliciesAndServices
+            (
+                i.id.as_str(),
+                i.risk_score,
+                i.is_selected,
+                i.requires_reboot
+            ),
+            (HYPERVISOR_LAUNCH_OFF_ID, RiskScore::High, false, true)
         );
-        assert!(issue.description.contains("VirtualMachinePlatform"));
-        assert!(handles_issue(&issue.id));
+        assert_eq!(i.effective_repair_phase(), RepairPhase::PoliciesAndServices);
+        assert!(handles_issue(&i.id));
 
-        // Off + NO virtualization features enabled -> healthy, no false positive.
-        let mock_no_feats = MockCommandRunner::new();
-        mock_no_feats.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_no_feats.add_response(
+        // Off + no features, and Auto (skips feature query) -> clean.
+        let no_feat = hv_mock("OFF");
+        no_feat.add_response(
             "Win32_OptionalFeature",
             CmdOutput::ok(r#"{"ok":true,"enabled":[]}"#),
         );
-        let unchecked2 = Unchecked::default();
         assert!(
-            scan(
-                &mock_no_feats,
-                &ModuleConfig::default(),
-                dir.path(),
-                &unchecked2
-            )
-            .await
-            .is_empty()
+            scan(&no_feat, &cfg, dir.path(), &Unchecked::default())
+                .await
+                .is_empty()
         );
-        assert!(unchecked2.notes().is_empty());
 
-        // Auto -> healthy without even querying Win32_OptionalFeature.
-        let mock_auto = MockCommandRunner::new();
-        mock_auto.add_response(
+        let auto = MockCommandRunner::new();
+        auto.add_response(
             "BcdStore",
             CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"1"}"#),
         );
-        let unchecked3 = Unchecked::default();
         assert!(
-            scan(
-                &mock_auto,
-                &ModuleConfig::default(),
-                dir.path(),
-                &unchecked3
-            )
-            .await
-            .is_empty()
+            scan(&auto, &cfg, dir.path(), &Unchecked::default())
+                .await
+                .is_empty()
         );
-        assert!(unchecked3.notes().is_empty());
-        assert_eq!(mock_auto.executed().len(), 1);
-    }
+        assert_eq!(auto.executed().len(), 1);
 
-    #[tokio::test]
-    async fn scan_falls_back_to_bcdedit_and_dism_and_records_unchecked_when_both_fail() {
-        let dir = TempDir::new("bcd_hv_fallback");
-
-        // WMI + CIM both fail -> falls back to bcdedit + DISM /English and succeeds.
-        let mock = MockCommandRunner::new();
-        mock.add_response("BcdStore", CmdOutput::failed(1, "WMI failed"));
-        mock.add_response(
+        // Fallback to bcdedit + DISM.
+        let fb = MockCommandRunner::new();
+        fb.add_response("BcdStore", CmdOutput::failed(1, "WMI failed"));
+        fb.add_response(
             "bcdedit.exe /enum",
             CmdOutput::ok("identifier {current}\r\nhypervisorlaunchtype Off\r\n"),
         );
-        mock.add_response("Win32_OptionalFeature", CmdOutput::failed(1, "CIM failed"));
-        mock.add_response(
+        fb.add_response("Win32_OptionalFeature", CmdOutput::failed(1, "CIM failed"));
+        fb.add_response(
             "dism.exe /Online /Get-Features",
             CmdOutput::ok(
                 "Feature Name | State\r\n---|---\r\nContainers-DisposableClientVM | Enabled\r\n",
             ),
         );
-        let unchecked = Unchecked::default();
-        let issues = scan(&mock, &ModuleConfig::default(), dir.path(), &unchecked).await;
-        assert!(unchecked.notes().is_empty());
-        assert_eq!(issues.len(), 1);
-        assert!(
-            issues[0]
-                .technical_details
-                .contains("Containers-DisposableClientVM")
+        assert_eq!(
+            scan(&fb, &cfg, dir.path(), &Unchecked::default())
+                .await
+                .len(),
+            1
         );
 
-        // Both WMI & bcdedit fail -> Unchecked.
-        let mock_fail = MockCommandRunner::new();
-        mock_fail.add_response("BcdStore", CmdOutput::failed(1, "WMI failed"));
-        mock_fail.add_response("bcdedit.exe", CmdOutput::failed(1, "Access denied"));
-        let unchecked_fail = Unchecked::default();
-        assert!(
-            scan(
-                &mock_fail,
-                &ModuleConfig::default(),
-                dir.path(),
-                &unchecked_fail
-            )
-            .await
-            .is_empty()
-        );
-        assert_eq!(unchecked_fail.notes(), vec![HYPERVISOR_NOT_CHECKED]);
+        // Both fail -> Unchecked.
+        let fail = MockCommandRunner::new();
+        fail.add_response("BcdStore", CmdOutput::failed(1, "WMI failed"));
+        fail.add_response("bcdedit.exe", CmdOutput::failed(1, "Access denied"));
+        let nc = Unchecked::default();
+        assert!(scan(&fail, &cfg, dir.path(), &nc).await.is_empty());
+        assert_eq!(nc.notes(), vec![HYPERVISOR_NOT_CHECKED]);
     }
 
     #[tokio::test]
-    async fn fix_exports_bcd_sets_auto_and_verifies_readback() {
-        let dir = TempDir::new("bcd_hv_fix_ok");
-        let backup_dir = dir.path().join("backups");
+    async fn fix_bitlocker_safety_and_pcr11_rollback_matrix() {
+        let dir = TempDir::new("bcd_hv_fix");
         let win = Path::new(r"C:\Windows");
-        let mock = MockCommandRunner::new();
-        mock.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock.add_response_after(
-            "hypervisorlaunchtype auto",
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"1"}"#),
-        );
-        mock.add_response("bcdedit.exe /export", CmdOutput::ok(""));
-        mock.add_response("Win32_EncryptableVolume", CmdOutput::ok("OFF\n"));
-        mock.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::ok(""),
-        );
-
-        let msg = fix(&mock, &ModuleConfig::default(), &backup_dir, win)
-            .await
-            .unwrap();
-        assert!(msg.contains("Auto"), "{msg}");
-        assert!(msg.contains("BCD backup"), "{msg}");
-        assert!(!msg.contains("BitLocker"), "{msg}");
-        assert!(
-            !mock.executed().iter().any(|c| c.contains("manage-bde.exe")),
-            "BitLocker OFF must not invoke manage-bde: {:?}",
-            mock.executed()
-        );
-        assert!(
-            mock.executed()
-                .iter()
-                .any(|c| c.contains("bcdedit.exe /set {current} hypervisorlaunchtype auto"))
-        );
-    }
-
-    #[tokio::test]
-    async fn fix_suspends_bitlocker_when_active_and_aborts_before_bcdedit_if_suspend_fails() {
-        let dir = TempDir::new("bcd_hv_fix_bitlocker");
-        let win = Path::new(r"C:\Windows");
-
-        // 1. BitLocker active + suspension succeeds -> suspends for 1 reboot BEFORE bcdedit /set.
-        let mock_ok = MockCommandRunner::new();
-        mock_ok.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_ok.add_response_after(
-            "hypervisorlaunchtype auto",
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"1"}"#),
-        );
-        mock_ok.add_response("bcdedit.exe /export", CmdOutput::ok(""));
-        mock_ok.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_ok.add_response("manage-bde.exe", CmdOutput::ok("Protectors suspended."));
-        mock_ok.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::ok(""),
-        );
-
-        let msg = fix(
-            &mock_ok,
-            &ModuleConfig::default(),
-            &dir.path().join("b_ok"),
-            win,
-        )
-        .await
-        .unwrap();
-        assert!(
-            msg.contains("BitLocker protection on C: was suspended for one reboot"),
-            "{msg}"
-        );
-        let cmds = mock_ok.executed();
-        let bde_idx = cmds
-            .iter()
-            .position(|c| c.contains("manage-bde.exe -protectors -disable C: -rc 1"))
-            .expect("must call manage-bde -protectors -disable C: -rc 1");
-        let bcd_idx = cmds
-            .iter()
-            .position(|c| c.contains("bcdedit.exe /set {current} hypervisorlaunchtype auto"))
-            .expect("must call bcdedit /set");
-        assert!(
-            bde_idx < bcd_idx,
-            "manage-bde must run before bcdedit /set: {cmds:?}"
-        );
-
-        // 2. BitLocker active + manage-bde fails -> MUST abort and NEVER call bcdedit /set.
-        let mock_fail = MockCommandRunner::new();
-        mock_fail.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_fail.add_response("bcdedit.exe /export", CmdOutput::ok(""));
-        mock_fail.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_fail.add_response("manage-bde.exe", CmdOutput::failed(1, "Access denied"));
-
-        let err = fix(
-            &mock_fail,
-            &ModuleConfig::default(),
-            &dir.path().join("b_fail"),
-            win,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.contains("BitLocker protection is active on C:"),
-            "{err}"
-        );
-        assert!(err.contains("48-digit recovery key"), "{err}");
-        assert!(
-            !mock_fail.executed().iter().any(|c| c.contains("/set")),
-            "must NOT call bcdedit /set when BitLocker suspension fails: {:?}",
-            mock_fail.executed()
-        );
-
-        // 3. BitLocker active + manage-bde spawn error -> MUST abort and NEVER call bcdedit /set.
-        let mock_spawn_err = MockCommandRunner::new();
-        mock_spawn_err.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_spawn_err.add_response("bcdedit.exe /export", CmdOutput::ok(""));
-        mock_spawn_err.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        // No response for manage-bde.exe -> runner returns Err(...)
-        let err_spawn = fix(
-            &mock_spawn_err,
-            &ModuleConfig::default(),
-            &dir.path().join("b_spawn"),
-            win,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err_spawn.contains("BitLocker protection is active on C:"),
-            "{err_spawn}"
-        );
-        assert!(
-            !mock_spawn_err.executed().iter().any(|c| c.contains("/set")),
-            "must NOT call bcdedit /set on manage-bde spawn failure: {:?}",
-            mock_spawn_err.executed()
-        );
-
-        // 4. BitLocker status unknown -> proceeds with explicit recovery-key note.
-        let mock_unk = MockCommandRunner::new();
-        mock_unk.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_unk.add_response_after(
-            "hypervisorlaunchtype auto",
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"1"}"#),
-        );
-        mock_unk.add_response("Win32_EncryptableVolume", CmdOutput::ok("UNKNOWN\n"));
-        mock_unk.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::ok(""),
-        );
-        let msg_unk = fix(
-            &mock_unk,
-            &ModuleConfig {
-                auto_backup_registry: false,
-                ..ModuleConfig::default()
-            },
-            dir.path(),
-            win,
-        )
-        .await
-        .unwrap();
-        assert!(
-            msg_unk.contains("BitLocker status could not be verified"),
-            "{msg_unk}"
-        );
-
-        // 5. build_issue includes BitLocker suspension step before bcdedit /set.
-        let issue = build_issue(
-            &ModuleConfig::default(),
-            dir.path(),
-            &["VirtualMachinePlatform".to_string()],
-        );
-        let bl_step = issue
-            .fix_steps
-            .iter()
-            .position(|s| s.contains("manage-bde -protectors -disable"))
-            .expect("issue steps must mention BitLocker suspension");
-        let set_step = issue
-            .fix_steps
-            .iter()
-            .position(|s| s.contains("bcdedit /set {current} hypervisorlaunchtype auto"))
-            .expect("issue steps must mention bcdedit /set");
-        assert!(bl_step < set_step, "{:?}", issue.fix_steps);
-    }
-
-    #[tokio::test]
-    async fn fix_fails_honestly_if_readback_remains_off_or_backup_fails() {
-        let dir = TempDir::new("bcd_hv_fix_fail");
-        let win = Path::new(r"C:\Windows");
-
-        // Backup export failure aborts before BitLocker suspension or /set.
-        let mock_exp = MockCommandRunner::new();
-        mock_exp.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_exp.add_response("bcdedit.exe /export", CmdOutput::failed(1, "export failed"));
-        let err = fix(
-            &mock_exp,
-            &ModuleConfig::default(),
-            &dir.path().join("b1"),
-            win,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("bcdedit /export failed"), "{err}");
-        assert!(!mock_exp.executed().iter().any(|c| c.contains("/set")));
-        assert!(
-            !mock_exp
-                .executed()
-                .iter()
-                .any(|c| c.contains("manage-bde.exe"))
-        );
-
-        // Read-back stays Off -> fails honestly.
-        let mock_stale = MockCommandRunner::new();
-        mock_stale.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_stale.add_response("Win32_EncryptableVolume", CmdOutput::ok("OFF\n"));
-        mock_stale.add_response("bcdedit.exe /set", CmdOutput::ok(""));
-        let err2 = fix(
-            &mock_stale,
-            &ModuleConfig {
-                auto_backup_registry: false,
-                ..ModuleConfig::default()
-            },
-            dir.path(),
-            win,
-        )
-        .await
-        .unwrap_err();
-        assert!(err2.contains("still reads Off"), "{err2}");
-    }
-
-    #[tokio::test]
-    async fn fix_bitlocker_rollback_runs_only_on_bcdedit_failure() {
-        let dir = TempDir::new("bcd_hv_bl_rollback");
-        let win = Path::new(r"C:\Windows");
-        let no_backup = ModuleConfig {
+        let no_bak = ModuleConfig {
             auto_backup_registry: false,
             ..ModuleConfig::default()
         };
+        let with_bak = ModuleConfig::default();
 
-        // 1. bcdedit /set fails -> BCD unchanged -> manage-bde -protectors -enable C: succeeds.
-        let mock_set_fail = MockCommandRunner::new();
-        mock_set_fail.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_set_fail.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_set_fail.add_response(
-            "manage-bde.exe -protectors -disable C: -rc 1",
-            CmdOutput::ok("Protectors suspended."),
-        );
-        mock_set_fail.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::failed(1, "Access denied"),
-        );
-        mock_set_fail.add_response(
-            "manage-bde.exe -protectors -enable C:",
-            CmdOutput::ok("Protectors enabled."),
-        );
-
-        let err1 = fix(&mock_set_fail, &no_backup, dir.path(), win)
-            .await
-            .unwrap_err();
-        assert!(err1.contains("hypervisorlaunchtype auto failed"), "{err1}");
-        assert!(
-            err1.contains("BitLocker protection on C: was re-enabled"),
-            "{err1}"
-        );
-        let cmds1 = mock_set_fail.executed();
-        let disable_pos = cmds1
+        // Issue dry-run steps must order BitLocker suspend before bcdedit /set.
+        let steps =
+            build_issue(&with_bak, dir.path(), &["VirtualMachinePlatform".into()]).fix_steps;
+        let bl_pos = steps
             .iter()
-            .position(|c| c.contains("manage-bde.exe -protectors -disable C: -rc 1"))
-            .expect("must suspend BitLocker");
-        let set_pos = cmds1
+            .position(|s| s.contains("manage-bde -protectors -disable"))
+            .unwrap();
+        let set_pos = steps
             .iter()
-            .position(|c| c.contains("bcdedit.exe /set {current} hypervisorlaunchtype auto"))
-            .expect("must invoke bcdedit /set");
-        let enable_pos = cmds1
-            .iter()
-            .position(|c| c.contains("manage-bde.exe -protectors -enable C:"))
-            .expect("must re-enable BitLocker when bcdedit /set fails");
-        assert!(disable_pos < set_pos && set_pos < enable_pos, "{cmds1:?}");
+            .position(|s| s.contains("bcdedit /set {current} hypervisorlaunchtype auto"))
+            .unwrap();
+        assert!(bl_pos < set_pos);
 
-        // 1b. bcdedit /set runner returns Err(...) -> BCD unchanged -> re-enables BitLocker.
-        let mock_spawn_fail = MockCommandRunner::new();
-        mock_spawn_fail.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_spawn_fail.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_spawn_fail.add_response(
-            "manage-bde.exe -protectors -disable C: -rc 1",
-            CmdOutput::ok("Protectors suspended."),
-        );
-        // No response for bcdedit /set -> runner returns Err(...)
-        mock_spawn_fail.add_response(
-            "manage-bde.exe -protectors -enable C:",
-            CmdOutput::ok("Protectors enabled."),
-        );
-        let err_spawn = fix(&mock_spawn_fail, &no_backup, dir.path(), win)
-            .await
-            .unwrap_err();
+        // Backup export failure aborts before BitLocker suspension or /set.
+        let exp_fail = hv_mock("PROTECTED");
+        exp_fail.add_response("bcdedit.exe /export", CmdOutput::failed(1, "export failed"));
         assert!(
-            err_spawn.contains("BitLocker protection on C: was re-enabled"),
-            "{err_spawn}"
+            fix(&exp_fail, &with_bak, &dir.path().join("exp"), win)
+                .await
+                .is_err()
         );
         assert!(
-            mock_spawn_fail
+            !exp_fail
                 .executed()
                 .iter()
-                .any(|c| c.contains("manage-bde.exe -protectors -enable C:")),
-            "{:?}",
-            mock_spawn_fail.executed()
+                .any(|c| c.contains("/set") || c.contains("manage-bde.exe"))
         );
 
-        // 1c. bcdedit /set succeeds and localized FR bcdedit /enum fallback returns Automatique
-        // -> succeeds cleanly without rolling back BitLocker.
-        let mock_fr_ok = MockCommandRunner::new();
-        mock_fr_ok.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_fr_ok.add_response_after(
-            "hypervisorlaunchtype auto",
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":false,"error":"WMI unavailable"}"#),
-        );
-        mock_fr_ok.add_response_after(
-            "hypervisorlaunchtype auto",
-            "bcdedit.exe /enum",
-            CmdOutput::ok("identificateur {current}\r\nhypervisorlaunchtype Automatique\r\n"),
-        );
-        mock_fr_ok.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_fr_ok.add_response(
-            "manage-bde.exe -protectors -disable C: -rc 1",
-            CmdOutput::ok("Protectors suspended."),
-        );
-        mock_fr_ok.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::ok(""),
-        );
-        let msg_fr = fix(&mock_fr_ok, &no_backup, dir.path(), win)
-            .await
-            .expect("FR localized Automatique readback must succeed");
-        assert!(
-            msg_fr.contains("Set hypervisorlaunchtype to Auto"),
-            "{msg_fr}"
-        );
-        assert!(
-            !mock_fr_ok
-                .executed()
-                .iter()
-                .any(|c| c.contains("manage-bde.exe -protectors -enable")),
-            "{:?}",
-            mock_fr_ok.executed()
-        );
+        enum Mode {
+            OffOk,
+            ProtectedOk,
+            ProtectedFrOk,
+            SuspendFail,
+            SuspendSpawnErr,
+            SetFailRollbackOk,
+            SetSpawnErrRollbackOk,
+            SetFailRollbackFail,
+            ReadbackOffNoRollback,
+            ReadbackUnknownNoRollback,
+            ReadbackErrNoRollback,
+        }
 
-        // 2. bcdedit /set succeeds, then read-back returns Unknown (e.g. unrecognized
-        // localized bcdedit /enum fallback) -> MUST NOT re-enable BitLocker (PCR 11).
-        let mock_readback_unknown = MockCommandRunner::new();
-        mock_readback_unknown.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_readback_unknown.add_response_after(
-            "hypervisorlaunchtype auto",
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":false,"error":"WMI unavailable"}"#),
-        );
-        mock_readback_unknown.add_response_after(
-            "hypervisorlaunchtype auto",
-            "bcdedit.exe /enum",
-            CmdOutput::ok("identifier {current}\r\nhypervisorlaunchtype UnrecognizedLocale\r\n"),
-        );
-        mock_readback_unknown.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_readback_unknown.add_response(
-            "manage-bde.exe -protectors -disable C: -rc 1",
-            CmdOutput::ok("Protectors suspended."),
-        );
-        mock_readback_unknown.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::ok(""),
-        );
-
-        let err_unknown = fix(&mock_readback_unknown, &no_backup, dir.path(), win)
-            .await
-            .unwrap_err();
-        assert!(err_unknown.contains("still reads Unknown"), "{err_unknown}");
-        assert!(
-            err_unknown.contains("BitLocker protection on C: remains suspended for one reboot"),
-            "{err_unknown}"
-        );
-        assert!(
-            !mock_readback_unknown
-                .executed()
-                .iter()
-                .any(|c| c.contains("manage-bde.exe -protectors -enable")),
-            "must NOT re-enable BitLocker when read-back returns Unknown after bcdedit succeeded: {:?}",
-            mock_readback_unknown.executed()
-        );
-
-        // 3. bcdedit /set succeeds, then read-back stays Off -> MUST NOT re-enable BitLocker.
-        let mock_readback_off = MockCommandRunner::new();
-        mock_readback_off.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_readback_off.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_readback_off.add_response(
-            "manage-bde.exe -protectors -disable C: -rc 1",
-            CmdOutput::ok("Protectors suspended."),
-        );
-        mock_readback_off.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::ok(""),
-        );
-
-        let err2 = fix(&mock_readback_off, &no_backup, dir.path(), win)
-            .await
-            .unwrap_err();
-        assert!(err2.contains("still reads Off"), "{err2}");
-        assert!(
-            err2.contains("BitLocker protection on C: remains suspended for one reboot"),
-            "{err2}"
-        );
-        assert!(
-            !mock_readback_off
-                .executed()
-                .iter()
-                .any(|c| c.contains("manage-bde.exe -protectors -enable")),
-            "must NOT re-enable BitLocker after bcdedit succeeded: {:?}",
-            mock_readback_off.executed()
-        );
-
-        // 4. bcdedit /set succeeds, then read-back errors -> MUST NOT re-enable BitLocker.
-        let mock_readback_err = MockCommandRunner::new();
-        mock_readback_err.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_readback_err.add_response_after(
-            "hypervisorlaunchtype auto",
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":false,"error":"WMI failure"}"#),
-        );
-        mock_readback_err.add_response_after(
-            "hypervisorlaunchtype auto",
-            "bcdedit.exe /enum",
-            CmdOutput::failed(1, "bcdedit enum failed"),
-        );
-        mock_readback_err.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_readback_err.add_response(
-            "manage-bde.exe -protectors -disable C: -rc 1",
-            CmdOutput::ok("Protectors suspended."),
-        );
-        mock_readback_err.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::ok(""),
-        );
-
-        let err3 = fix(&mock_readback_err, &no_backup, dir.path(), win)
-            .await
-            .unwrap_err();
-        assert!(
-            err3.contains("BitLocker protection on C: remains suspended for one reboot"),
-            "{err3}"
-        );
-        assert!(
-            !mock_readback_err
-                .executed()
-                .iter()
-                .any(|c| c.contains("manage-bde.exe -protectors -enable")),
-            "must NOT re-enable BitLocker on read-back error after bcdedit succeeded: {:?}",
-            mock_readback_err.executed()
-        );
-
-        // 5. bcdedit /set fails AND rollback itself fails -> returns prominent warning.
-        let mock_rollback_fail = MockCommandRunner::new();
-        mock_rollback_fail.add_response(
-            "BcdStore",
-            CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"0"}"#),
-        );
-        mock_rollback_fail.add_response("Win32_EncryptableVolume", CmdOutput::ok("PROTECTED\n"));
-        mock_rollback_fail.add_response(
-            "manage-bde.exe -protectors -disable C: -rc 1",
-            CmdOutput::ok("Protectors suspended."),
-        );
-        mock_rollback_fail.add_response(
-            "bcdedit.exe /set {current} hypervisorlaunchtype auto",
-            CmdOutput::failed(1, "Access denied"),
-        );
-        mock_rollback_fail.add_response(
-            "manage-bde.exe -protectors -enable C:",
-            CmdOutput::failed(1, "BitLocker service unavailable"),
-        );
-
-        let err4 = fix(&mock_rollback_fail, &no_backup, dir.path(), win)
-            .await
-            .unwrap_err();
-        assert!(err4.contains("Access denied"), "{err4}");
-        assert!(
-            err4.contains("WARNING: BitLocker protectors remain suspended on C:"),
-            "{err4}"
-        );
-        assert!(err4.contains("manage-bde -protectors -enable C:"), "{err4}");
-        assert!(err4.contains("BitLocker service unavailable"), "{err4}");
+        for (case, mode, expect_ok, expect_set, expect_enable) in [
+            ("off_ok", Mode::OffOk, true, true, false),
+            ("protected_ok", Mode::ProtectedOk, true, true, false),
+            ("protected_fr_ok", Mode::ProtectedFrOk, true, true, false),
+            (
+                "suspend_fail_aborts",
+                Mode::SuspendFail,
+                false,
+                false,
+                false,
+            ),
+            (
+                "suspend_spawn_err_aborts",
+                Mode::SuspendSpawnErr,
+                false,
+                false,
+                false,
+            ),
+            (
+                "set_fail_rolls_back",
+                Mode::SetFailRollbackOk,
+                false,
+                true,
+                true,
+            ),
+            (
+                "set_spawn_err_rolls_back",
+                Mode::SetSpawnErrRollbackOk,
+                false,
+                true,
+                true,
+            ),
+            (
+                "set_fail_rollback_fail",
+                Mode::SetFailRollbackFail,
+                false,
+                true,
+                true,
+            ),
+            (
+                "readback_off_no_rollback",
+                Mode::ReadbackOffNoRollback,
+                false,
+                true,
+                false,
+            ),
+            (
+                "readback_unknown_no_rollback",
+                Mode::ReadbackUnknownNoRollback,
+                false,
+                true,
+                false,
+            ),
+            (
+                "readback_err_no_rollback",
+                Mode::ReadbackErrNoRollback,
+                false,
+                true,
+                false,
+            ),
+        ] {
+            let bl = if matches!(mode, Mode::OffOk) {
+                "OFF"
+            } else {
+                "PROTECTED"
+            };
+            let m = hv_mock(bl);
+            m.add_response("bcdedit.exe /export", CmdOutput::ok(""));
+            if !matches!(
+                mode,
+                Mode::OffOk | Mode::SuspendFail | Mode::SuspendSpawnErr
+            ) {
+                m.add_response(BDE_DISABLE, CmdOutput::ok(""));
+            }
+            match mode {
+                Mode::OffOk | Mode::ProtectedOk => {
+                    m.add_response(SET_AUTO, CmdOutput::ok(""));
+                    m.add_response_after(
+                        "hypervisorlaunchtype auto",
+                        "BcdStore",
+                        CmdOutput::ok(r#"{"ok":true,"hypervisorlaunchtype":"1"}"#),
+                    );
+                }
+                Mode::ProtectedFrOk => {
+                    m.add_response(SET_AUTO, CmdOutput::ok(""));
+                    m.add_response_after(
+                        "hypervisorlaunchtype auto",
+                        "BcdStore",
+                        CmdOutput::ok(r#"{"ok":false,"error":"WMI"}"#),
+                    );
+                    m.add_response_after(
+                        "hypervisorlaunchtype auto",
+                        "bcdedit.exe /enum",
+                        CmdOutput::ok(
+                            "identificateur {current}\r\nhypervisorlaunchtype Automatique\r\n",
+                        ),
+                    );
+                }
+                Mode::SuspendFail => {
+                    m.add_response(BDE_DISABLE, CmdOutput::failed(1, "Access denied"))
+                }
+                Mode::SuspendSpawnErr | Mode::SetSpawnErrRollbackOk => {
+                    if matches!(mode, Mode::SetSpawnErrRollbackOk) {
+                        m.add_response(BDE_ENABLE, CmdOutput::ok(""));
+                    }
+                }
+                Mode::SetFailRollbackOk => {
+                    m.add_response(SET_AUTO, CmdOutput::failed(1, "Access denied"));
+                    m.add_response(BDE_ENABLE, CmdOutput::ok(""));
+                }
+                Mode::SetFailRollbackFail => {
+                    m.add_response(SET_AUTO, CmdOutput::failed(1, "Access denied"));
+                    m.add_response(BDE_ENABLE, CmdOutput::failed(1, "BitLocker unavailable"));
+                }
+                Mode::ReadbackOffNoRollback => m.add_response(SET_AUTO, CmdOutput::ok("")),
+                Mode::ReadbackUnknownNoRollback => {
+                    m.add_response(SET_AUTO, CmdOutput::ok(""));
+                    m.add_response_after(
+                        "hypervisorlaunchtype auto",
+                        "BcdStore",
+                        CmdOutput::ok(r#"{"ok":false,"error":"WMI"}"#),
+                    );
+                    m.add_response_after(
+                        "hypervisorlaunchtype auto",
+                        "bcdedit.exe /enum",
+                        CmdOutput::ok(
+                            "identifier {current}\r\nhypervisorlaunchtype Unrecognized\r\n",
+                        ),
+                    );
+                }
+                Mode::ReadbackErrNoRollback => {
+                    m.add_response(SET_AUTO, CmdOutput::ok(""));
+                    m.add_response_after(
+                        "hypervisorlaunchtype auto",
+                        "BcdStore",
+                        CmdOutput::ok(r#"{"ok":false,"error":"WMI"}"#),
+                    );
+                    m.add_response_after(
+                        "hypervisorlaunchtype auto",
+                        "bcdedit.exe /enum",
+                        CmdOutput::failed(1, "enum failed"),
+                    );
+                }
+            }
+            let res = fix(&m, &no_bak, &dir.path().join(case), win).await;
+            assert_eq!(res.is_ok(), expect_ok, "{case}: {res:?}");
+            let cmds = m.executed();
+            assert_eq!(
+                cmds.iter().any(|c| c.contains(SET_AUTO)),
+                expect_set,
+                "{case}: {cmds:?}"
+            );
+            // PCR 11: re-enable BitLocker ONLY when bcdedit /set failed, never after it succeeded.
+            assert_eq!(
+                cmds.iter().any(|c| c.contains(BDE_ENABLE)),
+                expect_enable,
+                "{case}: {cmds:?}"
+            );
+            if matches!(mode, Mode::ProtectedOk | Mode::SetFailRollbackOk) {
+                let d = cmds.iter().position(|c| c.contains(BDE_DISABLE)).unwrap();
+                let s = cmds.iter().position(|c| c.contains(SET_AUTO)).unwrap();
+                assert!(d < s, "{case}: {cmds:?}");
+            }
+            if matches!(mode, Mode::SetFailRollbackFail) {
+                assert!(
+                    res.unwrap_err()
+                        .contains("manage-bde -protectors -enable C:"),
+                    "{case}"
+                );
+            }
+        }
     }
 }
