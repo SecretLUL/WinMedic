@@ -359,47 +359,47 @@ impl AppConfig {
             SettingId::CreateVssBeforeRepair => (
                 "Create a restore point before repairs",
                 on_off(self.create_vss_before_repair),
-                "Creates a Windows System Restore point before every repair run. [Space/Enter] Toggle.",
+                "",
             ),
             SettingId::AutoBackupRegistry => (
                 "Back up the registry before changing it",
                 on_off(self.auto_backup_registry),
-                "Exports affected keys as a .reg file. When OFF, registry fixes run without a safety net. [Space/Enter] Toggle.",
+                "Exports .reg files for rollback",
             ),
             SettingId::AutoRestartServices => (
                 "Restart services automatically",
                 on_off(self.auto_restart_services),
-                "Lets fixes stop and restart Windows services. When OFF, such fixes are skipped. [Space/Enter] Toggle.",
+                "Skipping disables automatic service fixes",
             ),
             SettingId::CheckForUpdates => (
                 "Check for updates automatically",
                 on_off(self.check_for_updates),
-                "Asks GitHub for a newer WinMedic at startup. [Space/Enter] Toggle.",
+                "Checks GitHub on startup",
             ),
             SettingId::CheckForPrereleases => (
                 "Search for pre-releases",
                 on_off(self.check_for_prereleases),
-                "Experimental preview builds that may be unfinished or unstable. Applies to both automatic and manual update checks. [Space/Enter] Toggle.",
+                "Experimental preview builds",
             ),
             SettingId::TempCleanThresholdMb => (
                 "Cleanup / temp size threshold",
                 format!("{} MB", self.temp_clean_threshold_mb),
-                "Temp files, caches, and logs are reported as a finding past this total size. [Enter] Custom value, [+/-] ±100 MB.",
+                "Report temp files above this size",
             ),
             SettingId::MaxEventLogHours => (
                 "Event log analysis window",
                 format!("{} h", self.max_event_log_hours),
-                "How far back crash and hardware-error events are read. [Enter] Custom value, [+/-] ±6 h.",
+                "How far back crash events are read",
             ),
             SettingId::VerboseLogging => (
                 "Enable verbose / debug logs",
                 on_off(self.verbose_logging),
-                "Adds every command, its output and timings to the scan and repair logs. [Space/Enter] Toggle.",
+                "Records commands, output, and timings",
             ),
             SettingId::ShareUsageData => (
                 "Share anonymous usage data",
                 on_off(self.share_usage_data),
-                "Sends counts after a scan or a repair: which checks found something, which repairs failed. No names, no files. [Space/Enter] Toggle.",
+                "Anonymous counts only — no names or files",
             ),
         }
     }
