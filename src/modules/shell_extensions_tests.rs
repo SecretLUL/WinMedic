@@ -2,11 +2,25 @@ use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::{CodePage, decode_output, decode_output_in};
 use crate::utils::event_xml::parse_events;
+use crate::utils::registry::{InMemoryRegistryStore, RegView};
 use crate::utils::test_tmp::TempDir;
 use std::sync::Arc;
 
-fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
-    SafeRegistry::via_runner(Arc::new(mock.clone()))
+fn reg_for(store: &InMemoryRegistryStore, backup_dir: Option<&std::path::Path>) -> SafeRegistry {
+    let mut reg = SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(backup_dir.is_some());
+    if let Some(dir) = backup_dir {
+        reg = reg.with_backup_dir(dir.to_path_buf());
+    }
+    reg
+}
+
+fn store_from_clsid_and_blocked(blocked: Option<&str>) -> InMemoryRegistryStore {
+    let store = InMemoryRegistryStore::new();
+    store.load_reg_query(&decode_output(CLSID_SEARCH), RegView::Default);
+    if let Some(b) = blocked {
+        store.load_reg_query(b, RegView::Default);
+    }
+    store
 }
 
 // Captured on a German Windows 11; see tests/fixtures/README.md.
@@ -150,9 +164,10 @@ fn the_program_is_named_from_its_version_resource() {
 async fn an_add_on_updated_since_its_crashes_is_not_reported_or_blocked() {
     // Crashes in the version the file has now: reported.
     let mock = scan_mock(decode_output(BLOCKED));
+    let reg = store_from_clsid_and_blocked(Some(&decode_output(BLOCKED)));
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&reg, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -166,9 +181,10 @@ async fn an_add_on_updated_since_its_crashes_is_not_reported_or_blocked() {
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(old.clone()));
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
+    let empty_reg = InMemoryRegistryStore::new();
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&empty_reg, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -182,7 +198,7 @@ async fn an_add_on_updated_since_its_crashes_is_not_reported_or_blocked() {
     let tmp = TempDir::new("shellext_updated_block");
     let err = block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&empty_reg, Some(tmp.path())),
         &visshe_issue_id(),
         r"C:\Windows",
         Some(tmp.path()),
@@ -193,14 +209,16 @@ async fn an_add_on_updated_since_its_crashes_is_not_reported_or_blocked() {
         err.contains("updated since those crashes") && err.contains("nothing was changed"),
         "{err}"
     );
-    assert!(!mock.executed().iter().any(|c| c.starts_with("reg.exe add")));
+    assert!(empty_reg.recorded_writes().is_empty());
 
     // The file's version cannot be read: the crashes stand.
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(old));
+    let unread_reg = InMemoryRegistryStore::new();
+    unread_reg.fail_reads_matching(r"classes\clsid", "not answered");
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&unread_reg, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -515,17 +533,6 @@ fn scan_mock(blocked: String) -> MockCommandRunner {
     mock
 }
 
-/// [`scan_mock`] with the captured Blocked key, which answers
-/// `blocked_after` once a value was added.
-fn block_mock(blocked_after: String) -> MockCommandRunner {
-    let mock = scan_mock(decode_output(BLOCKED));
-    mock.add_response_after("reg.exe add", "Blocked", CmdOutput::ok(blocked_after));
-    mock.add_written_file("reg.exe export", 2, "(what reg export wrote)");
-    mock.add_response("reg.exe export", CmdOutput::ok(""));
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
-    mock
-}
-
 /// The captured Blocked key with these CLSIDs added.
 fn blocked_with(clsids: &[&str]) -> String {
     let mut text = decode_output(BLOCKED).trim_end().to_string();
@@ -539,21 +546,14 @@ fn blocked_with(clsids: &[&str]) -> String {
 
 #[tokio::test]
 async fn registered_clsids_sorts_and_dedups_across_hklm_and_hkcu() {
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        r"query HKLM\SOFTWARE\Classes\CLSID",
-        CmdOutput::ok(
-            "HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\{BBBBBBBB-0000-0000-0000-000000000000}\\InprocServer32\r\n    (Default)    REG_SZ    C:\\Program Files\\Foo\\ShellExt.dll\r\n\r\n\
-             HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\{AAAAAAAA-0000-0000-0000-000000000000}\\InprocServer32\r\n    (Default)    REG_SZ    C:\\Program Files\\Foo\\ShellExt.dll\r\n\r\n",
-        ),
+    let store = InMemoryRegistryStore::new();
+    store.load_reg_query(
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\{bbbbbbbb-0000-0000-0000-000000000000}\\InprocServer32\r\n    (Default)    REG_SZ    C:\\Program Files\\Foo\\ShellExt.dll\r\n\r\n\
+         HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\{AAAAAAAA-0000-0000-0000-000000000000}\\InprocServer32\r\n    (Default)    REG_SZ    C:\\Program Files\\Foo\\ShellExt.dll\r\n\r\n\
+         HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{BBBBBBBB-0000-0000-0000-000000000000}\\InprocServer32\r\n    (Default)    REG_SZ    C:\\Program Files\\Foo\\ShellExt.dll\r\n\r\n",
+        RegView::Default,
     );
-    mock.add_response(
-        r"query HKCU\Software\Classes\CLSID",
-        CmdOutput::ok(
-            "HKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{bbbbbbbb-0000-0000-0000-000000000000}\\InprocServer32\r\n    (Default)    REG_SZ    C:\\Program Files\\Foo\\ShellExt.dll\r\n\r\n",
-        ),
-    );
-    let clsids = registered_clsids(&reg_for(&mock), r"C:\Program Files\Foo\ShellExt.dll")
+    let clsids = registered_clsids(&reg_for(&store, None), r"C:\Program Files\Foo\ShellExt.dll")
         .await
         .unwrap();
     assert_eq!(
@@ -569,16 +569,14 @@ async fn registered_clsids_sorts_and_dedups_across_hklm_and_hkcu() {
 async fn access_denied_clsid_query_returns_error_instead_of_suppressing_finding() {
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
-    mock.add_response(
-        r"\Classes\CLSID",
-        CmdOutput::with_output(1, "", "ERROR: Access is denied."),
-    );
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
-    assert!(registered_clsids(&reg_for(&mock), VISSHE).await.is_err());
+    let store = InMemoryRegistryStore::new();
+    store.fail_reads_matching(r"classes\clsid", "ERROR: Access is denied.");
+    assert!(registered_clsids(&reg_for(&store, None), VISSHE).await.is_err());
     // Because `left_to_block` returns Err (not Ok(empty)), the finding stays visible.
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -591,15 +589,11 @@ async fn access_denied_clsid_query_returns_error_instead_of_suppressing_finding(
 #[tokio::test]
 async fn blocking_backs_up_adds_and_reads_back() {
     let backups = TempDir::new("shellext_block");
-    let all = [
-        "{506F4668-F13E-4AA1-BB04-B43203AB3CC0}",
-        "{A394DCA9-3727-11D4-BD85-00C04F6B93A4}",
-        "{D66DC78C-4F61-447F-942B-3FB6980118CF}",
-    ];
-    let mock = block_mock(blocked_with(&all));
+    let mock = scan_mock(decode_output(BLOCKED));
+    let store = store_from_clsid_and_blocked(Some(&decode_output(BLOCKED)));
     let msg = block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, Some(backups.path())),
         &visshe_issue_id(),
         r"C:\Windows",
         Some(backups.path()),
@@ -610,38 +604,20 @@ async fn blocking_backs_up_adds_and_reads_back() {
         msg.contains("Blocked 3 Explorer add-on(s) of VISSHE.DLL"),
         "{msg}"
     );
-    let executed = mock.executed();
-    let export = executed
-        .iter()
-        .position(|c| c.starts_with("reg.exe export"))
-        .unwrap();
-    let add = executed
-        .iter()
-        .position(|c| c.starts_with("reg.exe add"))
-        .unwrap();
-    assert!(export < add, "{executed:?}");
-    assert_eq!(
-        executed
-            .iter()
-            .filter(|c| c.starts_with("reg.exe add"))
-            .count(),
-        3
-    );
+    assert_eq!(store.recorded_exports().len(), 1);
+    let writes = store.recorded_writes();
+    assert_eq!(writes.len(), 3);
     // The Epson entry already in the key stays as it is.
-    assert!(!executed.iter().any(|c| c.contains("9421DD08")));
+    assert!(!writes.iter().any(|w| w.value.as_deref().is_some_and(|v| v.contains("9421DD08"))));
 }
 
 #[tokio::test]
 async fn blocking_skips_backup_when_backup_dir_is_none() {
-    let all = [
-        "{506F4668-F13E-4AA1-BB04-B43203AB3CC0}",
-        "{A394DCA9-3727-11D4-BD85-00C04F6B93A4}",
-        "{D66DC78C-4F61-447F-942B-3FB6980118CF}",
-    ];
-    let mock = block_mock(blocked_with(&all));
+    let mock = scan_mock(decode_output(BLOCKED));
+    let store = store_from_clsid_and_blocked(Some(&decode_output(BLOCKED)));
     let msg = block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         &visshe_issue_id(),
         r"C:\Windows",
         None,
@@ -650,10 +626,7 @@ async fn blocking_skips_backup_when_backup_dir_is_none() {
     .unwrap();
     assert!(msg.contains("Blocked 3 Explorer add-on(s)"), "{msg}");
     assert!(
-        !mock
-            .executed()
-            .iter()
-            .any(|c| c.starts_with("reg.exe export")),
+        store.recorded_exports().is_empty(),
         "auto_backup_registry=false must skip reg export"
     );
 }
@@ -661,10 +634,16 @@ async fn blocking_skips_backup_when_backup_dir_is_none() {
 #[tokio::test]
 async fn a_value_that_is_not_there_afterwards_is_a_failure() {
     let backups = TempDir::new("shellext_missing");
-    let mock = block_mock(blocked_with(&["{506F4668-F13E-4AA1-BB04-B43203AB3CC0}"]));
+    let mock = scan_mock(decode_output(BLOCKED));
+    let store = store_from_clsid_and_blocked(Some(&decode_output(BLOCKED)));
+    store.make_write_sticky(
+        BLOCKED_KEY,
+        Some("{A394DCA9-3727-11D4-BD85-00C04F6B93A4}"),
+        RegView::Default,
+    );
     let err = block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, Some(backups.path())),
         &visshe_issue_id(),
         r"C:\Windows",
         Some(backups.path()),
@@ -687,10 +666,11 @@ const ALL_VISSHE: [&str; 3] = [
 async fn a_blocked_add_on_is_not_reported_again() {
     let backups = TempDir::new("shellext_blocked_again");
     let id = visshe_issue_id();
-    let mock = block_mock(blocked_with(&ALL_VISSHE));
+    let mock = scan_mock(decode_output(BLOCKED));
+    let store = store_from_clsid_and_blocked(Some(&decode_output(BLOCKED)));
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -701,7 +681,7 @@ async fn a_blocked_add_on_is_not_reported_again() {
 
     block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, Some(backups.path())),
         &id,
         r"C:\Windows",
         Some(backups.path()),
@@ -710,7 +690,7 @@ async fn a_blocked_add_on_is_not_reported_again() {
     .unwrap();
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -721,7 +701,7 @@ async fn a_blocked_add_on_is_not_reported_again() {
 
     let err = block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, Some(backups.path())),
         &id,
         r"C:\Windows",
         Some(backups.path()),
@@ -730,10 +710,7 @@ async fn a_blocked_add_on_is_not_reported_again() {
     .unwrap_err();
     assert!(err.contains("nothing was changed"), "{err}");
     assert_eq!(
-        mock.executed()
-            .iter()
-            .filter(|c| c.starts_with("reg.exe add"))
-            .count(),
+        store.recorded_writes().len(),
         3,
         "the second repair added nothing"
     );
@@ -742,9 +719,10 @@ async fn a_blocked_add_on_is_not_reported_again() {
 #[tokio::test]
 async fn an_add_on_blocked_in_part_is_still_reported() {
     let mock = scan_mock(blocked_with(&ALL_VISSHE[..1]));
+    let store = store_from_clsid_and_blocked(Some(&blocked_with(&ALL_VISSHE[..1])));
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -759,18 +737,11 @@ async fn an_add_on_blocked_in_part_is_still_reported() {
 async fn an_add_on_that_is_no_longer_registered_is_not_reported() {
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
-    mock.add_response(
-        r"\Classes\CLSID",
-        CmdOutput::with_output(
-            1,
-            "Suchvorgang abgeschlossen: 0 übereinstimmende Zeichenfolge(n) gefunden.",
-            "",
-        ),
-    );
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
+    let store = InMemoryRegistryStore::new();
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -782,14 +753,14 @@ async fn an_add_on_that_is_no_longer_registered_is_not_reported() {
 
 #[tokio::test]
 async fn the_finding_names_the_program_marks_manual_steps_and_reflects_backup_config() {
-    // The registry is not answered, as when reg times out: the crashes
-    // still stand.
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
+    let store = InMemoryRegistryStore::new();
+    store.fail_reads_matching(r"classes\clsid", "timed out");
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -811,7 +782,7 @@ async fn the_finding_names_the_program_marks_manual_steps_and_reflects_backup_co
 
     let issues_no_backup = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         false,
@@ -833,7 +804,7 @@ async fn the_finding_names_the_program_marks_manual_steps_and_reflects_backup_co
     mock.add_response("VersionInfo", CmdOutput::failed(1, "not found"));
     let issues = findings(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, None),
         "crash_analysis",
         r"C:\Windows",
         true,
@@ -866,50 +837,23 @@ async fn first_blocked_addon_when_blocked_key_is_absent_anchors_record_and_resto
 
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
-    mock.add_response(
-        r"query HKLM\SOFTWARE\Classes\CLSID",
-        CmdOutput::ok(decode_output(CLSID_SEARCH)),
-    );
-    mock.add_response(
-        r"query HKCU\Software\Classes\CLSID",
-        CmdOutput::with_output(
-            1,
-            "",
-            "ERROR: The system was unable to find the specified registry key.",
-        ),
-    );
-    mock.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft",
-        CmdOutput::failed(
-            1,
-            "ERROR: The system was unable to find the specified registry key or value.",
-        ),
-    );
-    mock.add_response_after("reg.exe add", "Blocked", CmdOutput::ok(after_add.clone()));
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
+    let store = store_from_clsid_and_blocked(None);
 
     let res = block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, Some(backups.path())),
         &visshe_issue_id(),
         r"C:\Windows",
         Some(backups.path()),
     )
     .await;
     assert!(res.is_ok(), "{res:?}");
-    let executed = mock.executed();
     assert!(
-        !executed.iter().any(|c| c.starts_with("reg.exe export")),
-        "absent Blocked key should not invoke reg export: {executed:?}"
+        store.recorded_exports().is_empty(),
+        "absent Blocked key should not invoke reg export"
     );
-    assert_eq!(
-        executed
-            .iter()
-            .filter(|c| c.starts_with("reg.exe add"))
-            .count(),
-        3
-    );
+    assert_eq!(store.recorded_writes().len(), 3);
 
     let mgr = RegBackupManager::with_dir(backups.path().to_path_buf());
     let listed = mgr.list_backups();
@@ -992,29 +936,12 @@ async fn first_blocked_addon_aborts_before_reg_add_when_absent_key_backup_fails(
 
     let mock = MockCommandRunner::new();
     mock.add_response("wevtutil.exe", CmdOutput::ok(explorer_crashing()));
-    mock.add_response(
-        r"query HKLM\SOFTWARE\Classes\CLSID",
-        CmdOutput::ok(decode_output(CLSID_SEARCH)),
-    );
-    mock.add_response(
-        r"query HKCU\Software\Classes\CLSID",
-        CmdOutput::failed(
-            1,
-            "ERROR: The system was unable to find the specified registry key.",
-        ),
-    );
-    mock.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft",
-        CmdOutput::failed(
-            1,
-            "ERROR: The system was unable to find the specified registry key.",
-        ),
-    );
     mock.add_response("VersionInfo", CmdOutput::ok(decode_output(VERSION_INFO)));
+    let store = store_from_clsid_and_blocked(None);
 
     let err = block(
         &mock,
-        &reg_for(&mock),
+        &reg_for(&store, Some(&bad_backup_dir)),
         &visshe_issue_id(),
         r"C:\Windows",
         Some(&bad_backup_dir),
@@ -1023,7 +950,7 @@ async fn first_blocked_addon_aborts_before_reg_add_when_absent_key_backup_fails(
     .unwrap_err();
     assert!(!err.is_empty());
     assert!(
-        !mock.executed().iter().any(|c| c.starts_with("reg.exe add")),
-        "reg.exe add must not run when absent-key backup fails"
+        store.recorded_writes().is_empty(),
+        "writes must not run when absent-key backup fails"
     );
 }

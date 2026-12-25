@@ -42,8 +42,8 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleProgress, send_progres
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner, is_timeout};
 use crate::utils::registry::{
-    self, BackupSpec, RegData, RegKeyValues, RegValue, RegView, RegistryError, RegistryStore,
-    SafeRegistry, WindowsRegistryStore,
+    self, BackupSpec, InMemoryRegistryStore, RegData, RegKeyValues, RegValue, RegView,
+    RegistryError, RegistryStore, SafeRegistry, WindowsRegistryStore,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -141,8 +141,7 @@ impl NetworkModule {
     }
 
     pub fn with_runner(runner: Arc<dyn CommandRunner>) -> Self {
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             runner,
             registry,

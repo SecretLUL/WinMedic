@@ -13,7 +13,9 @@ use crate::utils::event_xml::{
     EventRecord, MSI_PROVIDER, SCM_PROVIDER, WU_PROVIDER, event_query, logged_at, parse_events,
     read_events, system_log_query, xpath_time,
 };
-use crate::utils::registry::{RegistryStore, SafeRegistry, WindowsRegistryStore};
+use crate::utils::registry::{
+    InMemoryRegistryStore, RegistryStore, SafeRegistry, WindowsRegistryStore,
+};
 use chrono::{DateTime, Local, Utc};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -207,8 +209,7 @@ impl CrashAnalysisModule {
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             config,
             runner,
@@ -244,8 +245,7 @@ impl CrashAnalysisModule {
         runner: Arc<dyn CommandRunner>,
         dump_dir: impl Into<PathBuf>,
     ) -> Self {
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             config,
             runner,

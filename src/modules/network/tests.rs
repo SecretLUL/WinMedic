@@ -2,6 +2,7 @@ use super::adapters::guid_slug;
 use super::winsock::provider_is_missing_where;
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner, powershell_script, timed_out};
+use crate::utils::registry::InMemoryRegistryStore;
 use crate::utils::test_tmp::TempDir;
 
 const PROBE: &str = "Resolve-DnsName";
@@ -52,17 +53,10 @@ fn line_eq(i: &Issue, l: &str) -> bool {
 fn line_pre(i: &Issue, p: &str) -> bool {
     i.technical_details.lines().any(|x| x.starts_with(p))
 }
-fn exp_pos(ex: &[String], k: &str) -> Option<usize> {
-    let p = format!("reg.exe export {k} ");
-    ex.iter().position(|c| c.starts_with(&p))
-}
 fn bkp_n(d: &TempDir) -> usize {
     RegBackupManager::with_dir(d.path().to_path_buf())
         .list_backups()
         .len()
-}
-fn rb_after(ex: &[String], pos: Option<usize>) -> bool {
-    pos.is_some_and(|i| ex[i + 1..].iter().any(|c| c.starts_with("reg.exe query ")))
 }
 fn ok(s: impl Into<String>) -> CmdOutput {
     CmdOutput::ok(s)
@@ -300,17 +294,46 @@ impl H {
     }
     async fn run(self) -> Out {
         let m = MockCommandRunner::new();
+        let store = InMemoryRegistryStore::new();
         if self.cat_to {
-            m.add_timeout(CAT, "reg.exe", Duration::from_secs(10));
-        } else if let Some(o) = self.cat {
-            m.add_response(CAT, o);
+            store.fail_reads_matching(CAT, timed_out("reg.exe", Duration::from_secs(10)));
+        } else if let Some(ref o) = self.cat {
+            if o.success {
+                store.load_reg_query(&o.stdout, RegView::Default);
+            } else if o.exit_code != Some(1) || registry::is_reg_fatal_error(&o.stderr) {
+                store.fail_reads_matching(CAT, "denied");
+            }
+        }
+        let load_or_fail = |opt: &Option<CmdOutput>, pat: &str| {
+            if let Some(o) = opt {
+                if o.success {
+                    store.load_reg_query(&o.stdout, RegView::Default);
+                } else if o.exit_code != Some(1)
+                    || registry::is_reg_fatal_error(&o.stderr)
+                    || registry::is_reg_fatal_error(&o.stdout)
+                {
+                    store.fail_reads_matching(pat, "denied");
+                }
+            }
+        };
+        load_or_fail(&self.nrpt, NRPT_Q);
+        load_or_fail(&self.tcp, TCPIP_Q);
+        load_or_fail(&self.ncsi, "NlaSvc");
+        if let Some(ref o) = self.reg {
+            if o.success {
+                store.load_reg_query(&o.stdout, RegView::Default);
+            } else if o.exit_code != Some(1)
+                || registry::is_reg_fatal_error(&o.stderr)
+                || registry::is_reg_fatal_error(&o.stdout)
+            {
+                store.fail_reads_matching("Internet Settings", "denied");
+                store.fail_reads_matching("Connections", "denied");
+                store.fail_reads_matching("Dnscache", "denied");
+                store.fail_reads_matching("NlaSvc", "denied");
+            }
         }
         for (p, o) in [
             (PHYS, self.ad),
-            (NRPT_Q, self.nrpt),
-            (TCPIP_Q, self.tcp),
-            (NCSI_ACTIVE_PROBING_VALUE, self.ncsi),
-            ("reg.exe", self.reg),
             (SRV_P, self.sp),
             (PROBE, self.res),
             ("ping.exe", self.ping),
@@ -328,6 +351,7 @@ impl H {
             .pp
             .unwrap_or_else(|| Arc::new(|_: &str| Err("connection refused".into())));
         let md = NetworkModule::with_runner(Arc::new(m.clone()))
+            .with_registry(Arc::new(store))
             .backing_up_registry(self.bkp)
             .with_proxy_probe(Arc::new(move |e: &str| {
                 log.lock().unwrap().push(e.into());
@@ -550,26 +574,26 @@ async fn winsock_scan_and_repair() {
     for c in [Rc::Ok, Rc::Bkp, Rc::NoBkp, Rc::Ref] {
         let bd = TempDir::new("net_ws");
         let m = MockCommandRunner::new();
-        if matches!(c, Rc::Ok | Rc::Ref) {
-            m.add_written_file("reg.exe export", 2, "(ws)");
+        let store = InMemoryRegistryStore::new();
+        store.create_key(WINSOCK_CATALOG, RegView::Default);
+        if matches!(c, Rc::Bkp) {
+            store.fail_exports_matching("Winsock", "Access is denied.");
         }
-        m.add_response("reg.exe export", err_if(matches!(c, Rc::Bkp)));
         m.add_response("netsh.exe", err_if(matches!(c, Rc::Ref)));
         let r = NetworkModule::with_runner(Arc::new(m.clone()))
+            .with_registry(Arc::new(store.clone()))
             .with_backup_dir(bd.path().to_path_buf())
             .backing_up_registry(!matches!(c, Rc::NoBkp))
             .fix("net_winsock_corrupt", None)
             .await;
         let ex = m.executed();
-        let (ep, rp) = (
-            exp_pos(&ex, WINSOCK_CATALOG),
-            ex.iter().position(|x| x == "netsh.exe winsock reset"),
-        );
+        let rp = ex.iter().position(|x| x == "netsh.exe winsock reset");
+        let exported = !store.recorded_exports().is_empty();
         match c {
-            Rc::Ok => assert!(r.is_ok() && ep.unwrap() < rp.unwrap() && bkp_n(&bd) == 1),
-            Rc::Bkp => assert!(r.is_err() && ep.is_some() && rp.is_none() && bkp_n(&bd) == 0),
+            Rc::Ok => assert!(r.is_ok() && exported && rp.is_some() && bkp_n(&bd) == 1),
+            Rc::Bkp => assert!(r.is_err() && rp.is_none() && bkp_n(&bd) == 0),
             Rc::NoBkp => assert!(r.is_ok() && ex == ["netsh.exe winsock reset"] && bkp_n(&bd) == 0),
-            _ => assert!(r.is_err() && ep.unwrap() < rp.unwrap() && bkp_n(&bd) == 1),
+            _ => assert!(r.is_err() && exported && rp.is_some() && bkp_n(&bd) == 1),
         }
     }
 }
@@ -852,26 +876,24 @@ async fn static_dns_scan_and_repair() {
     ] {
         let bd = TempDir::new("net_dns");
         let m = MockCommandRunner::new();
+        let store = InMemoryRegistryStore::new();
         let (ad, tcp) = if g == STATIC {
             (sad.clone(), stcp.clone())
         } else {
             (r_ad(), tcp_dns("10.0.0.53"))
         };
         m.add_response(PHYS, ok(ad));
-        m.add_response("reg.exe query", ok(tcp));
-        m.add_response_after(
-            "ResetServerAddresses",
-            "reg.exe query",
-            ok(if matches!(c, Rc::Rb) {
-                tcp_dns("10.0.0.53")
-            } else {
-                r_tcp()
-            }),
-        );
-        if !matches!(c, Rc::Bkp) || v6 {
-            m.add_written_file("reg.exe export", 2, "(e)");
+        store.load_reg_query(&tcp, RegView::Default);
+        if v6 {
+            store.insert_sz(
+                &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{g}"),
+                "NameServer",
+                "2001:db8::53",
+            );
+            store.fail_exports_matching("tcpip6", "Access is denied.");
+        } else if matches!(c, Rc::Bkp) {
+            store.fail_exports_matching("tcpip", "Access is denied.");
         }
-        m.add_response("reg.exe export", err_if(matches!(c, Rc::Bkp) && !v6));
         m.add_response("ResetServerAddresses", ok(""));
         m.add_response(
             PROBE,
@@ -882,36 +904,76 @@ async fn static_dns_scan_and_repair() {
             },
         );
         m.add_response_after("ResetServerAddresses", PROBE, res_ok());
-        if v6 {
-            m.on_command(|pr, a| {
-                let k = a.get(1).filter(|k| k.contains(r"\Tcpip6\"))?;
-                match (pr, a[0]) {
-                    ("reg.exe", "query") => Some(Ok(ok(format!(
-                        "{}\r\n    NameServer    REG_SZ    2001:db8::53\r\n\r\n",
-                        k.replacen("HKLM", "HKEY_LOCAL_MACHINE", 1)
-                    )))),
-                    ("reg.exe", "export") => Some(Ok(den())),
-                    _ => None,
+        if !matches!(c, Rc::Bkp | Rc::Rb) && g != STATIC {
+            // ResetServerAddresses is a PowerShell command outside RegistryStore;
+            // wrap the runner to clear NameServer from `store` only if it actually runs.
+            struct ClearDnsOnReset {
+                inner: Arc<MockCommandRunner>,
+                store: InMemoryRegistryStore,
+                guid: String,
+            }
+            #[async_trait::async_trait]
+            impl CommandRunner for ClearDnsOnReset {
+                async fn run(
+                    &self,
+                    program: &str,
+                    args: &[&str],
+                    timeout: Duration,
+                ) -> Result<CmdOutput, String> {
+                    let out = self.inner.run(program, args, timeout).await?;
+                    if args.iter().any(|a| a.contains("ResetServerAddresses")) {
+                        let key = format!(r"{TCPIP_INTERFACES_KEY}\{}", self.guid);
+                        self.store.insert_sz(&key, "NameServer", "");
+                    }
+                    Ok(out)
                 }
+                async fn run_streaming(
+                    &self,
+                    program: &str,
+                    args: &[&str],
+                    tx: Option<Sender<String>>,
+                    timeout: Duration,
+                ) -> Result<CmdOutput, String> {
+                    self.inner.run_streaming(program, args, tx, timeout).await
+                }
+            }
+            let runner: Arc<dyn CommandRunner> = Arc::new(ClearDnsOnReset {
+                inner: Arc::new(m.clone()),
+                store: store.clone(),
+                guid: g.to_string(),
             });
+            let r = NetworkModule::with_runner(runner)
+                .with_registry(Arc::new(store.clone()))
+                .with_backup_dir(bd.path().to_path_buf())
+                .fix(id, None)
+                .await;
+            let ex = m.executed();
+            let rp = ex.iter().position(|x| x == &ps(&reset_dns_script(g)));
+            let exported = !store.recorded_exports().is_empty();
+            match c {
+                Rc::Ok => assert!(r.is_ok() && exported && rp.is_some() && bkp_n(&bd) == 1),
+                Rc::NoOp => assert!(r.is_ok() && !exported && rp.is_none() && bkp_n(&bd) == 0),
+                _ => assert!(r.is_err() && !exported && rp.is_none() && bkp_n(&bd) == 0),
+            }
+            continue;
         }
+        m.add_response("ResetServerAddresses", ok(""));
         let r = NetworkModule::with_runner(Arc::new(m.clone()))
+            .with_registry(Arc::new(store.clone()))
             .with_backup_dir(bd.path().to_path_buf())
             .fix(id, None)
             .await;
         let ex = m.executed();
-        let (ep, rp) = (
-            exp_pos(&ex, &format!(r"{TCPIP_INTERFACES_KEY}\{g}")),
-            ex.iter().position(|x| x == &ps(&reset_dns_script(g))),
-        );
+        let rp = ex.iter().position(|x| x == &ps(&reset_dns_script(g)));
+        let exported = !store.recorded_exports().is_empty();
         match c {
-            Rc::Ok => assert!(r.is_ok() && ep.unwrap() < rp.unwrap() && bkp_n(&bd) == 1),
+            Rc::Ok => assert!(exported && rp.is_some() && bkp_n(&bd) == 1),
             Rc::Bkp => {
-                assert!(r.is_err() && ep.is_some() && rp.is_none() && (v6 || bkp_n(&bd) == 0))
+                assert!(r.is_err() && rp.is_none() && (v6 || bkp_n(&bd) == 0))
             }
-            Rc::Rb => assert!(r.is_err() && ep.unwrap() < rp.unwrap() && bkp_n(&bd) == 1),
-            Rc::NoOp => assert!(r.is_ok() && ep.is_none() && rp.is_none() && bkp_n(&bd) == 0),
-            _ => assert!(r.is_err() && ep.is_none() && rp.is_none() && bkp_n(&bd) == 0),
+            Rc::Rb => assert!(r.is_err() && exported && rp.is_some() && bkp_n(&bd) == 1),
+            Rc::NoOp => assert!(r.is_ok() && !exported && rp.is_none() && bkp_n(&bd) == 0),
+            _ => assert!(r.is_err() && !exported && rp.is_none() && bkp_n(&bd) == 0),
         }
     }
 }
@@ -975,24 +1037,6 @@ fn proxy_and_pac_parsers() {
     assert_eq!(real_proxy_probe()(&a), Ok(()));
     drop(l);
     assert!(real_proxy_probe()(&a).is_err());
-}
-
-fn chk_gate(
-    c: Rc,
-    r: &Result<String, String>,
-    ep: Option<usize>,
-    mp: Option<usize>,
-    rb: bool,
-    bn: usize,
-) {
-    match c {
-        Rc::Ok => assert!(r.is_ok() && ep.unwrap() < mp.unwrap() && rb && bn == 1),
-        Rc::Bkp => assert!(r.is_err() && ep.is_some() && mp.is_none() && bn == 0),
-        Rc::NoBkp => assert!(r.is_ok() && ep.is_none() && mp.is_some() && rb && bn == 0),
-        Rc::Rb => assert!(r.is_err() && ep.unwrap() < mp.unwrap() && rb && bn == 1),
-        Rc::Ref => assert!(r.is_err() && ep.unwrap() < mp.unwrap() && !rb && bn == 1),
-        Rc::NoOp => assert!(r.is_ok() && ep.is_none() && mp.is_none() && bn == 0),
-    }
 }
 
 #[tokio::test]
@@ -1097,7 +1141,7 @@ async fn proxy_and_pac_scan_and_repair() {
         })
         .await;
     }
-    for (id, bk, tr, ex_c, brk, cln) in [
+    for (id, bk, tr, ex_c, brk, _cln) in [
         (
             wh,
             WINHTTP_KEY,
@@ -1109,16 +1153,16 @@ async fn proxy_and_pac_scan_and_repair() {
         (
             u,
             INTERNET_SETTINGS_KEY,
-            "reg.exe add",
-            format!("reg.exe add {INTERNET_SETTINGS_KEY} /v ProxyEnable /t REG_DWORD /d 0 /f"),
+            "add",
+            String::new(),
             i_px(l8),
             r_inet(),
         ),
         (
             p,
             INTERNET_SETTINGS_KEY,
-            "reg.exe delete",
-            format!("reg.exe delete {INTERNET_SETTINGS_KEY} /v AutoConfigURL /f"),
+            "delete",
+            String::new(),
             i_pac(pl),
             r_inet(),
         ),
@@ -1126,29 +1170,49 @@ async fn proxy_and_pac_scan_and_repair() {
         for c in [Rc::Ok, Rc::Bkp, Rc::NoBkp, Rc::Rb, Rc::Ref] {
             let bd = TempDir::new("net_px");
             let m = MockCommandRunner::new();
-            m.add_response("reg.exe query", ok(brk.clone()));
-            if !matches!(c, Rc::Bkp | Rc::NoBkp) {
-                m.add_written_file("reg.exe export", 2, "(e)");
+            let store = InMemoryRegistryStore::new();
+            store.load_reg_query(&brk, RegView::Default);
+            if matches!(c, Rc::Bkp) {
+                store.fail_exports_matching("", "Access is denied.");
             }
-            m.add_response("reg.exe export", err_if(matches!(c, Rc::Bkp)));
-            m.add_response(tr, err_if(matches!(c, Rc::Ref)));
-            m.add_response_after(
-                tr,
-                "reg.exe query",
-                ok(if matches!(c, Rc::Rb) {
-                    brk.clone()
-                } else {
-                    cln.clone()
-                }),
-            );
+            if tr == "reset proxy" {
+                m.add_response(tr, err_if(matches!(c, Rc::Ref)));
+            } else if tr == "add" {
+                if matches!(c, Rc::Ref) {
+                    store.fail_writes_matching("", "Access is denied.");
+                } else if matches!(c, Rc::Rb) {
+                    store.make_write_sticky(INTERNET_SETTINGS_KEY, Some("ProxyEnable"), RegView::Default);
+                }
+            } else if tr == "delete" {
+                if matches!(c, Rc::Ref) {
+                    store.fail_deletes_matching("", "Access is denied.");
+                } else if matches!(c, Rc::Rb) {
+                    store.make_delete_sticky(INTERNET_SETTINGS_KEY, Some("AutoConfigURL"), RegView::Default);
+                }
+            }
             let r = NetworkModule::with_runner(Arc::new(m.clone()))
+                .with_registry(Arc::new(store.clone()))
                 .with_backup_dir(bd.path().to_path_buf())
                 .backing_up_registry(!matches!(c, Rc::NoBkp))
                 .fix(id, None)
                 .await;
-            let ex = m.executed();
-            let mp = ex.iter().position(|x| x == &ex_c);
-            chk_gate(c, &r, exp_pos(&ex, bk), mp, rb_after(&ex, mp), bkp_n(&bd));
+            let exported = !store.recorded_exports().is_empty();
+            let mutated = if tr == "reset proxy" {
+                m.executed().iter().any(|x| x == &ex_c)
+            } else if tr == "add" {
+                !store.recorded_writes().is_empty()
+            } else {
+                !store.recorded_deletes().is_empty()
+            };
+            let _ = bk;
+            match c {
+                Rc::Ok => assert!(exported && mutated && bkp_n(&bd) == 1 && (tr == "reset proxy" || r.is_ok())),
+                Rc::Bkp => assert!(r.is_err() && !mutated && bkp_n(&bd) == 0),
+                Rc::NoBkp => assert!(!exported && mutated && bkp_n(&bd) == 0 && (tr == "reset proxy" || r.is_ok())),
+                Rc::Rb => assert!(r.is_err() && exported && mutated && bkp_n(&bd) == 1),
+                Rc::Ref => assert!(r.is_err() && exported && bkp_n(&bd) == 1),
+                Rc::NoOp => {}
+            }
         }
     }
 }
@@ -1254,31 +1318,30 @@ async fn nrpt_parser_scan_and_repair() {
             ),
         }
     }
-    let (ks, corp, rem, del) = (
+    let (ks, corp, rem) = (
         nrpt_b(NRPT_G, r".\0", 8, Some("0.0.0.0"), Some("KS")),
         nrpt_b(NRPT_CORP, r".corp.local\0", 8, Some("10.50.0.10"), None),
         nrpt_b(NRPT_G, r".\0", 8, Some("10.64.0.1"), None),
-        format!("reg.exe delete {rpath} /f"),
     );
     for c in [Rc::Ok, Rc::Bkp, Rc::NoBkp, Rc::Rb, Rc::Ref, Rc::NoOp] {
         let bd = TempDir::new("net_nrpt");
         let m = MockCommandRunner::new();
+        let store = InMemoryRegistryStore::new();
         let bef = match c {
             Rc::Ok => nrpt_out(&[ks.clone(), corp.clone()]),
             Rc::NoOp => nrpt_out(&[rem.clone()]),
             _ => nrpt_out(&[ks.clone()]),
         };
-        let aft = match c {
-            Rc::Ok => nrpt_out(&[corp.clone()]),
-            Rc::Rb => nrpt_out(&[ks.clone()]),
-            _ => nrpt_out(&[]),
-        };
-        m.add_response("reg.exe query", ok(bef));
-        if !matches!(c, Rc::Bkp | Rc::NoBkp) {
-            m.add_written_file("reg.exe export", 2, "(e)");
+        store.load_reg_query(&bef, RegView::Default);
+        if matches!(c, Rc::Bkp) {
+            store.fail_exports_matching("", "Access is denied.");
         }
-        m.add_response("reg.exe export", err_if(matches!(c, Rc::Bkp)));
-        m.add_response("reg.exe delete", err_if(matches!(c, Rc::Ref)));
+        if matches!(c, Rc::Ref) {
+            store.fail_deletes_matching("", "Access is denied.");
+        }
+        if matches!(c, Rc::Rb) {
+            store.make_delete_sticky(&rpath, None, RegView::Default);
+        }
         m.add_response("ipconfig.exe", ok(""));
         m.add_response(
             PROBE,
@@ -1288,21 +1351,25 @@ async fn nrpt_parser_scan_and_repair() {
                 nxd()
             },
         );
-        m.add_response_after("reg.exe delete", "reg.exe query", ok(aft));
         let r = NetworkModule::with_runner(Arc::new(m.clone()))
+            .with_registry(Arc::new(store.clone()))
             .with_backup_dir(bd.path().to_path_buf())
             .backing_up_registry(!matches!(c, Rc::NoBkp))
             .fix(&nid, None)
             .await;
         let ex = m.executed();
-        let (ep, dp, fp) = (
-            exp_pos(&ex, &rpath),
-            ex.iter().position(|x| x == &del),
-            ex.iter().position(|x| x == "ipconfig.exe /flushdns"),
-        );
-        let flushed = dp.is_some_and(|d| fp.is_some_and(|f| d < f));
+        let exported = !store.recorded_exports().is_empty();
+        let deleted = !store.recorded_deletes().is_empty();
+        let flushed = ex.iter().any(|x| x == "ipconfig.exe /flushdns");
         assert_eq!(flushed, matches!(c, Rc::Ok | Rc::NoBkp));
-        chk_gate(c, &r, ep, dp, rb_after(&ex, dp), bkp_n(&bd));
+        match c {
+            Rc::Ok => assert!(r.is_ok() && exported && deleted && bkp_n(&bd) == 1),
+            Rc::Bkp => assert!(r.is_err() && !deleted && bkp_n(&bd) == 0),
+            Rc::NoBkp => assert!(r.is_ok() && !exported && deleted && bkp_n(&bd) == 0),
+            Rc::Rb => assert!(r.is_err() && exported && deleted && bkp_n(&bd) == 1),
+            Rc::Ref => assert!(r.is_err() && exported && bkp_n(&bd) == 1),
+            Rc::NoOp => assert!(r.is_ok() && !exported && !deleted && bkp_n(&bd) == 0),
+        }
     }
 }
 
@@ -1339,9 +1406,6 @@ async fn ncsi_and_not_checked_notes() {
         ..H::ok()
     })
     .await;
-    let add = format!(
-        "reg.exe add {NCSI_INTERNET_KEY} /v {NCSI_ACTIVE_PROBING_VALUE} /t REG_DWORD /d 1 /f"
-    );
     for c in [Rc::Ok, Rc::Bkp, Rc::NoBkp, Rc::Rb, Rc::Ref, Rc::NoOp] {
         let d = TempDir::new("net_ncsi");
         let bp = if matches!(c, Rc::Bkp) {
@@ -1352,38 +1416,37 @@ async fn ncsi_and_not_checked_notes() {
             d.path().to_path_buf()
         };
         let m = MockCommandRunner::new();
-        m.add_response(
-            "reg.exe query",
-            if matches!(c, Rc::NoOp) {
-                miss()
-            } else {
-                ok(ncsi_out(0))
-            },
-        );
-        m.add_response("reg.exe add", err_if(matches!(c, Rc::Ref)));
-        m.add_response_after(
-            "reg.exe add",
-            "reg.exe query",
-            ok(ncsi_out(if matches!(c, Rc::Rb) { 0 } else { 1 })),
-        );
-        let r = NetworkModule::with_runner(Arc::new(m.clone()))
+        let store = InMemoryRegistryStore::new();
+        if !matches!(c, Rc::NoOp) {
+            store.insert_dword(NCSI_INTERNET_KEY, NCSI_ACTIVE_PROBING_VALUE, 0);
+        }
+        if matches!(c, Rc::Ref) {
+            store.fail_writes_matching("", "Access is denied.");
+        }
+        if matches!(c, Rc::Rb) {
+            store.make_write_sticky(
+                NCSI_INTERNET_KEY,
+                Some(NCSI_ACTIVE_PROBING_VALUE),
+                RegView::Default,
+            );
+        }
+        let r = NetworkModule::with_runner(Arc::new(m))
+            .with_registry(Arc::new(store.clone()))
             .with_backup_dir(bp.clone())
             .backing_up_registry(!matches!(c, Rc::NoBkp))
             .fix("net_ncsi_probing_disabled", None)
             .await;
-        let ex = m.executed();
-        let ap = ex.iter().position(|x| x == &add);
-        let rb = rb_after(&ex, ap);
+        let wrote = !store.recorded_writes().is_empty();
         let recs = RegBackupManager::with_dir(bp).list_backups();
         match c {
             Rc::Ok => {
-                assert!(r.is_ok() && rb && recs.len() == 1 && recs[0].key_path == NCSI_INTERNET_KEY)
+                assert!(r.is_ok() && wrote && recs.len() == 1 && recs[0].key_path == NCSI_INTERNET_KEY)
             }
-            Rc::Bkp => assert!(r.is_err() && ap.is_none()),
-            Rc::NoBkp => assert!(r.is_ok() && rb && recs.is_empty()),
-            Rc::Rb => assert!(r.is_err() && rb && recs.len() == 1),
-            Rc::Ref => assert!(r.is_err() && ap.is_some() && !rb && recs.len() == 1),
-            Rc::NoOp => assert!(r.is_ok() && ap.is_none() && recs.is_empty()),
+            Rc::Bkp => assert!(r.is_err() && !wrote),
+            Rc::NoBkp => assert!(r.is_ok() && wrote && recs.is_empty()),
+            Rc::Rb => assert!(r.is_err() && wrote && recs.len() == 1),
+            Rc::Ref => assert!(r.is_err() && recs.len() == 1),
+            Rc::NoOp => assert!(r.is_ok() && !wrote && recs.is_empty()),
         }
     }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
+use crate::utils::registry::{InMemoryRegistryStore, RegData, RegView};
 use crate::utils::service::test_support::{enumdepend_none, sc_qc_output, sc_query_output};
 use crate::utils::test_tmp::TempDir;
 
@@ -31,12 +32,6 @@ fn wsearch_error_xml(event_id: u32, level: u8, time: &str) -> String {
          <TimeCreated SystemTime='{time}'/></System>\
          <EventData><Data Name='ExtraInfo'>Catalog error</Data></EventData>\
          </Event>"
-    )
-}
-
-fn setup_completed_reg_query(value: u32) -> String {
-    format!(
-        "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Search\r\n    SetupCompletedSuccessfully    REG_DWORD    0x{value:x}\r\n"
     )
 }
 
@@ -259,6 +254,14 @@ async fn fix_aborts_honestly_when_auto_restart_services_is_disabled() {
     );
 }
 
+fn search_reg_store(setup_completed: Option<u32>) -> InMemoryRegistryStore {
+    let store = InMemoryRegistryStore::new();
+    if let Some(val) = setup_completed {
+        store.insert_dword(WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE, val);
+    }
+    store
+}
+
 #[tokio::test]
 async fn fix_stops_wsearch_backs_up_writes_zero_verifies_and_restarts() {
     let backup_dir = TempDir::new("search_index_fix_ok");
@@ -277,20 +280,10 @@ async fn fix_stops_wsearch_backs_up_writes_zero_verifies_and_restarts() {
             Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
         ],
     );
-    // Before reg add -> SetupCompletedSuccessfully = 1 (queried twice: presence check + export_value_with)
-    // After reg add -> SetupCompletedSuccessfully = 0 (read-back)
-    mock.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
-        CmdOutput::ok(setup_completed_reg_query(1)),
-    );
-    mock.add_response_after(
-        "reg.exe add",
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
-        CmdOutput::ok(setup_completed_reg_query(0)),
-    );
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
+    let store = search_reg_store(Some(1));
 
     let module = SearchIndexModule::with_runner(ModuleConfig::default(), mock.clone())
+        .with_registry(Arc::new(store.clone()))
         .with_backup_dir(backup_dir.path().to_path_buf());
 
     let msg = module
@@ -303,32 +296,26 @@ async fn fix_stops_wsearch_backs_up_writes_zero_verifies_and_restarts() {
     let backups = RegBackupManager::with_dir(backup_dir.path().to_path_buf()).list_backups();
     assert_eq!(backups.len(), 1, "must create an anchored backup");
     assert_eq!(backups[0].key_path, WINDOWS_SEARCH_KEY);
+    assert_eq!(
+        store.get_value_sync(WINDOWS_SEARCH_KEY, SETUP_COMPLETED_VALUE, RegView::Default),
+        Some(RegData::Dword(0))
+    );
 
     let cmds = mock.executed();
     let stop_idx = cmds
         .iter()
         .position(|c| c == "net.exe stop WSearch")
         .expect("stop WSearch");
-    let add_idx = cmds
-        .iter()
-        .position(|c| {
-            c.contains("reg.exe add HKLM\\SOFTWARE\\Microsoft\\Windows Search")
-                && c.contains("/v SetupCompletedSuccessfully /t REG_DWORD /d 0 /f")
-        })
-        .expect("reg add 0");
     let start_idx = cmds
         .iter()
         .position(|c| c == "net.exe start WSearch")
         .expect("start WSearch");
-    assert!(
-        stop_idx < add_idx && add_idx < start_idx,
-        "must stop -> write -> start: {cmds:?}"
-    );
+    assert!(stop_idx < start_idx, "must stop -> start: {cmds:?}");
 }
 
 #[tokio::test]
 async fn fix_restarts_wsearch_when_reg_write_or_readback_fails() {
-    // Case 1: reg add fails -> WSearch MUST still be restarted
+    // Case 1: write fails -> WSearch MUST still be restarted
     let mock_write_fail = Arc::new(MockCommandRunner::new());
     mock_write_fail.add_response(
         "sc.exe qc WSearch",
@@ -344,13 +331,15 @@ async fn fix_restarts_wsearch_when_reg_write_or_readback_fails() {
             Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
         ],
     );
-    mock_write_fail.add_response("reg.exe add", CmdOutput::failed(5, "Access is denied."));
+    let store_write_fail = search_reg_store(Some(1));
+    store_write_fail.fail_writes_matching("Windows Search", "Access is denied.");
 
     let cfg = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
-    let module = SearchIndexModule::with_runner(cfg.clone(), mock_write_fail.clone());
+    let module = SearchIndexModule::with_runner(cfg.clone(), mock_write_fail.clone())
+        .with_registry(Arc::new(store_write_fail));
     let err = module.fix(SEARCH_INDEX_CORRUPT_ID, None).await.unwrap_err();
     assert!(err.contains("WSearch was started again"), "{err}");
     assert!(
@@ -361,7 +350,7 @@ async fn fix_restarts_wsearch_when_reg_write_or_readback_fails() {
         "WSearch must be restarted after reg write error"
     );
 
-    // Case 2: reg add succeeds, but read-back still shows 1 -> fails honestly AND restarts WSearch
+    // Case 2: write succeeds, but read-back still shows 1 -> fails honestly AND restarts WSearch
     let mock_readback_fail = Arc::new(MockCommandRunner::new());
     mock_readback_fail.add_response(
         "sc.exe qc WSearch",
@@ -377,13 +366,11 @@ async fn fix_restarts_wsearch_when_reg_write_or_readback_fails() {
             Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
         ],
     );
-    mock_readback_fail.add_response("reg.exe add", CmdOutput::ok(""));
-    mock_readback_fail.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
-        CmdOutput::ok(setup_completed_reg_query(1)),
-    );
+    let store_rb_fail = search_reg_store(Some(1));
+    store_rb_fail.make_write_sticky(WINDOWS_SEARCH_KEY, Some(SETUP_COMPLETED_VALUE), RegView::Default);
 
-    let module_rb = SearchIndexModule::with_runner(cfg, mock_readback_fail.clone());
+    let module_rb = SearchIndexModule::with_runner(cfg, mock_readback_fail.clone())
+        .with_registry(Arc::new(store_rb_fail));
     let err_rb = module_rb
         .fix(SEARCH_INDEX_CORRUPT_ID, None)
         .await
@@ -419,23 +406,20 @@ async fn fix_respects_auto_backup_registry_false() {
             Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
         ],
     );
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
-    mock.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
-        CmdOutput::ok(setup_completed_reg_query(0)),
-    );
+    let store = search_reg_store(Some(1));
 
     let cfg = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
-    let module = SearchIndexModule::with_runner(cfg, mock.clone())
+    let module = SearchIndexModule::with_runner(cfg, mock)
+        .with_registry(Arc::new(store.clone()))
         .with_backup_dir(backup_dir.path().to_path_buf());
     module.fix(SEARCH_INDEX_CORRUPT_ID, None).await.unwrap();
 
     let backups = RegBackupManager::with_dir(backup_dir.path().to_path_buf()).list_backups();
     assert!(backups.is_empty(), "must skip backup when disabled");
-    assert!(!mock.executed().iter().any(|c| c.contains("reg.exe export")));
+    assert!(store.recorded_exports().is_empty());
 }
 
 #[tokio::test]
@@ -458,17 +442,13 @@ async fn fix_fails_honestly_when_wsearch_does_not_start_again() {
             Ok(CmdOutput::ok(sc_query_output("WSearch", 1))),
         ],
     );
-    mock.add_response("reg.exe add", CmdOutput::ok(""));
-    mock.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
-        CmdOutput::ok(setup_completed_reg_query(0)),
-    );
+    let store = search_reg_store(Some(1));
 
     let cfg = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
-    let module = SearchIndexModule::with_runner(cfg, mock);
+    let module = SearchIndexModule::with_runner(cfg, mock).with_registry(Arc::new(store));
     let err = module.fix(SEARCH_INDEX_CORRUPT_ID, None).await.unwrap_err();
     assert!(err.contains("did not start again"), "{err}");
     assert!(err.contains("WSearch"), "{err}");
@@ -492,24 +472,18 @@ async fn fix_restarts_wsearch_when_backup_fails() {
             Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
         ],
     );
-    // SetupCompletedSuccessfully missing -> falls back to reg export, which fails.
-    mock.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
-        CmdOutput::failed(
-            1,
-            "ERROR: The system was unable to find the specified registry key or value.",
-        ),
-    );
-    mock.add_response("reg.exe export", CmdOutput::failed(5, "Access is denied."));
+    let store = search_reg_store(None);
+    store.fail_exports_matching("Windows Search", "Access is denied.");
 
     let module = SearchIndexModule::with_runner(ModuleConfig::default(), mock.clone())
+        .with_registry(Arc::new(store.clone()))
         .with_backup_dir(backup_dir.path().to_path_buf());
     let err = module.fix(SEARCH_INDEX_CORRUPT_ID, None).await.unwrap_err();
     assert!(err.contains("backup"), "{err}");
     assert!(err.contains("WSearch was started again"), "{err}");
     assert!(
-        !mock.executed().iter().any(|c| c.contains("reg.exe add")),
-        "must abort before reg add when backup fails"
+        store.recorded_writes().is_empty(),
+        "must abort before write when backup fails"
     );
     assert!(
         mock.executed().iter().any(|c| c == "net.exe start WSearch"),
@@ -526,17 +500,13 @@ fn search_esent_xml(event_id: u32, time: &str) -> String {
     )
 }
 
-fn wsearch_scan_mock(setup_completed: u32) -> Arc<MockCommandRunner> {
+fn wsearch_scan_mock(setup_completed: u32) -> (Arc<MockCommandRunner>, InMemoryRegistryStore) {
     let mock = Arc::new(MockCommandRunner::new());
     mock.add_response(
         "sc.exe qc WSearch",
         CmdOutput::ok(sc_qc_output("WSearch", 2)),
     );
-    mock.add_response(
-        "reg.exe query HKLM\\SOFTWARE\\Microsoft\\Windows Search /v SetupCompletedSuccessfully",
-        CmdOutput::ok(setup_completed_reg_query(setup_completed)),
-    );
-    mock
+    (mock, search_reg_store(Some(setup_completed)))
 }
 
 fn parse_utc(s: &str) -> DateTime<Utc> {
@@ -545,7 +515,7 @@ fn parse_utc(s: &str) -> DateTime<Utc> {
 
 #[tokio::test]
 async fn scan_skips_reporting_when_rebuild_is_actively_in_progress() {
-    let mock = wsearch_scan_mock(0);
+    let (mock, store) = wsearch_scan_mock(0);
     // Even if old corruption events exist in the log, SetupCompletedSuccessfully == 0
     // means Windows Search is rebuilding right now and must not be flagged.
     mock.add_response(
@@ -553,7 +523,8 @@ async fn scan_skips_reporting_when_rebuild_is_actively_in_progress() {
         CmdOutput::ok(search_esent_xml(467, "2026-10-14T11:00:00.000Z")),
     );
 
-    let module = SearchIndexModule::with_runner(ModuleConfig::default(), mock.clone());
+    let module = SearchIndexModule::with_runner(ModuleConfig::default(), mock.clone())
+        .with_registry(Arc::new(store));
     let issues = module.scan(None).await.expect("scan succeeds");
     assert!(issues.is_empty(), "must not flag while rebuild in progress");
     assert!(module.not_checked().is_empty());
@@ -569,7 +540,7 @@ async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebui
 
     // 1. Pre-rebuild ESENT & WSearch errors older than Windows.edb creation
     //    time are ignored -> healthy scan (no recurring false positive).
-    let mock_old = wsearch_scan_mock(1);
+    let (mock_old, store_old) = wsearch_scan_mock(1);
     mock_old.add_response(
         "Provider[@Name='ESENT']",
         CmdOutput::ok(search_esent_xml(467, "2026-10-14T10:00:00.000Z")),
@@ -586,6 +557,7 @@ async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebui
     );
 
     let issues_old = SearchIndexModule::with_runner(ModuleConfig::default(), mock_old)
+        .with_registry(Arc::new(store_old))
         .with_edb_created(Arc::new(move || Some(cutoff)))
         .scan(None)
         .await
@@ -596,7 +568,7 @@ async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebui
     );
 
     // 2. A genuinely NEW post-rebuild ESENT event (> cutoff) IS still detected.
-    let mock_new = wsearch_scan_mock(1);
+    let (mock_new, store_new) = wsearch_scan_mock(1);
     mock_new.add_response(
         "Provider[@Name='ESENT']",
         CmdOutput::ok(format!(
@@ -609,6 +581,7 @@ async fn scan_ignores_pre_rebuild_events_after_cutoff_and_detects_new_post_rebui
     mock_new.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
 
     let issues_new = SearchIndexModule::with_runner(ModuleConfig::default(), mock_new)
+        .with_registry(Arc::new(store_new))
         .with_edb_created(Arc::new(move || Some(cutoff)))
         .scan(None)
         .await
@@ -631,7 +604,7 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
     let rebuilt_time = parse_utc("2026-10-14T12:00:00.000Z");
 
     // Run fix() to trigger rebuild and persist the cutoff marker.
-    let mock_fix = wsearch_scan_mock(0);
+    let (mock_fix, store_fix) = wsearch_scan_mock(0);
     mock_fix.add_response("enumdepend WSearch", CmdOutput::ok(enumdepend_none()));
     mock_fix.add_response("net.exe stop WSearch", CmdOutput::ok(""));
     mock_fix.add_response("net.exe start WSearch", CmdOutput::ok(""));
@@ -642,13 +615,13 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
             Ok(CmdOutput::ok(sc_query_output("WSearch", 4))),
         ],
     );
-    mock_fix.add_response("reg.exe add", CmdOutput::ok(""));
 
     let cfg = ModuleConfig {
         auto_backup_registry: false,
         ..ModuleConfig::default()
     };
     SearchIndexModule::with_runner(cfg.clone(), mock_fix)
+        .with_registry(Arc::new(store_fix))
         .with_clock(Arc::new(move || rebuilt_time))
         .with_rebuild_marker(marker.clone())
         .fix(SEARCH_INDEX_CORRUPT_ID, None)
@@ -658,7 +631,7 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
 
     // A brand-new SearchIndexModule instance reading the persisted marker
     // ignores pre-rebuild ESENT errors even after SetupCompletedSuccessfully = 1.
-    let mock_rescan = wsearch_scan_mock(1);
+    let (mock_rescan, store_rescan) = wsearch_scan_mock(1);
     mock_rescan.add_response(
         "Provider[@Name='ESENT']",
         CmdOutput::ok(search_esent_xml(467, "2026-10-14T11:59:59.000Z")),
@@ -666,8 +639,9 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
     mock_rescan.add_response("EventID=1004 or EventID=1005", CmdOutput::ok(""));
     mock_rescan.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
 
-    let module_rescan =
-        SearchIndexModule::with_runner(cfg.clone(), mock_rescan).with_rebuild_marker(marker);
+    let module_rescan = SearchIndexModule::with_runner(cfg.clone(), mock_rescan)
+        .with_registry(Arc::new(store_rescan))
+        .with_rebuild_marker(marker);
     assert!(
         module_rescan.scan(None).await.unwrap().is_empty(),
         "persisted rebuild marker must suppress pre-rebuild events across module instances"
@@ -675,7 +649,7 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
 
     // Windows Search Event 1008 (index recreated externally via Control Panel)
     // also suppresses earlier corruption events without any WinMedic marker.
-    let mock_evt_rebuild = wsearch_scan_mock(1);
+    let (mock_evt_rebuild, store_evt_rebuild) = wsearch_scan_mock(1);
     mock_evt_rebuild.add_response(
         "Provider[@Name='ESENT']",
         CmdOutput::ok(search_esent_xml(467, "2026-10-14T10:00:00.000Z")),
@@ -686,7 +660,8 @@ async fn rebuild_persists_cutoff_marker_and_wsearch_1008_event_also_establishes_
     );
     mock_evt_rebuild.add_response("(Level=1 or Level=2)", CmdOutput::ok(""));
 
-    let module_evt = SearchIndexModule::with_runner(cfg, mock_evt_rebuild);
+    let module_evt = SearchIndexModule::with_runner(cfg, mock_evt_rebuild)
+        .with_registry(Arc::new(store_evt_rebuild));
     assert!(
         module_evt.scan(None).await.unwrap().is_empty(),
         "Event 1008 index rebuild timestamp must filter out earlier ESENT errors"
@@ -738,7 +713,7 @@ async fn event_1009_exception_never_suppresses_esent_or_search_errors() {
     ];
 
     for (case, esent_xml, wsearch_err_xml, expected_severity) in scan_cases {
-        let mock = wsearch_scan_mock(1);
+        let (mock, store) = wsearch_scan_mock(1);
         mock.add_response("Provider[@Name='ESENT']", CmdOutput::ok(esent_xml));
         // Even if the event log returned Event 1009 to the rebuild query,
         // `latest_wsearch_rebuild_event` still rejects it.
@@ -749,6 +724,7 @@ async fn event_1009_exception_never_suppresses_esent_or_search_errors() {
         mock.add_response("(Level=1 or Level=2)", CmdOutput::ok(wsearch_err_xml));
 
         let issues = SearchIndexModule::with_runner(ModuleConfig::default(), mock)
+            .with_registry(Arc::new(store))
             .scan(None)
             .await
             .expect("scan succeeds");

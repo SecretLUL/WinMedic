@@ -30,7 +30,8 @@ use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::registry::{
-    BackupSpec, RegData, RegValue, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+    BackupSpec, InMemoryRegistryStore, RegData, RegValue, RegView, RegistryStore, SafeRegistry,
+    WindowsRegistryStore,
 };
 use crate::utils::system_info::{DriveTypeSource, on_fixed_drive, real_drive_type};
 use std::path::{Component, Path, PathBuf};
@@ -561,10 +562,10 @@ impl ShellFoldersModule {
         Self::with_runner(config, runner).with_registry(registry)
     }
 
-    pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
+    pub fn with_runner(config: ModuleConfig, _runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             config,
-            registry: Arc::new(WindowsRegistryStore::via_runner(runner)),
+            registry: Arc::new(InMemoryRegistryStore::new()),
             drive_type: real_drive_type(),
             env_lookup: real_env_lookup(),
             path_probe: real_path_probe(),

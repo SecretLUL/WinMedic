@@ -2,19 +2,19 @@ use super::*;
 use crate::modules::opengl_driver::test_support as ogl;
 use crate::safety::reg_backup::RegBackupManager;
 use crate::safety::reg_backup::test_support::text_of;
-use crate::utils::cmd::{CmdOutput, MockCommandRunner};
-use crate::utils::decode::decode_output;
+use crate::utils::cmd::MockCommandRunner;
 use crate::utils::registry::{InMemoryRegistryStore, RegData};
 use crate::utils::system_info::DRIVE_FIXED;
 use crate::utils::test_tmp::TempDir;
 use std::collections::HashSet;
 
-fn reg_for(mock: &MockCommandRunner) -> SafeRegistry {
-    SafeRegistry::via_runner(Arc::new(mock.clone()))
+fn reg_for(store: &InMemoryRegistryStore, backup_dir: Option<&Path>) -> SafeRegistry {
+    let mut reg = SafeRegistry::new(Arc::new(store.clone())).with_auto_backup(backup_dir.is_some());
+    if let Some(dir) = backup_dir {
+        reg = reg.with_backup_dir(dir.to_path_buf());
+    }
+    reg
 }
-
-const MISSING_DE: &[u8] =
-    include_bytes!("../../tests/fixtures/console/reg_query_missing_key_de.bin");
 
 const AMD_VK64: &str = r"C:\WINDOWS\System32\DriverStore\FileRepository\amdvlk.inf_amd64_914ba89eaaafdf60\amd-vulkan64.json";
 const AMD_VK32: &str = r"C:\WINDOWS\System32\DriverStore\FileRepository\amdvlk.inf_amd64_914ba89eaaafdf60\amd-vulkan32.json";
@@ -109,10 +109,6 @@ fn reg_query_vulkan(key: &str, entries: &[(&str, &str, &str)]) -> String {
     }
     out.push_str("\r\n");
     out
-}
-
-fn missing_key_output() -> CmdOutput {
-    CmdOutput::with_output(1, "\r\n\r\n", decode_output(MISSING_DE))
 }
 
 fn make_env(fs: TempVulkanFs) -> VulkanEnv {
@@ -257,31 +253,20 @@ async fn active_gpu_broken_vulkan_emits_advice_while_orphaned_icd_is_repairable(
     );
     let env = make_env(fs);
 
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X64}"),
-        CmdOutput::ok(reg_query_vulkan(
-            VULKAN_DRIVERS_KEY_X64,
-            &[
-                (AMD_VK64, "REG_DWORD", "0x0"),
-                (OLD_NV_VK64, "REG_DWORD", "0x0"),
-                (r"C:\Disabled\old.json", "REG_DWORD", "0x1"),
-            ],
-        )),
+    let reg = InMemoryRegistryStore::new();
+    reg.load_reg_query(&ogl::key_query(&[]), RegView::Default);
+    reg.insert_dword_view(VULKAN_DRIVERS_KEY_X64, AMD_VK64, 0, RegView::Wow64_64);
+    reg.insert_dword_view(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, 0, RegView::Wow64_64);
+    reg.insert_dword_view(
+        VULKAN_DRIVERS_KEY_X64,
+        r"C:\Disabled\old.json",
+        1,
+        RegView::Wow64_64,
     );
-    mock.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X86}"),
-        CmdOutput::ok(reg_query_vulkan(
-            VULKAN_DRIVERS_KEY_X86,
-            &[
-                (AMD_VK32, "REG_DWORD", "0x0"),
-                (OLD_NV_VK32, "REG_DWORD", "0x0"),
-            ],
-        )),
-    );
-    ogl::answer_for_the_key(&mock, &[]);
+    reg.insert_dword_view(VULKAN_DRIVERS_KEY_X86, AMD_VK32, 0, RegView::Wow64_32);
+    reg.insert_dword_view(VULKAN_DRIVERS_KEY_X86, OLD_NV_VK32, 0, RegView::Wow64_32);
 
-    let issues = findings(&reg_for(&mock), &env, &[ogl::card()], "devices", true)
+    let issues = findings(&reg_for(&reg, None), &env, &[ogl::card()], "devices", true)
         .await
         .unwrap();
     assert_eq!(issues.len(), 3, "{issues:?}");
@@ -335,21 +320,11 @@ async fn active_gpu_matched_via_driver_store_package_folder_without_vulkan_drive
 
     // Manifest in the active AMD card's own UserModeDriverName DriverStore package
     let in_own_pkg = ogl::own("custom-vulkan64.json");
-    let mock = MockCommandRunner::new();
-    mock.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X64}"),
-        CmdOutput::ok(reg_query_vulkan(
-            VULKAN_DRIVERS_KEY_X64,
-            &[(&in_own_pkg, "REG_DWORD", "0x0")],
-        )),
-    );
-    mock.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X86}"),
-        missing_key_output(),
-    );
-    ogl::answer_for_the_key(&mock, &[]);
+    let reg = InMemoryRegistryStore::new();
+    reg.load_reg_query(&ogl::key_query(&[]), RegView::Default);
+    reg.insert_dword_view(VULKAN_DRIVERS_KEY_X64, &in_own_pkg, 0, RegView::Wow64_64);
 
-    let issues = findings(&reg_for(&mock), &env, &[ogl::card()], "devices", true)
+    let issues = findings(&reg_for(&reg, None), &env, &[ogl::card()], "devices", true)
         .await
         .unwrap();
     assert_eq!(issues.len(), 1);
@@ -363,71 +338,47 @@ async fn missing_khronos_keys_are_healthy_but_access_denied_returns_err() {
     let env = make_env(TempVulkanFs::new(tmp.path().to_path_buf()));
 
     // Missing keys -> Ok(empty)
-    let empty_mock = MockCommandRunner::new();
-    empty_mock.add_response("reg.exe query", missing_key_output());
+    let empty_reg = InMemoryRegistryStore::new();
     assert!(
-        findings(&reg_for(&empty_mock), &env, &[], "devices", true)
+        findings(&reg_for(&empty_reg, None), &env, &[], "devices", true)
             .await
             .unwrap()
             .is_empty()
     );
 
     // Access denied on Vulkan key -> Err (Unchecked)
-    let denied_vk = MockCommandRunner::new();
-    denied_vk.add_response(
-        "reg.exe query",
-        CmdOutput::with_output(1, "", "FEHLER: Zugriff verweigert"),
-    );
+    let denied_vk = InMemoryRegistryStore::new();
+    denied_vk.fail_reads_matching(r"Khronos\Vulkan", "FEHLER: Zugriff verweigert");
     assert!(
-        findings(&reg_for(&denied_vk), &env, &[], "devices", true)
+        findings(&reg_for(&denied_vk, None), &env, &[], "devices", true)
             .await
             .is_err()
     );
 
     // Access denied on active GPU driver key -> Err (must never misclassify as orphaned)
-    let denied_gpu = MockCommandRunner::new();
-    denied_gpu.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X64}"),
-        CmdOutput::ok(reg_query_vulkan(
-            VULKAN_DRIVERS_KEY_X64,
-            &[(AMD_VK64, "REG_DWORD", "0x0")],
-        )),
-    );
-    denied_gpu.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X86}"),
-        missing_key_output(),
-    );
-    denied_gpu.add_response(
-        format!("query {}", ogl::KEY),
-        CmdOutput::with_output(1, "", "ERROR: Access is denied."),
-    );
+    let denied_gpu = InMemoryRegistryStore::new();
+    denied_gpu.insert_dword_view(VULKAN_DRIVERS_KEY_X64, AMD_VK64, 0, RegView::Wow64_64);
+    denied_gpu.fail_reads_matching("0000", "ERROR: Access is denied.");
     assert!(
-        findings(&reg_for(&denied_gpu), &env, &[ogl::card()], "devices", true)
-            .await
-            .is_err()
+        findings(
+            &reg_for(&denied_gpu, None),
+            &env,
+            &[ogl::card()],
+            "devices",
+            true
+        )
+        .await
+        .is_err()
     );
 }
 
-fn repairable_orphan_mock(key: &str, value_name: &str) -> MockCommandRunner {
+fn repairable_orphan_store(key: &str, value_name: &str, view: RegView) -> (MockCommandRunner, InMemoryRegistryStore) {
     let mock = MockCommandRunner::new();
     mock.set_devices(vec![ogl::card()]);
-    ogl::answer_for_the_key(&mock, &[]);
-    // After reg delete, querying the specific value returns missing (exit 1).
-    mock.add_response_after(
-        "reg.exe delete",
-        format!("query {key} /v {value_name}"),
-        missing_key_output(),
-    );
-    mock.add_response(
-        format!("query {key} /v {value_name}"),
-        CmdOutput::ok(reg_query_vulkan(key, &[(value_name, "REG_DWORD", "0x0")])),
-    );
-    mock.add_response(
-        format!("query {key}"),
-        CmdOutput::ok(reg_query_vulkan(key, &[(value_name, "REG_DWORD", "0x0")])),
-    );
-    mock.add_response("reg.exe delete", CmdOutput::ok(""));
-    mock
+    let reg = InMemoryRegistryStore::new();
+    reg.load_reg_query(&ogl::key_query(&[]), RegView::Default);
+    reg.insert_dword_view(key, value_name, 0, view);
+    (mock, reg)
 }
 
 #[tokio::test]
@@ -435,27 +386,19 @@ async fn repair_backs_up_deletes_and_reads_back_orphaned_icd() {
     let tmp = TempDir::new("vulkan_repair_ok");
     let backups = tmp.path().join("backups");
     let env = make_env(TempVulkanFs::new(tmp.path().join("fs")));
-    let mock = repairable_orphan_mock(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64);
+    let (mock, reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64);
     let id = orphan_issue_id(VulkanArch::X64, OLD_NV_VK64);
 
-    let res = repair_status(&mock, &reg_for(&mock), &env, &id, Some(&backups))
+    let res = repair_status(&mock, &reg_for(&reg, Some(&backups)), &env, &id, Some(&backups))
         .await
         .unwrap();
     assert!(
         matches!(&res, Repaired::Changed(msg) if msg.contains("nv-vk64.json") && msg.contains("registry backups")),
         "{res:?}"
     );
-
-    let executed = mock.executed();
-    let del_pos = executed
-        .iter()
-        .position(|c| c == &format!("reg.exe delete {VULKAN_DRIVERS_KEY_X64} /v {OLD_NV_VK64} /f"))
-        .expect("reg delete executed");
-    let readback_pos = executed
-        .iter()
-        .rposition(|c| c == &format!("reg.exe query {VULKAN_DRIVERS_KEY_X64} /v {OLD_NV_VK64}"))
-        .expect("readback query executed");
-    assert!(readback_pos > del_pos, "{executed:?}");
+    assert_eq!(reg.recorded_exports().len(), 0); // single-value DWORD backup formats directly
+    assert_eq!(reg.recorded_deletes().len(), 1);
+    assert_eq!(reg.get_value_sync(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64), None);
 
     // Verify anchored backup contains the exact deleted DWORD value.
     let records = RegBackupManager::with_dir(backups).list_backups();
@@ -476,46 +419,32 @@ async fn repair_skips_backup_when_disabled_and_aborts_on_backup_failure() {
     let id = orphan_issue_id(VulkanArch::X86, OLD_NV_VK32);
 
     // auto_backup_registry = false -> no backup created, deletion succeeds.
-    let mock = repairable_orphan_mock(VULKAN_DRIVERS_KEY_X86, OLD_NV_VK32);
-    let msg = repair(&mock, &reg_for(&mock), &env, &id, None)
+    let (mock, reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X86, OLD_NV_VK32, RegView::Wow64_32);
+    let msg = repair(&mock, &reg_for(&reg, None), &env, &id, None)
         .await
         .unwrap();
     assert!(!msg.contains("backups"), "{msg}");
-    assert!(
-        mock.executed()
-            .iter()
-            .any(|c| c.starts_with("reg.exe delete"))
-    );
+    assert_eq!(reg.recorded_deletes().len(), 1);
 
-    // Backup fails (e.g. value query fails inside export_value_with) -> abort before delete.
-    let fail_mock = MockCommandRunner::new();
-    fail_mock.set_devices(vec![ogl::card()]);
-    ogl::answer_for_the_key(&fail_mock, &[]);
-    fail_mock.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X86} /v {OLD_NV_VK32}"),
-        CmdOutput::with_output(1, "", "ERROR: Access is denied."),
-    );
-    fail_mock.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X86}"),
-        CmdOutput::ok(reg_query_vulkan(
-            VULKAN_DRIVERS_KEY_X86,
-            &[(OLD_NV_VK32, "REG_DWORD", "0x0")],
-        )),
-    );
-    let backups = tmp.path().join("backups_fail");
-    let err = repair(&fail_mock, &reg_for(&fail_mock), &env, &id, Some(&backups))
-        .await
-        .unwrap_err();
+    // Backup fails (directory path is a regular file) -> abort before delete.
+    let (fail_mock, fail_reg) =
+        repairable_orphan_store(VULKAN_DRIVERS_KEY_X86, OLD_NV_VK32, RegView::Wow64_32);
+    let bad_backups = tmp.path().join("bad_backup_file");
+    std::fs::write(&bad_backups, b"blocker").unwrap();
+    let err = repair(
+        &fail_mock,
+        &reg_for(&fail_reg, Some(&bad_backups)),
+        &env,
+        &id,
+        Some(&bad_backups),
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.starts_with("Aborted:") && err.ends_with("Nothing was changed."),
         "{err}"
     );
-    assert!(
-        !fail_mock
-            .executed()
-            .iter()
-            .any(|c| c.starts_with("reg.exe delete"))
-    );
+    assert!(fail_reg.recorded_deletes().is_empty());
 }
 
 #[tokio::test]
@@ -523,21 +452,12 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     let tmp = TempDir::new("vulkan_repair_guardrails");
     let env = make_env(TempVulkanFs::new(tmp.path().join("fs")));
 
-    // 1. Value still reads back after reg delete -> Err
-    let stuck = MockCommandRunner::new();
-    stuck.set_devices(vec![ogl::card()]);
-    ogl::answer_for_the_key(&stuck, &[]);
-    stuck.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X64}"),
-        CmdOutput::ok(reg_query_vulkan(
-            VULKAN_DRIVERS_KEY_X64,
-            &[(OLD_NV_VK64, "REG_DWORD", "0x0")],
-        )),
-    );
-    stuck.add_response("reg.exe delete", CmdOutput::ok(""));
+    // 1. Value still reads back after delete -> Err
+    let (stuck_mock, stuck_reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, OLD_NV_VK64, RegView::Wow64_64);
+    stuck_reg.make_delete_sticky(VULKAN_DRIVERS_KEY_X64, Some(OLD_NV_VK64), RegView::Wow64_64);
     let err = repair(
-        &stuck,
-        &reg_for(&stuck),
+        &stuck_mock,
+        &reg_for(&stuck_reg, None),
         &env,
         &orphan_issue_id(VulkanArch::X64, OLD_NV_VK64),
         None,
@@ -547,10 +467,10 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
     assert!(err.contains("still present"), "{err}");
 
     // 2. Entry actually belongs to active AMD GPU -> refuse to delete
-    let active_mock = repairable_orphan_mock(VULKAN_DRIVERS_KEY_X64, AMD_VK64);
+    let (active_mock, active_reg) = repairable_orphan_store(VULKAN_DRIVERS_KEY_X64, AMD_VK64, RegView::Wow64_64);
     let err = repair(
         &active_mock,
-        &reg_for(&active_mock),
+        &reg_for(&active_reg, None),
         &env,
         &orphan_issue_id(VulkanArch::X64, AMD_VK64),
         None,
@@ -561,22 +481,14 @@ async fn repair_fails_honestly_if_value_remains_after_delete_or_belongs_to_activ
         err.contains("active graphics card") && err.contains("Nothing was changed"),
         "{err}"
     );
-    assert!(
-        !active_mock
-            .executed()
-            .iter()
-            .any(|c| c.starts_with("reg.exe delete"))
-    );
+    assert!(active_reg.recorded_deletes().is_empty());
 
     // 3. Entry already removed -> NothingToRemove
     let gone_mock = MockCommandRunner::new();
-    gone_mock.add_response(
-        format!("query {VULKAN_DRIVERS_KEY_X64}"),
-        missing_key_output(),
-    );
+    let gone_reg = InMemoryRegistryStore::new();
     let res = repair_status(
         &gone_mock,
-        &reg_for(&gone_mock),
+        &reg_for(&gone_reg, None),
         &env,
         &orphan_issue_id(VulkanArch::X64, OLD_NV_VK64),
         None,
@@ -776,7 +688,7 @@ async fn repair_uses_utf16_registry_readback_for_non_oem_unicode_paths() {
         mock.set_devices(vec![ogl::card()]);
         ogl::answer_for_the_key(&mock, &[]);
 
-        let err = repair_status(&mock, &reg_for(&mock), &env, &id, None)
+        let err = repair_status(&mock, &reg_for(&sticky_store, None), &env, &id, None)
             .await
             .expect_err("must detect undeleted Unicode value via UTF-16 read-back");
         assert!(err.contains("still present"), "{err}");
@@ -794,7 +706,7 @@ async fn repair_uses_utf16_registry_readback_for_non_oem_unicode_paths() {
         store.insert_dword(VULKAN_DRIVERS_KEY_X64, unicode_path, 0);
         let env_ok =
             make_env(TempVulkanFs::new(tmp.path().to_path_buf())).with_registry(store.clone());
-        let res = repair_status(&mock, &reg_for(&mock), &env_ok, &id, None)
+        let res = repair_status(&mock, &reg_for(&store, None), &env_ok, &id, None)
             .await
             .expect("Unicode orphan repair should succeed");
         assert!(matches!(res, Repaired::Changed(_)), "{res:?}");

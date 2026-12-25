@@ -28,7 +28,8 @@ use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::debug_log::DebugTrace;
 use crate::utils::event_xml::{EventRecord, event_query, logged_at, read_events};
 use crate::utils::registry::{
-    BackupSpec, RegData, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+    BackupSpec, InMemoryRegistryStore, RegData, RegView, RegistryStore, SafeRegistry,
+    WindowsRegistryStore,
 };
 use crate::utils::service::{
     self, RestartOutcome, SERVICE_DISABLED, ScopedStopError, ScopedStopOutput, ScopedStopPolicy,
@@ -388,8 +389,7 @@ impl SearchIndexModule {
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             config,
             runner,

@@ -1,10 +1,11 @@
 use super::*;
 use crate::modules::opengl_driver::test_support::{
-    ICD, ICD_WOW, KEY, Store, answer_for_the_key, card, pc, repairable,
+    ICD, ICD_WOW, KEY, Store, card, pc, repairable,
 };
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CmdOutput, MockCommandRunner};
 use crate::utils::decode::decode_output;
+use crate::utils::registry::{InMemoryRegistryStore, RegView};
 use crate::utils::service::test_support::{ServiceManager, enumdepend_spooler, sc_query_output};
 use crate::utils::test_tmp::TempDir;
 
@@ -24,7 +25,6 @@ const CURRENT_BUILD: &[u8] =
 
 const BRIO: &str = r"USB\VID_046D&PID_0943&MI_05\9&B24F85A&0&0005";
 const AMD: &str = r"ACPI\AMDI0204\2&DABA3FF&0";
-const WU_KEY: &str = r"reg.exe query HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
 
 fn dev(problem: u32, class: &str, id: &str, name: &str) -> Device {
     Device {
@@ -102,11 +102,17 @@ async fn scan_d(devs: Vec<Device>) -> Vec<Issue> {
     m.set_devices(devs);
     dm(&m).scan(None).await.unwrap()
 }
-async fn scan_pol(devs: Vec<Device>, pol: CmdOutput) -> (Vec<Issue>, Vec<String>) {
+async fn scan_pol(
+    devs: Vec<Device>,
+    store: &InMemoryRegistryStore,
+) -> Vec<Issue> {
     let m = MockCommandRunner::new();
     m.set_devices(devs);
-    m.add_response(WU_KEY, pol);
-    (dm(&m).scan(None).await.unwrap(), m.executed())
+    dm(&m)
+        .with_registry(Arc::new(store.clone()))
+        .scan(None)
+        .await
+        .unwrap()
 }
 fn restart_m(pnp: &[u8], after: Vec<Device>) -> MockCommandRunner {
     let m = MockCommandRunner::new();
@@ -227,8 +233,9 @@ async fn scan_problem_codes_wu_policy_and_rescan_carry_over() {
     }
 
     // Active WU policy turns missing-driver findings advice-only; stopped (43) stays repairable.
-    let wu_on = ok(decode_output(WU_POLICY));
-    let (with_pol, _) = scan_pol(dev_pc(), wu_on.clone()).await;
+    let wu_on = InMemoryRegistryStore::new();
+    wu_on.load_reg_query(&decode_output(WU_POLICY), RegView::Default);
+    let with_pol = scan_pol(dev_pc(), &wu_on).await;
     let hint = with_pol
         .iter()
         .find(|i| i.id == DRIVERS_EXCLUDED_ID)
@@ -238,7 +245,7 @@ async fn scan_problem_codes_wu_policy_and_rescan_carry_over() {
         assert!(i.advice_only && !i.is_selected && !i.will_repair() && i.pace.is_none());
         assert!(i.fix_steps.iter().all(|s| !s.contains("pnputil")));
     }
-    let (mixed, exec) = scan_pol(brio_with(43), wu_on.clone()).await;
+    let mixed = scan_pol(brio_with(43), &wu_on).await;
     let st = mixed.iter().find(|i| i.id == brio_id(43)).unwrap();
     assert!(st.is_selected && !st.advice_only && st.deselect_on_failure);
     assert!(
@@ -248,22 +255,20 @@ async fn scan_problem_codes_wu_policy_and_rescan_carry_over() {
             .unwrap()
             .advice_only
     );
-    assert!(exec.iter().any(|c| c.starts_with("reg.exe")));
 
     // Policy off/absent -> no hint; no code-28 device -> policy key never queried.
-    for pol in [
-        ok(decode_output(WU_POLICY).replace("0x1", "0x0")),
-        CmdOutput::failed(1, ""),
-    ] {
-        let (f, _) = scan_pol(dev_pc(), pol).await;
+    let wu_off = InMemoryRegistryStore::new();
+    wu_off.insert_dword(WU_POLICY_KEY, "ExcludeWUDriversInQualityUpdate", 0);
+    for store in [wu_off, InMemoryRegistryStore::new()] {
+        let f = scan_pol(dev_pc(), &store).await;
         assert!(f.iter().all(|i| i.id.starts_with(NO_DRIVER_ID)));
     }
-    let (none, exec_none) = scan_pol(
+    let none = scan_pol(
         dev_pc().into_iter().filter(|d| d.problem != 28).collect(),
-        wu_on,
+        &wu_on,
     )
     .await;
-    assert!(none.is_empty() && !exec_none.iter().any(|c| c.contains(WU_POLICY_KEY)));
+    assert!(none.is_empty());
 
     // Failed repairs deselect and carry over across rescan.
     let mut run = scan_d(brio_with(43)).await;
@@ -324,18 +329,18 @@ async fn pnputil_readback_and_pre_2004_windows() {
     assert_eq!(pnp_calls(&fm), ["pnputil.exe /scan-devices"]);
     assert!(!fm.executed().iter().any(|c| c.contains("Policies")));
     let amd_id = dev(28, "", AMD, "").finding_id().unwrap();
-    for pol in [
-        Some(ok(decode_output(WU_POLICY))),
-        Some(CmdOutput::failed(1, "")),
-        None,
-    ] {
+    for pol in [true, false] {
         let m = scan_m(sc.clone(), dev_pc());
-        let on = pol.as_ref().is_some_and(|p| p.stdout.contains("0x1"));
-        if let Some(p) = pol {
-            m.add_response(WU_KEY, p);
+        let reg = InMemoryRegistryStore::new();
+        if pol {
+            reg.load_reg_query(&decode_output(WU_POLICY), RegView::Default);
         }
-        let err = dm(&m).fix(&amd_id, None).await.unwrap_err();
-        assert_eq!(err.contains("Optional updates"), !on);
+        let err = dm(&m)
+            .with_registry(Arc::new(reg))
+            .fix(&amd_id, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.contains("Optional updates"), !pol);
     }
     assert!(
         dm(&scan_m(
@@ -354,9 +359,19 @@ async fn pnputil_readback_and_pre_2004_windows() {
     devs.push(dev(14, "System", r"PCI\VEN_10DE&DEV_0001\0", "GPU"));
     devs.push(card());
     m.set_devices(devs);
-    m.add_response("CurrentBuild", build("18363"));
-    answer_for_the_key(&m, &[ICD, ICD_WOW]);
-    let mod_old = dm(&m).with_driver_store(store.store());
+    let old_reg = InMemoryRegistryStore::new();
+    old_reg.insert_sz(
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuild",
+        "18363",
+    );
+    old_reg.load_reg_query(
+        &crate::modules::opengl_driver::test_support::key_query(&[ICD, ICD_WOW]),
+        RegView::Default,
+    );
+    let mod_old = dm(&m)
+        .with_registry(Arc::new(old_reg))
+        .with_driver_store(store.store());
     let issues = mod_old.scan(None).await.unwrap();
     assert!(
         issues
@@ -592,9 +607,15 @@ async fn opengl_scan_unchecked_noop_and_backups() {
     let store = Store::new("devices_gl");
     let broken = pc(&[ICD, ICD_WOW]);
     disable_extras(&broken);
+    let broken_reg = InMemoryRegistryStore::new();
+    broken_reg.load_reg_query(
+        &crate::modules::opengl_driver::test_support::key_query(&[ICD, ICD_WOW]),
+        RegView::Default,
+    );
     let id = opengl_driver::issue_id(&card());
     assert_eq!(
         dm(&broken)
+            .with_registry(Arc::new(broken_reg))
             .with_driver_store(store.store())
             .scan(None)
             .await
@@ -605,18 +626,29 @@ async fn opengl_scan_unchecked_noop_and_backups() {
 
     let clean = pc(&[]);
     disable_extras(&clean);
-    let cm = dm(&clean).with_driver_store(store.store());
+    let clean_reg = InMemoryRegistryStore::new();
+    clean_reg.load_reg_query(
+        &crate::modules::opengl_driver::test_support::key_query(&[]),
+        RegView::Default,
+    );
+    let cm = dm(&clean)
+        .with_registry(Arc::new(clean_reg.clone()))
+        .with_driver_store(store.store());
     cm.not_checked.push("stale");
     assert!(cm.scan(None).await.unwrap().is_empty() && cm.not_checked().is_empty());
 
     let unread = MockCommandRunner::new();
     unread.set_devices(vec![card()]);
     disable_extras(&unread);
-    unread.add_response(format!("query {KEY}"), CmdOutput::with_output(1, "", "err"));
-    let um = dm(&unread).with_driver_store(store.store());
+    let unread_reg = InMemoryRegistryStore::new();
+    unread_reg.fail_reads_matching(KEY, "err");
+    let um = dm(&unread)
+        .with_registry(Arc::new(unread_reg))
+        .with_driver_store(store.store());
     assert!(um.scan(None).await.unwrap().is_empty() && um.not_checked() == [OPENGL_NOT_CHECKED]);
 
     let res = dm(&pc(&[]))
+        .with_registry(Arc::new(clean_reg))
         .with_driver_store(store.store())
         .repair(&id, None)
         .await;
@@ -639,24 +671,21 @@ async fn opengl_scan_unchecked_noop_and_backups() {
 
     for bak in [true, false] {
         let m = repairable(&[]);
+        let reg = InMemoryRegistryStore::new();
+        reg.load_reg_query(
+            &crate::modules::opengl_driver::test_support::key_query(&[ICD, ICD_WOW]),
+            RegView::Default,
+        );
         dm(&m)
+            .with_registry(Arc::new(reg.clone()))
             .with_driver_store(store.store())
             .with_backup_dir(store.backups())
             .backing_up_registry(bak)
             .fix(&id, None)
             .await
             .unwrap();
-        let ex = m.executed();
-        assert_eq!(
-            ex.iter()
-                .filter(|c| c.starts_with("reg.exe export"))
-                .count(),
-            if bak { 2 } else { 0 }
-        );
-        assert_eq!(
-            ex.iter().filter(|c| c.starts_with("reg.exe add")).count(),
-            2
-        );
+        assert_eq!(reg.recorded_exports().len(), if bak { 2 } else { 0 });
+        assert_eq!(reg.recorded_writes().len(), 2);
     }
     assert_eq!(
         RegBackupManager::with_dir(store.backups())

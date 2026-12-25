@@ -12,8 +12,8 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CmdOutput, CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{
-    self, BackupSpec, RegData, RegKeyValues, RegView, RegistryStore, SafeRegistry,
-    WindowsRegistryStore,
+    self, BackupSpec, InMemoryRegistryStore, RegData, RegKeyValues, RegView, RegistryStore,
+    SafeRegistry, WindowsRegistryStore,
 };
 use crate::utils::service::{
     self, EnsureRunningError, EnsureRunningOptions, RestartPolicy, StartPoll,
@@ -191,8 +191,7 @@ impl ClockRestartModule {
     }
 
     pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
-        let registry: Arc<dyn RegistryStore> =
-            Arc::new(WindowsRegistryStore::via_runner(runner.clone()));
+        let registry: Arc<dyn RegistryStore> = Arc::new(InMemoryRegistryStore::new());
         Self {
             config,
             runner,

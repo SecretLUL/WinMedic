@@ -5,7 +5,8 @@ use crate::modules::{DiagnosticModule, FixProgress, ModuleConfig, ModuleProgress
 use crate::safety::reg_backup::RegBackupManager;
 use crate::utils::cmd::{CommandRunner, SystemCommandRunner};
 use crate::utils::registry::{
-    BackupSpec, DeleteValueOp, RegValue, RegView, RegistryStore, SafeRegistry, WindowsRegistryStore,
+    BackupSpec, DeleteValueOp, InMemoryRegistryStore, RegValue, RegView, RegistryStore,
+    SafeRegistry, WindowsRegistryStore,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -260,10 +261,10 @@ impl RegistryStartupModule {
         Self::with_runner(config, runner).with_registry(registry)
     }
 
-    pub fn with_runner(config: ModuleConfig, runner: Arc<dyn CommandRunner>) -> Self {
+    pub fn with_runner(config: ModuleConfig, _runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             config,
-            registry: Arc::new(WindowsRegistryStore::via_runner(runner)),
+            registry: Arc::new(InMemoryRegistryStore::new()),
             drive_type: real_drive_type(),
             backup_dir: RegBackupManager::new().backup_dir().to_path_buf(),
             not_checked: Default::default(),
