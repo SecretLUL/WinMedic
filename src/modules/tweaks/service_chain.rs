@@ -1,19 +1,4 @@
-//! Why a service cannot start: the services it depends on, followed down to
-//! the drivers, and the devices bound to those drivers.
-//!
-//! On the development PC the Container Manager Service did not start
-//! because the HV Host Service it depends on stopped with error 31, and
-//! HvHost stopped because the device its driver serves was disabled. Each
-//! symptom was in a different place - a service error, an event, Device
-//! Manager - and the chain linking them took hours to find.
-//!
-//! Only what the service configuration says counts (`DependOnService`, as
-//! `sc qc` prints it), never the text of an event, and devices are judged by
-//! their problem code.
-//!
-//! A chain also ends at a driver that is switched off (`START_TYPE` 4) and
-//! not loaded, when the service above it stopped with 1068: see
-//! [`DriverOff`].
+//! Traces services that stopped with errors via `DependOnService` down to problem devices or disabled drivers.
 
 use crate::utils::cmd::CommandRunner;
 use crate::utils::pnp::{PnpDevice, meaning};
@@ -24,14 +9,9 @@ use crate::utils::service::{
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// How many services deep a chain is followed. The longest one Windows sets
-/// up for itself here is three (CmService, HvHost, the hvservice driver).
 const MAX_DEPTH: usize = 6;
-
-/// `CM_PROB_DISABLED`.
 const DEVICE_DISABLED: u32 = 22;
 
-/// A service in a chain and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub name: String,
@@ -40,58 +20,68 @@ pub struct Link {
 }
 
 impl Link {
-    fn from_status(status: &ServiceStatus) -> Self {
+    fn from_status(s: &ServiceStatus) -> Self {
         Self {
-            name: status.name.clone(),
-            display_name: status.display_name.clone(),
-            exit_code: status.exit_code,
+            name: s.name.clone(),
+            display_name: s.display_name.clone(),
+            exit_code: s.exit_code,
         }
     }
-
-    /// `HV-Hostdienst (HvHost)`: the name the user knows, in the display
-    /// language, and the one that is the same everywhere.
     fn label(&self) -> String {
-        if self.display_name.is_empty() || self.display_name.eq_ignore_ascii_case(&self.name) {
-            self.name.clone()
-        } else {
-            format!("{} ({})", self.display_name, self.name)
-        }
+        fmt_label(&self.display_name, &self.name)
     }
 }
 
-/// A service that cannot start, the services between it and a driver, and
-/// the device of that driver whose problem is the cause.
+fn fmt_label(display: &str, name: &str) -> String {
+    if display.is_empty() || display.eq_ignore_ascii_case(name) {
+        name.to_string()
+    } else {
+        format!("{display} ({name})")
+    }
+}
+
+fn how_they_ended(services: &[Link]) -> String {
+    services
+        .iter()
+        .map(|l| match l.exit_code {
+            ERROR_SERVICE_DEPENDENCY_FAIL => format!("{} cannot start", l.label()),
+            ERROR_SERVICE_NEVER_STARTED => format!("{} did not start", l.label()),
+            0 => format!("{} is stopped", l.label()),
+            c => format!("{} failed (exit code {c})", l.label()),
+        })
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+fn with_exit_codes(services: &[Link]) -> String {
+    services
+        .iter()
+        .map(|l| format!("{} (exit code {})", l.name, l.exit_code))
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chain {
-    /// From the service that cannot start down to the one that depends on
-    /// the driver.
     pub services: Vec<Link>,
     pub driver: String,
     pub device: PnpDevice,
 }
 
 impl Chain {
-    /// `Container-Manager-Dienst (CmService) cannot start: HV-Hostdienst
-    /// (HvHost) failed (exit code 31) because the device 'Microsoft
-    /// Hypervisor Service' is disabled.`, with `device_name` for the device.
     pub fn sentence(&self, device_name: &str) -> String {
-        let problem = match self.device.problem {
+        let p = match self.device.problem {
             DEVICE_DISABLED => "is disabled".to_string(),
             code => format!("reports problem code {code}: {}", meaning(code)),
         };
         format!(
-            "{} because the device '{device_name}' {problem}.",
+            "{} because the device '{device_name}' {p}.",
             how_they_ended(&self.services)
         )
     }
-
-    /// The service the chain starts with.
     pub fn head(&self) -> &Link {
         &self.services[0]
     }
-
-    /// The chain for technical details: each service with its exit code,
-    /// the driver and the device.
     pub fn details(&self) -> String {
         format!(
             "Service chain: {} -> driver {} -> device {} (problem code {})",
@@ -103,73 +93,21 @@ impl Chain {
     }
 }
 
-/// `A cannot start: B failed (exit code 31)`: the services of a chain, each
-/// with how it ended.
-fn how_they_ended(services: &[Link]) -> String {
-    services
-        .iter()
-        .map(|link| match link.exit_code {
-            ERROR_SERVICE_DEPENDENCY_FAIL => format!("{} cannot start", link.label()),
-            ERROR_SERVICE_NEVER_STARTED => format!("{} did not start", link.label()),
-            0 => format!("{} is stopped", link.label()),
-            code => format!("{} failed (exit code {code})", link.label()),
-        })
-        .collect::<Vec<_>>()
-        .join(": ")
-}
-
-/// `A (exit code 1068) -> B (exit code 31)`, for technical details.
-fn with_exit_codes(services: &[Link]) -> String {
-    services
-        .iter()
-        .map(|link| format!("{} (exit code {})", link.name, link.exit_code))
-        .collect::<Vec<_>>()
-        .join(" -> ")
-}
-
-/// A service that cannot start because a driver it depends on is switched
-/// off, with the services between them (#141).
-///
-/// Windows ships drivers switched off (`cdfs` in Windows Sandbox, seven on
-/// the development PC), so a switched-off driver alone says nothing. It ends
-/// a chain only when all of this holds:
-/// - its `START_TYPE` is 4, a number in every display language,
-/// - it is not loaded: a driver switched off while it runs stays loaded
-///   until Windows restarts, and its dependents start,
-/// - the service that depends on it stopped with 1068, "the dependency
-///   service or group failed to start", which is what Windows leaves on a
-///   service after such a start (seen in Windows Sandbox, 26100.9974, on
-///   2026-11-13; a service that was never asked to start shows 1077),
-/// - no device of the driver reports a problem: that device is the cause
-///   then, and has a [`Chain`] of its own.
+/// Only emitted when the driver is disabled (`START_TYPE=4`), not loaded, has no problem device, and its dependent exited 1068.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverOff {
-    /// From the service that cannot start down to the one that depends on
-    /// the driver.
     pub services: Vec<Link>,
-    /// The driver's service name, `cdfs`.
     pub driver: String,
-    /// `CD/DVD File System Reader`; empty when `sc` printed none.
     pub display_name: String,
 }
 
 impl DriverOff {
-    /// The service the chain starts with.
     pub fn head(&self) -> &Link {
         &self.services[0]
     }
-
-    /// `CD/DVD File System Reader (cdfs)`, or the service name alone.
     pub fn driver_label(&self) -> String {
-        if self.display_name.is_empty() || self.display_name.eq_ignore_ascii_case(&self.driver) {
-            self.driver.clone()
-        } else {
-            format!("{} ({})", self.display_name, self.driver)
-        }
+        fmt_label(&self.display_name, &self.driver)
     }
-
-    /// `Windows-Zeitgeber (W32Time) cannot start because the driver 'CD/DVD
-    /// File System Reader (cdfs)' is switched off.`
     pub fn sentence(&self) -> String {
         format!(
             "{} because the driver '{}' is switched off.",
@@ -177,9 +115,6 @@ impl DriverOff {
             self.driver_label()
         )
     }
-
-    /// The chain for technical details: each service with its exit code,
-    /// and the driver with its start type.
     pub fn details(&self) -> String {
         format!(
             "Service chain: {} -> driver {} (START_TYPE {SERVICE_DISABLED}, switched off; not loaded)",
@@ -189,17 +124,12 @@ impl DriverOff {
     }
 }
 
-/// What explains the services that stopped with an error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Failing {
-    /// The chains that end at a device with a problem.
     pub chains: Vec<Chain>,
-    /// The chains that end at a driver that is switched off.
     pub drivers_off: Vec<DriverOff>,
 }
 
-/// The services Windows lists, by state, and each one's configuration once
-/// it has been asked for.
 struct Walker<'a> {
     runner: &'a dyn CommandRunner,
     statuses: &'a [ServiceStatus],
@@ -210,100 +140,79 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
-    fn status(&self, name: &str) -> Option<&ServiceStatus> {
-        self.statuses
-            .iter()
-            .find(|status| status.name.eq_ignore_ascii_case(name))
-    }
-
-    /// `sc qc` of `name`, asked once. `None` for a service that does not
-    /// exist or that `sc` may not read: a chain through it is not followed.
     async fn config(&mut self, name: &str) -> Option<ServiceConfig> {
         let key = name.to_ascii_lowercase();
         if let Some(known) = self.configs.get(&key) {
             return known.clone();
         }
-        let config = self
+        let cfg = self
             .runner
             .run("sc.exe", &["qc", name], Duration::from_secs(8))
             .await
             .ok()
-            .and_then(|out| service::parse_config(&out.stdout));
-        self.configs.insert(key, config.clone());
-        config
+            .and_then(|o| service::parse_config(&o.stdout));
+        self.configs.insert(key, cfg.clone());
+        cfg
     }
 
-    /// Whether the driver `name` is not loaded, as `sc query` says, asked once.
-    /// A driver `sc` does not answer for is not known to be stopped.
     async fn stopped(&mut self, name: &str) -> bool {
         let key = name.to_ascii_lowercase();
         if let Some(&known) = self.stopped_drivers.get(&key) {
             return known;
         }
-        let is_stopped = service::state(self.runner, name).await == Ok(Some(SERVICE_STOPPED));
-        self.stopped_drivers.insert(key, is_stopped);
-        is_stopped
+        let val = service::state(self.runner, name).await == Ok(Some(SERVICE_STOPPED));
+        self.stopped_drivers.insert(key, val);
+        val
     }
 
-    /// Every chain from `start` down to a driver whose device has a problem,
-    /// or that is switched off: added to `found`.
     async fn chains_from(&mut self, start: Link, found: &mut Failing) {
         let mut pending = vec![vec![start]];
         while let Some(path) = pending.pop() {
-            let current = &path[path.len() - 1].name;
-            let Some(config) = self.config(current).await else {
+            let Some(cfg) = self.config(&path[path.len() - 1].name).await else {
                 continue;
             };
-            for dependency in config.dependencies {
-                if path
-                    .iter()
-                    .any(|link| link.name.eq_ignore_ascii_case(&dependency))
-                {
-                    // A cycle.
+            for dep in cfg.dependencies {
+                if path.iter().any(|l| l.name.eq_ignore_ascii_case(&dep)) {
                     continue;
                 }
-                match self.status(&dependency) {
-                    // A service that runs is not why its dependents stopped.
-                    Some(status) if status.state == SERVICE_RUNNING => continue,
-                    Some(status) => {
-                        if path.len() < MAX_DEPTH {
-                            let mut longer = path.clone();
-                            longer.push(Link::from_status(status));
-                            pending.push(longer);
-                        }
-                        continue;
+                if let Some(s) = self
+                    .statuses
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&dep))
+                {
+                    if s.state != SERVICE_RUNNING && path.len() < MAX_DEPTH {
+                        let mut next = path.clone();
+                        next.push(Link::from_status(s));
+                        pending.push(next);
                     }
-                    // Not in the list of Win32 services: a driver, or none.
-                    None => {}
+                    continue;
                 }
-                let Some(driver) = self.config(&dependency).await else {
+                let Some(drv) = self.config(&dep).await.filter(ServiceConfig::is_driver) else {
                     continue;
                 };
-                if !driver.is_driver() {
-                    continue;
-                }
-                let mut a_device_explains_it = false;
-                for device in self.devices.iter().filter(|device| {
-                    device.problem != 0 && device.service.eq_ignore_ascii_case(&dependency)
-                }) {
-                    a_device_explains_it = true;
+                let mut dev_hit = false;
+                for dev in self
+                    .devices
+                    .iter()
+                    .filter(|d| d.problem != 0 && d.service.eq_ignore_ascii_case(&dep))
+                {
+                    dev_hit = true;
                     found.chains.push(Chain {
                         services: path.clone(),
-                        driver: dependency.clone(),
-                        device: device.clone(),
+                        driver: dep.clone(),
+                        device: dev.clone(),
                     });
                 }
-                // See `DriverOff` for why each of these is asked.
                 if self.check_drivers_off
-                    && !a_device_explains_it
-                    && driver.start_type == Some(SERVICE_DISABLED)
+                    && !dev_hit
+                    && drv.start_type == Some(SERVICE_DISABLED)
                     && path[path.len() - 1].exit_code == ERROR_SERVICE_DEPENDENCY_FAIL
-                    && self.stopped(&dependency).await
+                    && self.stopped(&dep).await
                 {
                     found.drivers_off.push(DriverOff {
                         services: path.clone(),
-                        driver: dependency.clone(),
-                        display_name: driver.display_name.clone(),
+                        driver: dep.clone(),
+                        display_name: drv.display_name,
                     });
                 }
             }
@@ -311,7 +220,6 @@ impl Walker<'_> {
     }
 }
 
-/// `sc query` of every Win32 service.
 async fn service_statuses(runner: &dyn CommandRunner) -> Result<Vec<ServiceStatus>, String> {
     let out = runner
         .run(
@@ -330,25 +238,19 @@ async fn service_statuses(runner: &dyn CommandRunner) -> Result<Vec<ServiceStatu
     Ok(statuses)
 }
 
-/// The chains to a device with a problem among [`failing`]'s. Without such
-/// a device nothing is asked at all.
 pub async fn failing_chains(
     runner: &dyn CommandRunner,
     devices: &[PnpDevice],
 ) -> Result<Vec<Chain>, String> {
-    if !devices.iter().any(|device| device.problem != 0) {
+    if !devices.iter().any(|d| d.problem != 0) {
         return Ok(Vec::new());
     }
     Ok(failing(runner, devices).await?.chains)
 }
 
-/// Every chain that explains a service which stopped with an error: stopped,
-/// with an exit code other than 0 and 1077 ("never started"). A chain that
-/// is the end of a longer one is left out, so CmService's chain through
-/// HvHost stands for HvHost's own.
 pub async fn failing(runner: &dyn CommandRunner, devices: &[PnpDevice]) -> Result<Failing, String> {
     let statuses = service_statuses(runner).await?;
-    let mut walker = Walker {
+    let mut w = Walker {
         runner,
         statuses: &statuses,
         devices,
@@ -357,13 +259,10 @@ pub async fn failing(runner: &dyn CommandRunner, devices: &[PnpDevice]) -> Resul
         check_drivers_off: true,
     };
     let mut found = Failing::default();
-    for status in statuses.iter().filter(|status| {
-        status.state == SERVICE_STOPPED
-            && !matches!(status.exit_code, 0 | ERROR_SERVICE_NEVER_STARTED)
+    for s in statuses.iter().filter(|s| {
+        s.state == SERVICE_STOPPED && !matches!(s.exit_code, 0 | ERROR_SERVICE_NEVER_STARTED)
     }) {
-        walker
-            .chains_from(Link::from_status(status), &mut found)
-            .await;
+        w.chains_from(Link::from_status(s), &mut found).await;
     }
     Ok(Failing {
         chains: without_tails(found.chains),
@@ -371,24 +270,19 @@ pub async fn failing(runner: &dyn CommandRunner, devices: &[PnpDevice]) -> Resul
     })
 }
 
-/// The chains from the service `name`, whatever its exit code: for a service
-/// something else waits for. Empty while it runs.
 pub async fn chains_from_service(
     runner: &dyn CommandRunner,
     devices: &[PnpDevice],
     name: &str,
 ) -> Result<Vec<Chain>, String> {
     let statuses = service_statuses(runner).await?;
-    let Some(status) = statuses
+    let Some(s) = statuses
         .iter()
-        .find(|status| status.name.eq_ignore_ascii_case(name))
+        .find(|s| s.name.eq_ignore_ascii_case(name) && s.state != SERVICE_RUNNING)
     else {
         return Ok(Vec::new());
     };
-    if status.state == SERVICE_RUNNING {
-        return Ok(Vec::new());
-    }
-    let mut walker = Walker {
+    let mut w = Walker {
         runner,
         statuses: &statuses,
         devices,
@@ -397,62 +291,68 @@ pub async fn chains_from_service(
         check_drivers_off: false,
     };
     let mut found = Failing::default();
-    walker
-        .chains_from(Link::from_status(status), &mut found)
-        .await;
+    w.chains_from(Link::from_status(s), &mut found).await;
     Ok(without_tails(found.chains))
 }
 
-/// `chains` without those whose services are the end of another chain's to
-/// the same device.
+fn drop_tails<T: PartialEq + Clone>(
+    items: Vec<T>,
+    services: impl Fn(&T) -> &[Link],
+    same_target: impl Fn(&T, &T) -> bool,
+    sort_key: impl Fn(&T) -> (Vec<(&str, u32)>, &str, &str),
+) -> Vec<T> {
+    let mut kept: Vec<T> = items
+        .iter()
+        .filter(|c| {
+            let cs = services(c);
+            !items.iter().any(|o| {
+                let os = services(o);
+                os.len() > cs.len() && same_target(c, o) && os[os.len() - cs.len()..] == *cs
+            })
+        })
+        .cloned()
+        .collect();
+    kept.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    kept.dedup();
+    kept
+}
+
 fn without_tails(chains: Vec<Chain>) -> Vec<Chain> {
-    let is_tail = |chain: &Chain, of: &Chain| {
-        of.services.len() > chain.services.len()
-            && of.device.instance_id == chain.device.instance_id
-            && of.services[of.services.len() - chain.services.len()..] == chain.services[..]
-    };
-    let mut kept: Vec<Chain> = chains
-        .iter()
-        .filter(|chain| !chains.iter().any(|other| is_tail(chain, other)))
-        .cloned()
-        .collect();
-    kept.sort_by(|a, b| {
-        a.services
-            .iter()
-            .map(|l| (l.name.as_str(), l.exit_code))
-            .cmp(b.services.iter().map(|l| (l.name.as_str(), l.exit_code)))
-            .then_with(|| a.driver.cmp(&b.driver))
-            .then_with(|| a.device.instance_id.cmp(&b.device.instance_id))
-    });
-    kept.dedup();
-    kept
+    drop_tails(
+        chains,
+        |c| &c.services,
+        |a, b| a.device.instance_id == b.device.instance_id,
+        |c| {
+            (
+                c.services
+                    .iter()
+                    .map(|l| (l.name.as_str(), l.exit_code))
+                    .collect(),
+                &c.driver,
+                &c.device.instance_id,
+            )
+        },
+    )
 }
 
-/// [`without_tails`] for the chains that end at a switched-off driver.
 fn without_driver_tails(chains: Vec<DriverOff>) -> Vec<DriverOff> {
-    let is_tail = |chain: &DriverOff, of: &DriverOff| {
-        of.services.len() > chain.services.len()
-            && of.driver.eq_ignore_ascii_case(&chain.driver)
-            && of.services[of.services.len() - chain.services.len()..] == chain.services[..]
-    };
-    let mut kept: Vec<DriverOff> = chains
-        .iter()
-        .filter(|chain| !chains.iter().any(|other| is_tail(chain, other)))
-        .cloned()
-        .collect();
-    kept.sort_by(|a, b| {
-        a.services
-            .iter()
-            .map(|l| (l.name.as_str(), l.exit_code))
-            .cmp(b.services.iter().map(|l| (l.name.as_str(), l.exit_code)))
-            .then_with(|| a.driver.cmp(&b.driver))
-    });
-    kept.dedup();
-    kept
+    drop_tails(
+        chains,
+        |c| &c.services,
+        |a, b| a.driver.eq_ignore_ascii_case(&b.driver),
+        |c| {
+            (
+                c.services
+                    .iter()
+                    .map(|l| (l.name.as_str(), l.exit_code))
+                    .collect(),
+                &c.driver,
+                "",
+            )
+        },
+    )
 }
 
-/// Captured `sc` output of the services in the development PC's chain, for
-/// the tests of the modules that report it.
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::utils::cmd::{CmdOutput, MockCommandRunner};
@@ -474,39 +374,27 @@ pub(crate) mod test_support {
         include_bytes!("../../../tests/fixtures/console/sc_query_driver_disabled.bin");
     const QC_WAITS_FOR_DRIVER: &[u8] =
         include_bytes!("../../../tests/fixtures/console/sc_qc_depends_on_disabled_driver.bin");
-    pub const QUERY_WAITS_FOR_DRIVER: &[u8] =
-        include_bytes!("../../../tests/fixtures/console/sc_query_depends_on_disabled_driver.bin");
 
     pub fn qc_driver_off() -> String {
         decode_output(QC_DRIVER_OFF)
     }
-
     pub fn query_driver_off() -> String {
         decode_output(QUERY_DRIVER_OFF)
     }
 
-    pub fn waits_for_driver(
-        exit_code: u32,
-        qc_cdfs: String,
-        query_cdfs: String,
-    ) -> MockCommandRunner {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
+    pub fn waits_for_driver(exit: u32, qc_cdfs: String, query_cdfs: String) -> MockCommandRunner {
+        let m = MockCommandRunner::new();
+        m.add_response(
             "query type= service",
-            CmdOutput::ok(sc_query_list(&[(
-                "W32Time",
-                "Windows-Zeitgeber",
-                1,
-                exit_code,
-            )])),
+            CmdOutput::ok(sc_query_list(&[("W32Time", "Windows-Zeitgeber", 1, exit)])),
         );
-        mock.add_response(
+        m.add_response(
             "qc W32Time",
             CmdOutput::ok(decode_output(QC_WAITS_FOR_DRIVER)),
         );
-        mock.add_response("qc cdfs", CmdOutput::ok(qc_cdfs));
-        mock.add_response("query cdfs", CmdOutput::ok(query_cdfs));
-        mock
+        m.add_response("qc cdfs", CmdOutput::ok(qc_cdfs));
+        m.add_response("query cdfs", CmdOutput::ok(query_cdfs));
+        m
     }
 
     pub fn waits_for_a_switched_off_driver() -> MockCommandRunner {
@@ -524,28 +412,22 @@ pub(crate) mod test_support {
     }
 
     pub fn listing(services: &[(&str, &str, u32, u32)]) -> MockCommandRunner {
-        let mock = MockCommandRunner::new();
-        mock.add_response(
+        let m = MockCommandRunner::new();
+        m.add_response(
             "query type= service",
             CmdOutput::ok(sc_query_list(services)),
         );
-        mock.add_response("qc CmService", CmdOutput::ok(decode_output(QC_CMSERVICE)));
-        for name in ["HvHost", "hvhost"] {
-            mock.add_response(
-                format!("qc {name}"),
-                CmdOutput::ok(decode_output(QC_HVHOST)),
-            );
+        m.add_response("qc CmService", CmdOutput::ok(decode_output(QC_CMSERVICE)));
+        for n in ["HvHost", "hvhost"] {
+            m.add_response(format!("qc {n}"), CmdOutput::ok(decode_output(QC_HVHOST)));
         }
-        mock.add_response("qc vmcompute", CmdOutput::ok(decode_output(QC_VMCOMPUTE)));
+        m.add_response("qc vmcompute", CmdOutput::ok(decode_output(QC_VMCOMPUTE)));
         let hv = decode_output(QC_HVSERVICE);
-        mock.add_response("qc hvservice", CmdOutput::ok(hv.clone()));
-        for name in ["wcifs", "hvsocketcontrol", "condrv"] {
-            mock.add_response(
-                format!("qc {name}"),
-                CmdOutput::ok(hv.replace("hvservice", name)),
-            );
+        m.add_response("qc hvservice", CmdOutput::ok(hv.clone()));
+        for n in ["wcifs", "hvsocketcontrol", "condrv"] {
+            m.add_response(format!("qc {n}"), CmdOutput::ok(hv.replace("hvservice", n)));
         }
-        mock
+        m
     }
 
     pub fn dev_pc_services(hvhost_exit: u32) -> MockCommandRunner {
